@@ -45,6 +45,8 @@ source's own broadcast is taken before the strip applies them. Without the
 delay, a microphone the creator delayed for sync would play out of sync for
 viewers.
 
+Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)): ✅ support per-orientation picture placements (landscape/portrait) matched to the video rendition's aspect (rejected: keying placements by explicit rendition name or arbitrary aspect shape). Specify how a composition declares each orientation's canvas and picture placements, how a player selects the matching placement set for the rendition it picked, and that when a placement set for that orientation is absent, picture rendering falls back to the main rendition alone while unmuted child audio remains subscribed and mixed.
+
 ## Waiting
 
 - moq-dev/studio: the studio publishes a provisional composition and its

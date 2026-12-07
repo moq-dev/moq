@@ -76,7 +76,11 @@ fn zero_rtt_packets_are_dropped() {
 			.initial_keys(initial_header.dst_cid, Side::Client);
 		// The keys don't matter: the drop precedes decryption.
 		zero_rtt.resize(zero_rtt.len() + 32 + keys.packet.local.tag_len(), 0);
-		encoded.finish(&mut zero_rtt, &*keys.header.local, Some((0, &*keys.packet.local)));
+		encoded.finish(
+			&mut zero_rtt,
+			&*keys.header.local,
+			Some((crate::path::Id::ZERO, 0, &*keys.packet.local)),
+		);
 		// The type bits are outside header protection.
 		const TYPE_BITS: u8 = 0x30;
 		zero_rtt[0] = zero_rtt[0] & !TYPE_BITS | u8::from(LongHeaderType::ZeroRtt) & TYPE_BITS;

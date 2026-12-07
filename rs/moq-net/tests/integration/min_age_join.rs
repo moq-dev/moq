@@ -240,14 +240,11 @@ async fn an_oldest_and_a_live_reader_on_one_relay_each_get_their_own_start() {
 async fn a_join_ending_before_its_start_ends_empty_through_a_relay() {
 	let chain = Chain::new().await;
 	let bounded = || {
-		joining(None).with_ranges([track::Range {
-			start: track::Start::Live {
-				min: Some(Duration::from_secs(1)),
-				max: Some(MAX),
-			},
-			end: Some(1000),
-			..Default::default()
-		}])
+		joining(None).with_ranges([track::Range::from(track::Start::Live {
+			min: Some(Duration::from_secs(1)),
+			max: Some(MAX),
+		})
+		.with_end(1000)])
 	};
 	kio::clock::timeout(TIMEOUT, async {
 		let mut direct = chain.origin(bounded()).await;
@@ -383,7 +380,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 			ranges.iter().all(|range| match range.start {
 				track::Start::Live { min, .. } => min == Some(Duration::ZERO),
 				track::Start::Time(start) => start >= 5000,
-				track::Start::Oldest => false,
+				_ => false,
 			})
 		};
 		let asked = source.subscription().expect("the relay subscribes");

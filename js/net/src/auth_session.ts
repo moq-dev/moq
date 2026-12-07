@@ -229,6 +229,8 @@ class HandleState {
 	closed?: Error;
 	/** The handle's end, for a watcher that outlives its sessions. */
 	readonly end = new Signal<Error | undefined>(undefined);
+	/** Bumped whenever a grant on any of its sessions may have changed. */
+	readonly revision = new Signal(0);
 	/** Every token the application added that has not ended. */
 	readonly tokens = new Set<Token>();
 	/** Every open session built on this handle, oldest first. */
@@ -270,6 +272,7 @@ class HandleState {
 			const grant = live?.grantOf(token);
 			if (!grantsEqual(grant, token.grant.peek())) token.grant.set(grant);
 		}
+		this.revision.update((n) => n + 1);
 	}
 
 	add(bytes: Uint8Array): Token {
@@ -346,6 +349,27 @@ export function ended(handle: Handle): Error | undefined {
  */
 export function ending(handle: Handle): Getter<Error | undefined> {
 	return stateOf(handle).end;
+}
+
+/**
+ * A token change: each active moq-transport session built on `handle` carries `token` as its
+ * session credential from here, unless its dial's URL brought its own.
+ *
+ * @internal
+ */
+export function renewCarried(handle: Handle, token: string | undefined) {
+	const bytes = token === undefined ? undefined : new TextEncoder().encode(token);
+	for (const session of stateOf(handle).sessions) session.renew(bytes);
+}
+
+/**
+ * Bumps whenever a grant on any session of `handle` may have changed, including a session's
+ * own {@link AuthSession.credentialGrant}.
+ *
+ * @internal
+ */
+export function revision(handle: Handle): Getter<number> {
+	return stateOf(handle).revision;
 }
 
 /**
@@ -660,8 +684,14 @@ export class AuthSession {
 	#credential = new Signal<Error | null | undefined>(undefined);
 	// Whether the peer said it accepts the connection credential, which a silent version never does.
 	#accepted = new Signal(false);
+	// The connection credential's own grant on this session, undefined until its first and once it ends.
+	#credentialGrant = new Signal<Grant | undefined>(undefined);
 	#silent: boolean;
 	#closed = false;
+	// The session credential this side's moq-transport requests carry, and whether the dial's
+	// URL brought it, which a token change leaves.
+	#carried = new Signal<Uint8Array | undefined>(undefined);
+	#pinned = false;
 
 	// Whoever answers the peer's tokens is decided once, after the task that established
 	// the session: an app that calls requests() as soon as connect/accept resolves always
@@ -688,6 +718,28 @@ export class AuthSession {
 		// grant without waiting on the app.
 		if (wire) this.#present(wire, new Presented(new Uint8Array(), true));
 		for (const token of [...this.#state.tokens]) this.offer(token);
+	}
+
+	/** The session credential each of this side's moq-transport requests carries, if any. */
+	get sessionCredential(): Getter<Uint8Array | undefined> {
+		return this.#carried;
+	}
+
+	/**
+	 * Carry `token` on this session's moq-transport requests: the one SETUP carried, or a
+	 * `pinned` one the dial's URL brought, which a token change leaves.
+	 */
+	carry(token: Uint8Array | undefined, pinned: boolean): void {
+		if (!this.#requests) return;
+		this.#carried.set(token?.length ? token : undefined);
+		this.#pinned = pinned;
+	}
+
+	/** A token change: an active session carries `token` from here, unless its URL pinned its own. */
+	renew(token: Uint8Array | undefined): void {
+		if (!this.#requests || this.#pinned || !this.active) return;
+		if (sameBytes(this.#carried.peek(), token)) return;
+		this.#carried.set(token?.length ? token : undefined);
 	}
 
 	/** Whether the session still takes new work: open, neither closing nor past a GOAWAY. */
@@ -726,6 +778,11 @@ export class AuthSession {
 		if (this.#wire) return;
 		this.#credential.set(null);
 		this.#accepted.set(true);
+	}
+
+	/** The connection credential's own grant on this session: undefined until its peer grants it in band, and once it ends here. */
+	get credentialGrant(): Getter<Grant | undefined> {
+		return this.#credentialGrant;
 	}
 
 	/** The union of this session's grants, undefined until its peer first answers. */
@@ -1124,9 +1181,12 @@ export class AuthSession {
 	#recompute() {
 		this.#recount();
 		const granted: Grant[] = [];
+		let credential: Grant | undefined;
 		for (const presented of this.#presented) {
 			if (presented.grant) granted.push(presented.grant);
+			if (presented.setup) credential = presented.grant;
 		}
+		if (!grantsEqual(credential, this.#credentialGrant.peek())) this.#credentialGrant.set(credential);
 		// Undefined until the first reply; an empty union afterwards grants nothing.
 		if (granted.length > 0 || this.#replied) {
 			const next = union(granted);
@@ -1228,4 +1288,9 @@ export async function enforceGrant({
 		dispose();
 		if (why === "closed") return;
 	}
+}
+
+function sameBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }

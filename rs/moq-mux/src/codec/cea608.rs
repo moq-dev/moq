@@ -4,8 +4,9 @@
 //! touching it, and [`Demux`] routes the 608 pairs among them to their channel (`CC1` to `CC4`),
 //! dropping padding, XDS, and Text-mode data. The container importers publish one text track per
 //! channel from them.
-
-use crate::container::InvalidCaptions;
+//!
+//! Caption data is optional to a broadcast, so nothing here fails: a malformed `cc_data` message
+//! is skipped and the video carries on.
 
 /// The ITU-T T.35 registered user data SEI payload type (H.264 D.1.6, H.265 D.2.6).
 const SEI_USER_DATA_REGISTERED: u32 = 4;
@@ -17,11 +18,15 @@ const GA94: [u8; 8] = [0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03];
 /// The largest SEI NAL unit [`Scanner`] holds; a bigger one carries no captions it reads.
 const MAX_SEI: usize = 64 * 1024;
 
-/// One `cc_data` construct: which field (or DTVCC packet) it belongs to and its two bytes, parity
-/// bits included.
+/// The most triples kept from one access unit: as many as one `cc_data` message can carry. A/53
+/// carries one per picture, so a source repeating it in every SEI NAL unit can't grow what an
+/// access unit holds.
+pub(crate) const MAX_TRIPLES: usize = 31;
+
+/// One 608 `cc_data` construct: which field it belongs to and its two bytes, parity bits included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Triple {
-	/// `cc_type`: 0 and 1 are 608 fields 1 and 2, 2 and 3 are CEA-708 DTVCC data.
+	/// `cc_type`: 0 and 1 are 608 fields 1 and 2. CEA-708 DTVCC data (2 and 3) is never kept.
 	pub kind: u8,
 	pub pair: [u8; 2],
 }
@@ -36,22 +41,54 @@ pub(crate) fn h265_sei(header: u8) -> bool {
 	matches!((header >> 1) & 0x3f, 39 | 40)
 }
 
-/// The NAL shape of a captioned codec: its header length and which first bytes are SEI.
+/// The NAL shape of a captioned codec: its header length, which first bytes are SEI and SPS, and
+/// the reorder depth an SPS or a decoder configuration record bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct Codec {
 	pub header: usize,
 	pub sei: fn(u8) -> bool,
+	pub sps: fn(u8) -> bool,
+	/// The reorder depth an SPS NAL unit bounds; see [`depth`].
+	pub reorder: fn(&[u8]) -> Option<u8>,
+	/// The reorder depth an avcC or hvcC record bounds; see [`depth`].
+	pub record: fn(&[u8]) -> Option<u8>,
 }
 
 impl Codec {
 	pub const H264: Self = Self {
 		header: 1,
 		sei: h264_sei,
+		sps: |header| header & 0x1f == 7,
+		reorder: |nal| depth(&crate::codec::h264::config_from_sps(nal).ok()?),
+		record: |record| depth(&crate::codec::h264::config_from_avcc(record).ok()?),
 	};
 	pub const H265: Self = Self {
 		header: 2,
 		sei: h265_sei,
+		sps: |header| (header >> 1) & 0x3f == 33,
+		reorder: |nal| depth(&crate::codec::h265::config_from_sps(nal, true).ok()?),
+		record: |record| depth(&crate::codec::h265::config_from_hvcc(record).ok()?),
 	};
+}
+
+/// The most pictures a frame-coded stream reorders across: what its SPS declares, else what its
+/// level's decoded picture buffer holds, as a decoder infers it (H.264 E.2.1). A field-coded
+/// stream counts its access units in fields, which the declared frames don't bound.
+fn depth(config: &hang::catalog::VideoConfig) -> Option<u8> {
+	if config.interlaced {
+		return None;
+	}
+	let inferred = crate::codec::video::max_reorder(config).min(u8::MAX.into()) as u8;
+	Some(config.reorder.unwrap_or(inferred))
+}
+
+/// What an access unit's SEI and SPS NAL units carry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Access {
+	/// Its valid 608 `cc_data` triples, up to [`MAX_TRIPLES`].
+	pub triples: Vec<Triple>,
+	/// The deepest reordering an SPS in it declares.
+	pub reorder: Option<u8>,
 }
 
 /// The NAL length prefix size an avcC record declares (validated by the caller).
@@ -64,82 +101,90 @@ pub(crate) fn hvcc_length_size(record: &[u8]) -> usize {
 	record.get(21).map_or(4, |byte| (byte & 0x03) as usize + 1)
 }
 
-/// Append the valid (non-padding) `cc_data` triples of one SEI NAL unit to `out`.
-pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Vec<Triple>) -> Result<(), InvalidCaptions> {
-	if nal.len() <= codec.header || !(codec.sei)(nal[0]) {
-		return Ok(());
+/// Add what one NAL unit carries to `out`: an SEI's valid (non-padding) 608 `cc_data` triples, up
+/// to [`MAX_TRIPLES`], or the reorder depth an SPS declares.
+pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Access) {
+	if nal.len() <= codec.header {
+		return;
+	}
+	if (codec.sps)(nal[0]) {
+		out.reorder = out.reorder.max((codec.reorder)(nal));
+		return;
+	}
+	if !(codec.sei)(nal[0]) {
+		return;
 	}
 	let Some(rbsp) = crate::codec::annexb::rbsp_bytes(nal, codec.header) else {
-		return Ok(());
+		return;
 	};
 	for (kind, payload) in crate::codec::annexb::sei_messages(&rbsp) {
 		if kind == SEI_USER_DATA_REGISTERED {
-			cc_data(payload, out)?;
+			cc_data(payload, &mut out.triples);
 		}
 	}
-	Ok(())
 }
 
-/// Append the valid triples of a T.35 payload to `out`, when it is A/53 `cc_data`.
-fn cc_data(payload: &[u8], out: &mut Vec<Triple>) -> Result<(), InvalidCaptions> {
+/// Append the valid 608 triples of a T.35 payload to `out`, when it is A/53 `cc_data`. A message
+/// declaring more triples than it holds is skipped whole.
+fn cc_data(payload: &[u8], out: &mut Vec<Triple>) {
 	let Some(rest) = payload.strip_prefix(&GA94) else {
-		return Ok(());
+		return;
 	};
 	// process_em_data_flag, process_cc_data_flag, additional_data_flag, cc_count; then em_data.
 	let [flags, _em_data, triples @ ..] = rest else {
-		return Err(InvalidCaptions);
+		tracing::debug!("skipping a truncated A/53 cc_data message");
+		return;
 	};
 	if flags & 0x40 == 0 {
-		return Ok(());
+		return;
 	}
 	let count = (flags & 0x1f) as usize;
-	let triples = triples.get(..count * 3).ok_or(InvalidCaptions)?;
+	let Some(triples) = triples.get(..count * 3) else {
+		tracing::debug!(count, "skipping a truncated A/53 cc_data message");
+		return;
+	};
 	for triple in triples.as_chunks::<3>().0 {
 		// marker_bits (5), cc_valid, cc_type.
-		if triple[0] & 0x04 == 0 {
+		if triple[0] & 0x04 == 0 || triple[0] & 0x02 != 0 {
 			continue;
+		}
+		if out.len() == MAX_TRIPLES {
+			return;
 		}
 		out.push(Triple {
 			kind: triple[0] & 0x03,
 			pair: [triple[1], triple[2]],
 		});
 	}
-	Ok(())
 }
 
-/// Append the valid triples of an access unit's SEI NAL units, which are Annex-B, or
+/// Add what an access unit's SEI and SPS NAL units carry to `out`. Its NAL units are Annex-B, or
 /// length-prefixed when `length_size` is set.
-pub(crate) fn access_unit(
-	payload: &bytes::Bytes,
-	length_size: Option<usize>,
-	codec: Codec,
-	out: &mut Vec<Triple>,
-) -> Result<(), InvalidCaptions> {
+pub(crate) fn access_unit(payload: &bytes::Bytes, length_size: Option<usize>, codec: Codec, out: &mut Access) {
 	match length_size {
 		Some(size) => {
 			let Ok(nals) = crate::codec::annexb::length_prefixed_nals(payload, size) else {
-				return Ok(());
+				return;
 			};
 			for nal in nals.map_while(Result::ok) {
-				self::nal(nal, codec, out)?;
+				self::nal(nal, codec, out);
 			}
 		}
 		None => {
 			let mut buf = payload.clone();
 			let mut nals = crate::codec::annexb::NalIterator::new(&mut buf);
 			while let Some(Ok(nal)) = nals.next() {
-				self::nal(&nal, codec, out)?;
+				self::nal(&nal, codec, out);
 			}
 			if let Ok(Some(nal)) = nals.flush() {
-				self::nal(&nal, codec, out)?;
+				self::nal(&nal, codec, out);
 			}
 		}
 	}
-	Ok(())
 }
 
-/// Reads the captions of length-prefixed access units that arrive in pieces, holding only SEI NAL
-/// units, so a sample streams through without being staged.
+/// Reads the captions and declared reordering of length-prefixed access units that arrive in
+/// pieces, holding only SEI and SPS NAL units, so a sample streams through without being staged.
 pub(crate) struct Scanner {
 	length_size: usize,
 	codec: Codec,
@@ -147,7 +192,7 @@ pub(crate) struct Scanner {
 	length: usize,
 	read: usize,
 	sei: Vec<u8>,
-	triples: Vec<Triple>,
+	access: Access,
 }
 
 enum Scan {
@@ -170,12 +215,12 @@ impl Scanner {
 			length: 0,
 			read: 0,
 			sei: Vec::new(),
-			triples: Vec::new(),
+			access: Access::default(),
 		}
 	}
 
 	/// Read the next bytes of the current sample.
-	pub fn push(&mut self, mut data: &[u8]) -> Result<(), InvalidCaptions> {
+	pub fn push(&mut self, mut data: &[u8]) {
 		while !data.is_empty() {
 			match self.state {
 				Scan::Length => {
@@ -192,7 +237,7 @@ impl Scanner {
 					}
 				}
 				Scan::Header(len) => {
-					let keep = (self.codec.sei)(data[0]) && len <= MAX_SEI;
+					let keep = ((self.codec.sei)(data[0]) || (self.codec.sps)(data[0])) && len <= MAX_SEI;
 					self.state = if keep {
 						self.sei.clear();
 						Scan::Keep(len)
@@ -206,7 +251,7 @@ impl Scanner {
 					data = &data[take..];
 					self.state = match remaining - take {
 						0 => {
-							nal(&self.sei, self.codec, &mut self.triples)?;
+							nal(&self.sei, self.codec, &mut self.access);
 							Scan::Length
 						}
 						left => Scan::Keep(left),
@@ -222,16 +267,15 @@ impl Scanner {
 				}
 			}
 		}
-		Ok(())
 	}
 
-	/// End the current sample and return its triples, ready for the next sample.
-	pub fn finish(&mut self) -> Vec<Triple> {
+	/// End the current sample and return what it carried, ready for the next sample.
+	pub fn finish(&mut self) -> Access {
 		self.state = Scan::Length;
 		self.length = 0;
 		self.read = 0;
 		self.sei.clear();
-		std::mem::take(&mut self.triples)
+		std::mem::take(&mut self.access)
 	}
 }
 
@@ -337,6 +381,17 @@ pub(crate) fn sei(pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+/// Make the first A/53 `cc_data` in `bytes` claim three more triples than it holds, for tests.
+pub(crate) fn truncate(bytes: &mut [u8]) {
+	let at = bytes
+		.windows(GA94.len())
+		.position(|window| window == GA94)
+		.expect("an A/53 message")
+		+ GA94.len();
+	bytes[at] += 3;
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -368,24 +423,24 @@ mod tests {
 			annexb.extend_from_slice(&[0, 0, 0, 1]);
 			annexb.extend_from_slice(nal);
 		}
-		let mut out = Vec::new();
-		access_unit(&annexb.into(), None, Codec::H264, &mut out).unwrap();
-		assert_eq!(out, want);
+		let mut out = Access::default();
+		access_unit(&annexb.into(), None, Codec::H264, &mut out);
+		assert_eq!(out.triples, want);
 
 		let sample = prefixed(&[&idr, &sei]);
-		let mut out = Vec::new();
-		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out).unwrap();
-		assert_eq!(out, want);
+		let mut out = Access::default();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
+		assert_eq!(out.triples, want);
 
 		// Whole, or split at every byte, the scanner finds the same triples.
 		let mut scanner = Scanner::new(4, Codec::H264);
-		scanner.push(&sample).unwrap();
-		assert_eq!(scanner.finish(), want);
+		scanner.push(&sample);
+		assert_eq!(scanner.finish().triples, want);
 		for byte in sample.chunks(1) {
-			scanner.push(byte).unwrap();
+			scanner.push(byte);
 		}
-		assert_eq!(scanner.finish(), want);
-		assert!(scanner.finish().is_empty());
+		assert_eq!(scanner.finish().triples, want);
+		assert_eq!(scanner.finish(), Access::default());
 	}
 
 	#[test]
@@ -393,9 +448,9 @@ mod tests {
 		// A prefix SEI NAL unit header (type 39) in front of the same message.
 		let mut nal = vec![39 << 1, 0x01];
 		nal.extend_from_slice(&sei(&[(0, [0x94, 0x20])])[1..]);
-		let mut out = Vec::new();
-		self::nal(&nal, Codec::H265, &mut out).unwrap();
-		assert_eq!(out.len(), 1);
+		let mut out = Access::default();
+		self::nal(&nal, Codec::H265, &mut out);
+		assert_eq!(out.triples.len(), 1);
 	}
 
 	#[test]
@@ -403,23 +458,101 @@ mod tests {
 		let mut nal = sei(&[(0, [0x94, 0x20])]);
 		// cc_valid cleared.
 		nal[13] = 0xf8;
-		let mut out = Vec::new();
-		self::nal(&nal, Codec::H264, &mut out).unwrap();
-		assert!(out.is_empty());
+		let mut out = Access::default();
+		self::nal(&nal, Codec::H264, &mut out);
+		assert!(out.triples.is_empty());
 
 		// AFD (`DTG1`) is T.35 too.
 		let mut afd = sei(&[(0, [0x94, 0x20])]);
 		afd[6..10].copy_from_slice(b"DTG1");
-		self::nal(&afd, Codec::H264, &mut out).unwrap();
-		assert!(out.is_empty());
+		self::nal(&afd, Codec::H264, &mut out);
+		assert!(out.triples.is_empty());
 	}
 
 	#[test]
-	fn truncated_cc_data_fails() {
+	fn truncated_cc_data_is_skipped() {
 		let mut nal = sei(&[(0, [0x94, 0x20])]);
 		// Claim three triples where one is present.
 		nal[11] = 0x43;
-		assert!(self::nal(&nal, Codec::H264, &mut Vec::new()).is_err());
+		let mut out = Access::default();
+		self::nal(&nal, Codec::H264, &mut out);
+		assert!(out.triples.is_empty());
+		// One without even its em_data byte.
+		let short = [0x06, 4, 9, 0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x43, 0x80];
+		self::nal(&short, Codec::H264, &mut out);
+		assert!(out.triples.is_empty());
+	}
+
+	#[test]
+	fn keeps_at_most_one_message_of_triples_per_access_unit() {
+		let sei = sei(&[(0, [0x94, 0x20]); 20]);
+		let mut sample = Vec::new();
+		for _ in 0..100 {
+			sample.extend_from_slice(&(sei.len() as u32).to_be_bytes());
+			sample.extend_from_slice(&sei);
+		}
+		let mut out = Access::default();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
+		assert_eq!(out.triples.len(), MAX_TRIPLES);
+		let mut scanner = Scanner::new(4, Codec::H264);
+		scanner.push(&sample);
+		assert_eq!(scanner.finish().triples.len(), MAX_TRIPLES);
+	}
+
+	/// An SPS in the access unit declares its reorder depth, whether the unit is read whole or
+	/// streamed through the scanner.
+	#[test]
+	fn reads_the_declared_reorder_depth() {
+		let sps = crate::codec::h264::fixtures::SPS_PYRAMID;
+		let sample = prefixed(&[sps, &sei(&[(0, [0x94, 0x20])])]);
+		let mut out = Access::default();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
+		assert_eq!(out.reorder, Some(2));
+		assert_eq!(out.triples.len(), 1);
+		let mut scanner = Scanner::new(4, Codec::H264);
+		for byte in sample.chunks(1) {
+			scanner.push(byte);
+		}
+		assert_eq!(scanner.finish(), out);
+	}
+
+	/// A frame-coded stream is bounded by its declared depth, else by its level's decoded picture
+	/// buffer; a field-coded one by neither.
+	#[test]
+	fn the_depth_is_declared_or_inferred() {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 40,
+			in_band: false,
+		});
+		config.coded_width = Some(1920);
+		config.coded_height = Some(1088);
+		// Level 4.0 holds 32768 macroblocks, four 1080p frames.
+		assert_eq!(depth(&config), Some(4));
+		config.reorder = Some(2);
+		assert_eq!(depth(&config), Some(2));
+		config.interlaced = true;
+		assert_eq!(depth(&config), None);
+		assert_eq!((Codec::H264.reorder)(crate::codec::h264::fixtures::SPS_FIELD), None);
+		assert_eq!(
+			(Codec::H264.reorder)(crate::codec::h264::fixtures::SPS_PYRAMID),
+			Some(2)
+		);
+	}
+
+	#[test]
+	fn drops_708_triples() {
+		let nal = sei(&[(2, [0x01, 0x02]), (3, [0x03, 0x04]), (0, [0x94, 0x20])]);
+		let mut out = Access::default();
+		self::nal(&nal, Codec::H264, &mut out);
+		assert_eq!(
+			out.triples,
+			[Triple {
+				kind: 0,
+				pair: [0x94, 0x20]
+			}]
+		);
 	}
 
 	fn route(demux: &mut Demux, kind: u8, pair: [u8; 2]) -> Option<u8> {

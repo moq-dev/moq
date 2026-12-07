@@ -598,7 +598,9 @@ static void moq_source_on_state(struct moq_source *ctx, const std::shared_ptr<Co
 	const auto &phase = result->phase.get_variant();
 	std::visit(
 		[](const auto &data) {
-			if constexpr (!std::is_same_v<std::decay_t<decltype(data)>, moq::ConnectionPhase::kConnected>) {
+			using Phase = std::decay_t<decltype(data)>;
+			if constexpr (!std::is_same_v<Phase, moq::ConnectionPhase::kConnected> &&
+				      !std::is_same_v<Phase, moq::ConnectionPhase::kUnknown>) {
 				if (data.failure)
 					LOG_WARNING("MoQ connection attempt failed: %s",
 						    data.failure->to_string().c_str());
@@ -822,6 +824,11 @@ static void moq_source_on_frame(struct moq_source *ctx, const std::shared_ptr<Co
 	}
 	auto &decoder = *track->video_decoder;
 	const auto &variant = (*result)->get_variant();
+	// A read kind this build cannot name carries no media, so it breaks nothing.
+	if (std::holds_alternative<moq::MediaRead::kUnknown>(variant)) {
+		moq_source_read_track(ctx, conn, track);
+		return;
+	}
 	if (const auto *end = std::get_if<moq::MediaRead::kEnd>(&variant)) {
 		decoder.end_ns = moq_source_nanoseconds(end->end);
 		moq_source_read_track(ctx, conn, track);
@@ -889,8 +896,8 @@ static uint64_t moq_source_audio_warmup(const Track &track)
 
 // Takes one decoded read under the source lock. A candidate's first frame commits it, and
 // any failure stops the track. On a frame `audio` points into it, for output once the lock
-// is released. A gap or encoder end needs nothing here: OBS buffers by timestamp, so the
-// next frame resumes wherever its timestamp lands.
+// is released. A gap, encoder end, or unknown read needs nothing here: OBS buffers by
+// timestamp, so the next frame resumes wherever its timestamp lands.
 static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				     const std::shared_ptr<Track> &track,
 				     const moq::expected<std::optional<moq::AudioRead>> &result,
@@ -1211,7 +1218,7 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		conn->pending_audio = track;
 
 		moq::AudioDecoderOutput output{};
-		output.format = moq::AudioSampleFormat::kF32Planar;
+		output.format = moq::AudioSampleFormat::f32_planar();
 		output.sample_rate = layout->sample_rate;
 		output.channels = layout->channels;
 		// A live player joins the playout delay plus the warmup behind the live edge instead of
@@ -1220,7 +1227,7 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		output.start = moq::DecodeStart::kLatest;
 		// Follows the rendition's broadcast and track itself, like moq_source_subscribe_track.
 		track->call =
-			moq::AudioConsumer::subscribe(conn->consumer, id, config, output)
+			moq::AudioConsumer::subscribe(conn->consumer, {id, config, std::move(output)})
 				.then(ctx->worker.Executor(),
 				      moq_source_track_current<moq::expected<std::shared_ptr<moq::AudioConsumer>>>(
 					      ctx, conn, track, moq_source_on_audio_subscribed));

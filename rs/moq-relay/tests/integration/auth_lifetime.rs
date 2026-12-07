@@ -27,10 +27,7 @@ use moq_net::stats;
 use moq_relay::web;
 use moq_relay::{Config, Connection, Relay, auth, cluster};
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::{next_update, signed_client, timed};
 
 /// Bounds a wait on the host clock. Under `crate::manual()` it never fires, and nextest's
 /// `terminate-after` bounds the test instead.
@@ -522,10 +519,7 @@ async fn forwards_the_setup_token() {
 
 	for websocket in [false, true] {
 		let value = [0x00, 0xff, 0x80, b'x'];
-		let token = moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: value.to_vec(),
-		};
+		let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, value.to_vec());
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		// Anonymous admission fails, so a SERVER_SETUP proves the token's grant was used.
 		script.on_connect(Answer::Token(grant(Duration::from_secs(3600)), token.clone()));
@@ -594,10 +588,7 @@ async fn forwards_the_setup_token() {
 /// in the query as a `?jwt=`.
 #[tokio::test]
 async fn a_configured_token_is_the_connection_credential() {
-	let token = moq_auth::Token {
-		kind: moq_auth::Token::OUT_OF_BAND,
-		value: b"credential".to_vec(),
-	};
+	let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"credential".to_vec());
 	for (versions, setup, query) in [
 		(vec!["moq-lite-07"], Some(token.clone()), None),
 		(vec!["moq-lite-06"], None, Some("jwt=credential")),
@@ -613,8 +604,10 @@ async fn a_configured_token_is_the_connection_credential() {
 
 		let mut config = moq_tokio::connect::Config::default();
 		config.version = versions.iter().map(|version| version.parse().unwrap()).collect();
-		config.tokens = vec!["credential".parse().unwrap()];
-		let client = config.init(Default::default()).unwrap();
+		let client = config
+			.init(Default::default())
+			.unwrap()
+			.with_credentials(vec!["credential".parse().unwrap()]);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/room").parse().unwrap();
 		let session = kio::clock::timeout(
 			TIMEOUT,
@@ -1627,45 +1620,6 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
 	update.route.peer_node()
 }
 
-fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
-	let mut ca_params = rcgen::CertificateParams::new(Vec::new())
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("ca params");
-	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-	ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
-	ca_params
-		.distinguished_name
-		.push(rcgen::DnType::CommonName, "moq test ca");
-	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
-
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
-	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("client params");
-	params.use_authority_key_identifier_extension = true;
-	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-	let cert = params.signed_by(&key, &ca).expect("signed client cert");
-
-	let root_path = dir.join("ca.pem");
-	let cert_path = dir.join("client.pem");
-	let key_path = dir.join("client.key.pem");
-	std::fs::write(&root_path, ca.pem()).expect("write ca");
-	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write client key");
-	(root_path, cert_path, key_path)
-}
-
 /// An in-process decider: grants every admission `grant`, keeping the producers
 /// so a test can revoke a session and the requests so it can check what arrived.
 struct Decider {
@@ -1947,7 +1901,7 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	let admission = admissions.next().await.expect("the admission is asked");
 
 	// Only timers decide what follows: the deadline passes with nobody answering, then
-	// the clock stands still, so the close owes nothing to the old fixed cap.
+	// the clock stands still, so the close owes nothing to any other bound.
 	clock.advance(deadline);
 	let connecting = kio::clock::timeout(TIMEOUT, connecting)
 		.await
@@ -1970,8 +1924,8 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 		.expect("relay exited with an error");
 }
 
-/// Admission has no bound but the handshake deadline: a decision past the old
-/// ten-second cap still admits the session, under a deadline or with `"0"`, which
+/// Admission has no bound but the handshake deadline: a decision after more than
+/// ten seconds still admits the session, under a deadline or with `"0"`, which
 /// sets none. The wait stays under the transport's keep-alive, which a longer jump
 /// of the paused clock would trip on its own.
 #[tokio::test]
@@ -2010,24 +1964,6 @@ async fn a_late_decision_within_the_deadline_admits() {
 			.expect("run returned after the trigger")
 			.expect("relay task panicked")
 			.expect("relay exited with an error");
-	}
-}
-
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
 	}
 }
 
@@ -2125,10 +2061,10 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		assert_eq!(attach.query.as_deref(), Some("jwt=token"), "{scheme}");
 		assert_eq!(
 			attach.token,
-			Some(moq_auth::Token {
-				kind: moq_auth::Token::OUT_OF_BAND,
-				value: b"replacement".to_vec(),
-			}),
+			Some(moq_auth::Token::new(
+				moq_auth::Token::OUT_OF_BAND,
+				b"replacement".to_vec()
+			)),
 			"{scheme}"
 		);
 		let b_read = kio::clock::timeout(TIMEOUT, read.follow("b/cam", None).unwrap().available())
@@ -2227,13 +2163,15 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 			.unwrap()
 			.unwrap();
 	}
+	// The route token's, not the session credential each moq-transport request carries.
+	let shared = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"shared".to_vec()));
 	let attaches = || {
 		script
 			.seen
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|request| matches!(request.event, Event::Attach { .. }))
+			.filter(|request| matches!(request.event, Event::Attach { .. }) && request.token == shared)
 			.cloned()
 			.collect::<Vec<_>>()
 	};

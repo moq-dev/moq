@@ -23,15 +23,20 @@
 //!
 //! Every token the peer presents is one kind of [`Request`], answered on the same queue,
 //! wherever it rode: its own AUTH stream, or a moq-transport `AUTHORIZATION TOKEN` on a
-//! request. Requests naming the same token on one session share its verification and lifetime.
-//! The session enforces each grant it issues. A request
-//! that carried a token is held to that token's grant alone and ends with it; any other
-//! request is held to the session's scope, which a token carried by a request never joins.
+//! request. Requests naming the same token on one session share its verification.
+//! The session enforces each grant it issues. An AUTH token's grant, and a moq-transport
+//! token's on a SUBSCRIBE, FETCH, TRACK_STATUS, or SUBSCRIBE_NAMESPACE (or an update to one),
+//! joins the session's scope, which every request is held to, so a later token renews every
+//! request at once. A moq-transport session token only adds to the scope: a request the scope
+//! already covers goes on while its token verifies, and a refusal ends nothing else covers.
+//! The scope keeps the newest one granted, withdrawing the one before. Only a route's token, on
+//! a PUBLISH_NAMESPACE or PUBLISH, holds its request to that token's grant alone and ends with
+//! it.
 //!
 //! Older moq-lite versions and moq-transport carry no AUTH exchange: there the grant stays
 //! `None`. On moq-transport a [`Credential`] is still answered, with a grant that stays
 //! unknown, since a request that names it carries its token; on moq-lite without AUTH its
-//! answer is [`Error::Unsupported`]. moq-lite carries a grant's prefixes as they are, and refuses one
+//! answer is [`StreamError::NotSupported`](crate::StreamError::NotSupported). moq-lite carries a grant's prefixes as they are, and refuses one
 //! too large for a single AUTH_OK rather than trim it.
 
 use std::{
@@ -46,8 +51,8 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
 mod tokens;
 
-pub(crate) use tokens::{Dial, locate};
-pub use tokens::{EmptyToken, Token, Tokens};
+pub(crate) use tokens::{Dial, jwt, locate};
+pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
 pub(crate) fn protocol_error(err: Error) -> Error {
@@ -93,7 +98,8 @@ pub struct Grant {
 	pub publish: Prefixes,
 	/// The broadcasts this side may subscribe to from the peer.
 	pub subscribe: Prefixes,
-	/// The wall-clock time the grant lapses at, or `None` for never.
+	/// The wall-clock time the grant ends at, or `None` for never. Only a moq-transport route
+	/// token's grant ends here by itself; the acceptor holding any other [`Issued`] revokes it.
 	pub expires: Option<kio::clock::Wall>,
 }
 
@@ -150,10 +156,11 @@ pub(crate) const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Whether a token's stream ending with `err` is the peer's verdict on it: a final refusal,
-/// [`Error::Unsupported`], or a clean close after a grant. Anything else, a reset included,
+/// [`StreamError::NotSupported`], or a clean close after a grant. Anything else, a reset included,
 /// left the token undecided.
 fn verdict(phase: &Phase, err: &Error) -> bool {
-	matches!(phase, Phase::Refused { undecided: false, .. } | Phase::Finished) || matches!(err, Error::Unsupported)
+	matches!(phase, Phase::Refused { undecided: false, .. } | Phase::Finished)
+		|| matches!(err, Error::Stream(crate::StreamError::NotSupported))
 }
 
 /// The shared state behind one [`Handle`]: the tokens it presents, and every session
@@ -188,6 +195,8 @@ struct Entry {
 	answered: Option<Result<Answer>>,
 	/// Why the token ended for good: a peer's refusal or revocation, or the handle's end.
 	ended: Option<Error>,
+	/// Whether any session's peer granted it in band, whatever it first answered.
+	inband: bool,
 }
 
 /// One session's side of a handle.
@@ -199,8 +208,6 @@ struct Attached {
 	requests: bool,
 	/// Set once the session ends.
 	closed: Option<Error>,
-	/// The tokens still unanswered when the session ended, whose answer is that end.
-	cut: Vec<u64>,
 	/// The session's GOAWAY: once either side sends one, the session is draining.
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
@@ -211,9 +218,13 @@ struct Attached {
 	union: Option<Grant>,
 	/// The peer replied to some token, so the union is known even when empty.
 	replied: bool,
-	/// The grants the application issued to the peer's AUTH tokens, by stream, in the
-	/// peer's terms. A token on a single request never joins them.
+	/// The grants the application issued to the peer's session tokens, by issue, in the
+	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
+	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
 	issued: BTreeMap<u64, Grant>,
+	/// The newest request-carried token granted, by its place in the order the peer
+	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
+	newest_request: u64,
 	/// The session's scope for the peer: the limit and every issued grant, `None` while the
 	/// limit is.
 	scope: Option<Grant>,
@@ -224,6 +235,19 @@ struct Attached {
 	/// the session [awaits its answer](Link::await_acceptance) or the version
 	/// [has none](Link::silent).
 	acceptance: Acceptance,
+	/// The session credential this side's moq-transport requests carry, if any.
+	carried: Carried,
+}
+
+/// The session credential a moq-transport dialer copies onto each of its requests, so a peer
+/// that reads tokens only from requests admits it.
+#[derive(Default)]
+struct Carried {
+	token: Option<crate::setup::Token>,
+	/// The dial's URL brought it, as a cluster peer's does, so a token change leaves it.
+	pinned: bool,
+	/// Bumped on each change, so the session's live requests renew with the new one.
+	revision: u64,
 }
 
 /// Whether a session's peer accepted the connection credential.
@@ -245,6 +269,9 @@ struct Slot {
 	/// Presented by the session itself at setup, so enforcement waits on it.
 	setup: bool,
 	phase: Phase,
+	/// The peer's latest verdict on this session: `Ok` once granted, or the final refusal,
+	/// revocation, or clean close that ended it. A lost stream or the session's close is none.
+	verdict: Option<Result<()>>,
 }
 
 /// Where one session is with one token. Each `backoff` is the delay before the last retry,
@@ -321,16 +348,17 @@ impl Attached {
 			supported,
 			requests,
 			closed: None,
-			cut: Vec::new(),
 			goaway: None,
 			slots: BTreeMap::new(),
 			opening: VecDeque::new(),
 			union: None,
 			replied: false,
 			issued: BTreeMap::new(),
+			newest_request: 0,
 			scope: None,
 			epoch: 0,
 			acceptance: Acceptance::Accepted,
+			carried: Carried::default(),
 		};
 		attached.rescope(limit);
 		attached
@@ -343,7 +371,7 @@ impl Attached {
 
 	/// Present the handle's token `id` on this session, returning the answer when the
 	/// session settles it at once: `Ok` when only a request can carry it, so nothing will
-	/// answer, and [`Error::Unsupported`] when nothing can.
+	/// answer, and [`StreamError::NotSupported`] when nothing can.
 	///
 	/// A draining session takes no new tokens, so its verdict never ends one its successor
 	/// carries.
@@ -354,7 +382,10 @@ impl Attached {
 		let (phase, answered) = match (self.supported, self.requests) {
 			(true, _) => (Phase::Queued { backoff: None }, None),
 			(false, true) => (Phase::Requests, Some(Ok(()))),
-			(false, false) => (Phase::Ended(Error::Unsupported), Some(Err(Error::Unsupported))),
+			(false, false) => (
+				Phase::Ended(Error::Stream(crate::StreamError::NotSupported)),
+				Some(Err(Error::Stream(crate::StreamError::NotSupported))),
+			),
 		};
 		self.slots.insert(
 			id,
@@ -362,6 +393,7 @@ impl Attached {
 				token: token.clone(),
 				setup: false,
 				phase,
+				verdict: None,
 			},
 		);
 		if self.supported {
@@ -480,6 +512,7 @@ impl State {
 			Ok(answer) => {
 				if let Some(token) = self.tokens.get_mut(&id) {
 					token.answered.get_or_insert(Ok(answer));
+					token.inband |= answer == Answer::Granted;
 				}
 				if answer == Answer::Requests {
 					self.unsupported(id);
@@ -505,7 +538,7 @@ impl State {
 		}
 		if self.closed.is_none() && self.configured(id) {
 			match err {
-				Error::Unsupported => self.unsupported(id),
+				Error::Stream(crate::StreamError::NotSupported) => self.unsupported(id),
 				err => tracing::warn!(%err, "a configured token was refused"),
 			}
 		}
@@ -522,6 +555,7 @@ impl State {
 				value: token.clone(),
 				answered: None,
 				ended: None,
+				inband: false,
 			},
 		);
 		let answers: Vec<_> = self
@@ -804,9 +838,10 @@ impl Handle {
 	/// never grants more than they allow.
 	///
 	/// The session's scope for the peer is this grant and every grant issued to one of its
-	/// AUTH tokens through `server::Handshake::requests`; a session never authorized is bound
-	/// only by its origin handles. A request that carries its own token is decided by that
-	/// token instead, inside the scope or not.
+	/// session tokens through `server::Handshake::requests`: an AUTH token, or a token a
+	/// moq-transport SUBSCRIBE, FETCH, TRACK_STATUS, or SUBSCRIBE_NAMESPACE carried. A session
+	/// never authorized is bound only by its origin handles. A PUBLISH_NAMESPACE or PUBLISH
+	/// carrying a route's token is decided by that token instead, inside the scope or not.
 	///
 	/// A narrower scope ends what falls outside at once, with `Error::Stream(StreamError::Unauthorized)`
 	/// where it has a reader: announcements to the peer retract, its new requests are
@@ -872,9 +907,91 @@ pub(crate) struct Link {
 struct Detach {
 	state: kio::Shared<State>,
 	id: u64,
-	/// Request tokens, indexed only while at least one naming request holds them. Kept out of
+	/// Route tokens, indexed only while at least one naming request holds them. Kept out of
 	/// the handle's state, whose every lock wakes everything waiting on the session's permits.
 	request_tokens: std::sync::Mutex<BTreeMap<Bytes, std::sync::Weak<RequestLifetime>>>,
+	/// The session tokens moq-transport requests carried, held past their requests while their
+	/// verdict or grant stands, since that grant joins the scope.
+	session_tokens: std::sync::Mutex<SessionTokens>,
+}
+
+/// The session tokens a moq-transport peer's requests carried, by value.
+#[derive(Default)]
+struct SessionTokens {
+	issues: BTreeMap<Bytes, SessionToken>,
+	/// How many survived the last prune: pruning again only once the index doubles keeps a
+	/// new token amortized O(1).
+	survivors: usize,
+	/// The token verifying for requests the scope already covered, which went on without it.
+	/// A newer token replaces it, withdrawing it unless a waiting request still names it.
+	background: Option<RequestVerdict>,
+	/// The one background check the acceptor may be working on, charged until it answers or
+	/// lets go, so a peer rotating tokens never queues work at the acceptor.
+	slot: std::sync::Weak<BackgroundSlot>,
+	/// The newest token waiting for [`slot`](Self::slot) to free, with its place in the scope
+	/// taken as it arrived, so a token presented after it still replaces it.
+	waiting: Option<(Bytes, Scoped)>,
+}
+
+/// The [`Hold`] a background check keeps until the acceptor answers or lets go of it, which
+/// starts the token waiting behind it.
+struct BackgroundSlot {
+	handle: Handle,
+	attached: std::sync::Weak<Detach>,
+}
+
+impl Drop for BackgroundSlot {
+	fn drop(&mut self) {
+		let Some(attached) = self.attached.upgrade() else {
+			return;
+		};
+		let link = Link {
+			handle: self.handle.clone(),
+			attached,
+		};
+		let waiting = link.attached.session_tokens.lock().unwrap().waiting.take();
+		if let Some((token, scoped)) = waiting
+			&& let Some(queue) = link.acceptor()
+		{
+			link.background(&queue, token, Some(scoped));
+		}
+	}
+}
+
+/// One session token a moq-transport peer's requests carried.
+struct SessionToken {
+	issue: kio::Shared<Issue>,
+	/// The requests naming it until the acceptor answers, which withdraw it if they all end
+	/// first; once answered, its verdict outlives them.
+	lifetime: std::sync::Weak<RequestLifetime>,
+}
+
+impl SessionToken {
+	/// The verdict a request naming the token shares, or `None` when it must verify again:
+	/// the acceptor finished with it, or every request naming it ended before its answer.
+	///
+	/// A token a newer one replaced is shared as it stands, its grant outside the scope, so a
+	/// request still carrying it, sent before the rotation, never brings it back.
+	fn shared(&self) -> Option<(kio::Shared<Issue>, Option<std::sync::Arc<RequestLifetime>>)> {
+		let issue = self.issue.read();
+		let replaced = issue.scoped.as_ref().is_some_and(Scoped::replaced);
+		if !replaced && (issue.done || issue.peer.is_some()) {
+			return None;
+		}
+		match self.lifetime.upgrade() {
+			Some(lifetime) => Some((self.issue.clone(), Some(lifetime))),
+			None if answered(&issue) => Some((self.issue.clone(), None)),
+			// Its last request is ending, which withdraws it.
+			None => None,
+		}
+	}
+
+	/// Whether the index may forget it: the acceptor finished with it, the peer withdrew it, or
+	/// a newer token replaced it.
+	fn stale(&self) -> bool {
+		let issue = self.issue.read();
+		issue.done || issue.peer.is_some() || issue.scoped.as_ref().is_some_and(Scoped::replaced)
+	}
 }
 
 impl Drop for Detach {
@@ -952,6 +1069,7 @@ impl Link {
 				state: handle.state.clone(),
 				id,
 				request_tokens: Default::default(),
+				session_tokens: Default::default(),
 			}),
 		})
 	}
@@ -1010,7 +1128,7 @@ impl Link {
 			let id = state.next_id;
 			let link = attached(&mut state.links, link);
 			if !link.supported && !link.requests {
-				return Err(Error::Unsupported);
+				return Err(Error::Stream(crate::StreamError::NotSupported));
 			}
 			if let Some(err) = &link.closed {
 				return Err(err.clone());
@@ -1028,6 +1146,8 @@ impl Link {
 				Slot {
 					token,
 					setup: true,
+					// Only requests carry it, so the SETUP that carried it accepted it.
+					verdict: matches!(phase, Phase::Requests).then_some(Ok(())),
 					phase,
 				},
 			);
@@ -1059,7 +1179,48 @@ impl Link {
 		})
 	}
 
-	/// Verify a request token once per session while any naming request remains open.
+	/// Carry `token` on this session's moq-transport requests as its session credential: the
+	/// one its SETUP carried, or a `pinned` one its URL brought, which a token change leaves.
+	/// Only an out-of-band token is carried, the only kind a peer verifies.
+	pub(crate) fn carry(&self, token: Option<crate::setup::Token>, pinned: bool) {
+		let token = token.filter(|token| token.kind == crate::setup::Token::OUT_OF_BAND && !token.value.is_empty());
+		self.with(|link| {
+			if !link.requests {
+				return;
+			}
+			link.carried.token = token;
+			link.carried.pinned = pinned;
+			link.carried.revision += 1;
+		});
+	}
+
+	/// The session credential a request carries, recording its revision in `seen`, or `None`
+	/// on a version where requests carry no token or with no credential to carry.
+	pub(crate) fn carried(&self, seen: &mut u64) -> Option<crate::setup::Token> {
+		self.read(|link, _| {
+			*seen = link.carried.revision;
+			link.carried.token.clone()
+		})
+	}
+
+	/// The session credential once it changed since `seen`, advancing `seen`: `Some` for the
+	/// one live requests renew with, `None` when there is none left to carry.
+	pub(crate) fn poll_carried(&self, seen: &mut u64, waiter: &kio::Waiter) -> Poll<Option<crate::setup::Token>> {
+		let id = self.id();
+		let state = ready_or!(self.state().poll(waiter, |state| {
+			match state.links.get(&id) {
+				Some(link) if link.carried.revision == *seen => Poll::Pending,
+				_ => Poll::Ready(()),
+			}
+		}));
+		let Some(link) = state.links.get(&id) else {
+			return Poll::Pending;
+		};
+		*seen = link.carried.revision;
+		Poll::Ready(link.carried.token.clone())
+	}
+
+	/// Verify a route token once per session while any naming request remains open.
 	pub(crate) fn verify_request(&self, token: crate::setup::Token, hold: Option<Hold>) -> RequestVerdict {
 		let unsupported = || RequestVerdict {
 			issue: None,
@@ -1089,8 +1250,7 @@ impl Link {
 							hold,
 							..Default::default()
 						}),
-						handle: self.clone(),
-						token: token.clone(),
+						route: Some((self.clone(), token.clone())),
 					});
 					tokens.insert(token.clone(), std::sync::Arc::downgrade(&lifetime));
 					(lifetime, true)
@@ -1105,6 +1265,147 @@ impl Link {
 			issue: Some(lifetime.issue.clone()),
 			_lifetime: Some(lifetime),
 			seen: Default::default(),
+		}
+	}
+
+	/// Verify a session token a moq-transport request carried, once per session while its
+	/// verdict or grant stands. Its grant joins the scope like an AUTH token's and, once the
+	/// acceptor answered, outlives the request, so a later request under it, tokenless or not,
+	/// is admitted by the scope, and a newer token renews every request at once. `hold` is the
+	/// request's slot, kept until the acceptor answers; every request naming it ending before
+	/// the acceptor answered withdraws it, as a route token is.
+	pub(crate) fn verify_session(&self, token: crate::setup::Token, hold: Option<Hold>) -> RequestVerdict {
+		let unsupported = || RequestVerdict {
+			issue: None,
+			_lifetime: None,
+			seen: Default::default(),
+		};
+		if token.kind != crate::setup::Token::OUT_OF_BAND || token.value.is_empty() {
+			return unsupported();
+		}
+		let Some(queue) = self.acceptor() else {
+			return unsupported();
+		};
+		let token = Bytes::from(token.value);
+		let (issue, lifetime, fresh) = {
+			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			match tokens.issues.get(&token).and_then(SessionToken::shared) {
+				Some((issue, lifetime)) => (issue, lifetime, false),
+				None => {
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, hold, None);
+					(issue, Some(lifetime), true)
+				}
+			}
+		};
+		if fresh {
+			queue.push(Request::new(token, issue.clone()));
+		}
+		RequestVerdict {
+			issue: Some(issue),
+			_lifetime: lifetime,
+			seen: Default::default(),
+		}
+	}
+
+	/// Index a session token not yet verifying, held by `hold` until the acceptor answers, at
+	/// the place in the scope `scoped` reserved, or else after every token presented so far.
+	fn index_session_token(
+		&self,
+		tokens: &mut SessionTokens,
+		token: &Bytes,
+		hold: Option<Hold>,
+		scoped: Option<Scoped>,
+	) -> (kio::Shared<Issue>, std::sync::Arc<RequestLifetime>) {
+		if tokens.issues.len() >= 2 * tokens.survivors.max(1) {
+			tokens.issues.retain(|_, token| !token.stale());
+			tokens.survivors = tokens.issues.len();
+		}
+		let issue = kio::Shared::new(Issue {
+			hold,
+			scoped: Some(scoped.unwrap_or_else(|| Scoped::new(self, true))),
+			..Default::default()
+		});
+		let lifetime = std::sync::Arc::new(RequestLifetime {
+			issue: issue.clone(),
+			route: None,
+		});
+		let entry = SessionToken {
+			issue: issue.clone(),
+			lifetime: std::sync::Arc::downgrade(&lifetime),
+		};
+		tokens.issues.insert(token.clone(), entry);
+		(issue, lifetime)
+	}
+
+	/// Verify a session token a request carried that goes on without it: one the scope
+	/// already covers, a renewal of a live request, or a discovery request, which the scope
+	/// filters rather than refuses. A grant joins the scope for every request; a refusal ends
+	/// nothing, so a token only ever adds to what tokenless requests get. Nothing verifies
+	/// where tokens decide nothing ([`token_decides`](Self::token_decides)).
+	///
+	/// One check runs at a time, charged until the acceptor answers or lets go of it even once
+	/// withdrawn. A newer token withdraws it and waits behind it, replacing any older one
+	/// waiting, so a peer rotating tokens never queues work at the acceptor.
+	pub(crate) fn verify_background(&self, token: crate::setup::Token) {
+		if !self.token_decides(Direction::Publish)
+			|| token.kind != crate::setup::Token::OUT_OF_BAND
+			|| token.value.is_empty()
+		{
+			return;
+		}
+		let Some(queue) = self.acceptor() else {
+			return;
+		};
+		self.background(&queue, Bytes::from(token.value), None);
+	}
+
+	/// [`verify_background`](Self::verify_background) for `token`, at the place in the scope
+	/// `reserved` holds when it waited for the slot.
+	fn background(&self, queue: &Pending, token: Bytes, reserved: Option<Scoped>) {
+		let (fresh, replaced) = {
+			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			match tokens.issues.get(&token).and_then(SessionToken::shared) {
+				// An answered token (a late request carrying an older one) needs nothing: its
+				// grant outlives its lifetime, and replacing the background would withdraw a
+				// newer one still verifying.
+				Some((issue, _)) if answered(&issue.read()) => return,
+				// Verifying already, for a request or here: it outlives that request.
+				Some((issue, lifetime)) => {
+					let verdict = RequestVerdict {
+						issue: Some(issue),
+						_lifetime: lifetime,
+						seen: Default::default(),
+					};
+					(None, tokens.background.replace(verdict))
+				}
+				// Counted, not upgraded: a temporary owner could be the slot's last, and its drop
+				// takes this lock.
+				None if tokens.slot.strong_count() > 0 => {
+					let scoped = reserved.unwrap_or_else(|| Scoped::new(self, true));
+					tokens.waiting = Some((token, scoped));
+					(None, tokens.background.take())
+				}
+				None => {
+					let slot = std::sync::Arc::new(BackgroundSlot {
+						handle: self.handle.clone(),
+						attached: std::sync::Arc::downgrade(&self.attached),
+					});
+					tokens.slot = std::sync::Arc::downgrade(&slot);
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, Some(slot), reserved);
+					let verdict = RequestVerdict {
+						issue: Some(issue.clone()),
+						_lifetime: Some(lifetime),
+						seen: Default::default(),
+					};
+					(Some(Request::new(token, issue)), tokens.background.replace(verdict))
+				}
+			}
+		};
+		// Outside the index's lock: the last lifetime out locks its issue, and a check it
+		// withdraws before the acceptor took it frees the slot for the one waiting.
+		drop(replaced);
+		if let Some(request) = fresh {
+			queue.push(request);
 		}
 	}
 
@@ -1178,6 +1479,7 @@ impl Link {
 				link.acceptance = Acceptance::Accepted;
 			}
 			slot.phase = Phase::Granted(grant);
+			slot.verdict = Some(Ok(()));
 			link.replied = true;
 			link.recompute();
 			state.answer(id, Ok(Answer::Granted));
@@ -1332,6 +1634,9 @@ impl Link {
 				&& link.closed.is_none()
 				&& slot.phase.live()
 				&& (bound || verdict(&slot.phase, &err));
+			if slot.phase.live() && verdict(&slot.phase, &err) {
+				slot.verdict = Some(Err(err.clone()));
+			}
 			match slot.phase {
 				Phase::Ended(_) => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
@@ -1386,19 +1691,6 @@ impl Link {
 			}
 		}));
 		Poll::Ready(())
-	}
-
-	/// Record the grant an application issued to the peer's AUTH token `id`, or forget it with
-	/// `None`, resizing the scope.
-	fn issue(&self, id: u64, grant: Option<Grant>) {
-		self.with_state(|state, link| {
-			let link = attached(&mut state.links, link);
-			match grant {
-				Some(grant) => link.issued.insert(id, grant),
-				None => link.issued.remove(&id),
-			};
-			link.rescope(state.limit.as_ref());
-		});
 	}
 
 	/// The union once it changed since `epoch` last saw it, advancing `epoch`. It
@@ -1548,12 +1840,6 @@ impl Link {
 			let link = attached(&mut state.links, link);
 			link.closed = Some(err.clone());
 			link.opening.clear();
-			link.cut = link
-				.slots
-				.iter()
-				.filter(|(_, slot)| !slot.phase.answered())
-				.map(|(id, _)| *id)
-				.collect();
 			for slot in link.slots.values_mut() {
 				if !matches!(slot.phase, Phase::Ended(_)) {
 					slot.phase = Phase::Ended(err.clone());
@@ -1576,6 +1862,15 @@ impl Link {
 			lifetime.issue.lock().peer.get_or_insert(err.clone());
 		}
 		drop(lifetimes);
+		let (sessions, background) = {
+			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			tokens.waiting = None;
+			(std::mem::take(&mut tokens.issues), tokens.background.take())
+		};
+		for token in sessions.values() {
+			token.issue.lock().peer.get_or_insert(err.clone());
+		}
+		drop(background);
 		// Refusing the queued tokens takes the lock again, to drop them from the scope.
 		if let Some(queue) = queue {
 			queue.close();
@@ -1662,7 +1957,7 @@ impl Credential {
 	///
 	/// # Errors
 	///
-	/// [`Error::Unsupported`] when neither the session nor its requests can carry a token
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when neither the session nor its requests can carry a token
 	/// (moq-lite without AUTH, or a peer that takes no tokens in band), the peer's refusal as
 	/// [`Error::Session`], or the handle's end.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -1922,26 +2217,107 @@ pub(crate) struct Issue {
 	hold: Option<Hold>,
 	/// The application took the token off the queue.
 	taken: bool,
-	/// An AUTH token's place in the session's scope, which its grant joins. A token that rode
-	/// on a request has none: its grant covers only that request.
-	scoped: Option<(Link, u64)>,
+	/// A session token's place in the session's scope, which its grant joins: an AUTH token's,
+	/// or one a moq-transport request carried. A route token has none: its grant covers only
+	/// the requests naming it.
+	scoped: Option<Scoped>,
+	/// It rode its own AUTH stream, which the driver writes the replies to.
+	stream: bool,
+}
+
+/// A session token's place in its session's scope.
+struct Scoped {
+	state: kio::Shared<State>,
+	link: u64,
+	/// Its place in the order the peer presented the session's tokens.
+	id: u64,
+	/// A moq-transport request carried it, so a newer one granted replaces it.
+	request: bool,
+}
+
+impl Scoped {
+	/// A fresh place in `link`'s scope, after every token the peer presented before it.
+	fn new(link: &Link, request: bool) -> Self {
+		let id = {
+			let mut state = link.state().lock();
+			state.next_issue += 1;
+			state.next_issue
+		};
+		Self {
+			state: link.state().clone(),
+			link: link.id(),
+			id,
+			request,
+		}
+	}
+
+	/// Record the grant the application issued to the token, or forget it with `None`,
+	/// resizing the scope. A session already gone has no scope left to resize.
+	///
+	/// The scope holds one request-carried token's grant: the newest the peer presented that
+	/// the acceptor granted, as its dialer carries one credential at a time. Granting it
+	/// replaces the one before, and one presented before it is replaced as it is granted, so
+	/// a session rotating tokens holds one.
+	fn issue(&self, grant: Option<Grant>) {
+		let mut guard = self.state.lock();
+		let state = &mut *guard;
+		let Some(link) = state.links.get_mut(&self.link) else {
+			return;
+		};
+		match grant {
+			Some(_) if self.request && self.id < link.newest_request => {
+				link.issued.remove(&self.id);
+			}
+			Some(grant) => {
+				if self.request {
+					let replaced = std::mem::replace(&mut link.newest_request, self.id);
+					if replaced != self.id {
+						link.issued.remove(&replaced);
+					}
+				}
+				link.issued.insert(self.id, grant);
+			}
+			None => {
+				link.issued.remove(&self.id);
+			}
+		}
+		link.rescope(state.limit.as_ref());
+	}
+
+	/// Whether a newer request-carried token's grant replaced this one's.
+	fn replaced(&self) -> bool {
+		self.request && (self.state.read().links.get(&self.link)).is_some_and(|link| link.newest_request > self.id)
+	}
+
+	/// Ready once a newer request-carried token's grant replaced this one's.
+	fn poll_replaced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		if !self.request {
+			return Poll::Pending;
+		}
+		let (link, id) = (self.link, self.id);
+		self.state
+			.poll(waiter, |state| match state.links.get(&link) {
+				Some(link) if link.newest_request > id => Poll::Ready(()),
+				_ => Poll::Pending,
+			})
+			.map(drop)
+	}
 }
 
 impl Issue {
-	/// Push a reply, keeping the session's scope in step with the grant an AUTH token holds.
+	/// Push a reply, keeping the session's scope in step with the grant a session token holds.
 	/// Called under the issue's lock, so a withdrawal recorded under it is never undone.
 	fn reply(&mut self, reply: Reply) {
-		if let Some((handle, id)) = &self.scoped {
+		if let Some(scoped) = &self.scoped {
 			match &reply {
-				Reply::Grant(grant) if self.peer.is_none() => handle.issue(*id, Some(grant.clone())),
-				_ => handle.issue(*id, None),
+				Reply::Grant(grant) if self.peer.is_none() => scoped.issue(Some(grant.clone())),
+				_ => scoped.issue(None),
 			}
 		}
 		self.revision += 1;
-		if self.scoped.is_some() {
-			self.queue(reply);
-		} else {
-			self.latest = Some(reply);
+		match self.stream {
+			true => self.queue(reply),
+			false => self.latest = Some(reply),
 		}
 	}
 
@@ -1978,8 +2354,8 @@ impl Issue {
 	/// The application is done with the token: its grant leaves the scope.
 	pub(crate) fn finish(&mut self) {
 		self.done = true;
-		if let Some((handle, id)) = &self.scoped {
-			handle.issue(*id, None);
+		if let Some(scoped) = &self.scoped {
+			scoped.issue(None);
 		}
 	}
 }
@@ -2001,14 +2377,10 @@ pub(crate) struct Serving {
 impl Serving {
 	/// A fresh stream's shared state, settled by the session `handle` if the task drops.
 	pub(crate) fn new(handle: Link) -> Self {
-		let id = {
-			let mut state = handle.state().lock();
-			state.next_issue += 1;
-			state.next_issue
-		};
 		Self {
 			issue: kio::Shared::new(Issue {
-				scoped: Some((handle.clone(), id)),
+				scoped: Some(Scoped::new(&handle, false)),
+				stream: true,
 				..Default::default()
 			}),
 			handle,
@@ -2020,8 +2392,8 @@ impl Serving {
 	pub(crate) fn end(&self, err: Error) {
 		let mut issue = self.issue.lock();
 		issue.peer.get_or_insert(err);
-		if let Some((handle, id)) = &issue.scoped {
-			handle.issue(*id, None);
+		if let Some(scoped) = &issue.scoped {
+			scoped.issue(None);
 		}
 	}
 }
@@ -2040,7 +2412,9 @@ impl Drop for Serving {
 ///
 /// It arrived on its own AUTH stream, or on one of the peer's moq-transport requests. Either
 /// way the grant it earns is enforced by the session: an AUTH token's joins the session's
-/// scope, while one that rode on requests admits only those naming it, which end with it.
+/// scope, and so does one a SUBSCRIBE, FETCH, TRACK_STATUS, or SUBSCRIBE_NAMESPACE carried,
+/// outliving that request. A route's token, on a PUBLISH_NAMESPACE or PUBLISH, admits only the
+/// requests naming it, which end with it.
 ///
 /// Dropping it unanswered refuses the token with [`SessionError::Unauthorized`].
 pub struct Request {
@@ -2066,24 +2440,28 @@ impl Request {
 		&self.token
 	}
 
-	/// Wait for the peer to withdraw this unanswered token, end the request it rode on, or
-	/// close the session.
+	/// Wait for the peer to withdraw this unanswered token, end the route request it rode on,
+	/// or close the session.
 	#[cfg(feature = "async")]
 	pub async fn closed(&self) -> Error {
 		kio::wait(|waiter| poll_closed(self.issue(), waiter)).await
 	}
 
 	/// Grant the token. The grant holds until the returned [`Issued`] is revoked
-	/// or dropped, or the peer withdraws the token or ends its last naming request.
+	/// or dropped, or the peer withdraws the token, ends the last route request naming it,
+	/// replaces it with a newer moq-transport session token, or closes the session.
 	///
-	/// Revoking an AUTH token's grant once `expires` passes is the acceptor's job; a grant
-	/// on a request lapses at `expires` by itself.
+	/// Revoking the grant once `expires` passes is the acceptor's job, for an AUTH token and a
+	/// moq-transport session token alike: moq-net ends only a route token's grant, on
+	/// `PUBLISH_NAMESPACE` or `PUBLISH`, at `expires` by itself.
 	pub fn accept(mut self, grant: Grant) -> Issued {
 		let issue = self.issue.take().expect("answered once");
 		let mut locked = issue.lock();
 		locked.reply(Reply::Grant(grant));
-		locked.hold = None;
+		let hold = locked.hold.take();
 		drop(locked);
+		// Released outside the issue's lock: a background slot freeing starts the next check.
+		drop(hold);
 		Issued { issue }
 	}
 
@@ -2095,7 +2473,8 @@ impl Request {
 	pub fn reject(mut self, code: SessionError, reason: impl Into<String>) {
 		let issue = self.issue.take().expect("answered once");
 		refuse(&issue, code, reason.into());
-		issue.lock().hold = None;
+		let hold = issue.lock().hold.take();
+		drop(hold);
 	}
 }
 
@@ -2103,7 +2482,8 @@ impl Drop for Request {
 	fn drop(&mut self) {
 		if let Some(issue) = self.issue.take() {
 			refuse(&issue, SessionError::Unauthorized, "unanswered".to_string());
-			issue.lock().hold = None;
+			let hold = issue.lock().hold.take();
+			drop(hold);
 		}
 	}
 }
@@ -2116,42 +2496,34 @@ fn refuse(issue: &kio::Shared<Issue>, code: SessionError, reason: String) {
 	}
 }
 
-/// Which kind of moq-transport request a token rode on, and so which part of the [`Grant`]
-/// must cover it.
+/// Which kind of moq-transport request a route token rode on. Either way the grant's
+/// `publish` prefixes must cover it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RequestKind {
-	/// The peer reads a track: a SUBSCRIBE, a FETCH, or a TRACK_STATUS. Covered by the
-	/// grant's `subscribe` prefixes.
-	Subscribe,
-	/// A PUBLISH_NAMESPACE: the peer announces a namespace it will publish under. Its
-	/// `publish` prefixes must cover the whole namespace.
+	/// A PUBLISH_NAMESPACE: the peer announces a namespace it will publish under. An announce
+	/// routes everything beneath its namespace, which a prefix covering the namespace covers
+	/// too.
 	PublishNamespace,
-	/// A SUBSCRIBE_NAMESPACE: the peer discovers only the broadcasts the token allows
-	/// beneath the requested prefix.
-	Discover,
-	/// A PUBLISH: the peer offers a track. Covered by the grant's `publish` prefixes.
+	/// A PUBLISH: the peer offers a track.
 	Publish,
 }
 
 impl RequestKind {
 	/// Whether `grant`, issued to the peer that presented the token, covers this request at
-	/// `path`. A grant names what its holder may do, so a request to read is covered by its
-	/// `subscribe` prefixes and a request to announce by its `publish` prefixes. An announce
-	/// routes everything beneath its namespace, which a prefix covering the namespace covers
-	/// too.
+	/// `path`: a grant names what its holder may do, so its `publish` prefixes.
 	pub(crate) fn covers(self, grant: &Grant, path: &str) -> bool {
 		match self {
-			Self::Subscribe => grant.subscribe.matches(path),
-			Self::Discover => !grant.subscribe.is_empty(),
 			Self::Publish | Self::PublishNamespace => grant.publish.matches(path),
 		}
 	}
 }
 
-/// The verdict on a request-borne token, from [`Link::verify_request`].
+/// The verdict on a request-borne token, from [`Link::verify_request`] or
+/// [`Link::verify_session`].
 ///
-/// Holding it keeps the request's grant alive; dropping it tells the acceptor the request
-/// is over, so the grant lives exactly as long as the request and never outlives it.
+/// For a route token, holding it keeps the request's grant alive; dropping it tells the
+/// acceptor the request is over, so the grant lives exactly as long as the request and never
+/// outlives it. A session token's grant joins the scope instead, and outlives it.
 pub(crate) struct RequestVerdict {
 	issue: Option<kio::Shared<Issue>>,
 	// Each request owns one reference, independent of its reader's progress.
@@ -2159,24 +2531,34 @@ pub(crate) struct RequestVerdict {
 	seen: std::sync::Mutex<u64>,
 }
 
+/// The requests naming one token: the last to end withdraws it. A session token is
+/// withdrawn only while the acceptor has yet to answer, since its grant outlives them.
 struct RequestLifetime {
 	issue: kio::Shared<Issue>,
-	handle: Link,
-	token: Bytes,
+	/// A route token's session and value, whose index entry the last request removes. `None`
+	/// for a session token, whose index never holds its session's link.
+	route: Option<(Link, Bytes)>,
 }
 
 impl Drop for RequestLifetime {
 	fn drop(&mut self) {
-		let mut tokens = self.handle.attached.request_tokens.lock().unwrap();
-		if tokens.get(&self.token).is_some_and(|token| token.strong_count() == 0) {
-			tokens.remove(&self.token);
+		if let Some((handle, token)) = &self.route {
+			let mut tokens = handle.attached.request_tokens.lock().unwrap();
+			if tokens.get(token).is_some_and(|token| token.strong_count() == 0) {
+				tokens.remove(token);
+			}
 		}
-		drop(tokens);
 		let mut issue = self.issue.lock();
-		issue.peer.get_or_insert(Error::Stream(crate::StreamError::Cancel));
-		if !issue.taken {
-			issue.hold = None;
+		if self.route.is_none() && answered(&issue) {
+			return;
 		}
+		issue.peer.get_or_insert(Error::Stream(crate::StreamError::Cancel));
+		let hold = match issue.taken {
+			true => None,
+			false => issue.hold.take(),
+		};
+		drop(issue);
+		drop(hold);
 	}
 }
 
@@ -2212,13 +2594,13 @@ impl RequestVerdict {
 	}
 
 	/// Poll for the acceptor's first answer: the grant it issued, or its refusal, which the
-	/// caller sends the peer. No consumer is [`Error::Unsupported`]; an unanswered (dropped)
+	/// caller sends the peer. No consumer is [`StreamError::NotSupported`]; an unanswered (dropped)
 	/// request is [`SessionError::Unauthorized`]. Whatever the acceptor did since accepting
 	/// is folded in, so a grant already updated, revoked or dropped is never admitted as it
 	/// first stood.
 	pub(crate) fn poll_grant(&self, waiter: &kio::Waiter) -> Poll<std::result::Result<Grant, Refusal>> {
 		let Some(issue) = &self.issue else {
-			return Poll::Ready(Err(Error::Unsupported.into()));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported).into()));
 		};
 		let guard = ready_or!(issue.poll(waiter, |issue| {
 			if issue.latest.is_none() && !issue.done {
@@ -2259,8 +2641,8 @@ impl RequestVerdict {
 	}
 }
 
-/// A request-borne grant, held for the life of the request it authorized (a SUBSCRIBE or a
-/// PUBLISH_NAMESPACE). It carries the acceptor's grant and a deadline armed at the grant's
+/// A route token's grant, held for the life of the request it authorized (a PUBLISH_NAMESPACE
+/// or a PUBLISH). It carries the acceptor's grant and a deadline armed at the grant's
 /// expiry, and ends the request when the deadline lapses or the acceptor revokes or drops the
 /// grant. A REQUEST_UPDATE the acceptor accepts [`renew`](Self::renew)s it with a fresh grant
 /// and expiry; one it refuses is not applied here, and the serve loop ends the request.
@@ -2284,7 +2666,7 @@ struct Held {
 	clock: crate::clock::Deadlines,
 	epoch: u64,
 	/// Why the request ended, once it has. A channel, so every clone waiting on the grant
-	/// wakes when [`RequestGrant::end`] latches it.
+	/// wakes when [`RequestGrant::poll_ended`] latches it.
 	ended: kio::Producer<Option<Refusal>>,
 }
 
@@ -2446,14 +2828,6 @@ impl RequestGrant {
 		Ok(())
 	}
 
-	/// End the grant with `refusal`, waking every clone still watching it, unless it already
-	/// ended. A refused renewal ends the request without the grant ending itself, so the serve
-	/// loop calls this to end anything else serving under the grant, such as a joining FETCH
-	/// that outlives its subscription.
-	pub(crate) fn end(&self, refusal: Refusal) {
-		latch(&self.held().ended, refusal);
-	}
-
 	/// Resolve with the refusal that ends the request: the deadline lapsing
 	/// ([`Error::Expired`]), the acceptor revoking or dropping the grant (its code and
 	/// reason), or an acceptor-side update that no longer covers the request
@@ -2512,14 +2886,15 @@ fn granted(issue: &Issue) -> bool {
 }
 
 /// A grant issued to one of the peer's tokens, which the session enforces. Dropping it
-/// ends the grant: an AUTH token's leaves the scope, and a request's token ends the request.
+/// ends the grant: a session token's leaves the scope, and a route token's ends the
+/// requests naming it.
 pub struct Issued {
 	issue: kio::Shared<Issue>,
 }
 
 impl Issued {
-	/// Replace the grant, such as with a lowered expiry. A request's token whose new grant
-	/// no longer covers the request ends it.
+	/// Replace the grant, such as with a lowered expiry. A route token whose new grant no
+	/// longer covers its request ends it.
 	pub fn update(&self, grant: Grant) {
 		let mut issue = self.issue.lock();
 		if !issue.done {
@@ -2532,8 +2907,9 @@ impl Issued {
 		refuse(&self.issue, code, reason.into());
 	}
 
-	/// Wait for the peer to withdraw the token (`Error::Stream(StreamError::Cancel)`), the request it rode on
-	/// to end (`Error::Stream(StreamError::Cancel)`), or its stream or the session to end.
+	/// Wait for the peer to withdraw the token (`Error::Stream(StreamError::Cancel)`), whether
+	/// by ending the route request it rode on or by a newer moq-transport session token's grant
+	/// replacing it, or for its stream or the session to end.
 	///
 	/// The future holds the issue, not the grant, so dropping the grant still ends it.
 	#[cfg(feature = "async")]
@@ -2549,16 +2925,25 @@ impl Drop for Issued {
 	}
 }
 
-/// Resolve with why the peer ended the token behind `issue`.
+/// Resolve with why the peer ended the token behind `issue`. A newer request-carried token
+/// replacing it withdrew it.
 fn poll_closed(issue: &kio::Shared<Issue>, waiter: &kio::Waiter) -> Poll<Error> {
-	let issue = ready_or!(issue.poll(waiter, |issue| {
-		if issue.peer.is_some() {
-			Poll::Ready(())
-		} else {
-			Poll::Pending
-		}
-	}));
-	Poll::Ready(issue.peer.clone().expect("checked above"))
+	if let Poll::Ready(issue) = issue.poll(waiter, |issue| match issue.peer {
+		Some(_) => Poll::Ready(()),
+		None => Poll::Pending,
+	}) {
+		return Poll::Ready(issue.peer.clone().expect("checked above"));
+	}
+	let issue = issue.read();
+	match issue.scoped.as_ref().map(|scoped| scoped.poll_replaced(waiter)) {
+		Some(Poll::Ready(())) => Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+		_ => Poll::Pending,
+	}
+}
+
+/// Whether the acceptor answered the token: granted, refused, or done with it.
+fn answered(issue: &Issue) -> bool {
+	issue.latest.is_some() || issue.done
 }
 
 /// Which way media flows, from this side's view.
@@ -2583,7 +2968,6 @@ pub(crate) struct Gate {
 	epoch: u64,
 	part: Part,
 	token: Option<RequestGrant>,
-	discovery: bool,
 	/// Whether the scope allowed the path at the last permit.
 	within_limit: bool,
 	admitted: bool,
@@ -2606,8 +2990,6 @@ impl Drop for Waiting {
 enum Part {
 	/// The peer's grant and the scope both.
 	Both,
-	/// The peer's grant alone: a token the peer presented stands in for the scope.
-	Granted,
 	/// The peer's grant, and the scope once the announce that stood in for it closes.
 	Announced(kio::Consumer<()>),
 }
@@ -2622,48 +3004,44 @@ impl Gate {
 			epoch: 0,
 			part: Part::Both,
 			token: None,
-			discovery: false,
 			within_limit,
 			admitted: false,
 			waiting: None,
 		}
 	}
 
-	/// Hold the request to the peer's grant alone, once its own token authorized it.
-	pub(crate) fn name(&mut self) {
-		self.part = Part::Granted;
-	}
-
-	/// Filter a discovery request by the token rather than requiring its whole prefix.
-	pub(crate) fn discovery(mut self) -> Self {
-		self.discovery = true;
-		self
-	}
-
-	/// Admit the verifier's answer under the request's path and role.
-	pub(crate) fn admit(
-		&mut self,
-		clock: &crate::clock::Deadlines,
-		answer: (RequestVerdict, std::result::Result<Grant, Refusal>),
-	) -> std::result::Result<(), Refusal> {
-		let (verdict, answer) = answer;
-		if let Some(token) = &self.token {
-			return token.renew(verdict, answer);
+	/// Present a session token a request for what we publish carried. A request the scope
+	/// already covers goes on at once, as a tokenless one would, while the token verifies in
+	/// the [background](Link::verify_background): `None`. So does one where tokens decide
+	/// nothing, or whose token nothing can verify, to be judged as a tokenless one. Otherwise
+	/// the request waits on the returned verdict, holding `hold`, then [`admit`](Self::admit)s it.
+	pub(crate) fn present(&self, token: crate::setup::Token, hold: Option<Hold>) -> Option<RequestVerdict> {
+		debug_assert!(
+			matches!(self.direction, Direction::Publish),
+			"only a request for what we publish carries a session token"
+		);
+		if !self.token_decides() {
+			return None;
 		}
-		let token = RequestGrant::new(clock, verdict, answer, self.path.clone(), self.kind(), None)?;
-		self.bind(token);
-		Ok(())
+		if self.allows() {
+			self.handle.verify_background(token);
+			return None;
+		}
+		let verdict = self.handle.verify_session(token, hold);
+		verdict.issue.is_some().then_some(verdict)
 	}
 
-	/// The kind of request this gate admits, for its token's grant to cover. A gate on what
-	/// the peer publishes to us verifies only a PUBLISH_NAMESPACE's token; a PUBLISH's goes
-	/// straight to [`Link::verify_request`].
-	fn kind(&self) -> RequestKind {
-		match (self.discovery, self.direction) {
-			(true, _) => RequestKind::Discover,
-			(false, Direction::Publish) => RequestKind::Subscribe,
-			(false, Direction::Subscribe) => RequestKind::PublishNamespace,
+	/// Judge a request that waited on its session token's verdict, from
+	/// [`present`](Self::present): admitted once the scope covers it, a grant having joined it,
+	/// and otherwise refused with the token's refusal, or as a tokenless request would be.
+	pub(crate) fn admit(&mut self, answer: std::result::Result<Grant, Refusal>) -> std::result::Result<(), Refusal> {
+		self.within_limit = self.handle.within_limit(self.direction, self.path.as_str());
+		if self.allows() {
+			return Ok(());
 		}
+		Err(answer
+			.err()
+			.unwrap_or_else(|| Refusal::new(Error::Stream(crate::StreamError::Unauthorized), "not granted")))
 	}
 
 	/// Replace the session's authority with this request's token alone.
@@ -2673,17 +3051,11 @@ impl Gate {
 		self.epoch = 0;
 	}
 
-	/// Hold this request's current token across its serving future, including renewals.
-	pub(crate) fn token_guard(&self) -> Option<RequestGrant> {
-		self.token.clone()
-	}
-
 	/// Start another request under this session gate, without inheriting a request token.
 	pub(crate) fn unnamed(&self) -> Self {
 		let mut gate = Self::new(self.handle.clone(), self.path.clone(), self.direction);
 		gate.part = match &self.part {
 			Part::Both => Part::Both,
-			Part::Granted => Part::Granted,
 			Part::Announced(live) => Part::Announced(live.clone()),
 		};
 		gate
@@ -2721,7 +3093,6 @@ impl Gate {
 					}
 					None => self.within_limit,
 				},
-				Part::Granted => true,
 				Part::Announced(live) => self.within_limit || !live.is_closed(),
 			}
 	}
@@ -2731,14 +3102,25 @@ impl Gate {
 		self.handle.token_decides(self.direction)
 	}
 
-	/// Verify an incoming request's token against the local acceptor, holding `hold` while it
-	/// runs. Once a token bound the gate, another is verified as that grant's renewal, so a
-	/// granted replacement takes over rather than the old grant ending before it is admitted.
+	/// Verify a route token, on what the peer publishes to us, against the local acceptor,
+	/// holding `hold` while it runs. Once one bound the gate, another is verified as that
+	/// grant's renewal, so a granted replacement takes over rather than the old grant ending
+	/// before it is admitted. A session token goes through [`present`](Self::present) instead.
 	pub(crate) fn verify(&self, token: crate::setup::Token, hold: Option<Hold>) -> RequestVerdict {
+		debug_assert!(
+			matches!(self.direction, Direction::Subscribe),
+			"only what the peer publishes to us carries a route token"
+		);
 		match &self.token {
 			Some(grant) => grant.verify_renewal_holding(&self.handle, token, hold),
 			None => self.handle.verify_request(token, hold),
 		}
+	}
+
+	/// Verify a session token in the [background](Link::verify_background), for a request
+	/// that goes on whatever its verdict.
+	pub(crate) fn renew(&self, token: crate::setup::Token) {
+		self.handle.verify_background(token);
 	}
 
 	/// What the session allows in this gate's direction, once it may have changed since `epoch`.
@@ -2829,7 +3211,7 @@ impl Gate {
 			self.within_limit = permit.within_limit(path);
 			let allowed = match self.part {
 				Part::Both => permit.matches(path),
-				Part::Granted | Part::Announced(_) => permit.granted(path),
+				Part::Announced(_) => permit.granted(path),
 			};
 			if !allowed {
 				return Poll::Ready(());
@@ -2895,8 +3277,9 @@ pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 /// each broadcast when it is first announced. A grant that later shrinks withdraws what
 /// it no longer covers without aborting: the union is processed before new
 /// announcements, so a revocation is never mistaken for a new unauthorized
-/// publication. Only the dialing side enforces: a server's publish origin is everything
-/// the peer may read, not what it intends to push.
+/// publication. Only the dialing side enforces, and only from a [`crate::origin::Link::Local`]
+/// handle: a server's publish origin is everything the peer may read, and a cluster
+/// link's is everything its relay holds, not what either intends to push.
 #[derive(Default)]
 pub(crate) struct Enforce {
 	epoch: u64,
@@ -2981,1592 +3364,7 @@ impl Enforce {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[kio::test]
-	async fn a_request_waits_for_an_unanswered_token() {
-		let handle = Link::new(true);
-		let setup = handle.present(Bytes::new(), true).unwrap();
-		handle.grant(setup.presented.id, Grant::default());
-		let token = handle.present(Bytes::from_static(b"new"), false).unwrap();
-		let mut gate = Gate::new(handle.clone(), crate::Path::from_static("room"), Direction::Subscribe);
-		let waiter = kio::Waiter::noop();
-		assert!(
-			gate.poll_ready(&waiter).is_pending(),
-			"request refused before token answered"
-		);
-		handle.grant(token.presented.id, Grant::all());
-		assert!(gate.poll_ready(&waiter).is_ready());
-		assert!(gate.poll_denied(&waiter).is_pending());
-	}
-
-	/// A token waiting out a transient refusal is unanswered, so a publication it might
-	/// cover waits for the retry instead of being judged unauthorized.
-	#[test]
-	fn a_retrying_token_holds_a_publication() {
-		let handle = Link::new(true);
-		let _token = handle.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let id = opened(&handle);
-		handle.refused(id, true);
-		let busy = Error::Session(SessionError::TooManyRequests);
-		assert_eq!(handle.retry(id, &busy), Some(RETRY_INITIAL));
-
-		let mut gate = Gate::new(handle.clone(), crate::Path::from_static("room"), Direction::Publish);
-		let waiter = kio::Waiter::noop();
-		assert!(
-			gate.poll_ready(&waiter).is_pending(),
-			"judged before the retry answered"
-		);
-		handle.reopen(id).unwrap();
-		handle.grant(id, Grant::all());
-		assert!(gate.poll_ready(&waiter).is_ready());
-		assert!(handle.within_grant(Direction::Publish, "room"));
-	}
-
-	/// A route withdrawn while its request waits on a token ends the wait, and the request
-	/// is refused against the union as it stands.
-	#[test]
-	fn a_withdrawn_route_ends_the_wait() {
-		let handle = Link::new(true);
-		let setup = handle.present(Bytes::new(), true).unwrap();
-		handle.grant(setup.presented.id, Grant::default());
-		let _unanswered = handle.present(Bytes::from_static(b"new"), false).unwrap();
-		let route = kio::Producer::<()>::default();
-		let mut gate = Gate::announced(
-			handle,
-			crate::Path::from_static("room"),
-			Direction::Subscribe,
-			route.consume(),
-		);
-		let waiter = kio::Waiter::noop();
-		assert!(gate.poll_ready(&waiter).is_pending(), "waits while the route stands");
-		drop(route);
-		assert!(gate.poll_ready(&waiter).is_ready(), "a withdrawn route kept the wait");
-		assert!(gate.poll_denied(&waiter).is_ready());
-	}
-
-	#[test]
-	fn an_empty_token_never_holds_a_request() {
-		let handle = Link::new(true);
-		let _setup = handle.present(Bytes::new(), true).unwrap();
-		let mut gate = Gate::new(handle, crate::Path::from_static("room"), Direction::Subscribe);
-		assert!(gate.poll_ready(&kio::Waiter::noop()).is_ready());
-	}
-
-	#[test]
-	fn a_covered_request_never_waits_for_an_unanswered_token() {
-		let handle = Link::new(true);
-		let first = handle.present(Bytes::from_static(b"first"), false).unwrap();
-		handle.grant(first.presented.id, Grant::all());
-		let _unanswered = handle.present(Bytes::from_static(b"renewal"), false).unwrap();
-		let mut gate = Gate::new(handle, crate::Path::from_static("room"), Direction::Subscribe);
-		assert!(gate.poll_ready(&kio::Waiter::noop()).is_ready());
-	}
-
-	#[test]
-	fn an_auth_ok_is_queued_after_its_scope_widens() {
-		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::default());
-		let serving = Serving::new(handle.clone());
-		let request = Request::new(Bytes::from_static(b"token"), serving.issue.clone());
-		let _issued = request.accept(Grant::all());
-		let issue = serving.issue.read();
-		assert!(matches!(issue.outbox.front(), Some(Reply::Grant(_))));
-		assert!(handle.within_limit(Direction::Subscribe, "room"));
-	}
-
-	/// A grant the driver refuses to send, as one too large to encode, leaves the scope with
-	/// the AUTH_ERROR that replaces it.
-	#[test]
-	fn a_refused_grant_leaves_the_scope() {
-		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::default());
-		let serving = Serving::new(handle.clone());
-		let request = Request::new(Bytes::from_static(b"token"), serving.issue.clone());
-		let issued = request.accept(grant(&["room"], &[]));
-		assert!(handle.allows(Direction::Subscribe, "room"));
-		serving.issue.lock().refused();
-		assert!(
-			!handle.allows(Direction::Subscribe, "room"),
-			"the refused grant still admits"
-		);
-		issued.update(grant(&["room"], &[]));
-		assert!(
-			!handle.allows(Direction::Subscribe, "room"),
-			"an update revived the refused grant"
-		);
-	}
-
-	/// Grants issued while the peer withholds the stream's credit replace the one still
-	/// queued, and a revocation replaces it too.
-	#[test]
-	fn a_blocked_stream_queues_one_grant() {
-		let handle = Link::new(true);
-		let serving = Serving::new(handle.clone());
-		let request = Request::new(Bytes::from_static(b"token"), serving.issue.clone());
-		let issued = request.accept(grant(&["0"], &[]));
-		for i in 1..100 {
-			issued.update(grant(&[&i.to_string()], &[]));
-		}
-		{
-			let issue = serving.issue.read();
-			assert_eq!(issue.outbox.len(), 1, "grants piled up");
-			assert!(matches!(issue.outbox.front(), Some(Reply::Grant(grant)) if grant.publish == prefixes(&["99"])));
-		}
-		issued.revoke(SessionError::Unauthorized, "revoked");
-		let issue = serving.issue.read();
-		assert!(matches!(
-			issue.outbox.iter().collect::<Vec<_>>()[..],
-			[Reply::Refuse { .. }]
-		));
-	}
-
-	/// Handing the queue to a new acceptor refuses the tokens still queued without holding
-	/// the handle's lock, which refusing an AUTH token takes.
-	#[test]
-	fn a_new_acceptor_refuses_the_queue_without_deadlock() {
-		let handle = Link::new(true);
-		let _requests = handle.handle().requests();
-		let serving = Serving::new(handle.clone());
-		handle
-			.acceptor()
-			.unwrap()
-			.push(Request::new(Bytes::from_static(b"token"), serving.issue.clone()));
-		let _next = handle.handle().requests();
-		assert!(matches!(
-			serving.issue.read().outbox.front(),
-			Some(Reply::Refuse { .. })
-		));
-	}
-
-	/// A queued request token keeps its request's slot, so the peer's request credit bounds
-	/// how many wait; answering it gives the slot back.
-	#[test]
-	fn a_queued_request_token_holds_its_slot() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let slot: Hold = std::sync::Arc::new(());
-		let token = crate::setup::Token {
-			kind: crate::setup::Token::OUT_OF_BAND,
-			value: b"jwt".to_vec(),
-		};
-		let _verdict = handle.verify_request(token, Some(slot.clone()));
-		assert_eq!(
-			std::sync::Arc::strong_count(&slot),
-			2,
-			"queued, the token holds the slot"
-		);
-		let Poll::Ready(Some(request)) = requests.poll_next(&kio::Waiter::noop()) else {
-			panic!("request token missing")
-		};
-		assert_eq!(
-			std::sync::Arc::strong_count(&slot),
-			2,
-			"taken, the token still holds the slot"
-		);
-		let _issued = request.accept(Grant::all());
-		assert_eq!(std::sync::Arc::strong_count(&slot), 1, "answered, the slot is released");
-	}
-
-	/// Withdrawn tokens leave the queue as it grows, so a peer that keeps presenting and
-	/// withdrawing cannot grow it past what its credit holds open.
-	#[test]
-	fn withdrawn_tokens_leave_the_queue() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let queue = handle.acceptor().unwrap();
-		queue.push(Request::new(Bytes::from_static(b"live"), Default::default()));
-		let withdrawn = kio::Shared::<Issue>::default();
-		withdrawn.lock().peer = Some(Error::Stream(crate::StreamError::Cancel));
-		for _ in 0..1000 {
-			queue.push(Request::new(Bytes::from_static(b"withdrawn"), withdrawn.clone()));
-			assert!(queue.state.read().requests.len() <= 3, "withdrawn tokens piled up");
-		}
-		let Poll::Ready(Some(request)) = requests.poll_next(&kio::Waiter::noop()) else {
-			panic!("live request missing")
-		};
-		assert_eq!(request.token().as_ref(), b"live");
-		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending());
-	}
-
-	fn prefixes(texts: &[&str]) -> Prefixes {
-		texts
-			.iter()
-			.map(|text| crate::Prefix::try_from(*text).unwrap())
-			.collect()
-	}
-
-	fn grant(publish: &[&str], subscribe: &[&str]) -> Grant {
-		Grant {
-			publish: prefixes(publish),
-			subscribe: prefixes(subscribe),
-			expires: None,
-		}
-	}
-
-	/// What the peer granted confines the prefixes asked of it, whatever the limit is.
-	#[cfg(feature = "async")]
-	#[test]
-	fn the_granted_regions_follow_the_grant_alone() {
-		let permit = |granted: Option<&[&str]>, limit: Option<&[&str]>| Permit {
-			granted: granted.map(prefixes),
-			limit: limit.map(prefixes),
-		};
-		let path = crate::Path::from_static;
-		assert_eq!(permit(None, None).granted_regions(), None);
-		assert_eq!(permit(None, Some(&["a/b"])).granted_regions(), None);
-		assert_eq!(
-			permit(Some(&[""]), Some(&["a"])).granted_regions(),
-			None,
-			"a root grant"
-		);
-		assert_eq!(permit(Some(&["a"]), None).granted_regions(), Some(vec![path("a")]));
-		assert_eq!(
-			permit(Some(&["a", "b"]), Some(&["c"])).granted_regions(),
-			Some(vec![path("a"), path("b")])
-		);
-	}
-
-	/// What a publisher shows its peer lies within the regions of the grant and the limit
-	/// together, the deeper of any two nested.
-	#[cfg(feature = "async")]
-	#[test]
-	fn the_regions_follow_the_grant_and_the_limit() {
-		let permit = |granted: Option<&[&str]>, limit: Option<&[&str]>| Permit {
-			granted: granted.map(prefixes),
-			limit: limit.map(prefixes),
-		};
-		let path = crate::Path::from_static;
-		assert_eq!(permit(None, None).regions(), None);
-		assert_eq!(permit(None, Some(&["a/b"])).regions(), Some(vec![path("a/b")]));
-		assert_eq!(permit(Some(&[""]), Some(&["a"])).regions(), Some(vec![path("a")]));
-		assert_eq!(
-			permit(Some(&["a", "c/d"]), Some(&["a/b", "c", "e"])).regions(),
-			Some(vec![path("a/b"), path("c/d")])
-		);
-		assert_eq!(permit(Some(&[""]), Some(&[""])).regions(), None, "neither confines");
-		assert_eq!(
-			permit(Some(&["a"]), Some(&["b"])).regions(),
-			Some(vec![]),
-			"nothing in both"
-		);
-	}
-
-	/// A permit allows within a scope what the scope, the grant, and the limit all allow:
-	/// the deepest of any nested prefixes.
-	#[test]
-	fn a_permit_allows_what_all_three_allow() {
-		let permit = |granted: Option<&[&str]>, limit: Option<&[&str]>| Permit {
-			granted: granted.map(prefixes),
-			limit: limit.map(prefixes),
-		};
-		let within = |permit: Permit, scope: &[&str]| permit.within(prefixes(scope));
-		assert_eq!(within(permit(Some(&["a/b"]), None), &[""]), prefixes(&["a/b"]));
-		assert_eq!(within(permit(None, Some(&["a"])), &["a/b", "c"]), prefixes(&["a/b"]));
-		assert_eq!(
-			within(permit(Some(&["a"]), Some(&["a/b/c"])), &["a/b"]),
-			prefixes(&["a/b/c"])
-		);
-		assert!(within(permit(Some(&["a/x"]), Some(&["a/y"])), &["a"]).is_empty());
-		assert_eq!(within(permit(None, None), &["a"]), prefixes(&["a"]));
-	}
-
-	/// A limit replaces the last one, narrower or wider, and applies to a version
-	/// without AUTH too.
-	#[test]
-	fn a_limit_replaces_the_last() {
-		let handle = Link::new(false);
-		assert!(handle.allows(Direction::Publish, "room/alice/audio"));
-
-		handle.handle().authorize(&grant(&["room/bob"], &["room/alice"]));
-		// What we send is what the peer may subscribe to, and the other way around.
-		assert!(handle.allows(Direction::Publish, "room/alice/audio"));
-		assert!(!handle.allows(Direction::Publish, "room/bob/cam"));
-		assert!(handle.allows(Direction::Subscribe, "room/bob/cam"));
-		assert!(!handle.allows(Direction::Subscribe, "room/alice/audio"));
-
-		handle.handle().authorize(&grant(&[""], &["room/alice/video"]));
-		assert!(!handle.allows(Direction::Publish, "room/alice/audio"));
-		assert!(handle.allows(Direction::Publish, "room/alice/video"));
-		assert!(handle.allows(Direction::Subscribe, "other"));
-
-		handle.handle().authorize(&Grant::all());
-		assert!(handle.allows(Direction::Publish, "room/alice/audio"));
-		assert!(handle.allows(Direction::Subscribe, "other"));
-	}
-
-	/// A session admits the whole tree while no scope bounds the peer, or one covers
-	/// every path in both directions, and not once either leaves a path out.
-	#[test]
-	fn a_scope_admits_whole_only_when_it_leaves_nothing_out() {
-		let handle = Link::new(false);
-		assert!(handle.admits_whole());
-
-		handle.handle().authorize(&grant(&["tenant-a"], &["tenant-a"]));
-		assert!(!handle.admits_whole());
-		handle.handle().authorize(&grant(&[""], &["tenant-a"]));
-		assert!(!handle.admits_whole());
-		handle.handle().authorize(&grant(&["tenant-a"], &[""]));
-		assert!(!handle.admits_whole());
-		handle.handle().authorize(&Grant::default());
-		assert!(!handle.admits_whole());
-
-		handle.handle().authorize(&grant(&[""], &[""]));
-		assert!(handle.admits_whole());
-	}
-
-	/// Our own grant does not decide what the peer may offer us, only the limit does.
-	#[test]
-	fn the_limit_alone_decides_what_the_peer_offers() {
-		let handle = Link::new(true);
-		let token = handle.present(Bytes::new(), true).unwrap();
-		handle.grant(0, grant(&[], &[]));
-		assert!(!handle.allows(Direction::Subscribe, "room/bob/cam"));
-		assert!(handle.within_limit(Direction::Subscribe, "room/bob/cam"));
-
-		handle.handle().authorize(&grant(&["room/alice"], &[]));
-		assert!(!handle.within_limit(Direction::Subscribe, "room/bob/cam"));
-		assert!(handle.within_limit(Direction::Subscribe, "room/alice/cam"));
-		drop(token);
-	}
-
-	/// The default acceptor answers with its base grant, then with each grant a new
-	/// limit changes, narrower or wider, and stays quiet on a change that leaves it alone.
-	#[test]
-	fn the_default_grant_follows_the_limit() {
-		let handle = Link::new(true);
-		let mut default = DefaultGrant::new(handle.clone(), grant(&["room"], &["room"]));
-		let waiter = kio::Waiter::noop();
-
-		assert_eq!(default.poll(&waiter), Poll::Ready(grant(&["room"], &["room"])));
-		assert!(default.poll(&waiter).is_pending());
-
-		handle.handle().authorize(&grant(&["room"], &["room/alice"]));
-		assert_eq!(default.poll(&waiter), Poll::Ready(grant(&["room"], &["room/alice"])));
-
-		// Wider again, but never past what the origin handles allow.
-		handle.handle().authorize(&Grant::all());
-		assert_eq!(default.poll(&waiter), Poll::Ready(grant(&["room"], &["room"])));
-
-		// A limit that leaves the grant as it is: nothing to tell the peer.
-		handle.handle().authorize(&grant(&[""], &[""]));
-		assert!(default.poll(&waiter).is_pending());
-	}
-
-	/// On moq-transport without AUTH an auth needs no answer: it is kept for the requests
-	/// that name it, with a grant that stays unknown. moq-lite without AUTH has nothing that
-	/// could carry it.
-	#[test]
-	fn a_request_carries_an_auth_without_the_auth_stream() {
-		let ietf = Link::ietf();
-		let auth = ietf.present(Bytes::from_static(b"jwt"), false).unwrap();
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Requests))
-		));
-		assert_eq!(auth.grant().peek(), None);
-		assert_eq!(ietf.token(&auth).as_deref(), Some(b"jwt".as_slice()));
-		assert!(
-			ietf.read(|link, _| link.opening.is_empty()),
-			"nothing to open a stream for"
-		);
-
-		let lite = Link::new(false);
-		let auth = lite.present(Bytes::from_static(b"jwt"), false).unwrap();
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Unsupported))
-		));
-	}
-
-	/// Only the handle that issued an auth carries it: a route naming another session's
-	/// auth goes out under this session's scope.
-	#[test]
-	fn another_handle_does_not_carry_an_auth() {
-		let issuer = Link::ietf();
-		let auth = issuer.present(Bytes::from_static(b"jwt"), false).unwrap();
-		assert_eq!(Link::ietf().token(&auth), None);
-	}
-
-	/// Every clone names one credential, which stays presented until the last drops.
-	#[test]
-	fn the_last_clone_withdraws_the_auth() {
-		let handle = Link::new(true);
-		let auth = handle.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let Poll::Ready(Some((id, _))) = handle.poll_opening(&kio::Waiter::noop()) else {
-			panic!("nothing to open");
-		};
-		let clone = auth.clone();
-		assert_eq!(clone, auth, "a clone is the same auth");
-		assert_ne!(
-			handle.present(Bytes::from_static(b"jwt"), false).unwrap(),
-			auth,
-			"the same bytes presented again are another auth"
-		);
-
-		drop(auth);
-		assert!(
-			handle.poll_withdrawn(id, &kio::Waiter::noop()).is_pending(),
-			"withdrawn while a clone lives"
-		);
-		drop(clone);
-		assert!(handle.poll_withdrawn(id, &kio::Waiter::noop()).is_ready());
-	}
-
-	/// An AUTH_OK racing the withdrawal of its token reaches a stream that is closing: it
-	/// never widens what the session may do.
-	#[test]
-	fn a_withdrawn_token_takes_no_grant() {
-		let handle = Link::new(true);
-		let setup = handle.present(Bytes::new(), true).unwrap();
-		handle.grant(setup.presented.id, Grant::default());
-		let auth = handle.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let id = opened(&handle);
-		drop(auth);
-		assert!(handle.poll_withdrawn(id, &kio::Waiter::noop()).is_ready());
-		handle.granted(id, Grant::all());
-		assert!(!handle.within_grant(Direction::Publish, "room"));
-	}
-
-	fn opened(link: &Link) -> u64 {
-		match link.poll_opening(&kio::Waiter::noop()) {
-			Poll::Ready(Some((id, _))) => id,
-			_ => panic!("nothing to open"),
-		}
-	}
-
-	/// Only the peer's verdict ends a handle's token for good: a session ending leaves it for
-	/// the next session, which presents it again, and one active session at a time.
-	#[test]
-	fn only_a_verdict_ends_a_shared_token() {
-		let handle = Handle::new();
-		let first = Link::attach(&handle, true, false).unwrap();
-		assert!(matches!(Link::attach(&handle, true, false), Err(Error::Duplicate)));
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		let id = opened(&first);
-		first.grant(id, Grant::all());
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Granted))
-		));
-		assert_eq!(auth.grant().peek(), Some(Grant::all()));
-
-		first.close(Error::Stream(crate::StreamError::Cancel));
-		assert_eq!(auth.grant().peek(), None, "no session is live");
-		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-
-		let second = Link::attach(&handle, true, false).unwrap();
-		assert_eq!(opened(&second), id, "the next session presents it again");
-		second.refused(id, false);
-		let refused = Error::Session(SessionError::Unauthorized);
-		assert_eq!(second.retry(id, &refused), None);
-		second.ended(id, refused);
-		assert!(matches!(
-			Selector::Token(id).ended(&handle.state.read()),
-			Some(Error::Session(SessionError::Unauthorized))
-		));
-
-		second.close(Error::Stream(crate::StreamError::Cancel));
-		let third = Link::attach(&handle, true, false).unwrap();
-		assert!(
-			third.poll_opening(&kio::Waiter::noop()).is_pending(),
-			"a refused token stays ended"
-		);
-	}
-
-	/// The answer records how the peer accepted a token, so a grant whose session drops before
-	/// the caller reads it is still told apart from a token only requests carry.
-	#[test]
-	fn the_answer_outlives_its_session() {
-		let handle = Handle::new();
-		let session = Link::attach(&handle, true, false).unwrap();
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		session.grant(opened(&session), Grant::all());
-		session.close(Error::Stream(crate::StreamError::Cancel));
-		assert_eq!(auth.grant().peek(), None);
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Granted))
-		));
-
-		let handle = Handle::new();
-		let _session = Link::attach(&handle, false, true).unwrap();
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Requests))
-		));
-	}
-
-	/// A session's own handle has no successor: a token added after its GOAWAY fails at once,
-	/// and one whose stream ends without a verdict ends for good.
-	#[test]
-	fn a_sessions_own_handle_ends_its_tokens() {
-		let link = Link::new(true);
-		let auth = link.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let id = opened(&link);
-		let lost = Error::Stream(crate::StreamError::Internal);
-		assert_eq!(link.retry(id, &lost), None, "the application hears of a lost token");
-		link.ended(id, lost);
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Stream(_)))
-		));
-
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		link.drain_with(std::sync::Arc::new(goaway));
-		assert!(matches!(
-			link.present(Bytes::from_static(b"late"), false),
-			Err(Error::GoingAway)
-		));
-	}
-
-	/// A token added while a session without AUTH drains rides only its successor, so the
-	/// draining session cannot end it as unsupported.
-	#[test]
-	fn a_draining_session_takes_no_new_token() {
-		let handle = Handle::new();
-		let draining = Link::attach(&handle, false, false).unwrap();
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		draining.drain_with(std::sync::Arc::new(goaway));
-		let successor = Link::attach(&handle, true, false).unwrap();
-
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		assert!(Selector::Token(auth.id()).ended(&handle.state.read()).is_none());
-		let id = opened(&successor);
-		successor.grant(id, Grant::all());
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Granted))
-		));
-	}
-
-	/// A draining session's late refusal ends the token there alone while its successor
-	/// presents it, so a stale verdict never withdraws a live grant.
-	#[test]
-	fn a_draining_refusal_leaves_the_successors_grant() {
-		let handle = Handle::new();
-		let draining = Link::attach(&handle, true, false).unwrap();
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		let id = opened(&draining);
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		draining.drain_with(std::sync::Arc::new(goaway));
-
-		let successor = Link::attach(&handle, true, false).unwrap();
-		assert_eq!(opened(&successor), id);
-		successor.grant(id, Grant::all());
-		draining.refused(id, false);
-		draining.ended(id, Error::Session(SessionError::Unauthorized));
-		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-		assert_eq!(auth.grant().peek(), Some(Grant::all()));
-	}
-
-	/// A draining session's late refusal leaves a token its successor is still deciding,
-	/// including one the successor granted and then transiently refused.
-	#[test]
-	fn a_draining_refusal_defers_to_the_successors_retry() {
-		let handle = Handle::new();
-		let draining = Link::attach(&handle, true, false).unwrap();
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		let id = opened(&draining);
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		draining.drain_with(std::sync::Arc::new(goaway));
-
-		let successor = Link::attach(&handle, true, false).unwrap();
-		assert_eq!(opened(&successor), id);
-		successor.grant(id, Grant::all());
-		successor.refused(id, true);
-		let busy = Error::Session(SessionError::TooManyRequests);
-		assert_eq!(successor.retry(id, &busy), Some(RETRY_INITIAL));
-
-		draining.refused(id, false);
-		draining.ended(id, Error::Session(SessionError::Unauthorized));
-		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-
-		assert_eq!(successor.reopen(id).unwrap().as_ref(), b"jwt");
-		successor.grant(id, Grant::all());
-		assert_eq!(auth.grant().peek(), Some(Grant::all()));
-	}
-
-	/// A retry that wakes after this side sent a GOAWAY opens nothing: a successor presents
-	/// it, and on a session's own handle the token ends as going away, not as a clean close.
-	#[test]
-	fn a_draining_session_presents_no_retry() {
-		let link = Link::new(true);
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		let goaway = std::sync::Arc::new(goaway);
-		link.drain_with(goaway.clone());
-		let auth = link.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let id = opened(&link);
-		link.refused(id, true);
-		let busy = Error::Session(SessionError::TooManyRequests);
-		assert_eq!(link.retry(id, &busy), Some(RETRY_INITIAL));
-
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		assert!(!link.active());
-		let err = link.reopen(id).unwrap_err();
-		assert!(matches!(err, Error::GoingAway), "{err:?}");
-		link.ended(id, err);
-		assert!(matches!(
-			Selector::Token(auth.id()).ended(&link.state().read()),
-			Some(Error::GoingAway)
-		));
-	}
-
-	/// A shared handle's token whose stream is lost without a verdict is presented again on the
-	/// same session, doubling its backoff until a grant resets it. A request keeps carrying it
-	/// meanwhile, and a request it might cover waits for the retry's answer.
-	#[test]
-	fn a_lost_stream_is_presented_again() {
-		let handle = Handle::new();
-		let link = Link::attach(&handle, true, true).unwrap();
-		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		let id = opened(&link);
-		let lost = Error::Stream(crate::StreamError::Internal);
-
-		link.grant(id, Grant::all());
-		assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL));
-		assert_eq!(auth.grant().peek(), None, "the lost stream's grant is gone");
-		assert_eq!(link.token(&auth).as_deref(), Some(&b"jwt"[..]));
-		let mut gate = Gate::new(link.clone(), crate::Path::from_static("room"), Direction::Publish);
-		assert!(gate.poll_ready(&kio::Waiter::noop()).is_pending());
-
-		assert_eq!(link.reopen(id).unwrap().as_ref(), b"jwt");
-		assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL * 2));
-		link.reopen(id).unwrap();
-		link.grant(id, Grant::all());
-		assert!(gate.poll_ready(&kio::Waiter::noop()).is_ready());
-		assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL), "a grant resets the backoff");
-		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-
-		// The peer resetting the stream with CANCELLED after a grant is a lost stream too.
-		let cancelled = Error::Stream(crate::StreamError::Cancel);
-		link.reopen(id).unwrap();
-		link.grant(id, Grant::all());
-		assert_eq!(link.retry(id, &cancelled), Some(RETRY_INITIAL));
-
-		// A clean close after a grant is the peer's verdict, not a lost stream.
-		link.reopen(id).unwrap();
-		link.grant(id, Grant::all());
-		link.finished(id);
-		assert_eq!(link.retry(id, &cancelled), None);
-		link.ended(id, Error::Stream(crate::StreamError::Cancel));
-		assert!(matches!(
-			Selector::Token(id).ended(&handle.state.read()),
-			Some(Error::Stream(crate::StreamError::Cancel))
-		));
-	}
-
-	/// A draining session presents nothing again, and a transient refusal there is no verdict:
-	/// the token waits for the successor.
-	#[test]
-	fn a_draining_session_leaves_an_undecided_token() {
-		let handle = Handle::new();
-		let draining = Link::attach(&handle, true, false).unwrap();
-		let _auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-		let id = opened(&draining);
-		let (goaway, _protocol) = crate::goaway::Handle::new(false);
-		goaway.send(crate::goaway::Goaway::new()).unwrap();
-		draining.drain_with(std::sync::Arc::new(goaway));
-
-		let busy = Error::Session(SessionError::TooManyRequests);
-		draining.refused(id, true);
-		assert_eq!(draining.retry(id, &busy), None);
-		draining.ended(id, busy);
-		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-
-		let successor = Link::attach(&handle, true, false).unwrap();
-		assert_eq!(opened(&successor), id, "the successor presents it");
-	}
-
-	/// A refusal that may pass is presented again after a doubling backoff, and settles nothing.
-	#[test]
-	fn a_transient_refusal_backs_off() {
-		let link = Link::new(true);
-		let auth = link.present(Bytes::from_static(b"jwt"), false).unwrap();
-		let id = opened(&link);
-		let busy = Error::Session(SessionError::TooManyRequests);
-
-		link.refused(id, true);
-		assert_eq!(link.retry(id, &busy), Some(RETRY_INITIAL));
-		assert!(auth.poll_answer(&kio::Waiter::noop()).is_pending());
-		assert_eq!(link.reopen(id).unwrap().as_ref(), b"jwt");
-		link.refused(id, true);
-		assert_eq!(link.retry(id, &busy), Some(RETRY_INITIAL * 2));
-		assert_eq!(link.retry(id, &busy), None, "only a refusal retries");
-
-		link.reopen(id).unwrap();
-		link.grant(id, Grant::all());
-		assert!(matches!(
-			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Ok(Answer::Granted))
-		));
-	}
-}
+mod tests;
 
 #[cfg(all(test, feature = "async"))]
-mod request_token_tests {
-	use super::*;
-	use futures::FutureExt;
-
-	fn token(value: &[u8], kind: u64) -> crate::setup::Token {
-		crate::setup::Token {
-			kind,
-			value: value.to_vec(),
-		}
-	}
-
-	fn subscribe_path() -> crate::Path {
-		crate::Path::from_static("room/alice")
-	}
-
-	/// A request token reaches the app's acceptor like any other token, and the grant the
-	/// app answers is what the verdict resolves to.
-	#[kio::test]
-	async fn a_request_token_reaches_the_acceptor() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-
-		let request = requests.next().await.expect("a request");
-		assert_eq!(request.token().as_ref(), b"jwt");
-		let _issued = request.accept(Grant::all());
-
-		let grant = verdict.grant().await.expect("granted");
-		assert!(grant.publish.matches("room/alice"));
-	}
-
-	#[kio::test]
-	async fn naming_requests_share_verification_and_withdraw_together() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let first = handle.verify_request(token(b"shared", 0), None);
-		let second = handle.verify_request(token(b"shared", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending());
-		first.grant().await.unwrap();
-		second.grant().await.unwrap();
-		drop(first);
-		assert!(issued.closed().now_or_never().is_none());
-		drop(second);
-		assert!(matches!(
-			issued.closed().await,
-			Error::Stream(crate::StreamError::Cancel)
-		));
-		let later = handle.verify_request(token(b"shared", 0), None);
-		let _issued = requests.next().await.unwrap().accept(Grant::default());
-		assert_eq!(later.grant().await.unwrap(), Grant::default());
-	}
-
-	/// A request naming a token whose grant the acceptor already dropped verifies it again,
-	/// rather than sharing the finished verdict with a naming request still on its way out.
-	#[kio::test]
-	async fn a_token_the_acceptor_dropped_verifies_again() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let first = handle.verify_request(token(b"shared", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		first.grant().await.unwrap();
-		drop(issued);
-		let later = handle.verify_request(token(b"shared", 0), None);
-		let _issued = requests.next().await.unwrap().accept(Grant::default());
-		assert_eq!(later.grant().await.unwrap(), Grant::default());
-		drop(first);
-		let again = handle.verify_request(token(b"shared", 0), None);
-		assert!(
-			requests.poll_next(&kio::Waiter::noop()).is_pending(),
-			"the live verdict is shared"
-		);
-		assert_eq!(again.grant().await.unwrap(), Grant::default());
-	}
-
-	#[kio::test]
-	async fn every_naming_request_observes_updates_revocation_and_expiry() {
-		for revoke in [false, true] {
-			let runtime = crate::clock::sim();
-			let handle = Link::new(true);
-			let mut requests = handle.handle().requests();
-			let first = handle.verify_request(token(b"shared", 0), None);
-			let second = handle.verify_request(token(b"shared", 0), None);
-			let issued = requests.next().await.unwrap().accept(grant_in(60));
-			let mut grants = Vec::new();
-			for verdict in [first, second] {
-				let answer = verdict.grant().await;
-				grants.push(
-					RequestGrant::new(
-						&runtime,
-						verdict,
-						answer,
-						subscribe_path(),
-						RequestKind::Subscribe,
-						None,
-					)
-					.unwrap(),
-				);
-			}
-			issued.update(grant_in(30));
-			for grant in &grants {
-				assert!(grant.poll_ended(&kio::Waiter::noop()).is_pending());
-				assert_eq!(grant.grant(), grant_in(30));
-			}
-			if revoke {
-				issued.revoke(SessionError::Unauthorized, "revoked");
-			} else {
-				kio::clock::sleep(Duration::from_secs(30)).await;
-			}
-			for grant in grants {
-				let Poll::Ready(refusal) = grant.poll_ended(&kio::Waiter::noop()) else {
-					panic!("token stayed live");
-				};
-				if revoke {
-					assert_eq!(refusal.reason, "revoked");
-				} else {
-					assert!(matches!(refusal.error, Error::Expired));
-				}
-			}
-		}
-	}
-
-	#[kio::test]
-	async fn discovery_uses_its_token_alone() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::all());
-		let mut requests = handle.handle().requests();
-		let mut gate = Gate::new(handle.clone(), crate::Path::default(), Direction::Publish).discovery();
-		let verdict = gate.verify(token(b"room", 0), None);
-		let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
-		let answer = verdict.grant().await;
-		gate.admit(&runtime, (verdict, answer)).unwrap();
-		let mut epoch = 0;
-		let Poll::Ready(permit) = gate.poll_permit(&mut epoch, &kio::Waiter::noop()) else {
-			panic!("no initial permit");
-		};
-		assert!(permit.matches("room/alice"));
-		assert!(!permit.matches("elsewhere"));
-		issued.update(subscribe_only("room/bob"));
-		let Poll::Ready(permit) = gate.poll_permit(&mut epoch, &kio::Waiter::noop()) else {
-			panic!("update missed");
-		};
-		assert!(permit.matches("room/bob"));
-		assert!(!permit.matches("room/alice"));
-		drop(gate);
-		assert!(matches!(
-			issued.closed().await,
-			Error::Stream(crate::StreamError::Cancel)
-		));
-	}
-
-	/// A gate bound to a token reports the token ending as a permit that allows nothing, so a
-	/// caller reading permits alone stops too.
-	#[kio::test]
-	async fn a_bound_token_ending_is_a_new_permit() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::all());
-		let mut requests = handle.handle().requests();
-		let mut gate = Gate::new(handle.clone(), crate::Path::default(), Direction::Publish).discovery();
-		let verdict = gate.verify(token(b"room", 0), None);
-		let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
-		let answer = verdict.grant().await;
-		gate.admit(&runtime, (verdict, answer)).unwrap();
-		let mut epoch = 0;
-		let Poll::Ready(permit) = gate.poll_permit(&mut epoch, &kio::Waiter::noop()) else {
-			panic!("no initial permit");
-		};
-		assert!(permit.matches("room/alice"));
-		issued.revoke(SessionError::Unauthorized, "revoked");
-		let Poll::Ready(permit) = gate.poll_permit(&mut epoch, &kio::Waiter::noop()) else {
-			panic!("the token's end went unreported");
-		};
-		assert!(!permit.matches("room/alice"));
-		assert!(gate.poll_permit(&mut epoch, &kio::Waiter::noop()).is_pending());
-	}
-
-	/// A gate its token bound verifies another token as that grant's renewal: one the acceptor
-	/// granted takes over, rather than the old grant lapsing before the gate admits it.
-	#[kio::test]
-	async fn a_bound_gate_hands_over_to_a_granted_replacement() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::all());
-		let mut requests = handle.handle().requests();
-		let mut gate = Gate::new(handle.clone(), crate::Path::default(), Direction::Publish).discovery();
-		let verdict = gate.verify(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(60));
-		let answer = verdict.grant().await;
-		gate.admit(&runtime, (verdict, answer)).unwrap();
-
-		let renewal = gate.verify(token(b"jwt2", 0), None);
-		let _issued2 = requests.next().await.unwrap().accept(grant_in(600));
-		kio::clock::sleep(Duration::from_secs(61)).await;
-		let pending = kio::wait(|waiter| Poll::Ready(gate.poll_token_ended(waiter).is_pending())).await;
-		assert!(pending, "the old grant lapsed ahead of its granted replacement");
-
-		let answer = renewal.grant().await;
-		gate.admit(&runtime, (renewal, answer)).unwrap();
-		let pending = kio::wait(|waiter| Poll::Ready(gate.poll_token_ended(waiter).is_pending())).await;
-		assert!(pending, "the replacement holds the gate");
-	}
-
-	/// Naming and releasing a request token touches nothing the session's permits watch, so
-	/// it wakes none of the requests waiting on them: a session with many announces would
-	/// otherwise poll every one for each token.
-	#[kio::test]
-	async fn request_tokens_do_not_wake_permit_waiters() {
-		struct Woken(std::sync::atomic::AtomicBool);
-		impl std::task::Wake for Woken {
-			fn wake(self: std::sync::Arc<Self>) {
-				self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
-		}
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let first = handle.verify_request(token(b"warm", 0), None);
-		let _first = requests.next().await.unwrap().accept(Grant::all());
-		first.grant().await.unwrap();
-
-		let woken = std::sync::Arc::new(Woken(Default::default()));
-		let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
-		let mut epoch = 0;
-		while handle.poll_permit(Direction::Publish, &mut epoch, &waiter).is_ready() {}
-		let second = handle.verify_request(token(b"shared", 0), None);
-		let third = handle.verify_request(token(b"shared", 0), None);
-		drop((second, third));
-		assert!(
-			!woken.0.load(std::sync::atomic::Ordering::SeqCst),
-			"a request token woke the permit waiters"
-		);
-	}
-
-	#[kio::test]
-	async fn request_tokens_are_scoped_to_one_session_on_a_shared_handle() {
-		let handle = Handle::new();
-		let first = Link::attach(&handle, false, true).unwrap();
-		let mut requests = handle.requests();
-		let verdict = first.verify_request(token(b"token", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		verdict.grant().await.unwrap();
-		first.close(Error::Stream(crate::StreamError::Cancel));
-		let second = Link::attach(&handle, false, true).unwrap();
-		let next = second.verify_request(token(b"token", 0), None);
-		let _next = requests.next().await.unwrap().accept(Grant::default());
-		assert_eq!(next.grant().await.unwrap(), Grant::default());
-		assert!(matches!(
-			issued.closed().await,
-			Error::Stream(crate::StreamError::Cancel)
-		));
-	}
-
-	/// An AUTH token has no type, so a request token of any type but out-of-band cannot reach
-	/// the acceptor as one: it is unsupported, never handed over as if it were a plain token.
-	#[kio::test]
-	async fn a_typed_request_token_is_unsupported() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"cat", 1), None);
-		let err = verdict.grant().await.expect_err("a typed token");
-		assert!(matches!(err.error, Error::Unsupported), "{err:?}");
-		assert!(
-			requests.poll_next(&kio::Waiter::noop()).is_pending(),
-			"nothing reached the acceptor"
-		);
-	}
-
-	/// An empty request token is refused before the acceptor, which would read it as the
-	/// connection's own credential.
-	#[test]
-	fn an_empty_request_token_is_unsupported() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"", crate::setup::Token::OUT_OF_BAND), None);
-		assert!(matches!(
-			verdict.poll_grant(&kio::Waiter::noop()),
-			Poll::Ready(Err(Refusal {
-				error: Error::Unsupported,
-				..
-			}))
-		));
-		assert!(
-			requests.poll_next(&kio::Waiter::noop()).is_pending(),
-			"nothing reached the acceptor"
-		);
-	}
-
-	/// A request-borne token is verified without AUTH: it rides the request message, so
-	/// `requests()` stays live on a session that speaks no AUTH, as on moq-transport.
-	#[kio::test]
-	async fn a_request_token_is_verified_without_the_auth_stream() {
-		let handle = Link::new(false);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let request = requests.next().await.expect("a request reaches the acceptor");
-		let _issued = request.accept(Grant::all());
-		assert!(
-			verdict.grant().await.expect("granted").publish.matches("room/alice"),
-			"admitted without AUTH"
-		);
-	}
-
-	/// With no `requests()` consumer, a request token cannot be verified in band, so the verdict
-	/// is Unsupported and the caller refuses the request NOT_SUPPORTED.
-	#[kio::test]
-	async fn no_consumer_refuses_a_request_token_as_unsupported() {
-		let handle = Link::new(true);
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let err = verdict.grant().await.expect_err("no verifier");
-		assert!(matches!(err.error, Error::Unsupported), "{err:?}");
-	}
-
-	/// A refused request token resolves to the refusal, which the caller sends the peer as
-	/// UNAUTHORIZED.
-	#[kio::test]
-	async fn a_refused_request_token_is_unauthorized() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		requests.next().await.unwrap().reject(SessionError::Unauthorized, "no");
-		let err = verdict.grant().await.expect_err("refused");
-		assert!(
-			matches!(err.error, Error::Session(SessionError::Unauthorized)),
-			"{err:?}"
-		);
-	}
-
-	/// A grant the acceptor revoked, dropped or replaced before the verdict was read is admitted
-	/// as it stands now, never as first issued.
-	#[kio::test]
-	async fn a_grant_ended_before_admission_is_refused() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		issued.revoke(SessionError::Unauthorized, "revoked");
-		let err = verdict.grant().await.expect_err("revoked before admission");
-		assert_eq!(err.reason, "revoked");
-		drop(verdict);
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		drop(requests.next().await.unwrap().accept(Grant::all()));
-		let err = verdict.grant().await.expect_err("dropped before admission");
-		assert!(
-			matches!(err.error, Error::Session(SessionError::Unauthorized)),
-			"{err:?}"
-		);
-		drop(verdict);
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		issued.update(Grant::default());
-		let grant = verdict.grant().await.expect("still granted");
-		assert!(
-			!grant.publish.matches("room/alice"),
-			"the replacement is what is admitted"
-		);
-	}
-
-	/// The grant lives exactly as long as the request: dropping the verdict ends the
-	/// acceptor's issued grant, so it never outlives the request nor joins the union.
-	#[kio::test]
-	async fn dropping_the_verdict_ends_the_grant() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		verdict.grant().await.expect("granted");
-		drop(verdict);
-		let err = issued.closed().await;
-		assert!(matches!(err, Error::Stream(crate::StreamError::Cancel)), "{err:?}");
-	}
-
-	/// A request token never joins the session union: the union stays what the connection
-	/// credential earned, not what a request token granted.
-	#[kio::test]
-	async fn a_request_token_never_joins_the_union() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(Grant::all());
-		verdict.grant().await.expect("granted");
-		// The union only reflects tokens presented on this side (none here), never a
-		// request token the acceptor answered.
-		assert_eq!(
-			handle.handle().grant().peek(),
-			None,
-			"a request token must not widen the union"
-		);
-	}
-
-	fn subscribe_only(prefix: &str) -> Grant {
-		Grant {
-			publish: Prefixes::new(),
-			subscribe: crate::Prefix::try_from(prefix).unwrap().into(),
-			expires: None,
-		}
-	}
-
-	/// The session's scope for unnamed requests is the connection credential's grant and every
-	/// grant issued to an AUTH token, and nothing a request token earned: a token on one
-	/// request never widens what tokenless requests may do.
-	#[kio::test]
-	async fn the_scope_is_session_tokens_only() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		handle.handle().authorize(&subscribe_only("room/alice"));
-		assert!(!handle.allows(Direction::Publish, "room/bob"));
-
-		// A token on a request admits that request, and nothing else.
-		let verdict = handle.verify_request(token(b"request", 0), None);
-		let _request = requests.next().await.unwrap().accept(subscribe_only("room/bob"));
-		verdict.grant().await.expect("granted");
-		assert!(
-			!handle.allows(Direction::Publish, "room/bob"),
-			"a request token widened the scope"
-		);
-
-		// An AUTH token joins the scope while its grant stands.
-		let serving = Serving::new(handle.clone());
-		requests
-			.queue
-			.push(Request::new(Bytes::from_static(b"auth"), serving.issue.clone()));
-		let issued = requests.next().await.unwrap().accept(subscribe_only("room/carol"));
-		assert!(handle.allows(Direction::Publish, "room/carol"));
-		assert!(
-			handle.allows(Direction::Publish, "room/alice"),
-			"the connection grant still stands"
-		);
-
-		issued.update(subscribe_only("room/dave"));
-		assert!(
-			!handle.allows(Direction::Publish, "room/carol"),
-			"the update replaced it"
-		);
-		assert!(handle.allows(Direction::Publish, "room/dave"));
-
-		// Withdrawn by the peer, the grant leaves the scope, and a late update cannot bring it back.
-		serving.end(Error::Stream(crate::StreamError::Cancel));
-		assert!(!handle.allows(Direction::Publish, "room/dave"));
-		issued.update(subscribe_only("room/dave"));
-		assert!(
-			!handle.allows(Direction::Publish, "room/dave"),
-			"a withdrawn token rejoined the scope"
-		);
-	}
-
-	/// Revoking or dropping an AUTH token's grant takes it out of the scope.
-	#[kio::test]
-	async fn an_ended_auth_grant_leaves_the_scope() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		handle.handle().authorize(&Grant::default());
-		for revoke in [true, false] {
-			let serving = Serving::new(handle.clone());
-			requests
-				.queue
-				.push(Request::new(Bytes::from_static(b"auth"), serving.issue.clone()));
-			let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
-			assert!(handle.allows(Direction::Publish, "room/alice"));
-			match revoke {
-				true => issued.revoke(SessionError::Unauthorized, "revoked"),
-				false => drop(issued),
-			}
-			assert!(!handle.allows(Direction::Publish, "room/alice"), "revoke={revoke}");
-		}
-	}
-
-	/// A session never authorized is bound by its origin handles alone, whatever its AUTH
-	/// tokens were granted: the scope only exists once the connection credential has a grant.
-	#[kio::test]
-	async fn an_unauthorized_session_has_no_scope() {
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let serving = Serving::new(handle.clone());
-		requests
-			.queue
-			.push(Request::new(Bytes::from_static(b"auth"), serving.issue.clone()));
-		let _issued = requests.next().await.unwrap().accept(subscribe_only("room"));
-		assert!(handle.allows(Direction::Publish, "other"));
-	}
-
-	use std::time::Duration;
-
-	fn grant_in(secs: u64) -> Grant {
-		Grant {
-			publish: Prefixes::new(),
-			subscribe: Prefixes::all(),
-			expires: kio::clock::wall().checked_add(Duration::from_secs(secs)),
-		}
-	}
-
-	/// The request grant carries the acceptor's expiry, which is the deadline it lapses at.
-	#[kio::test]
-	async fn a_request_grant_has_the_acceptors_expiry() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let grant = grant_in(60);
-		let expires = grant.expires;
-		let _issued = requests.next().await.unwrap().accept(grant);
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-		assert_eq!(request_grant.grant().expires, expires);
-		assert!(expires.is_some());
-	}
-
-	/// A grant that has already expired never admits the request or renews it, even for the
-	/// moment before its deadline would fire.
-	#[kio::test]
-	async fn an_already_expired_grant_is_refused() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let expired = || Grant {
-			expires: Some(kio::clock::wall()),
-			..grant_in(0)
-		};
-
-		let verdict = handle.verify_request(token(b"old", 0), None);
-		let _issued = requests.next().await.unwrap().accept(expired());
-		let answered = verdict.grant().await;
-		let refused = RequestGrant::new(
-			&runtime,
-			verdict,
-			answered,
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		);
-		assert!(
-			matches!(&refused, Err(refusal) if matches!(refusal.error, Error::Stream(crate::StreamError::Unauthorized))),
-			"an expired grant admits nothing"
-		);
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(60));
-		let answered = verdict.grant().await;
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			answered,
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-		let renewal = handle.verify_request(token(b"old2", 0), None);
-		let _issued = requests.next().await.unwrap().accept(expired());
-		let renewed = renewal.grant().await;
-		assert!(
-			request_grant.renew(renewal, renewed).is_err(),
-			"an expired grant renews nothing"
-		);
-	}
-
-	/// An accepted REQUEST_UPDATE replaces the grant and its expiry.
-	#[kio::test]
-	async fn a_renewal_token_replaces_the_grant_and_expiry() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let first = grant_in(60);
-		let first_expires = first.expires;
-		let _issued = requests.next().await.unwrap().accept(first);
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		// A REQUEST_UPDATE carrying a fresh token the acceptor accepts with a later expiry.
-		let renewal = handle.verify_request(token(b"jwt2", 0), None);
-		let second = grant_in(600);
-		let second_expires = second.expires;
-		let _issued2 = requests.next().await.unwrap().accept(second);
-		let renewed = renewal.grant().await;
-		assert!(
-			request_grant.renew(renewal, renewed).is_ok(),
-			"a covering renewal renews"
-		);
-
-		assert_eq!(request_grant.grant().expires, second_expires);
-		assert_ne!(second_expires, first_expires);
-	}
-
-	/// With no accepted renewal, the deadline ends the request as Expired, and the
-	/// session is not closed by it.
-	#[kio::test]
-	async fn the_deadline_expires_the_request_without_renewal() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		// Held for the request's life, so only the deadline (not a drop) ends it.
-		let _issued = requests.next().await.unwrap().accept(grant_in(60));
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		let err = kio::wait(|waiter| request_grant.poll_ended(waiter)).await.error;
-		assert!(matches!(err, Error::Expired), "{err:?}");
-		assert_eq!(handle.handle().grant().peek(), None, "the session grant is untouched");
-	}
-
-	/// A renewal the acceptor granted before the old deadline lapsed keeps the request, even
-	/// when the serve loop applies it only after the deadline.
-	/// An extension the acceptor sent before the old expiry keeps the request, even when the
-	/// request reads it only after that expiry passed.
-	#[kio::test]
-	async fn an_extension_read_after_the_old_expiry_keeps_the_request() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(grant_in(60));
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-		let pending = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter).is_pending())).await;
-		assert!(pending, "the first grant stands");
-
-		// Extended before the old expiry, and read only after it.
-		let extended = grant_in(600);
-		let expires = extended.expires;
-		issued.update(extended);
-		kio::clock::sleep(Duration::from_secs(61)).await;
-
-		let pending = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter).is_pending())).await;
-		assert!(pending, "the old expiry ended a request its acceptor had extended");
-		assert_eq!(request_grant.grant().expires, expires);
-
-		// The extension's own expiry still ends it.
-		kio::clock::sleep(Duration::from_secs(600)).await;
-		let ended = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter))).await;
-		assert!(matches!(ended, Poll::Ready(refusal) if matches!(refusal.error, Error::Expired)));
-	}
-
-	#[kio::test]
-	async fn a_granted_renewal_outlives_the_old_deadline() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let _issued = requests.next().await.unwrap().accept(grant_in(60));
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		let renewal = request_grant.verify_renewal(&handle, token(b"jwt2", 0));
-		let second = grant_in(600);
-		let second_expires = second.expires;
-		let _issued2 = requests.next().await.unwrap().accept(second);
-		kio::clock::sleep(Duration::from_secs(61)).await;
-
-		let pending = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter).is_pending())).await;
-		assert!(pending, "the lapsed deadline ended a request whose renewal was granted");
-
-		let renewed = renewal.grant().await;
-		assert!(request_grant.renew(renewal, renewed).is_ok());
-		assert_eq!(request_grant.grant().expires, second_expires);
-		let pending = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter).is_pending())).await;
-		assert!(pending, "the renewal holds the request");
-	}
-
-	/// A refused renewal verdict is not applied: the request grant it already holds stands
-	/// untouched and ends only when its own deadline lapses. The serve loops end the request on
-	/// a refusal separately (a refused renewal ends only that request); this covers only that
-	/// the grant object is not mutated.
-	#[kio::test]
-	async fn a_refused_renewal_leaves_the_grant() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let first = grant_in(60);
-		let first_expires = first.expires;
-		let _issued = requests.next().await.unwrap().accept(first);
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		// The renewal token is refused, so it renews nothing and the old grant is untouched.
-		let renewal = handle.verify_request(token(b"bad", 0), None);
-		requests
-			.next()
-			.await
-			.unwrap()
-			.reject(SessionError::Unauthorized, "bad token");
-		let refused = renewal.grant().await;
-		assert!(
-			matches!(&refused, Err(refusal) if matches!(refusal.error, Error::Session(SessionError::Unauthorized)) && refusal.reason == "bad token"),
-			"the acceptor's code and reason reach the caller: {refused:?}"
-		);
-		assert!(
-			request_grant.renew(renewal, refused).is_err(),
-			"a refusal does not renew"
-		);
-
-		// The old grant still stands with its original expiry, and the request ends only
-		// when that lapses.
-		assert_eq!(request_grant.grant().expires, first_expires);
-		let err = kio::wait(|waiter| request_grant.poll_ended(waiter)).await.error;
-		assert!(matches!(err, Error::Expired), "{err:?}");
-	}
-
-	/// An acceptor-side update that no longer covers the request ends it, even when the
-	/// replacement has no expiry to lapse at; one that still covers it is folded in.
-	#[kio::test]
-	async fn an_update_that_stops_covering_ends_the_request() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		// A covering update (everything, still unexpiring) leaves the request standing.
-		issued.update(Grant::all());
-		let pending = kio::wait(|waiter| Poll::Ready(request_grant.poll_ended(waiter).is_pending())).await;
-		assert!(pending, "a covering update keeps the request");
-
-		issued.update(Grant::default());
-		let err = kio::clock::timeout(
-			Duration::from_secs(1),
-			kio::wait(|waiter| request_grant.poll_ended(waiter)),
-		)
-		.await
-		.expect("an uncovering update must end the request")
-		.error;
-		assert!(
-			matches!(err, Error::Stream(crate::StreamError::Unauthorized)),
-			"{err:?}"
-		);
-	}
-
-	/// The grant is the presenting peer's: a read is covered by `subscribe`, an announce by
-	/// `publish`, never the other way around.
-	#[test]
-	fn request_coverage_is_from_the_presenters_side() {
-		let read_only = Grant {
-			publish: Prefixes::new(),
-			subscribe: Prefixes::all(),
-			expires: None,
-		};
-		let write_only = Grant {
-			publish: Prefixes::all(),
-			subscribe: Prefixes::new(),
-			expires: None,
-		};
-		assert!(RequestKind::Subscribe.covers(&read_only, "room"));
-		assert!(!RequestKind::Subscribe.covers(&write_only, "room"));
-		assert!(RequestKind::PublishNamespace.covers(&write_only, "room"));
-		assert!(!RequestKind::PublishNamespace.covers(&read_only, "room"));
-	}
-
-	/// An announce routes its whole namespace, which the prefix naming it covers, and a
-	/// namespace beneath it too, but not one above it or beside it.
-	#[test]
-	fn an_announce_needs_its_whole_subtree() {
-		let room = Grant {
-			publish: crate::Prefix::try_from("room").unwrap().into(),
-			subscribe: Prefixes::new(),
-			expires: None,
-		};
-		assert!(RequestKind::PublishNamespace.covers(&room, "room"));
-		assert!(RequestKind::PublishNamespace.covers(&room, "room/cam"));
-		assert!(!RequestKind::PublishNamespace.covers(&room, ""));
-		assert!(!RequestKind::PublishNamespace.covers(&room, "other"));
-		assert!(!RequestKind::PublishNamespace.covers(&room, "roomy"));
-		// A path no prefix can spell is still covered by the prefix above it.
-		assert!(RequestKind::PublishNamespace.covers(&room, "room/cam-*"));
-	}
-
-	/// An acceptor-side revoke ends the request before the deadline, and does not close the
-	/// session.
-	#[kio::test]
-	async fn an_acceptor_revoke_ends_the_request() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		// A grant that never expires, so only the revoke can end the request.
-		let issued = requests.next().await.unwrap().accept(Grant::all());
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		issued.revoke(SessionError::Unauthorized, "revoked");
-		let refusal = kio::wait(|waiter| request_grant.poll_ended(waiter)).await;
-		assert!(
-			matches!(refusal.error, Error::Session(SessionError::Unauthorized)),
-			"{refusal:?}"
-		);
-		assert_eq!(refusal.reason, "revoked", "the acceptor's reason is kept");
-		assert_eq!(handle.handle().grant().peek(), None, "the session grant is untouched");
-	}
-}
+mod request_token_tests;

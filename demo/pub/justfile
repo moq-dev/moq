@@ -78,6 +78,37 @@ cc608-pub url='http://localhost:4443' *args:
     cargo build --bin moq
     just ffmpeg-cmaf media/cc608-avc1.mp4 | cargo run --bin moq -- "${@:2}" --connect "{{ url }}" --broadcast cc608.hang import fmp4
 
+# Publish a test picture, two audio tracks, and WebVTT captions over fMP4 (requires GPAC).
+[positional-arguments]
+audio-languages url='http://localhost:4443' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cargo build --bin moq
+
+    ffmpeg -hide_banner -loglevel error -nostdin \
+        -f lavfi -i testsrc2=size=640x360:rate=30 \
+        -f lavfi -i sine=frequency=440:sample_rate=48000 \
+        -f lavfi -i sine=frequency=660:sample_rate=48000 \
+        -map 0:v:0 -map 1:a:0 -map 2:a:0 -t 12 \
+        -c:v libx264 -preset ultrafast -g 30 -c:a aac -b:a 64k \
+        -metadata:s:a:0 language=eng -metadata:s:a:1 language=spa "$work/av.mp4"
+    cat > "$work/subs.vtt" <<'EOF'
+    WEBVTT
+
+    00:00:01.000 --> 00:00:04.000
+    Audio track 1 has a 440 Hz tone.
+
+    00:00:06.000 --> 00:00:09.000
+    Audio track 2 has a 660 Hz tone.
+    EOF
+
+    # :alltk keeps the second audio track, which ffmpeg marks disabled in MP4.
+    gpac -i "$work/av.mp4:alltk" -i "$work/subs.vtt:#Language=en" \
+        reframer:rt=on -o stdout:ext=mp4:frag:cmaf=cmf2:cdur=1 \
+        | cargo run --bin moq -- "${@:2}" --connect "$1" --broadcast audio-languages.hang import fmp4
+
 # Publish a video using ffmpeg (MPEG-TS) to a relay server.
 [positional-arguments]
 ts name url='http://localhost:4443' *args:

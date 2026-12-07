@@ -29,7 +29,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 
 const GROUPS: u64 = 2;
 
-/// Publish `GROUPS` finished groups, declare the end at `GROUPS`, then abort the track.
+/// Publish `GROUPS` finished groups, declare the end at `GROUPS`, then drop the track.
 /// Returns the keys a consumer that starts reading only now receives, in arrival
 /// or in key order, and how the read ended.
 async fn round(abort: bool, ordered: bool) -> (Vec<u64>, Option<Error>) {
@@ -50,9 +50,8 @@ async fn round(abort: bool, ordered: bool) -> (Vec<u64>, Option<Error>) {
 	track.finish_at(moq_net::track::Position::group(GROUPS)).unwrap();
 	// Every group below the end is finished: the end has settled and the track is
 	// complete. Nothing has been read yet.
-	if abort {
-		track.abort(Error::Session(moq_net::SessionError::Cancel)).unwrap();
-	}
+	// Dropping the producer is how a publisher stops; held otherwise.
+	let _track = (!abort).then_some(track);
 
 	let mut got = Vec::new();
 	if ordered {

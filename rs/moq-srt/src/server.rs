@@ -27,10 +27,10 @@ use moq_net::clock::Instant;
 use moq_net::origin;
 use moq_net::transport::Wire;
 use srt_tokio::access::{AccessControlList, ConnectionMode, RejectReason, StandardAccessControlEntry};
-use srt_tokio::options::{PacketCount, SocketOptions, StreamId};
+use srt_tokio::options::{KeySize, PacketCount, SocketOptions, StreamId};
 use srt_tokio::{ConnectionRequest, SocketStatistics, SrtIncoming, SrtListener, SrtSocket};
 
-use crate::{Program, Result};
+use crate::{Error, Passphrase, Program, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,52 +84,10 @@ impl Default for Config {
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
 const SRT_PAYLOAD: usize = 7 * 188;
 
-/// Coalesce TS bytes that share one SRT pacing instant.
-#[derive(Default)]
-struct SrtChunker {
-	buffer: bytes::BytesMut,
-	send_at: Option<Instant>,
-}
-
-impl SrtChunker {
-	/// Add one muxer frame, flushing a partial chunk before its pacing instant changes.
-	fn push(&mut self, send_at: Instant, payload: &[u8]) -> Vec<(Instant, bytes::Bytes)> {
-		if payload.is_empty() {
-			return Vec::new();
-		}
-
-		let mut chunks = Vec::new();
-		if self.send_at.is_some_and(|buffered_at| buffered_at != send_at) {
-			chunks.extend(self.flush());
-		}
-
-		self.send_at = Some(send_at);
-		self.buffer.extend_from_slice(payload);
-		while self.buffer.len() >= SRT_PAYLOAD {
-			chunks.push((send_at, self.buffer.split_to(SRT_PAYLOAD).freeze()));
-		}
-
-		if self.buffer.is_empty() {
-			self.send_at = None;
-		}
-		chunks
-	}
-
-	/// Flush the final partial payload, if any.
-	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
-		let send_at = self.send_at.take()?;
-		debug_assert!(!self.buffer.is_empty());
-		Some((send_at, self.buffer.split().freeze()))
-	}
-}
-
-/// Turns the muxer's frames into SRT payloads stamped with the instant each
-/// should be transmitted at.
+/// Stamps the muxer's paced runs for SRT's receiver clock.
 ///
-/// MPEG-TS is a continuous byte stream, so bytes that share a pacing instant are
-/// coalesced and sliced on a fixed boundary. A partial payload is flushed before
-/// the instant changes: one SRT message has only one TSBPD timestamp, so mixing
-/// frames would re-stamp the earlier bytes with the frame that completed the chunk.
+/// Each run goes out immediately, including one that only carries a PCR. A slot
+/// without an adjacent successor can be returned whole and needs splitting.
 ///
 /// Each payload is paced on the media clock: the [`Instant`] handed to `send` is
 /// the payload's origin time feeding the receiver's TSBPD, which reconstructs the
@@ -145,13 +103,12 @@ struct Egress {
 	/// The first payload's send instant, the floor every later one is clamped up to
 	/// (see [`clamp_to_floor`]).
 	floor: Option<Instant>,
-	chunker: SrtChunker,
 	/// The muxer generation the pacer's anchor belongs to.
 	discontinuity: u64,
 }
 
 impl Egress {
-	/// Pace one muxer frame, returning the SRT payloads it completed.
+	/// Stamp one muxer run and split it into SRT payloads.
 	///
 	/// `discontinuity` is the muxer's counter for `frame`. A change means the muxer
 	/// restarted its program clock (a marker breaking the timeline, or a switch to another
@@ -162,23 +119,22 @@ impl Egress {
 	/// receiver sees the program stop until the media climbs back. Make the frame
 	/// the live edge instead, and pace the rest of the generation off it.
 	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
-		if discontinuity == self.discontinuity {
-			let send_at = clamp_to_floor(self.pacer.pace(frame.timestamp, now), &mut self.floor);
-			return self.chunker.push(send_at, &frame.payload);
-		}
-
+		let send_at = if discontinuity == self.discontinuity {
+			self.pacer.pace(frame.timestamp, now)
+		} else {
+			self.pacer.hurry(frame.timestamp, now)
+		};
 		self.discontinuity = discontinuity;
-		// The old generation's tail keeps the instant it was paced at: it is media that
-		// already happened, and the new generation's stamp would claim otherwise.
-		let mut chunks = Vec::from_iter(self.chunker.flush());
-		let send_at = clamp_to_floor(self.pacer.hurry(frame.timestamp, now), &mut self.floor);
-		chunks.extend(self.chunker.push(send_at, &frame.payload));
-		chunks
-	}
-
-	/// Flush the final partial payload, if any.
-	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
-		self.chunker.flush()
+		let send_at = clamp_to_floor(send_at, &mut self.floor);
+		(0..frame.payload.len())
+			.step_by(SRT_PAYLOAD)
+			.map(|from| {
+				(
+					send_at,
+					frame.payload.slice(from..(from + SRT_PAYLOAD).min(frame.payload.len())),
+				)
+			})
+			.collect()
 	}
 }
 
@@ -334,6 +290,29 @@ struct Pending {
 	latency: Duration,
 }
 
+impl Pending {
+	/// Complete the handshake, encrypting with `passphrase` when there is one. Fails, and the
+	/// caller is refused, when the caller's encryption does not match.
+	async fn accept(self, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
+		let key_size = self.request.key_size();
+		let keys = match passphrase {
+			Some(passphrase) => Some(passphrase.key_settings(key_size)),
+			// srt-protocol panics accepting an encrypted caller without a passphrase, so one that
+			// advertises its key size is refused here. A caller advertising none (libsrt without
+			// `pbkeylen`) is indistinguishable from a plaintext one until the panic.
+			None if key_size != KeySize::Unspecified => {
+				let unsecure = RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure);
+				if let Err(err) = self.request.reject(unsecure).await {
+					tracing::debug!(peer = %self.peer, %err, "failed to send SRT rejection");
+				}
+				return Err(Error::Encrypted);
+			}
+			None => None,
+		};
+		Ok(self.request.accept(keys).await?)
+	}
+}
+
 /// What an accepted SRT connection wants: to contribute media ([`Publish`]) or to
 /// view it ([`Play`]).
 ///
@@ -419,15 +398,17 @@ impl Publish {
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
-		let mut socket = self.0.request.accept(None).await?;
-		tracing::info!(peer = %self.0.peer, path = %import.broadcast, "SRT publish accepted");
 		let Import {
 			publisher,
 			broadcast,
 			ingest,
 			program,
 			wire,
+			passphrase,
 		} = import;
+		let peer = self.0.peer;
+		let mut socket = self.0.accept(passphrase.as_ref()).await?;
+		tracing::info!(%peer, path = %broadcast, encrypted = passphrase.is_some(), "SRT publish accepted");
 		let tracking = track(&mut socket, wire);
 		settled(
 			tracking,
@@ -481,11 +462,13 @@ impl Play {
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
 	pub async fn accept(self, export: Export<'_>) -> Result<()> {
-		let mut socket = self.0.request.accept(None).await?;
+		let (peer, latency) = (self.0.peer, self.0.latency);
+		let mut socket = self.0.accept(export.passphrase.as_ref()).await?;
 		let tracking = track(&mut socket, export.wire.clone());
-		tracing::info!(peer = %self.0.peer, path = %export.broadcast, "SRT play accepted");
+		let encrypted = export.passphrase.is_some();
+		tracing::info!(%peer, path = %export.broadcast, encrypted, "SRT play accepted");
 		let options = crate::ts::Options {
-			latency: self.0.latency,
+			latency,
 			follow: export.follow,
 			stitch: export.stitch,
 		};
@@ -523,6 +506,10 @@ pub struct Import<'a> {
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake, except an
+	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	pub passphrase: Option<Passphrase>,
 }
 
 impl<'a> Import<'a> {
@@ -535,6 +522,7 @@ impl<'a> Import<'a> {
 			ingest: moq_mux::Ingest::default(),
 			program: None,
 			wire: Wire::new(),
+			passphrase: None,
 		}
 	}
 }
@@ -560,6 +548,10 @@ pub struct Export<'a> {
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
+	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
+	/// A caller whose encryption does not match is refused during the handshake, except an
+	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	pub passphrase: Option<Passphrase>,
 }
 
 impl<'a> Export<'a> {
@@ -571,6 +563,7 @@ impl<'a> Export<'a> {
 			follow: Duration::ZERO,
 			stitch: false,
 			wire: Wire::new(),
+			passphrase: None,
 		}
 	}
 }
@@ -619,11 +612,8 @@ pub(crate) async fn serve_publish(
 			publisher.wait().await;
 			Ok(())
 		}
-		// The socket or demux failed: abort with the real cause so subscribers see it.
-		Err(err) => {
-			publisher.abort(moq_net::Error::Transport(err.to_string()));
-			Err(err)
-		}
+		// The socket or demux failed: returning drops the publisher's tracks unfinished.
+		Err(err) => Err(err),
 	}
 }
 
@@ -631,8 +621,8 @@ pub(crate) async fn serve_publish(
 /// (`m=request`).
 ///
 /// Waits for the broadcast to be announced (so a caller may connect before the
-/// publisher), then packs the muxer's output into [`SRT_PAYLOAD`]-sized SRT
-/// messages. Returns once the broadcast ends or the caller disconnects.
+/// publisher), then sends the muxer's paced runs as SRT messages of at most
+/// [`SRT_PAYLOAD`] bytes. Returns once the broadcast ends or the caller disconnects.
 pub(crate) async fn serve_subscribe(
 	origin: &origin::Consumer,
 	path: &str,
@@ -681,9 +671,6 @@ pub(crate) async fn serve_subscribe(
 		}
 	}
 
-	if let Some((at, payload)) = egress.flush() {
-		socket.send((at.into_std(), payload)).await?;
-	}
 	socket.close().await?;
 
 	Ok(())
@@ -749,28 +736,6 @@ mod tests {
 	use super::*;
 	use bytes::Bytes;
 	use std::time::Duration;
-
-	/// Regression for #2978: a frame that completes a chunk must not re-stamp bytes
-	/// already buffered from an earlier pacing instant.
-	#[test]
-	fn chunker_flushes_before_the_pacing_instant_changes() {
-		let first = moq_net::clock::Instant::now();
-		let second = first.saturating_add(Duration::from_millis(25));
-		let mut chunker = SrtChunker::default();
-
-		assert!(chunker.push(first, &[1; 188]).is_empty());
-		let flushed = chunker.push(second, &[2; SRT_PAYLOAD - 188]);
-		assert_eq!(flushed.len(), 1);
-		assert_eq!(flushed[0].0, first);
-		assert_eq!(flushed[0].1.as_ref(), &[1; 188]);
-
-		let completed = chunker.push(second, &[3; 188]);
-		assert_eq!(completed.len(), 1);
-		assert_eq!(completed[0].0, second);
-		assert_eq!(&completed[0].1[..SRT_PAYLOAD - 188], &[2; SRT_PAYLOAD - 188]);
-		assert_eq!(&completed[0].1[SRT_PAYLOAD - 188..], &[3; 188]);
-		assert!(chunker.flush().is_none());
-	}
 
 	/// Regression: srt-tokio's 32-packet default sender buffer evicts unsent packets
 	/// once a burst overflows it, wedging the connection within the first few messages
@@ -957,13 +922,10 @@ mod tests {
 
 	/// One muxer frame of `payload` bytes at `micros` of media time.
 	fn frame(micros: u64, payload: &[u8]) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::copy_from_slice(payload),
-			keyframe: false,
-		}
+		Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			Bytes::copy_from_slice(payload),
+		)
 	}
 
 	/// A reordered (B-frame) timestamp arrives on the same generation, so it must be
@@ -1053,43 +1015,28 @@ mod tests {
 		}
 	}
 
-	/// The old generation's buffered tail goes out under the instant it was paced at.
-	/// One SRT message carries one TSBPD timestamp, and the chunker only splits when
-	/// the instant changes, so the flush has to be explicit: a new clock paced within the
-	/// same clock tick would otherwise fold media that already played into the new
-	/// program's first payload.
+	/// Each run leaves with its own timestamp, even when shorter than an SRT payload.
 	#[test]
-	fn a_new_clock_flushes_the_partial_chunk_first() {
+	fn short_runs_leave_immediately_with_their_own_timestamp() {
 		const SLOT: Duration = Duration::from_millis(25);
 		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
-		// A partial chunk buffered under the first generation, then a new clock paced at
-		// the very same instant.
-		assert!(egress.push(&frame(600_000_000, &[1; 188]), 0, start).is_empty());
-		let chunks = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, start);
-		assert_eq!(chunks.len(), 2, "the old tail is its own payload");
-		assert_eq!(chunks[0].1.as_ref(), [1u8; 188].as_slice());
-		assert_eq!(chunks[1].1.as_ref(), [2u8; SRT_PAYLOAD].as_slice());
+		let clock = egress.push(&frame(600_000_000, &[1; 188]), 0, start);
+		assert_eq!(clock, [(start, Bytes::from_static(&[1; 188]))]);
 
-		// And a tail paced earlier keeps that earlier instant rather than the new clock's.
-		assert!(
-			egress
-				.push(&frame(25_000, &[3; 188]), 1, start.saturating_add(SLOT))
-				.is_empty()
-		);
-		let chunks = egress.push(&frame(0, &[4; SRT_PAYLOAD]), 2, start.saturating_add(2 * SLOT));
+		let next = start.saturating_add(SLOT);
+		let catch_up = egress.push(&frame(600_025_000, &[2; SRT_PAYLOAD + 188]), 0, next);
 		assert_eq!(
-			chunks[0].0,
-			start.saturating_add(SLOT),
-			"the old tail keeps its own instant"
+			catch_up,
+			[
+				(next, Bytes::from_static(&[2; SRT_PAYLOAD])),
+				(next, Bytes::from_static(&[2; 188]))
+			]
 		);
-		assert_eq!(chunks[0].1.as_ref(), [3u8; 188].as_slice());
-		assert_eq!(
-			chunks[1].0,
-			start.saturating_add(2 * SLOT),
-			"the new generation is the live edge"
-		);
+
+		let switched = egress.push(&frame(0, &[3; 188]), 1, next);
+		assert_eq!(switched, [(next, Bytes::from_static(&[3; 188]))]);
 	}
 
 	/// End to end over a real SRT receiver: a publisher that declares a marker after
@@ -1133,7 +1080,7 @@ mod tests {
 			)
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
 			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			config.container = hang::catalog::Container::Legacy;
@@ -1145,13 +1092,13 @@ mod tests {
 		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
 			for i in 0..count {
 				producer
-					.write(Frame {
-						timestamp: Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						keyframe: i % 10 == 0,
-					})
+					.write(
+						Frame::new(
+							Timestamp::from_micros(offset + i * 100_000).unwrap(),
+							Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+						)
+						.with_keyframe(i % 10 == 0),
+					)
 					.unwrap();
 				if i % 10 == 9 {
 					producer.cut(None).unwrap();
@@ -1251,7 +1198,7 @@ mod tests {
 			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			config.container = hang::catalog::Container::Legacy;
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.audio
 				.renditions
@@ -1271,13 +1218,13 @@ mod tests {
 		fn write(&mut self, count: u64, offset: u64) {
 			for i in 0..count {
 				self.audio
-					.write(Frame {
-						timestamp: moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						keyframe: i % 10 == 0,
-					})
+					.write(
+						Frame::new(
+							moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
+							bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+						)
+						.with_keyframe(i % 10 == 0),
+					)
 					.unwrap();
 				if i % 10 == 9 {
 					self.audio.cut(None).unwrap();
@@ -1327,6 +1274,7 @@ mod tests {
 				follow,
 				stitch,
 				wire: Wire::new(),
+				passphrase: None,
 			})
 			.await
 		});
@@ -1498,5 +1446,121 @@ mod tests {
 		assert!(parse_stream_id(None).is_none());
 		assert!(parse("").is_none());
 		assert!(parse("#!::").is_none());
+	}
+
+	const PASSPHRASE: &str = "correct horse battery";
+
+	/// Dial `server` with `caller` while it accepts the play with `passphrase`, handing back both
+	/// handshakes. Driven inline, as dial's rejection tests are, so the listener outlives a refusal.
+	async fn handshake(
+		server: &mut Server,
+		passphrase: Option<&str>,
+		caller: srt_tokio::SrtSocketBuilder,
+	) -> (Result<SrtSocket>, std::io::Result<SrtSocket>) {
+		let addr = server.local_addr();
+		let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
+		let handshakes = async {
+			tokio::join!(
+				async {
+					let Some(Request::Play(play)) = server.accept().await else {
+						panic!("m=request must create a play request");
+					};
+					play.0.accept(passphrase.as_ref()).await
+				},
+				caller.call(addr, Some("#!::r=encrypted,m=request")),
+			)
+		};
+		kio::clock::timeout(Duration::from_secs(10), handshakes)
+			.await
+			.expect("the SRT handshake hung")
+	}
+
+	/// TSBPD holds every payload for the negotiated latency, so a short one keeps these quick.
+	const LATENCY: Duration = Duration::from_millis(50);
+
+	async fn loopback() -> Server {
+		kio::clock::host_time(); // real SRT sockets
+		Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap()
+	}
+
+	/// The reason a refused caller saw.
+	fn refusal(caller: std::io::Result<SrtSocket>) -> RejectReason {
+		let err = match caller {
+			Ok(_) => panic!("a refused SRT caller connected"),
+			Err(err) => err,
+		};
+		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+		match err
+			.get_ref()
+			.and_then(|err| err.downcast_ref::<srt_protocol::protocol::pending_connection::ConnectionReject>())
+		{
+			Some(srt_protocol::protocol::pending_connection::ConnectionReject::Rejected(reason)) => *reason,
+			other => panic!("not a rejection: {other:?}"),
+		}
+	}
+
+	/// A caller with the passphrase connects, and what it receives was decrypted with it,
+	/// whether it advertises its key size or leaves it to the listener as libsrt does by default.
+	#[tokio::test]
+	async fn a_passphrase_encrypts_the_connection() {
+		let mut server = loopback().await;
+		for key_size in [0, 16, 32] {
+			let caller = SrtSocket::builder().latency(LATENCY).encryption(key_size, PASSPHRASE);
+			let (sender, receiver) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+			let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
+			sender
+				.send((kio::clock::now().into_std(), Bytes::from_static(b"plaintext")))
+				.await
+				.unwrap();
+			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
+				.await
+				.expect("the encrypted payload never arrived")
+				.expect("the connection closed")
+				.unwrap();
+			assert_eq!(payload.as_ref(), b"plaintext", "key size {key_size}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_caller_without_the_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), SrtSocket::builder()).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_wrong_passphrase_is_refused() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(0, "the wrong passphrase");
+		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), caller).await;
+		assert!(accepted.is_err());
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::BadSecret)
+		);
+	}
+
+	/// srt-protocol panics accepting an encrypted caller without a passphrase, taking the listener
+	/// down. One that advertises its key size is refused before that, and the listener keeps serving.
+	#[tokio::test]
+	async fn an_encrypted_caller_is_refused_without_a_passphrase() {
+		let mut server = loopback().await;
+		let caller = SrtSocket::builder().encryption(16, PASSPHRASE);
+		let (accepted, caller) = handshake(&mut server, None, caller).await;
+		assert!(matches!(accepted, Err(Error::Encrypted)));
+		assert_eq!(
+			refusal(caller),
+			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
+		);
+
+		let (accepted, caller) = handshake(&mut server, None, SrtSocket::builder()).await;
+		accepted.expect("the listener stopped serving");
+		caller.expect("a plaintext caller connects");
 	}
 }

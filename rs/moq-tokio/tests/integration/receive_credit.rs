@@ -1005,7 +1005,7 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test receive-credit in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn javascript_partial_frame_gives_way_qmux() {
 	for version in ["moq-lite-06", "moq-transport-18"] {
 		javascript_partial_frame_gives_way_websocket(version).await;
@@ -1013,7 +1013,7 @@ async fn javascript_partial_frame_gives_way_qmux() {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test receive-credit in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn javascript_partial_frame_gives_way_tokio() {
 	for version in ["moq-lite-06", "moq-transport-18"] {
 		javascript_partial_frame_gives_way(version).await;

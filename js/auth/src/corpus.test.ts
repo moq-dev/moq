@@ -1,8 +1,8 @@
 // Replays rs/moq-auth/tests/corpus.json, which the Rust crate replays too, so the two
-// parsers cannot disagree on a token, key, key set, grant, or signable root without both failing.
+// parsers cannot disagree on a token, key, key set, grant, signable root, or scope field without both failing.
 import { describe, expect, test } from "bun:test";
 import * as jose from "jose";
-import { type Access, type Claims, prefixes } from "./claims.ts";
+import { type Access, type Claims, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema } from "./contract.ts";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
@@ -16,6 +16,7 @@ const corpus = (await Bun.file(new URL("../../../rs/moq-auth/tests/corpus.json",
 	sets: Case[];
 	grants: Case[];
 	roots: { root: string; signable: boolean }[];
+	fields: { scope: string[] };
 };
 
 // The claims as the corpus writes them: prefixes reduced, absent roles empty, a capped role
@@ -89,4 +90,8 @@ describe("roots", () => {
 			else await expect(signed).rejects.toThrow();
 		});
 	}
+});
+
+test("fields", () => {
+	expect(Object.keys(ScopeWireSchema.shape).sort()).toEqual(corpus.fields.scope);
 });

@@ -37,7 +37,7 @@ frame duration, so the matrix covers the FFI audio path with a non-default codec
 Each subscriber decodes every audio rendition with what it already has: moq-audio for Rust (the
 `interop-audio` client, since the CLI has no PCM output), `moq-ffi` for Python,
 Go, and C++, `libmoq` for C, `decodebin` on each `audio_N` pad for GStreamer, and
-`@moq/hang`'s libav WebCodecs fallback under Node and Bun. Each writes the first
+the libav WebCodecs fallback (`@moq/libav`) under Node and Bun. Each writes the first
 600 ms of PCM and frame timestamps of each rendition, named by its codec, for
 [`tone.py`](tone.py), which requires the
 publisher's channel count, contiguous timestamps, and each channel's tone carrying
@@ -368,7 +368,8 @@ exports decode through ffmpeg, which also logs each decoded audio frame's
 timestamp. The JS reader is `compat/client.ts`, not the interop subscriber,
 whose API follows the checkout. One copy runs against each package set, using
 only API both have: it reconstructs the catalog, decodes the container, and
-decodes audio through `@moq/hang`'s libav fallback. It copies samples in the
+decodes audio through the libav fallback: the released `@moq/hang/util`'s up to 0.5, and
+`@moq/libav` loaded by the client itself from 0.22. It copies samples in the
 decoder's own layout, since the released fallback garbles every channel past
 the first when converting to planar. The FETCH lanes keep a video-only publisher.
 Before cross-version sessions, current and released media controls each run

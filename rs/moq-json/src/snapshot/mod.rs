@@ -102,7 +102,9 @@ mod test {
 		edit["n"] = json!(1);
 		assert!(matches!(
 			edit.commit(),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		let at = moq_net::Timestamp::from_millis(100).unwrap();
 		producer.mutate(|value| value["n"] = json!(2), at).unwrap();
@@ -126,7 +128,9 @@ mod test {
 			producer.update(&json!({ "n": 1 }), at).unwrap();
 			assert!(matches!(
 				producer.update(&json!({ "n": 2 }), key()),
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 			let _finished = producer.finish().unwrap();
 			assert_eq!(drain(track), vec![json!({ "n": 1 })], "deltas={deltas}");
@@ -144,7 +148,9 @@ mod test {
 			producer.update(&json!({ "n": 1 }), at).unwrap();
 			assert!(matches!(
 				producer.update(&json!({ "n": 2 }), huge),
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 			let _finished = producer.finish().unwrap();
 			assert_eq!(drain(track), vec![json!({ "n": 1 })], "deltas={deltas}");
@@ -685,7 +691,9 @@ mod test {
 		// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 		assert!(matches!(
 			producer.update(&json!({ "n": 99 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 
 		let mut late = producer.consume();
@@ -961,7 +969,9 @@ mod test {
 				},
 				key()
 			),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 
@@ -995,26 +1005,48 @@ mod test {
 	}
 
 	#[test]
-	fn a_dropped_failed_edit_aborts_the_track() {
+	fn a_dropped_failed_edit_stops_the_producer() {
 		let (mut producer, track) = producer(cfg(false));
 		producer.update(&json!({ "keep": true }), key()).unwrap();
 		let mut subscriber = track.subscribe(None).now_or_never().unwrap().unwrap().ordered();
 
 		*producer.modify(key()).unwrap() = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 
-		// The publisher learns the cause at its next edit. The consumer drains the snapshot
-		// that finished, then learns it from the aborted track.
+		// The publisher learns the cause at its next edit. The failure released the track, so the
+		// consumer drains the snapshot that finished and then ends, rather than waiting on a
+		// producer that will never publish again. The helper's broadcast is already gone, so the
+		// reader looks for another route.
 		assert!(matches!(
 			producer.modify(key()),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 		assert!(matches!(
 			subscriber.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(Some(_)))
 		));
+		let end = subscriber.poll_next_group(&kio::Waiter::noop());
+		assert!(
+			matches!(
+				end,
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
+			),
+			"{:?}",
+			end.map(|end| end.map(|group| group.map(|_| ())))
+		);
+
+		// What the producer still answers reports the released track: a late subscriber reads it as
+		// the first reader did.
+		assert!(producer.demand().closed().now_or_never().is_some());
+		let mut late = producer.consume();
 		assert!(matches!(
-			subscriber.poll_next_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Ok(Some(_)))
+		));
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
 		));
 	}
 
@@ -1027,7 +1059,9 @@ mod test {
 		*guard = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 
 		// The caller got the error, so the track stays usable for a smaller value.
@@ -1076,7 +1110,9 @@ mod test {
 		// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 		assert!(matches!(
 			producer.mutate(|value| value["scte35"] = json!(42), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 
 		let guard = producer.modify(ms(101)).unwrap();

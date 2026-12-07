@@ -1,0 +1,27 @@
+{
+	"name": "@moq/browser",
+	"type": "module",
+	"version": "0.0.0",
+	"description": "Browser helpers the @moq/watch and @moq/publish packages share, bundled into each",
+	"license": "(MIT OR Apache-2.0)",
+	"private": true,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"sideEffects": false,
+	"scripts": {
+		"check": "bun check --no-script",
+		"test": "bun test --only-failures"
+	},
+	"dependencies": {
+		"@kixelated/libavjs-webcodecs-polyfill": "^0.5.6",
+		"@moq/hang": "workspace:^",
+		"@moq/libav": "workspace:^",
+		"@moq/signals": "workspace:^"
+	},
+	"devDependencies": {
+		"@moq/clock": "workspace:^",
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

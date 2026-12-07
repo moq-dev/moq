@@ -8,10 +8,11 @@ level = "info"
 # QUIC on UDP. 127.0.0.1 avoids IPv6 flakiness on CI runners.
 bind = "127.0.0.1:4443"
 tls.generate = ["localhost", "127.0.0.1"]
-# Every default version, plus the partial moq-transport-23, which the defaults
-# leave out. Keep in sync with `ALL`
+# Every default version, plus the opt-in moq-lite-08-wip and the partial
+# moq-transport-23, which the defaults leave out. Keep in sync with `ALL`
 # in rs/moq-net/src/version.rs.
 version = [
+    "moq-lite-08-wip",
     "moq-lite-07",
     "moq-lite-06",
     "moq-lite-05",

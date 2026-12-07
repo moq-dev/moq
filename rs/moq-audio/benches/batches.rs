@@ -198,7 +198,7 @@ impl Case {
 		options.config = Config::from_input(self.codec, &input);
 		options.config.sample_rate = CODEC_RATE;
 		let producers = (0..self.producers)
-			.map(|_| Producer::new(&mut broadcast, catalog.clone(), input.clone(), &options).unwrap())
+			.map(|_| Producer::new(&broadcast, catalog.clone(), input.clone(), &options).unwrap())
 			.collect();
 		(broadcast, producers)
 	}

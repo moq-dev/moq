@@ -805,5 +805,8 @@
 		{ "root": "a\\//b", "signable": false },
 		{ "root": "a\\\\\\//b", "signable": false },
 		{ "root": "\\//a", "signable": false }
-	]
+	],
+	"fields": {
+		"scope": ["get", "publish", "put", "root", "subscribe"]
+	}
 }

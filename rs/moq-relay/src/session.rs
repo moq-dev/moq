@@ -172,6 +172,7 @@ impl Registry {
 /// beneath it. `remote` is an IP or CIDR with the port dropped and IPv4-mapped IPv6
 /// folded. `query` and `token` are not fields: they carry the credential.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Filter {
 	/// Session id.
 	pub id: Option<String>,
@@ -201,6 +202,7 @@ pub struct Filter {
 
 /// An IP or a CIDR used to match a session's remote address.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Remote {
 	/// A single address; IPv4-mapped IPv6 folds to IPv4.
 	Ip(IpAddr),
@@ -513,14 +515,16 @@ impl View {
 }
 
 /// `GET /sessions` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct List {
 	/// Matching sessions, credentials omitted.
 	pub sessions: Vec<View>,
 }
 
 /// `POST /sessions/revalidate` body.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Nudged {
 	/// Matching session ids; the re-checks run in the background.
 	pub ids: Vec<String>,
@@ -619,10 +623,7 @@ mod tests {
 		let registry = Registry::new();
 		let mut session = request("abc", "/room", "127.0.0.1:1");
 		session.query = Some("jwt=secret".into());
-		session.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: b"secret".to_vec(),
-		});
+		session.token = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"secret".to_vec()));
 		let _reg = registry.register(session);
 		let list = registry.list(&Filter::default());
 		assert_eq!(list.len(), 1);

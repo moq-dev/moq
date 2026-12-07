@@ -135,7 +135,7 @@ pub struct TextConfig {
 	/// [`VideoConfig::jitter`](crate::catalog::VideoConfig::jitter). A cue written in timestamp
 	/// order adds nothing.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
 	/// How far this rendition's frames reach the transport behind the broadcast's other
@@ -156,7 +156,7 @@ pub struct TextConfig {
 	/// share an origin. It only ever grows over the life of a stream, and is serialized like
 	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default, skip_serializing_if = "crate::catalog::millis::no_delay")]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 
@@ -181,11 +181,33 @@ impl TextConfig {
 			delay: None,
 		}
 	}
+
+	/// Whether both configs use the same cue format, container, and caption channel.
+	///
+	/// A publisher that changes any of them needs a new track name so subscribers can still parse
+	/// retained cues using the original configuration: raw `cea608` pairs carry no channel of their
+	/// own. See the draft's
+	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
+	pub fn same_identity(&self, other: &Self) -> bool {
+		self.format == other.format && self.container == other.container && self.channel == other.channel
+	}
 }
 
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	/// A caption channel is part of the identity: retained `cea608` pairs read under another
+	/// channel would be misrouted.
+	#[test]
+	fn channel_is_part_of_the_identity() {
+		let mut cc1 = TextConfig::new(TextFormat::Cea608);
+		cc1.channel = Some("CC1".into());
+		let mut cc3 = cc1.clone();
+		cc3.channel = Some("CC3".into());
+		assert!(cc1.same_identity(&cc1.clone()));
+		assert!(!cc1.same_identity(&cc3));
+	}
 
 	#[test]
 	fn roundtrip() {

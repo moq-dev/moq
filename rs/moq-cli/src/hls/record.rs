@@ -216,6 +216,10 @@ impl Recording {
 
 	/// Start recording a new identity of a rendition, or queue it behind the one recording.
 	fn add(&mut self, rendition: Arc<Rendition>) -> anyhow::Result<Option<Read>> {
+		// The recording is CMAF with an init per identity; WebVTT subtitles are not recorded.
+		if rendition.kind == Kind::Text {
+			return Ok(None);
+		}
 		let key = (rendition.kind, rendition.name.clone());
 		// Subscribe now: the cursor starts at the oldest row retained when it is created.
 		let cursor = rendition.segments();
@@ -362,9 +366,10 @@ impl Recording {
 					bandwidth: variant.bandwidth,
 					codec: variant.codec.clone(),
 				}),
+				Kind::Text => {}
 			}
 		}
-		master::render(&video, &audio)
+		master::render(&video, &audio, &[])
 	}
 
 	/// End every playlist with `EXT-X-ENDLIST`: the broadcast finished and every cursor drained.
@@ -685,13 +690,11 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: Bytes::copy_from_slice(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
@@ -888,7 +891,7 @@ mod tests {
 				|catalog| {
 					catalog.video.renditions.remove("video1");
 				},
-				publisher.catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		publisher.gop(5);
@@ -945,11 +948,7 @@ mod tests {
 		recorded(dir.path(), "video0").await;
 
 		let Publisher { catalog, video, .. } = publisher;
-		let lost = moq_net::Error::Transport("connection lost".into());
-		for video in video {
-			video.abort(lost.clone());
-		}
-		catalog.abort(lost);
+		drop((video, catalog));
 
 		let ended = kio::clock::timeout(TIMEOUT, recording)
 			.await

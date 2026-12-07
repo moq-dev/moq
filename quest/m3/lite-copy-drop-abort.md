@@ -20,7 +20,7 @@ backtrace into moq-net's subscriber side.
 First write a test that drops a lite session driver while an unsubscribed but read copy
 lingers. If it fires, register lingering copies with `SubscriptionCleanup` or give
 `ServeLoop` a `Drop` that ends `serving` with the session's reason. After
-[drop-track-abort](/quest/m2/drop-track-abort.md) lands, an unfinished drop is the normal
+[drop-track-abort](https://github.com/moq-dev/moq/pull/10616) lands, an unfinished drop is the normal
 ephemeral end, so the check is what readers see (the session's reason vs `Dropped`), not the
 warning. If the test cannot make it fire, delete this quest.
 
@@ -32,7 +32,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10542](https://github.com/moq-dev/moq/issues/10542)
-
-## Related
-
-- [Delete track and datagram producer abort(err)](/quest/m2/drop-track-abort.md) - changes what an unfinished drop means

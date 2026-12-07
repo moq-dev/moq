@@ -56,6 +56,18 @@ describe("cea608 feed", () => {
 		expect(feed.group(10n)).toBe(false);
 	});
 
+	it("carries a pop-on caption loaded in one group into the next", () => {
+		const feed = new Feed("CC1");
+		// RCL, PAC row 15, the text: loaded into hidden memory, so nothing shows yet.
+		expect(feed.group(1n)).toBe(true);
+		const end = play(feed, 0, [pairs(0x14, 0x20), pairs(0x14, 0x60), text("LOADED")]);
+		expect(lines(feed, end)).toEqual([]);
+		// The next group starts at its first pair, an EOC, which displays what the last one loaded.
+		expect(feed.group(2n)).toBe(true);
+		feed.frame(end + 0.5, pairs(0x14, 0x2f));
+		expect(lines(feed, end + 0.5)).toEqual(["LOADED"]);
+	});
+
 	it("resets on a gap in the groups or a group that ended in error", () => {
 		const feed = new Feed("CC1");
 		const end = play(feed, 0, rollUp(1, "BEFORE"));
