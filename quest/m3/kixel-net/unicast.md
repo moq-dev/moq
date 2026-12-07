@@ -18,11 +18,11 @@ Steps:
 - Wire `stream` and `datagram` forwarding into `rs/moq-relay` under the explicit `dial`/`accept` grants (no bypass of grant boundaries; configurable/opt-in limits for concurrent streams and datagram flows).
 - Add multi-hop integration tests (including negative auth tests proving a `subscribe`-only or `publish`-only media token is refused for `stream` and `datagram`) and benchmarks comparing 2-hop `kixel-net` `stream` setup latency (1 RTT), throughput, and concurrent slow bulk streams (verifying zero eviction across N concurrent streams under bufferbloat) plus unreliable `datagram` forwarding and Rust<->JS interop. Run `just check`, `just drafts check`, and `just test interop --all`.
 
-Public API: `kixel-net` and `@kixel/net` `stream`/`datagram` dial and accept APIs, explicit `dial`/`accept` grant fields in `kixel_net::auth::Grant`, and `moq-relay` forwarding limits/config. Wire: `stream` and `datagram` service framing on `kixel-01-wip` (wire phase).
+Public API: `kixel-net` and `@kixel/net` `stream`/`datagram` dial and accept APIs, explicit `dial`/`accept` grant fields in `kixel_net::auth::Grant`, and `moq-relay` forwarding limits/config. Wire: `stream` and `datagram` service framing on `kixel-00-wip` (wire phase).
 
 ## Required
 
-- [kixel-01-wip link protocol](/quest/m3/kixel-net/wire.md) - provides the `kixel-01-wip` link, unified auth grants, and service dispatch
+- [kixel-00-wip link protocol](/quest/m3/kixel-net/wire.md) - provides the `kixel-00-wip` link, unified auth grants, and service dispatch
 
 ## Related
 
