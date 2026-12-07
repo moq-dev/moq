@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.22.1](https://github.com/moq-dev/moq/compare/hang-v0.22.0...hang-v0.22.1) - 2026-12-07
-
-### Other
-
-- updated the following local packages: kio, moq-net, moq-json
-
 ### Changed
 
 - [**breaking**] Declare a fixed nominal duration on each archive timeline and remove the shared duration bound.

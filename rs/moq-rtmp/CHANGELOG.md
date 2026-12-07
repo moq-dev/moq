@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- updated the following local packages: kio, moq-mux, moq-net, hang
+- updated the following local packages: moq-mux
 
 ## [0.3.25](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.3.24...moq-rtmp-v0.3.25) - 2026-11-23
 

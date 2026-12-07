@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- updated the following local packages: kio, moq-mux, moq-net, moq-json, hang, moq-tokio, moq-audio, moq-video, moq-hls, moq-archive, moq-auth, moq-relay, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+- updated the following local packages: moq-mux, moq-audio, moq-video, moq-hls, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
 
 ### Changed
 

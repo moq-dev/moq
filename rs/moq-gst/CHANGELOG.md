@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- updated the following local packages: kio, moq-mux, moq-net, hang, moq-tokio
+- updated the following local packages: moq-mux
 
 ### Changed
 
