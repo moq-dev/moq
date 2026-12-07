@@ -1,6 +1,6 @@
 //! WebVTT: a text rendition written as a `.vtt` file.
 //!
-//! [`Export`] writes one text rendition's cues (see [`text`](crate::container::text)) as a WebVTT
+//! [`Export`] writes one text rendition's cues (see [`text`]) as a WebVTT
 //! file, for a sidecar beside exported media. [`segment`] writes the cues showing during one span,
 //! for a segmented exporter such as HLS.
 
