@@ -1,14 +1,20 @@
-[2m2026-12-06T17:08:45.500704Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m963115351688724 [3mconfigured[0m[2m=[0mfalse
-[2m2026-12-06T17:08:45.506763Z[0m [33m WARN[0m [2mmoq_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m1048576
-[2m2026-12-06T17:08:45.506789Z[0m [33m WARN[0m [2mmoq_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
-[2m2026-12-06T17:08:45.510400Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
-[2m2026-12-06T17:08:45.510569Z[0m [32m INFO[0m [2mmoq_tokio::connection[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://fb.mvfst.net:9448
-[2m2026-12-06T17:08:45.749122Z[0m [32m INFO[0m [2mmoq_tokio::client[0m[2m:[0m connected [3mversion[0m[2m=[0mmoq-transport-16
-[2m2026-12-06T17:08:45.749158Z[0m [32m INFO[0m [2mmoq_tokio::connection[0m[2m:[0m connected [3mpeer[0m[2m=[0mhttps://fb.mvfst.net:9448
-[2m2026-12-06T17:08:46.896410Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe started [3mbroadcast[0m[2m=[0msmoke-js-web-4377-24039.hang [3mtrack[0m[2m=[0mcatalog.json
-[2m2026-12-06T17:08:46.970930Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe started [3mbroadcast[0m[2m=[0msmoke-js-web-4377-24039.hang [3mtrack[0m[2m=[0mvideo
-[2m2026-12-06T17:08:49.055895Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe cancelled [3mbroadcast[0m[2m=[0msmoke-js-web-4377-24039.hang [3mtrack[0m[2m=[0mvideo
-[2m2026-12-06T17:08:49.055949Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe cancelled [3mbroadcast[0m[2m=[0msmoke-js-web-4377-24039.hang [3mtrack[0m[2m=[0mcatalog.json
-[2m2026-12-06T17:08:49.087153Z[0m [33m WARN[0m [2mmoq_net::ietf::session[0m[2m:[0m session error [3merr[0m[2m=[0munknown code=386759528
-[2m2026-12-06T17:08:49.087801Z[0m [33m WARN[0m [2mweb_transport_moq::session[0m[2m:[0m unknown capsule [3mtyp[0m[2m=[0m420171077 [3msize[0m[2m=[0m1
+[2m2026-12-07T01:15:58.364114Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m cluster initialized [3mhop_id[0m[2m=[0m6617824439613124 [3mconfigured[0m[2m=[0mfalse
+[2m2026-12-07T01:15:58.366994Z[0m [33m WARN[0m [2mmoq_sock::bind[0m[2m:[0m UDP receive buffer is smaller than requested; raise `net.core.rmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
+[2m2026-12-07T01:15:58.367011Z[0m [33m WARN[0m [2mmoq_sock::bind[0m[2m:[0m UDP send buffer is smaller than requested; raise `net.core.wmem_max` or expect packet loss under load [3mwanted[0m[2m=[0m8388608 [3mgranted[0m[2m=[0m4194304
+[2m2026-12-07T01:15:58.369847Z[0m [32m INFO[0m [2mmoq_tokio::connection[0m[2m:[0m connecting [3mpeer[0m[2m=[0mhttps://fb.mvfst.net:9448
+[2m2026-12-07T01:15:58.370755Z[0m [32m INFO[0m [2mmoq_relay::cluster[0m[2m:[0m no cluster peers configured; running standalone
+[2m2026-12-07T01:15:58.612806Z[0m [32m INFO[0m [2mmoq_tokio::client[0m[2m:[0m connected [3mversion[0m[2m=[0mmoq-transport-16
+[2m2026-12-07T01:15:58.612841Z[0m [32m INFO[0m [2mmoq_tokio::connection[0m[2m:[0m connected [3mpeer[0m[2m=[0mhttps://fb.mvfst.net:9448
+[2m2026-12-07T01:15:59.391285Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe started [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0mcatalog.json
+[2m2026-12-07T01:15:59.524148Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe started [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0mvideo
+[2m2026-12-07T01:15:59.524178Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe started [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0maudio
+[2m2026-12-07T01:15:59.651883Z[0m [33m WARN[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m object IDs must start at the group's start and increment by 1 [3mobject[0m[2m=[0m49700 [3mexpected[0m[2m=[0m1
+[2m2026-12-07T01:16:01.448307Z[0m [33m WARN[0m [2mmoq_net::model::resume[0m[2m:[0m no route can serve the rest of this group [3mgroup[0m[2m=[0m396300 [3mframe[0m[2m=[0m1 [3merr[0m[2m=[0mtransport: closed
+[2m2026-12-07T01:16:01.448335Z[0m [33m WARN[0m [2mmoq_net::model::resume[0m[2m:[0m no route can serve the rest of this group [3mgroup[0m[2m=[0m396300 [3mframe[0m[2m=[0m1 [3merr[0m[2m=[0mtransport: closed
+[2m2026-12-07T01:16:01.448338Z[0m [33m WARN[0m [2mmoq_mux::container::consumer[0m[2m:[0m current group evicted; skipping to next buffered group [3mtrack[0m[2m=[0m"video" [3mgroup[0m[2m=[0m396300 [3merror[0m[2m=[0mHang(Moq(Transport("closed")))
+[2m2026-12-07T01:16:01.452116Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe cancelled [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0maudio
+[2m2026-12-07T01:16:01.452161Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe cancelled [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0mcatalog.json
+[2m2026-12-07T01:16:01.452174Z[0m [32m INFO[0m [2mmoq_net::ietf::subscriber[0m[2m:[0m subscribe cancelled [3mbroadcast[0m[2m=[0msmoke-js-web-4331-18348.hang [3mtrack[0m[2m=[0mvideo
+[2m2026-12-07T01:16:01.508472Z[0m [33m WARN[0m [2mmoq_net::ietf::session[0m[2m:[0m session error [3merr[0m[2m=[0munknown code=386759528
+[2m2026-12-07T01:16:01.509185Z[0m [33m WARN[0m [2mweb_transport_moq::session[0m[2m:[0m unknown capsule [3mtyp[0m[2m=[0m420171077 [3msize[0m[2m=[0m1
 Error: Broken pipe (os error 32)

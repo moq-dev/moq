@@ -1,12 +1,16 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-22
+[page] https://quichemoq.dev:443 connected via WebTransport
+[page] https://quichemoq.dev:443 negotiated ALPN: moqt-22
+[page] peer SETUP options: vars=[] bytes=[0x7:27B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4172-30350.hang active=true
-[page] announced: broadcast=smoke-rust-4377-25052.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4377-25052.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4377-25052.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4377-25052.hang track=catalog.json
-[page] received catalog hang smoke-rust-4377-25052.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4377-25052.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4377-25052.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4377-25052.hang track=0.avc3
-decoded 4 frames from smoke-rust-4377-25052.hang (vite)
+[page] announced: broadcast=smoke-rust-4331-1270.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4331-1270.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4331-1270.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4331-1270.hang track=catalog.json
+[page] received catalog hang smoke-rust-4331-1270.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4331-1270.hang track=0.avc3
+[page] subscribe written: id=4 broadcast=smoke-rust-4331-1270.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4331-1270.hang track=0.avc3
+decoded 7 frames from smoke-rust-4331-1270.hang (vite)

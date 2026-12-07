@@ -1,11 +1,15 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-22
+[page] https://moq-ng.cloudflare.mediaoverquic.com:443 connected via WebTransport
+[page] https://moq-ng.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-22
+[page] peer SETUP options: vars=[0x4=4096, 0x8=16] bytes=[0x7:29B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4377-518.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4377-518.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4377-518.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4377-518.hang track=catalog.json
-[page] received catalog hang smoke-rust-4377-518.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4377-518.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4377-518.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4377-518.hang track=0.avc3
-decoded 31 frames from smoke-rust-4377-518.hang (vite)
+[page] announced: broadcast=smoke-rust-4331-27059.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4331-27059.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4331-27059.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4331-27059.hang track=catalog.json
+[page] subscribe error: id=2 broadcast=smoke-rust-4331-27059.hang track=catalog.json error=publish done: malformed track reason=malformed track: a copy of an object differs
+[page] catalog subscription ended smoke-rust-4331-27059.hang Stream: publish done: malformed track reason=malformed track: a copy of an object differs
+    at #U (http://localhost:46865/assets/connection-CHjRAAM4.js:1:90311)
+decoded 0 frames from smoke-rust-4331-27059.hang (vite)

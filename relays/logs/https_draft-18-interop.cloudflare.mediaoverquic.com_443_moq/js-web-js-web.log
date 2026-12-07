@@ -1,12 +1,12 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-18
+[page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 connected via WebTransport
+[page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[] bytes=[]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4377-13157.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4377-13157.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4377-13157.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4377-13157.hang track=catalog.json
-[page] received catalog hang smoke-js-web-4377-13157.hang {video: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-js-web-4377-13157.hang track=video
-[page] subscribe written: id=4 broadcast=smoke-js-web-4377-13157.hang track=video
-[page] subscribe ok: id=4 broadcast=smoke-js-web-4377-13157.hang track=video
-[page] received catalog hang smoke-js-web-4377-13157.hang {video: Object, clock: Object}
-decoded 7 frames from smoke-js-web-4377-13157.hang (vite)
+[page] announced: broadcast=smoke-js-web-4331-5807.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4331-5807.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4331-5807.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4331-5807.hang track=catalog.json
+decoded 0 frames from smoke-js-web-4331-5807.hang (vite)

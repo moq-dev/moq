@@ -1,2 +1,13 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-22
-decoded 0 frames from smoke-js-web-4377-20691.hang (vite)
+[page] https://moq-relay.red5.net:4433 connected via WebTransport
+[page] https://moq-relay.red5.net:4433 negotiated ALPN: moqt-22
+[page] peer SETUP options: vars=[] bytes=[]
+[page] subscribe_namespace written: requestId=0
+[page] announced: broadcast=smoke-js-web-4331-32423.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4331-32423.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4331-32423.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4331-32423.hang track=catalog.json
+[page] dropping a group with no head: alias=3 group=401 start=1
+decoded 0 frames from smoke-js-web-4331-32423.hang (vite)

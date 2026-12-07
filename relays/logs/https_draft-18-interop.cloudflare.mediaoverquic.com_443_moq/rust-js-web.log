@@ -1,11 +1,21 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-18
+[page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 connected via WebTransport
+[page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[] bytes=[]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4377-4575.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4377-4575.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4377-4575.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4377-4575.hang track=catalog.json
-[page] received catalog hang smoke-rust-4377-4575.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4377-4575.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4377-4575.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4377-4575.hang track=0.avc3
-decoded 10 frames from smoke-rust-4377-4575.hang (vite)
+[page] announced: broadcast=smoke-rust-4331-10301.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4331-10301.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4331-10301.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4331-10301.hang track=catalog.json
+[page] joining fetch: id=4 group=0
+[page] joining FETCH failed, joining at the next whole group: joining FETCH refused: unregistered (code=0) fetch proxy failed
+[page] received catalog hang smoke-rust-4331-10301.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=6 broadcast=smoke-rust-4331-10301.hang track=0.avc3
+[page] subscribe written: id=6 broadcast=smoke-rust-4331-10301.hang track=0.avc3
+[page] subscribe ok: id=6 broadcast=smoke-rust-4331-10301.hang track=0.avc3
+[page] joining fetch: id=8 group=2
+[page] joining FETCH failed, joining at the next whole group: joining FETCH refused: unregistered (code=0) fetch proxy failed
+[page] dropping a group with no head: alias=6 group=2 start=2
+decoded 7 frames from smoke-rust-4331-10301.hang (vite)

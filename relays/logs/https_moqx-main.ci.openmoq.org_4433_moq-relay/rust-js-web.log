@@ -1,23 +1,20 @@
-[page] negotiated protocol: moqt-16
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
+[page] negotiated protocol: moqt-18
+[page] https://moqx-main.ci.openmoq.org:4433 connected via WebTransport
+[page] https://moqx-main.ci.openmoq.org:4433 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[0xa=100, 0x40b54=13739630055621476366] bytes=[0x7:24B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4377-10360.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4377-10360.hang track=catalog.json
-[page] announced: broadcast=omoqx-test-track active=true
-[page] announced: broadcast=openmoq/ffmpeg/artemis active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k60/loc/h264/1080/60/aac/2 active=true
-[page] subscribe written: id=2 broadcast=smoke-rust-4377-10360.hang track=catalog.json
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/clock/cmaf/h264/1080/30/aac/2 active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/clock/loc/h264/720/30/aac/2 active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/akamai_cmaf/loc/h264/720/29_97/opus/2 active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2 active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/clock/loc/h264/720/30/opus/2/msf/catalog/2000/dgram active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/bbb_4k30/cmaf/h264/1080/30/aac/2/msf/catalog/2000/1/0/alt4 active=true
-[page] announced: broadcast=openmoq/moq2ts/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=true
-[page] announced: broadcast=openmoq/aiomoqt/mtt_00/artemis_launch/msfts/h265/1080/59_94/s302m_aac_ac3/_/msf/catalog/2002/_/0/_/20000/348 active=true
-[page] subscribe ok: id=2 broadcast=smoke-rust-4377-10360.hang track=catalog.json
-[page] received catalog hang smoke-rust-4377-10360.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4377-10360.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4377-10360.hang track=0.avc3
-[page] dropping a group with no head: alias=4 group=2
-[page] subscribe ok: id=4 broadcast=smoke-rust-4377-10360.hang track=0.avc3
-decoded 5 frames from smoke-rust-4377-10360.hang (vite)
+[page] announced: broadcast=smoke-rust-4331-23501.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4331-23501.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4331-23501.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4331-23501.hang track=catalog.json
+[page] joining fetch: id=4 group=0
+[page] received catalog hang smoke-rust-4331-23501.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=6 broadcast=smoke-rust-4331-23501.hang track=0.avc3
+[page] join head: group=0 objects=1
+[page] subscribe written: id=6 broadcast=smoke-rust-4331-23501.hang track=0.avc3
+[page] subscribe ok: id=6 broadcast=smoke-rust-4331-23501.hang track=0.avc3
+[page] joining fetch: id=8 group=0
+[page] join head: group=0 objects=20
+decoded 25 frames from smoke-rust-4331-23501.hang (vite)

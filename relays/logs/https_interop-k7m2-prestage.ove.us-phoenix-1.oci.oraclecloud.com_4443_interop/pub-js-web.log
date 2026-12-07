@@ -1,7 +1,6 @@
-publishing smoke-js-web-4377-30827.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
+publishing smoke-js-web-4331-20094.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
 [page] negotiated protocol: moqt-22
-[page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4172-596.hang active=true
-[page] announced: broadcast=smoke-js-web-4377-30827.hang active=true
-[page] announced: broadcast=smoke-rust-4172-596.hang active=false
-[page] announced: broadcast=smoke-js-web-4172-16357.hang active=true
+[page] https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 connected via WebTransport
+[page] https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 negotiated ALPN: moqt-22
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+[page] peer SETUP options: vars=[] bytes=[]

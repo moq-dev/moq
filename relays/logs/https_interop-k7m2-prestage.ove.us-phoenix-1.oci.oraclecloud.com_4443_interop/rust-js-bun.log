@@ -1,16 +1,15 @@
-https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop connected via WebTransport
-https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop negotiated ALPN: moqt-22
+https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 connected via WebTransport
+https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 negotiated ALPN: moqt-22
+peer SETUP options: vars=[] bytes=[]
 connected version=moq-transport-22
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4211-5697.hang active=true
-announced: broadcast=smoke-rust-4377-15800.hang active=true
-subscribe start: id=2 broadcast=smoke-rust-4377-15800.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-rust-4377-15800.hang track=catalog.json
-subscribe error: id=2 broadcast=smoke-rust-4377-15800.hang track=catalog.json error=SUBSCRIBE error: not_supported (code=3) 
+announced: broadcast=smoke-rust-4331-12997.hang active=true
+subscribe start: id=2 broadcast=smoke-rust-4331-12997.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-rust-4331-12997.hang track=catalog.json
+subscribe error: id=2 broadcast=smoke-rust-4331-12997.hang track=catalog.json error=SUBSCRIBE error: not_supported (code=3) 
 error: SUBSCRIBE error: not_supported (code=3) 
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-js-web-4211-5697.hang active=false
-announced: broadcast=smoke-rust-4377-15800.hang active=false
+announced: broadcast=smoke-rust-4331-12997.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,

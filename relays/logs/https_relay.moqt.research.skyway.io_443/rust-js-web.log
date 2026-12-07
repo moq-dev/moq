@@ -1,3 +1,11 @@
+[page] No available adapters.
+[page] [video] rendering with Canvas2D: no adapter
 [page] negotiated protocol: moqt-18
+[page] https://relay.moqt.research.skyway.io:443 connected via WebTransport
+[page] https://relay.moqt.research.skyway.io:443 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[] bytes=[0x7:8B, 0x1fff:0B]
 [page] subscribe_namespace written: requestId=0
-decoded 0 frames from smoke-rust-4377-5878.hang (vite)
+[page] subscribe_namespace error: SubscribeNamespace rejected: typeId=0x5
+[page] broadcast discovery failed; broadcasts resolve on request only. Error: SubscribeNamespace rejected: typeId=0x5
+    at http://localhost:45443/assets/connection-CHjRAAM4.js:1:79501
+decoded 0 frames from smoke-rust-4331-4123.hang (vite)
