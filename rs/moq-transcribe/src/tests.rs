@@ -279,7 +279,6 @@ fn texts(frames: &[(u64, serde_json::Value)]) -> String {
 async fn a_late_finalize_answer_closes_the_utterance_before_the_pause() {
 	let mut source = Source::new();
 	let (transcriber, output, fake) = transcriber(&source, |_| {});
-	fake.late_finalize.store(true, Ordering::SeqCst);
 	tokio::spawn(transcriber.run());
 	transcript_entry(&output).await;
 	source.publish(5, false);
@@ -294,7 +293,10 @@ async fn a_late_finalize_answer_closes_the_utterance_before_the_pause() {
 	// the backend to finalize, and audio resumes before the backend answers.
 	let first = source.at;
 	source.publish(3, true);
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	fake.hold.store(true, Ordering::SeqCst);
 	kio::clock::sleep(Duration::from_secs(4)).await;
+	fake.hold.store(false, Ordering::SeqCst);
 	let second = source.at;
 	source.publish(5, true);
 	source.publish(12, false);
@@ -373,6 +375,145 @@ async fn a_skip_while_a_segment_revises_ends_the_group_at_it() {
 async fn a_skip_after_a_final_with_nothing_left_to_finalize_ends_the_group_at_it() {
 	// The fake's segment is final at five words: the Finalize at the skip finds nothing to answer.
 	speak_across_lost_audio(5).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_after_an_utterance_end_held_past_a_break_keeps_its_group() {
+	// Codex round 5, finding 2: the utterance open at a break ends normally, but the backend's
+	// answers lag the audio, so the next utterance's results arrive after the session crossed it.
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	let first = source.at;
+	source.publish(5, true);
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	fake.hold.store(true, Ordering::SeqCst);
+	// The utterance ends in the pause, then more speech runs into lost audio.
+	source.publish(10, false);
+	let second = source.at;
+	source.publish(3, true);
+	let skipped = source.at;
+	source.drop(5);
+	let third = source.at;
+	source.publish(3, true);
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	fake.hold.store(false, Ordering::SeqCst);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the first utterance");
+	frames(&mut group).await;
+	assert_eq!(group.start, first);
+	let mut group = subscriber
+		.recv_group()
+		.await
+		.unwrap()
+		.expect("the utterance before the break");
+	let before = frames(&mut group).await;
+	assert_eq!(group.start, second, "the speech before the break is captioned");
+	assert_eq!(before.last().unwrap().1["text"], "w5 w6 w7");
+	assert_eq!(before.last().unwrap().1["end"], skipped as f64 / 1e6);
+	let mut group = subscriber
+		.recv_group()
+		.await
+		.unwrap()
+		.expect("the utterance after the break");
+	frames(&mut group).await;
+	assert_eq!(group.start, third);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_session_replays_no_speech_it_rereads() {
+	// Codex round 5, finding 3: a session restarted before the source advances rereads its newest
+	// group, which the session before already heard.
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	// Speech runs to the source's edge as the subscriber leaves.
+	source.publish(5, true);
+	let edge = source.at;
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	drop(subscriber);
+	while fake.open.load(Ordering::SeqCst) != 0 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+
+	let mut subscriber = subscribe_live(&output).await;
+	while fake.opened.load(Ordering::SeqCst) == 1 {
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+	source.publish(12, false);
+	let next = source.at;
+	source.publish(5, true);
+	source.publish(12, false);
+
+	loop {
+		let group = subscriber.recv_group().await.unwrap().expect("the next utterance");
+		// The group the first session published may be delivered again; skip it.
+		if group.start < edge {
+			continue;
+		}
+		assert_eq!(group.start, next, "the reread speech opened a group");
+		break;
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_across_two_breaks_before_any_answer_ends_a_group_at_each() {
+	// Codex round 5, finding 1: a fill sends audio across two breaks before the backend answers.
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+
+	source.publish(20, false);
+	let first = source.at;
+	source.publish(3, true);
+	source.drop(5);
+	// Five words end in a final segment: the Finalize at the next break finds nothing to answer.
+	let second = source.at;
+	source.publish(5, true);
+	let gap = source.at;
+	source.drop(5);
+	let third = source.at;
+	source.publish(3, true);
+	source.publish(30, false);
+	utter_live(&mut source, &output, &fake).await;
+
+	// The backend answers nothing until the run closes.
+	fake.hold.store(true, Ordering::SeqCst);
+	let (start, after) = read_time(&output, third + PACKET).await;
+	assert_eq!(start, third, "speech past the second break joined the group before it");
+	assert!(!texts(&after).contains("w7"), "{}", texts(&after));
+	fake.hold.store(false, Ordering::SeqCst);
+
+	let opened = fake.opened.load(Ordering::SeqCst);
+	let (start, between) = read_time(&output, second + PACKET).await;
+	assert_eq!(start, second);
+	assert_eq!(between.last().unwrap().1["end"], gap as f64 / 1e6);
+	let (start, _) = read_time(&output, first + PACKET).await;
+	assert_eq!(start, first);
+	assert_eq!(
+		fake.opened.load(Ordering::SeqCst),
+		opened,
+		"the run kept every group it heard"
+	);
 }
 
 #[tokio::test(start_paused = true)]

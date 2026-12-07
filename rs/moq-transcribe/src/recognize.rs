@@ -7,9 +7,15 @@
 //! falls inside the first result's audio, or else that result's first word. Each result is one
 //! frame: interim results revise the open segment, and a final result ends it, so the next result
 //! opens the next segment. The backend's utterance end finishes the group at the last word's end.
+//!
+//! Every event carries the stretch of audio it falls in, split at each break in what the backend
+//! heard. No group spans a break: a result from a later stretch ends the utterance open before it,
+//! and one from a stretch the recognizer already left is ignored.
 
 use bytes::Bytes;
 use serde::Serialize;
+
+use crate::timeline::Point;
 
 /// How many consecutive final segments must agree on a language before the rendition takes it.
 const AGREE: u32 = 3;
@@ -34,6 +40,8 @@ pub(crate) struct Heard {
 	pub final_: bool,
 	/// The result answers a request to finalize: no utterance end follows it.
 	pub finalized: bool,
+	/// The stretch of audio it belongs to.
+	pub stretch: u64,
 	pub text: String,
 	pub words: Vec<Word>,
 }
@@ -42,11 +50,11 @@ pub(crate) struct Heard {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
 	/// The backend heard speech start.
-	Onset(u64),
+	Onset(Point),
 	/// A recognition result.
 	Heard(Heard),
 	/// The backend heard the utterance end, after its last word ending here.
-	End(u64),
+	End(Point),
 }
 
 /// What the recognizer asks its writer to do.
@@ -105,21 +113,12 @@ struct Utterance {
 	ending: bool,
 }
 
-/// A break in the audio the backend heard, where it was asked to finalize.
-#[derive(Clone, Copy, Debug)]
-struct Cut {
-	/// Where the audio sent before the break ends.
-	at: u64,
-	/// An utterance was open at the break.
-	open: bool,
-}
-
 /// Recognition state for one backend session.
 #[derive(Debug, Default)]
 pub(crate) struct Recognizer {
 	utterance: Option<Utterance>,
 	/// A speech onset heard while silent, for the next result to start its group at.
-	onset: Option<u64>,
+	onset: Option<Point>,
 	/// No group starts before this: the previous group's end.
 	floor: u64,
 	/// No group reaches this: the next group a gap run must not overlap.
@@ -128,8 +127,8 @@ pub(crate) struct Recognizer {
 	lang: Option<(String, u32)>,
 	/// Set once the rendition took a language.
 	agreed: bool,
-	/// The break no result past has arrived yet.
-	cut: Option<Cut>,
+	/// The stretch of audio being transcribed: events from earlier ones are ignored.
+	stretch: u64,
 }
 
 impl Recognizer {
@@ -155,41 +154,42 @@ impl Recognizer {
 			.is_some_and(|utterance| utterance.pending.is_some())
 	}
 
-	/// Mark a break at `at` in the audio sent, where the backend was asked to finalize: no group
-	/// spans it. The first result past it ends the utterance open before it, whether or not the
-	/// backend answered, and a result before it arriving once that utterance closed opens nothing.
-	/// A break marked while another awaits its first result past it merges into the earlier one.
-	pub fn cut(&mut self, at: u64) {
-		if self.cut.is_none() {
-			self.cut = Some(Cut {
-				at,
-				open: self.utterance.is_some(),
-			});
-		}
+	/// Move on to `stretch`, past a break in the audio: the utterance open before it ends with what
+	/// was heard, and events still to come from before it are ignored.
+	pub fn advance(&mut self, stretch: u64) -> Vec<Output> {
+		let mut out = Vec::new();
+		self.step(stretch, &mut out);
+		out
 	}
 
 	/// Handle one event, returning what to write.
 	pub fn event(&mut self, event: Event) -> Vec<Output> {
 		let mut out = Vec::new();
 		match event {
-			Event::Onset(at) => {
+			Event::Onset(onset) => {
 				// Speech past a break starts the next utterance, even while the one before is open.
-				let free = self.utterance.is_none() || self.cut.is_some_and(|cut| at >= cut.at);
-				if free && self.ceiling.is_none_or(|ceiling| at < ceiling) {
-					self.onset = Some(at);
+				let free = match onset.stretch.cmp(&self.stretch) {
+					std::cmp::Ordering::Less => false,
+					std::cmp::Ordering::Equal => self.utterance.is_none(),
+					std::cmp::Ordering::Greater => true,
+				};
+				if free && self.ceiling.is_none_or(|ceiling| onset.at < ceiling) {
+					self.onset = Some(onset);
 				}
 			}
 			Event::Heard(heard) => self.heard(heard, &mut out),
-			Event::End(at) => {
-				self.onset = None;
+			// Only the stretch being transcribed has an utterance to end.
+			Event::End(end) if end.stretch == self.stretch => {
+				self.onset = self.onset.filter(|onset| onset.stretch > end.stretch);
 				if let Some(utterance) = &mut self.utterance {
-					utterance.end = utterance.end.max(at);
+					utterance.end = utterance.end.max(end.at);
 					match utterance.pending {
 						Some(_) => utterance.ending = true,
 						None => self.finish(&mut out),
 					}
 				}
 			}
+			Event::End(_) => {}
 		}
 		out
 	}
@@ -203,7 +203,7 @@ impl Recognizer {
 				finalized: true,
 				..pending
 			};
-			self.heard(heard, &mut out);
+			self.revise(heard, &mut out);
 		}
 		if self.utterance.is_some() {
 			self.finish(&mut out);
@@ -211,40 +211,52 @@ impl Recognizer {
 		out
 	}
 
+	/// Move on to a later `stretch`, ending the utterance open before it.
+	fn step(&mut self, stretch: u64, out: &mut Vec<Output>) {
+		if stretch <= self.stretch {
+			return;
+		}
+		out.extend(self.close());
+		self.stretch = stretch;
+		self.onset = self.onset.filter(|onset| onset.stretch >= stretch);
+	}
+
 	fn heard(&mut self, heard: Heard, out: &mut Vec<Output>) {
-		let start = heard.words.first().map_or(heard.start, |word| word.start);
-		let end = heard.words.last().map_or(heard.end, |word| word.end).max(start);
+		// A late answer from audio before a break the session already moved past.
+		if heard.stretch < self.stretch {
+			return;
+		}
+		// The first result past a break: the utterance open before it ends there.
+		self.step(heard.stretch, out);
 
 		// Speech reaching the next kept group ends the utterance there, and opens none.
+		let start = heard.words.first().map_or(heard.start, |word| word.start);
 		if self.ceiling.is_some_and(|ceiling| start >= ceiling) {
 			self.onset = None;
 			out.extend(self.close());
 			return;
 		}
+		self.revise(heard, out);
+	}
 
-		if let Some(cut) = self.cut {
-			if start >= cut.at {
-				// The first result past the break: the utterance open before it ends there.
-				self.cut = None;
-				if self.utterance.is_some() {
-					out.extend(self.close());
-				}
-			} else if cut.open && self.utterance.is_none() {
-				// A late answer for the utterance the break already closed.
-				return;
-			}
-		}
+	/// Apply a result from the stretch being transcribed.
+	fn revise(&mut self, heard: Heard, out: &mut Vec<Output>) {
+		let start = heard.words.first().map_or(heard.start, |word| word.start);
+		let end = heard.words.last().map_or(heard.end, |word| word.end).max(start);
 
 		let utterance = match &mut self.utterance {
 			Some(utterance) => utterance,
 			None => {
-				// A result with nothing heard opens nothing.
-				if heard.text.is_empty() && heard.words.is_empty() {
+				// A result with nothing heard opens nothing, nor does one wholly before the previous
+				// group's end, as when a restarted session rereads audio a group already covers.
+				if (heard.text.is_empty() && heard.words.is_empty()) || end <= self.floor {
 					return;
 				}
 				// The onset starts the group when it belongs to this result's audio.
 				let key = match self.onset.take() {
-					Some(onset) if (heard.start..=start).contains(&onset) => onset,
+					Some(onset) if onset.stretch == heard.stretch && (heard.start..=start).contains(&onset.at) => {
+						onset.at
+					}
 					_ => start,
 				}
 				.max(self.floor);
@@ -392,9 +404,20 @@ pub(crate) mod tests {
 			end: words.last().map_or(0, |word| word.end),
 			final_,
 			finalized: false,
+			stretch: 0,
 			text,
 			words,
 		}
+	}
+
+	/// A time in the first stretch.
+	pub(crate) fn point(at: u64) -> Point {
+		Point { at, stretch: 0 }
+	}
+
+	/// `heard` in `stretch`.
+	fn within(stretch: u64, heard: Heard) -> Heard {
+		Heard { stretch, ..heard }
 	}
 
 	fn json(output: &Output) -> serde_json::Value {
@@ -407,7 +430,7 @@ pub(crate) mod tests {
 	#[test]
 	fn an_utterance_is_one_group_of_revised_segments() {
 		let mut recognizer = Recognizer::default();
-		assert!(recognizer.event(Event::Onset(900_000)).is_empty());
+		assert!(recognizer.event(Event::Onset(point(900_000))).is_empty());
 
 		let mut first = heard(false, vec![word("hello", 1_000_000, 1_200_000)]);
 		first.start = 800_000;
@@ -452,7 +475,7 @@ pub(crate) mod tests {
 		assert_eq!(json(&out[0])["id"], 1);
 
 		// The utterance end waits for the open segment's final.
-		assert!(recognizer.event(Event::End(1_900_000)).is_empty());
+		assert!(recognizer.event(Event::End(point(1_900_000))).is_empty());
 		let out = recognizer.event(Event::Heard(heard(true, vec![word("friend", 1_600_000, 1_950_000)])));
 		assert_eq!(json(&out[0])["final"], true);
 		assert_eq!(
@@ -468,7 +491,7 @@ pub(crate) mod tests {
 	#[test]
 	fn an_onset_outside_the_result_is_ignored() {
 		let mut recognizer = Recognizer::default();
-		recognizer.event(Event::Onset(100_000));
+		recognizer.event(Event::Onset(point(100_000)));
 		let mut result = heard(false, vec![word("late", 5_000_000, 5_200_000)]);
 		result.start = 4_000_000;
 		let out = recognizer.event(Event::Heard(result));
@@ -482,7 +505,7 @@ pub(crate) mod tests {
 		result.start = 1_000_000;
 		result.end = 2_000_000;
 		assert!(recognizer.event(Event::Heard(result)).is_empty());
-		assert!(recognizer.event(Event::End(2_000_000)).is_empty());
+		assert!(recognizer.event(Event::End(point(2_000_000))).is_empty());
 		assert_eq!(recognizer.open(), None);
 	}
 
@@ -561,7 +584,7 @@ pub(crate) mod tests {
 	fn a_group_never_starts_before_the_previous_one_ends() {
 		let mut recognizer = Recognizer::default();
 		recognizer.event(Event::Heard(heard(true, vec![word("one", 1_000_000, 2_000_000)])));
-		recognizer.event(Event::End(2_000_000));
+		recognizer.event(Event::End(point(2_000_000)));
 		let out = recognizer.event(Event::Heard(heard(false, vec![word("two", 1_900_000, 2_500_000)])));
 		assert!(matches!(
 			out[..],
@@ -574,12 +597,25 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn a_late_final_for_a_group_closed_at_a_break_opens_none() {
+	fn a_result_wholly_before_the_floor_opens_nothing() {
+		// A restarted session rereads audio the group before it already covers.
+		let mut recognizer = Recognizer::new(2_000_000, None);
+		recognizer.event(Event::Onset(point(1_900_000)));
+		let mut reread = heard(true, vec![word("again", 1_900_000, 2_000_000)]);
+		reread.finalized = true;
+		assert!(recognizer.event(Event::Heard(reread)).is_empty());
+		assert_eq!(recognizer.open(), None);
+		// New speech opens the next group.
+		let out = recognizer.event(Event::Heard(heard(false, vec![word("new", 2_500_000, 2_700_000)])));
+		assert!(matches!(out[..], [Output::Frame { group: 2_500_000, .. }]));
+	}
+
+	#[test]
+	fn a_late_final_for_a_stretch_left_behind_opens_none() {
 		let mut recognizer = Recognizer::default();
 		recognizer.event(Event::Heard(heard(false, vec![word("before", 1_000_000, 1_900_000)])));
-		recognizer.cut(1_900_000);
-		// The group closes with its interim text, before the backend's final arrives.
-		let out = recognizer.close();
+		// The idle fallback gives up on the stretch before the backend's final arrives.
+		let out = recognizer.advance(1);
 		assert_eq!(
 			out[1],
 			Output::Finish {
@@ -591,9 +627,13 @@ pub(crate) mod tests {
 		let mut late = heard(true, vec![word("before", 1_000_000, 1_950_000)]);
 		late.finalized = true;
 		assert!(recognizer.event(Event::Heard(late)).is_empty());
+		assert!(recognizer.event(Event::End(point(1_950_000))).is_empty());
 		assert_eq!(recognizer.open(), None);
+		// Advancing to a stretch already reached changes nothing.
+		assert!(recognizer.advance(1).is_empty());
 		// Speech past the break opens the next group.
-		let out = recognizer.event(Event::Heard(heard(false, vec![word("after", 2_500_000, 2_700_000)])));
+		let after = within(1, heard(false, vec![word("after", 2_500_000, 2_700_000)]));
+		let out = recognizer.event(Event::Heard(after));
 		assert!(matches!(out[..], [Output::Frame { group: 2_500_000, .. }]));
 	}
 
@@ -601,15 +641,23 @@ pub(crate) mod tests {
 	fn the_first_result_past_a_break_ends_the_utterance_before_it() {
 		let mut recognizer = Recognizer::default();
 		recognizer.event(Event::Heard(heard(false, vec![word("one", 1_000_000, 1_300_000)])));
-		recognizer.cut(1_500_000);
 		// A regular final already in flight ends the segment, and the Finalize finds nothing left.
 		recognizer.event(Event::Heard(heard(
 			true,
 			vec![word("one", 1_000_000, 1_300_000), word("two", 1_300_000, 1_500_000)],
 		)));
 		assert_eq!(recognizer.open(), Some(1_000_000));
-		recognizer.event(Event::Onset(2_000_000));
-		let mut three = heard(false, vec![word("three", 2_100_000, 2_300_000)]);
+		// An onset past the break neither ends the utterance nor is lost to it.
+		assert!(
+			recognizer
+				.event(Event::Onset(Point {
+					at: 2_000_000,
+					stretch: 1
+				}))
+				.is_empty()
+		);
+		assert_eq!(recognizer.open(), Some(1_000_000));
+		let mut three = within(1, heard(false, vec![word("three", 2_100_000, 2_300_000)]));
 		three.start = 2_000_000;
 		let out = recognizer.event(Event::Heard(three));
 		assert_eq!(
@@ -628,8 +676,175 @@ pub(crate) mod tests {
 			}]
 		));
 		// The break is passed: later speech joins the new utterance.
-		recognizer.event(Event::Heard(heard(false, vec![word("four", 2_400_000, 2_600_000)])));
+		let four = within(1, heard(false, vec![word("four", 2_400_000, 2_600_000)]));
+		recognizer.event(Event::Heard(four));
 		assert_eq!(recognizer.open(), Some(2_000_000));
+	}
+
+	#[test]
+	fn breaks_crossed_before_any_answer_each_end_a_group() {
+		// Codex round 5, finding 1: a fill sends audio across two breaks before the first answer.
+		let mut recognizer = Recognizer::default();
+		let mut groups = Vec::new();
+		for (stretch, at) in [(0, 1_000_000), (1, 3_000_000), (2, 5_000_000)] {
+			let speech = within(stretch, heard(false, vec![word("w", at, at + 500_000)]));
+			for output in recognizer.event(Event::Heard(speech)) {
+				if let Output::Finish { group, end } = output {
+					groups.push((group, end));
+				}
+			}
+		}
+		assert_eq!(groups, vec![(1_000_000, 1_500_000), (3_000_000, 3_500_000)]);
+		assert_eq!(recognizer.open(), Some(5_000_000));
+	}
+
+	#[test]
+	fn speech_after_an_utterance_end_before_a_break_opens_its_group() {
+		// Codex round 5, finding 2: the utterance open at a break ends normally, then the next
+		// one's results, from before the break, arrive.
+		let mut recognizer = Recognizer::default();
+		recognizer.event(Event::Heard(heard(true, vec![word("one", 1_000_000, 1_500_000)])));
+		let out = recognizer.event(Event::End(point(1_500_000)));
+		assert!(matches!(out[..], [Output::Finish { group: 1_000_000, .. }]));
+		let out = recognizer.event(Event::Heard(heard(false, vec![word("two", 2_000_000, 2_400_000)])));
+		assert!(matches!(out[..], [Output::Frame { group: 2_000_000, .. }]));
+		// The answer to the Finalize at the break ends it there.
+		let mut finalized = heard(true, vec![word("two", 2_000_000, 2_500_000)]);
+		finalized.finalized = true;
+		let out = recognizer.event(Event::Heard(finalized));
+		assert_eq!(
+			out[1],
+			Output::Finish {
+				group: 2_000_000,
+				end: 2_500_000
+			}
+		);
+	}
+
+	/// A deterministic xorshift generator, so a failing seed replays.
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			self.0 ^= self.0 << 13;
+			self.0 ^= self.0 >> 7;
+			self.0 ^= self.0 << 17;
+			self.0
+		}
+
+		fn below(&mut self, n: u64) -> u64 {
+			self.next() % n
+		}
+	}
+
+	#[test]
+	fn seeded_stretches_keep_groups_inside_them_and_apart() {
+		// Stretch `s` holds audio from `s * STRIDE` for `LEN`, as `map` clamps every time into it.
+		const STRIDE: u64 = 10_000_000;
+		const LEN: u64 = 6_000_000;
+		let inside = |stretch: u64, at: u64| (stretch * STRIDE..=stretch * STRIDE + LEN).contains(&at);
+
+		for seed in 1..=300u64 {
+			let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+			let mut recognizer = Recognizer::default();
+			let mut outputs = Vec::new();
+			for stretch in 0..6u64 {
+				let mut at = stretch * STRIDE;
+				let mut words = Vec::new();
+				while at + 400_000 < stretch * STRIDE + LEN {
+					let step = 50_000 + rng.below(300_000);
+					let event = match rng.below(10) {
+						0 => {
+							words.clear();
+							Event::Onset(Point { at, stretch })
+						}
+						1 => {
+							let end = words.last().map_or(at, |word: &Word| word.end);
+							words.clear();
+							Event::End(Point { at: end, stretch })
+						}
+						// A late answer from the stretch before.
+						2 if stretch > 0 => {
+							let late = (stretch - 1) * STRIDE + rng.below(LEN - 200_000);
+							let mut late = within(
+								stretch - 1,
+								heard(rng.below(2) == 0, vec![word("late", late, late + 200_000)]),
+							);
+							late.finalized = rng.below(2) == 0;
+							Event::Heard(late)
+						}
+						_ => {
+							words.push(word("w", at, at + step));
+							let final_ = rng.below(3) == 0;
+							let mut result = within(stretch, heard(final_, words.clone()));
+							result.finalized = final_ && rng.below(3) == 0;
+							if final_ {
+								words.clear();
+							}
+							Event::Heard(result)
+						}
+					};
+					outputs.extend(recognizer.event(event));
+					at += step;
+					// The idle fallback gives up on the stretch now and then.
+					if rng.below(25) == 0 {
+						outputs.extend(recognizer.advance(stretch + 1));
+						break;
+					}
+				}
+			}
+			outputs.extend(recognizer.close());
+
+			// Every group stays inside the stretch it starts in, and finished groups never overlap.
+			let mut open: Option<u64> = None;
+			let mut finished: Vec<(u64, u64)> = Vec::new();
+			for output in &outputs {
+				match output {
+					Output::Frame { group, timestamp, .. } => {
+						let stretch = group / STRIDE;
+						assert!(
+							inside(stretch, *group),
+							"seed {seed}: group {group} outside its stretch"
+						);
+						assert!(
+							inside(stretch, *timestamp),
+							"seed {seed}: frame {timestamp} leaves group {group}"
+						);
+						let segment = json(output);
+						let end = (segment["end"].as_f64().unwrap() * 1e6).round() as u64;
+						assert!(
+							inside(stretch, end),
+							"seed {seed}: segment end {end} leaves group {group}"
+						);
+						match open {
+							Some(key) => assert_eq!(key, *group, "seed {seed}: two groups open at once"),
+							None => {
+								assert!(
+									finished.iter().all(|(key, _)| key != group),
+									"seed {seed}: group {group} reopened"
+								);
+								open = Some(*group);
+							}
+						}
+					}
+					Output::Finish { group, end } => {
+						assert_eq!(open.take(), Some(*group), "seed {seed}: finished a group not open");
+						assert!(inside(group / STRIDE, *end), "seed {seed}: group {group} ends at {end}");
+						finished.push((*group, *end));
+					}
+					Output::Lang(_) => {}
+				}
+			}
+			assert_eq!(open, None, "seed {seed}: close left a group open");
+			for pair in finished.windows(2) {
+				assert!(
+					pair[0].1 <= pair[1].0,
+					"seed {seed}: {:?} overlaps {:?}",
+					pair[0],
+					pair[1]
+				);
+			}
+		}
 	}
 
 	#[test]

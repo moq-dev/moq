@@ -204,7 +204,7 @@ async fn session(
 						// The backend hears no break in audio it was never sent: at audio the read
 						// skipped it is asked to finalize, as at a pause in delivery.
 						if chunk.skipped && !finalized {
-							cut(&mut recognizer, &timeline);
+							timeline.split();
 							sender.send(Command::Finalize).await?;
 						}
 						timeline.push(chunk.timestamp, chunk.len());
@@ -237,14 +237,14 @@ async fn session(
 					}
 					// Without audio the backend hears no utterance end. An utterance still revising
 					// a segment is asked to finalize it, once; any other, or one asked already, ends
-					// with what was heard.
+					// with what was heard, and later answers from before the pause are dropped.
 					let command = match recognizer.open() {
 						Some(_) if recognizer.revising() && !finalized => {
-							cut(&mut recognizer, &timeline);
+							timeline.split();
 							Command::Finalize
 						}
 						Some(_) => {
-							writer.apply(recognizer.close())?;
+							writer.apply(recognizer.advance(timeline.split()))?;
 							Command::KeepAlive
 						}
 						None => Command::KeepAlive,
@@ -271,13 +271,6 @@ async fn session(
 		hear(&ctx.store, start..end, &reader);
 	}
 	result.map(|()| finished)
-}
-
-/// Mark a break where the audio sent so far ends, before asking the backend to finalize there.
-fn cut(recognizer: &mut Recognizer, timeline: &Timeline) {
-	if let Some(end) = timeline.end() {
-		recognizer.cut(end);
-	}
 }
 
 /// Count `span` as heard, but for the audio `reader` skipped, which a later run may still get.
@@ -551,7 +544,7 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 				Some(chunk) if chunk.timestamp < ceiling => {
 					// As in a live session: no group spans audio the read skipped.
 					if chunk.skipped {
-						cut(&mut recognizer, &timeline);
+						timeline.split();
 						sender.send(Command::Finalize).await?;
 					}
 					timeline.push(chunk.timestamp, chunk.len());
@@ -596,31 +589,61 @@ async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)
 	Ok(collector.groups)
 }
 
-/// A backend event on the source clock, or `None` when it falls before the audio still mapped.
+/// A backend event on the source clock, tagged with the stretch it falls in, or `None` when it
+/// falls before the audio still mapped.
+///
+/// A result belongs to the stretch of its first word, or of its window's start with none. Words
+/// from a later stretch are dropped and every end is clamped to the stretch's audio, so no result
+/// reaches across a break.
 fn map(timeline: &Timeline, event: backend::Event) -> Option<recognize::Event> {
 	Some(match event {
 		backend::Event::Onset(at) => recognize::Event::Onset(timeline.source(at)?),
 		backend::Event::End(at) => recognize::Event::End(timeline.source_end(at)?),
 		backend::Event::Heard(heard) => {
-			let words = heard
-				.words
+			let window = timeline.source(heard.start)?;
+			let mut stretch = None;
+			let mut words = Vec::with_capacity(heard.words.len());
+			let mut dropped = false;
+			for word in heard.words {
+				let start = timeline.source(word.start)?;
+				let stretch = *stretch.get_or_insert(start.stretch);
+				if start.stretch > stretch {
+					dropped = true;
+					continue;
+				}
+				words.push((word, start.at));
+			}
+			let stretch = stretch.unwrap_or(window.stretch);
+			let limit = timeline.stretch_end(stretch)?;
+			let end = |at| timeline.source_end(at).map(|point| point.at.min(limit));
+			// Dropped words leave the transcript: what is left reads as its words.
+			let text = match dropped {
+				true => words
+					.iter()
+					.map(|(word, _)| word.text.as_str())
+					.collect::<Vec<_>>()
+					.join(" "),
+				false => heard.text,
+			};
+			let words = words
 				.into_iter()
-				.map(|word| {
+				.map(|(word, start)| {
 					Some(recognize::Word {
+						start,
+						end: end(word.end)?,
 						text: word.text,
-						start: timeline.source(word.start)?,
-						end: timeline.source_end(word.end)?,
 						confidence: word.confidence,
 						lang: word.lang,
 					})
 				})
 				.collect::<Option<Vec<_>>>()?;
 			recognize::Event::Heard(recognize::Heard {
-				start: timeline.source(heard.start)?,
-				end: timeline.source_end(heard.end)?,
+				start: window.at.min(limit),
+				end: end(heard.end)?,
 				final_: heard.final_,
 				finalized: heard.finalized,
-				text: heard.text,
+				stretch,
+				text,
 				words,
 			})
 		}
