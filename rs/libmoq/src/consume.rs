@@ -1130,8 +1130,8 @@ impl Consume {
 	}
 
 	/// Subscribe to a track's metadata by name, delivering each frame's header alone, group by
-	/// group in arrival order, and a gap for each group that failed partway, each borrowed for
-	/// its callback.
+	/// group in start order, and a gap for groups it read past, skipped or failed partway, as
+	/// [`Self::raw_track`] does, each borrowed for its callback.
 	pub fn meta_track(
 		&mut self,
 		broadcast: Id,
