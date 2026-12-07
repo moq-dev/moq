@@ -45,10 +45,13 @@ fn bench_receive_timestamps(c: &mut Criterion<ThreadCpu>) {
 fn bench_stream(c: &mut Criterion<ThreadCpu>) {
 	const PAYLOAD: usize = 1200;
 	let mut group = c.benchmark_group("frames_stream");
-	group.throughput(Throughput::Bytes(PAYLOAD as u64));
 	for frames in [1, 8, 64] {
 		// Each frame spends a type byte, a two-byte offset at most, and a two-byte length.
 		let len = PAYLOAD / frames - 6;
+		let mut encoded = Vec::new();
+		stream_frames(&mut encoded, frames, len);
+		assert!(encoded.len() <= PAYLOAD);
+		group.throughput(Throughput::Bytes(encoded.len() as u64));
 		let mut buf = Vec::with_capacity(PAYLOAD);
 		group.bench_function(BenchmarkId::new("encode", frames), |b| {
 			b.iter(|| {
@@ -57,9 +60,6 @@ fn bench_stream(c: &mut Criterion<ThreadCpu>) {
 				black_box(&buf);
 			})
 		});
-		let mut encoded = Vec::new();
-		stream_frames(&mut encoded, frames, len);
-		assert!(encoded.len() <= PAYLOAD);
 		let encoded = Bytes::from(encoded);
 		group.bench_function(BenchmarkId::new("decode", frames), |b| {
 			b.iter(|| black_box(decode_frames(encoded.clone())))

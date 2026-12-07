@@ -294,6 +294,11 @@ impl Run {
 		Ok(())
 	}
 
+	/// The forced key updates each side started; a routine one in flight refuses them
+	pub(super) fn key_updates(&self) -> [usize; 2] {
+		self.updated
+	}
+
 	pub(super) fn done(&self) -> bool {
 		self.steps >= 16
 			&& self
@@ -318,10 +323,6 @@ impl Run {
 		}
 		if self.migrate {
 			prop_assert_eq!(pair.server_conn_mut(self.handles[1]).remote_address(), pair.client.addr);
-		}
-		if self.key_updates {
-			// Nothing precedes the client's first, so it always starts.
-			prop_assert!(self.updated[0] > 0, "the client never updated its keys");
 		}
 		Ok(())
 	}
@@ -374,12 +375,13 @@ fn cancellation_and_migration_with_one_stream_credit() {
 	}
 }
 
-/// Key updates on both sides while the transfers run over a path that reorders and queues into a
-/// shallow buffer until it drops, so packets of both key phases arrive late and out of order.
+/// Key updates on both sides while the transfers run over a path that reorders and queues deep
+/// into a buffer until it drops, so packets of both key phases arrive late and out of order.
 #[test]
 fn key_updates_under_reordering_and_bufferbloat() {
 	let mut link = Link::default();
-	link.bottleneck = Some(Bottleneck::new(1_000_000, 12_000, false));
+	// 40 ms of queue at 1 MB/s, twice the one-way latency
+	link.bottleneck = Some(Bottleneck::new(1_000_000, 40_000, false));
 	link.reorder = 0.05;
 	link.reorder_delay = Duration::from_millis(15);
 	let case = Case {
@@ -412,5 +414,6 @@ fn key_updates_under_reordering_and_bufferbloat() {
 		}),
 	};
 	let outcome = run(&case).unwrap();
+	assert_eq!(outcome.key_updates, [1, 1]);
 	assert_eq!(outcome, run(&case).unwrap());
 }

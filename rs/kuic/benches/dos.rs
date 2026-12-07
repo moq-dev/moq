@@ -88,8 +88,8 @@ fn received(remote: SocketAddr, data: BytesMut) -> Received {
 	}
 }
 
-/// Short header datagrams whose connection IDs the server never issued, which its authenticated
-/// generator rejects before any lookup.
+/// Short header datagrams whose connection IDs the server never issued: they miss every route
+/// (connection IDs, path IDs, and reset tokens), then fail the authenticated generator's check.
 fn bench_miss(c: &mut Criterion<ThreadCpu>) {
 	let mut group = c.benchmark_group("dos_miss");
 	group.throughput(Throughput::Elements(BATCH as u64));

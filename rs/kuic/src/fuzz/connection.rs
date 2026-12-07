@@ -332,6 +332,9 @@ struct Wire {
 	capture: Option<Vec<Vec<u8>>>,
 	/// Judges each datagram against QUIC's rules, panicking on the first that breaks one.
 	rules: Rules,
+	/// Whether datagrams keep the ECN codepoint they were sent with, so ECN validation passes and
+	/// a later CE mark reaches congestion control; the plain ops' runs strip it, as they always did.
+	ecn: bool,
 }
 
 impl Wire {
@@ -348,7 +351,7 @@ impl Wire {
 				to.inbound.push_back(Inbound {
 					data: BytesMut::from(datagram),
 					remote: from,
-					ecn: None,
+					ecn: transmit.ecn.filter(|_| self.ecn),
 					tampered: None,
 				});
 			}
@@ -371,6 +374,7 @@ impl Pair {
 			wire: Wire {
 				capture: None,
 				rules: Rules::new(),
+				ecn: extensions,
 			},
 		};
 

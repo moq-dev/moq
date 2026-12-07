@@ -84,7 +84,11 @@ symbol stripping. Prefix direct calls with
   attempt it starts in the two phases a driver uses (a repeat Initial buffers until
   the accept finishes), or hands a dialing client a datagram from its server, or
   decodes an address validation or Retry token, raw or sealed under the harness's key
-  so the payload parser is reached. A token that decodes re-encodes to its input.
+  so the payload parser is reached. A token that decodes re-encodes to its input. Both
+  endpoints run on fixed keys, the client on zero-length connection IDs and the server
+  on unauthenticated ones, so the seeds (a Retry, the Initial answering it, and the
+  server's first flight) replay into the same paths: the client's connection, the
+  token checks, and the stateless reset.
 
 - `mux_wire` decodes a QMux transport parameter block, which re-encodes stably, or
   hands a fresh QMux connection a peer's records at any draft, decoding each frame and

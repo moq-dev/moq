@@ -57,16 +57,18 @@ impl Protection {
 		&self.name
 	}
 
-	/// An unsealed short-header packet carrying `len` payload bytes, with room for the tag.
+	/// An unsealed short-header packet carrying `len` payload bytes, with room for the tag; its
+	/// first byte and packet number are [`Self::seal`]'s to write.
 	pub fn packet(&self, len: usize) -> BytesMut {
 		let mut packet = BytesMut::zeroed(HEADER_LEN + len + self.client.packet.local.tag_len());
-		packet[0] = 0x43; // Short header, fixed bit, four-byte packet number.
 		packet[1..PN_OFFSET].fill(0x42);
 		packet
 	}
 
-	/// Seal a [`Self::packet`] as packet number `number`: the payload, then the header.
+	/// Seal a [`Self::packet`] as packet number `number`: the payload, then the header. Rewrites
+	/// the first byte that header protection masked, so a packet can be sealed again in place.
 	pub fn seal(&self, number: u64, packet: &mut [u8]) {
+		packet[0] = 0x43;
 		packet[PN_OFFSET..HEADER_LEN].copy_from_slice(&(number as u32).to_be_bytes());
 		self.client
 			.packet
@@ -176,6 +178,7 @@ mod tests {
 			let mut packet = protection.packet(1200);
 			packet[HEADER_LEN..HEADER_LEN + 1200].fill(0x70);
 			let mut plain = packet.clone();
+			plain[0] = 0x43; // Short header, fixed bit, four-byte packet number.
 			plain[PN_OFFSET..HEADER_LEN].copy_from_slice(&7u32.to_be_bytes());
 			protection.seal(7, &mut packet);
 			assert_ne!(packet, plain, "{}", protection.name());

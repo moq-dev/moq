@@ -313,6 +313,8 @@ fn spec() -> impl Strategy<Value = Spec> {
 struct Outcome {
 	/// Whether each side, client then server, sent in a way priority alone orders
 	prioritized: [bool; 2],
+	/// The forced key updates each side, client then server, started
+	key_updates: [usize; 2],
 	elapsed: Duration,
 	client: String,
 	server: String,
@@ -639,6 +641,7 @@ fn run(case: &Case) -> Result<Outcome, TestCaseError> {
 
 	Ok(Outcome {
 		prioritized,
+		key_updates: extra.as_ref().map_or([0; 2], workloads::Run::key_updates),
 		elapsed: pair.time - start,
 		client: format!("{:?}", pair.client_conn_mut(client_ch).stats()),
 		server: format!("{:?}", pair.server_conn_mut(server_ch).stats()),
