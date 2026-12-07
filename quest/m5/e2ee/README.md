@@ -54,7 +54,7 @@ Rejected:
 
 - Declared names only (`reserve_track` over an enumerated universe): it cannot serve an open-ended name such as a moq-stats prefix or presence query, so the e2ee `requests()` could not mirror moq-net.
 - A name-directory track: a directory the publisher writes is the catalog again and still needs every name in advance. One the subscriber writes requires viewers to publish, links each request to a visible subscriber path, and races the subscription it serves.
-- Requests that carry an encrypted semantic name beside a one-way name: it needs a moq-lite and moq-transport field that every relay forwards, and a moq-net `track(name)` signature change that breaks the trait mirror. The relay forwards one coalesced subscriber's field, so a relay-authorized party without the secret could race a bad one and get the name refused for everyone. Its field leaks the same rounded length.
+- Requests that carry an encrypted semantic name beside a one-way name: it needs a moq-lite and moq-transport field that every relay forwards, and a moq-net `track(name)` signature change. The relay forwards one coalesced subscriber's field, so a relay-authorized party without the secret could race a bad one and get the name refused for everyone. Its field leaks the same rounded length.
 - One-way names for declared tracks and reversible ones for dynamic tracks: one semantic name would have two physical names, so it would not always mean the same content, and a subscriber cannot know which one the publisher serves.
 
 The broadcast wrappers merged in [#5876](https://github.com/moq-dev/moq/pull/5876) with `reserve_track`, which still serves declared names; [rust-publish](/quest/m5/e2ee/rust-publish.md) needs nothing more (maintainer, 2026-10-19).
@@ -63,8 +63,7 @@ Noted 2026-10-31 from [moq-dev/moq#7307](https://github.com/moq-dev/moq/pull/730
 
 - moq-net's `Lister` has only `poll_wanted`/`poll_unwanted`
   (`rs/moq-net/src/model/listing.rs:601` on be39188000), no async forms, so
-  neither the e2ee wrapper nor the trait mirror has them. Add them to the
-  wrapper once moq-net does.
+  the e2ee wrapper has none either. Add them to the wrapper once moq-net does.
 
 Before `@moq/e2ee` is first published, add its entrypoints to the API
 Extractor declaration checks, which analyze only published packages since

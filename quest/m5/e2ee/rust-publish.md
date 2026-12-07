@@ -40,3 +40,7 @@ now provides.
   so nonces never repeat. moq-e2ee's `create_track` already does this.
 
 Public API: TBD in [e2ee README](/quest/m5/e2ee/README.md)'s integration design (narrow bridge vs targeted publisher entry points). Wire: none.
+
+## Waiting
+
+- Maintainer (action): run the dedicated `/quest-plan` session tracked on [e2ee README](/quest/m5/e2ee/README.md) to settle how `moq-e2ee` connects to `moq-mux`, `moq-video`, and `moq-audio` now that `net-wrap` was deleted (verify: integration shape and `Public API:` are recorded here and this wait is deleted).

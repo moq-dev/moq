@@ -69,7 +69,8 @@ Guidance, for the implementer to confirm against the tree:
   a maintainer accepts it by deleting it with the decision recorded. Decided
   2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0-urgent`
   filing only for the specific rows and instruction increases covered by an
-  accepted cost decision recorded on the landing PR (per `rs/kuic/AGENTS.md:11`);
+  accepted cost decision posted by a write-access maintainer (in a PR review or
+  comment, never plain PR body text, per `rs/kuic/AGENTS.md:11`);
   any row over the bound beyond its accepted allowance, or any unaccepted row,
   still fails the workflow and files a `0-urgent` quest (rejected: skipping
   the whole landing on any acceptance marker; filing `0-urgent` even on
