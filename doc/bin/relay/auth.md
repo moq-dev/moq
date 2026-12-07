@@ -536,8 +536,9 @@ leaves or the drain deadline passes: `drain_timeout` from the revocation, or
 the deadline of a shutdown already under way. At a zero `drain_timeout` the
 GOAWAY leaves no time to act on it and the session closes at once with
 `GoawayTimeout`. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
-to the same deadline and then closed, as in a shutdown drain. The grant's
-`expires` does not cut that drain short. Once the connection credential has
+to the same deadline and then closed, as in a shutdown drain. The connection
+grant's `expires` does not cut that drain short, though a request token's grant
+still ends its request at its own `expires`. Once the connection credential has
 left the session, for example because its grant expired while in-band
 credentials kept the session open, a later `Reconnect` drains nothing.
 Revoking an in-band credential's lease with `Reconnect` withdraws only that
