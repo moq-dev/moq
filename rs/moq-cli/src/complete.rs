@@ -299,7 +299,7 @@ fn cameras(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 #[cfg(feature = "capture")]
 fn displays(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(desktop(|desktop| desktop.displays), |display| {
+		sources(moq_video::capture::displays(), |display| {
 			Candidate::described(
 				display.id.clone(),
 				format!("{} ({}x{})", display.name, display.width, display.height),
@@ -313,43 +313,27 @@ fn displays(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 #[cfg(feature = "capture")]
 fn windows(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(
-			desktop(|desktop| {
-				desktop
-					.windows
-					.iter()
-					.map(|window| (window.id.clone(), crate::devices::describe(window, &desktop.apps)))
-					.collect::<Vec<_>>()
-			}),
-			|(id, description)| Candidate::described(id.clone(), description.clone()),
-		)
+		sources(moq_video::capture::windows(), |window| {
+			let title = if window.title.is_empty() {
+				"(untitled)"
+			} else {
+				&window.title
+			};
+			Candidate::described(window.id.clone(), format!("{} - {title}", window.app))
+		})
 		.await
 	})
 }
 
-/// Complete `--app` from the applications this machine is running, where they
-/// can be captured.
+/// Complete `--app` from the applications this machine is running.
 #[cfg(feature = "capture")]
 fn apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(
-			desktop(|desktop| {
-				desktop
-					.apps
-					.into_iter()
-					.filter(|app| app.source().is_some())
-					.collect::<Vec<_>>()
-			}),
-			|app| Candidate::described(app.id.clone(), app.name.clone()),
-		)
+		sources(moq_video::capture::apps(), |app| {
+			Candidate::described(app.id.clone(), app.name.clone())
+		})
 		.await
 	})
-}
-
-/// One part of the desktop listing.
-#[cfg(feature = "capture")]
-async fn desktop<T>(part: impl FnOnce(moq_video::capture::Desktop) -> Vec<T>) -> Result<Vec<T>, moq_video::Error> {
-	moq_video::capture::desktop().await.map(part)
 }
 
 /// Complete `--microphone` from the audio inputs this machine has.

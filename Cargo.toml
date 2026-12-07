@@ -50,6 +50,7 @@ default-members = [
     "rs/moq-stats",
     "rs/moq-tokio",
     "rs/moq-transcode",
+    "rs/moq-transcribe",
     "rs/moq-uring",
     "rs/moq-video",
     "rs/moq-webrtc",
