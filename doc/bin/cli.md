@@ -152,8 +152,8 @@ moq ... export --video-name hd --audio off mkv > hd.mkv
 moq ... export --text-name captions.en vtt > captions.vtt
 ```
 
-Text renditions in `vtt`, `ttml`, `utf8`, or `transcript` format reach every
-muxed export: `fmp4` and `mp4` write a `wvtt` WebVTT track (not yet for `ttml`),
+Text renditions in `vtt`, `ttml`, `utf8`, or `transcript` format reach the
+`fmp4`, `mp4`, `mkv`, and `hls` exports (`flv` and `ts` write no text): `fmp4` and `mp4` write a `wvtt` WebVTT track (not yet for `ttml`),
 `mkv` an `S_TEXT/WEBVTT` track (`S_TEXT/UTF8` for `utf8`), and `hls` a WebVTT
 subtitles rendition in the playlists it serves (`hls --output` doesn't save subtitles
 yet, see [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852)). `vtt` and `subrip` write one text rendition as a sidecar

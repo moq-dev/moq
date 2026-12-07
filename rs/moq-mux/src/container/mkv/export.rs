@@ -1297,12 +1297,11 @@ impl<S: Stream> Export<S> {
 		let duration = end.saturating_sub(start).max(1);
 
 		let zero = self.fragment_duration == Some(Duration::ZERO);
-		if zero && let Some(open) = self.cluster.take() {
-			self.held = Some(Block::Cue(key, cue));
-			return Ok(Some(open.finish()));
-		}
 		let roll_over = match &self.cluster {
 			None => true,
+			// A zero cap closes a cluster a reconfiguration left open with the cue in it, so a
+			// frame parked behind the cue keeps its place.
+			Some(_) if zero => false,
 			Some(cluster) => {
 				start >= cluster.start_ticks
 					&& (!cluster.fits(start)

@@ -1,8 +1,9 @@
 //! Timed text: the cues a text rendition carries, whatever its [format](hang::catalog::TextFormat).
 //!
 //! A [`Decoder`] turns each text-native format into [`Cue`]s once, so every exporter writes the
-//! same cues: `vtt` passes through, `utf8` cues each end at the next, `ttml` becomes a cue per
-//! paragraph, and a `transcript` becomes one cue per final segment. Interim transcript revisions
+//! same cues: `vtt` keeps each cue's text and settings (dropping `STYLE` and `REGION` blocks),
+//! `utf8` cues each end at the next, `ttml` becomes a cue per paragraph, and a `transcript`
+//! becomes one cue per final segment. Interim transcript revisions
 //! never become cues. The [WebVTT](crate::container::vtt) and [SubRip](crate::container::srt)
 //! sidecars write one rendition's cues in start order, each once every cue starting before it is
 //! final, which [`Decoder::settled`] tells a segmented exporter too.

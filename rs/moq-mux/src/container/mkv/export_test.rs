@@ -872,6 +872,40 @@ async fn reconfigured_zero_duration_drains_open_cluster() {
 	);
 }
 
+/// A cue that goes out before a frame, into the cluster a switch to a zero cap left open, closes
+/// that cluster and keeps the frame behind it.
+#[tokio::test(start_paused = true)]
+async fn reconfigured_zero_duration_keeps_the_frame_behind_a_cue() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let mut utf8 = add_text(&mut live, ".utf8", TextFormat::Utf8, None, None);
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, false)).unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = drain_now(&mut exporter).await.unwrap();
+
+	// The cue is final once its successor arrives, and waits for the next frame to go out.
+	utf8.write(raw_frame(500_000, b"hi", true)).unwrap();
+	utf8.write(raw_frame(1_500_000, b"", false)).unwrap();
+	out.extend(drain_now(&mut exporter).await.unwrap());
+	let mut exporter = exporter.with_fragment_duration(std::time::Duration::ZERO);
+	live.track.write(video_frame(2_000_000, false)).unwrap();
+	out.extend(drain_now(&mut exporter).await.unwrap());
+
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = exporter.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+	assert_eq!(count_blocks(&[], &out), 3, "every video frame is written");
+	let (_, blocks) = text_blocks(&out);
+	let cues: Vec<_> = blocks.iter().map(|block| (block.at, block.data.as_str())).collect();
+	assert_eq!(cues, [(500, "hi")]);
+}
+
 /// The next chunk, required to be ready without another frame arriving.
 async fn chunk_now(exporter: &mut crate::container::mkv::Export<crate::catalog::Consumer>) -> Bytes {
 	kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next())
