@@ -86,6 +86,17 @@ const EVICT_SLACK: usize = 64;
 /// groups, small enough that a write never scans a long queue.
 const EVICT_SCAN: usize = 4;
 
+/// What a debt payment may shed once no stale whole group is left to evict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payment {
+	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
+	/// records, so a writing track never grows without bound.
+	Write,
+	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
+	/// a judgment, which only a write's growth justifies.
+	Shrink,
+}
+
 /// One pass over the eviction order at a fixed cache time.
 #[derive(Clone, Copy)]
 pub(super) struct ExpiryScan {
@@ -167,7 +178,7 @@ pub struct Info {
 	///
 	/// A track is all timed or all untimed: every frame on a timed track
 	/// carries a timestamp, none on an untimed one does, and a write that doesn't match
-	/// is refused with [`Error::TimestampMismatch`]. Defaults to `None` (untimed). On
+	/// is refused with [`StreamError::TimestampMismatch`]. Defaults to `None` (untimed). On
 	/// Lite05+ it is reported in TRACK_INFO and the publisher zigzag-delta encodes
 	/// per-frame timestamps at this scale on the wire; on moq-transport it is the
 	/// `ID_TIMESCALE` (`0x40B70`) Track Property. A track received without one (pre-Lite05
@@ -367,24 +378,26 @@ impl Info {
 	///
 	/// A track is all timed or all scale-less, so a frame must match it: a scaled timestamp
 	/// on a scale-less track, or an [unscaled](Timestamp::unscaled) one on a timed track, is
-	/// [`Error::TimestampMismatch`], as is a timestamp the track's scale can't hold. A writer
+	/// [`StreamError::TimestampMismatch`], as is a timestamp the track's scale can't hold. A writer
 	/// that changes state before its frame reaches the track, such as signing or encrypting
 	/// it, rescales first so a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
 		match (timestamp.scale(), self.timescale) {
-			(Some(_), Some(timescale)) => timestamp.convert(timescale).map_err(|_| Error::TimestampMismatch),
+			(Some(_), Some(timescale)) => timestamp
+				.convert(timescale)
+				.map_err(|_| Error::Stream(StreamError::TimestampMismatch)),
 			(None, None) => Ok(timestamp),
-			_ => Err(Error::TimestampMismatch),
+			_ => Err(Error::Stream(StreamError::TimestampMismatch)),
 		}
 	}
 
 	/// [`Self::rescale`] for a frame of group `key`: a scale-less track's frame carries its
-	/// group's key, so any other is [`Error::TimestampMismatch`]. A writer that changes state
+	/// group's key, so any other is [`StreamError::TimestampMismatch`]. A writer that changes state
 	/// before its frame reaches the group checks this first, as with [`Self::rescale`].
 	pub fn rescale_in(&self, timestamp: Timestamp, key: u64) -> Result<Timestamp> {
 		let timestamp = self.rescale(timestamp)?;
 		match timestamp.scale() {
-			None if timestamp.value() != key => Err(Error::TimestampMismatch),
+			None if timestamp.value() != key => Err(Error::Stream(StreamError::TimestampMismatch)),
 			_ => Ok(timestamp),
 		}
 	}
@@ -681,6 +694,14 @@ impl Fed {
 	fn is_none(&self) -> bool {
 		matches!(self, Self::Groups(groups) if groups.is_empty())
 	}
+
+	/// Whether a subscription feeds group `key` to the copy.
+	fn covers(&self, key: u64) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
@@ -804,6 +825,8 @@ pub(crate) struct TrackState {
 	// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
 	// track's largest position once it was reported: anything received past that outdates it.
 	object_edge: Option<((u64, u64), Position)>,
+	// The immediate upstream speaks moq-transport, even if it sent no Track Properties.
+	moq_transport_upstream: bool,
 	// The narrowest budget any upstream subscription feeding this copy asked, `None` while none
 	// asked a live join: a group whose stream that upstream reset as too old may have been
 	// judged under it, so the verdict stands only for a reader no wider.
@@ -1107,10 +1130,10 @@ pub(super) struct Neighbors {
 
 impl Neighbors {
 	/// Refuse a `start` that rewinds past a neighbor's, or ties one, with
-	/// [`Error::TimestampMismatch`], or say how the group holds it: starts strictly increase.
+	/// [`StreamError::TimestampMismatch`], or say how the group holds it: starts strictly increase.
 	pub(super) fn admit(&self, start: Timestamp) -> Result<group::Origin> {
 		if self.floor.is_some_and(|floor| start <= floor) || self.ceiling.is_some_and(|ceiling| start >= ceiling) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		Ok(if self.late {
 			group::Origin::Unverified
@@ -1663,6 +1686,26 @@ impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
 	pub(super) fn cached_handle(&self, key: u64) -> Option<group::Handle> {
 		self.lookup.get(&key).map(|slot| slot.serving().clone())
+	}
+
+	/// See [`Consumer::owed_from`].
+	fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		if self.dropped.contains(&key) {
+			return None;
+		}
+		match self.cached_handle(key) {
+			Some(group) if group.is_aborted() || group.is_finished() => None,
+			// Still arriving, even below the start: an older subscription's group a reader drains.
+			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
+			// Below the start, or past what its subscription feeds, only a fetch still waiting
+			// on it is owed.
+			None if self.start.key().is_some_and(|start| key < start) || !self.fed.covers(key) => {
+				self.fills.read().awaits(key).then_some(from)
+			}
+			// Arrived and since let go, or a gap the live feed gave up on.
+			None if self.arrivals.covers(key..key.saturating_add(1)) => None,
+			None => Some(from),
+		}
 	}
 
 	/// The head lent for group `key`, taken; see [`Consumer::lend_head`].
@@ -2623,7 +2666,7 @@ impl TrackState {
 	fn kept_drops(&self) -> u64 {
 		match self.anchors.received() {
 			true => u64::MAX,
-			false => self.edge(),
+			false => self.next_key(),
 		}
 	}
 
@@ -4011,16 +4054,6 @@ impl TrackState {
 		self.pin_held(flips);
 	}
 
-	/// Whether fill `id` holds `accepted` and awaits `awaiting` already.
-	pub(super) fn fill_holds_as(
-		&self,
-		id: u64,
-		accepted: Option<u64>,
-		awaiting: &Option<(ops::Range<u64>, Order)>,
-	) -> bool {
-		self.fill_holds.is(id, accepted, awaiting)
-	}
-
 	/// Publishing ended: drop the ingress scope, whose session a reader still draining the
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
@@ -4322,8 +4355,8 @@ impl TrackState {
 		Deferred(std::mem::take(&mut self.deferred))
 	}
 
-	/// One past every key this track holds, or 0 on an empty track. No key exceeds the reserved
-	/// `u64::MAX`, so it never overflows.
+	/// One past every key this track holds, or 0 on an empty track: where the live edge
+	/// stands against the end. No key exceeds the reserved `u64::MAX`, so it never overflows.
 	fn next_key(&self) -> u64 {
 		self.max_key.map_or(0, |max| max + 1)
 	}
@@ -4554,12 +4587,26 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(pool, cap);
+				self.pay_debt(pool, cap, Payment::Write);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
 			None => self.debt = 0,
 		}
+	}
+
+	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
+	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
+	/// never records, frames being read, or the live edge. Returns what it freed.
+	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
+		let pool = self.cache.pool().clone();
+		// Paid from a budget of its own, so what the shrink leaves unpaid never becomes debt a
+		// later write pays by shedding what a shrink spares.
+		let owed = std::mem::replace(&mut self.debt, share.min(pool.reclaimable()));
+		let budget = self.debt;
+		let paid = self.pay_debt(&pool, share, Payment::Shrink);
+		self.debt = owed.saturating_sub(budget - self.debt);
+		paid
 	}
 
 	/// Whether this track's oldest evictable group was accessed at or before the
@@ -4590,8 +4637,18 @@ impl TrackState {
 	/// is larger than the remaining debt it is left in place and the debt carries
 	/// over, so a small write never evicts a huge group (once the debt does cover
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
-	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64) -> u64 {
+	///
+	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
+	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
+	/// justifies costing a reader its records or the frames it is reading.
+	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
+		// A write samples a handful of candidates; a shrink, which nothing retries, offers
+		// every one.
+		let scan = match payment {
+			Payment::Write => EVICT_SCAN,
+			Payment::Shrink => self.evict.len(),
+		};
 		let mut paid = 0u64;
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
@@ -4599,7 +4656,7 @@ impl TrackState {
 		// itself cannot pay.
 		let mut swept = true;
 		for _ in 0..self.evict.len() {
-			if self.debt == 0 || paid >= cap || scanned >= EVICT_SCAN {
+			if self.debt == 0 || paid >= cap || scanned >= scan {
 				swept = self.debt == 0 || paid >= cap;
 				break;
 			}
@@ -4641,7 +4698,8 @@ impl TrackState {
 			// The full footprint including overhead, so even empty groups repay
 			// their share of the budget when evicted.
 			let size = slot.cache_size();
-			if size > self.debt {
+			// A shrink has no later write to carry the rest to, so its last victim may overshoot.
+			if size > self.debt && payment == Payment::Write {
 				self.evict.push_front((key, stamp));
 				return paid;
 			}
@@ -4654,6 +4712,9 @@ impl TrackState {
 			let freed = size.saturating_sub(self.lost_bill.size().saturating_sub(billed));
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(size);
+		}
+		if payment == Payment::Shrink {
+			return paid;
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -5143,7 +5204,7 @@ impl TrackState {
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
 	fn reaches(&self, fin: u64) -> bool {
-		let edge = self.edge();
+		let edge = self.next_key();
 		edge >= fin
 			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.drops.gaps(&(edge..fin)).next().is_none()
@@ -5155,11 +5216,6 @@ impl TrackState {
 	/// it after this: not a late group below it, nor a recreated or fetched copy of it.
 	fn largest_settled(&self) -> bool {
 		self.is_complete() && !self.cache.largest_open()
-	}
-
-	/// One past the highest key produced: where the live edge stands against the end.
-	fn edge(&self) -> u64 {
-		self.max_key.map_or(0, |max| max + 1)
 	}
 
 	/// Whether a group below `fin` the wire subscription still owes has yet to arrive.
@@ -6365,7 +6421,7 @@ impl Writer<'_> {
 	/// refused before the group exists, so a refused frame leaves no group behind.
 	fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		// A request not yet accepted has no timescale to place the frame by.
 		self.modify()?
@@ -6769,7 +6825,7 @@ impl Producer {
 	}
 
 	/// Tie the track to `home`, the broadcast it was created in, whose closing ends a track
-	/// still read when its last producer leaves with [`Error::Unroutable`].
+	/// still read when its last producer leaves with [`StreamError::Unroutable`](crate::StreamError::Unroutable).
 	pub(super) fn homed(self, home: broadcast::Home) -> Self {
 		let _ = self.alive.home.set(home);
 		self
@@ -6840,14 +6896,14 @@ impl Producer {
 	///
 	/// A timed track converts that timestamp into its timescale, as [`Self::write_frame`] does; a
 	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A timestamp that
-	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
+	/// doesn't match the track, or that its scale can't hold, is [`StreamError::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
 	/// group that it never produced or dropped, from just past its previous append (from 0
 	/// before the first, even after [`Requests::create_group`]), as [`Requests::skip_groups`]
 	/// would: consecutive appends name the span between their starts. A drop given there stays
 	/// a drop. The skipped starts are then final: creating one is refused. A start at or before
-	/// a group this track holds, or below an earlier append, is [`Error::TimestampMismatch`],
+	/// a group this track holds, or below an earlier append, is [`StreamError::TimestampMismatch`],
 	/// like a rewound frame (a skipped start is [`Error::Skipped`]).
 	///
 	/// The same broadcast, track, and group start always name the same content, and nothing
@@ -6886,7 +6942,7 @@ impl Producer {
 			return Err(coding::BoundsExceeded.into());
 		}
 		if state.max_key.is_some_and(|max| start <= max) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		if let Some(fin) = state.final_key()
 			&& start >= fin
@@ -6898,7 +6954,7 @@ impl Producer {
 		}
 		// Below the head an append settled: the producer said it will not go back.
 		if state.appended.is_some_and(|head| start < head) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 
 		let track = state.info.clone().unwrap();
@@ -7069,11 +7125,22 @@ impl Producer {
 	/// session's wire reports where its publisher placed them (see [`Self::anchored`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn received(&self) {
-		if let Ok(mut state) = self.modify()
-			&& state.anchors == Anchors::Local
-		{
-			state.anchors = Anchors::Refused;
-			state.placing += 1;
+		self.received_from(false);
+	}
+
+	/// Mark a copy received over moq-transport before exposing it to readers.
+	#[cfg(feature = "async")]
+	pub(crate) fn received_moq_transport(&self) {
+		self.received_from(true);
+	}
+
+	fn received_from(&self, moq_transport: bool) {
+		if let Ok(mut state) = self.modify() {
+			state.moq_transport_upstream = moq_transport;
+			if state.anchors == Anchors::Local {
+				state.anchors = Anchors::Refused;
+				state.placing += 1;
+			}
 		}
 	}
 
@@ -7295,6 +7362,14 @@ impl Producer {
 	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn forget_drops(&self, groups: ops::Range<u64>) {
 		self.modify().unwrap().forget_drops(groups);
+	}
+
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fills_owe(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		// Unlocked from the track before the fills, as their other readers do.
+		let fills = self.state.read().fills.clone();
+		fills.read().owing(groups)
 	}
 
 	/// Record `groups` given up as `hole` describes, returning the runs recorded; see
@@ -7987,8 +8062,8 @@ impl Requests {
 	/// create it: an ordered reader waits on it, locally or through a relay. Once the last
 	/// handle drops, every such start is skipped, except those a fill already taken still
 	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
-	/// doesn't match the track with [`Error::TimestampMismatch`] (as
-	/// [`Producer::write_frame`] says), and a request not yet accepted with [`Error::Stream(StreamError::NotFound)`](StreamError::NotFound).
+	/// doesn't match the track with [`StreamError::TimestampMismatch`] (as
+	/// [`Producer::write_frame`] says), and a request not yet accepted with [`StreamError::NotFound`](StreamError::NotFound).
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and
@@ -8253,7 +8328,7 @@ impl Drop for Alive {
 		// producer that dropped.
 		if unroutable {
 			state.release_fills();
-			commit_abort(state, Error::Unroutable, None).abort();
+			commit_abort(state, Error::Stream(crate::StreamError::Unroutable), None).abort();
 			return;
 		}
 		// Each renewal spends the budget a reader joining refilled: a handler failing each time
@@ -8650,6 +8725,23 @@ impl TrackWeak {
 		drop(state);
 		let subs = subs.lock();
 		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
+	}
+
+	/// The widest staleness budget the readers' subscriptions ask (see
+	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
+	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
+	pub(super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
+		let state = self.state.read();
+		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
+		drop(state);
+		let mut subs = subs.lock();
+		subs.watch(waiter);
+		// A history range or an unlimited live one asks no limit, which the bound would mistake
+		// for one as wide as the cache.
+		(subs.len() != 0).then(|| match subs.max_delay() {
+			Duration::MAX => Duration::MAX,
+			widest => clamp_max_delay(widest, bound),
+		})
 	}
 
 	/// The readers' aggregate demand and contribution count, or `None` without one.
@@ -9103,6 +9195,36 @@ impl Consumer {
 		self.with_state(|state| state?.read().declared())
 	}
 
+	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
+	/// `None` once it owes nothing of the group from there: it gave the group up (skipped,
+	/// dropped, superseded, or cut), holds it whole, started past it or is fed no subscription
+	/// covering it with no fetch waiting on it, or let go of it after it arrived. A copy whose
+	/// track ended still owes the rest of a group it holds part of, or fetches. A front's
+	/// logical track answers for its serving copy. What a standby compares another route's
+	/// reports with.
+	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		if let Some(serving) = self.serving() {
+			return serving.owed_from(key, from);
+		}
+		self.with_state(|state| state?.read().owed_from(key, from))
+	}
+
+	/// The newest group this copy holds and how many of its frames it committed, or `None`
+	/// while that group has none: whether it moved, for a standby telling a quiet track from a
+	/// stalled one. A group opened without a frame is no progress, so a route delivering only
+	/// group headers stays stalled.
+	pub(super) fn progress(&self) -> Option<(u64, usize)> {
+		if let Some(serving) = self.serving() {
+			return serving.progress();
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let key = state.latest_group?;
+			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
+			(committed != 0).then_some((key, committed))
+		})
+	}
+
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
@@ -9144,7 +9266,7 @@ impl Consumer {
 			Source::Track(state) => state.clone(),
 			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), subscription) {
 				Ok(resolved) => return resolved,
-				Err(Error::Unroutable) if let Some(current) = current => current.clone(),
+				Err(Error::Stream(StreamError::Unroutable)) if let Some(current) = current => current.clone(),
 				Err(err) => {
 					let request = Request::new(self.broadcast.clone(), self.key());
 					let state = request.peek();
@@ -9260,6 +9382,24 @@ impl Consumer {
 			return serving.reported_object();
 		}
 		self.with_state(|state| state?.read().object_edge())
+	}
+
+	/// The source's reported Largest in frame ordinals, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(crate) fn reported_frame(&self) -> Option<Position> {
+		if let Some(serving) = self.serving() {
+			return serving.reported_frame();
+		}
+		self.with_state(|state| state?.read().cache.reported_largest())
+	}
+
+	/// Whether the serving copy received this track directly over moq-transport.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_moq_transport_upstream(&self) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.is_moq_transport_upstream();
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().moq_transport_upstream))
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
@@ -10499,22 +10639,17 @@ pub(crate) struct Opening<'a, V> {
 /// directly from a [`Producer`] for an in-process track. Carries this
 /// subscriber's [`Subscription`] preferences, which feed the producer's aggregate.
 ///
-/// # Local cursor vs wire preference
+/// # Ranges
 ///
-/// Group bounds exist at two levels:
+/// [`Subscription::ranges`], set via [`Self::update`], are both a **request to the publisher**
+/// and **this subscriber's read filter**. The publisher sees the union across every live
+/// subscriber, but each subscriber reads only the groups its own ranges cover, resolved where
+/// it is served: a live join placed by its [`Start::Live`] lag behind the latest group (or at
+/// the first to arrive, before any exists), again whenever the ranges are replaced.
 ///
-/// - [`Subscription::ranges`], set via [`Self::update`], are both a **request to the
-///   publisher** and **this subscriber's read filter**. The publisher sees the union across
-///   every live subscriber, but each subscriber reads only the groups its own ranges cover,
-///   resolved where it is served: a live join placed by its [`Start::Live`] lag behind the latest
-///   group (or at the first to arrive, before any exists), again whenever the ranges are
-///   replaced.
-/// - [`Self::with_range`] narrows **this subscriber's reads** further, without changing the
-///   publisher's demand.
-///
-/// A group outside either is held rather than skipped past, so widening either one later
-/// makes it available again. Within both, a live join's `max` decides what it
-/// still delivers, measured against the track's live edge; a history range delivers every group.
+/// A group outside them is held rather than skipped past, so widening them later makes it
+/// available again. Within them, a live join's `max` decides what it still delivers, measured
+/// against the track's live edge; a history range delivers every group.
 pub struct Subscriber {
 	name: Arc<str>,
 	// The broadcast this track belongs to; see [`Self::broadcast`].
@@ -14890,18 +15025,15 @@ impl Subscriber {
 	/// The budget remains attached to a returned group: if it stalls while newer data
 	/// advances, its pending frame read ends with `Error::Stream(StreamError::Old)`.
 	///
-	/// Honors the group range set by [`Self::with_range`]: a group beyond the cap is
-	/// passed without blocking in-range groups that arrive behind it, and holds nothing
-	/// here. Raising the cap, or widening the ranges, offers the groups it newly covers
-	/// that the cache still holds, newest first unless [`Order::Ascending`]. Widening the
+	/// Widening the ranges offers the groups they newly cover that the cache still holds,
+	/// newest first unless [`Order::Ascending`]. Widening the
 	/// budget offers the cached groups it skipped as stale and now covers the same way.
 	/// Once the track finishes, a reader with nothing left in range ends.
 	///
 	/// A reader whose [`Subscription::ranges`] all end ends too, once every group in them
 	/// was handed out, dropped, skipped as stale, or given up as unfillable, rather than
 	/// waiting for an update to widen them: a reader that wants more keeps a range open. A
-	/// [`Self::with_range`] cap never ends a read, since it may rise again, and a group it
-	/// keeps out stays owed. A track an origin serves from whichever of its routes is up ends
+	/// track an origin serves from whichever of its routes is up ends
 	/// the same way, once no route it left may still deliver a group in range.
 	/// Later reads return `Ok(None)` immediately too. Widening the ranges with
 	/// [`Self::update`] resumes reading the newly covered groups without replaying any.
@@ -15400,6 +15532,17 @@ impl Subscriber {
 		}
 	}
 
+	/// Leave this reader's track's readers `debt` to pay, as a reclaim that found nothing cheaper
+	/// to shed would, so the next settle folds what each record settled for good.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn owe(&self, mut debt: u64) {
+		let cache = match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().cache.clone(),
+			Inner::Resume(_, logical) => logical.state.read().cache.clone(),
+		};
+		cache.owe_readers(&mut debt);
+	}
+
 	/// What this reader settled.
 	pub(crate) fn record(&self) -> &Record {
 		match &self.inner {
@@ -15774,10 +15917,9 @@ impl Subscriber {
 		})
 	}
 
-	/// The lowest group this subscriber's ranges name, as resolved here when it last read,
-	/// raised to the start of [`Self::with_range`]: `None` while one reaches back to the
-	/// oldest group still around, or a live join still waits on the first group from the
-	/// live feed.
+	/// The lowest group this subscriber's ranges name, as resolved here when it last read:
+	/// `None` while one reaches back to the oldest group still around, or a live join still
+	/// waits on the first group from the live feed.
 	///
 	/// Where a reader that waits on each group in key starts, rather than at whatever
 	/// arrives first, which newest-first delivery makes the latest.
@@ -16362,10 +16504,22 @@ impl Subscriber {
 	///
 	/// A local filter, not a request: it tells the publisher nothing, so groups outside it
 	/// are still delivered and simply not returned. To change what is requested, set
-	/// [`Subscription::ranges`] via [`Self::update`]. See [Local cursor vs wire
-	/// preference](Self#local-cursor-vs-wire-preference). One exception: on a track served
+	/// [`Subscription::ranges`] via [`Self::update`]. See [Ranges](Self#ranges). One exception: on a track served
 	/// across route changes, lowering the floor asks the serving route again for the groups
 	/// it newly covers within those ranges, since the route that delivered them may be gone.
+	#[cfg(not(feature = "test-support"))]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
+		self.set_range(groups);
+		self
+	}
+
+	/// Return only the groups within `groups`: a local filter that tells the publisher
+	/// nothing, so it wastes the bandwidth of what it drops. Set [`Subscription::ranges`]
+	/// instead.
+	///
+	/// Behind the `test-support` feature: a test's door, not an API.
+	#[cfg(feature = "test-support")]
 	pub fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -16529,7 +16683,8 @@ impl Subscriber {
 		Ok(())
 	}
 
-	/// Poll for the track's largest location within [`Self::with_range`]: the current one, then each newer one, and `None` once the track ends.
+	/// Poll for the track's largest location: the current one, then each newer one, and `None`
+	/// once the track ends.
 	///
 	/// The largest is the newest group at the newest frame (0 while empty), as
 	/// the source reported it and its live feed delivered since, so nothing reports until
@@ -17014,10 +17169,8 @@ impl Ordered {
 	/// The next group with a higher key than any previously returned, or a gap this reader
 	/// gave up on (see [Gaps](Self#gaps)).
 	///
-	/// Honors the group range set by [`Subscriber::with_range`] before [`Subscriber::ordered`]:
-	/// a group past the cap stays in the producer's cache and becomes eligible again if
-	/// the cap rises or is removed. Ranges that all end end the read once they are
-	/// accounted for, as for [`Subscriber::poll_recv_group`].
+	/// Ranges that all end end the read once they are accounted for, as for
+	/// [`Subscriber::poll_recv_group`].
 	/// Later reads return `Ok(None)` immediately too; widening the ranges with
 	/// [`Self::update`] resumes reading above the end the read passed (or the cap, when that
 	/// was lower), so a group created below that end afterward is never handed out.
@@ -17358,7 +17511,7 @@ impl Ordered {
 		self.inner.poll_finished(waiter)
 	}
 
-	/// The largest location within [`Subscriber::with_range`]; see [`Subscriber::poll_largest`].
+	/// The track's largest location; see [`Subscriber::poll_largest`].
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		self.inner.poll_largest(waiter)
@@ -21614,7 +21767,7 @@ mod test {
 					panic!("the missing history was never requested");
 				};
 				assert_eq!((fill.start(), fill.end()), (Position::group(1), 3));
-				fill.refuse_groups(1..3, Error::Unsupported);
+				fill.refuse_groups(1..3, Error::Stream(StreamError::NotSupported));
 				assert!(
 					reader.poll_drop(&waiter).is_pending(),
 					"a late live arrival may still answer"
@@ -25253,7 +25406,7 @@ mod test {
 		for track in [&mut created, &mut accepted] {
 			assert!(matches!(
 				track.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 			let mut group = track.append_empty(Timestamp::unscaled(0)).unwrap();
 			group
@@ -25345,7 +25498,7 @@ mod test {
 		let mut producer = untimed_producer();
 		assert!(matches!(
 			producer.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(producer.append_next().unwrap().start, 0);
 	}
@@ -25684,7 +25837,7 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_failed_fill_answer_holds_an_ordered_reader() {
-		for error in [Error::Stream(StreamError::Cancel), Error::App(1)] {
+		for error in [Error::Stream(StreamError::Cancel), Error::Stream(StreamError::App(1))] {
 			let producer = received_producer(None);
 			let dynamic = producer.requests();
 			let consumer = producer.consume();
@@ -26767,11 +26920,11 @@ mod test {
 		let mut reading = consumer.peek_group(0).expect("the head serves group 0");
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		producer.abort(Error::App(7)).unwrap();
+		producer.abort(Error::Stream(StreamError::App(7))).unwrap();
 		let read = reading.read_frame().now_or_never().expect("the abort settles the head");
-		assert!(matches!(read, Err(Error::App(7))), "{read:?}");
+		assert!(matches!(read, Err(Error::Stream(StreamError::App(7)))), "{read:?}");
 		let write = head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")));
-		assert!(matches!(write, Err(Error::App(7))), "{write:?}");
+		assert!(matches!(write, Err(Error::Stream(StreamError::App(7)))), "{write:?}");
 	}
 
 	#[test]
@@ -27173,7 +27326,7 @@ mod test {
 		);
 		assert!(matches!(
 			timed.append_empty(Timestamp::unscaled(2_000)),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(timed.largest().map(|largest| largest.group), Some(1_000));
 
@@ -27181,7 +27334,7 @@ mod test {
 		assert_eq!(untimed.append_empty(Timestamp::unscaled(5)).unwrap().start, 5);
 		assert!(matches!(
 			untimed.append_empty(Timestamp::from_millis(6).unwrap()),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(untimed.largest().map(|largest| largest.group), Some(5));
 		untimed
@@ -28869,7 +29022,7 @@ mod test {
 			assert_eq!(fill.start().group..fill.end(), 0..3, "{answer}");
 			let want: &[&str] = match answer {
 				"refuse" => {
-					fill.refuse_groups(0..3, Error::Unsupported);
+					fill.refuse_groups(0..3, Error::Stream(StreamError::NotSupported));
 					&["gap 0..3 (not found)", "group 3"]
 				}
 				"drop fill" => {
@@ -30430,15 +30583,21 @@ mod test {
 		assert_eq!(half, Timestamp::from_millis(1).unwrap());
 		assert!(matches!(
 			timed.rescale(Timestamp::unscaled(2)),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		// (2^61-1) seconds overflows conversion to the milli-scale track.
 		let huge = Timestamp::from_secs((1 << 61) - 1).unwrap();
-		assert!(matches!(timed.rescale(huge), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			timed.rescale(huge),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
 
 		let untimed = Info::default();
 		assert_eq!(untimed.rescale(Timestamp::unscaled(2)).unwrap(), Timestamp::unscaled(2));
-		assert!(matches!(untimed.rescale(ms), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			untimed.rescale(ms),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
 	}
 
 	#[test]
@@ -30448,7 +30607,7 @@ mod test {
 
 		assert!(matches!(
 			producer.write_frame(Frame::new(Timestamp::ZERO, frame)),
-			Err(Error::FrameTooLarge)
+			Err(Error::Stream(StreamError::FrameTooLarge))
 		));
 		assert_eq!(
 			producer.latest_key(),
@@ -31924,7 +32083,7 @@ mod test {
 	async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
 		use std::sync::atomic::{AtomicBool, Ordering};
 
-		for (live, settles) in [(None, true), (Some(Error::App(5)), false)] {
+		for (live, settles) in [(None, true), (Some(Error::Stream(StreamError::App(5))), false)] {
 			let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
 			let woken = Arc::new(AtomicBool::new(false));
 			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
@@ -31978,7 +32137,7 @@ mod test {
 		for (err, parked) in [
 			(Error::Stream(StreamError::Cancel), false),
 			(Error::Stream(StreamError::Cancel), true),
-			(Error::App(5), true),
+			(Error::Stream(StreamError::App(5)), true),
 		] {
 			let mut producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
@@ -32678,6 +32837,135 @@ mod test {
 		// A fresh subscriber skips the evicted groups entirely.
 		let mut subscriber = producer.subscribe(replay());
 		assert!(subscriber.assert_group().start > 0, "evicted group is not delivered");
+	}
+
+	/// A track with nothing stale in a shrink's first round still pays in a later one: the
+	/// stale groups another track evicted no longer hold the pool's mean access time down.
+	#[test]
+	fn a_shrink_retries_tracks_the_rising_mean_makes_stale() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..3 {
+			finished_group(&mut b, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		for _ in 0..4 {
+			finished_group(&mut a, 10_000);
+		}
+		finished_group(&mut b, 10_000);
+
+		// Room for the two live edges alone: b's old groups go first, then a's.
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		pool.resize(2 * group + cache::ENTRY_OVERHEAD);
+		assert!(
+			pool.used() <= 2 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the live edges: {}",
+			pool.used()
+		);
+	}
+
+	/// A shrink below what idle tracks cache evicts their stalest groups at once, across
+	/// tracks and with no write behind it, keeping every live edge.
+	#[test]
+	fn a_shrink_evicts_idle_groups_without_a_write() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..8 {
+			finished_group(&mut a, 10_000);
+			finished_group(&mut b, 10_000);
+		}
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		assert!(pool.used() >= 16 * group, "everything cached: {}", pool.used());
+
+		// Room for the two live edges and two more groups: neither track writes again.
+		pool.resize(4 * group);
+		assert!(
+			pool.used() <= 4 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the target: {}",
+			pool.used()
+		);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives");
+			assert!(consumer.peek_group(0).is_none(), "the stalest group went first");
+		}
+
+		// A target below the live edges evicts everything else and keeps them.
+		pool.resize(0);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives a zero target");
+			assert!(
+				(0..7).all(|key| consumer.peek_group(key).is_none()),
+				"nothing else stays"
+			);
+		}
+	}
+
+	/// A shrink evicts the stalest groups first: one written since outlives them.
+	#[test]
+	fn a_shrink_evicts_the_stalest_groups_first() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+		pool.step(Duration::from_secs(1));
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and one more group: the stale two go, the fresh one stays.
+		pool.resize(2 * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		let consumer = producer.consume();
+		assert!(consumer.peek_group(0).is_none(), "the stale group went");
+		assert!(consumer.peek_group(1).is_none(), "the stale group went");
+		assert!(consumer.peek_group(2).is_some(), "the group written since stays");
+		assert!(consumer.peek_group(3).is_some(), "the live edge stays");
+	}
+
+	/// A shrink reaches stale groups queued behind more fresh ones than a write samples: a
+	/// replay fetching the oldest groups leaves them at the front of the eviction order.
+	#[test]
+	fn a_shrink_evicts_stale_groups_behind_fresh_ones() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		let replayed = EVICT_SCAN as u64 + 2;
+		for _ in 0..2 * replayed {
+			finished_group(&mut producer, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		let consumer = producer.consume();
+		for key in 0..replayed {
+			consumer
+				.fetch_group(key, None)
+				.now_or_never()
+				.expect("cached")
+				.expect("fetched");
+		}
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and the replayed groups: everything behind them goes.
+		pool.resize((replayed + 1) * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		for key in 0..replayed {
+			assert!(consumer.peek_group(key).is_some(), "replayed group {key} stays");
+		}
+		for key in replayed..2 * replayed {
+			assert!(consumer.peek_group(key).is_none(), "stale group {key} went");
+		}
+		assert!(consumer.peek_group(2 * replayed).is_some(), "the live edge stays");
 	}
 
 	/// A plain reader inflating a finished compressed track pays the debt its inflated copies
@@ -33570,12 +33858,14 @@ mod test {
 	/// backlog in a single call.
 	#[test]
 	fn payment_capped_per_write() {
-		let (mut producer, pool) = pooled_producer(1 << 40);
+		// Opened in an inert pool, so no shrink reaches the track: only its writes pay.
+		let pool = cache::Pool::unbounded();
+		let mut producer = track_producer_pooled("test", pool.clone());
+		pool.resize(1 << 40);
 		for _ in 0..10 {
 			finished_group(&mut producer, 1_000);
 		}
 
-		// The governor slashes the target; nothing is reclaimed synchronously.
 		pool.resize(100);
 		let before = pool.used();
 
@@ -35374,8 +35664,11 @@ mod test {
 		let Poll::Ready(Ok(Some(first))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("an evicted group is a miss");
 		};
-		first.refuse_groups(3..4, Error::Unsupported);
-		assert!(matches!(tail.now_or_never(), Some(Err(Error::Unsupported))));
+		first.refuse_groups(3..4, Error::Stream(StreamError::NotSupported));
+		assert!(matches!(
+			tail.now_or_never(),
+			Some(Err(Error::Stream(StreamError::NotSupported)))
+		));
 		drop(first);
 
 		// From group 2, which names the start, so group 3 is owed rather than looked up.
@@ -36484,7 +36777,7 @@ mod test {
 				break;
 			};
 			while let Some(key) = fill.wanted() {
-				fill.group(key).reject(Error::App(key as u16));
+				fill.group(key).reject(Error::Stream(StreamError::App(key as u16)));
 			}
 		}
 		assert_eq!(read, [0, 1, 2]);
@@ -36509,7 +36802,7 @@ mod test {
 		assert_eq!((fill.start().group, fill.end()), (0, 100));
 		for key in 0..50 {
 			assert_eq!(fill.wanted(), Some(key));
-			fill.group(key).reject(Error::App(key as u16));
+			fill.group(key).reject(Error::Stream(StreamError::App(key as u16)));
 			let _ = subscriber.poll_recv_group(&waiter);
 			assert!(fill.answers() <= 1, "group {key}: {} answers held", fill.answers());
 		}
@@ -37262,12 +37555,15 @@ mod test {
 			fill.next_run().is_some_and(|run| run.contains(&9)),
 			"the fill awaits group 9"
 		);
-		// Group 9 lands from elsewhere, held for the fill, and a debt evicts it with no room to
-		// hold it again.
+		// Group 9 lands from elsewhere, held for the fill, and a shrink evicts it at once with
+		// no room to hold it again.
 		write_sized(producer.create_empty(group::Info { start: 9 }).map(Some), 9, 100_000);
 		assert!(producer.state.read().fill_holds.holds(9), "held as it lands");
 		pool.resize(pool.pinned() + 1_000);
-		producer.evict_for_debt(9);
+		assert!(
+			!producer.state.read().lookup.contains_key(&9),
+			"the shrink evicted group 9"
+		);
 		assert!(
 			fill.unfit().iter().eq(std::iter::once(&(9..10))),
 			"group 9 does not fit"
@@ -39460,9 +39756,14 @@ mod test {
 				..Default::default()
 			}])
 		};
+		// Tracks opened in an inert pool, so the shrink below is paid on hand-out: a shrink
+		// evicts at once from a track opened under a capacity, before the hand-out this
+		// exercises.
 		// Plain subscriber under pool debt.
 		{
-			let (producer, pool) = pooled_producer(1 << 20);
+			let pool = cache::Pool::unbounded();
+			let producer = track_producer_pooled("test", pool.clone());
+			pool.resize(1 << 20);
 			producer.received();
 			let mut sub = producer.subscribe(from_zero());
 			// Mark as drop-reporting (as TrackRun does before receiving groups).
@@ -39493,7 +39794,7 @@ mod test {
 		}
 		// Front (resume) subscriber under pool debt.
 		{
-			let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 20));
+			let pool = crate::cache::Pool::unbounded();
 			let broadcast = Arc::new(broadcast::Info {
 				pool: pool.clone(),
 				..Default::default()
@@ -39505,6 +39806,7 @@ mod test {
 			let source = Producer::new(broadcast, "sparse", crate::track::Info::timed());
 			source.received();
 			routes.serve(source.consume());
+			pool.resize(1 << 20);
 
 			let mut sub = match logical.consume().subscribe(from_zero()).poll_ok(&kio::Waiter::noop()) {
 				Poll::Ready(Ok(sub)) => sub,
@@ -39808,13 +40110,19 @@ mod test {
 
 		let mut group = producer.append_next().unwrap();
 		let refused = group.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		assert_eq!(group.frame_count(), 0);
 		assert_eq!(group.handle().timestamp(), None);
 
 		// Starts strictly increase, so an equal start is refused like a rewind.
 		let tie = group.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]));
-		assert!(matches!(tie, Err(Error::TimestampMismatch)), "{tie:?}");
+		assert!(
+			matches!(tie, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{tie:?}"
+		);
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(1001).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -39826,7 +40134,10 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		append_at(&mut producer, 1000);
 		let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		// Aborted, so the track reclaims it at once.
 		assert!(!producer.state.read().lookup.contains_key(&500));
 	}
@@ -39838,13 +40149,13 @@ mod test {
 		start_at_millis(&producer, 5, 1000).unwrap().finish().unwrap();
 		assert!(matches!(
 			start_at_millis(&producer, 3, 2000),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		start_at_millis(&producer, 3, 500).unwrap().finish().unwrap();
 		for millis in [400, 500, 1000] {
 			assert!(matches!(
 				start_at_millis(&producer, 4, millis),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 		}
 		start_at_millis(&producer, 4, 800).unwrap().finish().unwrap();
@@ -39864,7 +40175,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(
 			batched.write_frames(&mut frames),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(frames.len(), 1, "the batch is left to retry");
 		assert_eq!(batched.frame_count(), 0);
@@ -39877,7 +40188,10 @@ mod test {
 				timestamp: rewound,
 			})
 			.err();
-		assert!(matches!(refused, Some(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Some(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		assert_eq!(handle.frame_count(), 0);
 		assert!(handle.is_aborted(), "a refused frame aborts its group");
 	}
@@ -39893,7 +40207,10 @@ mod test {
 		evict(&producer, 1);
 
 		let refused = delayed.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		delayed
 			.write_frame(Frame::new(Timestamp::from_millis(1500).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -39915,7 +40232,7 @@ mod test {
 		for millis in [500, 3500] {
 			assert!(matches!(
 				start_at_millis(&producer, 1, millis),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 		}
 		let late = start_at_millis(&producer, 1, 2900).unwrap();
@@ -39940,7 +40257,7 @@ mod test {
 		assert_eq!(replacement.handle().bound(), None, "a late replacement bounds nothing");
 		assert!(matches!(
 			start_at_millis(&producer, 1, 600),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		start_at_millis(&producer, 1, 1500).unwrap().finish().unwrap();
 	}
@@ -43878,7 +44195,7 @@ mod test {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
 			.unwrap();
 		group.finish().unwrap();
-		fill.refuse_groups(1..2, Error::Unsupported);
+		fill.refuse_groups(1..2, Error::Stream(StreamError::NotSupported));
 		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}

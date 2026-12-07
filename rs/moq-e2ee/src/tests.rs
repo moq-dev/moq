@@ -390,12 +390,23 @@ fn net_track(name: &str) -> moq_net::track::Producer {
 		.unwrap()
 }
 
-/// A millisecond datagram track named `name`, in a broadcast of its own.
+/// Run `create` under a frozen manual clock. A datagram track ages its datagrams on the clock
+/// it captured when created, so one created here expires nothing as the host stalls.
+fn frozen<T>(create: impl FnOnce() -> T) -> T {
+	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	let _clock = kio::clock::Manual::new().install(runtime.handle());
+	let _entered = runtime.enter();
+	create()
+}
+
+/// A millisecond datagram track named `name`, in a broadcast of its own, on a frozen clock.
 fn datagram_track(name: &str) -> moq_net::datagram::Producer {
-	moq_net::broadcast::Info::new()
-		.produce()
-		.create_datagrams(name, timed_datagrams())
-		.unwrap()
+	frozen(|| {
+		moq_net::broadcast::Info::new()
+			.produce()
+			.create_datagrams(name, timed_datagrams())
+			.unwrap()
+	})
 }
 
 struct Pair {
@@ -644,19 +655,27 @@ fn oversize_datagram_keeps_the_timestamp() {
 #[test]
 fn scale_less_datagrams_write_at_their_unscaled_key() {
 	let generation = test_generation();
-	let net = moq_net::broadcast::Info::new()
-		.produce()
-		.create_datagrams(
-			generation.name("events").unwrap().as_str(),
-			moq_net::datagram::Info::default(),
-		)
-		.unwrap();
+	let net = frozen(|| {
+		moq_net::broadcast::Info::new()
+			.produce()
+			.create_datagrams(
+				generation.name("events").unwrap().as_str(),
+				moq_net::datagram::Info::default(),
+			)
+			.unwrap()
+	});
 	let mut producer = generation.produce_datagrams(net.clone(), "events").unwrap();
 	let mut consumer = consume(&generation).consume_datagrams(net.consume(), "events").unwrap();
 	let unscaled = moq_net::Timestamp::unscaled;
 	producer.write(Datagram::new(unscaled(5), &b"five"[..])).unwrap();
 	let err = producer.write(Datagram::new(ms(7), &b"x"[..])).unwrap_err();
-	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		),
+		"{err:?}"
+	);
 	// A refused timestamp allocates nothing.
 	producer.write(Datagram::new(unscaled(6), &b"six"[..])).unwrap();
 	for (key, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
@@ -673,7 +692,13 @@ fn refused_datagram_timestamp_keeps_the_key() {
 	let huge = moq_net::Timestamp::from_secs((1 << 61) - 1).unwrap();
 	for timestamp in [moq_net::Timestamp::unscaled(0), huge] {
 		let err = pair.producer.write(Datagram::new(timestamp, &b"x"[..])).unwrap_err();
-		assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+		assert!(
+			matches!(
+				err,
+				Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+			),
+			"{err:?}"
+		);
 	}
 	pair.write(0, b"x").unwrap();
 }
@@ -684,7 +709,7 @@ fn one_name_keys_its_stream_and_datagram_tracks_apart() {
 	let name = generation.name("audio").unwrap();
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let net = broadcast.create_track(name.as_str(), timed()).unwrap();
-	let net_datagrams = broadcast.create_datagrams(name.as_str(), timed_datagrams()).unwrap();
+	let net_datagrams = frozen(|| broadcast.create_datagrams(name.as_str(), timed_datagrams()).unwrap());
 	let track = generation.produce(net.clone(), "audio").unwrap();
 	let mut datagrams = generation.produce_datagrams(net_datagrams.clone(), "audio").unwrap();
 	assert_eq!(track.physical(), datagrams.physical());
@@ -1328,7 +1353,7 @@ fn datagram_requests_serve_issued_names() {
 		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
 	));
 
-	let mut reader = protected.consumer.datagrams("presence").unwrap();
+	let mut reader = frozen(|| protected.consumer.datagrams("presence").unwrap());
 	assert_eq!(reader.name(), "presence");
 	let Poll::Ready(Ok(request)) = datagrams.poll_requested(&waiter) else {
 		panic!("expected a request");
@@ -1764,7 +1789,13 @@ fn failed_net_write_after_encryption_aborts_the_group() {
 	// was encrypted, so the group can no longer line its transport index up with the nonce.
 	group.write_frame(frame(10, b"later")).unwrap();
 	let err = group.write_frame(frame(5, b"rewind")).unwrap_err();
-	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		),
+		"{err:?}"
+	);
 	assert_eq!(group.next_frame(), 3, "the rewound frame spent its index");
 	let after = group.write_frame(frame(20, b"after")).unwrap_err();
 	assert_eq!(after.to_string(), err.to_string());

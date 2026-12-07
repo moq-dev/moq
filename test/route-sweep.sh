@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Nightly sweeps fresh meshes; the printed settings replay a failing case bit-exact.
+# Nightly sweeps fresh meshes; the printed settings regenerate a failing case, though
+# std hash order may still run it in another order.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

@@ -31,7 +31,7 @@
 //! Older moq-lite versions and moq-transport carry no AUTH exchange: there the grant stays
 //! `None`. On moq-transport a [`Credential`] is still answered, with a grant that stays
 //! unknown, since a request that names it carries its token; on moq-lite without AUTH its
-//! answer is [`Error::Unsupported`]. moq-lite carries a grant's prefixes as they are, and refuses one
+//! answer is [`StreamError::NotSupported`](crate::StreamError::NotSupported). moq-lite carries a grant's prefixes as they are, and refuses one
 //! too large for a single AUTH_OK rather than trim it.
 
 use std::{
@@ -47,7 +47,7 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 mod tokens;
 
 pub(crate) use tokens::{Dial, locate};
-pub use tokens::{EmptyToken, Token, Tokens};
+pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
 pub(crate) fn protocol_error(err: Error) -> Error {
@@ -150,10 +150,11 @@ pub(crate) const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Whether a token's stream ending with `err` is the peer's verdict on it: a final refusal,
-/// [`Error::Unsupported`], or a clean close after a grant. Anything else, a reset included,
+/// [`StreamError::NotSupported`], or a clean close after a grant. Anything else, a reset included,
 /// left the token undecided.
 fn verdict(phase: &Phase, err: &Error) -> bool {
-	matches!(phase, Phase::Refused { undecided: false, .. } | Phase::Finished) || matches!(err, Error::Unsupported)
+	matches!(phase, Phase::Refused { undecided: false, .. } | Phase::Finished)
+		|| matches!(err, Error::Stream(crate::StreamError::NotSupported))
 }
 
 /// The shared state behind one [`Handle`]: the tokens it presents, and every session
@@ -188,6 +189,8 @@ struct Entry {
 	answered: Option<Result<Answer>>,
 	/// Why the token ended for good: a peer's refusal or revocation, or the handle's end.
 	ended: Option<Error>,
+	/// Whether any session's peer granted it in band, whatever it first answered.
+	inband: bool,
 }
 
 /// One session's side of a handle.
@@ -199,8 +202,6 @@ struct Attached {
 	requests: bool,
 	/// Set once the session ends.
 	closed: Option<Error>,
-	/// The tokens still unanswered when the session ended, whose answer is that end.
-	cut: Vec<u64>,
 	/// The session's GOAWAY: once either side sends one, the session is draining.
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
@@ -245,6 +246,9 @@ struct Slot {
 	/// Presented by the session itself at setup, so enforcement waits on it.
 	setup: bool,
 	phase: Phase,
+	/// The peer's latest verdict on this session: `Ok` once granted, or the final refusal,
+	/// revocation, or clean close that ended it. A lost stream or the session's close is none.
+	verdict: Option<Result<()>>,
 }
 
 /// Where one session is with one token. Each `backoff` is the delay before the last retry,
@@ -321,7 +325,6 @@ impl Attached {
 			supported,
 			requests,
 			closed: None,
-			cut: Vec::new(),
 			goaway: None,
 			slots: BTreeMap::new(),
 			opening: VecDeque::new(),
@@ -343,7 +346,7 @@ impl Attached {
 
 	/// Present the handle's token `id` on this session, returning the answer when the
 	/// session settles it at once: `Ok` when only a request can carry it, so nothing will
-	/// answer, and [`Error::Unsupported`] when nothing can.
+	/// answer, and [`StreamError::NotSupported`] when nothing can.
 	///
 	/// A draining session takes no new tokens, so its verdict never ends one its successor
 	/// carries.
@@ -354,7 +357,10 @@ impl Attached {
 		let (phase, answered) = match (self.supported, self.requests) {
 			(true, _) => (Phase::Queued { backoff: None }, None),
 			(false, true) => (Phase::Requests, Some(Ok(()))),
-			(false, false) => (Phase::Ended(Error::Unsupported), Some(Err(Error::Unsupported))),
+			(false, false) => (
+				Phase::Ended(Error::Stream(crate::StreamError::NotSupported)),
+				Some(Err(Error::Stream(crate::StreamError::NotSupported))),
+			),
 		};
 		self.slots.insert(
 			id,
@@ -362,6 +368,7 @@ impl Attached {
 				token: token.clone(),
 				setup: false,
 				phase,
+				verdict: None,
 			},
 		);
 		if self.supported {
@@ -480,6 +487,7 @@ impl State {
 			Ok(answer) => {
 				if let Some(token) = self.tokens.get_mut(&id) {
 					token.answered.get_or_insert(Ok(answer));
+					token.inband |= answer == Answer::Granted;
 				}
 				if answer == Answer::Requests {
 					self.unsupported(id);
@@ -505,7 +513,7 @@ impl State {
 		}
 		if self.closed.is_none() && self.configured(id) {
 			match err {
-				Error::Unsupported => self.unsupported(id),
+				Error::Stream(crate::StreamError::NotSupported) => self.unsupported(id),
 				err => tracing::warn!(%err, "a configured token was refused"),
 			}
 		}
@@ -522,6 +530,7 @@ impl State {
 				value: token.clone(),
 				answered: None,
 				ended: None,
+				inband: false,
 			},
 		);
 		let answers: Vec<_> = self
@@ -1010,7 +1019,7 @@ impl Link {
 			let id = state.next_id;
 			let link = attached(&mut state.links, link);
 			if !link.supported && !link.requests {
-				return Err(Error::Unsupported);
+				return Err(Error::Stream(crate::StreamError::NotSupported));
 			}
 			if let Some(err) = &link.closed {
 				return Err(err.clone());
@@ -1028,6 +1037,8 @@ impl Link {
 				Slot {
 					token,
 					setup: true,
+					// Only requests carry it, so the SETUP that carried it accepted it.
+					verdict: matches!(phase, Phase::Requests).then_some(Ok(())),
 					phase,
 				},
 			);
@@ -1178,6 +1189,7 @@ impl Link {
 				link.acceptance = Acceptance::Accepted;
 			}
 			slot.phase = Phase::Granted(grant);
+			slot.verdict = Some(Ok(()));
 			link.replied = true;
 			link.recompute();
 			state.answer(id, Ok(Answer::Granted));
@@ -1332,6 +1344,9 @@ impl Link {
 				&& link.closed.is_none()
 				&& slot.phase.live()
 				&& (bound || verdict(&slot.phase, &err));
+			if slot.phase.live() && verdict(&slot.phase, &err) {
+				slot.verdict = Some(Err(err.clone()));
+			}
 			match slot.phase {
 				Phase::Ended(_) => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
@@ -1548,12 +1563,6 @@ impl Link {
 			let link = attached(&mut state.links, link);
 			link.closed = Some(err.clone());
 			link.opening.clear();
-			link.cut = link
-				.slots
-				.iter()
-				.filter(|(_, slot)| !slot.phase.answered())
-				.map(|(id, _)| *id)
-				.collect();
 			for slot in link.slots.values_mut() {
 				if !matches!(slot.phase, Phase::Ended(_)) {
 					slot.phase = Phase::Ended(err.clone());
@@ -1662,7 +1671,7 @@ impl Credential {
 	///
 	/// # Errors
 	///
-	/// [`Error::Unsupported`] when neither the session nor its requests can carry a token
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when neither the session nor its requests can carry a token
 	/// (moq-lite without AUTH, or a peer that takes no tokens in band), the peer's refusal as
 	/// [`Error::Session`], or the handle's end.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -2212,13 +2221,13 @@ impl RequestVerdict {
 	}
 
 	/// Poll for the acceptor's first answer: the grant it issued, or its refusal, which the
-	/// caller sends the peer. No consumer is [`Error::Unsupported`]; an unanswered (dropped)
+	/// caller sends the peer. No consumer is [`StreamError::NotSupported`]; an unanswered (dropped)
 	/// request is [`SessionError::Unauthorized`]. Whatever the acceptor did since accepting
 	/// is folded in, so a grant already updated, revoked or dropped is never admitted as it
 	/// first stood.
 	pub(crate) fn poll_grant(&self, waiter: &kio::Waiter) -> Poll<std::result::Result<Grant, Refusal>> {
 		let Some(issue) = &self.issue else {
-			return Poll::Ready(Err(Error::Unsupported.into()));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported).into()));
 		};
 		let guard = ready_or!(issue.poll(waiter, |issue| {
 			if issue.latest.is_none() && !issue.done {
@@ -2895,8 +2904,9 @@ pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 /// each broadcast when it is first announced. A grant that later shrinks withdraws what
 /// it no longer covers without aborting: the union is processed before new
 /// announcements, so a revocation is never mistaken for a new unauthorized
-/// publication. Only the dialing side enforces: a server's publish origin is everything
-/// the peer may read, not what it intends to push.
+/// publication. Only the dialing side enforces, and only from a [`crate::origin::Link::Local`]
+/// handle: a server's publish origin is everything the peer may read, and a cluster
+/// link's is everything its relay holds, not what either intends to push.
 #[derive(Default)]
 pub(crate) struct Enforce {
 	epoch: u64,
@@ -3376,7 +3386,7 @@ mod tests {
 		let auth = lite.present(Bytes::from_static(b"jwt"), false).unwrap();
 		assert!(matches!(
 			auth.poll_answer(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::Unsupported))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)))
 		));
 	}
 
@@ -3971,7 +3981,10 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"cat", 1), None);
 		let err = verdict.grant().await.expect_err("a typed token");
-		assert!(matches!(err.error, Error::Unsupported), "{err:?}");
+		assert!(
+			matches!(err.error, Error::Stream(crate::StreamError::NotSupported)),
+			"{err:?}"
+		);
 		assert!(
 			requests.poll_next(&kio::Waiter::noop()).is_pending(),
 			"nothing reached the acceptor"
@@ -3988,7 +4001,7 @@ mod request_token_tests {
 		assert!(matches!(
 			verdict.poll_grant(&kio::Waiter::noop()),
 			Poll::Ready(Err(Refusal {
-				error: Error::Unsupported,
+				error: Error::Stream(crate::StreamError::NotSupported),
 				..
 			}))
 		));
@@ -4020,7 +4033,10 @@ mod request_token_tests {
 		let handle = Link::new(true);
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
 		let err = verdict.grant().await.expect_err("no verifier");
-		assert!(matches!(err.error, Error::Unsupported), "{err:?}");
+		assert!(
+			matches!(err.error, Error::Stream(crate::StreamError::NotSupported)),
+			"{err:?}"
+		);
 	}
 
 	/// A refused request token resolves to the refusal, which the caller sends the peer as

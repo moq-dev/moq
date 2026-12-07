@@ -18,8 +18,9 @@ widen the public API with this re-export. Additive, so it ships in a patch.
   `package.json` does not change.
 - Regenerate `js/watch/api/index.api.md` (the API report) in the same PR.
 - Extend `js/watch/test-dts/to-hang.ts` (added with `toHang`) to type a catalog
-  as `Msf.Catalog` imported from `@moq/watch` and pass it to `toHang`, so the
-  declaration emit keeps the namespace public.
+  as `Msf.Catalog` imported from `../dist/index.js`, beside `toHang`, and pass
+  it to `toHang`. Importing `@moq/watch` would resolve to `src/index.ts` in the
+  workspace and pass even if the emitted declarations dropped `Msf`.
 - No doc-site change: `doc/.vitepress/api/dedupe.ts` already folds any
   `export * as X from "@moq/x"` copy into the owning package.
 

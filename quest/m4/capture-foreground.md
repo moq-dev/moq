@@ -5,7 +5,7 @@
 `moq_video::capture` reports which app and which of its windows are in
 front, and a caller waits for that to change instead of asking on a timer.
 The app and the window carry the identities
-[the capture listing](/quest/m3/capture-list.md) gives them, so a caller
+the capture listing (`capture::desktop`) gives them, so a caller
 matches them against the list and captures the window it names. No app in
 front, such as a bare desktop, is a value, not an error.
 
@@ -48,7 +48,7 @@ Recommendations, for the PR to confirm against each system:
   setup either checks for one or says what the caller must be running; a
   watch that never fires is the failure to avoid. Which window of that app
   is in front follows the caller's macOS mode, the same one
-  [the capture listing](/quest/m3/capture-list.md) takes. Decided 2026-11-10
+  the capture listing (`capture::WindowEvents`) takes. Decided 2026-11-10
   (maintainer, /quest-unblock): ✅ both modes, the application picks one at
   setup (rejected: app by event only; Accessibility only; app only). The
   Accessibility mode follows the focused window, including a switch between
@@ -79,10 +79,6 @@ Tests:
   app, to the desktop, and to a full-screen game.
 
 Public API: additive. Wire: none.
-
-## Required
-
-- [A capture listing a picker can draw](/quest/m3/capture-list.md) - the app and window identities this reports, on every desktop
 
 ## Related
 

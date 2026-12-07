@@ -85,6 +85,7 @@ export namespace Audio {
 		underruns: number;
 	}
 	export type Target = {
+		lang?: string;
 		name?: string;
 	};
 }
@@ -125,7 +126,7 @@ export type CatalogFormat = typeof CATALOG_FORMATS[number];
 
 export * as Clock from "@moq/clock";
 
-export type Delay = "instant" | "auto" | Clock.Duration;
+export type Delay = Clock.Duration | "auto" | "instant";
 
 export * as Hang from "@moq/hang";
 
@@ -137,7 +138,7 @@ export class Player {
 	readonly broadcast: Broadcast;
 	close(): void;
 	readonly emitter: Audio.Emitter;
-	readonly in: Signals.Readonlys<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { readonly [K in "video" | "audio" | "text" | "viewer"]: Signals.Readonlys<PlayerInput[K]> };
+	readonly in: Signals.Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Signals.Readonlys<PlayerInput[K]> };
 	readonly renderer: Video.Renderer;
 	reset(): void;
 	readonly sync: Sync;
@@ -167,6 +168,7 @@ export type PlayerInput = {
 		container: Signals.Getter<HTMLElement | undefined>;
 		target: Signals.Getter<string | undefined>;
 	};
+	timeline: Signals.Getter<Timeline | undefined>;
 	video: {
 		backend: Signals.Getter<Video.Backend>;
 		canvas: Signals.Getter<Video.Canvas | undefined>;
@@ -180,11 +182,11 @@ export type PlayerInput = {
 	};
 };
 
-export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "video" | "audio" | "text" | "viewer">> & { [K in "video" | "audio" | "text" | "viewer"]?: Signals.Inputs<PlayerInput[K]> };
+export type PlayerProps = Signals.Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Signals.Inputs<PlayerInput[K]> };
 
 export * as Signals from "@moq/signals";
 
-export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
+export type Status = "connecting" | "error" | "live" | "loading" | "offline" | "unsupported";
 
 export class Sync {
 	constructor(props?: SyncProps);
@@ -196,9 +198,11 @@ export class Sync {
 }
 
 export type SyncInput = {
+	clock: Signals.Getter<Hang.Catalog.Clock | null | undefined>;
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;
+	timeline: Signals.Getter<Timeline | undefined>;
 };
 
 export type SyncOutput = {
@@ -206,6 +210,7 @@ export type SyncOutput = {
 	delay: Signals.Getter<Clock.Duration>;
 	instant: Signals.Getter<boolean>;
 	maxDelay: Signals.Getter<Clock.Duration>;
+	timeline: Signals.Getter<TimelineState>;
 	timestamp: Signals.Getter<Clock.Duration | undefined>;
 };
 
@@ -247,8 +252,32 @@ export namespace Text {
 	export function renderable(config: Hang.Catalog.TextConfig): boolean;
 }
 
+export class Timeline {
+	constructor(props?: TimelineProps);
+	close(): void;
+	readonly in: Signals.Readonlys<TimelineInput>;
+}
+
+export type TimelineDelay = Clock.Duration | "auto";
+
+export type TimelineInput = {
+	cap: Signals.Getter<Clock.Duration>;
+	delay: Signals.Getter<TimelineDelay>;
+};
+
+export type TimelineProps = Signals.Inputs<TimelineInput>;
+
+export type TimelineState = {
+	error?: Error;
+	kind: "apart";
+} | {
+	kind: "joined";
+} | {
+	kind: "none";
+};
+
 export namespace Video {
-	export type Backend = "auto" | "webgpu" | "2d";
+	export type Backend = "2d" | "auto" | "webgpu";
 	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
@@ -264,10 +293,10 @@ export namespace Video {
 	};
 	export type DecoderOutput = {
 		buffered: Signals.Getter<BufferedRanges>;
-		display: Signals.Getter<{
+		display: Signals.Getter<undefined | {
 			height: number;
 			width: number;
-		} | undefined>;
+		}>;
 		ended: Signals.Getter<boolean>;
 		error: Signals.Getter<Error | undefined>;
 		stalled: Signals.Getter<boolean>;
@@ -336,10 +365,10 @@ export namespace Video {
 		pixels?: number;
 		width?: number;
 	};
-	export type Visible = "never" | "always" | string & {};
+	export type Visible = "always" | "never" | string & {};
 }
 
-export function assets(url: string | URL): void;
+export function assets(url: URL | string): void;
 
 export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

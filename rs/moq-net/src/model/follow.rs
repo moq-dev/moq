@@ -700,7 +700,7 @@ mod tests {
 		);
 		assert!(matches!(
 			result.expect("the selected refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 		// The refusing route is not asked again, and the next announcement is handed out.
 		let ((), again) = futures::join!(
@@ -727,12 +727,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&claim).await.reject(Error::Unroutable);
+				requested(&claim)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 		let _exact = origin.route("live", options(&identity)).unwrap();
 		assert_eq!(
@@ -753,12 +755,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&exact).await.reject(Error::Unroutable);
+				requested(&exact)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 
 		drop(exact);
@@ -780,12 +784,14 @@ mod tests {
 		let (result, ()) = futures::join!(
 			kio::clock::timeout(Duration::from_secs(1), announced.available()),
 			async {
-				requested(&second).await.reject(Error::Unroutable);
+				requested(&second)
+					.await
+					.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 		);
 		assert!(matches!(
 			result.expect("the refusal must answer"),
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 
 		drop(second);

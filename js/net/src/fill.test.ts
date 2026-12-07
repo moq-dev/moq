@@ -1304,9 +1304,8 @@ async function session(alpn: string) {
 	};
 }
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
-	"fill: %s FETCH reads a group the publisher never cached, and NotFound for one it lacks",
-	async (alpn) => {
+for (const alpn of [Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07]) {
+	test(`fill: ${alpn} FETCH reads a group the publisher never cached, and NotFound for one it lacks`, async () => {
 		const peer = await session(alpn);
 		try {
 			const group = await peer.remote.track("video").fetchGroup(2n);
@@ -1327,8 +1326,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 		} finally {
 			peer.close();
 		}
-	},
-);
+	});
+}
 
 test("fill: a lite-07 ranged subscription reads history the publisher never cached", async () => {
 	const peer = await session(Lite.ALPN_07);

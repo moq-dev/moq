@@ -82,7 +82,7 @@ import {
 	type Within,
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
-import { keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
+import { type Kind, keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
 import { Skips } from "./skips.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
@@ -510,7 +510,7 @@ function subscribe(wire: BroadcastWire, name: string, subscription: track.Subscr
 	try {
 		return hooks.parked(wire.subscribe(name, subscription));
 	} catch (err) {
-		const failed = new track.Producer(name);
+		const failed = hooks.pendingTrack(name);
 		hooks.abortTrack(failed, err instanceof Error ? err : new Error(String(err)));
 		return hooks.parked(failed.subscribe(subscription));
 	}
@@ -3646,7 +3646,7 @@ export class Front {
 	async #list(lister: Lister): Promise<void> {
 		const closed = this.consumer.closed;
 		// What the front lists, by kind and name, the source being read, and its pending next event.
-		type Named = { name: string; datagrams?: boolean };
+		type Named = { name: string; type: Kind };
 		let listing:
 			| {
 					listed: Map<string, Named>;
@@ -3671,13 +3671,13 @@ export class Front {
 		const unlist = (
 			listed: Map<string, Named>,
 			stale: Map<string, Named>,
-			event: { kind: "removed" | "finished"; name: string; datagrams?: boolean },
+			event: { kind: "removed" | "finished"; name: string; type: Kind },
 		) => {
-			const key = keyOf(event.name, event.datagrams);
+			const key = keyOf(event.name, event.type);
 			stale.delete(key);
 			if (!listed.delete(key)) return;
-			if (event.kind === "finished") lister.finish(event.name, event.datagrams);
-			else lister.remove(event.name, event.datagrams);
+			if (event.kind === "finished") lister.finish(event.name, event.type);
+			else lister.remove(event.name, event.type);
 		};
 		try {
 			for (;;) {
@@ -3753,18 +3753,18 @@ export class Front {
 						lister.end();
 					}
 				} else if (event.kind === "added") {
-					const key = keyOf(event.name, event.datagrams);
+					const key = keyOf(event.name, event.type);
 					if (!listing.stale.delete(key) && !listing.listed.has(key)) {
-						listing.listed.set(key, { name: event.name, datagrams: event.datagrams });
+						listing.listed.set(key, { name: event.name, type: event.type });
 						lister.add(event.name, event);
 					}
 				} else if (event.kind === "removed" || event.kind === "finished") {
 					unlist(listing.listed, listing.stale, event);
 				} else {
 					// What the new source still lacks at its SYNCED is gone.
-					for (const [key, { name, datagrams }] of listing.stale) {
+					for (const [key, { name, type }] of listing.stale) {
 						listing.listed.delete(key);
-						lister.remove(name, datagrams);
+						lister.remove(name, type);
 					}
 					listing.stale.clear();
 					lister.synced();

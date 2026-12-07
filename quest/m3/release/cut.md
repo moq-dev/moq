@@ -192,7 +192,7 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
   re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
   [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
   review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-flags.md) (their last versions, deleted 2026-12-05),
-  and the [migration audit](/quest/m3/release/migrate-audit.md) in m1's release
+  and the [migration audit](https://github.com/moq-dev/moq/blob/1e1b1a12c5ca1d97c0ea5a16705f66e541cd3ca0/quest/m3/release/migrate-audit.md) (its last version) in m1's release
   epic, each keeping its recurrence paragraph, with its Goal rescoped to what changed since the last
   breaking cut and requiring nothing, and add them to the cut's `Required`.
   Then advance the shared minor with `just version`.
@@ -431,6 +431,10 @@ candidate:
   from moq's [release checks](/quest/m3/ci/release-checks.md) if they run on the candidate by then. The moq-transport matrix is Interop,
   signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
   Interop run covering the candidate's `main` commit for context, not as a gate.
+- Re-check the `MIGRATE.md` 0.22 sections on the candidate: give every break merged after
+  [moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757) (including the `release`-to-`main`
+  merge and the version bump) its entry, and compile-check the guides' new-side examples against
+  the pinned candidate. `sh/migrate.sh` accepts these fixes until `release` ships the sections.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
@@ -444,10 +448,12 @@ Decided 2026-12-03 (maintainer, `/quest-import` of [#10476](https://github.com/m
 
 Decided 2026-12-05 (maintainer, "we've done enough API reviews just release it"): ✅ the `0.22.0` cut no longer waits on the API shape review ([moq-dev/moq#10380](https://github.com/moq-dev/moq/pull/10380)), the feature review ([moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)), the Cargo feature review ([moq-dev/moq#10381](https://github.com/moq-dev/moq/pull/10381)), or the release performance recheck; their quests are deleted, and their unfinished work, including the Nightly paired-regression triage and a fresh baseline of the cut (the cut merge's second parent) against the release it replaced (its first parent), moves to [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768) for after the cut (rejected: waiting for their post-m2 re-checks). The cut still waits on m2 and the migration audit. Later API or wire cuts re-create the three reviews as above.
 
-## Required
+Done in [moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757): the migration audit finished, so its quest is deleted and the cut waits only on m2.
 
-- [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
+Stubs for this cut's top-level release notes, from the [migration audit](https://github.com/moq-dev/moq/pull/10757); the maintainer writes the copy:
+
+- Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job ([#10521](https://github.com/moq-dev/moq/issues/10521)).
+- Retired packages: the GPU and capture crates moved to moq-dev/kodecs (`rs/moq-video/MIGRATE.md`'s Retired packages), and moq-pattern, moq-flate, moq-binary, Rust moq-room, and MoQ Boy (`rs/moq-net/MIGRATE.md` and `js/net/MIGRATE.md`).
 
 ## Closes
 

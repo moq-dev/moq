@@ -670,7 +670,7 @@ impl MoqBroadcastRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}

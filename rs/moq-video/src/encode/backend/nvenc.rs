@@ -52,7 +52,7 @@ use kodecs_nvenc::sys::nvEncodeAPI::{
 };
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
-use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
@@ -164,6 +164,7 @@ impl Target {
 				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
 				frame.device_ptr() as *mut std::ffi::c_void,
 				frame.pitch,
+				frame.height,
 			)
 		}
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC register CUDA input: {e}")))?;
@@ -324,13 +325,16 @@ impl Nvenc {
 		Ok(Box::new(Self {
 			session,
 			// Every control above is checked, so a session that started has them all.
+			// NVENC's rate control has no frame skip: under VBV pressure it raises the
+			// quantizer, and every picture still yields a bitstream.
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV, no frame skipping",
 					target_quality(config.codec)
 				),
-			),
+			)
+			.with_frame_drops(FrameDrops::Never),
 			converter: config
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
@@ -478,7 +482,8 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// kodecs-nvenc hands back only the bytes, not the picture type it locked them with.
+			// Read from the bytes rather than the driver's picture type: the
+			// bitstream is what a subscriber starts decoding at.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
@@ -525,9 +530,10 @@ impl Backend for Nvenc {
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
 fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
-	submission
+	let (data, _picture_type, input, output) = submission
 		.finish()
-		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))
+		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))?;
+	Ok((data, input, output))
 }
 
 /// The CUDA device NVENC opens: the declared Vulkan device's, the named render
@@ -773,6 +779,25 @@ mod tests {
 					assert_eq!(encoded.len(), 1, "{codec:?} {preset:?} held frame {i}");
 				}
 			}
+		}
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs. Skips without an NVIDIA GPU.
+	#[test]
+	fn nvenc_codes_every_frame_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.codec = codec;
+			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+			config.frame_drops = FrameDrops::Never;
+			let Some((fed, units)) = noise_units(&config, 30) else {
+				return;
+			};
+			assert_eq!(units, fed, "{codec:?} dropped a frame");
 		}
 	}
 

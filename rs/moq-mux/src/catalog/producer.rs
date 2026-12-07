@@ -445,9 +445,15 @@ impl<E: CatalogExt> Tracks<E> {
 			let info = self.hang_track.info();
 			let floor = info.rescale(floor)?;
 			if info.rescale(at)?.value() <= floor.value() {
-				let scale = floor.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-				let bumped = floor.value().checked_add(1).ok_or(moq_net::Error::TimestampMismatch)?;
-				at = moq_net::Timestamp::new(bumped, scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+				let scale = floor
+					.scale()
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				let bumped = floor
+					.value()
+					.checked_add(1)
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				at = moq_net::Timestamp::new(bumped, scale)
+					.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 			}
 		}
 		let (_, at) = crate::start::next(&self.hang_track, at)?;
@@ -1282,7 +1288,7 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// Errors if the entry's section already carries that name, for example an entry seeded
 	/// through [`Config::with_catalog`] or one pointing at a sibling broadcast, if the entry
-	/// references another broadcast, or with [`moq_net::Error::TimestampMismatch`] if `track` has no
+	/// references another broadcast, or with [`moq_net::StreamError::TimestampMismatch`] if `track` has no
 	/// timescale.
 	pub fn json_snapshot<T: serde::Serialize>(
 		&self,
@@ -1819,8 +1825,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	let has_multiple_audio = catalog.audio.renditions.len() > 1;
 	for (name, config) in &catalog.audio.renditions {
+		// MSF has no disabled flag, so listing this track would make it selectable.
+		if !config.enabled {
+			continue;
+		}
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -1838,13 +1847,13 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.namespace = namespace;
 		track.is_live = true;
 		track.role = Some(moq_msf::Role::Audio);
+		track.lang = config.lang.clone();
 		track.codec = Some(config.codec.to_string());
 		track.samplerate = Some(config.sample_rate);
 		track.channel_config = Some(config.channel_count.to_string());
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
-		track.alt_group = if has_multiple_audio { Some(1) } else { None };
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
 		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
@@ -1884,6 +1893,23 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 			}
 		}
 	}
+	if unique
+		.iter()
+		.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		.nth(1)
+		.is_some()
+	{
+		// IDs group tracks within this catalog snapshot. ID 1 is reserved for the video ladder.
+		let mut groups = HashMap::new();
+		for track in unique
+			.iter_mut()
+			.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		{
+			let lang = track.lang.as_ref().map(|lang| lang.to_ascii_lowercase());
+			let next = groups.len() as u32 + 2;
+			track.alt_group = Some(*groups.entry(lang).or_insert(next));
+		}
+	}
 	moq_msf::Catalog::with_ext(unique, E::default())
 }
 
@@ -1900,6 +1926,43 @@ mod test {
 	use hang::catalog::{AudioCodec, AudioConfig, Container, H264, VideoConfig};
 
 	use super::*;
+
+	#[test]
+	fn msf_preserves_audio_language_and_groups_only_alternates() {
+		let mut catalog = hang::Catalog::default();
+		for name in ["video-hd", "video-sd"] {
+			let config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+			catalog.video.insert(name, config).unwrap();
+		}
+		for (name, lang) in [
+			("disabled", Some("fr")),
+			("english-hd", Some("en-US")),
+			("english-sd", Some("EN-us")),
+			("spanish", Some("es-419")),
+			("untagged", None),
+		] {
+			let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+			config.lang = lang.map(str::to_owned);
+			config.enabled = name != "disabled";
+			catalog.audio.insert(name, config).unwrap();
+		}
+		let base = moq_net::Path::empty();
+		let msf = to_msf_media::<()>(&catalog, &base);
+		let groups: Vec<_> = msf.tracks.iter().map(|track| track.alt_group.unwrap()).collect();
+		assert_eq!(groups, [1, 1, 2, 2, 3, 4]);
+
+		let wire = serde_json::to_vec(&msf).unwrap();
+		let decoded: moq_msf::Catalog = serde_json::from_slice(&wire).unwrap();
+		let restored = crate::catalog::msf::from_msf(&decoded, &base).unwrap();
+		assert!(!restored.audio.renditions.contains_key("disabled"));
+		for (name, config) in catalog.audio.enabled() {
+			assert_eq!(restored.audio.renditions[name].lang, config.lang);
+		}
+
+		catalog.audio.renditions.get_mut("disabled").unwrap().enabled = true;
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert!(msf.tracks.iter().any(|track| track.name == "disabled"));
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn msf_publishes_the_referenced_namespace() {
@@ -2353,13 +2416,17 @@ mod test {
 		for handle in [&mut catalog, &mut copy] {
 			assert!(matches!(
 				handle.modify(handle.next_timestamp()),
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::FrameTooLarge
+				))))
 			));
 			assert!(matches!(handle.consume(), Err(moq_net::Error::Dropped)));
 		}
 		assert!(matches!(
 			copy.finish(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 	}
 
@@ -2549,7 +2616,9 @@ mod test {
 		guard.binary.insert("blob", binary).unwrap();
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 		assert_eq!(msf_sent(&catalog), None);
 
@@ -2575,7 +2644,9 @@ mod test {
 			.unwrap();
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 
 		// The caller got the error, so the tracks stay usable once the catalog fits again.
@@ -2680,7 +2751,12 @@ mod test {
 		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let err = catalog.audio(net, wire, config.clone()).err();
 		assert!(
-			matches!(err, Some(crate::Error::Moq(moq_net::Error::Unsupported))),
+			matches!(
+				err,
+				Some(crate::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotSupported
+				)))
+			),
 			"{err:?}"
 		);
 		assert!(audio(&catalog).is_empty());

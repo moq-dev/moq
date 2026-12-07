@@ -20,7 +20,7 @@ use std::{
 
 use rangemap::{RangeMap, RangeSet};
 
-use super::{Info, Order, Position, TrackState};
+use super::{Info, Order, Position, TrackState, demand};
 use crate::{Error, Result, StreamError, group, util::SendCell};
 
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
@@ -78,14 +78,6 @@ struct Pending {
 }
 
 impl Pending {
-	/// The frame it asks its source for group `key` from.
-	fn frame_start(&self, key: u64) -> u64 {
-		match key == self.start.group {
-			true => self.start.frame,
-			false => 0,
-		}
-	}
-
 	/// Count out a join that asked for `key` alone and no longer reads it.
 	fn unalone(&mut self, key: u64) {
 		if let btree_map::Entry::Occupied(mut entry) = self.alone.entry(key) {
@@ -158,23 +150,14 @@ struct Asks {
 
 impl Asks {
 	fn add(&mut self, asking: &Asking) {
-		*self.priorities.entry(asking.priority).or_default() += 1;
+		demand::add(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending += 1;
 		}
 	}
 
 	fn remove(&mut self, asking: &Asking) {
-		fn take<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
-			let btree_map::Entry::Occupied(mut entry) = counts.entry(key) else {
-				unreachable!("only a counted ask is removed");
-			};
-			*entry.get_mut() -= 1;
-			if *entry.get() == 0 {
-				entry.remove();
-			}
-		}
-		take(&mut self.priorities, asking.priority);
+		demand::remove(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending -= 1;
 		}
@@ -505,6 +488,11 @@ impl Join {
 }
 
 impl FillState {
+	/// Whether a fill not yet ended still waits on `key`: asked, and not yet arrived.
+	pub(super) fn awaits(&self, key: u64) -> bool {
+		self.covers.contains_key(&key)
+	}
+
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
@@ -592,6 +580,30 @@ impl FillState {
 		runs
 	}
 
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes: a
+	/// frame slice asks for part of a group, which a subscription cannot.
+	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let mut owed = RangeSet::new();
+		// Every fill, not only those `covers` routes keys to: a whole-group fill split off a
+		// partial one covering the same group is routed nowhere, and stays so once that one
+		// ends, yet still owes it. A scan, as [`Self::asking_from`] makes for each miss.
+		for pending in self.pending.values() {
+			let whole = !pending.flight && pending.start.frame == 0 && pending.frame_end.is_none();
+			if !whole || pending.start.group >= groups.end || pending.end <= groups.start {
+				continue;
+			}
+			let result = pending.result.read();
+			for (run, _) in pending.wants.overlapping(&groups) {
+				owed.extend(
+					result
+						.resolved
+						.gaps(&(run.start.max(groups.start)..run.end.min(groups.end))),
+				);
+			}
+		}
+		owed
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -643,7 +655,7 @@ impl FillState {
 				true => ask.start.frame,
 				false => 0,
 			};
-			if frame != self.pending[&id].frame_start(groups.start) {
+			if frame != self.pending[&id].start.frame_in(groups.start) {
 				let split = groups.start..groups.start + 1;
 				let end = if split.end == ask.end { ask.frame_end } else { None };
 				match self.asking_from(split.start, frame, end) {
@@ -754,7 +766,7 @@ impl FillState {
 			let fits = !pending.flight
 				&& pending.floor.is_none()
 				&& (pending.start.group..pending.end).contains(&key)
-				&& pending.frame_start(key) == frame
+				&& pending.start.frame_in(key) == frame
 				&& pending.wants.contains_key(&key)
 				&& (pending.queued
 					|| key + 1 != pending.end
@@ -1177,7 +1189,7 @@ impl FillGroups {
 	/// The frame group `key` starts from: [`start`](Self::start)'s frame for the first
 	/// group, 0 for the rest.
 	pub fn frame_start(&self, key: u64) -> u64 {
-		self.inner.frame_start(key)
+		self.inner.start.frame_in(key)
 	}
 
 	/// The exclusive end group.
@@ -1211,7 +1223,7 @@ impl FillGroups {
 	/// [`Error::Skipped`] if the track skipped it, or the track's abort error.
 	///
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
-	/// other time is [`Error::TimestampMismatch`].
+	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
 		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
 	}
@@ -1580,7 +1592,11 @@ impl FillGroups {
 	/// reported it. A no-op once the track declared an end, or holds a later group.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn finish_track_at(&self, final_key: u64) {
-		self.inner.finish_track_at(final_key);
+		if let Ok(mut state) = TrackState::modify(&self.inner.state)
+			&& state.declared().is_none()
+		{
+			let _ = state.set_end(Position::group(final_key));
+		}
 	}
 
 	/// A handle on group `key` alone, for a session serving the fill one group at a time.
@@ -1590,7 +1606,7 @@ impl FillGroups {
 		GroupFill {
 			inner: self.inner.clone(),
 			key,
-			frame_start: self.inner.frame_start(key),
+			frame_start: self.inner.start.frame_in(key),
 			frame_end: self.inner.bounds(key).end,
 			priority: self.priority(),
 		}
@@ -1639,7 +1655,7 @@ impl Inner {
 			true => (front, awaiting),
 			false => (None, None),
 		};
-		if self.state.read().fill_holds_as(self.id, front, &awaiting) {
+		if self.state.read().fill_holds.is(self.id, front, &awaiting) {
 			return;
 		}
 		if let Ok(mut state) = TrackState::modify(&self.state) {
@@ -1698,16 +1714,9 @@ impl Inner {
 			.map_or_else(RangeSet::new, |pending| pending.wanted(&span))
 	}
 
-	fn frame_start(&self, key: u64) -> u64 {
-		match key == self.start.group {
-			true => self.start.frame,
-			false => 0,
-		}
-	}
-
 	fn bounds(&self, key: u64) -> group::Bounds {
 		group::Bounds {
-			start: self.frame_start(key),
+			start: self.start.frame_in(key),
 			end: if key.checked_add(1) == Some(self.end) {
 				self.frame_end
 			} else {
@@ -1930,15 +1939,6 @@ impl Inner {
 			.find(|gap| gap.contains(&key))
 			.unwrap_or(key..key + 1)
 	}
-
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn finish_track_at(&self, final_key: u64) {
-		if let Ok(mut state) = TrackState::modify(&self.state)
-			&& state.declared().is_none()
-		{
-			let _ = state.set_end(Position::group(final_key));
-		}
-	}
 }
 
 impl Drop for Inner {
@@ -1982,7 +1982,7 @@ impl Drop for Inner {
 		// What it held is the cache's again: a reader that has yet to take it asks again if
 		// it is evicted.
 		if !self.flight
-			&& !self.state.read().fill_holds_as(self.id, None, &None)
+			&& !self.state.read().fill_holds.is(self.id, None, &None)
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			state.release_fill(self.id);

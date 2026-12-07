@@ -79,21 +79,19 @@ export class Producer {
 export class Consumer {
 	#track: Track.Subscriber;
 	#consumer: Json.Window.Consumer<unknown>;
-	// Resolves once the reader starts at the newest window, instead of replaying older ones.
-	#positioned: Promise<void>;
 
-	/** Subscribe to the newest retained window on a broadcast. */
+	/**
+	 * Subscribe to the newest retained window on a broadcast: the default subscription joins at the
+	 * latest group, so older windows are never replayed.
+	 */
 	static subscribe(broadcast: Broadcast.Consumer): Consumer {
 		return new Consumer(broadcast.track(TRACK).subscribe());
 	}
 
-	/** Read window changes from an existing subscription. */
+	/** Read window changes from an existing subscription, starting where its ranges place it. */
 	constructor(track: Track.Subscriber) {
 		this.#track = track;
 		this.#consumer = new Json.Window.Consumer({ track });
-		this.#positioned = track.largest().then((largest) => {
-			if (largest) track.withRange({ start: { included: largest.group } });
-		});
 	}
 
 	/**
@@ -101,7 +99,6 @@ export class Consumer {
 	 * failures throw. A message first seen in a later window's header carries that header's time.
 	 */
 	async next(): Promise<Timed<Event> | undefined> {
-		await this.#positioned;
 		const next = await this.#consumer.next();
 		if (!next) return undefined;
 		const { value: event, at } = next;

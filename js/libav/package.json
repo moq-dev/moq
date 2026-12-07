@@ -1,7 +1,7 @@
 {
 	"name": "@moq/libav",
 	"type": "module",
-	"version": "0.1.0",
+	"version": "0.22.0",
 	"description": "libav.js decoding Opus and AAC, for the @moq/watch and @moq/publish WebCodecs polyfill",
 	"license": "LGPL-2.1-or-later",
 	"repository": {

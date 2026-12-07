@@ -26,7 +26,7 @@ class Live {
 
 	constructor(config: { ops?: boolean; compression?: Track.Compression; checkpointRecords?: number } = {}) {
 		const { compression, ...producer } = config;
-		const track = new Track.Producer("test").accept({ compression });
+		const track = new Track.Producer("test", { compression });
 		this.producer = new Producer<Rec>({ track, ...producer });
 		this.consumer = new Consumer<Rec>({ track: track.subscribe() });
 	}
@@ -102,7 +102,7 @@ test("reset makes the next edit a header", () => {
 });
 
 test("overlapping consumer reads take turns", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	const first = consumer.next();
@@ -118,7 +118,7 @@ test("overlapping consumer reads take turns", async () => {
 });
 
 test("writes after finish are rejected before encoding", () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<number>({ track });
 	producer.push(1, key());
 	producer.finish();
@@ -244,7 +244,7 @@ test("a joiner over the ratio gets a fresh header", async () => {
 		[2, [3]],
 		[3, [4, 1]],
 	] as const) {
-		const track = new Track.Producer("test").accept({ refresh: { ratio: 1 }, maxAge: null });
+		const track = new Track.Producer("test", { refresh: { ratio: 1 }, maxAge: null });
 		const producer = new Producer<Rec>({ track });
 		producer.push({ n: 1000 }, key());
 		for (let n = 0; n < pushes; n++) producer.push({ n }, key());
@@ -259,7 +259,7 @@ test("a joiner over the ratio gets a fresh header", async () => {
 });
 
 test("a window refresh reuses the newest timestamp", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
 		maxAge: null,
@@ -289,7 +289,7 @@ test("a window refresh reuses the newest timestamp", async () => {
 // timestamp is still the group's own start waits for a later edit, then restates the window there. (Mirrors the Rust
 // `a_refresh_after_older_edits_waits_for_a_later_one`.)
 test("a window refresh after an older edit waits for a later one", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
 		maxAge: null,
@@ -318,7 +318,7 @@ test("a window refresh after an older edit waits for a later one", async () => {
 // Mirrors the snapshot producer: nobody awaits a refresh, so its failure stops publishing, releasing
 // the track so a reader waiting for the next group ends, and later edits and the finish report it.
 test("a failed window refresh releases the track and reports its cause", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
 		maxAge: null,
@@ -345,7 +345,7 @@ test("a failed window refresh releases the track and reports its cause", async (
 });
 
 test("a window refresh needs a ratio", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 4; n++) producer.push({ n }, key());
 
@@ -373,7 +373,7 @@ test("snapshot restates the window in a header", () => {
 });
 
 test("the window slides", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 5; n++) {
 		producer.push({ n }, key());
@@ -398,7 +398,7 @@ test("a pop is clamped to the window", async () => {
 });
 
 test("an empty pop writes nothing", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	producer.pop(5, key());
 	producer.finish();
@@ -408,7 +408,7 @@ test("an empty pop writes nothing", async () => {
 
 test("a lagging consumer is told what it missed", async () => {
 	// Ops disabled, so every edit rolls: a reader that stops polling really does lose groups.
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track, ops: false });
 	const live = new Live();
 	live.producer = producer;
@@ -446,7 +446,7 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 		new NetError.Stream(StreamCode.Internal),
 		new Error("cut"),
 	]) {
-		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 		const consumer = new Consumer<Rec>({ track: track.subscribe() });
 		const encoder = new Encoder<Rec>({ ops: false });
 
@@ -469,7 +469,7 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 });
 
 test("a fresh consumer adopts the current offset", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track, ops: false });
 	for (let n = 0; n < 5; n++) producer.push({ n }, key());
 	producer.pop(3, key());
@@ -604,7 +604,7 @@ test("an uncommitted edit leaves the window unchanged", () => {
 
 test("edits keep their timestamps, and a scale-less edit its group's key", async () => {
 	for (const at of [Time.Timestamp.unscaled(3n), Time.Timestamp.fromMillis(1_000)]) {
-		const track = new Track.Producer("test").accept(at.scale ? { timescale: Time.Timescale.MILLI } : {});
+		const track = new Track.Producer("test", at.scale ? { timescale: Time.Timescale.MILLI } : {});
 		const producer = new Producer<Rec>({ track });
 		producer.push({ n: 0 }, at);
 		producer.pop(1, at.scale ? at : Time.Timestamp.unscaled(4n));
@@ -619,7 +619,7 @@ test("edits keep their timestamps, and a scale-less edit its group's key", async
 test("events carry their frame's timestamp, and a header's restated records get the header's", async () => {
 	const at = (ms: number) => Time.Timestamp.fromMillis(ms);
 	const millis = (event: Timed<Event<Rec>> | undefined) => event?.at?.as(Time.Timescale.MILLI);
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const live = new Consumer<Rec>({ track: track.subscribe() });
 	const late = track.subscribe();
 	const producer = new Producer<Rec>({ track });
@@ -652,7 +652,7 @@ test("events carry their frame's timestamp, and a header's restated records get 
 });
 
 test("events on a scale-less track carry their keys", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.push({ n: 0 }, key());
@@ -666,7 +666,7 @@ test("events on a scale-less track carry their keys", async () => {
 });
 
 test("a finished window still reads but takes no edit", () => {
-	const producer = new Producer<Rec>({ track: new Track.Producer("test") });
+	const producer = new Producer<Rec>({ track: new Track.Producer("test", {}) });
 	producer.push({ n: 1 }, key());
 	producer.finish();
 	expect(producer.window).toEqual([{ n: 1 }]);
@@ -676,7 +676,7 @@ test("a finished window still reads but takes no edit", () => {
 });
 
 test("range spans the oldest record to the next, on every layer", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 3; n++) producer.push({ n }, key());
@@ -691,7 +691,7 @@ test("range spans the oldest record to the next, on every layer", async () => {
 });
 
 test("a record failing the consumer's schema rejects its read and every later one", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer({ track: track.subscribe(), schema: z.object({ n: z.number() }) });
 	const producer = new Producer<unknown>({ track });
 	producer.push({ n: 0 }, key());
@@ -713,7 +713,7 @@ test("a decoder takes no frame after a schema failure", () => {
 });
 
 test("closing a consumer ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
 	consumer.close();
@@ -723,7 +723,7 @@ test("closing a consumer ends a pending read", async () => {
 });
 
 test("closing a consumer after the track fails still ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
 	track.close();
@@ -732,7 +732,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 });
 
 test("closing a consumer while a buffered record is in flight ends the read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.push({ n: 0 }, key());

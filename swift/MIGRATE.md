@@ -2,409 +2,253 @@
 
 How to update your code for each breaking change, newest first.
 
-## Unreleased
+## 0.5 -> 0.22
 
-### `Fill.wantedChanged()` waits for a reader to pick up the group served before
+### Requires iOS 16
 
-`try await fill.wantedChanged()` now returns the next group only once every group the fill accepted reached a reader, which picks it up when it next reads, so a handler writes a batch one group at a time at its fastest reader's pace. Serve a fill by looping on `wantedChanged()` until it returns nil, accepting one group per call, rather than looping over `wanted`, which still returns at once: a batch written ahead of its readers lets a bounded cache evict its earlier groups before they are read. Serve the fills you take in their own tasks, since each now waits on its own readers.
+The package requires iOS 16, up from iOS 15, since decoded video surfaces resize on the GPU with `VTPixelTransferSession`. Raise your app's iOS deployment target to 16; the macOS floor stays 12.3.
 
-### Socket sessions
+### Configuration is passed at init
 
-Socket now exposes TCP group halves and reliably subscribed track halves beside origin. Regenerate bindings and rebuild the matching native library together. Existing callers need no migration. Socket endpoints require lite-07 or moq-transport on every hop; there is no wire change.
+`Client` and `Server` take every setting as an initializer argument and throw `MoqError.Config` for a value the native side cannot use. The setters are gone.
 
-`GroupProducer.ready(size:)` is a new `async throws` call that waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each `writeFrame` so the writer waits for its fastest reader instead of evicting it, though not for slower readers; a TCP socket stream's producer needs it to behave like TCP. Existing writers are unchanged.
+| 0.5 | 0.22 |
+| --- | --- |
+| `Client()` then setters | `try Client(bind:versions:tokens:timeout:timeoutUnlimited:race:resolutionDelay:tls:quic:websocket:once:backoff:implementation:publish:consume:)`, every argument defaulted |
+| `setTlsVerify(false)` | `tls: ClientTls(insecure: true)` |
+| `setTlsRoots`, `setTlsSystemRoots`, `setTlsFingerprints`, `setTlsCert`, `setTlsKey` | `ClientTls(roots:systemRoots:fingerprints:cert:key:)` |
+| `bind(_:)` | `bind:` |
+| `setQuicMaxStreams(n)` | `quic: QuicConfig(maxStreams: n)` |
+| `setWebsocketEnabled(b)`, `setWebsocketDelay(us)` | `websocket: WebSocketConfig(enabled: b, delay: seconds)` |
+| `setPublish`, `setConsume` | `publish:`, `consume:` |
+| `setReconnect(false)` | `once: true` |
+| `setBackoff(b)` | `backoff: b` |
+| `Server()` then `bind`, `setTlsCert`, `setTlsKey`, `generateTls(hostnames:)` | `try Server(bind:versions:tls: ServerTls(cert:key:generate:), quic:implementation:publish:consume:)` |
+| `Server.setPublish`, `setConsume` | `Server(publish:consume:)` |
+| `Request.setPublish`, `setConsume` | `request.accept(publish:consume:)`, where `nil` inherits the server's origin |
 
-### `Following.available()` returns nil once the path goes offline
+`Backoff` fields are `TimeInterval?` seconds: `initialUs`, `maxUs`, and `timeoutUs` are `initial`, `max`, and `timeout`, and `multiplier` is optional. A `nil` field keeps its default and zero means zero: `timeout: 0` gives up at the first failure, so where you passed `timeoutUs: 0` to retry forever, pass `timeout: nil`. `maxUnlimited: true` lifts the cap on the delay.
 
-`try await following.available()` returns `BroadcastConsumer?`.
-After the first call, it returns nil once the followed path goes offline, or, for a `follow(path:instance:)` pinned to an instance, once another instance takes it over; the next call returns whatever serves the path next. The first call never returns nil.
-Drop what you read from the previous broadcast either way. A caller that only waits for the first broadcast can take it with `!`.
+A zero `timeout`, `quic.idleTimeout`, or `quic.pingInterval` is refused; pass `timeoutUnlimited: true`, `QuicConfig(idleTimeoutUnlimited: true)`, or a `nil` `pingInterval` instead.
+
+`SSLKEYLOGFILE` alone no longer writes TLS session secrets: set `QuicConfig(keylog: true)` as well, and without `SSLKEYLOGFILE` the client or server refuses to build.
+
+moq-lite-07 is now the default version, and on it an origin forwards only the broadcasts published on it. A server that relays between its sessions through one origin, passing it as both `publish:` and `consume:`, must create it with `OriginProducer(proxy: true)`.
+
+```swift
+let client = try Client(tls: ClientTls(insecure: true), once: true)
+```
+
+### `connect` fails fast, and sessions report a state
+
+`Client.connect(to:)` still resolves once the session is established, but the first dial is no longer retried: it throws the dial's error, or the relay's refusal of the credential, and an app started before its relay is reachable calls it again. A session counts as established once the peer accepts its credential (on moq-lite 03/04, which never answer, once it stays up 1 s). Backoff paces only redials of an established session.
+
+- `Session.status()` and `ConnectionStatus` are `state()` and `stateChanged(after: state.revision)`, returning `ConnectionState` (`revision`, `connects`, `phase`). Match the phase's data: `.connecting(failure:)`, `.connected(version:)`, `.disconnected(failure:)`, `.migrating(version:failure:)`, `.closed(failure:)`, and `.unknown`, a phase this version cannot name yet.
+- `Session.epoch()` is `state().connects`.
+- `Session.shutdown()` still returns at once but now requests a draining close; `try await session.closed()` waits for it and throws delivery failures. `drain()` is gone: call `shutdown()`, then `try await session.closed()`. Call `cancel(code: 0)` to close at once, as `shutdown()` did.
+- `Session.bandwidth()` is `allocator()` (see `Allocator` below).
+- `ConnectionStats.rttUs` is `rtt: TimeInterval?`, and `estimatedRecvRateBps` is gone: hold the `BandwidthConsumer` that `Session.recvBandwidth()` returns (`nil` when the version has no PROBE), read `rate()` or wait with `rateChanged()`, and release it to stop probing.
+
+### Errors
+
+- Cases that carried a positional string take a `reason:` label: `.Transport(reason:)`, `.Internal(reason:)`, `.Connect(reason:)`, and so on.
+- `.Reject` is gone (nothing produced it), `.InvalidRoute` is gone, and `.InvalidPattern` is `.InvalidPrefix(reason:)`.
+- New cases for exhaustive switches: `.Dropped`, `.Expired`, `.InvalidPrefix`, `.InvalidIdentity`, `.Config`, `.UnsupportedCatalog`, `.UnsupportedConfig`, and `.OutOfRange`. Audio and video subscribe setup throw `.UnsupportedConfig` when no decoder accepts the rendition: try another rendition there. Audio and video errors that wrap a transport, container, or timestamp failure arrive as that failure (`.Protocol`, `.NotFound`, `.Closed`, `.TimeOverflow`, ...) instead of `.Audio` or `.Video`.
+- `ProtocolKind` loses `.keyValueFormatting` (compare `code` instead) and `.sessionClosed` (a closed session reads as `MoqError.Closed`), and gains `.tooManyRequests`, `.expired`, `.malformedAuthToken`, `.unsupported`, `.controlTimeout`, `.groupTooLarge`, and `.skip`.
+- `Transport` loses `.iroh` and gains `.webTransport` (`.quic` now means raw QUIC only), `.tls`, and `.unknown`.
+- A panic in a background task throws `.Task(reason:)` with the panic message, and other objects keep running.
+- `Request.reject(code:)` takes an application code only: 401 and 403 no longer mean unauthorized. Call `try await request.rejectUnauthorized()`.
+- `.Cancelled` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), reads as `.Protocol` with kind `.cancel`, and a cleanly closed session, `cancel(code: 0)` included, as `.Closed`. A NOT\_FOUND or UNAUTHORIZED code from the peer reads as `.NotFound` or `.Unauthorized` instead of `.Protocol`. A stream a peer resets with NOT\_SUPPORTED reads as `.Unsupported` instead of `.Protocol`.
+
+### Publishing goes through a `Route` or a `Claim`
+
+| 0.5 | 0.22 |
+| --- | --- |
+| `OriginProducer.createBroadcast(path:)` then `broadcast.announce(route:)` | `let route = try origin.route(path:hidden:cost:identity:)`, filling `route.broadcast` |
+| `BroadcastProducer.announce(route:)` (re-price) / `unannounce()` | `Route.setCost(_:)` / `withdraw()`, and `announce()` to show it again |
+| `OriginProducer.dynamic(prefix:route:)` / `OriginDynamic` | `origin.claim(prefix:hidden:cost:identity:)` / `Claim` |
+| `OriginDynamic.requestedBroadcast()` (throws `Closed` at the end) | `Claim.requested()`, `nil` once the claim is retracted or the origin closes; or iterate the claim |
+| `OriginDynamic.update(route:)` | `Claim.setCost(_:)` |
+| `BroadcastRequest.accept(broadcast:)` | `request.route(hidden:cost:identity:)`, filling `route.broadcast`; or `request.serve(broadcast:)` with a `BroadcastConsumer` you hold |
+| `Route` (the announced record) | `RouteInfo` (`cost`, `identity`, `available`); `hops` and `cold` are gone |
+
+A routed job mints its own identity unless it names one, so a remote reader that resolved the path through the claim is reset onto the job once it announces: read such a path with `follow`. A route is visible at once unless created `hidden: true`; to keep the 0.5 create-then-announce order, create it hidden, fill the catalog, then call `announce()`. Hold the `Route` or `Claim` while it should stay announced: releasing or cancelling it retracts it, and a `BroadcastProducer` alone no longer keeps it announced. `BroadcastProducer.close()` still ends both.
+
+Pass `identity: StableIdentity(id: camera, epoch: run)` to publish a stable stream, or omit it for a fresh one. Pass one only from a publisher that continues its group starts across restarts, raising `epoch` on each. `Route.identity` and `Claim.identity` report the `Identity` to pass when pinning a subscriber to that stream.
 
 ### Announcements are a listing
 
-`AnnounceConsumer` yields `.present` when a path becomes present and `.absent` when it goes, each carrying an `Announce`.
-`.start` is `.present` and `.end` is `.absent`.
-`.update`, `.restart`, and `.takeover` are gone: a path whose route or publisher instance changes stays present and is not reported again.
-Where you requested the path again on a restart, hold `follow(path:)` instead; each `available()` returns the next instance's broadcast.
+`announced(prefix:filter:hidden:)` is `announced(prefix:hidden:)`: the `filter` is gone. The prefix must be canonical and hold no `*` (`"live/"` is `"live"`), and a prefix outside the consumer's scope throws `Unauthorized` instead of listing nothing. Only routes at or beneath the prefix are listed; a route on a shorter prefix that covers it is not, so resolve such a path with `request(path:)`.
+
+`AnnounceConsumer` yields `AnnounceEvent` instead of `AnnounceUpdate`: `.present(announce:)` when a path becomes present (`active == true`), `.absent(announce:)` when it goes, and `.unknown` for an event this version cannot name yet, which a `switch` needs a case for and skips. `Announce` carries `prefix` and `route: RouteInfo`; `captures` is gone, so derive it from `prefix`. A path whose route or publisher identity changes stays present and is not reported again; hold `follow(path:)` to see the broadcast change.
+
+### `request` and `follow`
+
+`OriginConsumer.requestBroadcast(path:)` is `request(path:identity:)`, `announcedBroadcast(path:)` is `follow(path:identity:)`, and `AnnouncedBroadcast` is `Following`. A non-`nil` `identity` refuses every other publisher stream. `request` retries as the routes covering the path change and fails as unroutable only once discovery has synced with no covering route. It owns the discovery of its path, so it needs no `announced()` stream beside it.
+
+`Following.available()` returns `BroadcastConsumer?`: after the first call, it returns `nil` once the path goes offline (or, when pinned with `identity:`, once another stream takes it over), and the next call returns whatever serves the path next. The first call never returns `nil`. It no longer throws `Closed` on cancel.
 
 ```swift
 let following = try session.consume.follow(path: "live/camera")
 while true {
-    guard let broadcast = try await following.available() else { continue } // offline until the next instance
+    guard let broadcast = try await following.available() else { continue } // offline until the next stream
     play(broadcast)
 }
 ```
 
-### Publishing goes through one `Route`
+On moq-lite, a client session asks its relay for announcements only under paths something watches, through `announced()`, `request(path:)`, or `follow(path:)`, instead of its whole scope at connect.
 
-`OriginProducer.createBroadcast(path:)` is `route(path:hidden:cost:instance:epoch:)`, and `requests(prefix:)` is `routePrefix(prefix:hidden:cost:instance:epoch:)`. Both return a `Route`, which replaces `Publication`, `OriginRequests`, and `BroadcastPrepared`:
+Publishing, serving, or requesting a path with a leading, trailing, or doubled `/` throws instead of collapsing it.
 
-- `Publication.broadcast` is `Route.broadcast`, which now throws on a prefix route.
-- `Publication.announce(route: AnnounceRoute(...))` is `announce()`, and re-pricing is `setCost(_:)`. `unannounce()` is `withdraw()`.
-- `OriginRequests.requestedBroadcast()` is `Route.requested()`, which returns `nil` once the origin closes. A prefix `Route` is the `AsyncSequence` of requests, and cancelling the iterating task still cancels the route.
-- `BroadcastRequest.prepare()` then `BroadcastPrepared.publish()` is `BroadcastRequest.route(hidden:cost:instance:epoch:)`: create it hidden to fill it first, then `announce()`.
-- `Route.instance` is the stream's instance, minted at creation and kept across `withdraw` and `announce`.
+### Timestamps are exact `Timestamp` records
 
-`AnnounceRoute` is gone: pass its `cost`, `instance`, and `epoch`, plus `hidden`, as labeled arguments when creating the route. A route is visible at once unless `hidden: true`; set it and call `announce()` after filling the catalog to keep the old create-then-announce order. A stable `instance` is fixed for the route's lifetime: announcing another one is a new route.
+Every `timestampUs: UInt64` is `timestamp: Timestamp`, a `{value, scale}` record: `Frame`, `Media.MediaFrame`, `Datagram`, `Audio.Frame`, `Video.Frame`, `Video.DecodedFrame.timestamp()`, `Json.Timed`, and `Media.CatalogProducer.now()`. Write `Timestamp(value: us, scale: 1_000_000)` where you passed microseconds; `Timestamp(_ duration: Duration)` and `.duration` convert (macOS 13 / iOS 16). A write at another scale is converted to the track's; a `value` past `2^61 - 1` throws `TimeOverflow`, as does a received one, which fails its group as malformed.
 
-Hold the `Route` for as long as the broadcast should stay announced: releasing or cancelling it retracts it, while `BroadcastProducer.close()` still ends both. A `BroadcastProducer` alone no longer keeps it announced.
+Timestamps are required on every write. A track whose `TrackInfo.timescale` is `nil`, now the default, is untimed: it carries `Timestamp.unscaled(key)` instead, the group's key, and reads return the same. Pass `TrackInfo(maxAge: 5, timescale: 1_000_000)` to keep 0.5's microsecond default.
 
-`Route`, the received facts in `Announce.route`, is renamed `RouteInfo`; its fields are unchanged.
+### Groups are named by their start
 
-### Catalog renditions carry their warmup ([#7864](https://github.com/moq-dev/moq/pull/7864))
+A group's key is its first frame's timestamp, in the track's timescale (the key itself on an untimed track), not a sequence counter.
 
-`Media.Video` and `Media.Audio` gain `warmup`, the catalog's decoder warmup; it defaults to `nil`, so existing initializers still compile. `Media.TrackConsumer` and the audio and video consumers read it from the rendition and start that much earlier.
+- `TrackProducer.appendGroup()` is `appendGroup(_ payload:timestamp:)`, which writes the first frame; a start at or before a group the track holds throws.
 
-### Separate datagram tracks
+- `TrackProducer.createGroup(sequence:)` is `createGroup(_ payload:timestamp:)` on the track's `requests()` handle, a `TrackRequests`; use `appendGroup` for groups that arrive in order. Groups below a created one that the track never produced stay owed while a `TrackRequests` handle lives, and are skipped once the last one is released.
 
-Replace stream-track `appendDatagram` / `insertDatagram` / `recvDatagram` with `BroadcastProducer.createDatagrams(name:info:)` and `BroadcastConsumer.datagrams(name:)`. `DatagramProducer.append(_:timestamp:)` assigns a sequence; `insert(_:)` takes a `Datagram`. `DatagramConsumer.recv()` and `AsyncSequence` read its independent cursor. Use `priority()` / `priorityChanged(last:)` for demand, and `BroadcastRequests.datagrams()` / `DatagramRequests.requested()` for on-demand tracks. `DatagramInfo` has priority and optional timescale, without stream ranges or cache settings.
+- `writeFrame(_:timestampUs:)` on a track or group is `writeFrame(_:timestamp:)`, with no default.
 
-### Authored tracks default to a zero max age ([#7729](https://github.com/moq-dev/moq/pull/7729))
+- `GroupConsumer.sequence` and `GroupProducer.sequence` are `start`; `MediaGroupConsumer.sequence` is `Media.GroupConsumer.start`.
 
-A `nil` `TrackInfo.maxAge`, the default, and a `nil` info now advertise a zero max age, serving only the live edge, instead of no publisher limit. Pass `maxAgeUnlimited: true`, which ignores `maxAge`, where you relied on `nil` meaning no limit. A received track's `info()` sets it when its publisher advertised no limit.
+- `fetchGroup(name:sequence:options:)` is `fetchGroup(name:start:options:)`.
 
-### Snapshot consumers subscribe themselves at a zero delay ([#7736](https://github.com/moq-dev/moq/pull/7736))
+- `finish(at finalSequence:)` is `finish(at finalStart:)`.
 
-`Json.SnapshotConsumer(broadcast:name:priority:)` takes the `BroadcastConsumer` and the track name instead of `track:`, and subscribes to the track itself at a zero `delay.max` and `priority` (default 0). Drop the `subscribeTrack` call; a refused subscription now throws from the first read. Iteration skips every group a newer one supersedes, and `latest()` no longer waits for a lower group the track still owes. Publish a stream track when every state must survive, or a window track for a bounded recent history.
+- `MediaProducer.seek(_:)` and `ContainerProducer.seek(_:)` are gone: write the next frame at its timestamp, and a group starts there.
 
-### Viewer targets are bounded ([#7090](https://github.com/moq-dev/moq/pull/7090))
+- `GroupProducer.abort(errorCode:)` is `abort()`, with no code: its readers end with a cancel (`.Protocol`, kind `.cancel`), and a reader still owed the group asks the track's requests for it again. Call `skip()` instead for a group that will never exist.
 
-Viewer ceilings and PROBE target overrides are refused with the new `MoqError.OutOfRange` once they would sum above 2^53 - 1 bps, the most a PROBE target carries; nothing changes on a refusal. `Viewers.watch(maxBps:)` and `setTarget(targetBps:)` and `Viewer.update(maxBps:)` throw it, so call them with `try`. Handle the new variant wherever you match the error exhaustively. Regenerate bindings and rebuild the matching native library together.
+Declare groups you will not produce with `TrackRequests.skipGroups(start:end:)` (final) or `dropGroups(start:end:)` (dropped as not found), or `finish(at:)`, or serve them through `requests()`, so readers do not wait for them.
 
-### `lower` is a `Media.Producer` ([#7699](https://github.com/moq-dev/moq/pull/7699))
+### Track info
 
-`Media.TrackProducer.video` and `Media.TrackStreamProducer.video` take `lower: Media.Producer?` instead of `TrackProducer?`. Pass `lower: .track(producer)`, or `.stream(producer)` for a byte-stream rendition.
+- `TrackInfo.priority` is `Int8`, higher first, defaulting to 0, the midpoint (it was 127). To keep a value's moq-lite byte, subtract 128 from it, widening first so it doesn't trap: `Int8(Int16(old) - 128)`.
+- `maxAgeUs: UInt64?` is `maxAge: TimeInterval?` and has no default: `nil` sets no publisher limit, and `0` serves only the live edge. Pass `maxAge: 5` where you relied on 0.5's 5 s default. A `nil` `TrackInfo` means priority 0, untimed, and a zero max age.
+- `timescale: nil` is untimed instead of microseconds (see Timestamps).
+- New, defaulted: `refresh: TrackRefresh` (`TrackRefresh(ratio:interval:)`, when a subscriber asks the publisher for a new group) and `compression: Compression?` (`Compression.deflate()`).
 
-### Media setup refusals are typed
+### Subscriptions take a `Delay` and ranges
 
-Audio and video subscribe setup now reports `UnsupportedConfig` when the decoder refuses a codec, layout, or description, or when every video decoder for the codec reports that this device cannot decode the stream. Handle this variant to try another rendition instead of inspecting an audio/video error message or `Unsupported`. Decoder faults, such as a missing driver or no device, and later peer and decode failures keep their existing errors. Regenerate bindings and rebuild the matching native library together.
+`Subscription` is `{ delay: Delay, ranges: [Subscription.Range]? }`, and `Subscription(...)` must name `delay`. Start from `Subscription.default` (no `min`, a zero `max`), which is what a `nil` subscription means and matches 0.5's `Subscription()`.
 
-### JSON writes take a broadcast-clock timestamp ([#7691](https://github.com/moq-dev/moq/pull/7691))
-
-`Json.SnapshotProducer.update(_:timestamp:)`, `Json.StreamProducer.append(_:timestamp:)`, and `Json.WindowProducer.push(_:timestamp:)` / `pop(_:timestamp:)` require a `Timestamp` on the broadcast clock instead of defaulting to `nil`. Read it with `Media.CatalogProducer(broadcast:).now()`. Their track needs a timescale, such as `TrackInfo(timescale: 1000)`; one without is refused.
-
-### Subscriptions take a `Delay` ([#7697](https://github.com/moq-dev/moq/pull/7697))
-
-`Subscription.maxDelay` is `delay: Delay`: pass `delay: Delay(min: 0, max: maxDelay)`, where a `nil` `max` sets no subscriber limit, or start from `Subscription.default`.
-`Media.Delay` moves to the root `Delay`, and its `min` is optional: `nil` leaves the target latency unstated, which a decoder plays as zero.
-
-### Announcement captures are required ([#7484](https://github.com/moq-dev/moq/pull/7484))
-
-`Announce.captures` is `[String]` instead of `[String]?`. Remove optional checks and pass `captures: []` when constructing an announcement for a filter without wildcards. Rebuild with the matching MoqFFI package and native library.
-
-### Decoder outputs take a `Delay` ([#7311](https://github.com/moq-dev/moq/pull/7311))
-
-`Audio.DecoderOutput` replaces `maxDelay` and the playout `delay: TimeInterval?` with `delay: Delay?` and `estimate: Bool = true`.
-`Video.DecoderOutput.maxDelay` is `delay: Delay?`.
-`Delay(min:max:)`: `max` (nil for no limit) is the old `maxDelay`, and `min` is the playout delay, where a cold join starts.
-A fixed audio playout delay `d` is `delay: Delay(min: d, max: ...)` with `estimate: false`.
-
-### Compression moves to the track
-
-`Flate` is removed: publish opaque bytes on a `TrackProducer`.
-The `Json` producers and consumers drop their `compression` argument. Publish the track with `TrackInfo(compression: .deflate)` instead; a consumer reads a compressed track with no option of its own.
-
-### Paths with an empty segment are refused ([#6648](https://github.com/moq-dev/moq/pull/6648))
-
-Publishing, serving, or requesting a broadcast at a path with a leading, trailing, or doubled `/` throws instead of collapsing it. Pass the canonical path, such as `room/cam`.
-
-### Request handlers are `requests()` ([#6752](https://github.com/moq-dev/moq/pull/6752))
-
-Rename `dynamic()` on `OriginProducer`, `BroadcastProducer`, `TrackProducer`, and `TrackRequest` to `requests()`.
-Their handles `OriginDynamic`, `BroadcastDynamic`, and `TrackDynamic` are `OriginRequests`, `BroadcastRequests`, and `TrackRequests`; their methods are unchanged.
-
-### `Allocator` ([#6751](https://github.com/moq-dev/moq/pull/6751))
-
-`Bandwidth` is `Allocator`, `Session.bandwidth()` is `allocator()`, and `Reservation.grant()` is `rate()`. `Bandwidth.Consumer`, returned by `recvBandwidth()`, is the top-level `BandwidthConsumer`. The producers' `bandwidth:` parameter keeps its name.
-
-### Decoders read gaps and ends
-
-`Audio.Consumer` and `Video.Consumer` yield `Audio.Read` / `Video.Read` instead of frames. Match `case .frame(let frame)` where you used each element as a frame; `.gap(timestampUs:duration:)` marks lost media and `.end(endUs:)` where the publisher stopped its encoder, and what follows either does not continue what came before.
-
-### Durations are `TimeInterval`
-
-Every duration is a `TimeInterval` in seconds instead of a `UInt64` `...Us` field, and drops the suffix: `Client(timeout:race:resolutionDelay:)`, `Backoff(initial:max:timeout:)`, `QuicConfig(idleTimeout:keepAlive:)`, `WebSocketConfig(delay:)`, `ConnectionStats.rtt`, `Grant.expires`, `TrackInfo.maxAge`, `Subscription.maxDelay`, `Fill.maxDelay`, `Audio.Consumer.delay`, and the decoder outputs' `maxDelay` and `delay`.
-Divide a microsecond value by 1,000,000. A negative interval traps.
-`AudioEncoderOutput.frameDuration` is optional: pass `nil` where you passed `frameDurationUs: 0` for the codec's own frame.
-`TrackConsumer.info()` no longer throws.
-
-### Connection state
-
-`Client.connect(to:)` returns a connecting native session. Replace `status()`, `connects()`, and both `failure()` polls with `state()` and `stateChanged(after: state.revision)`. Use `ConnectionState.phase`, `connects`, `failure`, and `version`; `ConnectionPhase` replaces `ConnectionStatus`.
-
-### Exact encoder rates and publication options
-
-Raw video input framerates are exact numerator/denominator records, not integers.
-Use `Video.FrameRate(numerator: 30000, denominator: 1001)` and move `track:` from encoder output to `Audio.Producer` / `Video.Producer`.
-The codec-only output records no longer contain track naming. Rebuild against
-the matching generated bindings and native library.
-
-### Video rendition preference
-
-`Media.Video` gains `preference: Int32`, defaulting to `0`. Rebuild with the matching MoqFFI package. Higher values are preferred; compatibility transcodes use `-1`.
-
-### `announce` takes an `AnnounceRoute`
-
-`BroadcastProducer.announce(route:)` takes `AnnounceRoute(cost:instance:epoch:)` instead of a `Route`: the origin builds the hop chain, so `hops` is no longer an input.
-`Route` is only what announcements report. To re-announce an observed route, copy its `cost`, and its `instance` only when forwarding that same stream; leave `instance` unset to keep the one the broadcast minted.
-
-### A broadcast reference waits for its sibling's announcement (#6254)
-
-Resolving a rendition's `broadcast` reference, through `BroadcastConsumer.resolve(_:)` and the rendition-based subscribes and fetches, now waits for a sibling nothing announces yet instead of failing as unroutable, so a late sibling plays once it is announced.
-Where you skipped such a rendition on that error, bound the call yourself: cancel the task.
-
-### Media track names belong to the target
-
-Audio and video init records no longer carry a track name. Pass that name on the media producer's named target instead; init records describe only the codec and media.
-
-### Broadcast `finish` is removed
-
-`BroadcastProducer.finish()`, a deprecated alias for `close()`, is removed.
-Call `BroadcastProducer.close()` where you called `finish()`.
-To end the content first, call `Media.CatalogProducer.finish()`; the broadcast stays up until `close()`.
-
-### JSON snapshot `deltaRatio` is `deltas`
-
-`Json.SnapshotProducer(deltaRatio:)` and `MoqJsonSnapshotConfig.deltaRatio` are replaced by `deltas: Bool` (default `true`).
-Pass `deltas: false` where you passed `deltaRatio: 0`, and drop the argument otherwise.
-Publish the track with a `refresh` ratio so a joiner gets the value restated in a fresh group.
-
-### Priorities are signed (#6142)
-
-`TrackInfo.priority`, `Subscription.priority`, `FetchGroupOptions.priority`, and `GroupRequest.priority` are `Int8`, higher first, and 0 is the unset midpoint.
-`TrackInfo.priority` defaulted to 127 and now defaults to 0.
-To keep a value's moq-lite byte, subtract 128 from it, widening first so it doesn't trap (`Int8(Int16(old) - 128)`): 255 becomes 127, 128 becomes 0, and 0 becomes -128.
-
-### `request` and `follow` name the two resolutions ([#7193](https://github.com/moq-dev/moq/pull/7193), [#7489](https://github.com/moq-dev/moq/pull/7489))
-
-Rename `OriginConsumer.requestBroadcast(path:)` to `request(path:)`, `announcedBroadcast(path:)` to `follow(path:)`, and `AnnouncedBroadcast` to `Following`.
-Both take an optional `instance:` to refuse every other publisher instance.
-`request` resolves one publisher instance: it retries as the routes covering the path change, and fails with an unroutable error only once discovery has synced with no covering route. `follow` hands out each instance that serves the path in turn.
-
-### A client asks only about what it watches (#6165)
-
-On moq-lite, a client session asks its relay for announcements only under paths something watches, through `announced()`, `request(path:)`, or `follow(path:)`, instead of under its whole scope at connect.
-`OriginConsumer.request(path:)` owns the discovery of its path, so it finds a broadcast the relay serves with nothing else watching first; no announcement stream is needed beside it.
-moq-transport and moq-lite-03/04 sessions are unchanged.
-
-### `ContainerFormat.fmp4` unwraps to Legacy (#6250)
-
-A container import with `ContainerFormat.fmp4` now publishes one Legacy frame per sample instead of one CMAF frame per fragment.
-Pass the new `ContainerFormat.cmaf` to keep publishing CMAF.
-
-### Catalog references carry their instance
-
-`Media.Video` and `Media.Audio` gain `instance`, the publisher instance their `broadcast` reference names.
-`BroadcastConsumer.resolve(_:)` takes the catalog `Media.Rendition` instead of its reference, and reads its `broadcast` and `instance` from it.
-Resolving, and the rendition-based consumers, throw for a rendition whose broadcast is proven to serve another instance.
-
-### Timestamps stop at 2^61 - 1 microseconds (#6168)
-
-Writing a frame, or any other call that takes a timestamp, fails with `TimeOverflow` past `2^61 - 1` microseconds instead of `2^62 - 1`, the most moq-lite-05/06 can carry.
-A received timestamp past it fails the group as a malformed track.
-Clamp timestamps you build from unbounded input to `2^61 - 1`.
-
-### Finished tracks stay until the broadcast ends (#6157)
-
-A finished track now stays listed, with its catalog rendition and demand, until its broadcast closes.
-Publish a replacement under a new name, and expect a finished track's demand watch to end with the broadcast.
-
-### A claim answers by publishing (#5678)
-
-`OriginProducer.dynamic(prefix:)` takes no route, and `OriginDynamic.update(route:)` is gone.
-Replace `request.accept(broadcast:)` with `let prepared = try request.prepare()`, fill `prepared.broadcast`, then `try prepared.publish()`, which announces it at the exact path under a fresh instance of its own and returns its producer.
-To answer with a broadcast you already hold, `try request.serve(broadcast: producer.consume())` serves it under the prefix route without announcing an exact route.
-
-### Anchors can name a time (#6074)
-
-`Subscription.Anchor` gains `.time(timestampUs:)`, so exhaustive switches need a case for it.
-`TrackConsumer.update(subscription:)` now `throws`, on a time anchor an untimed track can't serve; call it with `try`.
-
-### Rebuild the matching raw bindings
-
-The documentation update changes UniFFI's audio-producer method metadata checksums.
-Regenerate the Swift sources and rebuild the `MoqFFI` XCFramework together,
-then rebuild the application; older generated guards reject the rebuilt library.
-Application calls are unchanged.
-
-### JSON consumers yield `Json.Timed` (#5677)
-
-`Json.SnapshotConsumer` and `Json.StreamConsumer` yield `Json.Timed<Value>` (`value`, `timestampUs`) instead of the bare value; `timestampUs` is `nil` when untimed.
-A snapshot consumer's `next()` now yields each state in order, skipping every group a newer one supersedes (see the zero-delay entry above); call `latest()` for the newest.
-Timestamps are rounded down to a whole microsecond.
-
-### Ranges filter reads (#5929)
-
-A subscription now reads only the groups its own `ranges` cover.
-
-### Track demand reports the wanted group (#5930)
-
-`TrackDemand.isUsed`, `used()`, and `unused()` are gone.
-`wanted` is nil while nobody subscribes, otherwise the group subscribers want next, and `wantedChanged()` waits for it to change (the first call returns at once).
-Loop on `wantedChanged()` until it returns non-nil where you awaited `used()`, and nil where you awaited `unused()`.
-`TrackInfo` gains `refresh`.
-
-### `CongestionControl` gained `none` (#5926)
-
-`CongestionControl.none` runs no congestion control and no pacing, for tests and controlled links.
-An exhaustive `switch` needs one more case.
-Spell it out as `CongestionControl.none` when assigning to `QuicConfig.congestionControl`: a bare `.none` there is `nil`, the backend's default.
-
-### Key logging is opt-in (#5907)
-
-`SSLKEYLOGFILE` alone no longer writes TLS session secrets.
-Set `QuicConfig.keylog` to `true` as well to capture them; without `SSLKEYLOGFILE` the client or server refuses to build.
-
-### Subscriptions carry group ranges (#5732)
-
-`Subscription.groupStart` and `groupEnd` are replaced by `ranges`, a list of `Subscription.Range` whose ends are a `Subscription.Anchor` (`.absolute(group:frame:)` or `.relative(groups:)`), and an optional `order`.
-To start at group `n`, pass one range starting at the absolute anchor for group `n`, frame 0.
-
-### Receive estimates come from `Session.recvBandwidth` (#5777)
-
-The connection stats no longer carry a receive estimate.
-Hold the consumer `Session.recvBandwidth` returns to request PROBE, read it with `rate()` or wait with `rateChanged()`, and drop it to stop.
-It returns `nil` when the version has no PROBE.
-
-### `Following.available()` waits for the next publisher instance (#5700)
-
-The first call returns the broadcast serving the path, as before.
-Each later call waits for the next instance to take over the path, instead of returning whatever serves it now.
-
-### A timed track refuses a group that rewinds (#5803)
-
-Writing a frame fails with `TimestampMismatch` when a group's first frame starts before a lower-sequence group's, or after a higher one's.
-A publisher whose timeline restarts publishes a new broadcast instead.
-
-### Bandwidth reserves a track's demand (#5845)
-
-`Bandwidth.reserve(demand:maxBps:)` takes the track's `demand()` instead of the producer, and no longer throws.
-
-### Media subscribe and fetch take a catalog rendition (#5834)
-
-`Media.TrackConfig` and `Media.GroupConfig` replace `name` and `container` with a `Media.Rendition` and follow its broadcast and track themselves.
-`Audio.Consumer.subscribe` and `Video.Consumer.subscribe` label the catalog key `id:` instead of `name:`.
+- `maxAgeUs: n` is `delay: Delay(min: nil, max: Double(n) / 1_000_000)`. `Delay.max` (`nil` for no subscriber limit) is how far a non-latest group may fall behind before it is skipped, and how far newer media may run past a missing group before a decoder gives it up. `Delay.min`, when stated, makes a range with no start a live join that far behind the live edge; `nil` reaches back as far as `max` allows.
+- `priority` moves to each range: `Subscription.Range(priority:)`, `Int8`, higher first. Before moq-lite-07 the publisher serves one priority per subscription, the highest any range asks.
+- `groupStart` and `groupEnd` are `ranges`. A `Subscription.Range(start:end:priority:order:)` spans the group containing `start` through the group containing `end`, each `Timestamp.unscaled(t)` in the track's timescale, with `end` inclusive. A `nil` start is placed by `delay`, a `nil` end follows the live edge, and `order` (`.ascending` / `.descending`, `nil` for newest first) picks which group goes first. Where `groupEnd` was `0`, pass `ranges: []`. A range with a start is a history floor whose groups never go stale, unlike a live join's `max`: to keep a live subscription's age budget above a floor, leave the range's start unset, so `delay` places it, keep any `end`, and skip groups below the floor in your read loop. A subscription reads only the groups its ranges cover.
+- `FetchGroupOptions.priority` is `Int8`.
+- `TrackConsumer.update(subscription:)` now `throws`.
 
 ```swift
-let config = Media.TrackConfig(rendition: .video(id: id, config: video))
+// A live read keeping 0.5's half-second age budget: no start, so `delay` places it.
+let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.Range(priority: 1)])
+// Skip groups below a former `groupStart` in the read loop instead of starting there.
 ```
 
-### Native codecs have `Audio` and `Video` namespaces (#5694)
+### Reading tracks
 
-`BroadcastProducer.encodeAudio` / `encodeVideo` are `Audio.Producer` / `Video.Producer` initializers that take a `Media.CatalogProducer`.
-The audio track name belongs to the producer's publication options, and a zero frame duration takes the codec's own frame.
-`BroadcastConsumer.decodeAudio` / `decodeVideo` are `Audio.Consumer.subscribe(broadcast:...)` / `Video.Consumer.subscribe(broadcast:...)`.
-Producers expose subscriber state only through `demand()`, and a video GOP is `Video.Gop.keyframe(interval:)`.
-`Audio.Encoder` / `Video.Encoder` encode without publishing.
+- `TrackConsumer.info()` no longer throws.
+- `recvGroup()` and `groupsAsArrived` return groups already held in the subscription's group order, newest first by default, instead of arrival order. A reader that keeps up sees no change; ask `order: .ascending` on its range, or iterate the consumer, for oldest first.
+- `TrackConsumer.readFrame()` reads past a group that failed, a publisher's group abort included, instead of ending the track with its error.
+- `TrackProducer.abort(errorCode:)` is gone: call `close()`, or release the producer, to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.reject(errorCode:)` before accepting it.
+- A track handle closed or released without `finish()` ends its readers with `MoqError.Dropped` (protocol `Internal` across a moq-lite session, `MoqError.Internal` across moq-transport). `BroadcastProducer.close()` ends every track still open on it with `Unroutable` (`Internal` to a moq-transport reader), and their later calls throw `Closed`: finish each track, and the catalog, first for a clean end.
+- A finished track stays listed, with its catalog rendition and demand, until its broadcast closes; publish a replacement under a new name.
 
-```swift
-let video = try Video.Producer(catalog: Media.CatalogProducer(broadcast: broadcast), input: input, output: output)
-let frames = try await Video.Consumer.subscribe(broadcast: consumer, id: name, rendition: rendition, output: decoder)
-```
+### Datagrams are their own tracks
 
-### Background panics are reported (#5562)
+`TrackProducer.appendDatagram(_:timestampUs:)`, `TrackConsumer.recvDatagram()`, and `TrackConsumer.datagrams` are gone. Create a datagram track with `BroadcastProducer.createDatagrams(name:info:)` and write with `DatagramProducer.write(_ payload:timestamp:)`; read with `BroadcastConsumer.datagrams(name:)`, whose `DatagramConsumer` has `recv()` and is an `AsyncSequence`. `Datagram` is `{timestamp, payload}` with no `sequence`: a datagram is keyed by its timestamp, so give each one on a track a unique timestamp. `DatagramInfo` holds `priority` and an optional `timescale`. Serve them on demand through `BroadcastRequests.datagrams()`, whose `requested()` yields `DatagramRequest`s.
 
-A panic in a background task throws `MoqError.Task` with the panic message as `reason`, and other objects keep running.
+### Demand is `wanted`
 
-### Announcements are events with a restart
+`TrackDemand.isUsed`, `used()`, and `unused()` are `wanted: Bool` and `wantedChanged() -> Bool`, which waits for the value to change and returns it (the first call returns at once). Loop on `wantedChanged()` until `true` where you awaited `used()`, and `false` where you awaited `unused()`. `refresh()` waits for a subscriber's request for a new group.
 
-`AnnounceConsumer` yields an `AnnounceEvent`: `.start`, `.update`, `.end`, or `.restart`, each carrying an `Announce`.
-`AnnounceUpdate` is gone.
-A restart means another publisher instance now serves the prefix: request the path again.
+Producers no longer carry `name`, `used()`, or `unused()`: read them through `demand()`, whose `TrackDemand.name` names the track.
 
-```swift
-for try await event in try session.consume.announced(prefix: "live/") {
-    switch event {
-    case .start(let announce), .restart(let announce): subscribe(announce.prefix)
-    default: continue
-    }
-}
-```
+### Request handlers are `requests()` and serve fills
 
-### "Epoch" means only the publisher epoch (#5146)
+| 0.5 | 0.22 |
+| --- | --- |
+| `BroadcastProducer.dynamic()` / `BroadcastDynamic` | `requests()` / `BroadcastRequests` |
+| `BroadcastDynamic.requestedTrack()` (throws `Closed` at the end) | `requestedTrack()`, `nil` at the end |
+| `TrackRequest.abort(errorCode:)` | `reject(errorCode:)` |
+| `TrackRequest.dynamic()`, `TrackProducer.dynamic()` / `TrackDynamic` | `requests()` / `TrackRequests` |
+| `TrackDynamic.requestedGroup()` / `GroupRequest` | `requestedFill()`, `nil` at the end / `Fill` |
 
-`Session.epoch()` is `connects()`, and `AudioProducer.resetEpoch()` is `reanchor()`.
+A `Fill` is a run of groups the cache lacks, `start` (`Position`) to the exclusive `end`, at `try fill.priority` and `try fill.order`, which throw `Cancelled` after `fill.cancel()`. Serve it by looping on `try await fill.wantedChanged()` until it returns `nil`, calling `fill.accept(start:)` for each group it returns and writing that group; `wantedChanged()` returns the next group only once every group accepted so far reached a reader. Drop groups you cannot serve with `dropGroups(start:end:)`, and check `isWanted(start:)` or await `unwanted(start:)` to stop early. Serve each fill in its own task. `GroupRequest.abort(errorCode:)` has no counterpart: drop the groups instead.
 
-### `Client` takes its config at init
+`TrackRequest.demand()` is new.
 
-The `Client` setters are `Client(...)` arguments, with `tls`, `quic`, `websocket`, and `backoff` records.
-`setReconnect(false)` is `once: true`.
-A value the native side cannot use throws `MoqError.Config`, including a bad bind address.
-`Server` takes its config at init too, and a request takes its origins in `accept(publish:consume:)`, where `nil` inherits the server's origin.
-`Session.shutdown()` still returns at once, but it now requests a draining close instead of cancelling; `try await session.closed()` waits for the drain and throws delivery failures.
-Call `session.cancel(code: 0)` to close at once, as `shutdown()` did, and replace the release line's awaited `drain()` with `shutdown()` followed by `try await session.closed()`.
+### `Allocator`
 
-```swift
-let client = try Client(tls: ClientTls(insecure: true), consume: origin)
-```
+`Bandwidth` is `Allocator`, `Session.bandwidth()` is `allocator()`, and `Reservation.grant()` is `rate()`. `reserve(track:maxBps:)` is `reserve(demand:maxBps:)`, taking the track's `demand()`, and no longer throws. A reservation nobody watches reports its would-be share instead of `nil`; `nil` now means only "no estimate", so check the track's demand to hold while unwatched. The producers' `bandwidth:` parameter keeps its name and takes an `Allocator`.
 
-### Data tracks wrap a track
+### Media lives in `Media`, `Audio`, and `Video`
 
-`BroadcastProducer.publishJsonSnapshot` / `publishJsonStream` and the consumer's `subscribeJson*` are gone.
-Create the track, then wrap it with `Json` (or `Flate` for opaque bytes).
+The root catalog and codec aliases move into namespaces. `Video` and `Audio` are now namespaces, so the catalog renditions are `Media.Video` and `Media.Audio`.
 
-```swift
-let state = try Json.SnapshotProducer<State>(broadcast: broadcast, track: try broadcast.publishTrack(name: "state"))
-```
+| 0.5 | 0.22 |
+| --- | --- |
+| `Catalog`, `Video`, `Audio`, `VideoHint`, `VideoProperties`, `Dimensions`, `Container`, `MediaFrame`, `AudioFormat`, `VideoFormat`, `ContainerFormat` | `Media.Catalog`, `Media.Video`, `Media.Audio`, `Media.VideoHint`, ... |
+| `AudioFrame`, `AudioCodec`, `AudioSampleFormat`, `AudioEncoderInput`, `AudioEncoderOutput`, `AudioDecoderOutput` | `Audio.Frame`, `Audio.Codec`, `Audio.SampleFormat`, `Audio.EncoderInput`, `Audio.EncoderOutput`, `Audio.DecoderOutput` |
+| `VideoFrame`, `VideoCodec`, `VideoPixelFormat`, `VideoEncoderInput`, `VideoEncoderOutput`, `VideoDecoderOutput`, `VideoDecodedFrame`, `VideoEncoderKind` | `Video.Frame`, `Video.Codec`, `Video.PixelFormat`, `Video.EncoderInput`, `Video.EncoderOutput`, `Video.DecoderOutput`, `Video.DecodedFrame`, `Video.Backend` |
+| `broadcast.subscribeCatalog()` / `CatalogConsumer` | `Media.CatalogConsumer.subscribe(broadcast:delay:)` |
+| `broadcast.subscribeMedia(name:container:subscription:)` / `MediaConsumer` | `Media.TrackConsumer.subscribe(broadcast:config: Media.TrackConfig(rendition:subscription:))` |
+| `broadcast.fetchMediaGroup(name:sequence:container:options:)` | `Media.GroupConsumer.fetch(broadcast:config: Media.GroupConfig(rendition:start:options:))` |
+| `broadcast.decodeAudio(name:catalogAudio:output:)` / `AudioConsumer` | `Audio.Consumer.subscribe(broadcast:config: Audio.TrackConfig(id:rendition:output:))` |
+| `broadcast.decodeVideo(name:catalogVideo:output:)` / `VideoConsumer` | `Video.Consumer.subscribe(broadcast:config: Video.TrackConfig(id:rendition:output:))`, `output` defaulted |
+| `broadcast.publishAudio(format:initData:label:track:)` / `MediaProducer` | `Media.TrackProducer.audio(broadcast:initData: Media.AudioInit(format:data:label:), target: .named(name:))` |
+| `broadcast.publishVideo(format:initData:label:hint:track:)` | `Media.TrackProducer.video(broadcast:initData: Media.VideoInit(format:data:label:hint:), target:)` |
+| `publishAudio(on:...)`, `publishVideo(on:...)` | `target: .requested(request)` |
+| `publishVideoStream(...)` / `MediaStreamProducer` | `Media.TrackStreamProducer.video(broadcast:initData:target:)` |
+| `publishContainer(format:initData:)`, `publishContainerStream(format:)` / `ContainerStreamProducer` | `Media.ContainerProducer(broadcast:initData: Media.ContainerInit(format:data:))`, with empty `data` for a byte stream split anywhere |
+| `setVideoProperties`, `setCatalogSection`, `removeCatalogSection` | `Media.CatalogProducer(broadcast:)` `.setVideoProperties`, `.setSection(name:json:)`, `.removeSection(name:)` |
+| `encodeAudio(name:input:output:bandwidth:)` / `AudioProducer` | `Audio.Producer(catalog: Media.CatalogProducer(broadcast:), input:output:track:bandwidth:)` |
+| `encodeVideo(input:output:bandwidth:)` / `VideoProducer` | `try await Video.Producer(catalog:input:output:track:bandwidth:lower:)` |
 
-### Media lives in `Media`
+The track name moves from `publishAudio`/`publishVideo`'s `track:` and `VideoEncoderOutput.track` to the producer's `target: .named(name:)` or `track:`. `BroadcastConsumer.resolve(_ reference: String?)` is `resolve(_ rendition: Media.Rendition)`, and the rendition-based consumers resolve a `broadcast` reference themselves; one that names a sibling nothing announces yet now waits for it instead of failing as unroutable, so cancel the task to bound it.
 
-`BroadcastProducer.publishAudio`, `publishVideo`, `publishContainer`, their `on:` and stream variants, `setVideoProperties`, and `setCatalogSection`, and the consumer's `subscribeCatalog`, `subscribeMedia`, and `fetchMediaGroup`, are gone.
-Use `Media.TrackProducer.audio` / `video`, `Media.ContainerProducer`, `Media.CatalogProducer`, `Media.CatalogConsumer.subscribe`, `Media.TrackConsumer.subscribe`, and `Media.GroupConsumer.fetch`.
-The catalog types (`Catalog`, `Video`, `Audio`, `AudioFormat`, ...) moved under `Media`.
-Producers drop `name`, `used`, and `unused`; read them through `demand()`.
+- Format selectors are objects: call a constructor where you named a case, such as `Media.AudioFormat.opus()`, `Media.ContainerFormat.fmp4()`, `Audio.SampleFormat.f32()`, `Video.Codec.h264()`, and `Video.PixelFormat.rgba()`, and compare with `==` or `name()`. The Annex B video formats `.avc3` and `.hev1` are `Media.VideoFormat.h264()` and `.h265()`.
+- `Media.ContainerFormat.fmp4()` publishes one Legacy frame per sample instead of one CMAF frame per fragment.
+- `Media.Container` gains `.raw`, `.cts`, and `.unknown`: an exhaustive switch needs the arms, and subscribing to an unknown one fails with `UnsupportedConfig`.
+- `Media.TrackConsumer` and `Media.GroupConsumer` yield `Media.Read`, `Audio.Consumer` yields `Audio.Read`, and `Video.Consumer` yields `Video.Read`, instead of frames: match `.frame`, `.gap(timestamp:duration:)` (media lost; what follows does not continue what came before), `.end` (the publisher stopped its encoder), and `.unknown` (a kind this version cannot name yet, carrying no media: read past it).
+- `MediaProducer.flush(timestampUs:)` is gone: delete the call. `Media.TrackProducer.writeFrame(_:timestamp:)` requires a timestamp.
+- `Media.CatalogConsumer.subscribe(broadcast:delay:)` (delay `0`, the newest catalog, by default) throws for a missing or refused catalog instead of failing the first `next()`. `Media.Catalog` gains `timestamp`, so a constructed one names it.
+- `Media.Video.stalled` is `enabled`, defaulting to `true` with the meaning inverted, and `Media.Audio` gains `enabled`. Both gain defaulted `track`; `Media.Video` gains `preference` (higher preferred), and `Media.Audio` gains `jitter` and `warmup`.
 
-```swift
-let audio = try Media.TrackProducer.audio(broadcast: broadcast, initData: Media.AudioInit(format: .opus, data: opusHead))
-```
+### Codec records
 
-### Container byte streams use `Media.ContainerProducer` (#5919)
+- `Audio.DecoderOutput.maxAgeUs` and `Video.DecoderOutput.maxAgeUs` are `delay: Delay?` (`Delay(min: nil, max: old / 1_000_000)`); `delay.min` is the playout delay where a cold join starts. `Audio.DecoderOutput` gains `estimate: Bool = true`; set `false` with a stated `min` for a fixed playout delay.
+- `Video.DecoderOutput.format` is gone: `Video.DecodedFrame` is an object with `timestamp()`, `width()`, `height()`, `pixels(format:)`, `surface()`, and `close()`. Call `try frame.pixels(format: .rgba())` instead of reading `data`, and set `surface: true` on the output to keep the decoder's native surface, read with `try frame.surface()`. `close()` returns the surface to the decoder before the frame is released; both reads throw `Closed` after it.
+- `Audio.EncoderOutput.frameDurationUs` is `frameDuration: TimeInterval?`: pass `nil` for the codec's own frame. Its `bitrate` is `UInt64?`, widened from `UInt32?`.
+- `Video.EncoderOutput.gop` is `join: TimeInterval?`, the group duration (a zero is refused), and `kind: VideoEncoderKind` is `backend: Video.Backend?` without `.auto`: leave it `nil` for automatic selection. `Video.DecoderOutput` takes the same `backend:`; set `.software` there to decode H.264 with OpenH264.
+- `Video.EncoderInput.framerate` is `Video.FrameRate(numerator:denominator:)`, such as `Video.FrameRate(numerator: 30000, denominator: 1001)`.
+- `Video.Producer`'s initializer and `requested(...)` are `async throws`, and its `write`, `cut`, `setBitrate`, and `finish` are `async`: await each before the next.
+- `AudioProducer.resetEpoch()` is `Audio.Producer.reanchor()`.
 
-`BroadcastProducer.publishContainerStream` has no separate importer: a container recovers its own framing, so `Media.ContainerProducer` takes chunks split anywhere.
-Pass empty `data` and write the stream through it.
-`Media.ContainerInit`'s optional `timebase` shares one source's offset across container imports.
+### JSON tracks wrap a raw track
 
-```swift
-let stream = try Media.ContainerProducer(broadcast: broadcast, initData: Media.ContainerInit(format: .fmp4, data: Data()))
-```
+| 0.5 | 0.22 |
+| --- | --- |
+| `publishJsonSnapshot(name:of:deltaRatio:compression:)` | `Json.SnapshotProducer<Value>(broadcast:track: try broadcast.publishTrack(name:info:), deltas:)` |
+| `publishJsonStream(name:of:compression:)` | `Json.StreamProducer<Value>(broadcast:track:)` |
+| `subscribeJsonSnapshot(name:as:compression:)` | `Json.SnapshotConsumer<Value>(broadcast:name:priority:delay:)` |
+| `subscribeJsonStream(name:as:compression:)` | `Json.StreamConsumer<Value>(track: try await broadcast.subscribeTrack(name:))` |
 
-### Timestamps are optional
+- `compression:` is gone from both sides: publish the track with `TrackInfo(compression: .deflate())`, and a consumer reads it with no option of its own.
+- `deltaRatio:` is `deltas: Bool` (default `true`): pass `deltas: false` where you passed `deltaRatio: 0`, and drop it otherwise. Publish the track with `TrackInfo(refresh: TrackRefresh(ratio: n))` so a joiner gets the value restated in a fresh group.
+- `update(_:)` and `append(_:)` require a `timestamp:` on the broadcast clock, read with `Media.CatalogProducer(broadcast:).now()`, and their track needs a timescale.
+- Consumers yield `Json.Timed<Value>` (`value`, `timestamp`) instead of the bare value.
+- The snapshot consumer subscribes to the track itself, at a zero `delay.max` and `priority` (default 0), and a refused subscription throws from the first read. `next()` yields each state in order, skipping every group a newer one supersedes; call `latest()` for the newest.
 
-An omitted timescale now publishes a raw track untimed instead of selecting microseconds. Explicitly set a microsecond timescale to preserve the released default.
+### Additive
 
-Raw `writeFrame(_:timestampUs:)` takes a `UInt64?` defaulting to `nil`, and a frame read from an untimed track has a `nil` `timestampUs`.
-A write to a timed track without a timestamp throws `TimestampMismatch` instead of going out at 0, and whole-frame media writes require one.
-`Media.CatalogProducer.now()` samples the broadcast clock for local-event stamps.
-Pass `timestampUs:` on every write to a timed track, and handle a `nil` `timestampUs` on read.
-
-### Subscriber staleness is `maxDelayUs`
-
-`Subscription`, `AudioDecoderOutput`, and `VideoDecoderOutput` take `maxDelayUs` instead of `maxAgeUs`.
-`TrackInfo.maxAgeUs` keeps its name: it is the publisher's retention.
-
-### Error payloads are named `reason`
-
-Cases that carried a positional string (`Transport`, `Internal`, `Connect`, ...) take a `reason:` label.
-
-### `Transport` gains `.webTransport`
-
-A WebTransport session reports `.webTransport`; `.quic` now means raw QUIC only, so an exhaustive `switch` needs one more case.
-Check for `.webTransport` too where you matched `.quic`.
-
-### `stalled` is `enabled` (#4915)
-
-`Media.Video.stalled` is `enabled`, defaulting to true with the meaning inverted, and `Media.Audio` gains `enabled`.
-Read `enabled` where you read `!stalled`.
-
-### Routes have one cost (#4661)
-
-`Route.cold` is removed; pass only `cost:`.
-
-### Decoded video frames are objects
-
-`VideoDecodedFrame` has `timestampUs()`, `width()`, `height()`, `pixels(format:)`, and `surface()` instead of stored fields.
-`VideoDecoderOutput.format` is gone; set `surface: true` to keep the decoder's native surface.
-Call `try frame.pixels(format: .rgba)` instead of reading `frame.data`.
+No migration: `GroupProducer.ready(size:)` (await before each `writeFrame` so the fastest reader paces the writer), `GroupProducer.finish(at:)`, `TrackProducer.largest()`, `TrackConsumer.refresh()`, `BroadcastConsumer.closed()` and `subscribeMeta(name:subscription:)`, `Session.tokens()`, `grants()`, `credential(_:)`, `viewers()`, `Route.setAuth(_:)`, `Request.peerImplementation`, `MoqError.retry`, `Media.Timebase`, `Json.WindowProducer` / `WindowConsumer`, `Audio.Encoder`, `Video.Encoder`, `Audio.Producer.requested` / `Video.Producer.requested`, `RateControl`, `versions()`, `idleTimeoutDefaults()` (the QUIC and QMux idle timeouts to display while `QuicConfig.idleTimeout` is `nil`), `Client(implementation:)` and `Server(implementation:)` (your own product tokens, advertised ahead of the package's), `OriginProducer(proxy:)`, `GroupProducer.skip()`, `TrackRequests.dropGroups(start:end:)`, and `cancel()` on `Reservation`, `Viewer`, `TrackDemand`, and `Fill` to release each before the handle. `Audio.Encoder` opens with `try await Audio.Encoder(output:)`, and its `encode`, `flush`, `setBitrate`, and `finish` are `async`.
 
 ## 0.4 -> 0.5
 

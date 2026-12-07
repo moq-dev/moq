@@ -19,6 +19,7 @@ use std::{
 
 use crate::Error;
 
+use super::slots::Slots;
 use super::{RequestQueue, WeakCache, WeakEntry};
 
 #[path = "listing.rs"]
@@ -129,7 +130,7 @@ struct BroadcastState {
 
 	// The tracks cached since each [`Demand`] handle last looked, by handle, so a
 	// handle watches each track once rather than rescanning the table.
-	demands: slab::Slab<Vec<track::TrackWeak>>,
+	demands: Slots<Vec<track::TrackWeak>>,
 
 	// Datagram tracks, a namespace apart from stream tracks: published, requested, or
 	// served. Weak, so a closed entry is reclaimed like a track's.
@@ -181,7 +182,7 @@ impl BroadcastState {
 		if let Some(live) = self.tracks.insert(weak.key().clone(), weak.clone()) {
 			return Some(live);
 		}
-		for (_, cached) in &mut self.demands {
+		for cached in self.demands.values_mut() {
 			// A handle that stops polling must not pin every track it was handed. Headroom
 			// for as many tracks as survive defers the next scan until the inbox doubles,
 			// so a full inbox losing one track doesn't rescan it on every insert.
@@ -209,7 +210,7 @@ impl BroadcastState {
 			request.reject(err.clone());
 		}
 		self.datagram_source = None;
-		for track in self.tracks.iter() {
+		for track in self.tracks.values() {
 			track.reject(err.clone());
 		}
 	}
@@ -219,7 +220,7 @@ impl BroadcastState {
 	fn close_listing(&mut self) {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.key().meta && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
@@ -363,7 +364,7 @@ impl Producer {
 	/// `create_track("video", None)` creates an untimed track.
 	///
 	/// A track created here is never asked for again: dropping it unfinished while read ends its
-	/// readers with [`Error::Dropped`](crate::Error::Dropped), or [`Error::Unroutable`](crate::Error::Unroutable)
+	/// readers with [`Error::Dropped`](crate::Error::Dropped), or [`StreamError::Unroutable`](crate::StreamError::Unroutable)
 	/// once the broadcast closed. Only a track a [`Requests`] handler served is renewed.
 	///
 	/// A track name carries one content: recreating it with different content, restarting at
@@ -486,7 +487,7 @@ impl Producer {
 	}
 
 	/// Answer datagram lookups from `source`, the broadcast an origin's front serves from,
-	/// or refuse them with [`Error::Unroutable`] while it has none.
+	/// or refuse them with [`StreamError::Unroutable`] while it has none.
 	pub(super) fn serve_datagrams_from(&self, source: Option<Consumer>) {
 		self.state.lock().datagram_source = Some(source);
 	}
@@ -593,7 +594,7 @@ impl Producer {
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
 	/// with [`Error::Closed`]. Tracks already handed out carry on and end with their
 	/// own finish or abort. Every later [`Consumer::track`], and every name reserved or
-	/// still queued for a handler, answers [`Error::Unroutable`]: the same answer an
+	/// still queued for a handler, answers [`StreamError::Unroutable`](crate::StreamError::Unroutable): the same answer an
 	/// origin gives for a path nobody publishes. A request a [`Requests`] already took is
 	/// left for that handler to answer.
 	///
@@ -667,7 +668,7 @@ impl Alive {
 			// A name that was reserved or queued but never served can't arrive now,
 			// and `Consumer::track` answers `Unroutable` for one asked about after this
 			// point. Say the same to whoever asked earlier.
-			state.reject_unserved(Error::Unroutable);
+			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
 			state.close_listing();
 		}
 		let _ = self.token.close();
@@ -693,7 +694,7 @@ impl Alive {
 				kio::Unwanted::Closed => return true,
 			};
 			state.closing = true;
-			state.reject_unserved(Error::Unroutable);
+			state.reject_unserved(Error::Stream(crate::StreamError::Unroutable));
 			state.close_listing();
 			token
 		};
@@ -760,8 +761,12 @@ impl RequestValidity {
 
 	pub(crate) fn check(&self, waiter: &kio::Waiter) -> Result<(), crate::Error> {
 		match self {
-			Self::Route(route) if route.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
-			Self::Period(route, _, _) if route.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
+			Self::Route(route) if route.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
+			Self::Period(route, _, _) if route.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
 			Self::Selected(_) => self.start().check(waiter),
 			_ => Ok(()),
 		}
@@ -773,7 +778,9 @@ impl RequestValidity {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn check_unanswered(&self, waiter: &kio::Waiter) -> Result<(), crate::Error> {
 		match self {
-			Self::Period(_, answering, _) if answering.poll_closed(waiter).is_ready() => Err(crate::Error::Unroutable),
+			Self::Period(_, answering, _) if answering.poll_closed(waiter).is_ready() => {
+				Err(crate::Error::Stream(crate::StreamError::Unroutable))
+			}
 			Self::Selected(_) => self.start().check_unanswered(waiter),
 			_ => Ok(()),
 		}
@@ -1200,7 +1207,7 @@ impl Consumer {
 	/// Get a lazy handle to a track on this broadcast.
 	///
 	/// Nothing is requested until the handle queries, subscribes, or fetches, each of
-	/// which looks the name up again. Fails with [`Error::Unroutable`] once the broadcast
+	/// which looks the name up again. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
@@ -1229,7 +1236,7 @@ impl Consumer {
 			// the lookup answers what a fresh `request` for the path would.
 			// Tracks already handed out are untouched.
 			if state.closing {
-				return Err(Error::Unroutable);
+				return Err(Error::Stream(crate::StreamError::Unroutable));
 			}
 			let key = state.key(name.into(), meta);
 			let current = BroadcastState::peek(&mut state, &key);
@@ -1248,16 +1255,16 @@ impl Consumer {
 	/// Consume the datagram track `name`, live from now.
 	///
 	/// Joins the track a producer publishes, or asks a [`DatagramRequests`] handler for it,
-	/// whose answer the consumer reads. Fails with [`Error::Unroutable`] once the broadcast
+	/// whose answer the consumer reads. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
-			return Err(Error::Unroutable);
+			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
 		if let Some(source) = &state.datagram_source {
-			let source = source.clone().ok_or(Error::Unroutable)?;
+			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 			drop(state);
 			return Ok(source.datagrams(name)?.with_stats(self.stats.clone()));
 		}
@@ -1364,7 +1371,7 @@ impl Consumer {
 			let mut state = self.state.lock();
 
 			if state.closing {
-				return Err(Error::Unroutable);
+				return Err(Error::Stream(crate::StreamError::Unroutable));
 			}
 
 			// Reuse a live producer if one is already publishing the track. A closed entry
@@ -1503,7 +1510,7 @@ pub struct Demand {
 	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
-	inbox: usize,
+	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
 	// so a reader coming or going re-polls only its own track.
 	watchers: kio::Tasks<Watcher>,
@@ -1524,7 +1531,7 @@ impl Demand {
 			let mut state = state.lock();
 			let open = state
 				.tracks
-				.iter()
+				.values()
 				.filter(|track| !track.is_closed())
 				.cloned()
 				.collect();
@@ -1546,7 +1553,7 @@ impl Demand {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.iter().any(|track| track.is_wanted())
+		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1654,7 +1661,7 @@ impl Consumer {
 		self.state
 			.read()
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.is_closed())
 			.count()
 	}
@@ -2143,8 +2150,14 @@ mod test {
 
 		producer.close();
 		consumer.closed().await;
-		assert!(matches!(consumer.track("video"), Err(Error::Unroutable)));
-		assert!(matches!(clone.consume().track("video"), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.track("video"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
+		assert!(matches!(
+			clone.consume().track("video"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		clone.close();
 		producer.close();
@@ -2158,7 +2171,10 @@ mod test {
 		let consumer = producer.consume();
 		drop(producer);
 		consumer.closed().await;
-		assert!(matches!(consumer.track("video"), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.track("video"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	#[kio::test]
@@ -2430,7 +2446,10 @@ mod test {
 		let pending = subscribe_pending!(consumer, "track1");
 
 		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// A request still queued for a handler is the same parking case reached from the
@@ -2445,7 +2464,10 @@ mod test {
 		let pending = subscribe_pending!(consumer, "track1");
 
 		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		drop(dynamic);
 	}
 
@@ -2460,7 +2482,10 @@ mod test {
 		let pending = subscribe_pending!(consumer, "track1");
 
 		drop(dynamic);
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// A source that no longer names the identity that minted it takes no new track, even
@@ -2483,8 +2508,14 @@ mod test {
 
 		drop(route);
 		assert!(matches!(dynamic.requested_track().await, Err(Error::Closed)));
-		assert!(matches!(queued.await, Err(Error::Unroutable)));
-		assert!(matches!(consumer.track("later"), Err(Error::Unroutable)));
+		assert!(matches!(
+			queued.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
+		assert!(matches!(
+			consumer.track("later"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		served.append_next().unwrap().finish().unwrap();
 		accepted.assert_group();
@@ -2562,7 +2593,10 @@ mod test {
 
 		let mut subscriber = track.subscribe(None).await.unwrap();
 		producer.close();
-		assert!(matches!(subscriber.recv_group().await, Err(Error::Unroutable)));
+		assert!(matches!(
+			subscriber.recv_group().await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		let stale = request.accept(crate::track::Info::timed());
 		assert!(stale.append_next().is_err());
@@ -2635,7 +2669,10 @@ mod test {
 		let mut subscriber = consumer.track("track1").unwrap().subscribe(None).await.unwrap();
 
 		producer.close();
-		assert!(matches!(consumer.track("track1"), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.track("track1"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		track.append_next().unwrap().finish().unwrap();
 		subscriber.assert_group();
@@ -2655,12 +2692,18 @@ mod test {
 		let pending = subscribe_pending!(consumer, "track1");
 
 		producer.close();
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		let track = request.accept(crate::track::Info::timed());
 		assert!(track.append_next().is_err());
 		let mut subscriber = track.subscribe(None);
-		assert!(matches!(subscriber.recv_group().await, Err(Error::Unroutable)));
+		assert!(matches!(
+			subscriber.recv_group().await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(consumer.track("track1").is_err());
 	}
 
@@ -3188,7 +3231,10 @@ mod test {
 		producer.close();
 		drop((wanted, unwanted));
 
-		assert!(matches!(reader.recv_group().await, Err(Error::Unroutable)));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(matches!(idle.closed().await, Ok(())));
 	}
 
@@ -3204,7 +3250,7 @@ mod test {
 		drop(track);
 		assert!(matches!(
 			recv_datagram(&mut reader),
-			Poll::Ready(Err(Error::Unroutable))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))
 		));
 	}
 
@@ -3277,7 +3323,9 @@ mod test {
 		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
-		dynamic.assert_request().reject(Error::Unroutable);
+		dynamic
+			.assert_request()
+			.reject(Error::Stream(crate::StreamError::Unroutable));
 		assert_eq!(
 			handle.resume_position(),
 			Some(crate::track::Position { group: 0, frame: 2 })
@@ -3474,9 +3522,12 @@ mod test {
 		producer.close();
 		assert!(matches!(
 			recv_datagram(&mut queued),
-			Poll::Ready(Err(Error::Unroutable))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))
 		));
-		assert!(matches!(consumer.datagrams("audio"), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.datagrams("audio"),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(matches!(
 			handler.poll_requested(&kio::Waiter::noop()),
 			Poll::Ready(Err(Error::Closed))

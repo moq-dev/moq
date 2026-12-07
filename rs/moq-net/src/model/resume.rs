@@ -170,6 +170,8 @@ type Readers = Arc<Mutex<Vec<Weak<Mutex<Reader>>>>>;
 pub(super) struct Producer {
 	state: kio::Producer<Route>,
 	readers: Readers,
+	/// What the readers' counts and the copies' stand-ins count for.
+	front: track::Front,
 	skips: Arc<Skips>,
 }
 
@@ -178,6 +180,7 @@ impl Producer {
 		Self {
 			state: kio::Producer::default(),
 			readers: Readers::default(),
+			front: track::Front::new(),
 			skips: Arc::default(),
 		}
 	}
@@ -209,7 +212,7 @@ impl Producer {
 		let mut sub = copy.subscribe(demand);
 		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
 		// first is still owed.
-		sub.stand_in(track::Front::of(&self.readers));
+		sub.stand_in(self.front);
 		// Once subscribed, so the copy's state exists to hold the loan.
 		if let (Some(head), Some(resume)) = (head, resume) {
 			sub.lend_head(resume.group, head);
@@ -273,11 +276,7 @@ impl Producer {
 				for reader in &readers {
 					// Ranges and resume under one lock, as `asked` takes them.
 					let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
-					ranges.extend(
-						fold.fold_locked(reader, &mut locked, None)
-							.into_iter()
-							.map(|(_, asked)| asked),
-					);
+					ranges.extend(fold.fold(&mut locked, None).into_iter().map(|(_, asked)| asked));
 					resume.add(&locked);
 				}
 				// Asked whole, it resumes where the readers got to, as a new copy is asked. An edit
@@ -311,8 +310,8 @@ impl Producer {
 		let mut edit = track::Edit::default();
 		let mut seen = std::collections::HashSet::with_capacity(readers.len());
 		for reader in &readers {
-			seen.insert(Arc::as_ptr(reader) as usize);
-			let (retire, add) = fold.refold(reader);
+			let (id, retire, add) = fold.refold(reader);
+			seen.insert(id);
 			edit.retire.extend(retire);
 			for (key, (range, placed)) in add {
 				edit.add.push((key, range));
@@ -475,6 +474,7 @@ impl Producer {
 		Consumer {
 			state: self.state.consume(),
 			readers: self.readers.clone(),
+			front: self.front,
 			skips: self.skips.clone(),
 		}
 	}
@@ -509,6 +509,8 @@ impl Drop for Staged {
 pub(super) struct Consumer {
 	state: kio::Consumer<Route>,
 	readers: Readers,
+	/// See [`Producer::front`].
+	front: track::Front,
 	/// What any copy of the track declared skipped, which outlives that copy.
 	skips: Arc<Skips>,
 }
@@ -629,6 +631,7 @@ impl Consumer {
 		let window = mirrored_window(&mirrored);
 		let reader = Arc::new_cyclic(|this| {
 			Mutex::new(Reader {
+				id: Reader::next_id(),
 				this: this.clone(),
 				route: self.clone(),
 				subscription: subscription.clone(),
@@ -2098,7 +2101,7 @@ impl Held {
 /// folded and the key each of its ranges has in the held subscription.
 #[derive(Default)]
 struct Fold {
-	readers: std::collections::HashMap<usize, Folded>,
+	readers: std::collections::HashMap<u64, Folded>,
 	/// The next key the held subscription gives a range.
 	next: u64,
 	/// The feed the held subscription was asked with, which only asking it whole changes.
@@ -2106,29 +2109,15 @@ struct Fold {
 }
 
 struct Folded {
-	/// Keeps the reader's allocation, so no other reader takes its address, the entry's key,
-	/// until the entry leaves.
-	_reader: Weak<Mutex<Reader>>,
 	revision: u64,
 	/// The held key of each of the reader's ranges, by the reader's key.
 	keys: BTreeMap<u64, u64>,
 }
 
 impl Fold {
-	/// Fold in every range of `reader`, or the ranges keyed `keys` it still holds, returning
-	/// each under the held key it now has.
-	fn fold(&mut self, reader: &Arc<Mutex<Reader>>, keys: Option<BTreeSet<u64>>) -> Vec<(u64, AskedRange)> {
-		let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
-		self.fold_locked(reader, &mut locked, keys)
-	}
-
-	/// [`Self::fold`] with `reader` already locked as `locked`.
-	fn fold_locked(
-		&mut self,
-		reader: &Arc<Mutex<Reader>>,
-		locked: &mut Reader,
-		keys: Option<BTreeSet<u64>>,
-	) -> Vec<(u64, AskedRange)> {
+	/// Fold in every range of the reader `locked`, or the ranges keyed `keys` it still holds,
+	/// returning each under the held key it now has.
+	fn fold(&mut self, locked: &mut Reader, keys: Option<BTreeSet<u64>>) -> Vec<(u64, AskedRange)> {
 		let (preferences, revision) = {
 			let current = locked.subscription.read();
 			let preferences: Vec<_> = match &keys {
@@ -2144,14 +2133,10 @@ impl Fold {
 			(preferences, current.revision)
 		};
 		let resumed = locked.resumed(&preferences);
-		let folded = self
-			.readers
-			.entry(Arc::as_ptr(reader) as usize)
-			.or_insert_with(|| Folded {
-				_reader: Arc::downgrade(reader),
-				revision,
-				keys: BTreeMap::new(),
-			});
+		let folded = self.readers.entry(locked.id).or_insert_with(|| Folded {
+			revision,
+			keys: BTreeMap::new(),
+		});
 		folded.revision = revision;
 		resumed
 			.into_iter()
@@ -2164,18 +2149,18 @@ impl Fold {
 			.collect()
 	}
 
-	/// What `reader` changed since it was last folded in: the held keys of the ranges it
-	/// retired or replaced, and the ranges it added, under new held keys.
-	fn refold(&mut self, reader: &Arc<Mutex<Reader>>) -> (Vec<u64>, Vec<(u64, AskedRange)>) {
-		let id = Arc::as_ptr(reader) as usize;
+	/// What `reader` changed since it was last folded in: its id, the held keys of the ranges
+	/// it retired or replaced, and the ranges it added, under new held keys.
+	fn refold(&mut self, reader: &Arc<Mutex<Reader>>) -> (u64, Vec<u64>, Vec<(u64, AskedRange)>) {
+		let mut locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
+		let id = locked.id;
 		let Some(folded) = self.readers.get_mut(&id) else {
-			return (Vec::new(), self.fold(reader, None));
+			return (id, Vec::new(), self.fold(&mut locked, None));
 		};
 		let changes = {
-			let locked = reader.lock().unwrap_or_else(PoisonError::into_inner);
 			let current = locked.subscription.read();
 			if current.revision == folded.revision {
-				return Default::default();
+				return (id, Vec::new(), Vec::new());
 			}
 			current.changes(folded.revision)
 		};
@@ -2189,7 +2174,7 @@ impl Fold {
 			Some(keys) => keys.iter().filter_map(|key| folded.keys.remove(key)).collect(),
 			None => std::mem::take(&mut folded.keys).into_values().collect(),
 		};
-		(retire, self.fold(reader, changes))
+		(id, retire, self.fold(&mut locked, changes))
 	}
 }
 
@@ -2394,6 +2379,8 @@ struct Reader {
 	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
 	/// nothing checks that copies agree.
 	declared: Option<Position>,
+	/// What keys it in the [`Fold`]s it is folded into, unique within the process.
+	id: u64,
 	this: Weak<Mutex<Reader>>,
 	route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
@@ -2470,9 +2457,14 @@ impl Drop for Reader {
 }
 
 impl Reader {
+	fn next_id() -> u64 {
+		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+	}
+
 	/// The front this reader reads through, which its copies count for until it reads them.
 	fn front(&self) -> track::Front {
-		track::Front::of(&self.route.readers)
+		self.route.front
 	}
 
 	/// The ranges in `preferences`, from the reader's own, each as a new copy is asked for
@@ -3848,7 +3840,7 @@ impl Reader {
 			// No front is left to replace the copy: the track ends as it does, or unroutable
 			// when no route served it. A connection ending retains its session error.
 			Some(None) => match serving.map(&done) {
-				None => return Some(Poll::Ready(Err(Error::Unroutable))),
+				None => return Some(Poll::Ready(Err(Error::Stream(StreamError::Unroutable)))),
 				Some(Some(Ok(()))) => return Some(Poll::Ready(Ok(None))),
 				Some(Some(Err(err))) => return Some(Poll::Ready(Err(err))),
 				Some(None) => {}
@@ -3902,7 +3894,7 @@ impl Reader {
 					_ => {}
 				}
 			} else if concluded.is_some() {
-				return Poll::Ready(Err(Error::Unroutable));
+				return Poll::Ready(Err(Error::Stream(StreamError::Unroutable)));
 			}
 			if !self.poll_moved(concluded.is_some(), waiter) {
 				return Poll::Pending;
@@ -5547,24 +5539,24 @@ mod test {
 			let waiter = kio::Waiter::new(wake.clone().into());
 			assert!(reading.poll_read_frame(&waiter).is_pending());
 			wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
-			source.abort(Error::GroupTooLarge).unwrap();
+			source.abort(Error::Stream(StreamError::GroupTooLarge)).unwrap();
 			assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed), "routed={routed}");
 			let result = reading.poll_read_frame(&waiter);
 			assert!(
-				matches!(result, Poll::Ready(Err(Error::GroupTooLarge))),
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))),
 				"routed={routed}: {result:?}"
 			);
 			assert_eq!(read(&mut finished), Some(b"history".to_vec()));
 			assert_eq!(read(&mut finished), None);
 			assert!(matches!(
 				sub.poll_finished(&waiter),
-				Poll::Ready(Err(Error::GroupTooLarge))
+				Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))
 			));
 			let result = sub
 				.poll_recv_group(&waiter)
 				.map(|result| result.map(|group| group.map(|group| group.start)));
 			assert!(
-				matches!(result, Poll::Ready(Err(Error::GroupTooLarge))),
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))),
 				"routed={routed}: {result:?}"
 			);
 		}
@@ -7995,7 +7987,7 @@ mod test {
 				recv(&mut sub)
 			};
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-			open.handle().abort(Error::Unroutable).unwrap();
+			open.handle().abort(Error::Stream(StreamError::Unroutable)).unwrap();
 			assert!(reading.read_frame().now_or_never().is_none(), "fetched={fetched}");
 
 			// The route still serves the track but no longer holds the group: it would refuse.
@@ -8009,10 +8001,7 @@ mod test {
 				drop(routes);
 				let res = reading.read_frame().now_or_never();
 				assert!(
-					matches!(
-						res,
-						Some(Err(Error::Unroutable | Error::Stream(StreamError::Unroutable)))
-					),
+					matches!(res, Some(Err(Error::Stream(StreamError::Unroutable)))),
 					"fetched={fetched}: {res:?}"
 				);
 				continue;
@@ -10440,9 +10429,9 @@ mod test {
 				ordered.update(since(5)).unwrap();
 				assert_eq!(next(&mut ordered), "pending", "group 2 may hold time 5");
 			}
-			a.abort(Error::FrameTooLarge).unwrap();
+			a.abort(Error::Stream(StreamError::FrameTooLarge)).unwrap();
 			assert_eq!(next(&mut ordered), "group 2", "update={update}");
-			assert_eq!(next(&mut ordered), "error FrameTooLarge", "update={update}");
+			assert_eq!(next(&mut ordered), "error Stream(FrameTooLarge)", "update={update}");
 		}
 	}
 
@@ -16880,11 +16869,11 @@ mod test {
 		routes.serve(copy().consume());
 		assert!(matches!(
 			chunks.read_chunk().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 	}
 
@@ -17004,7 +16993,7 @@ mod test {
 		routes.serve(b.consume());
 		assert!(matches!(
 			chunks.read_chunk().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 
 		// A half-read frame 1 of a local copy (timestamp = group start) resumes onto a healthy
@@ -17093,7 +17082,7 @@ mod test {
 		routes.serve(b.consume());
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 
 		// A batch holding the old copy's frame hides the refusal, but the next read sees it,
@@ -17123,7 +17112,10 @@ mod test {
 					Poll::Pending => panic!("the batch parked"),
 				},
 			};
-			assert!(matches!(next, Err(Error::Unsupported)), "single={single}");
+			assert!(
+				matches!(next, Err(Error::Stream(StreamError::NotSupported))),
+				"single={single}"
+			);
 		}
 	}
 
@@ -17398,7 +17390,7 @@ mod test {
 			let err = Error::Stream(StreamError::from_code(code));
 			assert_eq!(err.retryable(), DELIVERY.contains(&code), "{code:#x}: {err:?}");
 		}
-		assert!(Error::Unroutable.retryable());
+		assert!(Error::Stream(StreamError::Unroutable).retryable());
 	}
 
 	/// A failure judging the group repeats on every copy from its route, so it ends a read or
@@ -17410,7 +17402,7 @@ mod test {
 	fn a_verdict_is_never_asked_of_its_own_route() {
 		let verdicts = [
 			Error::WrongSize,
-			Error::GroupTooLarge,
+			Error::Stream(StreamError::GroupTooLarge),
 			Error::Stream(StreamError::MalformedTrack),
 			Error::Stream(StreamError::TooFarBehind),
 			Error::Stream(StreamError::Unauthorized),
@@ -17556,10 +17548,10 @@ mod test {
 		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reading = recv(&mut sub);
 		assert!(reading.read_frame().now_or_never().is_none());
-		routes.end(Err(Error::Unroutable));
+		routes.end(Err(Error::Stream(StreamError::Unroutable)));
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unroutable))
+			Some(Err(Error::Stream(StreamError::Unroutable)))
 		));
 	}
 
@@ -17743,10 +17735,10 @@ mod test {
 		let mut fetching = logical.consume().fetch_group(0, None);
 		let waiter = kio::Waiter::noop();
 		assert!(kio::Task::poll(&mut *fetching, &waiter).is_pending());
-		routes.end(Err(Error::Unroutable));
+		routes.end(Err(Error::Stream(StreamError::Unroutable)));
 		assert!(matches!(
 			kio::Task::poll(&mut *fetching, &waiter),
-			Poll::Ready(Err(Error::Unroutable))
+			Poll::Ready(Err(Error::Stream(StreamError::Unroutable)))
 		));
 	}
 

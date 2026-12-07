@@ -3620,7 +3620,7 @@ async fn a_reimport_keeps_the_first_si() {
 		.await
 		.unwrap();
 		if let Some(rate) = rate {
-			export = export.with_mux_rate(rate);
+			export = export.with_mux_rate(rate).unwrap();
 		}
 		let ts = drain_with(export).await;
 		assert_packet_aligned(&ts);
@@ -3754,7 +3754,7 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 		.unwrap()
 		.with_replay();
 		if let Some(rate) = rate {
-			export = export.with_mux_rate(rate);
+			export = export.with_mux_rate(rate).unwrap();
 		}
 		let mut ts = BytesMut::new();
 		while let Ok(frame) = kio::clock::timeout(DRAIN, export.next()).await {
@@ -7477,6 +7477,7 @@ async fn export_cbr_video() -> Vec<Frame> {
 		.await
 		.unwrap()
 		.with_mux_rate(20_000_000)
+		.unwrap()
 		.with_replay();
 	drain_frames(&mut exporter).await
 }
@@ -7633,23 +7634,25 @@ async fn pcr_rides_the_bytes_it_labels() {
 	);
 }
 
-/// The other half of #3334: a PCR's *release* has to track the interval its own
-/// value asserts. The exporter only stamps; the caller paces on the stamps (see
-/// [`moq_mux::Pacer`]), so the property here is that consecutive clock packets are
-/// stamped exactly one grid interval apart. Frames are emitted whole and a slot's
-/// bytes are only all in hand once media past it has arrived, so a stamp that
-/// tracked frame arrival was already in the past and its sleep was a no-op.
+/// The other half of #3334: a PCR's release stamp tracks the byte interval its
+/// value asserts, including the difference between short and long padded slots.
 #[tokio::test(start_paused = true)]
-async fn pcr_stamps_step_by_the_grid() {
+async fn padded_pcr_stamps_track_the_byte_clock() {
 	let frames = export_cbr_video().await;
 	let pcrs = collect_pcrs(&frames);
+	assert_pcr_byte_stamps(&pcrs);
+}
 
-	let steps: Vec<i128> = pcrs.windows(2).map(|w| w[1].2 as i128 - w[0].2 as i128).collect();
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	assert!(
-		steps.iter().all(|&step| step == interval),
-		"every clock packet must be stamped one grid interval past the last: {steps:?}"
-	);
+fn assert_pcr_byte_stamps(pcrs: &[(usize, u64, u128)]) {
+	for (i, pair) in pcrs.windows(2).enumerate() {
+		let packets = (pair[1].0 - pair[0].0) as u128;
+		let expected = packets * 188 * 8 * 1_000_000 / 20_000_000;
+		let actual = pair[1].2 - pair[0].2;
+		assert!(
+			actual.abs_diff(expected) <= 1,
+			"PCR {i}: {actual} µs for {packets} packets"
+		);
+	}
 }
 
 /// #2984: a TS byte stream carries no per-frame timing, so the slices have to go out at the
@@ -7708,7 +7711,8 @@ async fn pcr_stays_among_the_bytes_across_reordered_tracks() {
 	let mut exporter = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
 		.unwrap()
-		.with_mux_rate(20_000_000);
+		.with_mux_rate(20_000_000)
+		.unwrap();
 	let frames = drain_frames(&mut exporter).await;
 	let pcrs = media_pcrs(&frames);
 	assert_eq!(exporter.dropped(), 0, "expected the full feed");
@@ -7726,13 +7730,7 @@ async fn pcr_stays_among_the_bytes_across_reordered_tracks() {
 		"no clock packet may sit adjacent to the previous one: {gaps:?}"
 	);
 
-	// Stamps step by exactly one slot.
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	let off = pcrs
-		.windows(2)
-		.filter(|w| w[1].2 as i128 - w[0].2 as i128 != interval)
-		.count();
-	assert!(off <= 1, "{off} clock packets are stamped off the grid");
+	assert_pcr_byte_stamps(&pcrs);
 }
 
 /// A clock packet carries no payload, so ISO 13818-1 2.4.3.3 says it must repeat
@@ -7835,6 +7833,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 		.await
 		.unwrap()
 		.with_mux_rate(2_000_000)
+		.unwrap()
 		.with_replay();
 	let frames = drain_frames(&mut export).await;
 	let ts: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();
@@ -7915,7 +7914,7 @@ impl Clocked {
 
 /// Import a fixture into a broadcast whose catalog carries the `mpegts` section,
 /// then export it. The producers live until the export drains.
-async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
+async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> crate::Result<BytesMut> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(
@@ -7929,11 +7928,11 @@ async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
 
 	let mut export = export_of(&consumer).await;
 	if let Some(mux_rate) = mux_rate {
-		export = export.with_mux_rate(mux_rate);
+		export = export.with_mux_rate(mux_rate)?;
 	}
 	let ts = drain_with(export).await;
 	assert_packet_aligned(&ts);
-	ts
+	Ok(ts)
 }
 
 /// `BBB_CBR` is a 400 kb/s multiplex carrying 167 kb/s of media, which import
@@ -7941,7 +7940,7 @@ async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
 /// more for its own clock and framing.
 #[tokio::test(start_paused = true)]
 async fn export_pads_to_the_recorded_mux_rate() {
-	let ts = export_fixture(super::fixture::BBB_CBR, None).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, None).await.unwrap();
 	let clocked = Clocked::of(&ts);
 	assert!(clocked.nulls > 0, "no null stuffing was emitted");
 	let rate = clocked.rate();
@@ -7959,7 +7958,7 @@ async fn export_pads_to_the_recorded_mux_rate() {
 /// The builder override wins over the catalog's recorded rate.
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_beats_the_catalog() {
-	let ts = export_fixture(super::fixture::BBB_CBR, Some(1_000_000)).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, Some(1_000_000)).await.unwrap();
 	let rate = Clocked::of(&ts).rate();
 	assert!(
 		rate.abs_diff(1_000_000) * 100 <= 1_000_000,
@@ -7967,23 +7966,21 @@ async fn export_mux_rate_override_beats_the_catalog() {
 	);
 }
 
-/// Zero and absurd override rates are refused, leaving the output unpadded: zero
-/// pads nothing, and an unbounded rate would allocate unbounded nulls per slot.
-/// An explicit override wins even when refused, so the catalog rate is not used.
+#[tokio::test(start_paused = true)]
+async fn zero_override_disables_padding() {
+	let ts = export_fixture(super::fixture::BBB_CBR, Some(0)).await.unwrap();
+	assert_eq!(Clocked::of(&ts).nulls, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_is_bounded() {
-	for rate in [0, i64::MAX as u64] {
-		let ts = export_fixture(super::fixture::BBB_CBR, Some(rate)).await;
-		assert_eq!(
-			Clocked::of(&ts).nulls,
-			0,
-			"null packets in an export with a refused override rate {rate}"
-		);
+	for rate in [1, 60_160, 1_000_000_001, u64::MAX] {
+		let err = export_fixture(super::fixture::BBB_CBR, Some(rate)).await.unwrap_err();
+		assert!(err.to_string().contains("multiplex rate"), "{err}");
 	}
 }
 
-/// An absurd catalog multiplex rate is refused, not padded to: the catalog is
-/// untrusted input, and padding to it would allocate unbounded nulls per slot.
+/// A catalog rate that cannot be padded within the export's supported rate fails.
 #[tokio::test(start_paused = true)]
 async fn export_refuses_an_absurd_catalog_mux_rate() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -7993,50 +7990,25 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(u64::MAX);
 
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	catalog.modify(None).unwrap().audio.renditions.insert(name.clone(), {
-		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		cfg.container = Container::Legacy;
-		cfg
-	});
-	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(i64::MAX as u64);
+	let err = export_of(&consumer).await.next().await.unwrap_err();
+	assert!(err.to_string().contains("catalog MPEG-TS multiplex rate"), "{err}");
 
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-	// Ten seconds of small frames: the media alone never approaches the refused rate.
-	for i in 0..500u64 {
-		producer
-			.write(Frame {
-				timestamp: Timestamp::from_micros(i * 20_000).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from(vec![i as u8; 16]),
-				keyframe: i % 50 == 0,
-			})
-			.unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let ts = drain_with(export_of(&consumer).await).await;
-	assert_packet_aligned(&ts);
-	assert_eq!(
-		Clocked::of(&ts).nulls,
-		0,
-		"null packets in an export with a refused catalog mux rate"
+	let mut unpadded = export_of(&consumer).await.with_mux_rate(0).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), unpadded.next())
+			.await
+			.is_err()
 	);
 }
 
 /// A VBR source records no rate, and without one nothing is padded.
 #[tokio::test(start_paused = true)]
 async fn export_without_a_mux_rate_is_unpadded() {
-	let ts = export_fixture(include_bytes!("test_data/scte35/bbb5s.ts"), None).await;
+	let ts = export_fixture(include_bytes!("test_data/scte35/bbb5s.ts"), None)
+		.await
+		.unwrap();
 	assert_eq!(Clocked::of(&ts).nulls, 0, "null packets in an unpadded export");
 }
 
@@ -8148,7 +8120,7 @@ async fn export_stops_waiting_for_a_rate_that_never_comes() {
 #[tokio::test(start_paused = true)]
 async fn export_with_a_rate_override_does_not_wait() {
 	let mut joined = Joined::new(include_bytes!("test_data/bbb5s_cbr.ts"), 188 * 100).await;
-	joined.export = joined.export.with_mux_rate(2_000_000);
+	joined.export = joined.export.with_mux_rate(2_000_000).unwrap();
 	joined.run(30).await;
 	let first = joined.first.expect("an export with a rate override started");
 	assert!(first < STEP * 5, "the export started {first:?} in");
@@ -8184,7 +8156,8 @@ async fn export_pcr_is_its_byte_position_at_the_rate() {
 	let export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
 		.unwrap()
-		.with_mux_rate(1_000_000);
+		.with_mux_rate(1_000_000)
+		.unwrap();
 	let ts = drain_with(export).await;
 	assert_packet_aligned(&ts);
 
@@ -8561,7 +8534,7 @@ async fn padded_video_needs_the_delay_its_hrd_declares() {
 	let waiter = kio::Waiter::noop();
 	for (delay, refused) in [(Duration::from_millis(500), true), (Duration::from_secs(1), false)] {
 		let mut rig = Reordered::new(SPS_HRD, PPS, &[]).await;
-		let mut export = rig.export(delay).await.with_mux_rate(2_000_000);
+		let mut export = rig.export(delay).await.with_mux_rate(2_000_000).unwrap();
 		let start = kio::clock::now();
 		let mut out = Vec::new();
 		let mut failed = None;
@@ -8689,13 +8662,16 @@ async fn a_skipped_group_flags_the_clock() {
 				.await
 				.unwrap();
 			if let Some(rate) = rate {
-				export = export.with_mux_rate(rate);
+				export = export.with_mux_rate(rate).unwrap();
 			}
 			let start = kio::clock::now();
 			let mut out = Vec::new();
 			// 100 ms groups of five 20 ms frames, a minute in, with two short or long holes.
 			for sequence in 0..80 + 2 * missing {
-				kio::clock::sleep_until(start.saturating_add(Duration::from_millis(sequence * 100))).await;
+				let at = start.saturating_add(Duration::from_millis(sequence * 100));
+				while let Ok(frame) = kio::clock::timeout_at(at, export.next()).await {
+					out.push(frame.unwrap().expect("the source is still open"));
+				}
 				if !(20..20 + missing).contains(&sequence) && !(40 + missing..40 + 2 * missing).contains(&sequence) {
 					let mut group = Lazy::new(&track);
 					for k in 0..5u64 {
@@ -8730,8 +8706,13 @@ async fn a_skipped_group_flags_the_clock() {
 			}
 			assert_skip_discontinuity(&out, flags);
 			let ts: Vec<u8> = out.iter().flat_map(|f| f.payload.iter().copied()).collect();
+			let max_interval = rate.map_or(PCR_INTERVAL.as_micros(), |rate| {
+				let packets = u128::from(rate.div_ceil(super::schedule::PACKET));
+				(packets * 188 * 8 * 1_000_000).div_ceil(u128::from(rate))
+			});
 			for pair in out.windows(2) {
-				let jumped = pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + 25_000;
+				let jumped =
+					pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + max_interval;
 				assert_eq!(count_discontinuity(&pair[1..]), usize::from(jumped));
 			}
 			// Each flag lands right before the audio that resumes after its hole.
@@ -8952,6 +8933,35 @@ fn write_aac(producer: &mut Producer<HangWire>, ms: u64) {
 		})
 		.unwrap();
 	producer.cut(None).unwrap();
+}
+
+/// A blocked reader still owes the media it already buffered before catching up the PCR grid.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_sink_keeps_buffered_audio_ahead_of_its_decode_clock() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+		.await
+		.unwrap()
+		.with_replay();
+	let start = kio::clock::now();
+	for ms in (0..200).step_by(20) {
+		write_aac(&mut audio, ms);
+	}
+	let mut frames = drain_frames(&mut export).await;
+	assert_eq!(pes_count(&frames), 10);
+
+	let ms = start.elapsed().as_millis() as u64;
+	write_aac(&mut audio, ms);
+	frames.extend(poll_frames(&mut export));
+	assert_eq!(pes_count(&frames), 10, "the new PES is still buffered");
+	let due = export.next_due().expect("the new PES waits in the jitter buffer");
+	kio::clock::sleep_until(due.saturating_add(Duration::from_millis(200))).await;
+	frames.extend(drain_frames(&mut export).await);
+	assert_eq!(pes_count(&frames), 11);
+	assert_eq!(assert_on_time(&frames), 11);
 }
 
 /// Count the PES packets across `frames`.
@@ -9427,7 +9437,8 @@ async fn same_identity_returns(finish: bool) {
 	end.unwrap();
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both spans went out");
-	assert_skip_discontinuity(&frames, 0);
+	// The blocked reader skips obsolete clock slots after each gap in its reads.
+	assert_skip_discontinuity(&frames, 2);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),
@@ -9506,7 +9517,7 @@ async fn a_return_keeps_catalog_and_group_history() {
 	frames.extend(rest);
 	end.expect("the publisher's final finish is clean");
 	assert_eq!(pes_count(&frames), 20, "each span goes out exactly once");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(pats(&frames).iter().all(|&(version, _)| version == 0));
 	assert!(pmts(&frames).iter().all(|(version, _)| *version == 0));
@@ -10033,7 +10044,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 	.await
 	.unwrap();
 	if let Some(mux_rate) = mux_rate {
-		exporter = exporter.with_mux_rate(mux_rate);
+		exporter = exporter.with_mux_rate(mux_rate).unwrap();
 	}
 	let ts = drain_with(exporter).await;
 	let packets = ts.as_chunks::<188>().0;
@@ -10148,7 +10159,7 @@ fn a_follower_fails_at_once_on_its_own_failure() {
 #[test]
 fn a_lost_route_says_the_publisher_left() {
 	let causes = [
-		moq_net::Error::Unroutable,
+		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
@@ -10543,9 +10554,10 @@ async fn a_return_after_an_abandoned_switch_restores_priority() {
 	);
 	drop((back, back_catalog));
 
-	/// Take what the follower muxes until it idles for a second, well within the follow.
+	/// Drive the follower for a second, well within the follow.
 	async fn pump(follower: &mut super::Follower) {
-		while let Ok(next) = kio::clock::timeout(Duration::from_secs(1), follower.next()).await {
+		let until = kio::clock::now().saturating_add(Duration::from_secs(1));
+		while let Ok(next) = kio::clock::timeout_at(until, follower.next()).await {
 			assert!(next.unwrap().is_some(), "the follower keeps waiting");
 		}
 	}
@@ -10718,11 +10730,12 @@ async fn a_follower_continues_on_the_same_identity_returning() {
 	assert_eq!(start.elapsed(), Duration::from_secs(3) + follow);
 }
 
-/// Pull frames from `follower` until it ends, or until nothing more comes within the drain.
+/// Collect the follower's output during a window that reaches past its buffered media.
 async fn drain_follower(follower: &mut super::Follower) -> (Vec<Frame>, Option<crate::Result<()>>) {
 	let mut out = Vec::new();
+	let until = kio::clock::now().saturating_add(DRAIN);
 	loop {
-		match kio::clock::timeout(DRAIN, follower.next()).await {
+		match kio::clock::timeout_at(until, follower.next()).await {
 			Ok(Ok(Some(frame))) => out.push(frame),
 			Ok(Ok(None)) => return (out, Some(Ok(()))),
 			Ok(Err(err)) => return (out, Some(Err(err))),
@@ -10780,7 +10793,7 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 	);
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both routes went out");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(follower.export().discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),
@@ -11503,7 +11516,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 	.await?
 	.with_replay();
 	if let Some(rate) = placed.mux_rate {
-		exporter = exporter.with_mux_rate(rate);
+		exporter = exporter.with_mux_rate(rate)?;
 	}
 	let mut out = Vec::new();
 	while let Ok(next) = kio::clock::timeout(DRAIN, exporter.next()).await {
@@ -11512,7 +11525,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			None => break,
 		}
 	}
-	Ok(out)
+	Ok(super::fixture::slots(&out))
 }
 
 /// Where a PES went out: the slice it began in, its first byte's offset into the slice, and
@@ -11833,12 +11846,11 @@ async fn placed_sections_keep_their_source_positions() {
 	.await
 	.unwrap()
 	.with_replay()
-	.with_mux_rate(RATE);
+	.with_mux_rate(RATE)
+	.unwrap();
 	let mut output = Vec::new();
-	while let Ok(Some(slice)) = kio::clock::timeout(DRAIN, exporter.next())
-		.await
-		.map(|next| next.unwrap())
-	{
+	let frames = drain_frames(&mut exporter).await;
+	for slice in super::fixture::slots(&frames) {
 		for (k, packet) in slice.payload.as_chunks::<188>().0.iter().enumerate() {
 			let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
 			if pid == PID && packet[1] & 0x40 != 0 {
@@ -12829,6 +12841,10 @@ async fn a_joiner_counts_only_the_payload_it_is_sent() {
 		}
 	}
 
+	// Account for complete slots only, as the last run commits the slot's charges.
+	while export.spreading() {
+		out.extend_from_slice(&export.next().await.unwrap().unwrap().payload);
+	}
 	// The video elementary stream that went out, and how many pictures it carries.
 	let (mut sent, mut pictures) = (0, 0);
 	let mut reader = TsPacketReader::new(Cursor::new(&out));
@@ -13004,7 +13020,7 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 				let mut export = match rate {
 					Rate::Wait => export,
 					Rate::Measured => export.without_rate_wait(),
-					Rate::Given(rate) => export.with_mux_rate(rate),
+					Rate::Given(rate) => export.with_mux_rate(rate).unwrap(),
 				};
 				let mut ts = BytesMut::new();
 				// The catalog stays open, so the export pads on: stop with the media.

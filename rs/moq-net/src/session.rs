@@ -347,7 +347,9 @@ impl Session {
 	/// Returns a consumer for the estimated send bitrate (from the congestion controller).
 	///
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
-	/// Otherwise it holds an estimate from the start, the session's first sample.
+	/// Otherwise it holds an estimate from the start, the session's first sample. Holding one
+	/// keeps the session sampling; once none is held the estimate clears, so a consumer taken
+	/// later reads `None` until the next sample.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
@@ -997,7 +999,10 @@ impl Supervisor {
 			self.goaway = None;
 			if let Some(timeout) = timeout {
 				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-				self.close(Error::GoawayTimeout, &Error::GoawayTimeout.to_string());
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
 			}
 		}
 
@@ -1106,18 +1111,11 @@ impl Supervisor {
 		true
 	}
 
-	/// Take one sample, publishing it to the bandwidth and estimate channels.
+	/// Take one sample, publishing it to the estimate channel.
 	fn sample(&mut self) -> Stats {
 		let now = self.runtime.now();
 		let sample = snapshot(&self.session, now);
 		self.sampled = Some(now);
-		if let Some(producer) = &self.send_bandwidth {
-			// An error means every consumer is gone for good; the stats cell
-			// still wants the sample.
-			if producer.set(sample.estimated_send_rate).is_err() {
-				self.send_bandwidth = None;
-			}
-		}
 		if let Some(estimate) = &self.estimate
 			&& let Ok(mut current) = estimate.write()
 		{
@@ -1131,8 +1129,19 @@ impl Supervisor {
 	}
 
 	/// Take one sample for the readers that asked, and arm the next deadline.
+	///
+	/// Only this publishes the send estimate, so while the sampler idles it stays cleared
+	/// (the setup seed included) through PROBE-driven samples, which nothing refreshes
+	/// once PROBE closes.
 	fn sample_demanded(&mut self) {
 		let sample = self.sample();
+		if let Some(producer) = &self.send_bandwidth {
+			// An error means every consumer is gone for good; the stats cell
+			// still wants the sample.
+			if producer.set(sample.estimated_send_rate).is_err() {
+				self.send_bandwidth = None;
+			}
+		}
 		let mut stats = self.stats.lock();
 		stats.sample = sample;
 		stats.demanded = false;
@@ -1170,6 +1179,14 @@ impl Supervisor {
 			// Not into the stats cell: writing it would wake this sampler's own
 			// registration there, and stats readers demand their own samples.
 			self.sample();
+			// Nothing demands the send estimate, so the setup seed is as stale as any
+			// idle sample: clear it so a later reader waits for its own sample.
+			if matches!(self.mode, SamplerMode::Idle)
+				&& let Some(producer) = &self.send_bandwidth
+				&& producer.set(None).is_err()
+			{
+				self.send_bandwidth = None;
+			}
 		}
 	}
 
@@ -1212,6 +1229,13 @@ impl Supervisor {
 						.as_ref()
 						.is_some_and(|producer| producer.demand().wanted());
 					if !wanted && !self.stats.read().demanded {
+						// Unsampled from here on, so a reader that returns waits for a fresh
+						// sample instead of acting on this one, however old it gets.
+						if let Some(producer) = &self.send_bandwidth
+							&& producer.set(None).is_err()
+						{
+							self.send_bandwidth = None;
+						}
 						self.mode = SamplerMode::Idle;
 						continue;
 					}

@@ -5,7 +5,7 @@ use crate::connection::spaces::PacketSpace;
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
 use crate::token::ResetToken;
-use crate::{RESET_TOKEN_SIZE, TransportError};
+use crate::{RESET_TOKEN_SIZE, TransportError, path};
 
 /// Removes header protection of a packet, or returns `None` if the packet was dropped
 pub(super) fn unprotect_header(
@@ -89,7 +89,7 @@ pub(super) fn decrypt_packet_body(
 	};
 
 	crypto
-		.decrypt(number, &packet.header_data, &mut packet.payload)
+		.decrypt(path::Id::ZERO, number, &packet.header_data, &mut packet.payload)
 		.map_err(|_| {
 			trace!("decryption failed with packet number {}", number);
 			None

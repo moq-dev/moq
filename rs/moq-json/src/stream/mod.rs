@@ -19,7 +19,7 @@
 //!
 //! A log accepts appends for its track's life; only a record larger than one frame may be
 //! (32 MiB) is refused, with
-//! [`moq_net::Error::FrameTooLarge`], before it is written. moq-net holds only the group's newest
+//! [`moq_net::StreamError::FrameTooLarge`], before it is written. moq-net holds only the group's newest
 //! 32 MiB and sheds older records from its front, so a consumer that falls further behind, or
 //! joins after the front is shed, gets `moq_net::Error::Stream(StreamError::Evicted)`.
 //!
@@ -65,13 +65,17 @@ mod test {
 		let (mut producer, track) = producer_on(Config::default(), timed());
 		assert!(matches!(
 			producer.append(&json!({ "n": 0 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		let at = moq_net::Timestamp::from_millis(100).unwrap();
 		producer.append(&json!({ "n": 1 }), at).unwrap();
 		assert!(matches!(
 			producer.append(&json!({ "n": 2 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		producer.append(&json!({ "n": 3 }), at).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -88,7 +92,9 @@ mod test {
 		producer.append(&json!({ "n": 1 }), at).unwrap();
 		assert!(matches!(
 			producer.append(&json!({ "n": 2 }), huge),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		producer.append(&json!({ "n": 3 }), at).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -458,7 +464,12 @@ mod test {
 	}
 
 	fn refused(result: crate::Result<usize>) -> bool {
-		matches!(result, Err(crate::Error::Net(moq_net::Error::FrameTooLarge)))
+		matches!(
+			result,
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
+		)
 	}
 
 	/// A frame limit small enough to pass cheaply, standing in for moq-net's 32 MiB cache.

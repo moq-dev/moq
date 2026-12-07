@@ -358,11 +358,36 @@ pub(super) fn mpts(intervals: u64, gop: u64) -> Vec<u8> {
 	mux.bytes()
 }
 
-/// Assert two exporters rendered the same frames from `from` to the end, continuity counters
+/// A semantic export run that begins with its slot's PCR.
+pub(super) fn opens_slot(frame: &Frame) -> bool {
+	let packet = &frame.payload[..188];
+	packet[3] & 0x20 != 0 && packet[4] >= 7 && packet[5] & 0x10 != 0
+}
+
+/// Reassemble grid slots for tests of multiplex layout.
+pub(super) fn slots(frames: &[Frame]) -> Vec<Frame> {
+	let mut slots: Vec<Frame> = Vec::new();
+	let mut payload = bytes::BytesMut::new();
+	for frame in frames {
+		if opens_slot(frame) {
+			if let Some(last) = slots.last_mut() {
+				last.payload = payload.split().freeze();
+			}
+			slots.push(frame.clone());
+		}
+		payload.extend_from_slice(&frame.payload);
+	}
+	if let Some(last) = slots.last_mut() {
+		last.payload = payload.freeze();
+	}
+	slots
+}
+
+/// Assert two exporters rendered the same slots from `from` to the end, continuity counters
 /// aside: those number what each process sent, while every other byte has to come from the
 /// broadcast, so this fails if any new field starts being minted per process.
 pub(super) fn assert_same_packets(a: &[Frame], b: &[Frame], from: Timestamp) {
-	let pick = |frames: &[Frame]| -> Vec<Frame> { frames.iter().filter(|f| f.timestamp >= from).cloned().collect() };
+	let pick = |frames: &[Frame]| -> Vec<Frame> { slots(frames).into_iter().filter(|f| f.timestamp >= from).collect() };
 	let (a, b) = (pick(a), pick(b));
 	assert!(b.len() > 20, "not enough overlap to be worth comparing: {}", b.len());
 	assert_eq!(a.len(), b.len(), "exporters rendered a different number of frames");

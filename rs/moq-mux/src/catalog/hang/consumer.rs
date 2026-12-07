@@ -524,7 +524,9 @@ mod test {
 
 		assert!(matches!(
 			consumer.poll_next(&kio::Waiter::noop()),
-			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Unroutable)))
+			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Unroutable
+			))))
 		));
 	}
 

@@ -30,7 +30,7 @@ pub struct Info {
 	/// Total payload size in bytes. Declared up front so consumers can preallocate.
 	pub size: u64,
 	/// Presentation timestamp, or on a scale-less track [`Timestamp::unscaled`] at its
-	/// group's key. It must match the track ([`Error::TimestampMismatch`] otherwise).
+	/// group's key. It must match the track ([`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch) otherwise).
 	///
 	/// [`group::Producer::create_frame`] converts it into the parent track's
 	/// timescale, so the scale you build it with doesn't have to match the track.
@@ -503,11 +503,8 @@ struct Identity {
 impl Drop for FrameContent {
 	fn drop(&mut self) {
 		if let Some(identity) = self.identity.get() {
-			identity.owner.forget_frame(
-				identity.key,
-				self as *const Self as usize,
-				self.bill.get().map_or(0, cache::Extra::size),
-			);
+			let charge = self.bill.get().map_or(0, cache::Extra::size);
+			identity.owner.forget_frame(identity.key, |row| row.is(self), charge);
 		}
 	}
 }
@@ -522,8 +519,9 @@ impl SharedWeak {
 	pub(super) fn upgrade(&self) -> Option<Shared> {
 		self.0.upgrade().map(Shared)
 	}
-	pub(super) fn address(&self) -> usize {
-		self.0.as_ptr() as usize
+	/// Whether this is a handle on `content`.
+	fn is(&self, content: &FrameContent) -> bool {
+		std::ptr::eq(self.0.as_ptr(), content)
 	}
 }
 
@@ -1685,7 +1683,7 @@ impl Consumer {
 				Resume::Route(routed) if reroute => {
 					let Routed { recover, index, .. } = &mut **routed;
 					if self.state.read().sparse() {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					let mut replacement = match recover.poll(*index, &cause, waiter) {
 						Poll::Ready(Ok(group)) => group,
@@ -1742,7 +1740,7 @@ impl Consumer {
 					state.offset == 0 && !state.sparse()
 				};
 				if !aligned {
-					return Poll::Ready(Err(Error::Unsupported));
+					return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 				}
 			}
 			// Same name, same content: a different size is the routes disagreeing.

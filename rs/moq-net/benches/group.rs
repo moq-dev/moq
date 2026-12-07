@@ -281,11 +281,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 
 /// Request the full cache window instead of the default live edge.
 fn replay() -> track::Subscription {
-	track::Subscription::default().with_ranges([track::Range {
-		start: track::Start::Time(0),
-		end: None,
-		..Default::default()
-	}])
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))])
 }
 
 /// Drain N cached groups from a track, in arrival order and in key order.
@@ -1050,6 +1046,8 @@ const FLIGHT_FRAMES: usize = 3_072;
 /// A live group of [`FLIGHT_FRAMES`] on a track with a handler, its live reader at the edge.
 struct Flights {
 	_broadcast: broadcast::Producer,
+	// Held so the handler keeps serving: the track's last producer leaving ends its fills.
+	_track: track::Producer,
 	pool: moq_net::cache::Pool,
 	requests: track::Requests,
 	live: group::Producer,
@@ -1075,6 +1073,7 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	}
 	Flights {
 		_broadcast: broadcast,
+		_track: track,
 		pool,
 		requests,
 		live,
