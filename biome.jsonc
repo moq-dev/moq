@@ -64,7 +64,10 @@
 				// (await/void/catch), and a promise can't be used where a non-promise is
 				// expected (e.g. an `async` callback passed to a sync `() => void`).
 				"noFloatingPromises": "error",
-				"noMisusedPromises": "error"
+				"noMisusedPromises": "error",
+				// A switch over a union names every variant, so adding one breaks each switch that
+				// must decide what it means instead of silently falling through.
+				"useExhaustiveSwitchCases": "error"
 			}
 		}
 	},

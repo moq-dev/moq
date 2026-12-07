@@ -7,28 +7,89 @@ grouped into milestones ordered by priority.
 
 ## Plan
 
-m0 holds what blocks every release: broken release checks, the regressions
-and flakes a release check or a Nightly batch finds in a suite the release
-checks run, a regression [kuic's landing count](/quest/m3/kuic-perf/landing.md)
-finds (signal-only suites file in m3, below), and any fix that cannot
-wait for its milestone, breaking or not. Porting a fix onto `release` is release work, not a blocker: the fix
-lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
-it never holds the backport it describes.
-Until the `0.22.0` cut, m1 holds this cycle's in-flight additive work (improvements and
-fixes that need no semver-breaking release), and m2 holds the `0.22.0` breaking release:
-every change that would need one if it landed right after the cut. The
-[release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
-its migration audit (not m1, apart from the m1 quests its `Required`
-names). m3 and m4
-are later work split by priority: m3 holds what a named consumer waits on,
-release execution, bug fixes in shipped code, and active correctness, formal
-verification, fuzzing, simulation, agent-guardrail, and UX quality work; m4
-holds benchmarks, optimizations, speculative tooling, and features nobody waits
-on yet. m5 holds work gated on the outside world, or speculative work with no
-named consumer. After the `0.22.0` cut publishes, the post-publication re-split PR on `main`
-rewrites this root README and each milestone README to the 3-tier post-cut
-roles below (`m1` internal, `m2` additive public API, `m3` breaking API and
-wire, `m4` later cycle, `m5` deferred).
+Milestones use version-based names ordered by `comparePaths` (natural digit
+order, digits before letters), so finished version directories retire with
+`quest rm` instead of shifting hundreds of files at each cut:
+
+- [0-urgent](/quest/0-urgent/README.md) (permanent first milestone, replacing
+  retired `m0`): release blockers and urgent fixes that block every release
+  (broken release checks, regressions and flakes found in release-check suites
+  by a release check or Nightly batch, [kuic landing-count](/quest/m3/kuic-perf/landing.md)
+  regressions, and fixes that cannot wait for their milestone, breaking or not).
+  `quest land` currently files merge-queue `flaky/` disables into the first
+  milestone in `comparePaths` order (`0-urgent`, via
+  [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)); move
+  non-release-blocking `flaky/` quests out into `test-flakes-N` in the active
+  patch milestone's `-later` wave. Maintainers file red release-gating suite
+  blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
+  Before queueing any cut, backport, or `release-plz` patch into `release`,
+  confirm that `main`'s `quest/0-urgent/` holds no quest (see
+  [Releases](/RELEASE.md#releases)). Porting a fix onto `release` is release
+  work, not a blocker: the fix lands on `main` and deletes its `0-urgent`
+  quest, and the port quest goes in the active patch milestone, so it never
+  blocks the backport it describes.
+- [0.22.x](/quest/0.22.x/README.md) (Wave 1 patch-safe): high-priority additive
+  features and bug fixes with no public API break and no wire change,
+  prioritizing what `moq.pro` (`m1`-`m2`) and `kixel.ai` (`m1`) wait on now,
+  post-`0.22.0` release wrap-up and recurring on-demand cuts, `release` backport
+  ports, and bugs in shipped code.
+- [0.22.x-later](/quest/0.22.x-later/README.md) (Wave 2 patch-safe):
+  second-wave additive work, scale, telemetry, peripherals, and hardening with
+  no public API break and no wire change, covering what `moq.pro` (`m3`) and
+  `kixel.ai` (`m2`) wait on, active correctness, formal verification, fuzzing,
+  simulation, UX quality, agent guardrails, signal-only flake tracking
+  (`interop-green` and `test-flakes-N`), CI cost, recurring audits, and
+  relay/transport performance.
+- [0.23.0](/quest/0.23.0/README.md) (breaking API): semver-breaking public API,
+  CLI, config, env-var, and binding changes with no wire change. Parked while
+  `version.json` `phase = "additive"`; opens when the maintainer sets
+  `phase = "api"` and removes its `## Parked` heading.
+- [0.23.0-wire](/quest/0.23.0-wire/README.md) (breaking wire): wire-changing
+  and combined API+wire work for `0.23.0` (`kixel-01-wip`, `moq-lite-08-wip`,
+  catalog or container format breaks). Parked until the maintainer sets
+  `phase = "wire"` and removes its `## Parked` heading.
+- [0.24.0](/quest/0.24.0/README.md) (next cycle and low-priority work):
+  benchmarks, speculative optimizations, tooling, and features nobody waits on
+  yet (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
+  (`/quest/0.24.0/cycle-cut.md`), recurring cycle audits, post-publication
+  proofs for artifacts the breaking cut will publish, and retirements waiting on
+  them. Held behind `0.23.0` and `0.23.0-wire`.
+- [parked](/quest/parked/README.md) (outside-gated and speculative work): work
+  waiting on the outside world or speculative ideas with no named consumer
+  (`moq.pro` `m6`, `kixel.ai` `m3`), held behind the active cycle cut (each
+  cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
+  before retiring the finished cut).
+
+Empty `m0` and `m2` are retired; legacy `m1`, `m3`, `m4`, and `m5` are being
+drained and retired by
+[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) (decoupled
+from the post-publication `0.22.0` cut PR
+[moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), which skips the
+legacy re-split). Place every new quest directly in the versioned milestones
+above. Every quest is clamped by both release compatibility (per
+[Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
+require a quest in a later milestone). See
+[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+(and `/quest/0.24.0/cycle-cut.md` once created) for the canonical optional API
+cut and ending cycle-cut rollover rules.
+
+Test flakes are planned without asking (decided 2026-11-05, maintainer), and
+where one goes depends on what found it. A flake a release check or a Nightly
+batch finds in a suite the release checks run (Gate, a `Tests` lane, or
+another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
+in `0-urgent`, moving its quest there if the open epic already holds it.
+Every other flake, such as one `main`'s merge queue, a local run, or a
+signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
+the active patch milestone's `-later` wave (currently `0.22.x-later`), or of a
+fresh one carrying the last epic's rules from git history when none is open
+(the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
+except that an Interop flake goes to
+[interop green](/quest/m3/interop-green/README.md). Skills that plan follow-ups
+plan a reported flake without asking whether or where; the planning PR's review
+is the check.
+
+Historical notes below predate the 2026-12-06 switch to version-named
+milestones and stay for context:
 
 Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works and milestone consistency): ✅ adopt a 3-tier patch-first milestone model at the `0.22.0` cut (`m0` release blockers, `m1` internal changes with no public API or wire impact, `m2` additive public API changes, `m3` breaking API and all wire changes, `m4` later cycle, `m5` deferred) so patch-safe internal hardening and fixes always finish before additive APIs, and both finish before any breaking API or wire work; move active correctness, formal verification, fuzzing, simulation, and UX quality quests from `m4` into `m3` now so the imminent `0.22.0` cut sorts them straight into `m1` ahead of `m2` and `m3` (rejected: repeating 3-tier urgency bands `m1`-`m9`/`m10`; keeping the 2026-11-05/11-09 `m1` additive / `m2` API breaks / `m3` wire / `m4`-`m6` split; pausing to wait on upstream `kixel-ai/quest` version-named milestones, filed in [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)).
 
@@ -47,8 +108,8 @@ to [interop green](/quest/m3/interop-green/README.md), the rest to the open
 `test-flakes-N` epic or the ci epic (narrowed 2026-12-01, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164), since those
 suites gate no release). Work that can only run after a release, such as archiving a mirror
-once a package publishes, joins m3 or waits under `## Parked`, so it never holds
-the release it waits on. The `release` branch's merge queue (to be renamed
+once a package publishes, joins m3, so it never holds the release it waits on
+(a quest parked in m0 still holds every release). The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
 into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
 `quest land` is to file a red release check, a red Nightly batch suite
@@ -194,17 +255,3 @@ The [release execution](/quest/m3/release/README.md) starts once m2 is done.
 It publishes artifacts before downstream adoption and rollout can complete.
 Critical fixes continue to reach the existing release through backports.
 
-Test flakes are planned without asking (decided 2026-11-05, maintainer), and
-where one goes depends on what found it. A flake a release check or a Nightly
-batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
-in m0, as above, moving its quest there if the open epic already holds it.
-Every other flake, such as one `main`'s merge queue, a local run, or a
-signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
-of a fresh one carrying the last epic's rules from git history when none is
-open (the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
-except that an Interop flake goes to
-[interop green](/quest/m3/interop-green/README.md), as above. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
-[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
-test-flakes-5 moved there. Skills that plan follow-ups plan a reported flake
-without asking whether or where; the planning PR's review is the check.
