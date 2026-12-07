@@ -15,8 +15,10 @@ ran and what they cover.
   Linux io_uring coverage separately from the shared Tokio listener and HTTP.
 - Use archive fixtures to exercise restarts between object writes, track end
   writes, and the broadcast completion marker. The baseline used local stores
-  and fixtures. Any deployed archive query needs a read-only scope and method
-  recorded here first.
+  and fixtures. Sample deployed archives once the
+  [test archive and read-only credential](https://github.com/moq-dev/moq/issues/10912)
+  exist: one sealed test recording per backend in one region, read with object
+  LIST and GET only through the archive consumer, reporting aggregate results.
 - Compare stale copy recovery and live subscription settlement with the
   current code before relying on the standalone models. The baseline exercised
   `StaleRecover.cfg`, `SubscribeAccountingCutGroupEnd.cfg`, and
