@@ -30,9 +30,10 @@
 //! and the fastest reader's read wakes the parked writer.
 //!
 //! `group_flights` replays a live group half again past its 32 MiB tail to late readers
-//! through flights, swept over readers and how far apart they join: within the 16 MiB a
-//! flight admits they share one, further apart each asks its own. Each reader hands over
-//! to the live copy once it catches up, and its flight stops.
+//! through flights, swept over readers and how far apart they join: within what a flight
+//! admits behind its fastest reader (its tail less the 2 MiB its local writer runs ahead)
+//! they share one, further apart each asks its own. Each reader hands over to the live copy
+//! once it catches up, and its flight stops.
 //!
 //! `group_compressed_updates` republishes single-frame compressed groups, swept over
 //! tracks and overlapping groups, to expose encoder allocation on the update path.
@@ -1170,7 +1171,8 @@ fn bench_flights(c: &mut Criterion) {
 	let mut g = c.benchmark_group("group_flights");
 	g.sample_size(10);
 	for readers in [1, 4, 16] {
-		// Joining together, 8 MiB apart (within reach), and 24 MiB apart (past it).
+		// Joining together, 8 MiB apart, and 24 MiB apart: past the 16 MiB a copy paced at
+		// `pace::AHEAD` admits, within the ~30 MiB a local writer's copy does.
 		for apart_mib in [0, 8, 24] {
 			let apart = apart_mib * 64;
 			g.throughput(Throughput::Elements((readers * FLIGHT_FRAMES) as u64));
