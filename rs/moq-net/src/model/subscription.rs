@@ -951,6 +951,15 @@ impl Position {
 	pub(crate) fn final_key(self) -> Option<u64> {
 		self.group.checked_add(u64::from(self.frame != 0))
 	}
+
+	/// The frame group `key` is read from when reading starts here: this frame in its own
+	/// group, the head of any later one.
+	pub(crate) fn frame_in(self, key: u64) -> u64 {
+		match key == self.group {
+			true => self.frame,
+			false => 0,
+		}
+	}
 }
 
 /// The first index an end bound withholds, or `None` for no cap: the form cursors store

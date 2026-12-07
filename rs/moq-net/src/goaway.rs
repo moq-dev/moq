@@ -263,10 +263,8 @@ impl Protocol {
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which both drafts
-	/// require the session be closed over (draft-22 section 9.2). Keeping the first
-	/// payload instead would leave an observer acting on a URI the peer has since
-	/// replaced, with no way to tell.
+	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which moq-lite closes the
+	/// session over. The moq-transport reader records only the first and ignores the rest.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
 		if !self.going_away.set() {
 			return Err(Error::ProtocolViolation);
@@ -515,7 +513,7 @@ mod tests {
 			.expect("exactly at the cap is fine");
 	}
 
-	/// A second GOAWAY is a protocol violation, not something to log and discard.
+	/// `record` refuses a second GOAWAY, which moq-lite closes the session over.
 	#[test]
 	fn duplicate_is_a_protocol_violation() {
 		let (_handle, protocol) = Handle::new(true);

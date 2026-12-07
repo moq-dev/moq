@@ -471,9 +471,9 @@ rec {
       debug = internal.debugCrate { inherit packageId; };
     };
     "qmux" = rec {
-      packageId = "qmux 0.7.0";
+      packageId = "qmux 0.8.0";
       build = internal.buildRustCrateWithFeatures {
-        packageId = "qmux 0.7.0";
+        packageId = "qmux 0.8.0";
       };
 
       # Debug support which might change between releases.
@@ -1320,9 +1320,9 @@ rec {
       };
       "arrayvec" = rec {
         crateName = "arrayvec";
-        version = "0.7.8";
+        version = "0.7.9";
         edition = "2018";
-        sha256 = "0mmd8lrijbvg1qp4c5zis5dq41a3mjv2rb6bxkyj9kwaw2k6gyyk";
+        sha256 = "0pb7z6bfckqqrznj702y32wclzgi591h3bgk7jg3w4kfs07lm9j7";
         authors = [
           "bluss"
         ];
@@ -4553,9 +4553,9 @@ rec {
       };
       "cc" = rec {
         crateName = "cc";
-        version = "1.11.3";
+        version = "1.12.0";
         edition = "2021";
-        sha256 = "0sgskgkiv1502hz51s6hd125a1jayb0dyv6aw1f38s5kmliy1w02";
+        sha256 = "0rldgzb9pvp7gl1kvjm7cc8716qpr51dk7lswixlcb8bk3r5rr4m";
         dependencies = [
           {
             name = "find-msvc-tools";
@@ -9310,9 +9310,9 @@ rec {
       };
       "find-msvc-tools" = rec {
         crateName = "find-msvc-tools";
-        version = "0.1.15";
+        version = "0.1.17";
         edition = "2021";
-        sha256 = "0j5sh4lb7g8xh6kd67s0vz037ah5hlp9f2rbgbg9f41rqmf92rhw";
+        sha256 = "0xxj4p6sfr061zv4dqpq7vpfv59ll74ga1q6xfl0jwcfg2dhnnzk";
         libName = "find_msvc_tools";
 
       };
@@ -12474,7 +12474,7 @@ rec {
       };
       "hang" = rec {
         crateName = "hang";
-        version = "0.21.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -12729,24 +12729,6 @@ rec {
           "default-hasher"
           "inline-more"
         ];
-      };
-      "hashlink" = rec {
-        crateName = "hashlink";
-        version = "0.12.2";
-        edition = "2024";
-        sha256 = "1ywhg7p92fdslbvhqv7hc1q0an3jpjp4l5hsqk55xk6j1srg35m5";
-        dependencies = [
-          {
-            name = "hashbrown";
-            packageId = "hashbrown 0.17.2";
-            usesDefaultFeatures = false;
-            features = [ "default-hasher" ];
-          }
-        ];
-        features = {
-          "serde" = [ "dep:serde" ];
-          "serde_impl" = [ "serde" ];
-        };
       };
       "heck" = rec {
         crateName = "heck";
@@ -16000,6 +15982,11 @@ rec {
             features = [ "derive" ];
           }
           {
+            name = "serde_json";
+            packageId = "serde_json";
+            optional = true;
+          }
+          {
             name = "serde_with";
             packageId = "serde_with";
             optional = true;
@@ -16008,6 +15995,11 @@ rec {
             name = "smallvec";
             packageId = "smallvec";
             features = [ "union" ];
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+            optional = true;
           }
           {
             name = "tokio";
@@ -16038,10 +16030,6 @@ rec {
               "sim"
               "serde"
             ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
           }
           {
             name = "test-env";
@@ -16075,6 +16063,9 @@ rec {
           "sim" = [
             "async"
             "dep:futures"
+            "dep:serde"
+            "dep:serde_json"
+            "dep:tempfile"
           ];
         };
         resolvedDefaultFeatures = [
@@ -16138,9 +16129,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.3.0";
+        version = "0.3.3";
         edition = "2024";
-        sha256 = "04chjz5p18blbkifhjwxqgyy7yl2wnpns98x5x055w2a1csj2pgv";
+        sha256 = "0flzbyrs49h7waz2ysglzxfk9sdcknnv7m0mmkmnyqdjn51dbrff";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16155,9 +16146,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.2.2";
+        version = "0.2.5";
         edition = "2024";
-        sha256 = "0dpp4ns1jwr4v6jhdz3ryf8yr1gqg9439z5y8naxpqnjmgb9dj83";
+        sha256 = "18swcdnb8crskgq31wvdia4rmjym3x9ky7x83nan6xhifk39ng9a";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16178,9 +16169,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.1.0";
+        version = "0.3.0";
         edition = "2021";
-        sha256 = "0vvshm8sq2wkwvkk7ryh3fy7rr150dz44ylpdpc1fzmgbm52cavg";
+        sha256 = "0x1d5g5876kd23ivwhf57gaz6x7a0mc7hkk64s1305kzaq79ad8q";
         libName = "kodecs_nvenc";
         dependencies = [
           {
@@ -16206,23 +16197,11 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.1.0";
-        edition = "2021";
-        sha256 = "1sxqwg5hfzd8iipm8j4vq7ll698y7h1prl488r2jx3pfhgbnbpvp";
+        version = "0.1.5";
+        edition = "2024";
+        sha256 = "17hqi81vm2z2mb33rpafvygcrkdky4hbzgxhq3dc4jbbxh1wciyf";
         libName = "kodecs_opus";
         dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
@@ -16269,9 +16248,9 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.1.0";
+        version = "0.2.2";
         edition = "2021";
-        sha256 = "0lx3qqi1yzkr6nm6g06m8r89s46cszlf15dg0wkfmglpzq6q6yqb";
+        sha256 = "1cfxg4g773gzn604wr9yc84n8ysq9m5ikypm6bby2aw1f535a2n8";
         libName = "kodecs_v4l";
         dependencies = [
           {
@@ -16287,9 +16266,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.3.0";
+        version = "0.3.3";
         edition = "2021";
-        sha256 = "0wx941va3nazcvfdliashpzf1v3dmzn5vdcmbbvl97mrnp4n7g21";
+        sha256 = "0n21icdj5gb79f4v3ccd0dpa3bfx0hjjsks83n2adqfii42klw6a";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -17024,7 +17003,7 @@ rec {
       };
       "libmoq" = rec {
         crateName = "libmoq";
-        version = "0.7.0";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18075,7 +18054,7 @@ rec {
       };
       "moq-archive" = rec {
         crateName = "moq-archive";
-        version = "0.0.11";
+        version = "0.0.26";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18244,7 +18223,7 @@ rec {
       };
       "moq-audio" = rec {
         crateName = "moq-audio";
-        version = "0.1.10";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18393,6 +18372,30 @@ rec {
             packageId = "tracing";
             optional = true;
           }
+          {
+            name = "windows";
+            packageId = "windows";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [
+              "Win32_Foundation"
+              "Win32_Media_Audio"
+              "Win32_Security"
+              "Win32_Storage_Packaging_Appx"
+              "Win32_System_Com"
+              "Win32_System_Com_StructuredStorage"
+              "Win32_System_Diagnostics_ToolHelp"
+              "Win32_System_Performance"
+              "Win32_System_Threading"
+              "Win32_System_Variant"
+            ];
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+          }
         ];
         devDependencies = [
           {
@@ -18452,6 +18455,8 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
+            "dep:windows"
+            "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
           "playback" = [
@@ -18471,7 +18476,7 @@ rec {
       };
       "moq-auth" = rec {
         crateName = "moq-auth";
-        version = "0.2.1";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18974,7 +18979,7 @@ rec {
       };
       "moq-cli" = rec {
         crateName = "moq-cli";
-        version = "0.14.2";
+        version = "0.22.0";
         edition = "2024";
         crateBin = [
           {
@@ -19361,7 +19366,7 @@ rec {
       };
       "moq-crypto" = rec {
         crateName = "moq-crypto";
-        version = "0.0.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19412,7 +19417,7 @@ rec {
       };
       "moq-e2ee" = rec {
         crateName = "moq-e2ee";
-        version = "0.0.26";
+        version = "0.0.27";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19467,7 +19472,10 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "runtime" ];
+            features = [
+              "manual"
+              "runtime"
+            ];
           }
           {
             name = "moq-e2ee";
@@ -19506,7 +19514,7 @@ rec {
       };
       "moq-ffi" = rec {
         crateName = "moq-ffi";
-        version = "0.4.12";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19662,7 +19670,7 @@ rec {
       };
       "moq-gst" = rec {
         crateName = "moq-gst";
-        version = "0.4.12";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19783,7 +19791,7 @@ rec {
       };
       "moq-hls" = rec {
         crateName = "moq-hls";
-        version = "0.5.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20067,7 +20075,7 @@ rec {
       };
       "moq-json" = rec {
         crateName = "moq-json";
-        version = "0.5.8";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20167,7 +20175,7 @@ rec {
       };
       "moq-msf" = rec {
         crateName = "moq-msf";
-        version = "0.5.1";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20210,7 +20218,7 @@ rec {
       };
       "moq-mux" = rec {
         crateName = "moq-mux";
-        version = "0.10.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20498,7 +20506,7 @@ rec {
       };
       "moq-net" = rec {
         crateName = "moq-net";
-        version = "0.3.10";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20535,10 +20543,7 @@ rec {
             name = "hashbrown";
             packageId = "hashbrown 0.17.2";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "hashlink";
-            packageId = "hashlink";
+            features = [ "default-hasher" ];
           }
           {
             name = "kio";
@@ -20597,6 +20602,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "manual"
               "model"
               "runtime"
               "sim"
@@ -20782,7 +20788,7 @@ rec {
       };
       "moq-relay" = rec {
         crateName = "moq-relay";
-        version = "0.17.2";
+        version = "0.22.0";
         edition = "2024";
         crateBin = [
           {
@@ -20942,7 +20948,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.7.0";
+            packageId = "qmux 0.8.0";
             usesDefaultFeatures = false;
           }
           {
@@ -21179,7 +21185,7 @@ rec {
       };
       "moq-rtmp" = rec {
         crateName = "moq-rtmp";
-        version = "0.3.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21505,7 +21511,7 @@ rec {
       };
       "moq-srt" = rec {
         crateName = "moq-srt";
-        version = "0.3.11";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21583,7 +21589,7 @@ rec {
       };
       "moq-stats" = rec {
         crateName = "moq-stats";
-        version = "0.2.12";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21694,7 +21700,7 @@ rec {
       };
       "moq-tokio" = rec {
         crateName = "moq-tokio";
-        version = "0.19.23";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21792,7 +21798,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.7.0";
+            packageId = "qmux 0.8.0";
             usesDefaultFeatures = false;
           }
           {
@@ -22068,7 +22074,7 @@ rec {
       };
       "moq-transcode" = rec {
         crateName = "moq-transcode";
-        version = "0.1.10";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22207,7 +22213,7 @@ rec {
       };
       "moq-uring" = rec {
         crateName = "moq-uring";
-        version = "0.0.12";
+        version = "0.22.0";
         edition = "2024";
         crateBin = [
           {
@@ -22513,7 +22519,7 @@ rec {
       };
       "moq-video" = rec {
         crateName = "moq-video";
-        version = "0.1.10";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22916,7 +22922,7 @@ rec {
       };
       "moq-webrtc" = rec {
         crateName = "moq-webrtc";
-        version = "0.3.12";
+        version = "0.22.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -39421,9 +39427,9 @@ rec {
           "ws"
         ];
       };
-      "qmux 0.7.0" = rec {
+      "qmux 0.8.0" = rec {
         crateName = "qmux";
-        version = "0.7.0";
+        version = "0.8.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -39597,7 +39603,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.7.0";
+            packageId = "qmux 0.8.0";
             usesDefaultFeatures = false;
             features = [ "fuzz" ];
           }
@@ -56846,6 +56852,9 @@ rec {
           "Win32_Media_Multimedia"
           "Win32_Security"
           "Win32_Security_Authorization"
+          "Win32_Storage"
+          "Win32_Storage_Packaging"
+          "Win32_Storage_Packaging_Appx"
           "Win32_System"
           "Win32_System_Com"
           "Win32_System_Com_StructuredStorage"
@@ -60180,6 +60189,7 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
+              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
@@ -61676,6 +61686,7 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
+              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"

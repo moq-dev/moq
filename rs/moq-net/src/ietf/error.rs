@@ -34,8 +34,8 @@ const TOO_FAR_BEHIND: u32 = 0x5;
 
 /// The authorization token for the request has expired.
 ///
-/// Sent only on the streams of a request whose own request token's grant lapsed (see
-/// [`token_expired`]), which no [`StreamError`] names: [`to_stream_code`] never returns it,
+/// Sent only on the request stream of a FETCH or an acknowledged PUBLISH_NAMESPACE whose own
+/// request token's grant lapsed (see [`token_expired`]), which no [`StreamError`] names: [`to_stream_code`] never returns it,
 /// and [`from_stream_code`] keeps it [`StreamError::Unknown`], so a relay passes an
 /// upstream's expiry on as INTERNAL_ERROR rather than telling its own peer that its token
 /// lapsed. The same 0x7 in drafts 18, 20, and 22.
@@ -120,10 +120,6 @@ pub(crate) mod session {
 
 	/// The peer sent an AUTHORITY it may not send, such as a server sending one at all.
 	pub(crate) const INVALID_AUTHORITY: SessionError = SessionError::Unknown(0x19);
-
-	/// The peer left more unacknowledged REQUEST_UPDATEs outstanding on one request stream
-	/// than the MAX_REQUEST_UPDATES it was advertised (draft-22 section 9.1.7).
-	pub(crate) const TOO_MANY_REQUEST_UPDATES: SessionError = SessionError::Unknown(0x1b);
 }
 
 /// The code to close the session with.
@@ -656,7 +652,6 @@ mod tests {
 			(session::AUTH_TOKEN_CACHE_OVERFLOW, 0x13),
 			(session::UNKNOWN_AUTH_TOKEN_ALIAS, 0x17),
 			(session::INVALID_AUTHORITY, 0x19),
-			(session::TOO_MANY_REQUEST_UPDATES, 0x1b),
 		] {
 			assert_eq!(to_session_code(&err), code);
 			assert_eq!(from_session_code(code), err);

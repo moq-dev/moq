@@ -177,9 +177,16 @@ struct PreparedFetch {
 	/// The track's info, which FETCH_OK describes and whose units stamp the objects.
 	info: track::Info,
 	group: group::Consumer,
-	/// One past the finished group's last object, or `None` while the group is live and the
-	/// range ends at or below its edge.
-	end: Option<u64>,
+	settled: FetchSettle,
+}
+
+enum FetchSettle {
+	/// One past the finished group's last object.
+	Finished(u64),
+	/// The requested exclusive end, already within the live group's held objects.
+	Bounded(u64),
+	/// One past the Largest Object this answer snapshots from the live group.
+	Capped(u64),
 }
 
 /// Resolves a one-group FETCH and learns where its group ends before FETCH_OK promises it,
@@ -251,16 +258,16 @@ impl PrepareFetch {
 		// Parked past every frame, so the group's paced ingest runs on while this waits for
 		// its end rather than stalling on a reader that takes nothing.
 		let mut past: group::Consumer = found.1.clone().with_range(u64::MAX..);
-		let end = wait!(Settle => {
+		let settled = wait!(Settle => {
 			let _ = past.poll_next_frame(waiter);
-			poll_settle(waiter, track, range, &found.1, self.joined)
+			poll_settle(waiter, track, range, &found.1, self.joined, self.largest_filter.is_some())
 		})?;
 		let (info, group) = found;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
 			info,
 			group,
-			end,
+			settled,
 		}))
 	}
 
@@ -268,6 +275,7 @@ impl PrepareFetch {
 	fn judge(&mut self, track: &track::Consumer) -> Result<FetchRange, (Error, String)> {
 		let range = &mut self.range;
 		let largest = fetch_largest(track, self.joined);
+		let reported = self.largest_filter.and_then(|_| track.reported_frame());
 		if let Some(filter) = self.largest_filter {
 			let Some(largest) = largest else {
 				return Err((
@@ -275,6 +283,17 @@ impl PrepareFetch {
 					"FETCH relative to Largest Object needs a known publisher edge".into(),
 				));
 			};
+			// A newer reported group can change Largest Object unless every group from it down
+			// to the held one is proven to hold no objects.
+			if reported.is_some_and(|reported| {
+				reported.group > largest.group
+					&& (reported.frame != 0 || !proven_empty(track, largest.group, reported.group))
+			}) {
+				return Err((
+					Error::Stream(StreamError::NotSupported),
+					"FETCH relative to Largest Object needs the upstream group".into(),
+				));
+			}
 			range.start = match filter {
 				Filter::Unfiltered => Location { group: 0, object: 0 },
 				Filter::NextObject => Location {
@@ -314,14 +333,20 @@ impl PrepareFetch {
 				// A copy that can't prove its last moq-timestamp ID holds only a lower bound on it,
 				// so a start past that bound in its group may name a published object it can't
 				// serve by ID, or bound by an end it can trust.
-				let estimated = range.start.group == largest.group
+				let uncertain = range.start.group == largest.group
 					&& track
 						.peek_group(largest.group)
-						.is_some_and(|group| !group_last_id_exact(&group));
-				if estimated {
+						.and_then(|group| group.last_object_edge())
+						.is_some_and(|edge| {
+							edge.estimated
+								|| reported.is_some_and(|reported| {
+									reported.group == largest.group && edge.next_frame <= reported.frame
+								})
+						});
+				if uncertain {
 					return Err((
 						Error::Stream(StreamError::NotSupported),
-						"start past an estimated Largest Object".into(),
+						"start past a Largest Object this copy cannot prove".into(),
 					));
 				}
 				let held = range
@@ -353,6 +378,25 @@ fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
 	}
 }
 
+/// Whether every group in `after + 1..=upto` is proven to hold no objects: a whole group this
+/// copy holds that finished empty, or a key the publisher declared it never produced. A key
+/// this copy knows nothing about, such as one still in flight upstream, is not proof.
+/// Declared skip runs are jumped whole, so a peer-chosen gap costs one step per run or group.
+fn proven_empty(track: &track::Consumer, after: u64, upto: u64) -> bool {
+	let mut key = upto;
+	while key > after {
+		let skipped = key.checked_add(1).map_or(0, |next| track.skipped_below(next));
+		if skipped > 0 {
+			key = key.saturating_sub(skipped);
+		} else if track.peek_group(key).is_some_and(|group| group.is_finished_empty()) {
+			key -= 1;
+		} else {
+			return false;
+		}
+	}
+	true
+}
+
 /// A refusal's error with its reason phrase.
 fn with_reason(err: Error) -> (Error, String) {
 	let reason = err.to_string();
@@ -375,18 +419,17 @@ impl Ahead {
 	}
 }
 
-/// Learn where a FETCH's group ends before FETCH_OK promises it: one past its last object
-/// once it finished, or `None` once a range bounded inside it ends at or below its live
-/// edge. A range reaching past the edge of the track's newest group, which is live, is
-/// refused; an older group still arriving, such as a relay's fill, is waited on to finish.
-/// Each change to the group wakes it, so a bounded range is answered once the edge passes it.
+/// Settle the bounds FETCH_OK can promise without waiting for an open live group to end.
+/// An older group still arriving can finish, and an implicit Largest Object request on
+/// an origin or moq-lite copy can end at the live edge.
 fn poll_settle(
 	waiter: &kio::Waiter,
 	track: &track::Consumer,
 	range: &FetchRange,
 	group: &group::Consumer,
 	joined: bool,
-) -> Poll<Result<Option<u64>, (Error, String)>> {
+	largest_filter: bool,
+) -> Poll<Result<FetchSettle, (Error, String)>> {
 	let key = range.start.group;
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
@@ -395,27 +438,50 @@ fn poll_settle(
 				Some(end) => end.id,
 				None => group_last_id(group).map_or(0, |last| last.saturating_add(1)),
 			};
-			return Poll::Ready(Ok(Some(end)));
+			return Poll::Ready(Ok(FetchSettle::Finished(end)));
 		}
 		Poll::Ready(Err(err)) => return Poll::Ready(Err(with_reason(err))),
 		Poll::Pending => {}
 	}
-	let edge = group_last_id(group).map_or(0, |last| last.saturating_add(1));
-	if range.until(key).is_some_and(|until| until <= edge) {
-		return Poll::Ready(Ok(None));
+	let object = group.last_object_edge();
+	let local_edge = object.as_ref().map_or(0, |object| object.id.saturating_add(1));
+	if let Some(until) = range.until(key).filter(|until| *until <= local_edge) {
+		return Poll::Ready(Ok(FetchSettle::Bounded(until)));
 	}
 	// A joining FETCH ends where its subscription starts, at the saved Largest Object, so
 	// its prefix is still arriving rather than live.
-	if joined {
+	if joined || !track.is_live() {
 		return Poll::Pending;
 	}
-	if track.is_live() && track.latest_key().is_none_or(|latest| key >= latest) {
-		return Poll::Ready(Err((
-			Error::Stream(StreamError::NotSupported),
-			"FETCH of a live group must end below its live edge".into(),
-		)));
+	let live = live_edge(track);
+	let reported = largest_filter.then(|| track.reported_frame()).flatten();
+	if live
+		.latest
+		.max(reported.map(|reported| reported.group))
+		.is_some_and(|latest| key < latest)
+	{
+		return Poll::Pending;
 	}
-	Poll::Pending
+	if largest_filter && !track.is_moq_transport_upstream() {
+		let Some(object) = object else {
+			return Poll::Pending;
+		};
+		// moq-lite reports frame ordinals, which may be lower than their timestamp Object IDs.
+		if live
+			.largest
+			.is_some_and(|largest| largest.group == key && largest.object >= local_edge)
+			|| reported.is_some_and(|reported| reported.group == key && object.next_frame <= reported.frame)
+		{
+			return Poll::Pending;
+		}
+		if local_edge > range.skip(key) && !object.estimated {
+			return Poll::Ready(Ok(FetchSettle::Capped(local_edge)));
+		}
+	}
+	Poll::Ready(Err((
+		Error::Stream(StreamError::NotSupported),
+		"FETCH of a live group must end below its live edge".into(),
+	)))
 }
 
 struct FetchObjectInfo<'a> {
@@ -742,27 +808,20 @@ impl Target {
 		}
 	}
 
-	/// `goaways` checks each GOAWAY the requester sends on this stream.
-	fn poll_event(
-		&mut self,
-		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
-		version: Version,
-		waiter: &kio::Waiter,
-	) -> Poll<NamespaceEvent> {
+	fn poll_event(&mut self, finished: &mut bool, version: Version, waiter: &kio::Waiter) -> Poll<NamespaceEvent> {
 		use super::request_stream::{NamespaceUpdate, Next};
 
 		let Some(stream) = self.stream() else {
 			return Poll::Pending;
 		};
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		while !*finished {
 			match stream.reader.poll_decode_maybe::<Next<NamespaceUpdate>>(waiter) {
 				Poll::Ready(Ok(Some(Next::Message(update)))) => return Poll::Ready(NamespaceEvent::Request(update)),
-				Poll::Ready(Ok(Some(Next::GoAway { redirect }))) => {
-					if let Err(err) = goaways.receive(redirect) {
-						return Poll::Ready(NamespaceEvent::Closed(Err(err)));
-					}
-				}
+				// A yield still falls through to the writer's terminal check below.
+				Poll::Ready(Ok(Some(Next::GoAway))) if budget.poll_yield(waiter).is_pending() => break,
+				Poll::Ready(Ok(Some(Next::GoAway))) => {}
 				Poll::Ready(Ok(None)) if !super::request_stream::fin_cancels(version) => *finished = true,
 				Poll::Ready(Ok(None)) => return Poll::Ready(NamespaceEvent::Closed(Ok(()))),
 				Poll::Ready(Err(err)) => return Poll::Ready(NamespaceEvent::Closed(Err(err))),
@@ -913,8 +972,7 @@ impl Served {
 			)) => (ietf::PublishDoneStatus::Unauthorized, "not granted"),
 			// Draft-23 registers EXPIRED_AUTH_TOKEN for this. Before it PUBLISH_DONE registers
 			// no token expiry, and its EXPIRED means the subscription's own lifetime ran out,
-			// so an expired token is reported as no longer granted. Its group streams said
-			// EXPIRED_AUTH_TOKEN on every draft (see [`Lapse`]).
+			// so an expired token is reported as no longer granted.
 			Self::Track(Err(err)) if super::error::token_expired(err) => {
 				(ietf::PublishDoneStatus::token_expired(version), "token expired")
 			}
@@ -1167,7 +1225,7 @@ struct SubscribeRequest {
 	/// than its credit admits.
 	credit: kio::Producer<()>,
 	request_finished: bool,
-	goaways: super::request_stream::Messages,
+	messages: super::request_stream::Messages,
 	/// The grant the request's own token earned, if one admitted it.
 	grant: Option<crate::auth::RequestGrant>,
 	updates: SubscriptionUpdates,
@@ -1176,8 +1234,6 @@ struct SubscribeRequest {
 	acked: Option<Arc<AtomicU64>>,
 	/// Set once the track ran to its end, which is all that leaves a join worth keeping.
 	track_ended: bool,
-	/// Set once the request token lapses, just before the subscription's streams drop.
-	lapse: Lapse,
 }
 
 /// A cleanly finished subscription's join, with the subscription slot it keeps holding
@@ -1457,9 +1513,6 @@ impl SubscribeRequest {
 			// PUBLISH_DONE carries a fixed reason per status, so only the code reaches
 			// the peer once SUBSCRIBE_OK went out.
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, err = %refusal.error, reason = %refusal.reason, "request token grant ended");
-			if super::error::token_expired(&refusal.error) {
-				self.lapse.set();
-			}
 			return Poll::Ready(refusal);
 		}
 		if self.gate.poll_denied(waiter).is_ready() {
@@ -1684,9 +1737,7 @@ impl Serving {
 						Poll::Pending
 					} else {
 						match track {
-							Ok(track) => {
-								subscribe.poll(waiter, &request.publisher, stream, track, &request.msg, &request.lapse)
-							}
+							Ok(track) => subscribe.poll(waiter, &request.publisher, stream, track, &request.msg),
 							Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
 						}
 					};
@@ -1851,7 +1902,7 @@ impl Serving {
 						stream,
 						serve,
 						&mut request.request_finished,
-						&mut request.goaways,
+						&mut request.messages,
 						&mut request.updates,
 					));
 					self.step = ServingStep::Done;
@@ -1869,7 +1920,7 @@ impl Serving {
 						&request.publisher,
 						stream,
 						&mut request.request_finished,
-						&mut request.goaways,
+						&mut request.messages,
 						&mut request.msg,
 						&mut request.updates,
 					));
@@ -1911,7 +1962,7 @@ impl Serving {
 							ready!(request.publisher.poll_ended_cancel(
 								stream,
 								&mut request.request_finished,
-								&mut request.goaways,
+								&mut request.messages,
 								waiter,
 							));
 							Err(Error::Stream(StreamError::Cancel))
@@ -2034,7 +2085,6 @@ impl SubscribeTrack {
 		stream: &mut Stream<Transport, Version>,
 		track: &track::Consumer,
 		msg: &ietf::Subscribe<'_>,
-		lapse: &Lapse,
 	) -> Poll<Option<Result<(TrackServe, LiveEdge), Failed>>> {
 		let setup = wait!(Setup => publisher.poll_until_withdrawn(
 			stream,
@@ -2128,7 +2178,6 @@ impl SubscribeTrack {
 		.compression(flate)
 		.ranked(publisher.priority.clone());
 		serve.filter = msg.filter;
-		serve.ranking.lapse = lapse.clone();
 		// A fixed start is no join, so its NEW_GROUP_REQUEST asks as an update's would.
 		if fixed.start.is_some()
 			&& let Some(value) = msg.new_group
@@ -2203,7 +2252,7 @@ impl RunSubscription {
 		stream: &mut Stream<Transport, Version>,
 		serve: &mut TrackServe,
 		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
+		messages: &mut super::request_stream::Messages,
 		updates: &mut SubscriptionUpdates,
 	) -> Poll<Option<Served>> {
 		// What one turn of the loop resolved to.
@@ -2256,7 +2305,7 @@ impl RunSubscription {
 							break 'turn Turn::Update(update);
 						}
 						if self.waiting.is_none() {
-							match publisher.poll_update(stream, finished, goaways, waiter) {
+							match publisher.poll_update(stream, finished, messages, waiter) {
 								Poll::Ready(UpdateRead::Update(update)) => break 'turn Turn::Update(update),
 								Poll::Ready(UpdateRead::Cancelled) => break 'turn Turn::Cancelled,
 								Poll::Ready(UpdateRead::Failed(err)) => break 'turn Turn::Served(Err(err)),
@@ -2309,18 +2358,11 @@ impl RunSubscription {
 						}
 						// An update behind a pending verdict waits its turn, so its answer follows
 						// the verdict's.
-						Turn::Update(update) if renewal.pending() => match renewal.queue(update, publisher.version) {
-							Ok(()) => {}
-							Err(request_update::Overflow::Session) => {
-								let err = request_update::too_many(&mut publisher.session.clone());
-								return Poll::Ready(Some(Served::Track(Err(err))));
-							}
-							// Below draft 22 no limit is negotiated, so this is a local memory guard:
-							// end this request, never the session.
-							Err(request_update::Overflow::Request) => {
+						Turn::Update(update) if renewal.pending() => {
+							if renewal.queue(update).is_err() {
 								return Poll::Ready(Some(Served::Track(Err(Error::ProtocolViolation))));
 							}
-						},
+						}
 						Turn::Update(update)
 							if update.fill.is_some()
 								&& (self.fill.is_some()
@@ -2433,7 +2475,7 @@ impl WaitResume {
 		publisher: &Publisher,
 		stream: &mut Stream<Transport, Version>,
 		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
+		messages: &mut super::request_stream::Messages,
 		msg: &mut ietf::Subscribe<'_>,
 		updates: &mut SubscriptionUpdates,
 	) -> Poll<std::result::Result<(), Option<Served>>> {
@@ -2479,7 +2521,7 @@ impl WaitResume {
 				if let Some(update) = queued.take() {
 					break 'turn Turn::Read(UpdateRead::Update(update));
 				}
-				Turn::Read(ready!(publisher.poll_update(stream, finished, goaways, waiter)))
+				Turn::Read(ready!(publisher.poll_update(stream, finished, messages, waiter)))
 			};
 			self.state = PausedState::Next;
 
@@ -2509,12 +2551,8 @@ impl WaitResume {
 				UpdateRead::Failed(err) => return failed(err),
 			};
 			if renewal.pending() {
-				if let Err(overflow) = renewal.queue(update, publisher.version) {
-					let err = match overflow {
-						request_update::Overflow::Session => request_update::too_many(&mut publisher.session.clone()),
-						request_update::Overflow::Request => Error::ProtocolViolation,
-					};
-					return failed(err);
+				if renewal.queue(update).is_err() {
+					return failed(Error::ProtocolViolation);
 				}
 				continue;
 			}
@@ -2745,7 +2783,7 @@ impl RunFill {
 			}
 		};
 		opened.fetch_add(1, Ordering::Relaxed);
-		let mut writer: FillStream = Writer::new(Ranked::new(stream, rank).lapsing(&ranking.lapse), publisher.version);
+		let mut writer: FillStream = Writer::new(Ranked::new(stream, rank), publisher.version);
 
 		if let Err(err) = writer.buffer_varint(FetchHeader::TYPE) {
 			return self.fail(writer, err);
@@ -3215,7 +3253,7 @@ impl Publisher {
 	) -> SubscribeServe {
 		// Register during dispatch, before either request task can be polled.
 		let join = (!Filter::is_draft20(self.version)).then(|| self.register_join(msg.request_id));
-		let goaways = super::request_stream::Messages::new(self.session.clone(), self.control.client());
+		let messages = super::request_stream::Messages::new(self.session.clone());
 		SubscribeServe::Open {
 			request: SubscribeRequest {
 				publisher: self,
@@ -3225,12 +3263,11 @@ impl Publisher {
 				join,
 				credit: Default::default(),
 				request_finished: false,
-				goaways,
+				messages,
 				grant: None,
 				updates: Default::default(),
 				acked: None,
 				track_ended: false,
-				lapse: Lapse::default(),
 			},
 			state: SubscribeState::Start,
 		}
@@ -3306,7 +3343,7 @@ impl Publisher {
 		&self,
 		stream: &mut Stream<Transport, Version>,
 		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
+		messages: &mut super::request_stream::Messages,
 		waiter: &kio::Waiter,
 	) -> Poll<()> {
 		if self.session.poll_closed(waiter).is_ready() || stream.writer.poll_closed(waiter).is_ready() {
@@ -3315,7 +3352,7 @@ impl Publisher {
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
 			ready!(budget.poll_yield(waiter));
-			match ready!(self.poll_update(stream, finished, goaways, waiter)) {
+			match ready!(self.poll_update(stream, finished, messages, waiter)) {
 				UpdateRead::Update(update) => {
 					tracing::debug!(id = %update.request_id, "update crossed the end of track");
 				}
@@ -3331,11 +3368,11 @@ impl Publisher {
 		stream: &mut Stream<Transport, Version>,
 		serve: &mut TrackServe,
 		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
+		messages: &mut super::request_stream::Messages,
 		updates: &mut SubscriptionUpdates,
 	) -> Option<Served> {
 		let mut run = RunSubscription::new(None);
-		kio::wait(|waiter| run.poll(waiter, self, stream, serve, finished, goaways, updates)).await
+		kio::wait(|waiter| run.poll(waiter, self, stream, serve, finished, messages, updates)).await
 	}
 
 	/// Read the requester's next REQUEST_UPDATE on its request stream, admitting its
@@ -3348,10 +3385,12 @@ impl Publisher {
 		&self,
 		stream: &mut Stream<Transport, Version>,
 		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
+		messages: &mut super::request_stream::Messages,
 		waiter: &kio::Waiter,
 	) -> Poll<UpdateRead> {
 		use super::request_stream::{Next, Update};
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		while !*finished {
 			match ready!(stream.reader.poll_decode_maybe::<Next<Update>>(waiter)) {
 				Ok(Some(Next::Message(mut update))) => {
@@ -3368,14 +3407,10 @@ impl Publisher {
 					}
 					return Poll::Ready(UpdateRead::Update(update));
 				}
-				Ok(Some(Next::GoAway { redirect })) => {
-					if let Err(err) = goaways.receive(redirect) {
-						return Poll::Ready(UpdateRead::Failed(err));
-					}
-				}
+				Ok(Some(Next::GoAway)) => ready!(budget.poll_yield(waiter)),
 				Ok(None) if !super::request_stream::fin_cancels(self.version) => *finished = true,
 				Ok(None) => return Poll::Ready(UpdateRead::Cancelled),
-				Err(err) => return Poll::Ready(UpdateRead::Failed(goaways.failed(err))),
+				Err(err) => return Poll::Ready(UpdateRead::Failed(messages.failed(err))),
 			}
 		}
 		Poll::Pending
@@ -3820,7 +3855,8 @@ impl Publisher {
 
 	/// What the peer holds once a PUBLISH_NAMESPACE request was made, withdrawn, or refused.
 	fn requested(ns: &mut Namespaces, suffix: &crate::Path, advert: Advert) -> Advert {
-		// Drive the first write too, and keep reading once idle for GOAWAY.
+		// Drive the first write too, and keep reading once idle for the peer's end or an
+		// unexpected message.
 		if ns.requests.contains_key(suffix) {
 			ns.woken.suffixes.lock().unwrap().push(suffix.clone());
 		}
@@ -3875,7 +3911,7 @@ impl Publisher {
 		ns.requests.insert(
 			suffix.clone(),
 			NamespaceRequest {
-				messages: super::request_stream::Messages::new(self.session.clone(), self.control.client()),
+				messages: super::request_stream::Messages::new(self.session.clone()),
 				answer: None,
 				path: path.clone(),
 				stream: request,
@@ -4148,14 +4184,6 @@ impl Publisher {
 						let msg: ietf::RequestOk = body
 							.message(self.version)
 							.map_err(|err| request.messages.failed(err.into()))?;
-						// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count).
-						if msg.active.is_some() {
-							self.session.clone().close(
-								super::error::to_session_code(&crate::SessionError::ProtocolViolation),
-								"ACTIVE_COUNT on a PUBLISH_NAMESPACE answer",
-							);
-							return Err(Error::ProtocolViolation);
-						}
 						tracing::debug!(message = ?msg, "publish_namespace ok");
 						request.accepted = true;
 						// Taken: the next refusal starts its wait over.
@@ -4409,19 +4437,15 @@ struct Terminal {
 	sent: AtomicBool,
 }
 
-/// Whether the request token that admitted a request lapsed, shared by the streams the
-/// request answers on.
-///
-/// A grant's end drops the request's serving from outside, so its streams learn why only
-/// here: each one torn down after a lapse resets with EXPIRED_AUTH_TOKEN instead of its usual
-/// code, telling the requester to renew its token rather than give up. A revoked or narrowed
-/// grant leaves it unset, as does every other end, and so does an error that only says a
-/// token expired elsewhere, such as an upstream's.
-#[derive(Clone, Default)]
-struct Lapse(Arc<AtomicBool>);
+/// Whether the request token that admitted a FETCH lapsed, so its request stream resets with
+/// EXPIRED_AUTH_TOKEN, telling the requester to renew its token rather than give up. A revoked
+/// or narrowed grant leaves it unset, as does every other end, and so does an error that only
+/// says a token expired elsewhere, such as an upstream's.
+#[derive(Default)]
+struct Lapse(AtomicBool);
 
 impl Lapse {
-	/// Record the lapse, before the subscription's streams are dropped.
+	/// Record the lapse.
 	fn set(&self) {
 		self.0.store(true, Ordering::Relaxed);
 	}
@@ -4755,7 +4779,7 @@ struct Admitted {
 	gate: crate::auth::Gate,
 	/// A standalone FETCH's own token, which its gate holds, or a joining one's subscription's.
 	token: Option<crate::auth::RequestGrant>,
-	/// Set once that token lapses, so the streams this FETCH answers on say so.
+	/// Set once that token lapses, so the FETCH's request stream says so.
 	lapse: Lapse,
 	/// The subscription a joining FETCH is refused without, until FETCH_OK.
 	subscription: Option<RequestId>,
@@ -4838,8 +4862,8 @@ struct FetchOpen {
 	request_id: RequestId,
 	priority: i8,
 	properties_wanted: bool,
-	/// What the requester sent on this stream so far, kept across every phase that watches
-	/// it for a cancel, so a second GOAWAY is caught wherever it arrives.
+	/// Whether the requester finished its side, kept across every phase that watches it for a
+	/// cancel.
 	finished: bool,
 	messages: super::request_stream::Messages,
 	state: FetchState,
@@ -4929,7 +4953,7 @@ impl FetchServe {
 		msg: ietf::Fetch<'static>,
 		admission: FetchGate,
 	) -> Self {
-		let messages = super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client());
+		let messages = super::request_stream::Messages::new(publisher.session.clone());
 		Self::Open(FetchOpen {
 			request_id: msg.request_id,
 			priority: super::priority::from_wire(msg.subscriber_priority),
@@ -5171,7 +5195,7 @@ impl FetchOpen {
 			range,
 			info,
 			group,
-			end,
+			settled,
 		} = prepared;
 		let key = range.start.group;
 		let (skip, until) = (range.skip(key), range.until(key));
@@ -5180,15 +5204,15 @@ impl FetchOpen {
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
 		let draft20 = Filter::is_draft20(version);
+		// One past the last object the answer carries, with the bound from settlement.
+		let (end, until, stop) = match settled {
+			FetchSettle::Finished(end) => (Some(end), until, until.map_or(end, |until| until.min(end))),
+			FetchSettle::Bounded(until) | FetchSettle::Capped(until) => (None, Some(until), until),
+		};
+		let stop = stop.max(skip);
 		// Only a finished track's final object ends it, never a live track's Largest Object.
 		let complete = end.is_some_and(|end| until.is_none_or(|until| until >= end));
 		let end_of_track = !joined && complete && track.final_key() == key.checked_add(1);
-		// One past the last object the answer carries; settling bounds a live group's range.
-		let stop = match (end, until) {
-			(Some(end), until) => until.map_or(end, |until| until.min(end)),
-			(None, until) => until.expect("a live group's range is bounded"),
-		}
-		.max(skip);
 
 		let end_location = if joined {
 			// The subscription starts at the saved Largest Object, so the prefix of that
@@ -5224,9 +5248,15 @@ impl FetchOpen {
 		// Draft-23 (section 3.2) names the Largest Object when the requested range reaches it,
 		// and the answer then ends there. A one-group range reaches it only in the group that
 		// holds it, read past it.
-		let largest = fetch_largest(&track, joined)
-			.filter(|_| ietf::FetchOk::id(version) != ietf::FetchOk::ID)
-			.filter(|largest| largest.group == key && until.is_none_or(|until| largest.object < until));
+		let largest = match settled {
+			_ if ietf::FetchOk::id(version) == ietf::FetchOk::ID => None,
+			FetchSettle::Capped(edge) => Some(Location {
+				group: key,
+				object: edge - 1,
+			}),
+			_ => fetch_largest(&track, joined)
+				.filter(|largest| largest.group == key && until.is_none_or(|until| largest.object < until)),
+		};
 
 		// Capped only where the range ends inside the group: a finished group read to its end
 		// has nothing missing.
@@ -5330,7 +5360,6 @@ impl FetchOpen {
 						priority: kio::Producer::new(self.priority).consume(),
 						publisher: 0,
 						order: Order::Descending,
-						lapse: Lapse::default(),
 					};
 					let range = FetchRange {
 						start: request.start,
@@ -5562,7 +5591,6 @@ struct FetchRespond {
 	session: Transport,
 	version: Version,
 	request_id: RequestId,
-	lapse: Lapse,
 	/// Taken by the stream once it opens.
 	rank: Option<Rank<GroupOf<Transport>>>,
 	open: crate::transport::open::Open,
@@ -5583,7 +5611,6 @@ impl FetchRespond {
 			session: publisher.session.clone(),
 			version: publisher.version,
 			request_id,
-			lapse: admitted.lapse.clone(),
 			rank: Some(admitted.ranking.rank(start)),
 			open: Default::default(),
 			write,
@@ -5599,7 +5626,7 @@ impl FetchRespond {
 		))
 		.map_err(|err| self.version.transport_error(err))?;
 		let mut writer: Writer<Ranked<crate::transport::boxed::SendStream>, Version> =
-			Writer::new(Ranked::new(uni, self.rank.take()).lapsing(&self.lapse), self.version);
+			Writer::new(Ranked::new(uni, self.rank.take()), self.version);
 		writer.buffer_varint(FetchHeader::TYPE)?;
 		writer.buffer(&FetchHeader {
 			request_id: self.request_id,
@@ -5816,10 +5843,7 @@ impl TrackStatusOpen {
 					self.state = TrackStatusState::Info {
 						query: track.info(),
 						finished: false,
-						messages: super::request_stream::Messages::new(
-							self.publisher.session.clone(),
-							self.publisher.control.client(),
-						),
+						messages: super::request_stream::Messages::new(self.publisher.session.clone()),
 						track,
 					};
 				}
@@ -5968,7 +5992,6 @@ struct ForwardNamespaces {
 	/// The routes counted before the loop started, applied ahead of any change.
 	initial: Vec<crate::announce::Announce>,
 	finished: bool,
-	goaways: super::request_stream::Messages,
 	/// Registered on the first poll, as the loop starts.
 	withdrawing: Option<crate::session::Withdrawing>,
 	/// When to re-offer whatever the peer should hold and doesn't, and how long to wait the
@@ -6019,7 +6042,6 @@ impl ForwardNamespaces {
 			prefix,
 			initial,
 			finished: false,
-			goaways: super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client()),
 			withdrawing: None,
 			retry: crate::clock::Deadline::new(&publisher.runtime),
 			retry_at: None,
@@ -6211,9 +6233,7 @@ impl ForwardNamespaces {
 				}
 			}
 			None => {
-				if let Poll::Ready(event) =
-					target.poll_event(&mut self.finished, &mut self.goaways, publisher.version, waiter)
-				{
+				if let Poll::Ready(event) = target.poll_event(&mut self.finished, publisher.version, waiter) {
 					return Poll::Ready(event);
 				}
 			}
@@ -6862,7 +6882,6 @@ impl TrackServe {
 			priority: priority.consume(),
 			publisher,
 			order: track.subscription().policy().order,
-			lapse: Lapse::default(),
 		};
 
 		Self {
@@ -7167,7 +7186,6 @@ impl TrackServe {
 			.gapped(gap)
 			.counted(self.opened.clone())
 			.terminal(self.terminal.clone())
-			.lapsing(self.ranking.lapse.clone())
 			.bounded(self.bounds.consume(), retired)
 	}
 
@@ -7396,9 +7414,6 @@ struct Ranking<G> {
 	publisher: i8,
 	/// The request's GROUP_ORDER, fixed for its life: no update carries it.
 	order: Order,
-	/// A subscription's, which its streams opt into. A joining FETCH copies its subscription's
-	/// ranking but never attaches this: its own stream is not the subscription's.
-	lapse: Lapse,
 }
 
 impl<G: Clone> Ranking<G> {
@@ -7441,26 +7456,14 @@ struct RankedInner<T: crate::transport::poll::SendStream> {
 	stream: T,
 	/// Absent for a stream that only carries a refusal.
 	rank: Option<Rank<T::Group>>,
-	/// The subscription's, for a stream it opened, so a reset once its token lapsed says so.
-	lapse: Option<Lapse>,
 }
 
 impl<T: crate::transport::poll::SendStream> Ranked<T> {
 	/// Wrap a stream opened with its rank's [options](Rank::options).
 	fn new(stream: T, rank: Option<Rank<T::Group>>) -> Self {
 		Self {
-			inner: std::sync::Mutex::new(RankedInner {
-				stream,
-				rank,
-				lapse: None,
-			}),
+			inner: std::sync::Mutex::new(RankedInner { stream, rank }),
 		}
-	}
-
-	/// Reset with EXPIRED_AUTH_TOKEN once `lapse` is set, whatever the reset says.
-	fn lapsing(mut self, lapse: &Lapse) -> Self {
-		self.get_mut().lapse = Some(lapse.clone());
-		self
 	}
 
 	fn get_mut(&mut self) -> &mut RankedInner<T> {
@@ -7516,22 +7519,11 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 	}
 
 	fn reset(&mut self, code: u32) {
-		let inner = self.get_mut();
-		// Set only once the subscription is being dropped, so this is its writer's fallback.
-		let code = match inner.lapse.as_ref().is_some_and(Lapse::lapsed) {
-			true => super::error::EXPIRED_AUTH_TOKEN,
-			false => code,
-		};
-		inner.stream.reset(code);
+		self.get_mut().stream.reset(code);
 	}
 
 	fn reset_at(&mut self, offset: &Self::Offset, code: u32) {
-		let inner = self.get_mut();
-		let code = match inner.lapse.as_ref().is_some_and(Lapse::lapsed) {
-			true => super::error::EXPIRED_AUTH_TOKEN,
-			false => code,
-		};
-		inner.stream.reset_at(offset, code);
+		self.get_mut().stream.reset_at(offset, code);
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
@@ -7942,7 +7934,7 @@ impl EndOfTrack {
 		let stream = wait!(Open => serve.session.poll_open_uni(&mut self.open, waiter, rank.options()))
 			.map_err(|err| serve.version.transport_error(err))?;
 		serve.opened.fetch_add(1, Ordering::Relaxed);
-		let stream = Ranked::new(stream, Some(rank)).lapsing(&serve.ranking.lapse);
+		let stream = Ranked::new(stream, Some(rank));
 		let mut writer: Writer<Ranked<crate::transport::boxed::SendStream>, Version> =
 			Writer::new(stream, serve.version);
 		writer.buffer(&ietf::GroupHeader {
@@ -8103,8 +8095,6 @@ struct GroupServe {
 	ended: bool,
 	terminal: Option<Arc<Terminal>>,
 	marked: bool,
-	/// The subscription's, so a stream dropped once its token lapsed says so.
-	lapse: Option<Lapse>,
 	state: GroupState,
 	/// A long cached group drains a slice per poll, so its siblings still run.
 	budget: kio::coop::Budget,
@@ -8154,18 +8144,6 @@ impl kio::Task for GroupServe {
 	}
 }
 
-impl Drop for GroupServe {
-	fn drop(&mut self) {
-		// The writer's own fallback would say CANCELLED, which a lapse is not.
-		if self.lapse.as_ref().is_some_and(Lapse::lapsed)
-			&& let GroupState::Describe { writer } | GroupState::Serve { writer, .. } | GroupState::Closed { writer } =
-				std::mem::replace(&mut self.state, GroupState::Done)
-		{
-			writer.reset(super::error::EXPIRED_AUTH_TOKEN);
-		}
-	}
-}
-
 impl GroupServe {
 	fn new(
 		session: Transport,
@@ -8196,7 +8174,6 @@ impl GroupServe {
 			ended: false,
 			terminal: None,
 			marked: false,
-			lapse: None,
 			state: GroupState::Open,
 			budget: kio::coop::Budget::new(32),
 		}
@@ -8241,11 +8218,6 @@ impl GroupServe {
 
 	fn terminal(mut self, terminal: Arc<Terminal>) -> Self {
 		self.terminal = Some(terminal);
-		self
-	}
-
-	fn lapsing(mut self, lapse: Lapse) -> Self {
-		self.lapse = Some(lapse);
 		self
 	}
 
@@ -10014,48 +9986,6 @@ mod serve_tests {
 	use crate::model::ProduceTest;
 
 	#[kio::test]
-	async fn idle_advertisements_keep_reading_goaways() {
-		let version = Version::Draft22;
-		let session = ScriptedSession::new(vec![0x10, 0, 2, 0, 0]);
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-			.await
-			.unwrap();
-		let suffix = crate::Path::from_static("room");
-		let mut requests = HashMap::new();
-		requests.insert(
-			suffix.clone(),
-			NamespaceRequest {
-				path: suffix.clone(),
-				stream,
-				messages: super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(session.clone()),
-					true,
-				),
-				answer: None,
-				auth: None,
-				accepted: true,
-				queued: false,
-				pending: None,
-				waiter: None,
-			},
-		);
-		let woken = Arc::new(Woken::default());
-		woken.suffixes.lock().unwrap().push(suffix.clone());
-		let mut inflight = VecDeque::new();
-		let runtime = crate::clock::sim();
-		let waiter = &kio::Waiter::noop();
-		assert!(Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter).is_pending());
-		assert!(session.log.closes().is_empty());
-		session.push(&[0x10, 0, 2, 0, 0]);
-		woken.suffixes.lock().unwrap().push(suffix);
-		assert!(matches!(
-			Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter),
-			Poll::Ready((_, Err(Error::ProtocolViolation)))
-		));
-		assert_eq!(session.log.closes()[0].0, 0x03);
-	}
-
-	#[kio::test]
 	async fn an_update_after_draft18_goaway_is_refused_without_closing_the_session() {
 		let version = Version::Draft18;
 		let h = serve(version);
@@ -10066,10 +9996,8 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut messages =
+			super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10080,7 +10008,7 @@ mod serve_tests {
 		let mut updates = subscription_updates();
 		let served = h
 			.publisher
-			.run_subscription(&mut stream, &mut serving, &mut false, &mut goaways, &mut updates)
+			.run_subscription(&mut stream, &mut serving, &mut false, &mut messages, &mut updates)
 			.await;
 		assert!(matches!(served, Some(Served::UpdateFailed(_))), "{served:?}");
 		assert!(h.log.closes().is_empty());
@@ -10092,48 +10020,6 @@ mod serve_tests {
 		.unwrap();
 		assert_eq!(id, ietf::RequestError::ID);
 		assert_eq!(body.message::<ietf::RequestError>(version).unwrap().error_code, 0x06);
-	}
-
-	#[kio::test]
-	async fn a_subscription_keeps_its_goaway_count_until_the_final_marker() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let h = serve(version);
-			let session = ScriptedSession::new(ietf::message::framed(0x10, &[0, 0], version));
-			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = TrackServe::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.track.subscribe(None),
-				RequestId(0),
-				version,
-				ServeRange::default(),
-			);
-			let mut finished = false;
-			let mut goaways =
-				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()), false);
-			{
-				let mut updates = subscription_updates();
-				let run =
-					h.publisher
-						.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates);
-				let mut run = std::pin::pin!(run);
-				assert!(futures::poll!(run.as_mut()).is_pending());
-				h.track.finish_shared().unwrap();
-				assert!(matches!(run.await, Some(Served::Track(Ok(())))), "{version}");
-			}
-			// The same reader now watches cancellation while the final marker waits for credit,
-			// where a second GOAWAY still closes the session.
-			session.push(&ietf::message::framed(0x10, &[0, 0], version));
-			let waiter = &kio::Waiter::noop();
-			assert!(
-				h.publisher
-					.poll_ended_cancel(&mut stream, &mut finished, &mut goaways, waiter)
-					.is_ready(),
-				"{version}"
-			);
-			assert_eq!(h.log.closes()[0].0, 0x03, "{version}");
-		}
 	}
 
 	fn occurrences(log: &Log, needle: &[u8]) -> usize {
@@ -10203,10 +10089,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -10220,7 +10104,7 @@ mod serve_tests {
 				&mut stream,
 				&mut serving,
 				&mut finished,
-				&mut goaways,
+				&mut messages,
 				&mut updates,
 			));
 			assert_eq!(
@@ -10249,10 +10133,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -10264,7 +10146,7 @@ mod serve_tests {
 			let mut updates = subscription_updates();
 			let run =
 				h.publisher
-					.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates);
+					.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages, &mut updates);
 			assert!(futures::poll!(std::pin::pin!(run)).is_ready(), "{version}");
 		}
 	}
@@ -10347,10 +10229,8 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut messages =
+			super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10364,7 +10244,7 @@ mod serve_tests {
 			&mut stream,
 			&mut serving,
 			&mut finished,
-			&mut goaways,
+			&mut messages,
 			&mut updates,
 		));
 		assert!(futures::poll!(run.as_mut()).is_pending());
@@ -10386,10 +10266,8 @@ mod serve_tests {
 		// subscription's stream past it.
 		let queue = PriorityQueue::default();
 		let _other = queue.insert(Priority::new(100, 1, 0));
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut messages =
+			super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10404,7 +10282,7 @@ mod serve_tests {
 			&mut stream,
 			&mut serving,
 			&mut finished,
-			&mut goaways,
+			&mut messages,
 			&mut updates,
 		));
 
@@ -10757,10 +10635,8 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut messages =
+			super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10773,7 +10649,7 @@ mod serve_tests {
 		let mut updates = subscription_updates();
 		let served = h
 			.publisher
-			.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates)
+			.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages, &mut updates)
 			.await
 			.expect("the track's error ends the subscription");
 		assert!(
@@ -11301,16 +11177,14 @@ mod serve_tests {
 					ServeRange::default(),
 				);
 				let mut finished = false;
-				let mut goaways = super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(h.session.clone()),
-					h.publisher.control.client(),
-				);
+				let mut messages =
+					super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 				let mut updates = subscription_updates();
 				let mut run = std::pin::pin!(h.publisher.run_subscription(
 					&mut stream,
 					&mut serving,
 					&mut finished,
-					&mut goaways,
+					&mut messages,
 					&mut updates
 				));
 				assert!(futures::poll!(run.as_mut()).is_pending(), "{version}: update ended it");
@@ -11331,10 +11205,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11346,7 +11218,7 @@ mod serve_tests {
 			let mut updates = subscription_updates();
 			let served = h
 				.publisher
-				.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates)
+				.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages, &mut updates)
 				.await;
 			assert!(
 				matches!(
@@ -11399,10 +11271,8 @@ mod serve_tests {
 				let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 					.await
 					.unwrap();
-				let mut goaways = super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(h.session.clone()),
-					h.publisher.control.client(),
-				);
+				let mut messages =
+					super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 				let mut serving = TrackServe::new(
 					crate::driver::Transport::new(h.session.clone()),
 					h.track.subscribe(None),
@@ -11414,7 +11284,7 @@ mod serve_tests {
 				let mut updates = subscription_updates();
 				let served = h
 					.publisher
-					.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates)
+					.run_subscription(&mut stream, &mut serving, &mut finished, &mut messages, &mut updates)
 					.await;
 				assert!(
 					matches!(served, Some(Served::Track(Err(_)) | Served::UpdateFailed(_))),
@@ -11505,10 +11375,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11522,7 +11390,7 @@ mod serve_tests {
 				&mut stream,
 				&mut serving,
 				&mut finished,
-				&mut goaways,
+				&mut messages,
 				&mut updates
 			));
 			let mut served = None;
@@ -11558,10 +11426,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11572,7 +11438,7 @@ mod serve_tests {
 			let mut updates = subscription_updates();
 			let result = h
 				.publisher
-				.run_subscription(&mut stream, &mut serving, &mut false, &mut goaways, &mut updates)
+				.run_subscription(&mut stream, &mut serving, &mut false, &mut messages, &mut updates)
 				.await;
 			assert!(
 				matches!(result, Some(Served::Track(Err(Error::Decode(_))))),
@@ -11596,10 +11462,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut messages =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11611,7 +11475,7 @@ mod serve_tests {
 			let mut updates = subscription_updates();
 			let result = h
 				.publisher
-				.run_subscription(&mut stream, &mut serving, &mut false, &mut goaways, &mut updates)
+				.run_subscription(&mut stream, &mut serving, &mut false, &mut messages, &mut updates)
 				.await;
 			assert!(
 				matches!(result, Some(Served::Track(Err(Error::Decode(_))))),
@@ -13709,7 +13573,6 @@ mod serve_tests {
 			priority: priority.consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let [higher, _older, _later, _lower] = rival_streams(&queue, ranking.request_id);
 		// Newest first: the subscription's group 5 goes ahead of the fill, and group 3 after.
@@ -13772,7 +13635,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		// The live stream, from object 1 on, queued first so the slab id alone would favor it.
 		let Rank::Queue(mut live) = ranking.rank(Location { group: 4, object: 1 }) else {
@@ -14792,97 +14654,6 @@ mod serve_tests {
 		Revoked,
 	}
 
-	/// A token subscription's group stream still open when its grant ends resets with
-	/// EXPIRED_AUTH_TOKEN once the token expired, so the subscriber knows to renew it, and
-	/// with CANCELLED when it was revoked. PUBLISH_DONE says UNAUTHORIZED either way through
-	/// draft-22; draft-23 says EXPIRED_AUTH_TOKEN for the expired token (section 12.4).
-	#[kio::test]
-	async fn a_lapsed_token_resets_its_groups_as_expired() {
-		for version in ALL_VERSIONS {
-			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
-				let (auth, mut requests, _cred) = auth_covering_other();
-				let h = serve_with_auth(version, auth, Vec::new());
-
-				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-					.await
-					.unwrap();
-				let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-				let accepted = async { requests.next().await.expect("a request") };
-				let request = match futures::future::select(std::pin::pin!(accepted), serving.as_mut()).await {
-					futures::future::Either::Left((request, _)) => request,
-					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
-				};
-				let enforced = request.accept(grant_all_expiring(Some(60)));
-				serve_until(serving.as_mut(), "SUBSCRIBE_OK was sent", || !h.log.trail().is_empty()).await;
-
-				// A group left open, so its stream is still serving when the grant ends.
-				let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-				group
-					.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-					.unwrap();
-				serve_until(serving.as_mut(), "the group stream opened", || {
-					!data_streams(&h.log).is_empty()
-				})
-				.await;
-
-				match end {
-					TokenEnd::Lapsed => kio::clock::sleep(Duration::from_secs(61)).await,
-					TokenEnd::RevokedExpired => enforced.revoke(crate::SessionError::Expired, "expired"),
-					TokenEnd::Revoked => enforced.revoke(crate::SessionError::Unauthorized, "revoked"),
-				}
-				let _ = kio::clock::timeout(Duration::from_secs(1), serving.as_mut())
-					.await
-					.unwrap_or_else(|_| panic!("{version} {end:?}: the subscription outlived its grant"));
-
-				let resets: Vec<u32> = data_streams(&h.log)
-					.into_values()
-					.filter_map(|sent| {
-						sent.into_iter().find_map(|sent| match sent {
-							Sent::Reset(code) => Some(code),
-							_ => None,
-						})
-					})
-					.collect();
-				let expected = match end {
-					TokenEnd::Lapsed | TokenEnd::RevokedExpired => 0x7,
-					TokenEnd::Revoked => crate::StreamError::Cancel.to_code(),
-				};
-				assert_eq!(resets, vec![expected], "{version} {end:?}");
-				let wire = Wire::read(&h.log, version);
-				let (status, _) = wire.publish_done.expect("PUBLISH_DONE was sent");
-				let done = match (end, version) {
-					(TokenEnd::Revoked, _) | (_, Version::Draft18 | Version::Draft20 | Version::Draft22) => 0x1,
-					(TokenEnd::Lapsed | TokenEnd::RevokedExpired, _) => 0x7,
-				};
-				assert_eq!(status, done, "{version} {end:?}");
-				wire.assert_streams_closed_before_publish_done();
-				drop(group);
-			}
-		}
-	}
-
-	/// A subscription's fill and END_OF_TRACK streams reset as its group streams do: dropped
-	/// once its token lapsed, with EXPIRED_AUTH_TOKEN, and otherwise as the writer does.
-	#[test]
-	fn a_lapsed_subscriptions_ranked_streams_reset_as_expired() {
-		for lapsed in [false, true] {
-			let log = Log::default();
-			let lapse = Lapse::default();
-			let stream =
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone()));
-			let writer = Writer::new(Ranked::new(stream, None).lapsing(&lapse), Version::Draft22);
-			if lapsed {
-				lapse.set();
-			}
-			drop(writer);
-			let expected = match lapsed {
-				true => 0x7,
-				false => crate::StreamError::Cancel.to_code(),
-			};
-			assert_eq!(log.resets(), vec![expected], "lapsed: {lapsed}");
-		}
-	}
-
 	#[kio::test]
 	async fn a_joining_fetch_rejects_unsupported_filters() {
 		let version = Version::Draft18;
@@ -15099,6 +14870,14 @@ mod serve_tests {
 		}
 	}
 
+	fn largest_fetch(filter: Filter) -> FetchType<'static> {
+		FetchType::Filtered {
+			namespace: crate::Path::from_static("room"),
+			track: "video".into(),
+			filter,
+		}
+	}
+
 	/// Run a FETCH, returning what the peer reads back.
 	async fn run_fetch(
 		h: &Serve,
@@ -15291,9 +15070,8 @@ mod serve_tests {
 
 	/// A standalone FETCH's request token ending ends it wherever it waits. Once the token
 	/// expired, it is refused with REQUEST_ERROR EXPIRED_AUTH_TOKEN before FETCH_OK, and after
-	/// it, its data and request streams reset with EXPIRED_AUTH_TOKEN. A revoked token is
-	/// refused as UNAUTHORIZED, and after FETCH_OK cancels the data stream and resets the
-	/// request stream with INTERNAL_ERROR.
+	/// it, its request stream resets with EXPIRED_AUTH_TOKEN. A revoked token is refused as
+	/// UNAUTHORIZED, and after FETCH_OK resets the request stream with INTERNAL_ERROR.
 	#[kio::test]
 	async fn a_lapsed_token_ends_a_fetch_as_expired() {
 		for version in FETCH_DRAFTS {
@@ -15382,16 +15160,14 @@ mod serve_tests {
 		let expired = !matches!(end, TokenEnd::Revoked);
 		let trail = h.log.trail();
 		let request = request_stream(&trail);
-		let resets = |on_request: bool| -> Vec<u32> {
-			trail
-				.iter()
-				.filter(|(stream, _)| (*stream == request) == on_request)
-				.filter_map(|(_, sent)| match sent {
-					Sent::Reset(code) => Some(*code),
-					_ => None,
-				})
-				.collect()
-		};
+		let resets: Vec<u32> = trail
+			.iter()
+			.filter(|(stream, _)| *stream == request)
+			.filter_map(|(_, sent)| match sent {
+				Sent::Reset(code) => Some(*code),
+				_ => None,
+			})
+			.collect();
 		match parked {
 			FetchParked::Resolving => {
 				let err = match expired {
@@ -15404,19 +15180,14 @@ mod serve_tests {
 					Some(request::to_code(&err, request::Kind::Fetch, version)),
 					"{version} {parked:?} {end:?}"
 				);
-				assert!(resets(true).is_empty(), "{version} {parked:?} {end:?}");
+				assert!(resets.is_empty(), "{version} {parked:?} {end:?}");
 			}
 			FetchParked::Responding => {
-				let (data, request) = match expired {
-					true => (0x7, 0x7),
-					false => (crate::StreamError::Cancel.to_code(), 0x0),
+				let code = match expired {
+					true => 0x7,
+					false => 0x0,
 				};
-				assert_eq!(resets(false), vec![data], "{version} {parked:?} {end:?}: data stream");
-				assert_eq!(
-					resets(true),
-					vec![request],
-					"{version} {parked:?} {end:?}: request stream"
-				);
+				assert_eq!(resets, vec![code], "{version} {parked:?} {end:?}: request stream");
 			}
 		}
 	}
@@ -15608,7 +15379,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		let fill = FillServe::Group {
@@ -15673,7 +15443,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		// The wire still names the terminal object as Largest, as a relay preserves it, so the
@@ -15716,7 +15485,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		let fill = FillServe::Group {
@@ -16532,6 +16300,263 @@ mod serve_tests {
 		}
 	}
 
+	#[kio::test]
+	async fn an_implicit_largest_fetch_caps_the_open_group() {
+		for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+			for filter in [
+				Filter::Relative(1),
+				Filter::Absolute {
+					start: Location { group: 0, object: 0 },
+					end: None,
+				},
+				Filter::Unfiltered,
+			] {
+				// Track properties can survive a lite-07 hop. The properties and the wire
+				// used by the immediate upstream are independent.
+				for (received, upstream, forwarded_properties) in [
+					(false, false, false),
+					(true, false, false),
+					(true, false, true),
+					(true, true, false),
+				] {
+					let mut info = track::Info::timed();
+					if forwarded_properties {
+						info.properties = Some(std::sync::Arc::new(crate::model::object::TrackProperties {
+							version: Version::Draft22,
+							values: Vec::new(),
+						}));
+					}
+					assert_eq!(info.ietf().is_some(), forwarded_properties);
+					let h = serve_track(version, info);
+					if upstream {
+						h.track.received_moq_transport();
+					} else if received {
+						h.track.received();
+					}
+					let mut live = h.track.create_empty(0u64.into()).unwrap();
+					for payload in [b"0-0", b"0-1"] {
+						live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+							.unwrap();
+					}
+					settle().await;
+
+					let buf = run_fetch(&h, largest_fetch(filter), GroupOrder::Ascending, true).await;
+					if upstream {
+						assert_eq!(
+							fetch_refusal(buf, version),
+							request::NOT_SUPPORTED,
+							"{version}: {filter:?}"
+						);
+						continue;
+					}
+					let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+					let largest = Location { group: 0, object: 1 };
+					if names_its_end(version) {
+						assert_eq!(ok.end_location, largest, "{version}: {filter:?}");
+					} else {
+						assert_eq!(ok.largest, Some(largest), "{version}: {filter:?}");
+					}
+					assert!(!ok.end_of_track, "{version}: {filter:?}");
+					assert_eq!(tail, None, "{version}: {filter:?}");
+					assert_eq!(objects, pairs([0]), "{version}: {filter:?}");
+				}
+			}
+		}
+	}
+
+	#[kio::test]
+	async fn a_draft23_live_fetch_uses_the_settled_largest_object() {
+		let version = Version::Draft23;
+		let h = serve(version);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		for payload in [b"0-0", b"0-1"] {
+			live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+				.unwrap();
+		}
+		let track = h.track.consume();
+		let whole = Location { group: 0, object: 0 };
+		let range = FetchRange {
+			start: whole,
+			end: whole,
+		};
+		let mut prepare = PrepareFetch::new(&track, range, Some(Filter::Relative(1)), false, 0, false);
+		let prepared = kio::wait(|waiter| prepare.poll(waiter, &track)).await.unwrap();
+
+		live.write_frame(Frame::new(live.key_time(), b"0-2".as_slice()))
+			.unwrap();
+		assert_eq!(fetch_largest(&track, false), Some(Location { group: 0, object: 2 }));
+
+		let session = h.publisher.session.clone();
+		let stream = Stream::open(&session, version).await.unwrap();
+		let mut fetch = FetchOpen {
+			publisher: h.publisher.clone(),
+			stream,
+			request_id: FETCH_ID,
+			priority: 0,
+			properties_wanted: true,
+			finished: false,
+			messages: super::super::request_stream::Messages::new(session.clone()),
+			state: FetchState::Done,
+		};
+		let gate = crate::auth::Gate::new(
+			h.publisher.auth.clone(),
+			crate::Path::from_static("room"),
+			crate::auth::Direction::Publish,
+		);
+		let ranking = Ranking {
+			queue: h.publisher.priority.clone(),
+			group: session.send_group(crate::priority::group(0, 0)),
+			request_id: FETCH_ID,
+			priority: kio::Producer::new(0).consume(),
+			publisher: 0,
+			order: Order::Descending,
+		};
+		fetch
+			.answer(Admitted::new(gate, None, None, ranking), track, prepared, false, false)
+			.unwrap();
+		let mut fetch = FetchServe::Open(fetch);
+		kio::wait(|waiter| fetch.poll(waiter)).await.unwrap();
+		let buf = bytes::Bytes::from(h.log.writes.lock().unwrap().clone());
+		let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+		assert_eq!(ok.largest, Some(Location { group: 0, object: 1 }));
+		assert_eq!(objects, pairs([0]));
+		assert_eq!(tail, None);
+	}
+
+	#[kio::test]
+	async fn a_live_fetch_waits_for_the_reported_largest_object() {
+		let h = serve(Version::Draft23);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		h.track.report_object(0, 1);
+		let group = live.consume();
+		let track = h.track.consume();
+		let whole = Location { group: 0, object: 0 };
+		let range = FetchRange {
+			start: whole,
+			end: whole,
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+			.unwrap();
+		assert!(matches!(
+			poll_settle(&waiter, &track, &range, &group, false, true),
+			Poll::Ready(Ok(FetchSettle::Capped(2)))
+		));
+	}
+
+	#[kio::test]
+	async fn an_implicit_largest_fetch_respects_the_lite_report() {
+		let version = Version::Draft23;
+		let h = serve_track(version, track::Info::timed().with_timescale(crate::Timescale::MILLI));
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		// A timestamp ID can already exceed the reported ordinal while its frame is missing.
+		let timestamp = crate::Timestamp::from_millis(100).unwrap();
+		group.write_frame(Frame::new(timestamp, b"first".as_slice())).unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		h.track.report_largest(track::Position { group: 0, frame: 1 }, false);
+		let waiter = kio::Waiter::noop();
+		assert!(fetch.poll(&waiter, &track).is_pending());
+		group.write_frame(Frame::new(timestamp, b"second".as_slice())).unwrap();
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Capped(102),
+				..
+			}))
+		));
+
+		h.track.report_largest(track::Position::group(1), false);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+		));
+
+		group.finish().unwrap();
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(102),
+				..
+			}))
+		));
+	}
+
+	/// A newer group reported empty proves nothing about the groups before it: one still in
+	/// flight upstream may hold the source's Largest Object.
+	#[kio::test]
+	async fn an_implicit_largest_fetch_needs_every_newer_group_proven_empty() {
+		let h = serve(Version::Draft23);
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		// Group 3 arrives whole and empty before groups 1 and 2.
+		h.track.report_largest(track::Position::group(3), true);
+		h.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let waiter = kio::Waiter::noop();
+		let refused = |track: &track::Consumer| {
+			let mut fetch = PrepareFetch::new(track, range, filter, false, 0, false);
+			matches!(
+				fetch.poll(&waiter, track),
+				Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+			)
+		};
+		assert!(refused(&track), "groups 1 and 2 are unknown");
+
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		assert!(refused(&track), "group 2 is unknown");
+
+		h.track.skip_groups(2..3);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(1),
+				..
+			}))
+		));
+	}
+
+	#[kio::test]
+	async fn a_joining_fetch_waits_until_its_saved_boundary() {
+		let h = serve(Version::Draft18);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		let group = live.consume();
+		let track = h.track.consume();
+		let range = FetchRange {
+			start: Location { group: 0, object: 0 },
+			end: Location { group: 0, object: 2 },
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(poll_settle(&waiter, &track, &range, &group, true, false).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+			.unwrap();
+		assert!(matches!(
+			poll_settle(&waiter, &track, &range, &group, true, false),
+			Poll::Ready(Ok(FetchSettle::Bounded(2)))
+		));
+	}
+
 	/// Wider requests are refused before FETCH_OK, even if their end is past the track.
 	#[kio::test]
 	async fn a_standalone_fetch_spanning_several_groups_is_refused() {
@@ -16595,6 +16620,14 @@ mod serve_tests {
 			}
 			assert!(!ok.end_of_track, "{version}");
 			assert_eq!(objects, pairs([4]), "{version}");
+
+			if names_its_end(version) && Filter::is_draft20(version) {
+				let bound = Location { group: 4, object: 1 };
+				let buf = standalone_fetch(&h, whole, bound, GroupOrder::Ascending).await;
+				let (ok, objects) = fetch_answer(buf, version);
+				assert_eq!(ok.end_location, whole, "{version}: Object IDs end inclusively");
+				assert_eq!(objects, pairs([4])[..1], "{version}");
+			}
 		}
 	}
 
@@ -16602,7 +16635,11 @@ mod serve_tests {
 	/// its end, then answers.
 	#[kio::test]
 	async fn a_standalone_fetch_waits_for_an_older_group_to_finish() {
-		for version in FETCH_DRAFTS {
+		for (version, implicit_end) in FETCH_DRAFTS
+			.into_iter()
+			.map(|version| (version, false))
+			.chain([Version::Draft20, Version::Draft22, Version::Draft23].map(|version| (version, true)))
+		{
 			let mut h = serve(version);
 			publish_pairs(&mut h, 4, None);
 			let mut older = h.track.create_empty(group::Info { start: 4 }).unwrap();
@@ -16610,13 +16647,19 @@ mod serve_tests {
 				.write_frame(Frame::new(older.key_time(), b"4-0".to_vec()))
 				.unwrap();
 			let mut newer = h.track.create_empty(group::Info { start: 5 }).unwrap();
-			newer
-				.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
-				.unwrap();
+			if !implicit_end {
+				newer
+					.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
+					.unwrap();
+			}
 			settle().await;
 
 			let whole = Location { group: 4, object: 0 };
-			let fetch = standalone_fetch(&h, whole, whole, GroupOrder::Ascending);
+			let request = match implicit_end {
+				true => largest_fetch(Filter::Relative(1)),
+				false => fetch_range(version, "video", whole, whole),
+			};
+			let fetch = run_fetch(&h, request, GroupOrder::Ascending, true);
 			let finish = async {
 				settle().await;
 				older
@@ -18811,63 +18854,6 @@ mod serve_tests {
 		);
 	}
 
-	/// Draft-22 advertises MAX_REQUEST_UPDATES, so a peer that leaves more outstanding than that
-	/// broke the negotiated limit: draft-22 section 9.1.7 closes the session with
-	/// TOO_MANY_REQUEST_UPDATES.
-	#[kio::test]
-	async fn renewals_past_the_advertised_limit_close_the_session() {
-		const VERSION: Version = Version::Draft22;
-
-		let (auth, mut requests, _cred) = auth_covering_other();
-		// Exactly one past the limit: the held renewal plus MAX_REQUEST_UPDATES queued behind it
-		// is the (limit + 1)th outstanding, the one that must close the session.
-		let last = 0x40 + 2 * request_update::MAX_REQUEST_UPDATES;
-		let mut script = Vec::new();
-		for rid in (0x40..=last).step_by(2) {
-			script.extend(subscribe_update_token_rid(VERSION, rid).await);
-		}
-		let h = serve_with_auth(VERSION, auth, script);
-
-		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-			.unwrap();
-		group.finish().unwrap();
-		settle().await;
-
-		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		// Accept the initial token, then never answer a renewal, so the buffer only grows.
-		let acceptor = async move {
-			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-
-		let mut ended = false;
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if futures::poll!(serving.as_mut()).is_ready() {
-				ended = true;
-				break;
-			}
-			settle().await;
-		}
-		assert!(ended, "flooding past the advertised limit must end the request");
-		assert!(
-			h.log
-				.closes()
-				.iter()
-				.any(|close| close.0 == crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES.to_code()),
-			"the flood must close the session with TOO_MANY_REQUEST_UPDATES: {:?}",
-			h.log.closes()
-		);
-	}
-
 	/// Every REQUEST_UPDATE owes one answer, token or not (moq-transport section 10.9), and that
 	/// answer restores one MAX_REQUEST_UPDATES credit. A peer that only sends token-less priority
 	/// updates must keep its credit so it can still renew, so each gets a REQUEST_OK and the
@@ -19014,14 +19000,14 @@ mod serve_tests {
 		}
 	}
 
-	/// On drafts without the option the guard is a memory backstop, not a protocol limit: a flood
-	/// past it ends the one request through PUBLISH_DONE, never the session.
+	/// A flood past MAX_REQUEST_UPDATES ends the one request through PUBLISH_DONE, never the
+	/// session.
 	#[kio::test]
 	async fn an_older_draft_flood_past_the_guard_ends_the_request() {
 		const VERSION: Version = Version::Draft18;
 
 		let (auth, mut requests, _cred) = auth_covering_other();
-		let last = 0x40 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x40 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x40..=last).step_by(2) {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);
@@ -20601,57 +20587,6 @@ mod tests {
 		}
 	}
 
-	/// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count), so one on the OK
-	/// to a PUBLISH_NAMESPACE is the peer breaking the extension, negotiated or not.
-	#[kio::test]
-	async fn a_counted_publish_namespace_ok_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _local = origin.announce("local-cam", crate::origin::RouteInfo::new()).unwrap();
-		settle().await;
-
-		let ok = crate::lite::test_transport::Log::default();
-		let mut writer = crate::coding::Writer::new(
-			crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(ok.clone())),
-			VERSION,
-		);
-		writer.varint(ietf::RequestOk::ID).await.unwrap();
-		writer
-			.encode(&ietf::RequestOk {
-				largest: None,
-				active: Some(0),
-			})
-			.await
-			.unwrap();
-		let ok = ok.writes.lock().unwrap().clone();
-		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok]);
-		let log = session.log.clone();
-
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer {
-			active_count: true,
-			..Default::default()
-		});
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			VERSION,
-		);
-
-		let res = kio::clock::timeout(Duration::from_secs(5), publisher.run_publish_namespaces())
-			.await
-			.expect("the violation ends the loop");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		// Closed at the source, since the solicited path's request task only logs errors.
-		let code = crate::SessionError::ProtocolViolation.to_code();
-		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());
-	}
-
 	/// Drive both announce loops at once against a peer that declared `solicit`,
 	/// returning how many times the namespace hit the wire and how many bidi streams
 	/// were opened. One stream means the entry rode the subscription inline; two means
@@ -21231,84 +21166,6 @@ mod tests {
 		assert_eq!(occurrences(&log, &expected), 1, "REQUEST_UPDATE with an explicit 0");
 		assert_eq!(occurrences(&log, b"cam"), 1, "PUBLISH_NAMESPACE was not repeated");
 		assert_eq!(log.bi_opens(), 1, "the update rode the request's own stream");
-	}
-
-	/// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count), so one on the OK
-	/// to a REQUEST_UPDATE is the peer breaking the extension too.
-	#[kio::test]
-	async fn a_counted_update_ok_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let identity = crate::Identity::random();
-		let _cold = origin
-			.announce(
-				"cam",
-				crate::origin::RouteInfo::new()
-					.with_identity(identity.clone(), 0)
-					.with_cost(4),
-			)
-			.unwrap();
-		settle().await;
-
-		// The PUBLISH_NAMESPACE is answered cleanly; its update's OK carries a count.
-		let counted = crate::lite::test_transport::Log::default();
-		let mut writer = crate::coding::Writer::new(
-			crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(counted.clone())),
-			VERSION,
-		);
-		writer.varint(ietf::RequestOk::ID).await.unwrap();
-		writer
-			.encode(&ietf::RequestOk {
-				largest: None,
-				active: Some(0),
-			})
-			.await
-			.unwrap();
-		let counted = counted.writes.lock().unwrap().clone();
-		let ok = publish_namespace_ok(VERSION).await;
-		let session = crate::lite::test_transport::ScriptedSession::new(ok);
-		let log = session.log.clone();
-		let peer = session.clone();
-
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			clustered(Some(false)),
-			VERSION,
-		);
-
-		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
-		for _ in 0..100 {
-			assert!(futures::poll!(run.as_mut()).is_pending());
-			if occurrences(&log, b"cam") >= 1 {
-				break;
-			}
-			settle().await;
-		}
-		assert_eq!(occurrences(&log, b"cam"), 1, "the advertisement never went out");
-
-		// Queued behind the OK the idle request already read, so it answers the update:
-		// nothing wakes the reader until the update goes out.
-		peer.push(&counted);
-		// Repricing sends the REQUEST_UPDATE whose OK is counted.
-		let _warm = origin
-			.announce(
-				"cam",
-				crate::origin::RouteInfo::new().with_identity(identity, 0).with_cost(0),
-			)
-			.unwrap();
-
-		let res = kio::clock::timeout(Duration::from_secs(5), run)
-			.await
-			.expect("the violation ends the loop");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		// Closed at the source, since the solicited path's request task only logs errors.
-		let code = crate::SessionError::ProtocolViolation.to_code();
-		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());
 	}
 
 	/// A route from a different original publisher under the same identity (a replica)
@@ -22643,22 +22500,7 @@ fn misses_head(group: &group::Consumer, skip: u64) -> bool {
 /// The Object ID of the group's last object on egress: the relayed one, a moq-timestamp ID
 /// on a timed track, or the last ordinal.
 fn group_last_id(group: &group::Consumer) -> Option<u64> {
-	if group.wire().is_some() {
-		group.last_object()
-	} else if group.timescale().is_some() {
-		group.last_timed_id()
-	} else {
-		group.last_frame()
-	}
-}
-
-/// Whether [`group_last_id`] is the group's exact last Object ID on egress rather than the
-/// lower bound a timed copy without frame 0 answers.
-fn group_last_id_exact(group: &group::Consumer) -> bool {
-	if group.wire().is_some() || group.timescale().is_none() {
-		return true;
-	}
-	group.last_frame().is_none_or(|last| group.timed_id(last).is_some())
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// The moq-timestamp Object ID a track ending before frame `frame` of `group` ends at: one
@@ -23911,7 +23753,7 @@ mod compression_tests {
 					.unwrap();
 			}
 			let consumer = group.consume();
-			assert_eq!(group_last_id_exact(&consumer), !headless, "headless={headless}");
+			assert_eq!(consumer.last_object_edge().unwrap().estimated, headless);
 		}
 	}
 

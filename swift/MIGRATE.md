@@ -141,12 +141,14 @@ Declare groups you will not produce with `TrackRequests.skipGroups(start:end:)` 
 
 - `maxAgeUs: n` is `delay: Delay(min: nil, max: Double(n) / 1_000_000)`. `Delay.max` (`nil` for no subscriber limit) is how far a non-latest group may fall behind before it is skipped, and how far newer media may run past a missing group before a decoder gives it up. `Delay.min`, when stated, makes a range with no start a live join that far behind the live edge; `nil` reaches back as far as `max` allows.
 - `priority` moves to each range: `Subscription.Range(priority:)`, `Int8`, higher first. Before moq-lite-07 the publisher serves one priority per subscription, the highest any range asks.
-- `groupStart` and `groupEnd` are `ranges`. A `Subscription.Range(start:end:priority:order:)` spans the group containing `start` through the group containing `end`, each `Timestamp.unscaled(t)` in the track's timescale, with `end` inclusive. A `nil` start is placed by `delay`, a `nil` end follows the live edge, and `order` (`.ascending` / `.descending`, `nil` for newest first) picks which group goes first. Where `groupEnd` was `0`, pass `ranges: []`. A subscription reads only the groups its ranges cover.
+- `groupStart` and `groupEnd` are `ranges`. A `Subscription.Range(start:end:priority:order:)` spans the group containing `start` through the group containing `end`, each `Timestamp.unscaled(t)` in the track's timescale, with `end` inclusive. A `nil` start is placed by `delay`, a `nil` end follows the live edge, and `order` (`.ascending` / `.descending`, `nil` for newest first) picks which group goes first. Where `groupEnd` was `0`, pass `ranges: []`. A range with a start is a history floor whose groups never go stale, unlike a live join's `max`: to keep a live subscription's age budget above a floor, leave the range's start unset, so `delay` places it, keep any `end`, and skip groups below the floor in your read loop. A subscription reads only the groups its ranges cover.
 - `FetchGroupOptions.priority` is `Int8`.
 - `TrackConsumer.update(subscription:)` now `throws`.
 
 ```swift
-let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.Range(start: .unscaled(start), priority: 1)])
+// A live read keeping 0.5's half-second age budget: no start, so `delay` places it.
+let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.Range(priority: 1)])
+// Skip groups below a former `groupStart` in the read loop instead of starting there.
 ```
 
 ### Reading tracks
@@ -155,7 +157,7 @@ let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.R
 - `recvGroup()` and `groupsAsArrived` return groups already held in the subscription's group order, newest first by default, instead of arrival order. A reader that keeps up sees no change; ask `order: .ascending` on its range, or iterate the consumer, for oldest first.
 - `TrackConsumer.readFrame()` reads past a group that failed, a publisher's group abort included, instead of ending the track with its error.
 - `TrackProducer.abort(errorCode:)` is gone: call `close()`, or release the producer, to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.reject(errorCode:)` before accepting it.
-- A track handle closed or released without `finish()` ends its readers with `MoqError.Dropped` (protocol `Internal` across a session). `BroadcastProducer.close()` ends every track still open on it with `Unroutable` (`Internal` to a moq-transport reader), and their later calls throw `Closed`: finish each track, and the catalog, first for a clean end.
+- A track handle closed or released without `finish()` ends its readers with `MoqError.Dropped` (protocol `Internal` across a moq-lite session, `MoqError.Internal` across moq-transport). `BroadcastProducer.close()` ends every track still open on it with `Unroutable` (`Internal` to a moq-transport reader), and their later calls throw `Closed`: finish each track, and the catalog, first for a clean end.
 - A finished track stays listed, with its catalog rendition and demand, until its broadcast closes; publish a replacement under a new name.
 
 ### Datagrams are their own tracks

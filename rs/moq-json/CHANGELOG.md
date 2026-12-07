@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.22](https://github.com/moq-dev/moq/compare/moq-json-v0.5.21...moq-json-v0.5.22) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.21](https://github.com/moq-dev/moq/compare/moq-json-v0.5.20...moq-json-v0.5.21) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.20](https://github.com/moq-dev/moq/compare/moq-json-v0.5.19...moq-json-v0.5.20) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.19](https://github.com/moq-dev/moq/compare/moq-json-v0.5.18...moq-json-v0.5.19) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.18](https://github.com/moq-dev/moq/compare/moq-json-v0.5.17...moq-json-v0.5.18) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.17](https://github.com/moq-dev/moq/compare/moq-json-v0.5.16...moq-json-v0.5.17) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
+## [0.5.16](https://github.com/moq-dev/moq/compare/moq-json-v0.5.15...moq-json-v0.5.16) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.15](https://github.com/moq-dev/moq/compare/moq-json-v0.5.14...moq-json-v0.5.15) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.14](https://github.com/moq-dev/moq/compare/moq-json-v0.5.13...moq-json-v0.5.14) - 2026-10-22
+
+### Fixed
+
+- *(json)* bound compressed snapshot state from a peer (release backport) ([#6360](https://github.com/moq-dev/moq/pull/6360))
+
+## [0.5.13](https://github.com/moq-dev/moq/compare/moq-json-v0.5.12...moq-json-v0.5.13) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.12](https://github.com/moq-dev/moq/compare/moq-json-v0.5.11...moq-json-v0.5.12) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.11](https://github.com/moq-dev/moq/compare/moq-json-v0.5.10...moq-json-v0.5.11) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.10](https://github.com/moq-dev/moq/compare/moq-json-v0.5.9...moq-json-v0.5.10) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.5.9](https://github.com/moq-dev/moq/compare/moq-json-v0.5.8...moq-json-v0.5.9) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net
+
 ## [0.5.8](https://github.com/moq-dev/moq/compare/moq-json-v0.5.7...moq-json-v0.5.8) - 2026-10-05
 
 ### Other

@@ -92,4 +92,3 @@ Public API: none (docs only for item 6). Wire: none.
 ## Related
 
 - [History budget and drop cursor fixes](/quest/m3/history-budget-rereview-fixes.md) - the sibling quest for the same cursor's budget judging
-- [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - the structural fix for this class of Rust/JS drift

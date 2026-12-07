@@ -778,6 +778,7 @@ mod test {
 			"audio": {
 				"renditions": {
 					"audio": {
+						"lang": "es-419",
 						"codec": "opus",
 						"sampleRate": 48000,
 						"numberOfChannels": 2,
@@ -825,30 +826,14 @@ mod test {
 			},
 		);
 
-		let mut audio_renditions = BTreeMap::new();
-		audio_renditions.insert(
-			"audio".to_string(),
-			AudioConfig {
-				broadcast: None,
-				track: None,
-				label: None,
-				codec: Opus,
-				sample_rate: 48_000,
-				channel_count: 2,
-				layout: None,
-				bitrate: None,
-				enabled: true,
-				description: None,
-				container: Container::Legacy,
-				warmup: None,
-				jitter: Some(std::time::Duration::from_millis(40)),
-				delay: None,
-			},
-		);
+		let mut audio = AudioConfig::new(Opus, 48_000, 2);
+		audio.lang = Some("es-419".into());
+		audio.container = Container::Legacy;
+		audio.jitter = Some(std::time::Duration::from_millis(40));
 
 		let mut catalog = Catalog::<()>::default();
 		catalog.video.renditions = video_renditions;
-		catalog.audio.renditions = audio_renditions;
+		catalog.audio.insert("audio", audio).unwrap();
 
 		let decoded = Catalog::<()>::from_str(&encoded).expect("failed to decode");
 		assert_eq!(catalog, decoded, "decode mismatch");

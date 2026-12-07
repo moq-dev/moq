@@ -19,6 +19,7 @@ use std::{
 
 use crate::Error;
 
+use super::slots::Slots;
 use super::{RequestQueue, WeakCache, WeakEntry};
 
 #[path = "listing.rs"]
@@ -129,7 +130,7 @@ struct BroadcastState {
 
 	// The tracks cached since each [`Demand`] handle last looked, by handle, so a
 	// handle watches each track once rather than rescanning the table.
-	demands: slab::Slab<Vec<track::TrackWeak>>,
+	demands: Slots<Vec<track::TrackWeak>>,
 
 	// Datagram tracks, a namespace apart from stream tracks: published, requested, or
 	// served. Weak, so a closed entry is reclaimed like a track's.
@@ -181,7 +182,7 @@ impl BroadcastState {
 		if let Some(live) = self.tracks.insert(weak.key().clone(), weak.clone()) {
 			return Some(live);
 		}
-		for (_, cached) in &mut self.demands {
+		for cached in self.demands.values_mut() {
 			// A handle that stops polling must not pin every track it was handed. Headroom
 			// for as many tracks as survive defers the next scan until the inbox doubles,
 			// so a full inbox losing one track doesn't rescan it on every insert.
@@ -209,7 +210,7 @@ impl BroadcastState {
 			request.reject(err.clone());
 		}
 		self.datagram_source = None;
-		for track in self.tracks.iter() {
+		for track in self.tracks.values() {
 			track.reject(err.clone());
 		}
 	}
@@ -219,7 +220,7 @@ impl BroadcastState {
 	fn close_listing(&mut self) {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.key().meta && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
@@ -1509,7 +1510,7 @@ pub struct Demand {
 	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
-	inbox: usize,
+	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
 	// so a reader coming or going re-polls only its own track.
 	watchers: kio::Tasks<Watcher>,
@@ -1530,7 +1531,7 @@ impl Demand {
 			let mut state = state.lock();
 			let open = state
 				.tracks
-				.iter()
+				.values()
 				.filter(|track| !track.is_closed())
 				.cloned()
 				.collect();
@@ -1552,7 +1553,7 @@ impl Demand {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.iter().any(|track| track.is_wanted())
+		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1660,7 +1661,7 @@ impl Consumer {
 		self.state
 			.read()
 			.tracks
-			.iter()
+			.values()
 			.filter(|track| !track.is_closed())
 			.count()
 	}
