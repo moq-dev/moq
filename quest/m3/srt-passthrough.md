@@ -17,7 +17,3 @@ Implementation guidance:
 - Verify loopback `import srt --passthrough -> relay -> export srt --passthrough` byte-for-byte identity, discontinuity re-anchoring, empty stream-ID admission on both `import srt --listen` and `export srt --listen`, mid-send disconnect teardown, and a connected-but-stalled peer not blocking the task.
 
 Public API: additive passthrough mode on `moq-srt` ingest/egress config and `--passthrough` on `moq import srt` / `moq export srt`. Wire: none.
-
-## Required
-
-- [Harden TS passthrough memory, stall shedding, warm stitch, and follower priming](/quest/m3/ts-passthrough-hardening.md) - adds `Release::discontinuity()` and hardens `Passthrough`/`Release`
