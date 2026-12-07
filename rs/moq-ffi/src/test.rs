@@ -465,21 +465,6 @@ fn origin_config_set_cache_capacity() {
 	);
 }
 
-#[test]
-fn origin_config_set_standby() {
-	assert!(
-		!MoqOriginProducer::new(MoqOriginConfig::default())
-			.inner()
-			.config()
-			.standby
-	);
-	let origin = MoqOriginProducer::new(MoqOriginConfig {
-		standby: true,
-		..Default::default()
-	});
-	assert!(origin.inner().config().standby);
-}
-
 #[tokio::test]
 async fn route_options_reach_the_announced_route() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());

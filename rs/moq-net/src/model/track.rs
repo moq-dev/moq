@@ -683,14 +683,6 @@ impl Fed {
 	fn is_none(&self) -> bool {
 		matches!(self, Self::Groups(groups) if groups.is_empty())
 	}
-
-	/// Whether a subscription feeds group `key` to the copy.
-	fn covers(&self, key: u64) -> bool {
-		match self {
-			Self::All => true,
-			Self::Groups(groups) => groups.contains(&key),
-		}
-	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
@@ -1675,26 +1667,6 @@ impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
 	pub(super) fn cached_handle(&self, key: u64) -> Option<group::Handle> {
 		self.lookup.get(&key).map(|slot| slot.serving().clone())
-	}
-
-	/// See [`Consumer::owed_from`].
-	fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
-		if self.dropped.contains(&key) {
-			return None;
-		}
-		match self.cached_handle(key) {
-			Some(group) if group.is_aborted() || group.is_finished() => None,
-			// Still arriving, even below the start: an older subscription's group a reader drains.
-			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
-			// Below the start, or past what its subscription feeds, only a fetch still waiting
-			// on it is owed.
-			None if self.start.key().is_some_and(|start| key < start) || !self.fed.covers(key) => {
-				self.fills.read().awaits(key).then_some(from)
-			}
-			// Arrived and since let go, or a gap the live feed gave up on.
-			None if self.arrivals.covers(key..key.saturating_add(1)) => None,
-			None => Some(from),
-		}
 	}
 
 	/// The head lent for group `key`, taken; see [`Consumer::lend_head`].
@@ -8688,23 +8660,6 @@ impl TrackWeak {
 		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
 	}
 
-	/// The widest staleness budget the readers' subscriptions ask (see
-	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
-	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
-	pub(super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
-		let state = self.state.read();
-		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
-		drop(state);
-		let mut subs = subs.lock();
-		subs.watch(waiter);
-		// A history range or an unlimited live one asks no limit, which the bound would mistake
-		// for one as wide as the cache.
-		(subs.len() != 0).then(|| match subs.max_delay() {
-			Duration::MAX => Duration::MAX,
-			widest => clamp_max_delay(widest, bound),
-		})
-	}
-
 	/// The readers' aggregate demand and contribution count, or `None` without one.
 	pub(super) fn subscription(&self) -> Option<(Subscription, usize)> {
 		let state = self.state.read();
@@ -9154,36 +9109,6 @@ impl Consumer {
 	/// An already declared end, without resolving a pending subscription or registering a wake.
 	pub(super) fn declared_end(&self) -> Option<Position> {
 		self.with_state(|state| state?.read().declared())
-	}
-
-	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
-	/// `None` once it owes nothing of the group from there: it gave the group up (skipped,
-	/// dropped, superseded, or cut), holds it whole, started past it or is fed no subscription
-	/// covering it with no fetch waiting on it, or let go of it after it arrived. A copy whose
-	/// track ended still owes the rest of a group it holds part of, or fetches. A front's
-	/// logical track answers for its serving copy. What a standby compares another route's
-	/// reports with.
-	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.owed_from(key, from);
-		}
-		self.with_state(|state| state?.read().owed_from(key, from))
-	}
-
-	/// The newest group this copy holds and how many of its frames it committed, or `None`
-	/// while that group has none: whether it moved, for a standby telling a quiet track from a
-	/// stalled one. A group opened without a frame is no progress, so a route delivering only
-	/// group headers stays stalled.
-	pub(super) fn progress(&self) -> Option<(u64, usize)> {
-		if let Some(serving) = self.serving() {
-			return serving.progress();
-		}
-		self.with_state(|state| {
-			let state = state?.read();
-			let key = state.latest_group?;
-			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
-			(committed != 0).then_some((key, committed))
-		})
 	}
 
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {

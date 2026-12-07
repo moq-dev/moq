@@ -19,8 +19,6 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
-pub(crate) use front::StandbyBench;
 
 mod bytes;
 mod clock;
@@ -42,8 +40,6 @@ mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
-// What a front's standby compares: the frames another route reported that a track's copy lacks.
-mod standby;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
