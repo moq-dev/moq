@@ -9,6 +9,8 @@
 //!   per-guest return feed, swept over the source count and how many sources
 //!   each minus removes. It should grow with the source count rather than its
 //!   square, and with the removed count only once a minus removes most sources.
+//! - `bus_taps`: a program of 64 sources, swept over how many of them a tap
+//!   reads. `0` costs what `bus_sources` does; each tap adds one source's copy.
 //!
 //! Run with `cargo bench -p moq-audio --bench bus`.
 
@@ -122,5 +124,25 @@ fn bench_minus(c: &mut Criterion) {
 	group.finish();
 }
 
-criterion_group!(benches, bench_sources, bench_mixes, bench_minus);
+fn bench_taps(c: &mut Criterion) {
+	let mut group = c.benchmark_group("bus_taps");
+	group.throughput(Throughput::Elements(BLOCK as u64));
+
+	for tapped in [0usize, 1, 16, 64] {
+		let (bus, mut driver, mut sources, block) = sources(64, 48_000);
+		let program = bus.mix();
+		for (_, strip) in &sources {
+			program.route(strip);
+		}
+		let taps: Vec<_> = sources[..tapped].iter().map(|(_, strip)| bus.tap(strip)).collect();
+
+		group.bench_function(BenchmarkId::new("tapped", tapped), |b| {
+			b.iter(|| run(&mut driver, &mut sources, &block));
+		});
+		drop(taps);
+	}
+	group.finish();
+}
+
+criterion_group!(benches, bench_sources, bench_mixes, bench_minus, bench_taps);
 criterion_main!(benches);
