@@ -414,6 +414,30 @@ async fn restarts_ready_the_same_outputs() {
 	}
 }
 
+/// A reduced-block E-AC-3 packet is refused alone: the decoder takes the next packet as if
+/// it never came, so `moq play` and OBS drop one packet instead of ending playback.
+#[tokio::test(start_paused = true)]
+async fn reduced_block_eac3_is_a_packet_error() {
+	let vector = VECTORS.iter().find(|vector| vector.name == "eac3-surround").unwrap();
+	let (_source, broadcast, name, config) = import(vector);
+	let packets = packets(&broadcast, &name, &config).await;
+	// numblkscod 0 (one block) in byte 4 of the first syncframe, which has bsid 16.
+	let mut reduced = packets[0].to_vec();
+	assert_eq!(reduced[5] >> 3, 16, "the fixture starts with an E-AC-3 syncframe");
+	reduced[4] &= !0b0011_0000;
+	for candidate in compiled().filter(|candidate| vector.bounds.iter().any(|(name, _)| *name == candidate.name)) {
+		let mut decoder = (candidate.open)(&config).unwrap();
+		assert!(
+			matches!(decoder.decode(&reduced), Err(Error::Decode(_))),
+			"{}",
+			candidate.name
+		);
+		assert!(decoder.receive().unwrap().is_none(), "{}", candidate.name);
+		decoder.decode(&packets[0]).unwrap();
+		assert!(decoder.receive().unwrap().is_some(), "{}", candidate.name);
+	}
+}
+
 /// Independent references pin frequency, level, speaker order, packet history, and pre-skip.
 #[tokio::test(start_paused = true)]
 async fn every_backend_matches_independent_reference() {

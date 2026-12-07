@@ -338,7 +338,7 @@ impl Backend for AudioToolbox {
 		if self.eac3 {
 			let blocks = eac3_blocks(payload)?;
 			if blocks != 6 {
-				return Err(Error::Unsupported(format!(
+				return Err(Error::Decode(format!(
 					"audiotoolbox decodes E-AC-3 with 6 audio blocks per syncframe (got {blocks})"
 				)));
 			}
@@ -408,9 +408,13 @@ fn latency(format: AudioFormatID) -> usize {
 /// the 288 frames the converter withholds after a start, so the first ones ready
 /// nothing and the silence `pull` puts back would no longer line up with them.
 fn eac3_blocks(packet: &[u8]) -> Result<u8, Error> {
-	// syncword (16 bits), strmtyp/substreamid/frmsiz (16), then fscod (2) and numblkscod (2).
+	// Both syntaxes put bsid in the top five bits of byte 5. An E-AC-3 stream may start
+	// with an AC-3 core frame (bsid 10 or less), whose byte 4 is fscod and frmsizecod
+	// and which always carries six blocks. Otherwise byte 4 is fscod and numblkscod,
+	// after the syncword (16 bits) and strmtyp/substreamid/frmsiz (16).
 	match packet {
-		[0x0b, 0x77, _, _, info, ..] => Ok(match info >> 6 {
+		[0x0b, 0x77, _, _, _, bsi, ..] if bsi >> 3 <= 10 => Ok(6),
+		[0x0b, 0x77, _, _, info, _, ..] => Ok(match info >> 6 {
 			// fscod 3 is a reduced sample rate, whose frames always carry six blocks.
 			3 => 6,
 			_ => [1, 2, 3, 6][usize::from((info >> 4) & 0b11)],
@@ -935,6 +939,28 @@ mod tests {
 			objc2_core_audio_types::kAudioChannelLabel_LeftCenter,
 		];
 		assert!(matches!(layout(&labels), Err(Error::Unsupported(_))));
+	}
+
+	#[test]
+	fn eac3_blocks_reads_numblkscod() {
+		// bsid 16 in byte 5; byte 4 is fscod (top 2 bits) then numblkscod (next 2).
+		assert_eq!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0, 16 << 3]).unwrap(), 1);
+		assert_eq!(eac3_blocks(&[0x0b, 0x77, 0, 0, 2 << 4, 16 << 3]).unwrap(), 3);
+		assert_eq!(eac3_blocks(&[0x0b, 0x77, 0, 0, 3 << 4, 16 << 3]).unwrap(), 6);
+		// A reduced sample rate always carries six.
+		assert_eq!(eac3_blocks(&[0x0b, 0x77, 0, 0, 3 << 6, 16 << 3]).unwrap(), 6);
+	}
+
+	#[test]
+	fn eac3_blocks_reads_an_ac3_core_as_six() {
+		// AC-3 (bsid 8): byte 4 is fscod 0 and frmsizecod 12, whose bits would read as one block.
+		assert_eq!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0x0c, 8 << 3]).unwrap(), 6);
+	}
+
+	#[test]
+	fn eac3_blocks_refuses_a_packet_without_bsi() {
+		assert!(matches!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0]), Err(Error::Decode(_))));
+		assert!(matches!(eac3_blocks(&[0, 0, 0, 0, 0, 0]), Err(Error::Decode(_))));
 	}
 
 	#[test]
