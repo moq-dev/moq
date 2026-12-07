@@ -676,8 +676,11 @@ impl Driver {
 		} = &mut *mixer;
 
 		for (key, source) in sources.iter_mut() {
-			let tapped = taps.iter().any(|tap| tap.strip == *key);
-			source.advance(*position, samples, channels, stereo, sample_rate, scratch, tapped);
+			source.read(*position, samples, channels, stereo, scratch);
+			if taps.iter().any(|tap| tap.strip == *key) {
+				source.tap(samples);
+			}
+			source.advance(samples, channels, stereo, sample_rate);
 		}
 
 		for tap in taps.iter_mut() {
@@ -757,21 +760,8 @@ impl Source {
 		self.channels.is_empty() && self.lanes.iter().all(|lane| lane.delay.is_empty())
 	}
 
-	/// Compute this source's share of the next `samples`, interleaved.
-	///
-	/// Only a `stereo` bus pans; any other holds every strip on it at center.
-	/// While `tapped`, also keep the channels' sum before any of that in `input`.
-	#[allow(clippy::too_many_arguments)]
-	fn advance(
-		&mut self,
-		position: u64,
-		samples: usize,
-		channels: usize,
-		stereo: bool,
-		sample_rate: u64,
-		scratch: &mut Vec<f32>,
-		tapped: bool,
-	) {
+	/// Read the next `samples` of every channel, interleaved, into its lane.
+	fn read(&mut self, position: u64, samples: usize, channels: usize, stereo: bool, scratch: &mut Vec<f32>) {
 		for lane in &mut self.lanes {
 			lane.fed = false;
 		}
@@ -790,17 +780,24 @@ impl Source {
 				lane.fed = true;
 			}
 		}
+	}
 
-		if tapped {
-			self.input.clear();
-			self.input.resize(samples, 0.0);
-			for lane in self.lanes.iter().filter(|lane| lane.fed) {
-				for (out, sample) in self.input.iter_mut().zip(&lane.block) {
-					*out += *sample;
-				}
+	/// Sum what [`read`](Self::read) just put in the lanes into `input`, for a [`Tap`].
+	fn tap(&mut self, samples: usize) {
+		self.input.clear();
+		self.input.resize(samples, 0.0);
+		for lane in self.lanes.iter().filter(|lane| lane.fed) {
+			for (out, sample) in self.input.iter_mut().zip(&lane.block) {
+				*out += *sample;
 			}
 		}
+	}
 
+	/// Turn what [`read`](Self::read) just put in the lanes into this source's
+	/// share of the block, interleaved.
+	///
+	/// Only a `stereo` bus pans; any other holds every strip on it at center.
+	fn advance(&mut self, samples: usize, channels: usize, stereo: bool, sample_rate: u64) {
 		// Delay, then pan, so a pan change applies from this block on.
 		let delay = self.strip.delay();
 		let held = (u128::from(sample_rate) * delay.as_nanos() / 1_000_000_000) as usize * channels;
@@ -2400,7 +2397,12 @@ mod tests {
 	/// Advance `frames` in blocks of `sizes`, returning the left and right of
 	/// every frame each of `readers` got, indexed from the driver's position at
 	/// the call.
-	fn read_all(driver: &mut Driver, readers: &mut [&mut Reader], sizes: &[usize], frames: usize) -> Vec<Vec<[f32; 2]>> {
+	fn read_all(
+		driver: &mut Driver,
+		readers: &mut [&mut Reader],
+		sizes: &[usize],
+		frames: usize,
+	) -> Vec<Vec<[f32; 2]>> {
 		let start = driver.position();
 		let mut got = vec![Vec::with_capacity(frames); readers.len()];
 		for size in sizes.iter().cycle() {
@@ -2454,7 +2456,12 @@ mod tests {
 			channel.write(at, &constant(1.0, 1, 2)).unwrap();
 
 			let start = driver.position();
-			let got = read_all(&mut driver, &mut [&mut tapped, &mut mixed], &sizes, 4_321 + delay + 1_000);
+			let got = read_all(
+				&mut driver,
+				&mut [&mut tapped, &mut mixed],
+				&sizes,
+				4_321 + delay + 1_000,
+			);
 			let at = (at - start) as usize;
 			assert_eq!(sounding(&got[0]), vec![(at, [1.0, 1.0])], "delay {delay}");
 			// The mix carries it a delay later, its far side turned down.
@@ -2482,7 +2489,10 @@ mod tests {
 		read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], BLOCK);
 		channel.write(BLOCK as u64 + 100, &constant(0.25, 10, 2)).unwrap();
 		let got = read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], BLOCK);
-		assert_eq!(sounding(&got[0]), (100..110).map(|at| (at, [0.25, 0.25])).collect::<Vec<_>>());
+		assert_eq!(
+			sounding(&got[0]),
+			(100..110).map(|at| (at, [0.25, 0.25])).collect::<Vec<_>>()
+		);
 		assert!(sounding(&got[1]).is_empty());
 		assert_eq!(strip.level(), Level::default(), "the strip meters after its mute");
 	}
@@ -2500,7 +2510,10 @@ mod tests {
 		let got = read_all(&mut driver, &mut [&mut tapped], &[BLOCK], BLOCK);
 		assert!(sounding(&got[0]).is_empty());
 
-		let open = |strip: &Strip| bus.positioned(input(48_000, Layout::Stereo), strip.clone(), Duration::ZERO).unwrap();
+		let open = |strip: &Strip| {
+			bus.positioned(input(48_000, Layout::Stereo), strip.clone(), Duration::ZERO)
+				.unwrap()
+		};
 		let (mut first, mut second) = (open(&strip), open(&strip));
 		let next = driver.position();
 		first.write(next + 10, &constant(0.25, 1, 2)).unwrap();
