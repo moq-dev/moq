@@ -1039,7 +1039,8 @@ impl Timing {
 
 	/// The receiver's buffers (H.222.0 2.14.3.1, 2.17.2): EB is the HRD's CPB, else the
 	/// level's; the transport buffer drains at Rx, scaled from the HRD's BitRate or else the
-	/// level's; and MB passes payload on into EB at the level's Rbx whatever the HRD declares.
+	/// level's; and MB passes payload on into EB at the level's Rbx, or the HRD's BitRate where
+	/// it declares more, so MB never drains slower than the CPB the source was coded for fills.
 	/// EB reaches the HRD's buffer delay ahead, else what the level's CPB holds at its top rate.
 	fn buffer(&self) -> Option<Buffer> {
 		let level = self.level?;
@@ -1049,7 +1050,7 @@ impl Timing {
 		};
 		Some(Buffer {
 			rate: bit_rate.saturating_mul(level.factor) / 1_000,
-			leak: Some(level.leak),
+			leak: Some(self.hrd.map_or(level.leak, |hrd| level.leak.max(hrd.bit_rate))),
 			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
 			transport: 512,
 			reach: self.buffer_delay().unwrap_or_else(|| fill(level.cpb, level.leak)),
@@ -5133,10 +5134,10 @@ fn stream_edge(source: ExportSource, kind: &Kind, replay: bool) -> ExportSource 
 /// A video level's T-STD limits (H.222.0 2.14.3.1, 2.17.2), in bits per second and bits.
 #[derive(Clone, Copy, Debug)]
 struct Level {
-	/// The leak from MB into EB, Rbx: CpbBrNalFactor * MaxBR.
+	/// The leak from MB into EB, Rbx: the profile's CpbBrNalFactor * MaxBR.
 	leak: u64,
-	/// BitRate without an HRD, which `factor` scales to Rx: 1200 * MaxBR for H.264, the
-	/// least cpbBrNalFactor of any profile, and CpbBrVclFactor * MaxBR for H.265.
+	/// BitRate without an HRD, which `factor` scales to Rx: the profile's cpbBrNalFactor *
+	/// MaxBR for H.264 and CpbBrVclFactor * MaxBR for H.265.
 	bit_rate: u64,
 	/// EB without an HRD: CpbBrNalFactor * MaxCPB.
 	cpb: u64,
@@ -5145,8 +5146,10 @@ struct Level {
 	factor: u64,
 }
 
-/// A video rendition's level limits from its catalog codec (H.264 Table A-1, H.265 Table
-/// A.8). A level the tables don't list takes the lowest, which only sends its units earlier.
+/// A video rendition's level limits from its catalog codec (H.264 Tables A-1 and A-2, H.265
+/// Tables A.8 and A.9), scaled by its profile's factors. A level the tables don't list takes
+/// the lowest, and a profile they don't list the least factor, which only send its units
+/// earlier.
 fn video_level(config: &VideoConfig, name: &str) -> Level {
 	let level = match &config.codec {
 		VideoCodec::H264(h264) => {
@@ -5172,10 +5175,17 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				62 => Some((800_000, 800_000)),
 				_ => None,
 			};
+			// cpbBrNalFactor (H.264 Table A-2; Multiview and Stereo High as High, H.10.2).
+			let nal = match h264.profile {
+				100 | 118 | 128 => 1_500,
+				110 => 3_600,
+				122 | 244 | 44 => 4_800,
+				_ => 1_200,
+			};
 			limits.map(|(max_br, max_cpb)| Level {
-				leak: 1_200 * max_br,
-				bit_rate: 1_200 * max_br,
-				cpb: 1_200 * max_cpb,
+				leak: nal * max_br,
+				bit_rate: nal * max_br,
+				cpb: nal * max_cpb,
 				factor: 1_200,
 			})
 		}
@@ -5202,10 +5212,11 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				(186, hang::catalog::Tier::High) => Some((800_000, 800_000)),
 				_ => None,
 			};
+			let (vcl, nal) = h265_cpb_factors(h265);
 			limits.map(|(max_br, max_cpb)| Level {
-				leak: 1_100 * max_br,
-				bit_rate: 1_000 * max_br,
-				cpb: 1_100 * max_cpb,
+				leak: nal * max_br,
+				bit_rate: vcl * max_br,
+				cpb: nal * max_cpb,
 				factor: 1_100,
 			})
 		}
@@ -5220,6 +5231,41 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 			factor: 1_200,
 		}
 	})
+}
+
+/// An H.265 profile's (CpbVclFactor, CpbNalFactor) (H.265 Table A.9). The range extensions
+/// profiles take theirs from the format their general constraint flags cap them at (A.3.5):
+/// chroma from `general_max_422chroma` and `general_max_monochrome`, depth from
+/// `general_max_8bit`, `_10bit` and `_12bit`. Main, Main 10, Main Still Picture and any other
+/// profile take Main's.
+fn h265_cpb_factors(h265: &hang::catalog::H265) -> (u64, u64) {
+	if h265.profile_idc != 4 {
+		return (1_000, 1_100);
+	}
+	let [flags, more, ..] = h265.constraint_flags;
+	let depth = match () {
+		_ if flags & 0x02 != 0 => 8,
+		_ if flags & 0x04 != 0 => 10,
+		_ if flags & 0x08 != 0 => 12,
+		_ => 16,
+	};
+	let monochrome = more & 0x40 != 0;
+	let chroma_420 = more & 0x80 != 0;
+	let chroma_422 = flags & 0x01 != 0;
+	match (monochrome, chroma_420, chroma_422, depth) {
+		(true, _, _, 8) => (667, 733),
+		(true, _, _, 10) => (833, 917),
+		(true, _, _, 12) => (1_000, 1_100),
+		(true, _, _, _) => (1_333, 1_467),
+		(false, true, _, 8 | 10) => (1_000, 1_100),
+		(false, true, _, _) => (1_500, 1_650),
+		(false, false, true, 8 | 10) => (1_667, 1_833),
+		(false, false, true, _) => (2_000, 2_200),
+		(false, false, false, 8) => (2_000, 2_200),
+		(false, false, false, 10) => (2_500, 2_750),
+		(false, false, false, 12) => (3_000, 3_300),
+		(false, false, false, _) => (4_000, 4_400),
+	}
 }
 
 /// How long `bits` take to arrive at `rate` bits per second: how far ahead of its decode
@@ -6315,6 +6361,105 @@ mod tests {
 				);
 			}
 			assert!(peaks > 10, "b={b}: fixture must have peaks to join at, got {peaks}");
+		}
+	}
+
+	/// Each H.264 profile scales its level's MaxBR and MaxCPB by its cpbBrNalFactor (Table A-2):
+	/// level 4 is 20 Mb/s and 25 Mb of CPB at Baseline's and Main's 1200.
+	#[test]
+	fn h264_t_std_limits_scale_by_profile() {
+		for (profile, nal) in [
+			(66, 1_200),
+			(77, 1_200),
+			(100, 1_500),
+			(110, 3_600),
+			(122, 4_800),
+			(244, 4_800),
+			(44, 4_800),
+		] {
+			let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+				profile,
+				constraints: 0,
+				level: 40,
+				in_band: true,
+			});
+			let level = super::video_level(&config, "video");
+			assert_eq!(
+				(level.leak, level.bit_rate, level.cpb, level.factor),
+				(nal * 20_000, nal * 20_000, nal * 25_000, 1_200),
+				"profile {profile}"
+			);
+		}
+	}
+
+	/// Each H.265 profile scales its level's MaxBR and MaxCPB by its CpbVclFactor and
+	/// CpbNalFactor (Table A.9), range extensions profiles by the format their general
+	/// constraint flags cap them at: level 4.1 Main tier is 20 Mb/s and 20 Mb of CPB at Main's.
+	#[test]
+	fn h265_t_std_limits_scale_by_profile() {
+		// (profile_idc, first two general constraint flag bytes as Table A.2 sets them for the
+		// profile, CpbVclFactor, CpbNalFactor).
+		let cases = [
+			(1, [0x90, 0x00], 1_000, 1_100),
+			(2, [0x90, 0x00], 1_000, 1_100),
+			// Main 12: 4:2:0 at 12 bits.
+			(4, [0x99, 0x80], 1_500, 1_650),
+			// Main 4:2:2 10 and 12.
+			(4, [0x9d, 0x00], 1_667, 1_833),
+			(4, [0x99, 0x00], 2_000, 2_200),
+			// Main 4:4:4, 4:4:4 10, 4:4:4 12 and 4:4:4 16 Intra.
+			(4, [0x9e, 0x00], 2_000, 2_200),
+			(4, [0x9c, 0x00], 2_500, 2_750),
+			(4, [0x98, 0x00], 3_000, 3_300),
+			(4, [0x90, 0x20], 4_000, 4_400),
+			// Monochrome, 10, 12 and 16.
+			(4, [0x9f, 0xc0], 667, 733),
+			(4, [0x9d, 0xc0], 833, 917),
+			(4, [0x99, 0xc0], 1_000, 1_100),
+			(4, [0x91, 0xc0], 1_333, 1_467),
+		];
+		for (profile_idc, [first, second], vcl, nal) in cases {
+			let config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
+				in_band: false,
+				profile_space: 0,
+				profile_idc,
+				profile_compatibility_flags: [0; 4],
+				tier: hang::catalog::Tier::Main,
+				level_idc: 123,
+				constraint_flags: [first, second, 0, 0, 0, 0],
+			});
+			let level = super::video_level(&config, "video");
+			assert_eq!(
+				(level.leak, level.bit_rate, level.cpb),
+				(nal * 20_000, vcl * 20_000, nal * 20_000),
+				"profile {profile_idc} flags {first:#04x} {second:#04x}"
+			);
+		}
+	}
+
+	/// MB passes payload into EB at least as fast as the SPS's HRD declares the CPB fills, even
+	/// past the level's Rbx; below it, Rbx stands.
+	#[test]
+	fn the_hrd_bit_rate_raises_the_mb_leak() {
+		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			profile: 77,
+			constraints: 0,
+			level: 30,
+			in_band: true,
+		});
+		let rbx = 1_200 * 10_000;
+		for (bit_rate, leak) in [(rbx / 2, rbx), (2 * rbx, 2 * rbx)] {
+			let timing = super::Timing {
+				level: Some(super::video_level(&config, "video")),
+				hrd: Some(crate::codec::video::Hrd {
+					bit_rate,
+					cpb_size: 1_000_000,
+				}),
+				..Default::default()
+			};
+			let buffer = timing.buffer().unwrap();
+			assert_eq!(buffer.leak, Some(leak), "HRD at {bit_rate} b/s");
+			assert_eq!(buffer.rate, bit_rate * 12 / 10);
 		}
 	}
 
