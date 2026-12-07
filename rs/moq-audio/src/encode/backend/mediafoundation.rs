@@ -61,8 +61,6 @@ pub(super) struct MediaFoundation {
 	submitted: i64,
 	/// Frames submitted whose packet the MFT still holds.
 	owed: usize,
-	/// Bytes of a packet the MFT has not finished handing back.
-	partial: Vec<u8>,
 	ready: VecDeque<Encoded>,
 	/// Why a failed reset left the MFT unusable, which ends the encoder at its next use.
 	broken: Option<String>,
@@ -175,7 +173,6 @@ impl MediaFoundation {
 			output_size,
 			submitted: 0,
 			owed: 0,
-			partial: Vec::new(),
 			ready: VecDeque::new(),
 			broken: None,
 			runtime,
@@ -183,8 +180,12 @@ impl MediaFoundation {
 	}
 
 	/// `frames` codec frames past the last reset, in Media Foundation's units.
+	///
+	/// Widened, since the product passes `i64` after months of audio while the
+	/// timestamp itself has millennia left.
 	fn time(&self, frames: i64) -> i64 {
-		frames * AAC_FRAME_SIZE as i64 * HNS_PER_SEC / i64::from(self.sample_rate)
+		let time = i128::from(frames) * AAC_FRAME_SIZE as i128 * i128::from(HNS_PER_SEC) / i128::from(self.sample_rate);
+		time as i64
 	}
 
 	fn sample(&self, pcm: &[f32]) -> Result<IMFSample, Error> {
@@ -220,7 +221,9 @@ impl MediaFoundation {
 		Ok(progressed)
 	}
 
-	/// One `ProcessOutput`: `false` once the MFT wants more input.
+	/// One `ProcessOutput`: `false` once the MFT wants more input or hands back
+	/// nothing. Each sample it returns is one packet; `INCOMPLETE` only says more
+	/// are waiting, which the caller's loop collects.
 	fn process_output(&mut self) -> Result<bool, Error> {
 		let mfplat = self.runtime.mfplat;
 		let buffer = mfplat
@@ -248,12 +251,16 @@ impl MediaFoundation {
 			Err(err) => return Err(mf("ProcessOutput", err)),
 		}
 
-		if let Some(sample) = sample {
-			let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|err| mf("output buffer", err))?;
-			self.partial.extend_from_slice(Locked::new(&buffer)?.data());
-		}
-		if data[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32 != 0 || self.partial.is_empty() {
-			return Ok(true);
+		let more = data[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32 != 0;
+		let packet = match sample {
+			Some(sample) => {
+				let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(|err| mf("output buffer", err))?;
+				Bytes::copy_from_slice(Locked::new(&buffer)?.data())
+			}
+			None => Bytes::new(),
+		};
+		if packet.is_empty() {
+			return Ok(more);
 		}
 		// Each frame codes to exactly one packet, which the producer stamps by order.
 		let Some(owed) = self.owed.checked_sub(1) else {
@@ -262,8 +269,7 @@ impl MediaFoundation {
 			));
 		};
 		self.owed = owed;
-		self.ready
-			.push_back(Encoded::new(Bytes::from(std::mem::take(&mut self.partial))));
+		self.ready.push_back(Encoded::new(packet));
 		Ok(true)
 	}
 
@@ -332,7 +338,6 @@ impl Backend for MediaFoundation {
 	fn reset(&mut self) {
 		self.submitted = 0;
 		self.owed = 0;
-		self.partial.clear();
 		self.ready.clear();
 		if let Err(err) = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) } {
 			self.broken = Some(format!("Media Foundation flush: {err}"));

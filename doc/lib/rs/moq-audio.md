@@ -53,8 +53,8 @@ mean fewer streams per relay but coarser loss. An encode of `Kind::Voice`, as
 `moq import capture` makes of a microphone, sends nothing while its talker is
 silent: libopus decides when speech stops, the track declares the end as a
 push-to-talk mute does, and players fill the pause with comfort noise. AAC encodes only
-through a platform encoder, so a host without one (anywhere but Windows, for now) refuses an
-AAC encode request.
+through a platform encoder, so a host without one (anywhere but Windows for now, and Windows N
+without the Media Feature Pack) refuses an AAC encode request.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
 feature the codec lacks) and reads on, so one bad packet costs only its own media:
