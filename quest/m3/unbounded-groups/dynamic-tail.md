@@ -57,5 +57,5 @@ Public API: none. Wire: none.
 - [Unbounded groups](/quest/m3/unbounded-groups/README.md) - parent epic owning live tails, fastest-reader pacing, and flights
 - [Group flights in @moq/net](/quest/m3/unbounded-groups/js-flights.md) - brings flight boarding, handover, and warm-start middle fills to JS
 - [Idle expiry evicts instead of failing Old](/quest/m3/idle-expiry-evicted.md) - makes idle cache reclamation reflyable rather than terminal `Old`
-- [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - headroom governor, consumer pins, and origin history floors that sit beside Tier 0
+- [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - consumer pins and origin history floors that sit beside Tier 0
 - [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy building on these tiers
