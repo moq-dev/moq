@@ -58,7 +58,8 @@ const SYNC_WINDOW: usize = 204 * (SYNC_RUN - 1) + 1;
 /// group starts. A group starts at:
 ///
 /// - a packet with `random_access_indicator` on the video PID, or on the clock PID when the
-///   program has no video;
+///   program has no video (a temporal video subset, stream type 0x25 or 0x34, shares its base
+///   layer's random access points and counts as no video stream, here or below);
 /// - a PCR that breaks the count (see Timestamps): one with `discontinuity_indicator`, or a
 ///   step not taken as elapsed time, since no group may hold a PCR discontinuity;
 /// - the first PCR at least one second after the group's start, for a source that never marks
