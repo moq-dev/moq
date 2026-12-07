@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `track::Producer::abort_handle`, a `track::AbortHandle` that aborts the track, unlisting it first, without keeping it open, for an owner that hands the producer out and ends the track on its own shutdown.
 - `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
 - `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
-- `Reconnect::handover` hands the live session over to a successor dialed at once, such as to present renewed tokens, while the old one serves as the predecessor. Calls during a dial or while a predecessor drains are held, and a session younger than `Backoff::healthy` hands over after the backoff's delay.
+- `Reconnect::handover` hands the live session over to a successor, such as to present renewed tokens, while the old one serves as the predecessor. Calls during a dial, while a predecessor drains, or before a pending peer GOAWAY is acted on are held, and a session younger than `Backoff::healthy` leaves at once but dials its successor after the backoff's delay.
 - `Session::poll_synced` (and `synced`) is ready once the session holds its peer's initial announcements of every prefix it asked about.
 
 ### Changed

@@ -400,9 +400,15 @@ export class Connection implements Session {
 			}
 			// Publisher handles incoming requests
 			case BigInt(Subscribe.id): {
-				const decoded = Subscribe.decode(stream.reader, this.#session.version);
-				const msg = await this.#request(stream, "subscribe", decoded);
-				if (msg) await handed(this.#work.track(this.#publisher.runSubscribe(msg, stream)));
+				// Counted from dispatch, so a handover's idle check still waits for a request mid-decode.
+				const done = this.#work.hold();
+				try {
+					const decoded = Subscribe.decode(stream.reader, this.#session.version);
+					const msg = await this.#request(stream, "subscribe", decoded);
+					if (msg) await handed(this.#publisher.runSubscribe(msg, stream));
+				} finally {
+					done();
+				}
 				break;
 			}
 			case BigInt(SUBSCRIBE_TRACKS_ID): {

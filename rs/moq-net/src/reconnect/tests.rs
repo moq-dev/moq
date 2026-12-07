@@ -2401,6 +2401,29 @@ async fn handovers_coalesce_and_are_paced() {
 	);
 }
 
+/// A handover asked while the peer's GOAWAY waits unread yields to it, as a probe does, so a
+/// redirect the policy refuses still ends it rather than being dropped behind the handover.
+#[kio::test]
+async fn a_handover_yields_to_a_pending_peer_goaway() {
+	let peer = url("moqt://relay.example:4443/");
+	let mut machine: Reconnect<Url, TestError> =
+		Reconnect::new(Config::default(), vec![peer], kio::clock::now()).unwrap();
+	assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+	let (client, server) = handshake().await;
+	machine.connected(kio::clock::now(), client);
+	assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
+	server
+		.goaway(goaway::Goaway::redirect("moqt://elsewhere.example/"))
+		.expect("the peer sends a GOAWAY");
+	kio::clock::sim::idle().await;
+	machine.handover(kio::clock::now());
+	let action = next_any(&mut machine).await;
+	assert!(
+		matches!(action, Action::Done(Err(TestError::Policy(Failure::Refused(_))))),
+		"{action:?}"
+	);
+}
+
 /// With neither a session nor a dial, or when connecting once, a handover does nothing: the
 /// next dial takes the latest tokens anyway.
 #[kio::test]

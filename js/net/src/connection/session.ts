@@ -96,9 +96,10 @@ export interface Session {
 	readonly idle: Getter<boolean>;
 
 	/**
-	 * Whether every announce request the session opened has delivered its initial set, so a
-	 * path it has not announced by now is absent rather than unheard of. Mirrors Rust's
-	 * `Session::poll_synced`.
+	 * Whether every announce request forwarded into the connection's origin has delivered its
+	 * initial set, so a path it has not announced by now is absent rather than unheard of. A
+	 * request opened directly through `routes()` is not counted. Mirrors Rust's
+	 * `Session::poll_synced`, which counts the snapshots landing in the session's origin.
 	 */
 	readonly synced: Getter<boolean>;
 

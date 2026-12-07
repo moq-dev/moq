@@ -741,12 +741,13 @@ ProbeGetsThrough ==
 
 \* `Connection::handover`, which `run` passes to `Reconnect::handover` before its
 \* next poll: an established live session with no predecessor draining hands
-\* over now; during a dial, or while a predecessor drains, the request is held;
-\* anything else (no session nor dial, or the policy done) ignores it.
+\* over now; during a dial, while a predecessor drains, or while the policy has
+\* yet to act on the peer's GOAWAY, the request is held; anything else (no
+\* session nor dial, or the policy done) ignores it.
 HandoverCall ==
     /\ Calls
     /\ phase \in {"live", "dialing", "signing"}
-    /\ IF phase = "live" /\ sess[live].served /\ pred = None
+    /\ IF phase = "live" /\ sess[live].served /\ pred = None /\ ~Goaway(live)
        THEN /\ Leave
             /\ UNCHANGED requested
        ELSE /\ ~requested

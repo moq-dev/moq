@@ -208,6 +208,63 @@ test("handover() while a predecessor still drains waits until it is gone", async
 	}
 });
 
+test("a predecessor serving again after its synced successor closed is not retired once idle", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	// Only the first session serves what keeps it busy, so its reader stays until released.
+	const served = new OriginProducer();
+	const dials: Dial[] = [];
+	const stub = function StubWebTransport(to: string | URL) {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const dial: Dial = { server: pair.server, closed: false };
+		const closed = () => {
+			dial.closed = true;
+		};
+		void pair.server.closed.then(closed, closed);
+		const publish = dials.length === 0 ? served : new OriginProducer();
+		dials.push(dial);
+		void accept({ transport: pair.server, url: new URL(to), publish: publish.consume() });
+		return pair.client;
+	};
+	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	const reload = new Reload({
+		url,
+		websocket: { enabled: false },
+		versions: [Lite.ALPN_07],
+		goaway: { handover: Duration.secs(5) },
+	});
+	const route = served.route(Path.from("busy"));
+	route.broadcast.createTrack("busy");
+	try {
+		await elapse(clock, () => reload.established.peek() !== undefined);
+		const first = reload.established.peek();
+		if (!first) throw new Error("no session");
+		const reader = wireOf(first).consume(Path.from("busy")).track("busy").subscribe().ordered();
+		void reader.readFrame().catch(() => {});
+		await elapse(clock, () => !first.idle.peek());
+		await clock.advance(Duration.secs(2));
+		reload.handover();
+		await elapse(clock, () => dials.length === 2 && reload.established.peek() !== first);
+		const second = reload.established.peek();
+		await elapse(clock, () => second?.synced.peek() === true);
+
+		// The successor drops, so the predecessor serves again. Once idle it has no successor to
+		// hand its readers to, so it keeps serving rather than leaving nothing.
+		dials[1]?.server.close();
+		await elapse(clock, () => reload.established.peek() === first);
+		reader.close();
+		for (let i = 0; i < 20 && !first.idle.peek(); i++) await yieldNow();
+		expect(first.idle.peek()).toBe(true);
+		for (let i = 0; i < 20; i++) await yieldNow();
+		expect(dials[0]?.closed).toBe(false);
+		expect(reload.established.peek()).toBe(first);
+	} finally {
+		reload.close();
+		route.broadcast.close();
+		installed.close();
+	}
+});
+
 test("handover() with no session and no dial does nothing", async () => {
 	const { dials } = relay();
 	const reload = new Reload({ url, websocket: { enabled: false }, enabled: false, versions: [Lite.ALPN_07] });
@@ -293,7 +350,7 @@ for (const [kind, protocol] of [
 			const update = await announced.next();
 			expect(update?.kind).toBe("update");
 			expect(update?.route.draining).toBe(true);
-			// A route already draining is not reported again when the peer's GOAWAY follows.
+			// Leaving is ours alone: the session reads no GOAWAY from the peer.
 			expect(client.draining.peek()).toBeUndefined();
 		} finally {
 			announced.close();

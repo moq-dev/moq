@@ -923,7 +923,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		true
 	}
 
-	/// Hand the live session over to a successor dialed at once, at `now`, such as to present
+	/// Hand the live session over to a successor, at `now`, such as to present
 	/// renewed tokens.
 	///
 	/// The session sends its own GOAWAY naming no URI and keeps serving as the
@@ -939,14 +939,26 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// dial's session is established, and while a predecessor still drains, once it is gone;
 	/// repeated calls until then make one handover. With neither a session nor a dial, as while
 	/// backing off, the next dial takes the latest tokens anyway, so this does nothing, as it
-	/// does when connecting once. A session younger than [`Backoff::healthy`] is handed over
-	/// after the backoff's next delay, so repeated calls cannot spin-dial.
+	/// does when connecting once. A session younger than [`Backoff::healthy`] still leaves at
+	/// once, but its successor dials after the backoff's next delay, so repeated calls cannot
+	/// spin-dial.
 	pub fn handover(&mut self, now: Instant) {
 		if self.config.once {
 			return;
 		}
 		match &self.phase {
-			Phase::Live(live) if live.established && self.predecessor.is_none() => self.hand_over(now),
+			// A peer GOAWAY the policy has yet to act on goes first, as it does over a probe, so
+			// its redirect is never lost: held, the request is met by the dial it migrates to.
+			Phase::Live(live)
+				if live.established
+					&& self.predecessor.is_none()
+					&& !live
+						.goaway
+						.as_ref()
+						.is_some_and(|goaway| goaway.poll(&kio::Waiter::noop()).is_ready()) =>
+			{
+				self.hand_over(now)
+			}
 			Phase::Live(_) | Phase::Dialing(_) | Phase::Signing { .. } => self.requested = true,
 			Phase::Start | Phase::Next { .. } | Phase::Backoff { .. } | Phase::Done => {}
 		}

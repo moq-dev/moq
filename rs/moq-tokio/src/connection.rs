@@ -1333,7 +1333,7 @@ impl Connection {
 		Hold { holds }
 	}
 
-	/// Hand the live session over to a successor dialed at once, such as after renewing the tokens.
+	/// Hand the live session over to a successor, such as after renewing the tokens.
 	///
 	/// Returns at once: the successor dials with the latest tokens, or with
 	/// [`Credentials::Dials`](crate::client::Credentials::Dials) asks for them, while the live
@@ -1349,9 +1349,9 @@ impl Connection {
 	/// session is established, and while a predecessor still drains, once it is gone; repeated
 	/// calls until then make one handover. With neither a session nor a dial, as while backing
 	/// off, the next dial takes the latest tokens anyway, so it does nothing, as it does when
-	/// connecting once. A session younger than [`Backoff::healthy`] hands over after the
-	/// backoff's next delay, so repeated calls cannot spin-dial. See
-	/// [`moq_net::Reconnect::handover`].
+	/// connecting once. A session younger than [`Backoff::healthy`] still leaves at once, but
+	/// its successor dials after the backoff's next delay, so repeated calls cannot spin-dial.
+	/// See [`moq_net::Reconnect::handover`].
 	pub fn handover(&self) {
 		if let Ok(mut count) = self.task.handovers.write() {
 			*count += 1;

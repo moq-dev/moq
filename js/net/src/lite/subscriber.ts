@@ -3572,6 +3572,8 @@ export class Subscriber {
 			}
 			target.taken = true;
 			target.arrived();
+			// The fetch's own hold ends with `arrived`; the session stays busy while its frames land.
+			const working = this.#work.hold();
 			const counted = entry.tail.open(group.key);
 			try {
 				const format = {
@@ -3596,6 +3598,7 @@ export class Subscriber {
 				stream.stop(e);
 			} finally {
 				counted.done();
+				working();
 			}
 			return;
 		}

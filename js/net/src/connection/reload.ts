@@ -1045,7 +1045,8 @@ export class Reload {
 	#retireSynced(draining: Draining, successor: Session): void {
 		draining.unsettle?.();
 		const check = () => {
-			if (this.#draining !== draining) return;
+			// A successor that closed hands serving back, so only one still serving retires it.
+			if (this.#draining !== draining || this.established.peek() !== successor) return;
 			if (!draining.connection.idle.peek() || !successor.synced.peek()) return;
 			console.debug("old session carries nothing and its replacement has synced; closing");
 			this.#endDraining();
