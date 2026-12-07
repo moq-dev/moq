@@ -225,7 +225,9 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// catalog service record with the PMT PID. A PAT naming another refuses the import: the
 	/// carried SI describes this one.
 	identity: Option<(u16, u16)>,
-	/// Latest video PTS, used to timestamp service-information snapshots.
+	/// The program's latest presentation time on the catalog clock, which stamps
+	/// service-information snapshots: its video's PTS, else any media PTS on a program without
+	/// video, else the PCR on a program with no media to anchor the clock.
 	last_pts: Option<Timestamp>,
 	/// The program's PTS history, which picks each value's 33-bit wrap.
 	pts: PtsUnwrap,
@@ -710,8 +712,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// `table_id`.
 		if self.supports_mpegts && catalog::SI_PIDS.contains(&pid) {
 			for section in packet.sections {
-				if !self.si.section(pid, section.clone(), packet.count) {
-					*self.unplaced.entry(pid).or_default() += 1;
+				match self.si.section(pid, section.clone(), packet.count) {
+					super::si::Fold::Kept => {}
+					super::si::Fold::Unplaced => *self.unplaced.entry(pid).or_default() += 1,
+					super::si::Fold::Corrupt => {
+						*self.damaged.entry(pid).or_default() += 1;
+						self.damage_log.record(pid, &malformed!("SI section CRC-32 mismatch"));
+					}
+					super::si::Fold::Refused { pid } => *self.refused.entry(pid).or_default() += 1,
 				}
 			}
 			return Ok(());
@@ -1357,10 +1365,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					audio.burst = std::time::Duration::ZERO;
 				}
 			}
-			// Service-information snapshots follow the current video presentation time.
-			if pts.is_some() {
-				self.last_pts = on_clock(pts, offset)?;
-			}
+		}
+		// Service-information snapshots follow the program's presentation time: its video,
+		// or its audio when it has none.
+		if pts.is_some() && (is_video || !self.has_video) {
+			self.last_pts = on_clock(pts, offset)?;
 		}
 		if pts.is_some() {
 			// The clock is final. Configured tracks need not wait for this PES's payload.
@@ -1515,8 +1524,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// including across a wrap before a later PMT adds a media stream.
 			self.pts.unwrap(raw / 300);
 			let ticks = u64::try_from(self.pts.pcr(raw)).map_err(|_| moq_net::TimeOverflow)?;
-			self.timebase.anchor(Timestamp::from_scale(ticks, PCR_HZ)?)?;
+			let offset = self.timebase.anchor(Timestamp::from_scale(ticks, PCR_HZ)?)?;
 			self.initial_reservation = None;
+			// With no media to stamp them, service-information snapshots follow the program
+			// clock. A PCR behind the clock's zero (a rewind) stamps nothing: a cut lands just
+			// past the newest instead.
+			if let Some(pts) = placement(&self.pts, offset, raw) {
+				self.last_pts = Some(pts);
+			}
 		}
 		let sample = self.placement.pcr(raw, offset + PCR_OFFSET);
 		let generation = self.placement.generation;
@@ -1927,27 +1942,20 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				.and_modify(|retired| retired.merge(&current))
 				.or_insert(current);
 		}
-		// A dedicated PCR PID routes no stream, so its damage gets a clock-only row.
-		for (&pid, &damaged) in &self.damaged {
-			streams
-				.entry(pid)
-				.or_insert_with(|| stats::Stream::new("", stats::Class::Data))
-				.damaged = damaged;
-		}
-		// A stream refused before it had a track has no row of its own either, nor does an
-		// SI PID.
-		for (&pid, &unplaced) in &self.unplaced {
+		// A dedicated PCR PID routes no stream, so its damage gets a clock-only row. A stream
+		// refused before it had a track has no row of its own either, nor does an SI PID.
+		let row = |pid: u16| {
 			let track = if catalog::SI_PIDS.contains(&pid) { ".si" } else { "" };
-			streams
-				.entry(pid)
-				.or_insert_with(|| stats::Stream::new(track, stats::Class::Data))
-				.unplaced = unplaced;
+			stats::Stream::new(track, stats::Class::Data)
+		};
+		for (&pid, &damaged) in &self.damaged {
+			streams.entry(pid).or_insert_with(|| row(pid)).damaged = damaged;
+		}
+		for (&pid, &unplaced) in &self.unplaced {
+			streams.entry(pid).or_insert_with(|| row(pid)).unplaced = unplaced;
 		}
 		for (&pid, &refused) in &self.refused {
-			streams
-				.entry(pid)
-				.or_insert_with(|| stats::Stream::new("", stats::Class::Data))
-				.refused = refused;
+			streams.entry(pid).or_insert_with(|| row(pid)).refused = refused;
 		}
 		self.unclaimed.report(&mut streams, |pid| self.claims_pid(pid));
 		for (pid, stats) in &mut streams {
@@ -8280,6 +8288,45 @@ pub(super) mod test {
 		import.published = true;
 		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
 		assert!(import.last_pts.is_none(), "SI clock belongs to the old timebase");
+	}
+
+	/// Without video, SI snapshots follow the audio's presentation time rather than staying at
+	/// the clock's zero.
+	#[test]
+	fn si_stamps_follow_the_audio_without_video() {
+		let (_, _, mut import) = two_stream_import();
+		import
+			.decode(mp2_pes(PEER_PID, 0, 90_000, [0xAA, 0xBB]).as_slice())
+			.unwrap();
+		let first = import.last_pts.expect("an audio PTS stamps SI");
+		import
+			.decode(mp2_pes(PEER_PID, 1, 3 * 90_000, [0xAA, 0xBB]).as_slice())
+			.unwrap();
+		let later = import.last_pts.unwrap().as_micros().unwrap() - first.as_micros().unwrap();
+		assert_eq!(later, 2_000_000);
+	}
+
+	/// With no media to anchor the clock, SI snapshots follow the PCR.
+	#[test]
+	fn si_stamps_follow_the_pcr_without_media() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default()
+				.with_catalog(crate::catalog::hang::Catalog::<crate::container::ts::catalog::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		let mut mux = crate::container::ts::fixture::Mux::default();
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, PCR_PID, &[], 0)
+			.packet(PCR_PID, crate::container::ts::fixture::Flags::pcr(5 * 27_000));
+		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		let first = import.last_pts.expect("the PCR stamps SI");
+		mux.packet(PCR_PID, crate::container::ts::fixture::Flags::pcr(1_005 * 27_000));
+		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		let later = import.last_pts.unwrap().as_micros().unwrap() - first.as_micros().unwrap();
+		assert_eq!(later, 1_000_000);
 	}
 
 	#[tokio::test(start_paused = true)]

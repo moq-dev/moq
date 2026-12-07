@@ -5038,11 +5038,13 @@ async fn an_sdt_revision_dropping_the_service_retires_it() {
 	let mut capture =
 		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
-	// One PCR interval, so the program clock places SI.
+	// The first PCR starts the program clock that places SI.
 	capture.pcr(0, 0);
-	capture.pcr(40 * 27_000, 10);
 	let mut revise = |version: u8, services: &[(u16, &[u8])]| {
-		assert!(capture.section(0x0011, sdt_actual(version, 0, 0, services).into(), 10));
+		assert_eq!(
+			capture.section(0x0011, sdt_actual(version, 0, 0, services).into(), 10),
+			super::si::Fold::Kept
+		);
 		capture.flush(Timestamp::ZERO, true).unwrap();
 		catalog
 			.snapshot()
@@ -5092,11 +5094,10 @@ async fn a_corrupt_sdt_keeps_the_last_good_snapshot() {
 	let mut capture =
 		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
-	// One PCR interval, so the program clock places SI.
+	// The first PCR starts the program clock that places SI.
 	capture.pcr(0, 0);
-	capture.pcr(40 * 27_000, 10);
-	let mut feed = |section: Vec<u8>| {
-		assert!(capture.section(0x0011, section.into(), 10));
+	let mut feed = |section: Vec<u8>, fold: super::si::Fold| {
+		assert_eq!(capture.section(0x0011, section.into(), 10), fold);
 		capture.flush(Timestamp::ZERO, true).unwrap();
 		catalog
 			.snapshot()
@@ -5107,15 +5108,22 @@ async fn a_corrupt_sdt_keeps_the_last_good_snapshot() {
 			.map(|tables| tables[&0x42].track.clone())
 	};
 
-	let track = feed(sdt_actual(0, 0, 0, &[(1, b"One")])).expect("the SDT is advertised");
+	let track = feed(sdt_actual(0, 0, 0, &[(1, b"One")]), super::si::Fold::Kept).expect("the SDT is advertised");
 	// A superseded snapshot is stale at once, so the first is read before the next revision.
 	let first = newest_si_group(&consumer, &track).await;
 	// One unflagged bit flip turns the service name "One" into "Nne" under the source CRC.
 	let mut corrupt = sdt_actual(1, 0, 0, &[(1, b"One")]);
 	let name = corrupt.len() - 4 - 3;
 	corrupt[name] ^= 0x01;
-	assert_eq!(feed(corrupt), Some(track.clone()), "the corrupt revision kept the SDT");
-	assert_eq!(feed(sdt_actual(2, 0, 0, &[(1, b"Uno")])), Some(track.clone()));
+	assert_eq!(
+		feed(corrupt, super::si::Fold::Corrupt),
+		Some(track.clone()),
+		"the corrupt revision kept the SDT"
+	);
+	assert_eq!(
+		feed(sdt_actual(2, 0, 0, &[(1, b"Uno")]), super::si::Fold::Kept),
+		Some(track.clone())
+	);
 	capture.finish(Timestamp::ZERO).unwrap();
 	let last = newest_si_group(&consumer, &track).await;
 
@@ -5139,11 +5147,10 @@ async fn a_partial_sdt_revision_keeps_the_last_good_snapshot() {
 	let mut capture =
 		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
-	// One PCR interval, so the program clock places SI.
+	// The first PCR starts the program clock that places SI.
 	capture.pcr(0, 0);
-	capture.pcr(40 * 27_000, 10);
-	let mut feed = |section: Vec<u8>| {
-		assert!(capture.section(0x0011, section.into(), 10));
+	let mut feed = |section: Vec<u8>, fold: super::si::Fold| {
+		assert_eq!(capture.section(0x0011, section.into(), 10), fold);
 		capture.flush(Timestamp::ZERO, true).unwrap();
 		catalog
 			.snapshot()
@@ -5154,21 +5161,27 @@ async fn a_partial_sdt_revision_keeps_the_last_good_snapshot() {
 			.map(|tables| tables[&0x42].track.clone())
 	};
 
-	feed(sdt_actual(0, 0, 1, &[(1, b"One")]));
-	let track = feed(sdt_actual(0, 1, 1, &[(2, b"Two")])).expect("the SDT is advertised");
+	feed(sdt_actual(0, 0, 1, &[(1, b"One")]), super::si::Fold::Kept);
+	let track = feed(sdt_actual(0, 1, 1, &[(2, b"Two")]), super::si::Fold::Kept).expect("the SDT is advertised");
 	// A superseded snapshot is stale at once, so the first is read before the next revision.
 	let first = newest_si_group(&consumer, &track).await;
 	let mut corrupt = sdt_actual(1, 0, 1, &[(1, b"One")]);
 	let name = corrupt.len() - 4 - 3;
 	corrupt[name] ^= 0x01;
-	assert_eq!(feed(corrupt), Some(track.clone()));
-	assert_eq!(feed(sdt_actual(1, 1, 1, &[(2, b"Two")])), Some(track.clone()));
+	assert_eq!(feed(corrupt, super::si::Fold::Corrupt), Some(track.clone()));
 	assert_eq!(
-		feed(sdt_actual(1, 1, 1, &[(2, b"Two")])),
+		feed(sdt_actual(1, 1, 1, &[(2, b"Two")]), super::si::Fold::Kept),
+		Some(track.clone())
+	);
+	assert_eq!(
+		feed(sdt_actual(1, 1, 1, &[(2, b"Two")]), super::si::Fold::Kept),
 		Some(track.clone()),
 		"the repeated section did not commit the partial revision"
 	);
-	assert_eq!(feed(sdt_actual(1, 0, 1, &[(1, b"Uno")])), Some(track.clone()));
+	assert_eq!(
+		feed(sdt_actual(1, 0, 1, &[(1, b"Uno")]), super::si::Fold::Kept),
+		Some(track.clone())
+	);
 	capture.finish(Timestamp::ZERO).unwrap();
 	let last = newest_si_group(&consumer, &track).await;
 
@@ -5191,15 +5204,17 @@ async fn a_selection_filters_eit_schedule() {
 	let mut capture =
 		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
-	// One PCR interval, so the program clock places SI.
+	// The first PCR starts the program clock that places SI.
 	capture.pcr(0, 0);
-	capture.pcr(40 * 27_000, 10);
 	let schedule = |service: u16| {
 		let body = [0x00, 0x01, 0x00, 0x02, 0x00, 0x50, service as u8];
 		make_long_section(0x50, service, 0, 0, 0, &body)
 	};
 	for service in [1, 2] {
-		assert!(capture.section(0x0012, schedule(service).into(), 10));
+		assert_eq!(
+			capture.section(0x0012, schedule(service).into(), 10),
+			super::si::Fold::Kept
+		);
 	}
 	capture.finish(Timestamp::ZERO).unwrap();
 
@@ -5341,8 +5356,9 @@ async fn tdt_round_trips_as_latest_value() {
 		vec![Bytes::from(tick(2))],
 		"the newest snapshot is the latest tick alone"
 	);
-	let (sequence, _) = newest_si_group(&rig.consumer, &entry.track).await;
-	assert_eq!(sequence, 1, "one group per tick, no accumulation");
+	// Stamped on the program clock, the PCR at 40 ms: the second tick lands a unit past the first.
+	let (start, _) = newest_si_group(&rig.consumer, &entry.track).await;
+	assert_eq!(start, 41, "one group per tick, no accumulation");
 }
 
 /// Build a well-formed short-form section (syntax indicator clear): header + body,
@@ -5396,8 +5412,9 @@ async fn short_form_repetition_cuts_no_group() {
 	let _finished = rig.import.finish().unwrap();
 
 	let si = rig.catalog.snapshot().ext.mpegts.si.clone();
-	let (sequence, _) = newest_si_group(&rig.consumer, &si[&0x0014][&0x70].track).await;
-	assert_eq!(sequence, 0, "a repetition cut no further group");
+	// The one group is stamped on the program clock, the PCR at 40 ms.
+	let (start, _) = newest_si_group(&rig.consumer, &si[&0x0014][&0x70].track).await;
+	assert_eq!(start, 40, "a repetition cut no further group");
 }
 
 /// SI never gates output: an advertised entry whose track resolves but never
@@ -7430,9 +7447,10 @@ async fn debounce_opens_without_a_media_clock() {
 
 	let name = rig.catalog.snapshot().ext.mpegts.si[&0x0011][&0x42].track.clone();
 	let mut track = rig.consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+	// Snapshots are stamped on the program clock, the PCR at 40 ms.
 	assert_eq!(
 		track.largest().await.map(|position| position.group),
-		Some(0),
+		Some(40),
 		"the first snapshot cut immediately"
 	);
 
@@ -7452,7 +7470,7 @@ async fn debounce_opens_without_a_media_clock() {
 		.unwrap();
 	assert_eq!(
 		track.largest().await.map(|position| position.group),
-		Some(1),
+		Some(41),
 		"the held revision cut after the window"
 	);
 }

@@ -68,7 +68,9 @@ program clock since its last access unit. Its losses are `resyncs`, bytes
 `discarded` scanning for audio sync, `unconfirmed` frames, `damaged` units,
 `unplaced` units the program clock could not place, the times the stream was
 `refused`, and its shares of `continuityCountError`, `transportError`, and
-`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`.
+`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`. On an
+SI PID's `.si` row, a section failing its CRC-32 counts as `damaged`, and a table
+refused for outgrowing the SI capture's budget as `refused`.
 
 Every PID but the null PID either takes a route or is counted. A listed stream
 the import cannot carry, such as `0x86` without a SCTE-35 registration, gets a
@@ -90,7 +92,7 @@ fixed limits:
 | `continuityCountError` | 1.4 `Continuity_count_error` |
 | `pmtError` | 1.5 `PMT_error_2` |
 | `transportError` | 2.1 `Transport_error` |
-| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only |
+| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only (SI counts on its `.si` row) |
 | `pcrRepetitionError` | 2.3a `PCR_repetition_error` |
 | `pcrDiscontinuityIndicatorError` | 2.3b `PCR_discontinuity_indicator_error` |
 | `ptsError` | 2.5 `PTS_error` |
