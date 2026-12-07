@@ -80,7 +80,7 @@ export class Writer<T, I = T> {
 	/**
 	 * Publish `value` when someone subscribes (observe `track.demand().wanted` to follow that); an
 	 * unchanged value writes nothing. A track that refuses a write would refuse every later one, so it
-	 * is aborted with the cause, which its subscribers read.
+	 * is closed unfinished, and the cause only logged.
 	 */
 	update(value: I): void {
 		if (this.#closed || !this.track.demand().wanted.peek()) return;
@@ -90,7 +90,7 @@ export class Writer<T, I = T> {
 		} catch (err) {
 			console.warn("a report track failed; closing it", err);
 			this.#closed = true;
-			this.track.abort(err instanceof Error ? err : new Error(String(err)));
+			this.#producer.close();
 		}
 	}
 

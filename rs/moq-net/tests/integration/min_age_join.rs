@@ -35,7 +35,7 @@ fn append(source: &track::Producer, start: u64) {
 /// live group its 2 s lag asks for, oldest first, then plays on to live with no gap.
 #[kio::test]
 async fn a_cold_relay_chain_reaches_back_by_the_lag() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let edge = origin(2);
 	let inner = origin(3);
@@ -83,7 +83,7 @@ struct Chain {
 
 impl Chain {
 	async fn new() -> Self {
-		let version: Version = "moq-lite-07-wip".parse().unwrap();
+		let version: Version = "moq-lite-07".parse().unwrap();
 		let publisher = origin(1);
 		let relay = origin(2);
 		let peer = peer(version, &publisher, &relay).await;
@@ -240,14 +240,11 @@ async fn an_oldest_and_a_live_reader_on_one_relay_each_get_their_own_start() {
 async fn a_join_ending_before_its_start_ends_empty_through_a_relay() {
 	let chain = Chain::new().await;
 	let bounded = || {
-		joining(None).with_ranges([track::Range {
-			start: track::Start::Live {
-				min: Some(Duration::from_secs(1)),
-				max: Some(MAX),
-			},
-			end: Some(1000),
-			..Default::default()
-		}])
+		joining(None).with_ranges([track::Range::from(track::Start::Live {
+			min: Some(Duration::from_secs(1)),
+			max: Some(MAX),
+		})
+		.with_end(1000)])
 	};
 	kio::clock::timeout(TIMEOUT, async {
 		let mut direct = chain.origin(bounded()).await;
@@ -356,7 +353,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 	let publisher = origin(1);
 	let relay = origin(2);
 	let viewer = origin(3);
-	let _upstream = peer("moq-lite-07-wip".parse().unwrap(), &publisher, &relay).await;
+	let _upstream = peer("moq-lite-07".parse().unwrap(), &publisher, &relay).await;
 	let mut options = MockConnectOptions::new("moq-transport-22".parse().unwrap());
 	options.server_publish = Some(relay.consume());
 	options.client_subscribe = Some(viewer.clone());
@@ -383,7 +380,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 			ranges.iter().all(|range| match range.start {
 				track::Start::Live { min, .. } => min == Some(Duration::ZERO),
 				track::Start::Time(start) => start >= 5000,
-				track::Start::Oldest => false,
+				_ => false,
 			})
 		};
 		let asked = source.subscription().expect("the relay subscribes");
@@ -402,7 +399,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 /// published while nobody read are never replayed.
 #[kio::test]
 async fn a_live_join_reopening_an_idle_copy_stays_a_live_join() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let relay = origin(2);
 	let viewer = origin(3);
@@ -452,7 +449,7 @@ async fn a_live_join_reopening_an_idle_copy_stays_a_live_join() {
 /// subscriber's `a_retired_unanswered_join_range_is_asked_again` pins that ask).
 #[kio::test]
 async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let relay = origin(2);
 	let _peer = peer(version, &publisher, &relay).await;

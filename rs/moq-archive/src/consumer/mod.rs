@@ -115,8 +115,8 @@ struct Refreshed {
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
 	/// Each track's new objects, fed live from the sequence given.
 	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
-	/// Each track's end, once the prefix holds `.end`.
-	ends: Option<Vec<(String, End)>>,
+	/// Each track's clean end, if it has one, once the prefix holds `.end`.
+	ends: Option<Vec<(String, Option<End>)>>,
 }
 
 /// A track as a refresh starts: where its listing resumes and whether its feed started.
@@ -154,22 +154,20 @@ impl<S: ObjectStore> Consumer<S> {
 		if refreshed.added.is_empty() {
 			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
 		}
-		if let Err(err) = consumer.apply(refreshed) {
-			consumer.abort(moq_net::Error::Stream(moq_net::StreamError::Internal));
-			return Err(err);
-		}
+		consumer.apply(refreshed)?;
 		Ok(consumer)
 	}
 
 	/// Serve the archive until the broadcast closes, following it while it grows.
 	///
-	/// Fails when the store does, or when it holds a key or object the layout does not name.
-	/// Every track still live is then aborted with that failure; one left live when the
-	/// broadcast closes, or when the consumer is dropped, is cancelled.
+	/// Fails when the store does, or when it holds a key or object the layout does not name. The
+	/// broadcast then closes before every track still live drops, so their readers end with
+	/// [`moq_net::StreamError::Unroutable`] and look for another route. Dropping the consumer instead
+	/// drops them with the broadcast left open.
 	pub async fn run(mut self) -> Result<()> {
 		let result = self.serve().await;
 		if result.is_err() {
-			self.abort(moq_net::Error::Stream(moq_net::StreamError::Internal));
+			self.broadcast.close();
 		}
 		result
 	}
@@ -198,7 +196,7 @@ impl<S: ObjectStore> Consumer<S> {
 
 			let event = kio::wait(|waiter| {
 				for track in self.tracks.values() {
-					while let Poll::Ready(Ok(fill)) = track.dynamic.poll_requested_fill(waiter) {
+					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
 						let serve = track::serve(self.shared.clone(), track.index.clone(), track.live.reach(), fill);
 						fills.push(task(serve.boxed()));
 					}
@@ -276,24 +274,6 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 }
 
-impl<S> Consumer<S> {
-	/// Abort every served track with `err`, its open group included.
-	fn abort(&mut self, err: moq_net::Error) {
-		for (_, track) in self.tracks.drain() {
-			track.live.abort(err.clone());
-		}
-	}
-}
-
-impl<S> Drop for Consumer<S> {
-	fn drop(&mut self) {
-		// An archive that ended already finished every track as recorded.
-		if !self.ended {
-			self.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
-	}
-}
-
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
 /// what each track's live feed takes next.
 async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapshot>) -> Result<Refreshed> {
@@ -332,8 +312,8 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 	for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
-		if let Some(end) = listed.end {
-			ends.push((track.name.clone(), end));
+		if ended {
+			ends.push((track.name.clone(), listed.end));
 		}
 
 		let (objects, from) = match track.started {

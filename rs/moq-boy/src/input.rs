@@ -72,7 +72,7 @@ pub enum Command {
 		timestamps: Vec<TimestampEntry>,
 	},
 	Reset,
-	/// A viewer stopped publishing, went offline, or sent a frame that doesn't decode.
+	/// A viewer stopped publishing, went offline, or its command track failed.
 	Left {
 		viewer: ViewerId,
 	},
@@ -168,8 +168,8 @@ async fn follow_viewer(
 /// Forward the newest command of one viewer broadcast until its track ends or fails.
 ///
 /// A command that decodes as JSON but isn't one the emulator knows is skipped, so a newer viewer
-/// can add commands. A frame that isn't JSON, or a merge patch that doesn't apply, ends the read:
-/// that viewer's publisher is broken, and it hurts only that viewer.
+/// can add commands. A frame that isn't JSON, or a merge patch that doesn't apply, skips the rest
+/// of its group: [`moq_json`] resyncs at that viewer's next snapshot, and it hurts only that viewer.
 async fn read_commands(
 	viewer: &str,
 	broadcast: moq_net::broadcast::Consumer,
@@ -318,15 +318,14 @@ mod tests {
 		assert_eq!(stages(timestamps).len(), STAGES.len());
 	}
 
-	/// A frame that isn't JSON ends only its own viewer: the other keeps playing.
+	/// A frame that isn't JSON skips only its group: the viewer stays, and its next snapshot applies.
 	#[tokio::test(start_paused = true)]
-	async fn an_undecodable_frame_ends_only_its_viewer() {
+	async fn an_undecodable_frame_skips_only_its_group() {
 		let (origin, mut rx) = setup();
-		let broken = Viewer::new(&origin, "mallory");
-		let mut alice = Viewer::new(&origin, "alice");
+		let mut viewer = Viewer::new(&origin, "mallory");
 		kio::clock::sleep(Duration::from_millis(100)).await;
 
-		let group = broken
+		let group = viewer
 			.track
 			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(1).unwrap(),
@@ -334,18 +333,19 @@ mod tests {
 			))
 			.unwrap();
 		group.finish().unwrap();
-		let Command::Left { viewer } = recv(&mut rx).await else {
-			panic!("the broken viewer did not leave");
-		};
-		assert_eq!(viewer, "mallory");
+		// Let the reader reach the undecodable group before a newer one could supersede it.
+		kio::clock::sleep(Duration::from_millis(100)).await;
 
-		alice.send(r#"{"type":"buttons","buttons":["b"]}"#);
-		let Command::Buttons { viewer, buttons, .. } = recv(&mut rx).await else {
-			panic!("another viewer's frame ended this one");
+		viewer.at = 1;
+		viewer.send(r#"{"type":"buttons","buttons":["b"]}"#);
+		let Command::Buttons {
+			viewer: from, buttons, ..
+		} = recv(&mut rx).await
+		else {
+			panic!("the undecodable frame ended the viewer");
 		};
-		assert_eq!(viewer, "alice");
+		assert_eq!(from, "mallory");
 		assert_eq!(buttons, vec![Button::B]);
-		drop(broken);
 	}
 
 	/// A command still in flight when a newer one lands is superseded, not a failure: the newer

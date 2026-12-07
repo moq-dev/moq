@@ -38,7 +38,8 @@ each broadcast's exact path, so subscribers can enumerate broadcasts from routes
 
 AnnounceEvent = MoqAnnounceEvent
 """What :class:`AnnounceConsumer` yields: :data:`AnnounceEventPresent` or
-:data:`AnnounceEventAbsent`, each carrying an :data:`Announce` as ``announce``.
+:data:`AnnounceEventAbsent`, each carrying an :data:`Announce` as ``announce``, or
+:data:`AnnounceEventUnknown`.
 
 Another publisher identity taking a path over keeps it present; hold
 :meth:`OriginConsumer.follow` to see the broadcast change.
@@ -50,6 +51,9 @@ AnnounceEventPresent = MoqAnnounceEvent.PRESENT
 AnnounceEventAbsent = MoqAnnounceEvent.ABSENT
 """No route covers the path any more, whether its origin withdrew it or this side
 let go of it; carries its last route."""
+
+AnnounceEventUnknown = MoqAnnounceEvent.UNKNOWN
+"""An event this version cannot name yet: read past it."""
 
 
 class AnnounceConsumer(_Stream[MoqAnnounceEvent]):
@@ -337,8 +341,14 @@ class OriginProducer:
     :class:`OriginConsumer`.
     """
 
-    def __init__(self, *, cache_capacity_bytes: int | None = None) -> None:
-        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes))
+    def __init__(self, *, cache_capacity_bytes: int | None = None, proxy: bool = False) -> None:
+        """Create an origin.
+
+        Set ``proxy`` to forward broadcasts between sessions, as a relay does: a
+        moq-lite-07 peer then also sees broadcasts this origin learned from its
+        other sessions, not only those published on it.
+        """
+        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes, proxy=proxy))
 
     @classmethod
     def _from_inner(cls, inner: MoqOriginProducer) -> OriginProducer:

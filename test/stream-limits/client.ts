@@ -43,7 +43,11 @@ try {
 			tracks.map(async (track, i) => {
 				const group = await track.recvGroup();
 				assert(group, `track ${i} ended without a group`);
-				assert.equal(await group.readString(), String(i), `track ${i}`);
+				assert.equal(
+					await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+					String(i),
+					`track ${i}`,
+				);
 				return group;
 			}),
 		);

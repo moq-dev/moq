@@ -14,11 +14,7 @@ use moq_relay::{Config, Relay};
 use moq_relay::{Connection, auth, cluster, web};
 
 use crate::logs::Logs;
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::{next_update, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -291,8 +287,7 @@ async fn announced_until(announcements: &mut moq_net::origin::Routes, until: &st
 /// by exact path needs no opt-in.
 #[tokio::test]
 async fn hidden_broadcasts_need_a_lite07_opt_in() {
-	// lite-07 is work-in-progress and off by default, so the relay must enable it.
-	let lite07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let lite06: moq_net::Version = "moq-lite-06".parse().unwrap();
 	let (port, web_handle) = spawn_versioned_relay(vec![lite07, lite06]).await;
 	let url: url::Url = format!("ws://127.0.0.1:{port}/hidden").parse().expect("parse url");
@@ -391,7 +386,7 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 #[tokio::test]
 async fn an_escaped_separator_crosses_the_relay_as_one_segment() {
 	kio::clock::host_time(); // a real relay on real sockets
-	let lite: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite: moq_net::Version = "moq-lite-07".parse().unwrap();
 	let ietf: moq_net::Version = "moq-transport-22".parse().unwrap();
 	let fields = [(ietf, lite), (lite, ietf)];
 	let public = (fields.iter())
@@ -725,91 +720,6 @@ async fn spawn_internal_relay() -> (u16, tokio::task::JoinHandle<()>) {
 	(tcp.expect("relay bound no TCP socket").port(), handle)
 }
 
-/// Connect a publisher and subscriber to a stream `--server-bind` over `tcp://`
-/// (plain TCP, no TLS, no JWT) and confirm a frame round-trips. Exercises the
-/// qmux-over-TCP transport and no-JWT resolution through public auth.
-#[tokio::test]
-async fn internal_tcp_round_trip() {
-	let (port, handle) = spawn_internal_relay().await;
-	// The raw-TCP transport dials host:port only; any URL path is ignored.
-	let url: url::Url = format!("tcp://127.0.0.1:{port}").parse().expect("parse url");
-	let expected_version = newest_lite_version();
-
-	// ── publisher ───────────────────────────────────────────────────
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("append group");
-	group.finish().expect("finish group");
-
-	let (_client, pub_connection) = kio::clock::timeout(
-		TIMEOUT,
-		connect_once(client().with_publisher(pub_origin.consume()), url.clone()),
-	)
-	.await
-	.expect("publisher connect timeout")
-	.expect("publisher connect failed");
-	assert_eq!(
-		pub_connection.version(),
-		Some(expected_version),
-		"publisher should negotiate the newest moq-lite version in-band over TCP"
-	);
-
-	// ── subscriber ──────────────────────────────────────────────────
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.routes();
-	let (_client, sub_connection) =
-		kio::clock::timeout(TIMEOUT, connect_once(client().with_subscriber(sub_origin), url))
-			.await
-			.expect("subscriber connect timeout")
-			.expect("subscriber connect failed");
-
-	// ── data path ───────────────────────────────────────────────────
-	// The internal listener grants the empty root, so the broadcast announces
-	// at its own name with no path prefix.
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announcement timeout")
-		.expect("origin closed");
-	let path = update.prefix.clone();
-	assert!(active, "expected announce, got retraction");
-	assert_eq!(path.as_str(), "test");
-	let bc = sub_consumer
-		.request(&path, None)
-		.await
-		.expect("announced broadcast resolves");
-
-	let mut track_sub = bc.track("video").unwrap().subscribe(None).await.expect("consume_track");
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timeout")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timeout")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-	assert_eq!(&frame.payload[..], b"hello");
-
-	drop(track);
-	drop(broadcast);
-	drop(pub_connection);
-	drop(sub_connection);
-	handle.abort();
-}
-
 /// Stand up a stream `--server-bind` on a Unix socket and return the socket path
 /// plus an abort handle.
 #[cfg(unix)]
@@ -831,92 +741,6 @@ async fn spawn_internal_unix_relay() -> (std::path::PathBuf, tokio::task::JoinHa
 
 	let (_, _, handle) = spawn_accept_relay(config, auth_config).await;
 	(path, handle)
-}
-
-/// Connect over `unix://` (qmux on a Unix socket) and confirm a frame
-/// round-trips. Also asserts both sides land on the newest moq-lite version,
-/// which proves the in-band ALPN negotiation populated the protocol.
-#[cfg(unix)]
-#[tokio::test]
-async fn internal_unix_round_trip() {
-	let (path, handle) = spawn_internal_unix_relay().await;
-	// `unix://` + an absolute path yields the triple-slash form the client expects.
-	let url: url::Url = format!("unix://{}", path.display()).parse().expect("parse url");
-	let expected_version = newest_lite_version();
-
-	// ── publisher ───────────────────────────────────────────────────
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("append group");
-	group.finish().expect("finish group");
-
-	let (_client, pub_connection) = kio::clock::timeout(
-		TIMEOUT,
-		connect_once(client().with_publisher(pub_origin.consume()), url.clone()),
-	)
-	.await
-	.expect("publisher connect timeout")
-	.expect("publisher connect failed");
-	assert_eq!(
-		pub_connection.version(),
-		Some(expected_version),
-		"publisher should negotiate the newest moq-lite version in-band over the Unix socket"
-	);
-
-	// ── subscriber ──────────────────────────────────────────────────
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.routes();
-	let (_client, sub_connection) =
-		kio::clock::timeout(TIMEOUT, connect_once(client().with_subscriber(sub_origin), url))
-			.await
-			.expect("subscriber connect timeout")
-			.expect("subscriber connect failed");
-
-	// ── data path ───────────────────────────────────────────────────
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announcement timeout")
-		.expect("origin closed");
-	assert_eq!(update.prefix.as_str(), "test");
-	assert!(active, "expected announce, got retraction");
-	let bc = kio::clock::timeout(TIMEOUT, sub_consumer.request("test", None))
-		.await
-		.expect("request timeout")
-		.expect("announced broadcast resolves");
-
-	let mut track_sub = kio::clock::timeout(TIMEOUT, async { bc.track("video").unwrap().subscribe(None).await })
-		.await
-		.expect("subscribe timeout")
-		.expect("consume_track");
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timeout")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timeout")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-	assert_eq!(&frame.payload[..], b"hello");
-
-	drop(track);
-	drop(broadcast);
-	drop(pub_connection);
-	drop(sub_connection);
-	handle.abort();
 }
 
 /// Every version whose SETUP carries a request path the server reads: moq-lite-05/06
@@ -1092,22 +916,4 @@ async fn connect_once(
 ) -> moq_tokio::Result<(moq_tokio::Client, moq_tokio::Connection)> {
 	let connection = client.clone().with_reconnect(false).connect(url).await?;
 	Ok((client, connection))
-}
-
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
-	}
 }

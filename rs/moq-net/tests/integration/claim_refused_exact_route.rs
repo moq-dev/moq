@@ -30,7 +30,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 const PATH: &str = "mesh/B/renew/.client";
@@ -125,10 +125,7 @@ async fn assert_refused_then_winner(
 		.expect("the read panicked")
 		.expect_err("the claim's refusal stands");
 	assert!(
-		matches!(
-			ended,
-			moq_net::Error::Unroutable | moq_net::Error::Stream(moq_net::StreamError::Unroutable)
-		),
+		matches!(ended, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 		"{ended:?}"
 	);
 

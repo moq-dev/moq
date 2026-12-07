@@ -11,9 +11,11 @@ export const Version = {
 	/// ordinal, and ended/restart reference that id instead of repeating the path.
 	/// Also adds frame-precise subscribe/fetch bounds and a GROUP frame offset.
 	DRAFT_06: 0xff0dad06,
-	/// Work-in-progress lite-07, only negotiated when explicitly offered.
+	/// Lite-07.
 	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
+	/// Work-in-progress lite-08, only negotiated when explicitly offered. Its wire is lite-07's so far.
+	DRAFT_08: 0xff0dad08,
 } as const;
 
 export type Version = (typeof Version)[keyof typeof Version];
@@ -467,10 +469,11 @@ export const ALPN_05 = "moq-lite-05";
 /// The ALPN string for Draft06.
 export const ALPN_06 = "moq-lite-06";
 
-/// The ALPN string for the work-in-progress Draft07. It is NOT in the default
-/// WebTransport `protocols` list, so lite-07 is never advertised or negotiated by
-/// default; a peer only reaches it when both sides explicitly offer this ALPN.
-export const ALPN_07_WIP = "moq-lite-07-wip";
+/// The ALPN string for Draft07.
+export const ALPN_07 = "moq-lite-07";
+
+/// The ALPN string for the work-in-progress Draft08, offered only when a caller names it.
+export const ALPN_08_WIP = "moq-lite-08-wip";
 
 const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_01]: "moq-lite-01",
@@ -479,7 +482,8 @@ const VERSION_NAMES: Record<number, string> = {
 	[Version.DRAFT_04]: "moq-lite-04",
 	[Version.DRAFT_05]: "moq-lite-05",
 	[Version.DRAFT_06]: "moq-lite-06",
-	[Version.DRAFT_07]: "moq-lite-07-wip",
+	[Version.DRAFT_07]: "moq-lite-07",
+	[Version.DRAFT_08]: "moq-lite-08-wip",
 };
 
 export function versionName(v: Version): string {
@@ -530,25 +534,6 @@ export function hasGroupSpan(version: Version): boolean {
  * earlier versions carry only a drop, which reads as stale.
  */
 export function hasSkip(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
-/**
- * Whether SUBSCRIBE_END carries the error the track ended with, so an errored end keeps its
- * history across a hop. Added in lite-07; earlier versions can only reset.
- */
-export function hasEndError(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:

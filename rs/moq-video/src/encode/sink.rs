@@ -83,6 +83,11 @@ impl Sink {
 		self.0.applied()
 	}
 
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	pub(crate) fn parameter_sets(&self) -> Option<&[u8]> {
+		self.0.parameter_sets()
+	}
+
 	/// Cut a new group at the next frame, like
 	/// [`Encoder::cut`](super::Encoder::cut).
 	///
@@ -191,6 +196,8 @@ mod threaded {
 	pub struct Opened {
 		name: String,
 		applied: Applied,
+		#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+		parameter_sets: Option<bytes::Bytes>,
 	}
 
 	/// Move everything the encoder has ready into `queue`.
@@ -218,6 +225,8 @@ mod threaded {
 		let opened = Opened {
 			name: encoder.name().to_owned(),
 			applied: encoder.applied(),
+			#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+			parameter_sets: encoder.parameter_sets(),
 		};
 		if !ready.ok(opened) {
 			return;
@@ -270,6 +279,11 @@ mod threaded {
 
 		pub fn applied(&self) -> Applied {
 			self.worker.info().applied.clone()
+		}
+
+		#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+		pub fn parameter_sets(&self) -> Option<&[u8]> {
+			self.worker.info().parameter_sets.as_deref()
 		}
 
 		pub async fn cut(&mut self) -> Result<(), Error> {

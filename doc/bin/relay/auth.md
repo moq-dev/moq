@@ -174,13 +174,13 @@ moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set /et
 
 A native client passes it as `--connect-token <token>` (or `MOQ_CONNECT_TOKEN`)
 and dials `https://relay.example.com/rooms/123`. The first token is the
-connection credential, sent in SETUP: moq-lite-07-wip's Token parameter, or
+connection credential, sent in SETUP: moq-lite-07's Token parameter, or
 moq-transport's `AUTHORIZATION TOKEN` option with Token Type 0. While the client
 also offers a version that cannot carry it (moq-lite before 07), it sends the
 same value as `?jwt=`, which `moq auth serve` admits since they match; two
 different values are refused. A URL token can land in server and proxy access
 logs, so to keep it out, offer only versions that carry it in SETUP, such as
-`--connect-version moq-lite-07-wip`; a relay that predates SETUP tokens then
+`--connect-version moq-lite-07`; a relay that predates SETUP tokens then
 cannot receive it. Each further token is presented
 [in band](#in-band-renewal) and widens the session's grant. A URL that already
 carries a `?jwt=`, such as a cluster peer's, keeps it as the connection
@@ -192,7 +192,7 @@ key can itself be **scoped** at generation (`--root`, `--publish`,
 
 ### In-band renewal
 
-On moq-lite-07-wip a client can present another JWT without reconnecting.
+On moq-lite-07 a client can present another JWT without reconnecting.
 Present its replacement before the current grant expires and keep the returned
 token handle alive.
 The auth handle a reconnecting connection owns (native `Connection::auth()`,
@@ -201,7 +201,9 @@ A native client can instead replace its configured tokens through its
 connection's tokens (`Connection::tokens()`, `session.tokens()` in the
 bindings): the next dial presents them, a live session presents them in band and
 withdraws each old one once its replacement is answered, `answered()` reports
-the relay's verdict, and once a session has connected, a refusal that closes
+the relay's verdict, `watch(&token)` (JavaScript `connection.watch(token)`, not
+yet in the bindings) follows one token's own verdict and grant past it, such as a
+later revocation, and once a session has connected, a refusal that closes
 it is retried with backoff like any other failure, within the retry window,
 presenting whatever tokens are current.
 Older versions refuse in-band tokens.
@@ -234,10 +236,10 @@ does not admit announcing `room`. The last naming request ending releases the le
 a later request verifies the token again. Expiry or revocation ends every
 request naming it. Expiry says so, so the client knows to renew the token: a
 request not yet answered is refused with `EXPIRED_AUTH_TOKEN`, and an answered
-one resets with it. A subscription resets its open group streams, a `FETCH`
-its data and request streams, and a `PUBLISH_NAMESPACE` cancels its request
-stream both ways. A subscription still reports `PUBLISH_DONE` as `UNAUTHORIZED`.
-A revoked token ends them without it. A joining `FETCH` still follows its subscription. A session verifies at most
+one ends with it: a `FETCH` resets its request stream, a `PUBLISH_NAMESPACE`
+cancels its request stream both ways, and a subscription reports `PUBLISH_DONE`
+as `EXPIRED_AUTH_TOKEN` from draft 23 and `UNAUTHORIZED` before it. Data streams
+reset as on any other cancel. A revoked token ends them without it. A joining `FETCH` still follows its subscription. A session verifies at most
 128 tokens at once, counting
 checks still running past the admission timeout. Later tokens wait their turn
 rather than being refused. Each HTTP request is admitted on its own, so an

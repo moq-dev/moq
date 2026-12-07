@@ -34,7 +34,9 @@ async = ["macros"]
 runtime = ["dep:tokio"]
 # The deterministic single-threaded executor, `#[kio::test]`, and per-task Ready
 # poll accounting. Meant for dev-dependencies, so production builds never compile it.
-sim = ["async", "dep:futures"]
+# serde carries `sim::Replay`'s cases and outputs to the processes that run them.
+# tempfile holds a case's files, kept when it fails.
+sim = ["async", "dep:futures", "dep:serde", "dep:serde_json", "dep:tempfile"]
 # `clock::Manual::install`: a clock that only a test moves, as one tokio runtime's
 # ambient clock. Meant for test builds, so production builds never compile it.
 manual = ["runtime"]
@@ -55,8 +57,10 @@ futures = { version = "0.3", default-features = false, features = ["std"], optio
 kio-macros = { workspace = true, optional = true }
 rand = { workspace = true }
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 smallvec = { version = "1.15", features = ["union"] }
+tempfile = { workspace = true, optional = true }
 # The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
@@ -68,10 +72,9 @@ libc = { workspace = true }
 # Bench-only: the FuturesUnordered comparison in benches/tasks.rs.
 criterion = { package = "bench-harness", path = "../bench-harness" }
 futures = { workspace = true }
-# Enable the async wrappers, the simulator, and the installed manual clock so the
-# tests that await them run in the merge gate.
-kio = { path = ".", features = ["async", "manual", "sim", "serde"] }
-serde_json = { workspace = true }
+# Enable the async wrappers, the simulator, the installed manual clock, and the model
+# checker so the tests that use them run in the merge gate.
+kio = { path = ".", features = ["async", "manual", "model", "sim", "serde"] }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
@@ -106,3 +109,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_k
 allow_attributes_without_reason = "warn"
 # `#[expect]` fails once its lint stops firing.
 allow_attributes = "warn"
+# Every unsafe block states its safety invariant inline.
+undocumented_unsafe_blocks = "warn"

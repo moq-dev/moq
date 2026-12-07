@@ -29,47 +29,45 @@ async function flush() {
 
 test("room restores the announce prefix and reconciles local identity changes", async () => {
 	const streams: object[] = [];
-	const connection = {
-		origin: new Signal({
-			announced(prefix: Net.Path.Valid) {
-				expect(prefix).toBe(Net.Path.from("room-a"));
-				let update: Net.Announce.Event | undefined = {
-					prefix: Net.Path.from("room-a/bob/camera.hang"),
-					kind: "present",
-					route: { cost: 0n, available: true, draining: false },
-				};
-				const stream = {
-					next: async () => {
-						const current = update;
-						update = undefined;
-						return current;
-					},
-					close: () => {},
-				};
-				streams.push(stream);
-				return stream as Net.Announce.Consumer;
-			},
-		}),
-	} as unknown as Net.Connection;
+	const origin = new Signal({
+		announced(prefix: Net.Path.Valid) {
+			expect(prefix).toBe(Net.Path.from("room-a"));
+			let update: Net.Announce.Event | undefined = {
+				prefix: Net.Path.from("room-a/bob/camera.hang"),
+				kind: "present",
+				route: { identity: Net.Identity.random(), cost: 0n, available: true, draining: false },
+			};
+			const stream = {
+				next: async () => {
+					const current = update;
+					update = undefined;
+					return current;
+				},
+				close: () => {},
+			};
+			streams.push(stream);
+			return stream as Net.Announce.Consumer;
+		},
+	} as unknown as Net.Origin.Reader);
 	const identity = new Signal(Net.Path.from("alice"));
-	const room = new Room({ connection, identity, prefix: Net.Path.from("room-a") });
+	const room = new Room({ origin, identity, prefix: Net.Path.from("room-a") });
 	try {
 		await flush();
-		expect(room.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
+		expect(room.out.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
 		const [bob] = FakeRemote.created;
 		expect(bob.camera.peek()).toBe(Net.Path.from("room-a/bob/camera.hang"));
 		expect(bob.screen.peek()).toBeUndefined();
 		identity.set(Net.Path.from("carol"));
 		await flush();
-		expect(Object.is(room.remotes.peek().get(Net.Path.from("bob")), bob)).toBe(true);
+		expect(Object.is(room.out.remotes.peek().get(Net.Path.from("bob")), bob)).toBe(true);
 		identity.set(Net.Path.from("bob"));
 		await flush();
 		expect(streams).toHaveLength(1);
-		expect(room.remotes.peek().size).toBe(0);
+		expect(room.out.remotes.peek().size).toBe(0);
 		expect(bob.closed).toBe(true);
 		identity.set(Net.Path.from("alice"));
 		await flush();
-		expect(room.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
+		expect(room.out.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
 	} finally {
 		room.close();
 	}

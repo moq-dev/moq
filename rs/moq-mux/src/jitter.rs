@@ -255,6 +255,20 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
+	/// Reissue a preview held behind a gate that has since opened.
+	pub fn resume_pending(&mut self) -> Option<Ready<K, T>> {
+		let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() else {
+			return None;
+		};
+		let key = pending
+			.held
+			.values()
+			.min_by_key(|ready| (std::cmp::Reverse(ready.generation), ready.decode))?
+			.track
+			.clone();
+		pending.held.remove(&key)
+	}
+
 	/// The new program is emittable. The old program's queued tail is dropped: the switch
 	/// already breaks the program, and draining the tail first would add it to the latency
 	/// of every later frame. Old clocks are kept until adoption for what already went out.
@@ -384,6 +398,22 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		self.committed()
 			.and_then(|committed| committed.old.at(generation, decode))
 			.or_else(|| self.active.at(generation, decode))
+	}
+
+	/// Project a section's position on the current clock, including the first section of
+	/// a sparse track. No projection is available while changing clocks.
+	pub(crate) fn placement(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let engine = self.reading(key);
+		let clock = engine.clock?;
+		if engine.acquire.is_some()
+			|| engine
+				.tracks
+				.get(key)
+				.is_some_and(|track| track.restart != restart || track.generation != clock.generation)
+		{
+			return None;
+		}
+		engine.deadline(&clock, decode)
 	}
 
 	#[cfg(test)]

@@ -281,11 +281,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 
 /// Request the full cache window instead of the default live edge.
 fn replay() -> track::Subscription {
-	track::Subscription::default().with_ranges([track::Range {
-		start: track::Start::Time(0),
-		end: None,
-		..Default::default()
-	}])
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))])
 }
 
 /// Drain N cached groups from a track, in arrival order and in key order.
@@ -1050,6 +1046,8 @@ const FLIGHT_FRAMES: usize = 3_072;
 /// A live group of [`FLIGHT_FRAMES`] on a track with a handler, its live reader at the edge.
 struct Flights {
 	_broadcast: broadcast::Producer,
+	// Held so the handler keeps serving: the track's last producer leaving ends its fills.
+	_track: track::Producer,
 	pool: moq_net::cache::Pool,
 	requests: track::Requests,
 	live: group::Producer,
@@ -1075,6 +1073,7 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	}
 	Flights {
 		_broadcast: broadcast,
+		_track: track,
 		pool,
 		requests,
 		live,
@@ -1114,7 +1113,7 @@ fn replay_flights(ctx: &Flights, payloads: &[Bytes], readers: usize, apart: usiz
 				*read += 1;
 			}
 		}
-		while let Poll::Ready(Ok(fill)) = ctx.requests.poll_requested_fill(&waiter) {
+		while let Poll::Ready(Ok(Some(fill))) = ctx.requests.poll_requested_fill(&waiter) {
 			let start = fill.start();
 			let group = fill.accept(start.group, None).unwrap().expect("a fresh group");
 			let demand = group.demand();
@@ -1194,8 +1193,47 @@ fn bench_flights(c: &mut Criterion) {
 	g.finish();
 }
 
+/// `group_last_timed_id`: each moq-transport join on a timed track reports the live group's
+/// last moq-timestamp Object ID as its Largest Object. Swept over the frames the group holds,
+/// with every fourth frame tied to its predecessor, and the joins asked of it, so a join that
+/// rederives every frame's ID shows as a slope over `frames`.
+fn bench_last_timed_id(c: &mut Criterion) {
+	let mut g = c.benchmark_group("group_last_timed_id");
+	for frames in [16u64, 256, 4096] {
+		let broadcast = broadcast::Producer::new(broadcast::Info::default());
+		let track = broadcast.create_track("video", timed()).unwrap();
+		let stamp = |index: u64| Timestamp::from_millis(1_000 + index - index / 4).unwrap();
+		let mut group = track
+			.append_group(Frame::new(stamp(0), Bytes::from_static(b"f")))
+			.unwrap();
+		for index in 1..frames {
+			group
+				.write_frame(Frame::new(stamp(index), Bytes::from_static(b"f")))
+				.unwrap();
+		}
+		let consumer = group.consume();
+		for joins in [1u64, 100] {
+			g.throughput(Throughput::Elements(joins));
+			g.bench_with_input(
+				BenchmarkId::new(format!("frames={frames}"), joins),
+				&joins,
+				|b, &joins| {
+					b.iter(|| {
+						for _ in 0..joins {
+							black_box(moq_net::fuzz::last_timed_id(&consumer));
+						}
+					});
+				},
+			);
+		}
+		drop(group);
+	}
+	g.finish();
+}
+
 criterion_group!(
 	benches,
+	bench_last_timed_id,
 	bench_write,
 	bench_read,
 	bench_roundtrip,

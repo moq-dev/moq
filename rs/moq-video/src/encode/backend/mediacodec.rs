@@ -44,7 +44,7 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::{Error, Frame, I420};
@@ -75,6 +75,10 @@ const KEY_MAX_B_FRAMES: &str = "max-bframes";
 const KEY_PRIORITY: &str = "priority";
 const KEY_REQUEST_SYNC_FRAME: &str = "request-sync";
 const KEY_VIDEO_BITRATE: &str = "video-bitrate";
+/// `KEY_VIDEO_QP_MIN` and `KEY_VIDEO_QP_MAX`, Android 12 (API 31): bounds on
+/// every frame type's quantizer. An older device ignores keys it does not know.
+const KEY_VIDEO_QP_MIN: &str = "video-qp-min";
+const KEY_VIDEO_QP_MAX: &str = "video-qp-max";
 
 /// `COLOR_FormatYUV420SemiPlanar`: NV12, a full-size luma plane followed by one
 /// interleaved chroma plane. The one raw format every MediaCodec encoder
@@ -156,6 +160,8 @@ pub(crate) struct MediaCodec {
 	keyframe_pending: bool,
 	/// Access units the codec handed back and `receive` has not popped yet.
 	ready: VecDeque<Encoded>,
+	/// The quantizer bounds requested in `format`, for [`Applied`].
+	qp: Qp,
 }
 
 /// Where the encoder is between opening and the end of its stream.
@@ -194,6 +200,14 @@ fn ended() -> Error {
 
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		// Plain CBR rather than `BITRATE_MODE_CBR_FD` only asks for no frame
+		// drops: a vendor's rate control may still drop one.
+		if config.frame_drops == FrameDrops::Never {
+			return Err(super::refuse_frame_drops(
+				NAME,
+				"a vendor's rate control may drop frames under CBR",
+			));
+		}
 		let format = encoder_format(config, mime(config.codec))?;
 		let codec = start(config.codec, &format)?;
 
@@ -217,6 +231,7 @@ impl MediaCodec {
 			frame_index: 0,
 			keyframe_pending: false,
 			ready: VecDeque::new(),
+			qp: config.qp,
 		}))
 	}
 
@@ -495,8 +510,27 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
-		Applied::unconfirmed("low-latency and no-B-frame hints requested, unconfirmed; CBR")
+		// Frame drops stay allowed: open refuses `FrameDrops::Never`.
+		let qp = match (self.qp.min, self.qp.max) {
+			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
+			(Some(min), None) => format!(", QP floor {min} requested"),
+			(None, Some(max)) => format!(", QP ceiling {max} requested, no floor"),
+			(None, None) => String::new(),
+		};
+		Applied::unconfirmed(format!(
+			"low-latency and no-B-frame hints requested, unconfirmed; CBR{qp}"
+		))
 	}
+}
+
+/// The quantizer floor to request: [`Qp::min`], or 0 under a ceiling alone.
+///
+/// A ceiling below the codec's own floor has to pull it down, and the NDK
+/// cannot read that floor before the codec is configured, so a ceiling alone
+/// asks for no lower bound rather than leave a floor above it. Under CBR the
+/// codec aims at the bitrate either way.
+fn requested_floor(qp: Qp) -> Option<u8> {
+	qp.min.or(qp.max.map(|_| 0))
 }
 
 /// The MIME type MediaCodec names `codec` by.
@@ -543,6 +577,14 @@ fn encoder_format(config: &Config, mime: &str) -> Result<MediaFormat, Error> {
 	format.set_i32(KEY_LATENCY, 1);
 	format.set_i32(KEY_LOW_LATENCY, 1);
 	format.set_i32(KEY_MAX_B_FRAMES, 0);
+	// Quantizer bounds are requests too: a codec may ignore them, and none
+	// reports whether it did.
+	if let Some(min) = requested_floor(config.qp) {
+		format.set_i32(KEY_VIDEO_QP_MIN, min.into());
+	}
+	if let Some(max) = config.qp.max {
+		format.set_i32(KEY_VIDEO_QP_MAX, max.into());
+	}
 
 	// State the color space so the encoder writes it into the bitstream's VUI and
 	// a decoder doesn't fall back to guessing it from the frame height. A color
@@ -771,6 +813,73 @@ mod tests {
 
 		// Nothing outstanding: repeat rather than jump back to zero.
 		assert_eq!(take_timestamp(&mut pending, &mut last, 12_345), timestamp(1_000));
+	}
+
+	/// The format asks for exactly the bounds the config sets, a floor of 0
+	/// under a ceiling alone, and none when it sets none, so the codec keeps
+	/// its own.
+	#[test]
+	fn the_qp_bounds_reach_the_format() {
+		for qp in [
+			Qp::default(),
+			Qp::default().with_min(24),
+			Qp::default().with_max(34),
+			Qp::default().with_min(24).with_max(34),
+		] {
+			let config = Config {
+				qp,
+				..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let format = encoder_format(&config, MIME_H264).unwrap();
+			let floor = qp.min.or(qp.max.map(|_| 0));
+			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
+			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
+		}
+	}
+
+	/// A ceiling sharpens a still, detailed picture's periodic keyframe on a
+	/// codec that honors it. Reported rather than asserted: the bounds are
+	/// requests a codec may ignore.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn a_qp_ceiling_requests_a_sharper_keyframe() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let (held, _) = still_keyframe(&at(Qp::default())).expect("a MediaCodec encoder");
+		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).expect("a MediaCodec encoder");
+		assert!(controls.contains("QP ceiling 34 requested"), "{controls}");
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 requested");
+	}
+
+	/// MediaCodec refuses `FrameDrops::Never`, so `Auto` opens openh264 instead
+	/// and `Hardware` fails naming the refusal.
+	#[cfg(feature = "openh264")]
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn ruling_out_frame_drops_falls_past_mediacodec() {
+		use crate::encode::{Backend as Choice, Encoder};
+
+		let never = |backend| Config {
+			backend,
+			frame_drops: FrameDrops::Never,
+			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let encoder = Encoder::new(&never(Choice::Auto)).unwrap();
+		assert_eq!(encoder.name(), super::super::openh264::NAME);
+		assert_eq!(encoder.applied().frame_drops, FrameDrops::Never);
+
+		match Encoder::new(&never(Choice::Hardware)) {
+			Err(Error::NoEncoder(reason)) => {
+				assert!(reason.contains("mediacodec cannot rule out frame drops"), "{reason}")
+			}
+			Err(other) => panic!("expected NoEncoder, got {other:?}"),
+			Ok(_) => panic!("expected NoEncoder, opened an encoder"),
+		}
 	}
 
 	#[test]
