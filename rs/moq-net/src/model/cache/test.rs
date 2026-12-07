@@ -655,3 +655,105 @@ fn resize() {
 	assert_eq!(pool.capacity(), None);
 	assert_eq!(pool.accrue(50), None);
 }
+
+/// Whatever order bytes, edges, finishes, and marks come in, each byte counts in exactly the
+/// counter its group's flags name (computed here from scratch), its session bills exactly a
+/// floor's every byte and a live edge's content, and everything returns to zero once the
+/// groups go: checked against both a budgeted session and one without a budget.
+#[test]
+fn marks_count_every_byte_in_one_class() {
+	use rand::{RngExt, SeedableRng};
+
+	for bounded in [false, true] {
+		for seed in 0..64u64 {
+			let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+			let pool = Pool::new(Config::default().with_capacity(1 << 20).with_pins(None));
+			let edges = Edges::new(bounded.then_some(u64::MAX / 4)).with_history(Duration::from_secs(5));
+			let track = Track::new(pool.clone(), Default::default(), edges.clone(), kio::Weak::new());
+			// Each group: its charge, and the flags the model expects, as (edge, whole, marks).
+			let mut groups: Vec<(Charge, bool, bool, u8)> = Vec::new();
+			for _ in 0..200 {
+				if groups.is_empty() || rng.random_range(0..8) == 0 {
+					groups.push((track.charge(), false, false, 0));
+				}
+				let at = rng.random_range(0..groups.len());
+				let (charge, edge, whole, marks) = &mut groups[at];
+				match rng.random_range(0..7) {
+					0 => {
+						charge.add(rng.random_range(1..5_000));
+					}
+					1 => charge.sub(rng.random_range(1..5_000)),
+					2 => {
+						charge.promote();
+						// Promoting a demoted group is a no-op.
+						*edge |= !charge.counted;
+					}
+					3 => {
+						charge.demote();
+						*edge = false;
+					}
+					4 => {
+						charge.finish(true);
+						*whole = true;
+					}
+					5 | 6 => {
+						let mark = Mark::ALL[rng.random_range(0..Mark::ALL.len())];
+						let on = rng.random_bool(0.5);
+						charge.mark(mark, on);
+						match on {
+							true => *marks |= mark.bit(),
+							false => *marks &= !mark.bit(),
+						}
+					}
+					_ => unreachable!(),
+				}
+				if rng.random_range(0..32) == 0 {
+					groups.swap_remove(at);
+				}
+
+				// The model: each group's bytes in the class its flags name.
+				let (mut kept, mut pins, mut floating, mut held, mut billed) = (0, 0, 0, 0, 0);
+				for (charge, edge, whole, marks) in &groups {
+					let mut flags = 0;
+					if *edge {
+						flags |= EDGE;
+					}
+					if *whole {
+						flags |= FINAL;
+					}
+					for mark in Mark::ALL {
+						if marks & mark.bit() != 0 {
+							flags |= mark.flag();
+						}
+					}
+					let content = charge.content;
+					let fixed = charge.bytes - content;
+					for (part, bytes) in [(Part::Content, content), (Part::Fixed, fixed)] {
+						match part.class(flags, bounded) {
+							Class::Pinned => kept += bytes,
+							Class::Pin => {
+								kept += bytes;
+								pins += bytes;
+							}
+							Class::Floor => floating += bytes,
+							Class::Held => held += bytes,
+							Class::Free => {}
+						}
+						if part.billed(flags) {
+							billed += bytes;
+						}
+					}
+				}
+				assert_eq!(pool.kept(), kept, "seed {seed}");
+				assert_eq!(pool.pins(), pins, "seed {seed}");
+				assert_eq!(pool.floating(), floating, "seed {seed}");
+				assert_eq!(pool.held(), held, "seed {seed}");
+				assert_eq!(edges.used(), if bounded { billed } else { 0 }, "seed {seed}");
+			}
+			drop(groups);
+			assert_eq!(pool.used(), 0);
+			assert_eq!((pool.kept(), pool.pins(), pool.floating(), pool.held()), (0, 0, 0, 0));
+			assert_eq!(edges.used(), 0);
+		}
+	}
+}
