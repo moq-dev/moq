@@ -589,10 +589,29 @@ test("lowest follows the lowest reading connection", async () => {
 	backup.allocator.close();
 });
 
+test("lowest holds while its only reader has no estimate", () => {
+	const primary = connection(undefined);
+	const backup = connection(5_000_000);
+	const lowest = Allocator.lowest([primary.allocator, backup.allocator]);
+
+	const producer = track(VIDEO);
+	const reservation = lowest.reserve(producer.demand(), 10_000_000);
+	expect(reservation.peek()).toBe(5_000_000);
+
+	// Not the idle backup's would-be slice: the connection carrying the track has no estimate.
+	hooks.subscribeIn(producer, undefined, primary.audience);
+	expect(reservation.peek()).toBeUndefined();
+
+	reservation.close();
+	primary.allocator.close();
+	backup.allocator.close();
+});
+
 test("lowest claims on every connection and releases them all", () => {
 	const left = connection(4_000_000);
 	const right = connection(4_000_000);
-	const lowest = Allocator.lowest([Allocator.lowest([left.allocator]), right.allocator]);
+	// A connection passed twice claims once.
+	const lowest = Allocator.lowest([Allocator.lowest([left.allocator]), right.allocator, left.allocator]);
 
 	const sibling = track(VIDEO);
 	hooks.subscribeIn(sibling, undefined, left.audience);

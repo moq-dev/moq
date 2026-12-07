@@ -954,6 +954,13 @@ fn lowest_follows_the_lowest_reading_connection() {
 	primary.estimate.set(None).unwrap();
 	assert_eq!(reservation.rate(), None);
 
+	// A reader without an estimate holds the rate rather than following an idle connection.
+	backup.estimate.set(Some(bps(1_000_000))).unwrap();
+	let primary_sub = watched_by(&producer, primary.audience);
+	assert_eq!(reservation.rate(), None, "the only reader has no estimate");
+	drop(primary_sub);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+
 	reservation.update(bps(500_000));
 	primary.estimate.set(Some(bps(2_000_000))).unwrap();
 	assert_eq!(
@@ -1020,6 +1027,27 @@ fn lowest_is_probed_once_every_counted_connection_is() {
 	);
 	allocator.set_target(Some(Rate::ZERO));
 	assert!(!grant.probed(), "the override reaches every connection");
+}
+
+/// A stateless read drops a connection gone for good, as a poll does, and a connection
+/// passed twice claims once.
+#[test]
+fn lowest_drops_a_gone_connection_when_read() {
+	let primary = Connection::new(200_000);
+	let backup = Connection::new(3_000_000);
+	let allocator = Allocator::lowest([
+		primary.allocator.clone(),
+		backup.allocator.clone(),
+		primary.allocator.clone(),
+	]);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = allocator.reserve(&producer.demand(), bps(10_000_000));
+	assert_eq!(registered(&allocator), 2, "one claim per connection");
+	assert_eq!(reservation.rate(), Some(bps(200_000)));
+
+	drop(primary.estimate);
+	assert_eq!(reservation.rate(), Some(bps(3_000_000)));
+	assert_eq!(reservation.consume().peek(), Some(bps(3_000_000)));
 }
 
 /// Combining flattens, so a combination of combinations claims once per connection.

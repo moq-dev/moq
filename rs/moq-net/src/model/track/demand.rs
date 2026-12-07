@@ -496,6 +496,11 @@ impl Subscriptions {
 
 	/// Whether `audience` holds a subscription, arming `waiter` for that to change.
 	pub(super) fn poll_seated(&mut self, audience: Audience, waiter: &kio::Waiter) -> bool {
+		if !self.seated.contains_key(&audience) {
+			// Drop the lists of connections nothing watches any more, which would otherwise
+			// stay for the track's life as sessions turn over.
+			self.seated.retain(|_, list| !list.is_empty());
+		}
 		waiter.register(self.seated.entry(audience).or_default());
 		self.audiences.contains_key(&audience)
 	}

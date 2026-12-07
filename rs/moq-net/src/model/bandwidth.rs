@@ -537,22 +537,29 @@ impl Allocator {
 	///
 	/// A connection's readers are the subscriptions its own sessions serve, so take each
 	/// allocator from its session or connection. A connection whose estimate is gone for
-	/// good drops out; the reservation reports `None` while no connection has an estimate,
-	/// and once none of them ever will, closes as a single one does.
+	/// good drops out, and one passed twice counts once. The reservation reports `None`
+	/// while none of the connections it follows has an estimate, including when every one
+	/// reading the track lacks one, and once none of them ever will, closes as a single one does.
 	///
 	/// Each connection still probes for its own claim. [`set_target`](Self::set_target)
 	/// overrides every connection's target. This allocator has no registry of its own, so a
 	/// `Client::with_allocator` (with the `async` feature) handed one probes for nothing and
 	/// tells its readers apart from nobody's.
 	pub fn lowest(allocators: impl IntoIterator<Item = Allocator>) -> Self {
-		let dividers = allocators
-			.into_iter()
-			.flat_map(|allocator| match allocator.0 {
+		let mut dividers: Vec<Divider> = Vec::new();
+		for allocator in allocators {
+			let flat = match allocator.0 {
 				Kind::One(divider) => vec![divider],
 				Kind::Lowest(dividers) => dividers.to_vec(),
-			})
-			.collect();
-		Self(Kind::Lowest(dividers))
+			};
+			// A connection passed twice claims once, or its track would compete with itself.
+			for divider in flat {
+				if !dividers.iter().any(|known| known.registry.is_clone(&divider.registry)) {
+					dividers.push(divider);
+				}
+			}
+		}
+		Self(Kind::Lowest(dividers.into()))
 	}
 
 	/// The dividers this allocator claims on.
@@ -674,7 +681,7 @@ impl Allocator {
 	/// rather than encode at zero. While nothing is subscribed to the track it reports
 	/// the slice the track would get back, without claiming it from the others. On a
 	/// session's allocator only that session's subscriptions (or its connection's, across
-	/// reconnects) count; on one built with [`new`](Self::new) every consumer does.
+	/// reconnects) count; on one no session adopted, every consumer does.
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
 		Reservation(match &self.0 {
 			Kind::One(divider) => Claims::One(divider.reserve(track, max)),
@@ -711,7 +718,7 @@ impl Reservation {
 			Claims::Lowest(claims) => {
 				let mut lowest = Lowest::default();
 				for claim in claims {
-					lowest.add(claim.share.slice(), false);
+					lowest.add(claim.share.live(), false);
 				}
 				lowest.rate()
 			}
@@ -806,32 +813,47 @@ struct Lowest {
 	read: Option<(Rate, bool)>,
 	/// The lowest slice of any connection with an estimate, and whether every one probes.
 	any: Option<(Rate, bool)>,
+	/// Whether any connection reads the track, estimate or not: one without an estimate
+	/// says to hold the rate, never to follow an idle connection's would-be slice.
+	reader: bool,
 }
 
 impl Lowest {
-	/// Count one connection's slice, `None` without an estimate, and whether it is probed.
-	fn add(&mut self, slice: Option<Slice>, probed: bool) {
-		let Some(slice) = slice else {
+	/// Count one connection's reading, `None` once it dropped out, and whether it is probed.
+	fn add(&mut self, reading: Option<Reading>, probed: bool) {
+		let Some(reading) = reading else {
+			return;
+		};
+		self.reader |= reading.read;
+		let Some(rate) = reading.rate else {
 			return;
 		};
 		let fold = |current: Option<(Rate, bool)>| match current {
-			Some((rate, all)) => (rate.min(slice.rate), all && probed),
-			None => (slice.rate, probed),
+			Some((lowest, all)) => (lowest.min(rate), all && probed),
+			None => (rate, probed),
 		};
 		self.any = Some(fold(self.any));
-		if slice.read {
+		if reading.read {
 			self.read = Some(fold(self.read));
 		}
 	}
 
-	/// The slice followed, or `None` while no connection has an estimate.
+	/// The readers' lowest while any connection reads the track, else every connection's.
+	fn followed(&self) -> Option<(Rate, bool)> {
+		match self.reader {
+			true => self.read,
+			false => self.any,
+		}
+	}
+
+	/// The slice followed, or `None` while none of the connections it follows has an estimate.
 	fn rate(&self) -> Option<Rate> {
-		self.read.or(self.any).map(|(rate, _)| rate)
+		self.followed().map(|(rate, _)| rate)
 	}
 
 	/// Whether every connection counted toward [`Self::rate`] is probed, so it can rise.
 	fn probed(&self) -> bool {
-		self.read.or(self.any).is_some_and(|(_, probed)| probed)
+		self.followed().is_some_and(|(_, probed)| probed)
 	}
 }
 
@@ -1157,13 +1179,33 @@ struct Share {
 impl Share {
 	/// This share's slice right now.
 	fn grant(&self) -> Option<Rate> {
-		self.slice().map(|slice| slice.rate)
+		self.reading().and_then(|reading| reading.rate)
 	}
 
-	/// This share's slice right now, and whether its connection reads the track.
-	fn slice(&self) -> Option<Slice> {
-		let estimate = self.estimate.peek()?;
-		self.grants.slice(&self.registry, estimate, self.id)
+	/// This share's slice right now and whether its connection reads the track, `None` once
+	/// its track closed.
+	fn reading(&self) -> Option<Reading> {
+		let estimate = self.estimate.peek();
+		// Divided over nothing without an estimate, which still says whether the track is read.
+		let slice = self.grants.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
+		Some(Reading {
+			rate: estimate.map(|_| slice.rate),
+			read: slice.read,
+		})
+	}
+
+	/// [`Self::reading`], or `None` once the estimate or the registry is gone for good, as
+	/// [`poll_lowest`] drops such a connection out.
+	fn live(&self) -> Option<Reading> {
+		match self.gone() {
+			true => None,
+			false => self.reading(),
+		}
+	}
+
+	/// Whether the estimate or the registry is gone for good.
+	fn gone(&self) -> bool {
+		self.estimate.is_closed() || self.registry.is_closed()
 	}
 
 	/// Whether a session probes for this share's registry, toward a target above zero.
@@ -1177,7 +1219,7 @@ impl Share {
 	/// This share's slice and whether a session probes for it, arming `waiter` for
 	/// everything that could move either: the estimate, the registry, and each
 	/// track's demand. Errors once the estimate or the registry is gone for good.
-	fn poll_slice(&mut self, waiter: &kio::Waiter) -> Result<(Option<Slice>, bool)> {
+	fn poll_slice(&mut self, waiter: &kio::Waiter) -> Result<(Option<Reading>, bool)> {
 		// Drain the estimate rather than polling it once. A poll that returns Ready
 		// registers no waker, and this share may still conclude its own slice didn't
 		// move (its reservation caps it, so most estimate changes don't reach it) and
@@ -1206,12 +1248,17 @@ impl Share {
 		// or wakes this waiter.
 		self.grants.watch.park(waiter);
 
-		let slice = self
-			.estimate
-			.peek()
-			.and_then(|estimate| self.grants.slice(&self.registry, estimate, self.id));
-		Ok((slice, self.probed()))
+		Ok((self.reading(), self.probed()))
 	}
+}
+
+/// One connection's view of a claim.
+#[derive(Copy, Clone)]
+struct Reading {
+	/// Its slice, `None` while the connection has no estimate.
+	rate: Option<Rate>,
+	/// Whether the connection reads the claim's track.
+	read: bool,
 }
 
 /// One claim's slice of its connection's estimate.
@@ -1497,9 +1544,9 @@ fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rat
 	let mut lowest = Lowest::default();
 	for share in shares.iter_mut() {
 		// One gone for good drops out.
-		if let Ok((slice, probed)) = share.poll_slice(waiter) {
+		if let Ok((reading, probed)) = share.poll_slice(waiter) {
 			live = true;
-			lowest.add(slice, probed);
+			lowest.add(reading, probed);
 		}
 	}
 	live.then(|| (lowest.rate(), lowest.probed()))
@@ -1527,6 +1574,16 @@ enum Inner {
 }
 
 impl Consumer {
+	/// Whether what this reads is gone for good.
+	fn is_closed(&self) -> bool {
+		match &self.inner {
+			Inner::Whole(state) => state.is_closed(),
+			Inner::Share(share) => share.gone(),
+			Inner::Lowest(shares) => shares.iter().all(Share::gone),
+			Inner::Unavailable => false,
+		}
+	}
+
 	/// Get the current bandwidth estimate synchronously.
 	pub fn peek(&self) -> Option<Rate> {
 		match &self.inner {
@@ -1535,7 +1592,7 @@ impl Consumer {
 			Inner::Lowest(shares) => {
 				let mut lowest = Lowest::default();
 				for share in shares {
-					lowest.add(share.slice(), false);
+					lowest.add(share.live(), false);
 				}
 				lowest.rate()
 			}
@@ -1560,7 +1617,7 @@ impl Consumer {
 			Inner::Lowest(shares) => {
 				let mut lowest = Lowest::default();
 				for share in shares {
-					lowest.add(share.slice(), share.probed());
+					lowest.add(share.live(), share.probed());
 				}
 				lowest.probed()
 			}
@@ -1607,7 +1664,7 @@ impl Consumer {
 			// arming anything rather than reporting a `None` the caller would re-read forever.
 			Inner::Unavailable => return Poll::Pending,
 			Inner::Share(share) => match share.poll_slice(waiter) {
-				Ok((slice, probed)) => (slice.map(|slice| slice.rate), probed),
+				Ok((reading, probed)) => (reading.and_then(|reading| reading.rate), probed),
 				Err(err) => return Poll::Ready(Err(err)),
 			},
 			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {

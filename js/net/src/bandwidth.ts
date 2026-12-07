@@ -166,6 +166,12 @@ interface Slice {
 	read: boolean;
 }
 
+/** A {@link Slice} whose rate is `undefined` while the connection has no estimate. */
+interface Reading {
+	rate: number | undefined;
+	read: boolean;
+}
+
 interface Registry {
 	peek(id: number): number | undefined;
 	update(id: number, max: number): void;
@@ -212,6 +218,11 @@ function shareOf(plan: Plan, entry: Entry, audience: Audience | undefined): Slic
 	if (!demanded(entry, audience)) return { rate: plan.rejoin(entry), read: false };
 	const rate = plan.grant(entry.id);
 	return rate === undefined ? undefined : { rate, read: true };
+}
+
+/** Whether `entry`'s track is read through this connection, as {@link shareOf} would say. */
+function reading(entry: Entry, audience: Audience | undefined): boolean {
+	return entry.demand?.closed.peek() === undefined && demanded(entry, audience);
 }
 
 function ceiling(max: number): number {
@@ -384,19 +395,24 @@ class Divider {
 		for (const entry of entries) {
 			const slice = plan && shareOf(plan, entry, audience);
 			entry.rate.set(slice?.rate);
-			entry.read.set(slice?.read ?? false);
+			// Read without an estimate too, which a combined reservation tells from idle.
+			entry.read.set(plan ? (slice?.read ?? false) : reading(entry, audience));
 		}
 	}
 
-	/** Claim `id`'s slice right now, stateless unlike its published signals. */
-	slice(id: number): Slice | undefined {
+	/**
+	 * Claim `id`'s slice right now, its rate `undefined` without an estimate, stateless unlike its
+	 * published signals.
+	 */
+	slice(id: number): Reading | undefined {
 		if (!this.#alive.peek()) return undefined;
-		const estimate = this.#estimate?.peek();
-		if (estimate == null) return undefined;
 		const entries = this.entries.peek();
 		const entry = entries.find((candidate) => candidate.id === id);
 		if (!entry) return undefined;
-		return shareOf(this.#plan(estimate, entries), entry, this.#audience.peek());
+		const audience = this.#audience.peek();
+		const estimate = this.#estimate?.peek();
+		if (estimate == null) return { rate: undefined, read: reading(entry, audience) };
+		return shareOf(this.#plan(estimate, entries), entry, audience);
 	}
 
 	/** Throw when `entries`' ceilings sum above the limit. */
@@ -517,8 +533,9 @@ export class Allocator implements Handle {
 	 * single connection does.
 	 *
 	 * A connection's readers are the subscriptions its own sessions serve, so take each allocator
-	 * from its connection (`Connection.Reload.allocator`). A closed one drops out; the reservation
-	 * reports `undefined` while no connection has an estimate.
+	 * from its connection's `allocator`, and combine again when one changes: a closed one drops
+	 * out. The reservation reports `undefined` while none of the connections it follows has an
+	 * estimate, including when every one reading the track lacks one.
 	 *
 	 * It returns a borrowing {@link Handle}, not an {@link Allocator}: an `Allocator` owns its
 	 * estimate and must be closed, but this combination owns none of its connections, so it has
@@ -532,7 +549,8 @@ export class Allocator implements Handle {
 		for (const allocator of allocators) {
 			const of = dividersOf.get(allocator);
 			if (!of) throw new TypeError("Allocator.lowest follows only allocators and other lowest handles");
-			dividers.push(...of);
+			// A connection passed twice claims once, or its track would compete with itself.
+			for (const divider of of) if (!dividers.includes(divider)) dividers.push(divider);
 		}
 		const lowest = new Lowest(dividers);
 		dividersOf.set(lowest, dividers);
@@ -714,18 +732,21 @@ class Lowest implements Handle {
 }
 
 /**
- * The lowest slice among the connections that read the track, else among those with an estimate,
- * else `undefined`. Mirrors the Rust `Lowest`.
+ * The lowest slice among the connections that read the track while any does, else among those
+ * with an estimate; `undefined` when none of those has one. Mirrors the Rust `Lowest`.
  */
 function lowestOf(slices: readonly (readonly [number | undefined, boolean])[]): number | undefined {
 	let read: number | undefined;
 	let any: number | undefined;
+	// A reader without an estimate still counts, so the sender holds rather than follows an idle one.
+	let reader = false;
 	for (const [rate, reading] of slices) {
+		reader ||= reading;
 		if (rate === undefined) continue;
 		any = any === undefined ? rate : Math.min(any, rate);
 		if (reading) read = read === undefined ? rate : Math.min(read, rate);
 	}
-	return read ?? any;
+	return reader ? read : any;
 }
 
 let makeViewer: (reservation: Reservation) => Viewer;
