@@ -102,6 +102,19 @@ skipping inside the Nix shell.
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- kixel-ai/dotfiles: `nixos/modules/ci-nvidia-workflows.nix` admits
+  `moq/.github/workflows/queue-nvidia.yml@refs/heads/main` for `moq-dev`
+  (https://github.com/kixel-ai/dotfiles/issues/707); check that the `moq-dev`
+  runner group `public-nvidia` lists it under its selected workflows.
+- Maintainer (action): once the caller in `queue.yml` is on `main`, add
+  `NVIDIA gate / Tests` (GitHub Actions) to the `main` ruleset's required
+  status checks beside `Merge queue / CI`, then dispatch
+  `gh workflow run queue-pr.yml -f sha=<head>` for each open main PR whose head
+  predates the placeholder; check a new main PR shows the context skipped and
+  a moq-video merge group runs it on `public-nvidia`.
+
 ## Related
 
 - [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
