@@ -1,0 +1,30 @@
+import { expect, test } from "bun:test";
+import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { defined } from "./defined.test-util.ts";
+import { Timescale, Timestamp } from "./time.ts";
+
+// An ordered metadata read returns groups in key order with headers alone, and a group a newer one
+// superseded before the read reached it as its gap. Mirrors the libmoq `meta_reads_dropped_groups_as_gaps`.
+test("an ordered metadata read returns gaps and header-only groups in key order", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const reader = broadcast.consume().meta("video").subscribe().ordered();
+	for (const at of [0, 1]) {
+		const group = track.appendGroup({ payload: new Uint8Array(10), timestamp: Timestamp.fromMillis(at) });
+		group.finish();
+	}
+
+	const gap = await reader.nextItem();
+	expect(gap?.kind).toBe("gap");
+	expect(gap?.kind === "gap" && [gap.start, gap.end]).toEqual([0n, 1n]);
+
+	const group = defined((await reader.nextItem())?.group);
+	expect(group.start).toBe(1n);
+	const header = defined(await group.nextHeader());
+	expect([header.size, header.timestamp.value]).toEqual([10, 1n]);
+	expect(await group.nextHeader()).toBeUndefined();
+
+	reader.close();
+	track.finish();
+	broadcast.close();
+});

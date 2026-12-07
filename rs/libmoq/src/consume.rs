@@ -1172,7 +1172,7 @@ impl Consume {
 						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
 					}
 				}
-				Self::run_meta(on_read, track, close).await
+				Self::run_meta(on_read, track.ordered(), close).await
 			}))
 			.await;
 
@@ -1188,25 +1188,43 @@ impl Consume {
 
 	async fn run_meta(
 		callback: OnMeta,
-		mut track: moq_net::meta::Subscriber,
+		mut track: moq_net::meta::Ordered,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		// Deliver every header in start order, as `run_raw` delivers frames: a group read past,
+		// skipped or failed partway, arrives as a gap, and only the track's own end ends this.
+		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop` must unwind
 		// the whole task rather than fall through to the outer loop.
 		loop {
-			let mut group = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Group>, Error>> {
+			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
 					return Poll::Ready(Ok(RawStep::Stop));
 				}
-				Poll::Ready(Ok(match ready!(track.poll_recv_group(waiter))? {
-					Some(group) => RawStep::Item(group),
+				Poll::Ready(Ok(match ready!(track.poll_next_item(waiter))? {
+					Some(item) => RawStep::Item(item),
 					None => RawStep::End,
 				}))
 			})
 			.await?
 			{
-				RawStep::Item(group) => group,
+				RawStep::Item(item) => item,
 				RawStep::End | RawStep::Stop => return Ok(()),
+			};
+
+			let mut group = match item {
+				moq_net::meta::Item::Group(group) => group,
+				moq_net::meta::Item::Gap { range, error, .. } => {
+					let gap = RawGap::new(range, error);
+					callback.read(&moq_meta_read {
+						kind: moq_raw_read_kind::MOQ_RAW_READ_GAP,
+						header: moq_header::default(),
+						gap: gap.to_c(),
+					});
+					continue;
+				}
+				// An item this version does not know is nothing to deliver.
+				_ => continue,
 			};
 
 			loop {
