@@ -182,10 +182,8 @@ pub(crate) struct Candidates {
 	/// The family the next candidate should come from.
 	next: Family,
 
-	/// How long the first candidate waits for the full answer, and whether that
-	/// wait has already happened.
-	delay: Duration,
-	delayed: bool,
+	/// How long the first candidate waits for the full answer, taken by that wait.
+	delay: Option<Duration>,
 
 	/// The local socket candidates are adapted to, and whether it is dual-stack.
 	local: Option<(SocketAddr, bool)>,
@@ -200,9 +198,8 @@ pub(crate) struct Candidates {
 	/// the `unreachable` ones are worth dialing at all.
 	usable: bool,
 
-	/// How many candidates have been handed out, against `limit`.
+	/// How many candidates have been handed out.
 	count: usize,
-	limit: usize,
 }
 
 impl Default for Candidates {
@@ -215,14 +212,12 @@ impl Default for Candidates {
 			// Only until an answer says otherwise. RFC 8305 section 4: absent a
 			// preference, IPv6 goes first.
 			next: Family::V6,
-			delay: DEFAULT_RESOLUTION_DELAY,
-			delayed: false,
+			delay: Some(DEFAULT_RESOLUTION_DELAY),
 			local: None,
 			unreachable: VecDeque::new(),
 			seen: HashSet::new(),
 			usable: false,
 			count: 0,
-			limit: usize::MAX,
 		}
 	}
 }
@@ -257,7 +252,7 @@ impl Candidates {
 		Self {
 			full: Query::start(domain, port, Lookup::Full),
 			ipv4: Query::start(domain, port, Lookup::Ipv4),
-			delay,
+			delay: Some(delay),
 			..Default::default()
 		}
 	}
@@ -294,20 +289,8 @@ impl Candidates {
 		self
 	}
 
-	/// Hand out at most `max` candidates.
-	///
-	#[cfg(test)]
-	pub(crate) fn with_limit(mut self, max: usize) -> Self {
-		self.limit = max;
-		self
-	}
-
 	/// The next address to dial, or `None` once every answer has been handed out.
 	pub(crate) async fn next(&mut self) -> Option<SocketAddr> {
-		if self.count >= self.limit {
-			return None;
-		}
-
 		loop {
 			// Fold in whatever has answered since the last candidate went out. Without
 			// this, a fast-lane address still sitting in the queue would be handed out
@@ -326,9 +309,11 @@ impl Candidates {
 				// give the platform's own choice a chance to land. Only the first
 				// candidate waits: after that the families alternate anyway, and the
 				// stagger between attempts dwarfs this.
-				if self.count == 0 && !self.delayed && self.full.pending() {
-					self.delayed = true;
-					let _ = kio::clock::timeout(self.delay, self.answer_full()).await;
+				if self.count == 0
+					&& self.full.pending()
+					&& let Some(delay) = self.delay.take()
+				{
+					let _ = kio::clock::timeout(delay, self.answer_full()).await;
 					continue;
 				}
 
@@ -547,7 +532,7 @@ impl Candidates {
 		Self {
 			full: Query::slow(full.0, full.1),
 			ipv4: Query::slow(ipv4.0, ipv4.1),
-			delay: Duration::ZERO,
+			delay: None,
 			..Default::default()
 		}
 	}
@@ -643,13 +628,6 @@ mod tests {
 
 		let candidates = answered(&["[2001:db8::1]:443", "1.2.3.4:443"]);
 		assert_eq!(drain(candidates).await, addrs(&["[2001:db8::1]:443", "1.2.3.4:443"]));
-	}
-
-	/// A limited candidate set keeps the platform's first address.
-	#[tokio::test]
-	async fn a_single_attempt_follows_the_resolver() {
-		let candidates = answered(&["1.2.3.4:443", "[2001:db8::1]:443"]).with_limit(1);
-		assert_eq!(drain(candidates).await, addrs(&["1.2.3.4:443"]));
 	}
 
 	#[tokio::test]
@@ -761,7 +739,7 @@ mod tests {
 			),
 			(&addrs(&["1.2.3.4:443"]), Duration::ZERO),
 		);
-		candidates.delay = DEFAULT_RESOLUTION_DELAY;
+		candidates.delay = Some(DEFAULT_RESOLUTION_DELAY);
 
 		let start = kio::clock::now();
 		assert_eq!(candidates.next().await, Some(addr("[2001:db8::1]:443")));
@@ -781,7 +759,7 @@ mod tests {
 			(&[], Duration::from_secs(30)),
 			(&addrs(&["1.2.3.4:443"]), Duration::ZERO),
 		);
-		candidates.delay = DEFAULT_RESOLUTION_DELAY;
+		candidates.delay = Some(DEFAULT_RESOLUTION_DELAY);
 
 		let start = kio::clock::now();
 		assert_eq!(candidates.next().await, Some(addr("1.2.3.4:443")));
@@ -793,7 +771,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn ipv4_does_not_wait_for_a_failed_full_lookup() {
 		let mut candidates = Candidates::slow((&[], Duration::ZERO), (&addrs(&["1.2.3.4:443"]), Duration::ZERO));
-		candidates.delay = DEFAULT_RESOLUTION_DELAY;
+		candidates.delay = Some(DEFAULT_RESOLUTION_DELAY);
 		candidates.full.call = Some(tokio::spawn(async { Err(io::Error::other("nope")) }));
 
 		let start = kio::clock::now();
@@ -809,7 +787,7 @@ mod tests {
 			(&[], Duration::from_secs(30)),
 			(&addrs(&["1.2.3.4:443", "5.6.7.8:443"]), Duration::ZERO),
 		);
-		candidates.delay = DEFAULT_RESOLUTION_DELAY;
+		candidates.delay = Some(DEFAULT_RESOLUTION_DELAY);
 
 		assert_eq!(candidates.next().await, Some(addr("1.2.3.4:443")));
 

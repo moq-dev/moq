@@ -65,10 +65,45 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 			}
 
 			let name = node.name().filter(|name| !name.is_empty()).unwrap_or(capabilities.card);
-			Some(super::Camera { id: path, name })
+			let kind = kind(&capabilities.driver, node.path());
+			Some(super::Camera { id: path, name, kind })
 		})
 		.collect();
 	Ok(cameras)
+}
+
+/// What kind of camera a V4L2 node is, as its driver and the kernel's device
+/// model say: a driver that makes frames in software is virtual, and a USB
+/// camera's port says whether it is wired into the computer or plugged in.
+fn kind(driver: &str, path: &std::path::Path) -> Option<super::CameraKind> {
+	if VIRTUAL.contains(&driver) {
+		return Some(super::CameraKind::Virtual);
+	}
+	let device = std::fs::canonicalize(
+		std::path::Path::new("/sys/class/video4linux")
+			.join(path.file_name()?)
+			.join("device"),
+	)
+	.ok()?;
+	// A UVC node's device is a USB interface, whose parent is the USB device.
+	if !device.to_string_lossy().contains("/usb") {
+		return None;
+	}
+	removable(&std::fs::read_to_string(device.parent()?.join("removable")).ok()?)
+}
+
+/// The V4L2 drivers that make frames in software rather than from a sensor.
+const VIRTUAL: [&str; 2] = ["vivid", "v4l2 loopback"];
+
+/// A USB device's `removable` attribute as a camera kind: its port is wired
+/// into the computer, or one a device is plugged into. Ports the firmware does
+/// not describe read `unknown`, which says nothing.
+fn removable(value: &str) -> Option<super::CameraKind> {
+	match value.trim() {
+		"fixed" => Some(super::CameraKind::BuiltIn),
+		"removable" => Some(super::CameraKind::External),
+		_ => None,
+	}
 }
 
 /// Whether the device offers a capture format [`Source`] converts.

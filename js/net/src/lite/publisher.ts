@@ -2593,6 +2593,8 @@ export class Publisher {
 						finished = true;
 						return true;
 					}
+					case "group":
+						break;
 				}
 
 				const group = recv.group;

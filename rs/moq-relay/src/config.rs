@@ -1672,6 +1672,14 @@ max_streams = 64
 				},
 				source: "app",
 			},
+			Case {
+				name: "signed-int-from-file",
+				toml: "[cluster.lan]\nenabled = true\npriority = -1\n",
+				cli: &[],
+				key: "cluster.lan.priority",
+				check: |config| assert_eq!(config.cluster.lan.priority, Some(-1)),
+				source: "priority",
+			},
 		]);
 	}
 

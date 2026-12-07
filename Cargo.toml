@@ -123,6 +123,8 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+# An exhaustive model checker for pure state machines, published from kixel-ai/rust2.
+kla = "0.3.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.3.0"
 # H.265 bitstream syntax, published from moq-dev/kodecs.

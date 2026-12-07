@@ -1555,6 +1555,104 @@ const CUE: &[u8] = &[
 	0xdf, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xad, 0x25, 0xe8, 0x39,
 ];
 
+#[tokio::test(start_paused = true)]
+async fn a_failed_track_drains_before_its_pmt_entry_is_withdrawn() {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	let (_, mut failed) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let (_, mut kept) = aac_track(&mut broadcast, &mut catalog, Some(OTHER_AUDIO_PID));
+	let mut export = export_of(&consumer).await;
+	let start = kio::clock::now();
+	let mut frames = Vec::new();
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut failed, 0x41), (&mut kept, 0x42)],
+		0,
+		3_000,
+	)
+	.await;
+	drop(failed);
+	live(&mut export, &mut frames, start, &mut [(&mut kept, 0x42)], 3_000, 7_000).await;
+
+	assert_eq!(
+		layouts(&tables(&frames, OWN_PMT_PID)),
+		[
+			(0, vec![(AUDIO, AUDIO_PID), (AUDIO, OTHER_AUDIO_PID)]),
+			(1, vec![(AUDIO, OTHER_AUDIO_PID)])
+		]
+	);
+	let (withdrawn, table) = tables_at(&frames, OWN_PMT_PID)
+		.into_iter()
+		.find(|(_, table)| table.version == 1)
+		.unwrap();
+	assert_eq!(table.pcr_pid, OTHER_AUDIO_PID);
+	let packets: Vec<_> = packets(&frames).collect();
+	assert!(packets[withdrawn + 1..].iter().all(|packet| pid(packet) != AUDIO_PID));
+	assert_eq!(marks(&frames, AUDIO_PID, &[0x41]).len(), 150);
+	assert!(marks(&frames, OTHER_AUDIO_PID, &[0x42]).len() > 150);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cue_just_past_its_placement_still_goes_out_before_the_splice() {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	let (_, mut audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let cue = broadcast.unique_track(".scte35", hang::container::track_info(hang::catalog::PRIORITY.video));
+	catalog.modify(None).unwrap().ext.mpegts.tracks.insert(
+		cue.name().to_string(),
+		super::catalog::Track {
+			pid: DATA_PID,
+			verbatim: Some(super::catalog::Verbatim::new(0x86, super::catalog::Framing::Section)),
+			..super::catalog::Track::new(DATA_PID)
+		},
+	);
+	let mut cue = Writer::new(cue, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut export = export_of(&consumer).await;
+	let start = kio::clock::now();
+	let mut frames = Vec::new();
+	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x41)], 0, 5_020).await;
+	kio::clock::sleep_until(start.saturating_add(Duration::from_millis(5_011))).await;
+
+	let time_signal = |splice_ms: u32| {
+		let mut section = vec![0xfc, 0x30, 0x16, 0, 0];
+		section.extend_from_slice(&90_000u32.to_be_bytes()); // pts_adjustment: one second
+		section.extend_from_slice(&[0, 0xff, 0xf0, 5, 6, 0xfe]);
+		section.extend_from_slice(&(splice_ms * 90 - 90_000).to_be_bytes());
+		section.extend_from_slice(&[0, 0]);
+		section.extend_from_slice(&super::psi::CRC.checksum(&section).to_be_bytes());
+		section
+	};
+	let upcoming = time_signal(4_000);
+	let expired = time_signal(3_005);
+	for (placement, section) in [(3_000, &upcoming), (3_001, &expired)] {
+		cue.write(Frame {
+			timestamp: moq_net::Timestamp::from_millis(placement).unwrap(),
+			decode: None,
+			duration: None,
+			payload: bytes::Bytes::copy_from_slice(section),
+			keyframe: true,
+		})
+		.unwrap();
+		cue.cut(None).unwrap();
+	}
+	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x41)], 5_020, 7_000).await;
+
+	let frame = frames
+		.iter()
+		.find(|frame| frame.payload.windows(upcoming.len()).any(|payload| payload == upcoming))
+		.expect("the timed cue survived");
+	let stamp = Duration::try_from(frame.timestamp).unwrap();
+	assert!(
+		(Duration::from_secs(3)..Duration::from_secs(4)).contains(&stamp),
+		"{stamp:?}"
+	);
+	assert!(
+		frames
+			.iter()
+			.all(|frame| { !frame.payload.windows(expired.len()).any(|payload| payload == expired) })
+	);
+}
+
 /// Tables go out with the frame they were muxed with, and a placed frame waits for its
 /// placement, so a revision muxed after another can go out first. The copies still queued
 /// then carry the later table, under the version the earlier one took: the wire still

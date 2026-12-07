@@ -7010,6 +7010,9 @@ export class Subscriber {
 					return undefined;
 				case "error":
 					throw recv.error;
+				case "idle":
+				case "boundary":
+					break;
 			}
 
 			// While open, wait for more groups or a cap raise.
@@ -7573,6 +7576,8 @@ export class Subscriber {
 					return undefined;
 				case "error":
 					throw recv.error;
+				case "idle":
+					break;
 			}
 			await this.#wait();
 		}
