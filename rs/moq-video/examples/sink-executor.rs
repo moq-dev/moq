@@ -32,6 +32,11 @@ const FPS: u32 = 60;
 const FRAMES: u64 = 600;
 
 fn main() -> anyhow::Result<()> {
+	// A zero CPU time would read as a perfect result rather than an unmeasured one.
+	anyhow::ensure!(
+		cfg!(unix),
+		"sink-executor reads a per-thread CPU clock, which only Unix has"
+	);
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let [streams, output] = args.as_slice() else {
 		anyhow::bail!("usage: sink-executor <streams> <native|cpu>");
@@ -183,7 +188,7 @@ fn thread_cpu() -> Duration {
 	Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
-/// CPU time the calling thread has used; unmeasured off Unix.
+/// Never called: `main` refuses to run off Unix.
 #[cfg(not(unix))]
 fn thread_cpu() -> Duration {
 	Duration::ZERO

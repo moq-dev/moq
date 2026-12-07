@@ -592,8 +592,8 @@ fn capture_tracks<E: CatalogExt>(
 /// Off macOS and iOS, [`Driver::run`]'s future must stay `Send` so a server can
 /// `tokio::spawn` it: the encoder runs on its own thread and the capture guard
 /// is `Send` there. This is never called; it exists only to fail compilation if
-/// the future ever regains a `!Send` component. Apple platforms are exempt (the inline encoder and objc
-/// capture session are `!Send`).
+/// the future ever regains a `!Send` component. Apple platforms are exempt (the
+/// objc capture session is `!Send`).
 #[cfg(not(apple))]
 #[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
 fn assert_driver_send(driver: Driver) {

@@ -10,9 +10,11 @@
 //! plain task does not keep it: the future migrates between executor workers,
 //! so the apartment is opened on one and closed on another.
 //!
-//! macOS and iOS keep decoding inline: VideoToolbox has no COM apartment to balance, so
-//! a thread would only add a hop, and its zero-copy `CVPixelBuffer` surface is
-//! `!Send` and could not cross to one anyway.
+//! macOS and iOS run on a thread too, for the caller's sake rather than the
+//! codec's: VideoToolbox decode and the NV12 download cost enough per picture
+//! that several 1080p60 streams decoded inline starve whichever executor drives
+//! them. Dropping the sink there returns without waiting for the codec, which
+//! finishes its current call and tears down on its own thread.
 
 use bytes::Bytes;
 use hang::catalog::VideoConfig;

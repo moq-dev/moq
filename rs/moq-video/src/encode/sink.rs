@@ -526,6 +526,7 @@ mod tests {
 				"the encode should still be waiting on the held codec"
 			);
 		});
+		probe::wait_entered();
 
 		// The codec is held inside the encode, so a dropping thread that joined it
 		// would never come back.
