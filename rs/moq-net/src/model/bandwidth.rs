@@ -1187,7 +1187,9 @@ impl Share {
 	fn reading(&self) -> Option<Reading> {
 		let estimate = self.estimate.peek();
 		// Divided over nothing without an estimate, which still says whether the track is read.
-		let slice = self.grants.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
+		let slice = self
+			.grants
+			.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
 		Some(Reading {
 			rate: estimate.map(|_| slice.rate),
 			read: slice.read,
