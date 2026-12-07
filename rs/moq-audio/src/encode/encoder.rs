@@ -262,7 +262,7 @@ fn aac_frame_duration(sample_rate: u32) -> Duration {
 /// one from a bare count would mislabel the rest: config 3 is 3.0 where the
 /// count's default layout is 2.1, and 6.1 has no config the encoder writes.
 /// 7.1 takes config 7, the one every decoder reads as eight channels.
-fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config, Error> {
+pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config, Error> {
 	let layout = config.layout;
 	if !matches!(
 		layout,
@@ -961,7 +961,7 @@ mod tests {
 		Config::from_input(Codec::Aac, &Input::new(48_000, layout))
 	}
 
-	/// Open `config` on the test stub, since this host has no AAC encoder.
+	/// Open `config` on the test stub, the same backend on every host.
 	fn stub(config: &Config) -> Result<Encoder, Error> {
 		let _stub = backend::stub::install();
 		Encoder::new(config)
@@ -969,6 +969,7 @@ mod tests {
 
 	/// Without the stub, the public constructor sees the real tiers and refuses.
 	#[test]
+	#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 	fn aac_is_refused_without_an_encoder() {
 		let err = Encoder::new(&aac(Layout::Stereo))
 			.err()

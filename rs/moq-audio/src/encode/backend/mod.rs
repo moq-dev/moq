@@ -9,15 +9,17 @@
 //!
 //! [`open`] tries the platform encoders before the software ones, skipping any
 //! that does not emit the codec, and refuses when none opens. Which backend
-//! encodes a codec stays the library's choice. The software tier is libopus for
-//! Opus and a passthrough for PCM. AAC has no software encoder,
-//! so it is only as available as the platform's, and no platform encoder is
-//! wired in yet.
+//! encodes a codec stays the library's choice. The platform tier is AudioToolbox
+//! on macOS and iOS. The software tier is libopus for Opus and a passthrough for
+//! PCM. AAC has no software encoder, so it is only as available as the
+//! platform's.
 
 use super::Encoded;
 use super::encoder::{Backend as Choice, Codec, Config};
 use crate::Error;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod libopus;
 mod pcm;
 
@@ -77,7 +79,14 @@ struct Candidate {
 }
 
 /// Operating-system encoders, in priority order.
-const PLATFORM: &[Candidate] = &[];
+const PLATFORM: &[Candidate] = &[
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	Candidate {
+		name: audiotoolbox::NAME,
+		codecs: &[Codec::Aac],
+		open: audiotoolbox::AudioToolbox::open,
+	},
+];
 
 const SOFTWARE: &[Candidate] = &[
 	Candidate {
@@ -277,10 +286,10 @@ mod tests {
 		);
 	}
 
-	/// No AAC encoder is wired in outside the test stub, so `Auto` refuses at
-	/// construction and says there is nothing to fall back to. A platform backend
-	/// gates this to the hosts without one.
+	/// A host without a platform AAC encoder refuses AAC at construction and says
+	/// there is nothing to fall back to.
 	#[test]
+	#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 	fn aac_without_a_platform_encoder_is_refused() {
 		let err = open(&aac(Choice::Auto)).err().expect("no AAC encoder on this host");
 		let message = err.to_string();

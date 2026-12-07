@@ -23,26 +23,24 @@ use std::ptr::NonNull;
 
 use hang::catalog::{AudioCodec, AudioConfig};
 use objc2_audio_toolbox::{
-	AudioConverterDispose, AudioConverterFillComplexBuffer, AudioConverterGetProperty, AudioConverterGetPropertyInfo,
-	AudioConverterNew, AudioConverterRef, AudioConverterReset, AudioConverterSetProperty, AudioFormatGetProperty,
-	AudioFormatGetPropertyInfo, AudioFormatInfo, kAudioConverterCurrentOutputStreamDescription,
+	AudioConverterFillComplexBuffer, AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterRef,
+	AudioFormatGetProperty, AudioFormatGetPropertyInfo, AudioFormatInfo, kAudioConverterCurrentOutputStreamDescription,
 	kAudioConverterDecompressionMagicCookie, kAudioConverterOutputChannelLayout,
 	kAudioFormatProperty_ChannelLayoutForBitmap, kAudioFormatProperty_ChannelLayoutForTag,
 	kAudioFormatProperty_FirstPlayableFormatFromList, kAudioFormatProperty_FormatInfo, kAudioFormatProperty_FormatList,
 };
 use objc2_core_audio_types::{
 	AudioBuffer, AudioBufferList, AudioChannelDescription, AudioChannelLabel, AudioChannelLayout, AudioFormatID,
-	AudioFormatListItem, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioChannelLabel_Center,
-	kAudioChannelLabel_CenterSurround, kAudioChannelLabel_LFEScreen, kAudioChannelLabel_Left,
-	kAudioChannelLabel_LeftSurround, kAudioChannelLabel_LeftSurroundDirect, kAudioChannelLabel_Mono,
-	kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight, kAudioChannelLabel_Right,
-	kAudioChannelLabel_RightSurround, kAudioChannelLabel_RightSurroundDirect, kAudioChannelLayoutTag_UseChannelBitmap,
+	AudioFormatListItem, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioChannelLabel_Left,
+	kAudioChannelLabel_LeftCenter, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_Mono, kAudioChannelLabel_Right,
+	kAudioChannelLabel_RightCenter, kAudioChannelLabel_RightSurround, kAudioChannelLayoutTag_UseChannelBitmap,
 	kAudioChannelLayoutTag_UseChannelDescriptions, kAudioFormatAC3, kAudioFormatEnhancedAC3, kAudioFormatFLAC,
 	kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE,
 	kAudioFormatMPEG4AAC_HE_V2, kAudioFormatMPEGLayer3,
 };
 
 use super::{Backend, Rejected, Submitted};
+use crate::audiotoolbox::{Converter, esds, fourcc, speaker};
 use crate::decode::Decoded;
 use crate::layout::Speaker;
 use crate::{Activity, Error, Layout, aac};
@@ -87,24 +85,6 @@ pub(super) struct AudioToolbox {
 	eac3: bool,
 	/// Outputs decoded but not yet received.
 	ready: VecDeque<Decoded>,
-}
-
-/// An owned `AudioConverterRef`, disposed on drop.
-struct Converter(AudioConverterRef);
-
-// SAFETY: an AudioConverter has no thread affinity, and `AudioToolbox` only
-// reaches it through `&mut self`, so calls never overlap.
-unsafe impl Send for Converter {}
-
-// A panic in a call leaves at worst a converter mid-packet, which `reset` recovers.
-impl std::panic::UnwindSafe for Converter {}
-impl std::panic::RefUnwindSafe for Converter {}
-
-impl Drop for Converter {
-	fn drop(&mut self) {
-		// SAFETY: the converter was created by `AudioConverterNew` and is disposed once.
-		unsafe { AudioConverterDispose(self.0) };
-	}
 }
 
 /// What the input callback hands the converter next.
@@ -170,36 +150,22 @@ impl AudioToolbox {
 			mReserved: 0,
 		};
 
-		let mut raw: AudioConverterRef = std::ptr::null_mut();
-		// SAFETY: both descriptions and the out pointer are valid for the call.
-		let status =
-			unsafe { AudioConverterNew(NonNull::from(&input), NonNull::from(&output), NonNull::from(&mut raw)) };
-		if status != 0 || raw.is_null() {
-			return Err(Error::Unsupported(format!(
+		let converter = Converter::new(&input, &output).map_err(|status| {
+			Error::Unsupported(format!(
 				"audiotoolbox has no {} decoder: {}",
 				catalog.codec,
 				fourcc(status)
-			)));
-		}
-		let converter = Converter(raw);
+			))
+		})?;
 
-		if let Some(cookie) = cookie {
-			// SAFETY: the converter is live and the cookie outlives the call, which copies it.
-			let status = unsafe {
-				AudioConverterSetProperty(
-					converter.0,
-					kAudioConverterDecompressionMagicCookie,
-					cookie.len() as u32,
-					NonNull::from(cookie).cast(),
-				)
-			};
-			if status != 0 {
-				return Err(Error::Unsupported(format!(
-					"audiotoolbox refused the {} configuration: {}",
-					catalog.codec,
-					fourcc(status)
-				)));
-			}
+		if let Some(cookie) = cookie
+			&& let Err(status) = converter.set_property(kAudioConverterDecompressionMagicCookie, cookie)
+		{
+			return Err(Error::Unsupported(format!(
+				"audiotoolbox refused the {} configuration: {}",
+				catalog.codec,
+				fourcc(status)
+			)));
 		}
 
 		// What the converter will actually emit, which is what the backend reports.
@@ -481,30 +447,6 @@ unsafe extern "C-unwind" fn feed(
 }
 
 impl Converter {
-	/// Read a fixed-size property.
-	fn property<T: Copy>(&self, id: u32, what: &str) -> Result<T, Error> {
-		let mut value = std::mem::MaybeUninit::<T>::zeroed();
-		let mut size = size_of::<T>() as u32;
-		// SAFETY: `value` holds `size` writable bytes, and every `T` read here is plain old data.
-		let status = unsafe {
-			AudioConverterGetProperty(self.0, id, NonNull::from(&mut size), NonNull::from(&mut value).cast())
-		};
-		if status != 0 || size as usize != size_of::<T>() {
-			return Err(Error::Codec(format!("audiotoolbox {what}: {}", fourcc(status))));
-		}
-		// SAFETY: the converter wrote the whole value.
-		Ok(unsafe { value.assume_init() })
-	}
-
-	fn reset(&self) -> Result<(), Error> {
-		// SAFETY: the converter is live.
-		let status = unsafe { AudioConverterReset(self.0) };
-		match status {
-			0 => Ok(()),
-			status => Err(Error::Codec(format!("audiotoolbox reset: {}", fourcc(status)))),
-		}
-	}
-
 	/// The speaker label of each output channel, in the converter's order.
 	fn labels(&self, channels: u32) -> Result<Vec<AudioChannelLabel>, Error> {
 		let mut size = 0u32;
@@ -639,10 +581,26 @@ impl ChannelLayout {
 
 /// The canonical [`Layout`] a converter's channel labels describe, and the
 /// reorder that puts them in its order, or `None` when they already are.
+#[expect(non_upper_case_globals, reason = "AudioToolbox names its constants in C style")]
 fn layout(labels: &[AudioChannelLabel]) -> Result<(Layout, Option<Vec<usize>>), Error> {
+	// AAC's channelConfiguration 7 codes a center, three pairs, and an LFE, which
+	// AudioToolbox labels C Lc Rc L R Ls Rs LFE and FFmpeg reads as 7.1: the fronts, the
+	// sides, then the backs. FFmpeg decodes AAC in browsers, and the encoder fills the
+	// pairs the way it reads them, so this reads them the same way.
+	let config7 = labels.len() == 8
+		&& labels.contains(&kAudioChannelLabel_LeftCenter)
+		&& labels.contains(&kAudioChannelLabel_RightCenter);
 	let speakers = labels
 		.iter()
-		.map(|&label| speaker(label))
+		.map(|&label| match label {
+			kAudioChannelLabel_LeftCenter if config7 => Some(Speaker::FrontLeft),
+			kAudioChannelLabel_RightCenter if config7 => Some(Speaker::FrontRight),
+			kAudioChannelLabel_Left if config7 => Some(Speaker::SideLeft),
+			kAudioChannelLabel_Right if config7 => Some(Speaker::SideRight),
+			kAudioChannelLabel_LeftSurround if config7 => Some(Speaker::BackLeft),
+			kAudioChannelLabel_RightSurround if config7 => Some(Speaker::BackRight),
+			label => speaker(label),
+		})
 		.collect::<Option<Vec<Speaker>>>()
 		.ok_or_else(|| Error::Unsupported(format!("audiotoolbox decodes speakers with no layout: {labels:?}")))?;
 
@@ -700,22 +658,6 @@ fn reorder(layout: Layout, speakers: &[Speaker]) -> Option<Vec<usize>> {
 		.iter()
 		.map(|want| speakers.iter().position(|have| have == want))
 		.collect()
-}
-
-#[expect(non_upper_case_globals, reason = "AudioToolbox names its constants in C style")]
-fn speaker(label: AudioChannelLabel) -> Option<Speaker> {
-	Some(match label {
-		kAudioChannelLabel_Left => Speaker::FrontLeft,
-		kAudioChannelLabel_Right => Speaker::FrontRight,
-		kAudioChannelLabel_Center | kAudioChannelLabel_Mono => Speaker::FrontCenter,
-		kAudioChannelLabel_LFEScreen => Speaker::Lfe,
-		kAudioChannelLabel_LeftSurround | kAudioChannelLabel_LeftSurroundDirect => Speaker::SideLeft,
-		kAudioChannelLabel_RightSurround | kAudioChannelLabel_RightSurroundDirect => Speaker::SideRight,
-		kAudioChannelLabel_RearSurroundLeft => Speaker::BackLeft,
-		kAudioChannelLabel_RearSurroundRight => Speaker::BackRight,
-		kAudioChannelLabel_CenterSurround => Speaker::BackCenter,
-		_ => return None,
-	})
 }
 
 /// The compressed input format: AudioToolbox fills in what the cookie or the codec
@@ -839,38 +781,6 @@ fn input_format(
 	}
 }
 
-/// Wrap an AudioSpecificConfig in the MPEG-4 `ES_Descriptor` AudioToolbox takes
-/// as AAC's magic cookie, as an MP4 `esds` box carries it.
-fn esds(asc: &[u8]) -> Result<Vec<u8>, Error> {
-	/// A descriptor's tag, its length in the four-byte expandable form, then its body.
-	fn descriptor(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), Error> {
-		let len = u32::try_from(body.len())
-			.ok()
-			.filter(|len| *len < 1 << 28)
-			.ok_or_else(|| Error::Unsupported("aac description is too long".into()))?;
-		out.push(tag);
-		out.extend([21, 14, 7].map(|shift| 0x80 | ((len >> shift) & 0x7f) as u8));
-		out.push((len & 0x7f) as u8);
-		out.extend_from_slice(body);
-		Ok(())
-	}
-
-	// DecoderConfigDescriptor: objectTypeIndication 0x40 (MPEG-4 audio), streamType 5
-	// (audio) with the reserved bit set, then the buffer size and bitrates, all unknown.
-	let mut config = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-	descriptor(&mut config, 0x05, asc)?;
-
-	// ES_Descriptor: ES_ID 0 and no flags, the decoder config, and the predefined
-	// SLConfigDescriptor MP4 files use.
-	let mut es = vec![0, 0, 0];
-	descriptor(&mut es, 0x04, &config)?;
-	descriptor(&mut es, 0x06, &[0x02])?;
-
-	let mut out = Vec::new();
-	descriptor(&mut out, 0x03, &es)?;
-	Ok(out)
-}
-
 /// FLAC's magic cookie: the catalog's `fLaC` marker and metadata blocks, recast as
 /// the whole MP4 `dfLa` box (size, type, a version and flags word, then the
 /// metadata blocks), the one spelling AudioToolbox accepts.
@@ -890,18 +800,10 @@ fn flac_cookie(catalog: &AudioConfig) -> Result<Vec<u8>, Error> {
 	Ok(cookie)
 }
 
-/// An `OSStatus` as its four-character code when it spells one, else its number.
-fn fourcc(status: i32) -> String {
-	let bytes = status.to_be_bytes();
-	if bytes.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ') {
-		format!("'{}' ({status})", String::from_utf8_lossy(&bytes))
-	} else {
-		format!("OSStatus {status}")
-	}
-}
-
 #[cfg(test)]
 mod tests {
+	use objc2_core_audio_types::{kAudioChannelLabel_Center, kAudioChannelLabel_LFEScreen};
+
 	use super::*;
 
 	#[test]
@@ -918,6 +820,25 @@ mod tests {
 		let (layout, order) = layout(&labels).unwrap();
 		assert_eq!(layout, Layout::FivePointOne);
 		assert_eq!(order.unwrap(), [1, 2, 0, 5, 3, 4]);
+	}
+
+	/// channelConfiguration 7 as AudioToolbox labels it, read in FFmpeg's order: fronts, sides,
+	/// backs.
+	#[test]
+	fn aac_7_1_reads_its_pairs_as_ffmpeg_does() {
+		let labels = [
+			kAudioChannelLabel_Center,
+			kAudioChannelLabel_LeftCenter,
+			kAudioChannelLabel_RightCenter,
+			kAudioChannelLabel_Left,
+			kAudioChannelLabel_Right,
+			kAudioChannelLabel_LeftSurround,
+			kAudioChannelLabel_RightSurround,
+			kAudioChannelLabel_LFEScreen,
+		];
+		let (layout, order) = layout(&labels).unwrap();
+		assert_eq!(layout, Layout::SevenPointOne);
+		assert_eq!(order.unwrap(), [1, 2, 0, 7, 5, 6, 3, 4]);
 	}
 
 	#[test]
@@ -943,7 +864,7 @@ mod tests {
 		let labels = [
 			kAudioChannelLabel_Left,
 			kAudioChannelLabel_Right,
-			objc2_core_audio_types::kAudioChannelLabel_LeftCenter,
+			kAudioChannelLabel_LeftCenter,
 		];
 		assert!(matches!(layout(&labels), Err(Error::Unsupported(_))));
 	}
@@ -968,19 +889,5 @@ mod tests {
 	fn eac3_blocks_refuses_a_packet_without_bsi() {
 		assert!(eac3_blocks(&[0x0b, 0x77, 0, 0, 0]).is_err());
 		assert!(eac3_blocks(&[0, 0, 0, 0, 0, 0]).is_err());
-	}
-
-	#[test]
-	fn esds_wraps_the_config() {
-		let cookie = esds(&[0x12, 0x10]).unwrap();
-		assert_eq!(
-			cookie,
-			[
-				0x03, 0x80, 0x80, 0x80, 0x22, 0, 0, 0, // ES_Descriptor
-				0x04, 0x80, 0x80, 0x80, 0x14, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // DecoderConfig
-				0x05, 0x80, 0x80, 0x80, 0x02, 0x12, 0x10, // DecoderSpecificInfo
-				0x06, 0x80, 0x80, 0x80, 0x01, 0x02, // SLConfig
-			]
-		);
 	}
 }

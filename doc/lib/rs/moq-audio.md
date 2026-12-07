@@ -52,8 +52,10 @@ group, and zero is refused. Longer groups
 mean fewer streams per relay but coarser loss. An encode of `Kind::Voice`, as
 `moq import capture` makes of a microphone, sends nothing while its talker is
 silent: libopus decides when speech stops, the track declares the end as a
-push-to-talk mute does, and players fill the pause with comfort noise. There is no AAC encoder, so an
-AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
+push-to-talk mute does, and players fill the pause with comfort noise. AAC-LC encodes through
+AudioToolbox on macOS and iOS, in mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1 (6.1 has no AAC
+channel configuration and is refused); other hosts have no AAC encoder and refuse an AAC encode
+request.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
 feature the codec lacks) and reads on, so one bad packet costs only its own media:

@@ -113,8 +113,8 @@ pub struct Producer {
 	/// group starts strictly increase.
 	stamped: u64,
 	/// Where the newest published packet ends: the open group's end when encoding stops, since
-	/// frames stamped since may still wait in the backlog or the codec. `None` after priming,
-	/// which ends where it starts and which the muxer may write a unit past a marker.
+	/// frames stamped since may still wait in the backlog or the codec. `None` after a packet
+	/// shorter than a microsecond, which ends where it starts.
 	published: Option<Timestamp>,
 	/// An encoder reset that still needs a marker group before its next packet.
 	pending_discontinuity: bool,
@@ -152,11 +152,9 @@ impl Publish {
 /// Where a timeline begins: emitted PTS = `at + frames_produced / codec_rate`.
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
-	/// The first frame's timestamp in microseconds, raised to `floor`.
+	/// The first frame's timestamp in microseconds, raised so the codec priming folded below it
+	/// starts no earlier than where the packets stamped before this timeline end.
 	at: u64,
-	/// Where the packets stamped before this timeline end, in microseconds. Codec priming folded
-	/// below `at` stops here.
-	floor: u64,
 }
 
 struct Terminal {
@@ -574,11 +572,10 @@ impl Producer {
 		{
 			return Ok(());
 		}
-		let floor = self.stamped;
-		let anchor = *self.anchor.get_or_insert(Anchor {
-			at: timestamp_us.max(floor),
-			floor,
-		});
+		let anchor = match self.anchor {
+			Some(anchor) => anchor,
+			None => *self.anchor.insert(self.anchor_at(timestamp_us)),
+		};
 
 		let input = &self.input;
 		let (format, channels) = (input.format, input.layout.channels());
@@ -734,7 +731,7 @@ impl Producer {
 		// Nothing reads on, so the open group ends where its last packet does: a reader of it,
 		// such as a fetch, finishes while the audio is retained. The epoch continues, so the
 		// replay that follows opens the next group with no marker.
-		// A group ending in priming stays open for the packet that moves on, as `publish` leaves it.
+		// A group ending in a packet that ends where it starts stays open, as `publish` leaves it.
 		if self.active
 			&& !active
 			&& !self.track.live()?.needs_keyframe()
@@ -778,16 +775,27 @@ impl Producer {
 		self.backlog.deadline()
 	}
 
+	/// A timeline whose first frame is stamped `timestamp_us`, or later where the codec priming
+	/// folded before it would start below where the packets already stamped end (zero, or the
+	/// previous timeline's end): group starts strictly increase, and priming squeezed onto one
+	/// stamp would read as duplicates a decoder resets between. Shifting the whole timeline,
+	/// terminal end included, keeps every packet its spacing.
+	fn anchor_at(&self, timestamp_us: u64) -> Anchor {
+		let delay = self.encoder.folded_delay() as u64;
+		let rate = u64::from(self.encoder.codec_rate());
+		// Rounded up, as `timestamp` rounds the folded offset down.
+		let priming_us = (delay * 1_000_000).div_ceil(rate);
+		Anchor {
+			at: timestamp_us.max(self.stamped.saturating_add(priming_us)),
+		}
+	}
+
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
 	/// earlier to fold in codec priming the catalog can't signal.
-	///
-	/// Priming that would land before the anchor's floor, zero or where the previous
-	/// timeline's packets end, is stamped at the floor instead: it decodes to the
-	/// codec's warm-up rather than to input, so only its spacing is lost.
 	fn timestamp(anchor: Anchor, frames: u64, delay: usize, codec_rate: u32) -> Result<Timestamp, Error> {
 		let frames = i128::from(frames) - delay as i128;
 		let offset_us = (frames * 1_000_000).div_euclid(i128::from(codec_rate));
-		let micros = (i128::from(anchor.at) + offset_us).max(i128::from(anchor.floor));
+		let micros = i128::from(anchor.at) + offset_us;
 		let micros = u64::try_from(micros).map_err(|_| moq_net::TimeOverflow)?;
 		Ok(Timestamp::from_micros(micros)?)
 	}
@@ -836,8 +844,9 @@ impl Producer {
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
 		// the relay sees it finish without waiting. The group ends whole where its last packet
 		// ends, which is where the next one starts, so a reader can tell the group starting there
-		// continues it. Priming stamped at the floor ends where it starts, as the packet after it
-		// does: group starts strictly increase, so the group stays open for the packet that moves on.
+		// continues it. A packet shorter than a microsecond ends where it starts, as the packet
+		// after it may: group starts strictly increase, so the group stays open for the packet
+		// that moves on.
 		if self.grouped >= self.group_samples && stamp.end > stamp.start {
 			self.track.live()?.cut(Some(stamp.end))?;
 		}
@@ -934,10 +943,7 @@ impl Producer {
 		// The drained resampler tail can span multiple frames. Publish those first
 		// so only the final partial frame reaches the encoder's terminal drain.
 		// Nothing written since a reanchor: whatever is left continues where the stamps end.
-		let anchor = self.anchor.unwrap_or(Anchor {
-			at: self.stamped,
-			floor: self.stamped,
-		});
+		let anchor = self.anchor.unwrap_or_else(|| self.anchor_at(self.stamped));
 		self.publish_full_frames(anchor)?;
 		// What the codec still holds came from full frames, so it goes out at their stamps, leaving
 		// the terminal drain's packets to start where the source's partial tail does.
@@ -2705,13 +2711,14 @@ mod tests {
 
 		// 2112 frames of delay at 48 kHz is 44 ms, rounded down per packet.
 		assert_eq!(pts(1_000_000).await, vec![956_000, 977_333, 998_666, 1_020_000]);
-		// Priming before a zero anchor stamps at zero; the input still starts on time.
-		assert_eq!(pts(0).await, vec![0, 0, 0, 20_000]);
+		// Priming can't start before zero, so a zero anchor shifts the whole timeline by the
+		// deficit rather than squeezing the priming onto one stamp a decoder reads as duplicates.
+		assert_eq!(pts(0).await, vec![0, 21_333, 42_666, 64_000]);
 	}
 
 	/// Group starts strictly increase, so a reanchor never stamps below where the packets before
-	/// it end: an AAC resume closer than its encoder delay stamps the priming there, and a resume
-	/// that rewinds starts there.
+	/// it end: an AAC resume closer than its encoder delay, or one that rewinds, shifts its
+	/// timeline so the priming starts there, keeping each packet's spacing.
 	#[kio::test]
 	async fn a_reanchor_resumes_no_earlier_than_the_packets_before_it_end() {
 		async fn pts(resume_us: u64) -> Vec<u128> {
@@ -2767,16 +2774,16 @@ mod tests {
 			pts.split_off(4)
 		}
 
-		// Priming would start at 1_006_000. The break's marker starts where the packets before it
-		// end, so the group after it starts a microsecond later, and so does every packet stamped
-		// with its first.
-		assert_eq!(pts(1_050_000).await, vec![1_041_334, 1_041_334, 1_048_666, 1_070_000]);
-		assert_eq!(pts(1_000_000).await, vec![1_041_334, 1_041_334, 1_041_334, 1_061_333]);
+		// Priming would start at 1_006_000, so the timeline shifts to start it at 1_041_333. The
+		// break's marker starts there, so the group after it starts a microsecond later.
+		let shifted = vec![1_041_334, 1_062_666, 1_083_999, 1_105_333];
+		assert_eq!(pts(1_050_000).await, shifted);
+		assert_eq!(pts(1_000_000).await, shifted);
 	}
 
-	/// Priming stamped where the packets before a reanchor end lands on the break's marker, so the
-	/// muxer writes it a unit later. Stopping with only priming in the open group leaves that group
-	/// open for the packet that moves on, as `publish` does, rather than cutting below its packets.
+	/// Priming starting where the packets before a reanchor end lands on the break's marker, so the
+	/// muxer writes its first packet a unit later. Stopping with only priming in the open group
+	/// still cuts it at or past its packets, keeping the track.
 	#[tokio::test]
 	async fn stopping_after_priming_on_a_marker_keeps_the_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -2793,7 +2800,7 @@ mod tests {
 
 		producer.write(&pcm_frame(&[0.1; 4 * 1024], 1_000_000)).unwrap();
 		producer.reanchor();
-		// The codec returns two priming packets, stamped at 1_041_333 and written at 1_041_334.
+		// The codec returns two priming packets, the first stamped at 1_041_333 and written at 1_041_334.
 		producer.write(&pcm_frame(&[0.1; 2 * 1024], 1_000_000)).unwrap();
 		producer
 			.set_active(false, Timestamp::from_micros(1_100_000).unwrap())
