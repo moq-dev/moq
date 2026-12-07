@@ -59,8 +59,10 @@ struct Net {
 }
 
 impl Net {
-	fn client(&self, config: moq_tokio::connect::Config) -> anyhow::Result<moq_tokio::Client> {
-		Ok(config.init(self.quic.clone())?)
+	/// A client dialing with `moq`'s template and presenting its `--connect-token`s.
+	fn client(&self, moq: &MoqSide) -> anyhow::Result<moq_tokio::Client> {
+		let client = moq.client.clone().init(self.quic.clone())?;
+		Ok(client.with_credentials(moq.target.tokens.clone()))
 	}
 
 	fn server(
@@ -501,8 +503,8 @@ async fn spawn_moq(
 	// same `[connect]` config, so a second one would contend for a fixed bind port.
 	// Built before the listener so a bad config fails before readiness, but dialed
 	// only after it: a later startup failure would drop a live dial unclosed.
-	let dialer = match moq.client.url.clone() {
-		Some(url) => Some((url, net.client(moq.client.clone())?)),
+	let dialer = match moq.target.url.clone() {
+		Some(url) => Some((url, net.client(moq)?)),
 		None => None,
 	};
 
@@ -522,9 +524,7 @@ async fn spawn_moq(
 			dialer = dialer.with_subscriber(origin.clone());
 		}
 
-		// Both directions ride one connection, so this dials directly rather than
-		// through `Client::publish` / `Client::consume`, which each attach a single
-		// direction and dial the same URL.
+		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
@@ -1054,6 +1054,7 @@ async fn run_container(
 		() = finish.cancelled() => return Ok(()),
 	};
 
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;

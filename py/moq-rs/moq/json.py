@@ -53,6 +53,7 @@ __all__ = [
     "WindowEventPop",
     "WindowEventPush",
     "WindowEventSkip",
+    "WindowEventUnknown",
     "WindowProducer",
 ]
 
@@ -115,8 +116,9 @@ class StreamProducer:
     """Publish an ordered log of JSON records (lossless).
 
     Every :meth:`append` is preserved and delivered in order. A name the catalog already carries is
-    refused. Released unfinished, it ends its track cleanly while nobody reads it; once it appended a
-    record, a reader still reading reads ``Dropped``.
+    refused. Released unfinished, it ends its track cleanly while nobody reads it. A log has a single
+    incarnation, so don't release and recreate one a reader may still want under the same name: keep
+    it while idle, or use a fresh name or broadcast.
     """
 
     def __init__(self, broadcast: BroadcastProducer, track: publish.TrackProducer) -> None:
@@ -202,8 +204,9 @@ class WindowProducer:
     Give the track a :class:`moq.TrackRefresh` ``ratio`` so a join past it gets the window restated in a fresh group.
 
     Not advertised in the broadcast's catalog, which has no window mode; a reader names the track.
-    Released unfinished, it ends its track cleanly while nobody reads it; once it pushed a record, a
-    reader still reading reads ``Dropped``.
+    Released unfinished, it ends its track cleanly while nobody reads it. A window has a single
+    incarnation, so don't release and recreate one a reader may still want under the same name: keep
+    it while idle, or use a fresh name or broadcast.
     """
 
     def __init__(
@@ -266,7 +269,12 @@ class WindowEventSkip:
     range: range
 
 
-WindowEvent = WindowEventPush | WindowEventPop | WindowEventSkip
+@dataclass(frozen=True)
+class WindowEventUnknown:
+    """An event this version cannot name yet: read past it."""
+
+
+WindowEvent = WindowEventPush | WindowEventPop | WindowEventSkip | WindowEventUnknown
 """One change to a window, as a :class:`WindowConsumer` sees it."""
 
 
@@ -281,6 +289,8 @@ def _window_event(timed: MoqJsonWindowTimed | None) -> Timed | None:
         value = WindowEventPop(range(event.start, event.end))
     elif isinstance(event, MoqJsonWindowEvent.SKIP):
         value = WindowEventSkip(range(event.start, event.end))
+    elif isinstance(event, MoqJsonWindowEvent.UNKNOWN):
+        value = WindowEventUnknown()
     else:
         raise TypeError(f"unknown window event: {event!r}")
     return Timed(value=value, timestamp=Timestamp._from_ffi(timed.timestamp))
@@ -290,9 +300,10 @@ class WindowConsumer(_Stream[Timed]):
     """Async iterator over a JSON window track, yielding each change in order.
 
     Each item is a :class:`Timed` whose ``value`` is a :class:`WindowEventPush`,
-    :class:`WindowEventPop`, or :class:`WindowEventSkip`. Group rolls never surface: a restated
-    record this reader already has yields nothing. A record first learned of from a restatement
-    (after a join, or while behind) carries that frame's timestamp, not its original push time.
+    :class:`WindowEventPop`, :class:`WindowEventSkip`, or :class:`WindowEventUnknown`.
+    Group rolls never surface: a restated record this reader already has yields nothing. A record
+    first learned of from a restatement (after a join, or while behind) carries that frame's
+    timestamp, not its original push time.
     Usable as an async context manager that cancels on exit.
     """
 

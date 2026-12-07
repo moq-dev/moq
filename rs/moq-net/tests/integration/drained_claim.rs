@@ -137,7 +137,7 @@ async fn a_drained_claims_front_ends_once_unread_lite06() {
 
 #[kio::test]
 async fn a_drained_claims_front_ends_once_unread_lite07() {
-	kio::clock::timeout(TEST_TIMEOUT, drained_claim("moq-lite-07-wip"))
+	kio::clock::timeout(TEST_TIMEOUT, drained_claim("moq-lite-07"))
 		.await
 		.expect("timed out");
 }

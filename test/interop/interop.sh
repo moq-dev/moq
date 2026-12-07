@@ -23,9 +23,9 @@
 # `moq auth serve`. Clients that print the grant the relay sent back over AUTH
 # must report exactly what their token implies, and a final round per enforcing
 # publisher mints a token that excludes its broadcast: the publisher must fail
-# loud with Unauthorized and no subscriber may see data. AUTH is only on the
-# work-in-progress moq-lite-07, so those clients dial it alone while the rest keep
-# their defaults, and the matrix also crosses versions through the relay.
+# loud with Unauthorized and no subscriber may see data. AUTH is only on
+# moq-lite-07, so those clients dial it alone while the rest keep their
+# defaults, and the matrix also crosses versions through the relay.
 #
 # `--versions` reruns the matrix and the tails with every client pinned to one
 # version per pass, such as each even moq-transport draft (`--versions ietf`).
@@ -304,7 +304,7 @@ pinned_version() {
 # a relay's copy over moq-lite-05/06 serves live media alone, so the `auto` pass pins lite-07.
 history_version() {
     case "$VERSION" in
-        auto) printf '%s' moq-lite-07-wip ;;
+        auto) printf '%s' moq-lite-07 ;;
         moq-lite-05 | moq-lite-06) ;;
         *) printf '%s' "$VERSION" ;;
     esac
@@ -346,13 +346,13 @@ SUITE=interop
 
 # The lite drafts the finite-track drop lanes cross between Rust and Node. They read the track
 # from group 0, which a relay's copy over moq-lite-05/06 cannot serve.
-DROP_VERSIONS=(moq-lite-07-wip)
+DROP_VERSIONS=(moq-lite-07)
 # The lite drafts the compressed-track lanes cross: lite-07 carries the flag. They read from group 0
 # too; the compressed catalog lanes cover a lite-06 reader of inflated bytes.
-COMPRESS_VERSIONS=(moq-lite-07-wip)
+COMPRESS_VERSIONS=(moq-lite-07)
 # The compressed catalog's concurrent readers: lite-07 carries the flag, and lite-06 and a
 # moq-transport reader that does not offer FLATE share the relay's one inflated copy.
-CATALOG_VERSIONS=(moq-lite-07-wip moq-lite-06 moq-transport-22)
+CATALOG_VERSIONS=(moq-lite-07 moq-lite-06 moq-transport-22)
 
 # Every publisher in this checkout sends a tone per audio channel, and every subscriber decodes
 # AUDIO_MS of it for tone.py (the browser: its page) to check against the publisher's list. This
@@ -543,17 +543,17 @@ plan_pass() {
         fi
     done
     [[ "$VERSION" == auto ]] || return 0
-    record "not run" case=lite07 publisher=rust subscriber=rust version=moq-lite-07-wip
+    record "not run" case=lite07 publisher=rust subscriber=rust version=moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
-        record "not run" case=lite07 publisher=rust subscriber="$runtime" version=moq-lite-07-wip
-        record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07-wip
+        record "not run" case=lite07 publisher=rust subscriber="$runtime" version=moq-lite-07
+        record "not run" case=lite07 publisher="$runtime" subscriber=rust version=moq-lite-07
     done
-    record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07-wip
+    record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
-        record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07-wip
-        record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07-wip
+        record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07
+        record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07
         for version in "${COMPRESS_VERSIONS[@]}"; do
             record "not run" case=compress publisher=rust subscriber="$runtime" version="$version"
             record "not run" case=compress publisher="$runtime" subscriber=rust version="$version"
@@ -561,11 +561,11 @@ plan_pass() {
         record "not run" case="compressed catalog" publisher=rust subscriber="$runtime"
         record "not run" case="hls grid" publisher="$runtime" subscriber=rust
         for transport in websocket webtransport; do
-            record "not run" case="track replacement $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07-wip
+            record "not run" case="track replacement $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07
         done
         if [[ "$COMPAT" -eq 0 ]]; then
             for transport in websocket webtransport; do
-                record "not run" case="claims $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07-wip
+                record "not run" case="claims $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07
             done
         fi
     done
@@ -1049,7 +1049,7 @@ CLI_LOG="info,${RUST_LOG:+$RUST_LOG,}moq_net::auth=debug"
 
 # The lite version with AUTH, which no client offers by default. The clients the
 # harness reads a grant or a refusal from dial it. Compat dials its pinned version.
-AUTH_VERSION="${INTEROP_VERSION:-moq-lite-07-wip}"
+AUTH_VERSION="${INTEROP_VERSION:-moq-lite-07}"
 
 # The `auth granted` line a token minted with at most one publish and one
 # subscribe prefix implies. Every client that prints one dials $AUTH_VERSION,
@@ -2427,7 +2427,7 @@ run_matrix() {
 run_claims_case() {
     local runtime="$1" transport="$2" name="claims-$1-$2" started=$SECONDS
     local prefix="claims-$1-$2-$$-$RANDOM" command=(bun)
-    local cell=(case="claims $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07-wip log="$LOGS/$name.log")
+    local cell=(case="claims $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07 log="$LOGS/$name.log")
     [[ "$runtime" != js-native-node ]] || command=(node --import tsx)
     if is_broken "$runtime"; then
         record fail "${cell[@]}" detail="client unavailable"
@@ -2485,7 +2485,7 @@ run_control_case() {
 run_replacement_case() {
     local runtime="$1" transport="$2" name="replace-$1-$2" started=$SECONDS
     local prefix="replace-$1-$2-$$-$RANDOM"
-    local cell=(case="track replacement $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07-wip log="$LOGS/$name.log")
+    local cell=(case="track replacement $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07 log="$LOGS/$name.log")
     if is_broken "$runtime"; then
         record fail "${cell[@]}" detail="client unavailable"
         overall=1
@@ -2559,7 +2559,7 @@ run_catalog_fanout() {
     for reader in "${readers[@]}"; do harness_wait "$reader" || true; done
     for version in "${CATALOG_VERSIONS[@]}"; do
         want="catalog compression=none video=hd,sd audio=en,fr"
-        [[ "$version" != moq-lite-07-wip ]] || want="catalog compression=deflate video=hd,sd audio=en,fr"
+        [[ "$version" != moq-lite-07 ]] || want="catalog compression=deflate video=hd,sd audio=en,fr"
         # Like run_native, a verified result survives the NAPI addon's exit crash.
         grep -qx "$want" "$LOGS/$name-$version.log" || why="${why:-$version reader did not report: $want}"
     done
@@ -2570,7 +2570,7 @@ run_catalog_fanout() {
     got=$(relay_log_since "$from" | sed -n 's/.*conn{id=[0-9]* .*negotiated version=\([^ ]*\).*/\1/p' | sort | tr '\n' ' ')
     if [[ -z "$why" ]] && ! grep -qx 'catalog acknowledged' "$LOGS/$name-pub.log"; then
         why="publisher did not acknowledge"
-    elif [[ -z "$why" && "$got" != "moq-lite-06 moq-lite-07-wip moq-lite-07-wip moq-transport-22 " ]]; then
+    elif [[ -z "$why" && "$got" != "moq-lite-06 moq-lite-07 moq-lite-07 moq-transport-22 " ]]; then
         why="relay connections negotiated ${got:-nothing}"
     elif [[ -z "$why" && "$((after - before))" != "$bytes" ]]; then
         why="relay inflated $((after - before)) bytes, not the catalog's ${bytes:-?} once"
@@ -2617,7 +2617,7 @@ run_hls_grid() {
     mkfifo "$fifo"
     exec 9<>"$fifo"
     for publisher in rust "$runtime"; do
-        # A native JS publisher defaults to moq-lite-06, whose relay copy serves live media alone.
+        # Pin the native JS publisher to the pass's history version: moq-lite-06's relay copy serves live media alone.
         local version=()
         [[ "$publisher" == rust ]] || version=("$(history_version)")
         harness_spawn "$name-$publisher-pub" "$LOGS/$name-$publisher-pub.log" run_hls_publisher "$fifo" "$publisher" "$(token_url --publish "$broadcast-$publisher")" "$broadcast-$publisher" ${version[@]+"${version[@]}"}
@@ -2687,7 +2687,7 @@ run_lite07_pair() {
     local pub="$1" sub="$2" pid subscriber_pid started=$SECONDS from line step why=""
     local name="lite07-$1-$2" broadcast="lite07-$1-$2-$$-$RANDOM"
     local commands="$LOGS/lite07-commands" steps="$LOGS/lite07-steps"
-    local wire=moq-lite-07-wip want='lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted'
+    local wire=moq-lite-07 want='lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted'
     local cell=(case=lite07 publisher="$pub" subscriber="$sub" version="$wire" log="$LOGS/$name-sub.log")
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  lite07 $pub -> $sub (client unavailable)"
@@ -2796,7 +2796,7 @@ run_tails() {
         run_lite07_pair rust "$runtime"
         run_lite07_pair "$runtime" rust
     done
-    run_tail_pair rust rust meta moq-lite-07-wip
+    run_tail_pair rust rust meta moq-lite-07
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
         run_replacement_case "$runtime" websocket
@@ -2805,8 +2805,8 @@ run_tails() {
             run_tail_pair rust "$runtime" compress "$version"
             run_tail_pair "$runtime" rust compress "$version"
         done
-        run_tail_pair rust "$runtime" meta moq-lite-07-wip
-        run_tail_pair "$runtime" rust meta moq-lite-07-wip
+        run_tail_pair rust "$runtime" meta moq-lite-07
+        run_tail_pair "$runtime" rust meta moq-lite-07
         run_catalog_fanout "$runtime"
         run_hls_grid "$runtime"
         if [[ "$COMPAT" -eq 0 ]]; then

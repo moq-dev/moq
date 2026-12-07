@@ -79,7 +79,7 @@ const WITHIN_HOLD: Duration = Duration::from_millis(10);
 const PAST_HOLD: Duration = Duration::from_millis(500);
 
 async fn replace(version: &str, identity: Option<Identity>) {
-	let carries = version == "moq-lite-07-wip";
+	let carries = version == "moq-lite-07";
 	let version: Version = version.parse().unwrap();
 	let publisher = produce_origin(1);
 	let viewer = produce_origin(3);
@@ -149,7 +149,10 @@ async fn replace(version: &str, identity: Option<Identity>) {
 	let Err(err) = subscribe(&old, "meta").await else {
 		panic!("{version}: a retired handle served a request");
 	};
-	assert!(matches!(err, Error::Unroutable), "{version}: {err}");
+	assert!(
+		matches!(err, Error::Stream(moq_net::StreamError::Unroutable)),
+		"{version}: {err}"
+	);
 	// The subscription already on it keeps flowing.
 	write(&video, "video:1");
 	assert_eq!(read(&mut sticky).await, "video:1", "{version}");
@@ -173,7 +176,7 @@ async fn minted_lite06() {
 #[kio::test]
 async fn carried_lite07() {
 	for identity in [None, Some("cam".parse().unwrap())] {
-		kio::clock::timeout(TEST_TIMEOUT, replace("moq-lite-07-wip", identity))
+		kio::clock::timeout(TEST_TIMEOUT, replace("moq-lite-07", identity))
 			.await
 			.expect("timed out");
 	}
@@ -231,7 +234,7 @@ async fn route_death(version: &str, relayed: bool, wait: Duration) {
 	);
 
 	let _ = old_session.server.close().await;
-	if version.to_string() == "moq-lite-07-wip" {
+	if version.to_string() == "moq-lite-07" {
 		write(&video, "video:2");
 		assert_eq!(
 			read(&mut sticky).await,
@@ -259,7 +262,7 @@ async fn route_death(version: &str, relayed: bool, wait: Duration) {
 
 #[kio::test]
 async fn route_death_within_hold_errors() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		for relayed in [false, true] {
 			kio::clock::timeout(TEST_TIMEOUT, route_death(version, relayed, WITHIN_HOLD))
 				.await
@@ -270,7 +273,7 @@ async fn route_death_within_hold_errors() {
 
 #[kio::test]
 async fn route_death_past_hold_errors() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		for relayed in [false, true] {
 			kio::clock::timeout(TEST_TIMEOUT, route_death(version, relayed, PAST_HOLD))
 				.await
@@ -313,7 +316,7 @@ async fn restart_while_the_old_session_lingers(version: &str, old_hop: u64, new_
 
 #[kio::test]
 async fn restart_while_the_old_session_lingers_wins() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		for (old_hop, new_hop) in [(1, 4), (4, 1)] {
 			kio::clock::timeout(
 				TEST_TIMEOUT,

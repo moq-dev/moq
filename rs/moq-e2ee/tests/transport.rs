@@ -137,7 +137,7 @@ async fn grouped_roundtrip(version: &str, payload: &'static [u8]) {
 
 #[tokio::test]
 async fn grouped_over_lite() {
-	grouped_roundtrip("moq-lite-07-wip", b"lite-frame").await;
+	grouped_roundtrip("moq-lite-07", b"lite-frame").await;
 }
 
 #[tokio::test]
@@ -184,7 +184,7 @@ async fn datagrams_over_lite_05() {
 /// The largest plaintext still fits lite-07's datagram body at its widest header.
 #[tokio::test]
 async fn max_datagram_over_lite_07() {
-	datagram_roundtrip("moq-lite-07-wip", &[7; moq_e2ee::MAX_DATAGRAM_PLAINTEXT]).await;
+	datagram_roundtrip("moq-lite-07", &[7; moq_e2ee::MAX_DATAGRAM_PLAINTEXT]).await;
 }
 
 #[tokio::test]

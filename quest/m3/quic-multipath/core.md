@@ -13,7 +13,7 @@ path with no new handshake; a backup path carries traffic only while no
 available path is alive. A connection that did not negotiate multipath
 sends the same bytes as today and runs the one-path route
 ([moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049)) with no multipath compiled
-in, within [the epic's baseline](/quest/m3/quic-multipath/README.md) of this
+in, within [the kuic performance rule](/rs/kuic/AGENTS.md) against this
 PR's merge-base: no counted row more than 1% over in instructions, and
 cycles, instruction-cache refills, and timings within noise.
 
@@ -85,7 +85,7 @@ is lifted from. Once the pieces are on `main`, merge `main` into its branch
 re-apply only the many-path hooks on top. Don't keep the PR's own copy of
 code a piece owns: the frames and transport parameter and the crate-private
 `path::Id`, packet
-protection taking a path ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
+protection taking a path,
 the endpoint's per-path maps and the boxed `ConnectionEventInner::Other`
 ([moq-dev/moq#10464](https://github.com/moq-dev/moq/pull/10464); their
 `#[allow(dead_code)]` on `RetirePath`, `PathDatagram`, and `IssuedCid::path`
@@ -95,14 +95,16 @@ Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
 becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
-([per-path-state](/quest/m3/quic-multipath/per-path-state.md)).
+([the path route](/quest/m3/quic-multipath/path-route.md),
+[number spaces](/quest/m3/quic-multipath/number-spaces.md), and
+[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
 its test providers in `per_path`.
 No piece rebuilds them, since kuic calls rustls's standard per-path methods
-and rind-rustls implements them
-([path-nonce](/quest/m3/quic-multipath/path-nonce.md)), so merging `main`
-leaves them in place without a conflict.
+(per-path packet protection, [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)) and rind-rustls
+implements them since 0.23.5, so merging `main` leaves them in place without a
+conflict.
 
 What stays here, already built on the PR and reviewed there:
 
@@ -120,7 +122,8 @@ What stays here, already built on the PR and reviewed there:
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one gates it, with
-[the epic's baseline](/quest/m3/quic-multipath/README.md) in full:
+[the kuic performance rule](/rs/kuic/AGENTS.md) in full
+([procedure](/quest/m3/kuic-perf/README.md)):
 
 - Each helper the send and receive paths call once gets a second caller
   and LLVM stops inlining it: the one-path route came out 0.5 to 0.8
@@ -151,9 +154,9 @@ The seam's PR cannot show this cost, so this one gates it, with
   byte-identical copy of the head's binary read 9% fewer than the head
   itself, and the refills had moved into code the seam never touched
   (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
-  9% here, not the 1.5% the baseline assumes, so compare several copies a
-  side until [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021)'s
-  rule says how ([its finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
+  9% here, not the 1.5% planning first saw, which is why the rule in
+  `rs/kuic/AGENTS.md` takes the A/A from several copies of each side
+  ([the finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
 - Run the relay over QUIC against the merge-base (`just bench-relay
   <merge-base> quic`): its instruction footprint is many times a kuic
   bench's, so it is where a larger hot path would cost cycles first.
@@ -170,7 +173,7 @@ the budget from that measurement as a `Maintainer:` decision on this PR,
 write the accepted figure into `rs/kuic/README.md`, and add the rows to the
 counted suites so the series holds it.
 
-**Real crypto.** Hold a connection that did not negotiate to the baseline
+**Real crypto.** Hold a connection that did not negotiate to the rule's bound
 on the `endpoint_tls/*` rows.
 
 Recommended:
@@ -204,10 +207,11 @@ Recommended:
   packet from a new address to the connection's owner.
 - Path-aware packet protection: packet numbers repeat across paths under
   one key, so the nonce includes the path ID. kuic calls rustls's standard
-  per-path methods ([packet-keys](/quest/m3/quic-multipath/packet-keys.md)),
-  and rind-rustls implements them
-  ([path-nonce](/quest/m3/quic-multipath/path-nonce.md) bumps to that
-  release).
+  per-path methods (per-path packet protection,
+  [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), and
+  rind-rustls implements them since 0.23.5. Advertise multipath only when the
+  crypto config's `multipath()` answers true: sealing on another path panics
+  on a refusal, since only a provider whose probe passed is asked to.
 
 Verify it two ways:
 
@@ -230,7 +234,7 @@ Verify it two ways:
   quest PR 9897 adds, after the driver lands. Extend the frame and
   connection fuzz targets to the new frames.
 
-Measure against [the epic's baseline](/quest/m3/quic-multipath/README.md),
+Measure under [the kuic performance rule](/rs/kuic/AGENTS.md),
 at this PR's merge-base and head: with multipath off, advertised by one
 end only, and negotiated with one path. Off and advertised are the same
 route and both meet the bound; negotiated meets its own budget.
@@ -252,8 +256,8 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last of the seven pieces split out of this PR; it requires the others except path-nonce
-- [Per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md) - the keys every non-zero path seals with
+- [Number spaces on the path](/quest/m3/quic-multipath/number-spaces.md) - the last pieces split out of this PR, with the next; they wait on the path route and the receive fix, and per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)) has landed
+- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - the other last piece
 
 ## Related
 

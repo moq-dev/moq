@@ -24,7 +24,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// The next event as `+name`, `-name`, `~name` (finished), `synced`, `end`, or `error: ..`, a
@@ -292,7 +292,7 @@ async fn lite06_cannot_list() {
 	let mut tracks = resolve(&subscriber).await.tracks().unwrap();
 	assert_eq!(
 		next(&mut tracks).await,
-		format!("error: {}", moq_net::Error::Unsupported)
+		format!("error: {}", moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 	);
 }
 

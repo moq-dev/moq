@@ -51,7 +51,11 @@ flights:
   publisher learns the group's live edge, and its objects stream after it,
   riding flights, with no whole-group buffer. A FETCH of a live group is
   refused unless its range ends below the live edge, and a failure after
-  FETCH_OK resets the stream. FETCH stays single-group.
+  FETCH_OK resets the stream. FETCH stays single-group. (The live-group refusal
+  was partially superseded 2026-12-04 by [ietf-live-fetch-cap](https://github.com/moq-dev/moq/pull/10816),
+  which caps implicit-Largest filters on open live groups at Largest Object on
+  origin and moq-lite-relayed tracks while keeping explicit whole-group and
+  past-edge live FETCHes refused on all drafts.)
 
 Decided 2026-10-28 (maintainer, after an audit of the plan and
 [moq-dev/moq#6993](https://github.com/moq-dev/moq/pull/6993)):
@@ -62,6 +66,11 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   shedding on pool debt alone let one live group grow without bound once the
   group caps went. The 32 MB counts a group copy's live tail (its
   `kio::log` run), and nothing is kept below it: no head, no refilled runs.
+  (Superseded 2026-12-06 by [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md),
+  which adds an evictable ~1 MiB warm-start `Head` on reflyable uncompressed
+  `offset == 0` `latest_group` copies, ordered Tier 1b refresh-eligible before
+  Tier 1a non-refreshing with superseded still-open groups moving to Tier 4, and
+  allows replacing `kio::log` if a unified store benchmarks as fast.)
 - With [fastest-reader pacing](https://github.com/moq-dev/moq/pull/7664),
   the 32 MB is one budget split between "ahead" (bytes the fastest reader has
   not read, bounded by pacing) and "behind" (bytes it has read, kept for
@@ -73,7 +82,9 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   refill handler: a separate copy with its own upstream fill and 32 MB tail,
   paced by its fastest rider. A reader joins a flight only within 16 MB of
   its fastest rider, and hands over to the copy ahead at the same frame once
-  it gets within 16 MB of that copy's fastest rider. Without a handler it
+  it gets within 16 MB of that copy's fastest rider. (Fixed 16 MB `ADMIT`
+  superseded 2026-12-06 by dynamic `ADMIT` bounded by actual retained bytes in
+  [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).) Without a handler it
   asks for a new group on tracks that opt into refresh, else gets `Evicted`.
   This replaces in-place refill into runs below the log, and reopens
   2026-10-24's rejection of paced trains.
@@ -82,7 +93,9 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   by refresh, where the publisher starts a new group with a fresh snapshot
   or keyframe (delta compression), as HLS joiners start at a segment.
   Keeping a group's head for joiners (middle eviction) was dropped for the
-  same reason.
+  same reason. (Reopened 2026-12-06 for the evictable ~1 MiB warm-start `Head`
+  prefix in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md); tail
+  joins remain out of scope.)
 - Compressed groups are not special: they shed under the same rules as
   plain groups, with no separate budget or carve-out.
 - Prior art splits the same way: Varnish streaming, ATS read-while-writer,
@@ -152,7 +165,9 @@ Decided 2026-10-16 (maintainer interview):
 - Readers pin nothing: reads refresh recency as today. Within a group,
   victims go front to back.
 - Whole cold groups are still evicted first. A group loses part of itself
-  only when it is the protected live edge or is being read.
+  only when it is the protected live edge or is being read. (Superseded
+  2026-12-06 by Tier 3 -> Tier 4 -> Tier 2 -> Tier 1b -> Tier 1a eviction on
+  reflyable copies in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).)
 - Over moq-transport, a flight starts only at an object boundary; a reader
   inside a shed object refreshes or gets `Evicted`.
 - `GroupTooLarge` and `FrameTooLarge` stay, raised only when an allocation
@@ -164,7 +179,7 @@ Decided 2026-10-16 (maintainer interview):
   only at frame boundaries, over lite-07's transport frame offsets, which
   allow a fill to start without the shed prefix (decided 2026-10-25,
   maintainer: the application API stays whole-group).
-- JS is a separate quest. Docs change inline: the lite draft, `doc/concept`,
+- JS flights are tracked in [js-flights](/quest/m3/unbounded-groups/js-flights.md). Docs change inline: the lite draft, `doc/concept`,
   the relay cache docs, the JSON and moq-net compression docs, and the e2ee
   draft's 32 MiB interop cap. The
   [m1 compression migration](https://github.com/moq-dev/moq/pull/7046) deleted the flate packages. There is no new page.

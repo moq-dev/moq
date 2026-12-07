@@ -11,6 +11,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `moqsink` shifts buffer timestamps onto the catalog's clock, so a run lands where its reference timestamp (or the pipeline clock) places it even on a clock fixed before the run.
 
+## [0.4.28](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.27...moq-gst-v0.4.28) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-tokio, moq-mux
+
+## [0.4.27](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.26...moq-gst-v0.4.27) - 2026-11-15
+
+### Other
+
+- updated the following local packages: moq-tokio
+
+## [0.4.26](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.25...moq-gst-v0.4.26) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
+## [0.4.25](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.24...moq-gst-v0.4.25) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.24](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.23...moq-gst-v0.4.24) - 2026-11-07
+
+### Other
+
+- Republish so the GitHub release and Homebrew tarballs publish again. 0.4.21 to 0.4.23 published to crates.io, but their macOS Homebrew formula test hung, so their GitHub releases never published ([#8109](https://github.com/moq-dev/moq/pull/8109)). No code changes.
+
+## [0.4.23](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.22...moq-gst-v0.4.23) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.22](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.21...moq-gst-v0.4.22) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
+## [0.4.21](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.20...moq-gst-v0.4.21) - 2026-11-03
+
+### Fixed
+
+- *(gst)* install and smoke-test packaged plugins ([#5216](https://github.com/moq-dev/moq/pull/5216))
+
+## [0.4.20](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.19...moq-gst-v0.4.20) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, moq-tokio, hang
+
+## [0.4.19](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.18...moq-gst-v0.4.19) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.18](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.17...moq-gst-v0.4.18) - 2026-10-22
+
+### Other
+
+- backport main's benchmarks to release for before/after runs
+
+## [0.4.17](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.16...moq-gst-v0.4.17) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.16](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.15...moq-gst-v0.4.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.15](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.14...moq-gst-v0.4.15) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.14](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.13...moq-gst-v0.4.14) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-tokio
+
+## [0.4.13](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.12...moq-gst-v0.4.13) - 2026-10-11
+
+### Fixed
+
+- *(moq-mux)* configure H.265 from the SPS head when scuffle_h265 refuses the rest ([#4924](https://github.com/moq-dev/moq/pull/4924))
+
 ## [0.4.12](https://github.com/moq-dev/moq/compare/moq-gst-v0.4.11...moq-gst-v0.4.12) - 2026-10-06
 
 ### Other

@@ -21,7 +21,7 @@ export interface Plan {
 }
 
 /** One group the reader was handed. */
-export interface Group {
+interface Group {
 	sequence: number;
 	/** Each frame's payload, in the order read. */
 	frames: string[];

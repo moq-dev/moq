@@ -14,7 +14,3 @@ Decided 2026-11-28 (maintainer): ✅ m3, shipped as a patch after the lite-07 cu
 - Check `/verify-subscribe`'s `EffectivePolicy` coverage row and bump its sync commit.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Finalize lite-07](/quest/m2/lite07-finalize.md) - the cut this scheduling fix lands before

@@ -162,7 +162,7 @@ export class Producer {
 	 * Resolves once the track's info is committed, at once for an accepted track, so every
 	 * write is checked against its timescale before an identity is spent. Rejects with
 	 * {@link Failure} `identity` past 65535 bytes, or the net error if the track closes before
-	 * accepting. A refused track is aborted with the failure, so its subscribers see why.
+	 * accepting. A refused track is closed.
 	 */
 	async produce(track: NetTrack.Producer, semantic: string): Promise<Track.Producer> {
 		const keys = this.#keys(track, semantic, GROUP);
@@ -182,12 +182,11 @@ export class Producer {
 		return this.#claims.groups.size + this.#claims.datagrams.size;
 	}
 
-	#keys(track: { abort(error: Error): void }, semantic: string, domain: Domain): Keys {
+	#keys(track: { close(): void }, semantic: string, domain: Domain): Keys {
 		try {
 			return keysOf(this.#consumer, semantic, domain);
 		} catch (err) {
-			// Only a Failure is thrown.
-			track.abort(err as Failure);
+			track.close();
 			throw err;
 		}
 	}

@@ -83,6 +83,12 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 	if !demand.Wanted() {
 		t.Fatal("release ended the track subscription")
 	}
+
+	// Cancel returns the slice to its siblings without waiting for the handle.
+	replacement.Cancel()
+	if got := replacement.Rate(); got != nil {
+		t.Fatalf("rate after cancel = %d, want nil", *got)
+	}
 	runtime.KeepAlive(retired)
 }
 
@@ -141,6 +147,11 @@ func TestViewersWatchUpdateAndClose(t *testing.T) {
 	}
 	if rate := first.Rate(); rate != nil && *rate > 2_000_000 {
 		t.Fatalf("rate = %d, above its 2000000 ceiling", *rate)
+	}
+	// Cancel ends the claim while the handle lives on, until Close.
+	first.Cancel()
+	if err := first.Update(1); !errors.Is(err, moq.ErrCancelled) {
+		t.Fatalf("Update after Cancel = %v, want ErrCancelled", err)
 	}
 	first.Close()
 	last, err := client.Session().Viewers().Watch(1)

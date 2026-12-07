@@ -48,7 +48,8 @@ async fn dial(
 #[kio::test]
 async fn every_lite_version_negotiates_in_setup() {
 	for name in [
-		"moq-lite-07-wip",
+		"moq-lite-08-wip",
+		"moq-lite-07",
 		"moq-lite-06",
 		"moq-lite-05",
 		"moq-lite-04",
@@ -70,12 +71,39 @@ async fn every_lite_version_negotiates_in_setup() {
 	}
 }
 
+/// A work-in-progress version is negotiated only where both sides name it.
+#[kio::test]
+async fn wip_version_is_opt_in() {
+	let wip: Version = "moq-lite-08-wip".parse().unwrap();
+	let mut opted: Vec<Version> = vec![wip];
+	opted.extend(Versions::default().iter().copied());
+
+	// The server offers it, but a default client does not.
+	let (upstream, downstream) = (origin(), origin());
+	let (client, server) = dial(Versions::default(), opted.clone().into(), &upstream, &downstream).await;
+	let newest = *Versions::default().iter().next().unwrap();
+	assert_eq!(client.unwrap().version(), newest);
+	assert_eq!(server.unwrap().version(), newest);
+
+	// A client that offers only the wip version is refused by a default server.
+	let (upstream, downstream) = (origin(), origin());
+	let (client, server) = dial(wip.into(), Versions::default(), &upstream, &downstream).await;
+	assert!(matches!(server, Err(moq_net::Error::Version)), "{:?}", server.err());
+	assert!(client.is_err());
+
+	// Both naming it negotiate it.
+	let (upstream, downstream) = (origin(), origin());
+	let (client, server) = dial(opted.clone().into(), opted.into(), &upstream, &downstream).await;
+	assert_eq!(client.unwrap().version(), wip);
+	assert_eq!(server.unwrap().version(), wip);
+}
+
 #[kio::test]
 async fn disjoint_versions_are_refused() {
 	let (upstream, downstream) = (origin(), origin());
 	let (client, server) = dial(
 		"moq-lite-06".parse::<Version>().unwrap().into(),
-		"moq-lite-07-wip".parse::<Version>().unwrap().into(),
+		"moq-lite-07".parse::<Version>().unwrap().into(),
 		&upstream,
 		&downstream,
 	)

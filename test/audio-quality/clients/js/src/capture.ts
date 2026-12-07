@@ -83,7 +83,7 @@ export class Capture {
 				effect.spawn(async () => {
 					try {
 						for (;;) {
-							const group = await effect.race(track.recvGroup());
+							const group = await effect.race([track.recvGroup()]);
 							if (!group) throw new Error("the captured track ended");
 							tuned.resolve();
 							groups.add(group);

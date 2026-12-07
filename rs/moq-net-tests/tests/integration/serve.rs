@@ -28,8 +28,14 @@ async fn first_subscribe(version: &str, publish: bool) {
 	let remote = client.consume().request("camera", None).await.unwrap();
 	let read = async {
 		let mut reader = remote.track("video")?.subscribe(None).await?;
-		let mut group = reader.recv_group().await?.ok_or(moq_net::Error::Unroutable)?;
-		let frame = group.read_frame().await?.ok_or(moq_net::Error::Unroutable)?;
+		let mut group = reader
+			.recv_group()
+			.await?
+			.ok_or(moq_net::Error::Stream(moq_net::StreamError::Unroutable))?;
+		let frame = group
+			.read_frame()
+			.await?
+			.ok_or(moq_net::Error::Stream(moq_net::StreamError::Unroutable))?;
 		Ok::<_, moq_net::Error>(frame.payload)
 	};
 	// A held broadcast needs no origin or announcement of its own.
@@ -95,9 +101,9 @@ cases! {
 	serve_ietf18: "moq-transport-18", false;
 	serve_ietf22: "moq-transport-22", false;
 	serve_lite06: "moq-lite-06", false;
-	serve_lite07: "moq-lite-07-wip", false;
+	serve_lite07: "moq-lite-07", false;
 	publish_ietf18: "moq-transport-18", true;
 	publish_ietf22: "moq-transport-22", true;
 	publish_lite06: "moq-lite-06", true;
-	publish_lite07: "moq-lite-07-wip", true;
+	publish_lite07: "moq-lite-07", true;
 }

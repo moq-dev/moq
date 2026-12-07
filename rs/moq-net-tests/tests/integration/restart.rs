@@ -57,13 +57,7 @@ async fn next_event(announced: &mut origin::Routes) -> origin::RouteEvent {
 /// Expect the restart of `prefix` onto another identity, as `version` carries it: one restart
 /// on lite-07, an end then a start elsewhere.
 async fn expect_restart(version: Version, announced: &mut origin::Routes, prefix: &str) {
-	expect_replaced(
-		version,
-		announced,
-		prefix,
-		version == "moq-lite-07-wip".parse().unwrap(),
-	)
-	.await
+	expect_replaced(version, announced, prefix, version == "moq-lite-07".parse().unwrap()).await
 }
 
 /// Expect the restart of `prefix` as one restart when the wire replaced the identity in
@@ -186,7 +180,7 @@ macro_rules! relay_chain_tests {
 
 relay_chain_tests! {
 	relay_chain_lite06: "moq-lite-06",
-	relay_chain_lite07: "moq-lite-07-wip",
+	relay_chain_lite07: "moq-lite-07",
 	relay_chain_ietf18: "moq-transport-18",
 	relay_chain_ietf22: "moq-transport-22",
 }
@@ -308,7 +302,7 @@ async fn prefix_pool(version: &str) {
 
 #[kio::test]
 async fn prefix_pool_lite07() {
-	kio::clock::timeout(TEST_TIMEOUT, prefix_pool("moq-lite-07-wip"))
+	kio::clock::timeout(TEST_TIMEOUT, prefix_pool("moq-lite-07"))
 		.await
 		.expect("timed out");
 }
@@ -418,7 +412,7 @@ async fn dynamic_identity(version: &str, from: Option<Identity>, to: Identity) {
 
 	// Another identity is another stream downstream. lite-07 restarts it in place; the
 	// other wires end it and start a fresh one.
-	let in_place = version == "moq-lite-07-wip".parse().unwrap();
+	let in_place = version == "moq-lite-07".parse().unwrap();
 	claim.update_identity(to.clone());
 	expect_replaced(version, &mut announced, "live", in_place).await;
 
@@ -472,14 +466,14 @@ macro_rules! dynamic_identity_tests {
 
 dynamic_identity_tests! {
 	dynamic_identity_lite06: "moq-lite-06",
-	dynamic_identity_lite07: "moq-lite-07-wip",
+	dynamic_identity_lite07: "moq-lite-07",
 	dynamic_identity_ietf18: "moq-transport-18",
 	dynamic_identity_ietf22: "moq-transport-22",
 }
 
 /// A held track must not fill an old identity's cache from its replacement.
 async fn retired_fetch(version: &str, explicit: bool) {
-	let waits = version == "moq-lite-07-wip";
+	let waits = version == "moq-lite-07";
 	let version: Version = version.parse().unwrap();
 	let publisher = produce_origin(1);
 	let viewer = produce_origin(2);
@@ -574,7 +568,7 @@ macro_rules! retired_fetch_tests {
 }
 
 retired_fetch_tests! {
-	retired_fetch_lite07: "moq-lite-07-wip",
+	retired_fetch_lite07: "moq-lite-07",
 	retired_fetch_ietf18: "moq-transport-18",
 	retired_fetch_ietf22: "moq-transport-22",
 }
@@ -617,7 +611,10 @@ async fn unanswered_takeover(version: &str) {
 		.await
 		.expect("subscription hung");
 	match next {
-		Err(err) => assert!(matches!(err, moq_net::Error::Unroutable), "{version}: {err}"),
+		Err(err) => assert!(
+			matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+			"{version}: {err}"
+		),
 		Ok(group) => panic!(
 			"{version}: the replaced identity's SUBSCRIBE went on: {:?}",
 			group.map(|group| group.start)
@@ -643,14 +640,14 @@ unanswered_takeover_tests! {
 
 #[kio::test]
 async fn retired_fetch_explicit_identity_control() {
-	kio::clock::timeout(TEST_TIMEOUT, retired_fetch("moq-lite-07-wip", true))
+	kio::clock::timeout(TEST_TIMEOUT, retired_fetch("moq-lite-07", true))
 		.await
 		.expect("timed out");
 }
 
 #[kio::test]
 async fn withdrawal_refuses_new_fetches_but_keeps_open_reads() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip", "moq-transport-22"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = produce_origin(1);
 		let viewer = produce_origin(2);
@@ -685,7 +682,7 @@ async fn withdrawal_refuses_new_fetches_but_keeps_open_reads() {
 
 #[kio::test]
 async fn a_more_specific_source_cannot_fill_a_held_covering_track() {
-	for name in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip", "moq-transport-22"] {
+	for name in ["moq-lite-05", "moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		let version: Version = name.parse().unwrap();
 		let publisher = produce_origin(1);
 		let viewer = produce_origin(2);
@@ -716,7 +713,7 @@ async fn a_more_specific_source_cannot_fill_a_held_covering_track() {
 		));
 		// On lite-07 the held handle waits past its live edge for its own group, as any
 		// SUBSCRIBE does; an older FETCH is refused. Neither reads the replacement's.
-		let lite07 = name == "moq-lite-07-wip";
+		let lite07 = name == "moq-lite-07";
 		let mut fetched = std::pin::pin!(track.fetch_group(1, None));
 		if !lite07 {
 			assert!(
@@ -845,7 +842,7 @@ macro_rules! claim_restart_tests {
 claim_restart_tests! {
 	claim_restart_lite05: "moq-lite-05",
 	claim_restart_lite06: "moq-lite-06",
-	claim_restart_lite07: "moq-lite-07-wip",
+	claim_restart_lite07: "moq-lite-07",
 	claim_restart_ietf18: "moq-transport-18",
 	claim_restart_ietf22: "moq-transport-22",
 }
@@ -932,7 +929,7 @@ macro_rules! priority_update_tests {
 
 priority_update_tests! {
 	priority_update_lite06: "moq-lite-06",
-	priority_update_lite07: "moq-lite-07-wip",
+	priority_update_lite07: "moq-lite-07",
 	priority_update_ietf18: "moq-transport-18",
 	priority_update_ietf22: "moq-transport-22",
 }
@@ -942,7 +939,7 @@ priority_update_tests! {
 /// one a publisher ended, not one held in case its route returns.
 #[kio::test]
 async fn an_endpoint_replacing_its_broadcast_ends_the_old_one() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let endpoint = || {
 		let (producer, driver) = origin::Producer::new(origin::Config::default());
 		support::harness::spawn(driver);

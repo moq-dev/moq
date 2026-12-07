@@ -33,7 +33,7 @@ const AxisMapSchema = z.object({
 	/** Raw value at full travel: full right lock, pedal floored. */
 	full: z.number(),
 });
-export type AxisMap = z.infer<typeof AxisMapSchema>;
+type AxisMap = z.infer<typeof AxisMapSchema>;
 
 /** A complete device layout: which axis/button drives which control. */
 const WheelProfileSchema = z.object({
@@ -45,7 +45,7 @@ const WheelProfileSchema = z.object({
 	gearDown: z.optional(z.number()),
 	estop: z.optional(z.number()),
 });
-export type WheelProfile = z.infer<typeof WheelProfileSchema>;
+type WheelProfile = z.infer<typeof WheelProfileSchema>;
 
 /**
  * The layout most direct-input wheels report before calibration: rim on axis 0
@@ -95,7 +95,7 @@ const MOVE_EPSILON = 0.02;
 const ARM_MAX_THROTTLE = 0.05;
 
 /** A control that can be bound to a wheel button. */
-export type WheelButton = "gearUp" | "gearDown" | "estop";
+type WheelButton = "gearUp" | "gearDown" | "estop";
 
 /** One poll of the wheel, already normalized into drive units. */
 export interface WheelSample {
@@ -172,7 +172,7 @@ export function applyWheel(
 export type InputSource = "keyboard" | "wheel";
 
 /** The outcome of one arbitration tick. */
-export interface Arbitration {
+interface Arbitration {
 	source: InputSource;
 	/**
 	 * True on the single tick an armed wheel disappeared, so the caller can fail
@@ -498,7 +498,7 @@ export function pickButton(
 }
 
 /** One prompt in the calibration sequence. */
-export interface CalibrationStep {
+interface CalibrationStep {
 	key: "rest" | "steer" | "throttle" | "brake" | WheelButton;
 	kind: "rest" | "axis" | "button";
 	prompt: string;

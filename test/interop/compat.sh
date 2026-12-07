@@ -57,7 +57,7 @@ cp "$DIR/compat/client.ts" "$DIR/compat/transport.ts" "$HARNESS_RUN/js/"
 python3 - "$HARNESS_RUN/versions.json" "$HARNESS_RUN/js/package.json" <<'PY'
 import json, sys
 versions = json.load(open(sys.argv[1]))
-deps = {name: version for name, version in versions.items() if name.startswith("@moq/")}
+deps = {name: version for name, version in versions.items() if name.startswith(("@moq/", "@kixelated/"))}
 # tsx only loads the TypeScript clients and never touches the wire.
 deps["tsx"] = "^4.23.15"
 json.dump({"private": True, "type": "module", "dependencies": deps}, open(sys.argv[2], "w"))

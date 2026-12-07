@@ -21,7 +21,7 @@ RERUN="$(harness_env STREAM_CREDIT_PROFILE RELAY_BIN)just test stream-credit$(ha
 TIMEOUT=60
 PROFILE="${STREAM_CREDIT_PROFILE:-debug}"
 RELAY="${RELAY_BIN:-}"
-VERSIONS=(moq-lite-07-wip moq-lite-06)
+VERSIONS=(moq-lite-07 moq-lite-06)
 ENGINES=(chromium firefox)
 
 while [[ $# -gt 0 ]]; do

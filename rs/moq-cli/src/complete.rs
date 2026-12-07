@@ -65,6 +65,7 @@ static OVERLAYS: &[CompletionOverlay<'static>] = &[
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "WINDOW", windows),
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "APP", apps),
 	CompletionOverlay::asynchronous(CAPTURE_PATH, "MICROPHONE", microphones),
+	CompletionOverlay::asynchronous(CAPTURE_PATH, "APP_AUDIO", audio_apps),
 ];
 
 /// See [`OVERLAYS`].
@@ -95,12 +96,46 @@ pub async fn answer(argv: &[OsString]) -> Option<String> {
 	// Whatever happens below, the shell gets an answer. `render` of an empty result
 	// is a well-formed "no candidates", which is the right thing to say when a
 	// lookup has outlived the keystroke that asked for it.
-	let answer = timeout_at(Instant::now().saturating_add(CEILING), complete(&request, staged))
+	let mut answer = timeout_at(Instant::now().saturating_add(CEILING), complete(&request, staged))
 		.await
 		.unwrap_or_default();
+	if request.shell == Shell::PowerShell {
+		quote_for_powershell(&mut answer);
+	}
 
 	Some(render(&answer, request.shell))
 }
+
+/// Usage quotes what bash and zsh insert but hands PowerShell the raw value, so
+/// an id with a space, such as an executable under `C:\Program Files`, would
+/// split into several arguments. Quoted after matching, which needs the raw
+/// value; the list still shows it unquoted.
+fn quote_for_powershell(answer: &mut usage_rs::complete::Completions<'_>) {
+	for candidate in &mut answer.candidates {
+		if candidate.value.chars().any(|c| {
+			c.is_whitespace()
+				|| POWERSHELL_SINGLE_QUOTES.contains(c)
+				|| "\"\u{201C}\u{201D}\u{201E}`$&|;,(){}@#<>".contains(c)
+		}) {
+			candidate.display.get_or_insert_with(|| candidate.value.clone().into());
+			let mut quoted = String::with_capacity(candidate.value.len() + 2);
+			quoted.push('\'');
+			for c in candidate.value.chars() {
+				// Inside a single-quoted string, each of these ends it unless doubled.
+				if POWERSHELL_SINGLE_QUOTES.contains(c) {
+					quoted.push(c);
+				}
+				quoted.push(c);
+			}
+			quoted.push('\'');
+			candidate.value = quoted;
+		}
+	}
+}
+
+/// PowerShell reads the typographic single quotes as `'`, so each opens or
+/// closes a single-quoted string.
+const POWERSHELL_SINGLE_QUOTES: &str = "'\u{2018}\u{2019}\u{201A}\u{201B}";
 
 /// Answer one request against the grammar its cursor is in.
 async fn complete(request: &CompletionRequest, staged: Option<usize>) -> usage_rs::complete::Completions<'static> {
@@ -264,7 +299,7 @@ fn cameras(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 #[cfg(feature = "capture")]
 fn displays(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(moq_video::capture::displays(), |display| {
+		sources(desktop(|desktop| desktop.displays), |display| {
 			Candidate::described(
 				display.id.clone(),
 				format!("{} ({}x{})", display.name, display.width, display.height),
@@ -278,27 +313,43 @@ fn displays(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 #[cfg(feature = "capture")]
 fn windows(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(moq_video::capture::windows(), |window| {
-			let title = if window.title.is_empty() {
-				"(untitled)"
-			} else {
-				&window.title
-			};
-			Candidate::described(window.id.clone(), format!("{} - {title}", window.app))
-		})
+		sources(
+			desktop(|desktop| {
+				desktop
+					.windows
+					.iter()
+					.map(|window| (window.id.clone(), crate::devices::describe(window, &desktop.apps)))
+					.collect::<Vec<_>>()
+			}),
+			|(id, description)| Candidate::described(id.clone(), description.clone()),
+		)
 		.await
 	})
 }
 
-/// Complete `--app` from the applications this machine is running.
+/// Complete `--app` from the applications this machine is running, where they
+/// can be captured.
 #[cfg(feature = "capture")]
 fn apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {
-		sources(moq_video::capture::apps(), |app| {
-			Candidate::described(app.id.clone(), app.name.clone())
-		})
+		sources(
+			desktop(|desktop| {
+				desktop
+					.apps
+					.into_iter()
+					.filter(|app| app.source().is_some())
+					.collect::<Vec<_>>()
+			}),
+			|app| Candidate::described(app.id.clone(), app.name.clone()),
+		)
 		.await
 	})
+}
+
+/// One part of the desktop listing.
+#[cfg(feature = "capture")]
+async fn desktop<T>(part: impl FnOnce(moq_video::capture::Desktop) -> Vec<T>) -> Result<Vec<T>, moq_video::Error> {
+	moq_video::capture::desktop().await.map(part)
 }
 
 /// Complete `--microphone` from the audio inputs this machine has.
@@ -308,6 +359,17 @@ fn microphones(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 		sources(moq_audio::capture::devices(), |device| match device.default {
 			true => Candidate::described(device.id.clone(), "the default input"),
 			false => Candidate::new(device.id.clone()),
+		})
+		.await
+	})
+}
+
+/// Complete `--app-audio` from the applications that have opened an audio output.
+#[cfg(feature = "capture")]
+fn audio_apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
+	Box::pin(async move {
+		sources(moq_audio::capture::apps(), |app| {
+			Candidate::described(app.id.clone(), app.name.clone())
 		})
 		.await
 	})
@@ -332,6 +394,52 @@ mod tests {
 			.lines()
 			.map(str::to_string)
 			.collect()
+	}
+
+	#[test]
+	fn powershell_gets_quoted_values_and_raw_labels() {
+		use usage_rs::complete::{Candidate, Completions};
+
+		let mut answer = Completions {
+			candidates: vec![
+				Candidate::described(r"C:\Program Files\Mozilla Firefox\firefox.exe", "firefox"),
+				Candidate::new("it's"),
+				Candidate::new("C:\\O\u{2019}Neil\\tone.exe"),
+				Candidate::new("\u{2018}a\u{201A}b\u{201B}"),
+				Candidate::new("C:\\\u{201C}Best\u{201D}\\game.exe"),
+				Candidate::new("plain"),
+			],
+			files: None,
+		};
+		quote_for_powershell(&mut answer);
+		let shown: Vec<(&str, Option<&str>)> = answer
+			.candidates
+			.iter()
+			.map(|candidate| (candidate.value.as_str(), candidate.display.as_deref()))
+			.collect();
+		assert_eq!(
+			shown,
+			[
+				(
+					r"'C:\Program Files\Mozilla Firefox\firefox.exe'",
+					Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
+				),
+				("'it''s'", Some("it's")),
+				(
+					"'C:\\O\u{2019}\u{2019}Neil\\tone.exe'",
+					Some("C:\\O\u{2019}Neil\\tone.exe")
+				),
+				(
+					"'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'",
+					Some("\u{2018}a\u{201A}b\u{201B}")
+				),
+				(
+					"'C:\\\u{201C}Best\u{201D}\\game.exe'",
+					Some("C:\\\u{201C}Best\u{201D}\\game.exe")
+				),
+				("plain", None),
+			]
+		);
 	}
 
 	/// A cursor in a later stage is completed against the stage grammar.
@@ -432,12 +540,25 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let _alpha = origin.route("alpha", Default::default()).expect("alpha");
 
-		let mut config = moq_tokio::listen::Config::default();
-		config.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.tls.generate = vec!["localhost".to_string()];
-		let server = config.init(Default::default()).expect("failed to bind listener");
+		let mut listen = moq_tokio::listen::Config::default();
+		listen.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tls.generate = vec!["localhost".to_string()];
+		let mut config = moq_tokio::server::Config::default();
+		config.listen = listen;
+		config.publisher = Some(origin.consume());
+		let server = config.init().expect("failed to bind listener");
 		let port = server.local_addr().expect("no local addr").port();
-		tokio::spawn(server.serve_publish(origin.consume()));
+		let mut listener = server.listen().await.expect("listen");
+		// Serve every session a completion might open, so one that dialed would see `alpha`.
+		tokio::spawn(async move {
+			while let Ok(request) = listener.accept().await {
+				tokio::spawn(async move {
+					if let Ok(session) = request.ok().await {
+						let _ = session.closed().await;
+					}
+				});
+			}
+		});
 		let connect = format!("--connect moqt://127.0.0.1:{port} --connect-tls-insecure");
 
 		for line in [

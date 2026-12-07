@@ -225,7 +225,7 @@ void audio_roundtrip()
 	auto receiver = ok(broadcast->consume(), "audio receiver");
 	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
 	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "audio catalog producer");
-	moq::AudioEncoderInput input{moq::AudioSampleFormat::kF32, 48000, 2};
+	moq::AudioEncoderInput input{moq::AudioSampleFormat::f32(), 48000, 2};
 	moq::AudioEncoderOutput output{};
 	output.codec = moq::AudioCodec::opus();
 	output.frame_duration = std::chrono::milliseconds(20);
@@ -233,11 +233,13 @@ void audio_roundtrip()
 	auto snapshot = ok(catalogs->next().get(), "audio catalog");
 	CHECK(snapshot.has_value());
 	moq::AudioDecoderOutput decoded{};
-	decoded.format = moq::AudioSampleFormat::kF32;
+	decoded.format = moq::AudioSampleFormat::f32();
+	CHECK(decoded.format->name() == "f32");
+	CHECK(decoded.format->eq(input.format));
 	// The track's whole max age: reading starts only after finish, and the budget ages
 	// groups by wall clock, so a stalled host would otherwise skip the start.
 	decoded.delay = moq::Delay{std::chrono::seconds(0), std::chrono::seconds(30)};
-	auto consumer = ok(moq::AudioConsumer::subscribe(receiver, "tone", snapshot->audio.at("tone"), decoded).get(),
+	auto consumer = ok(moq::AudioConsumer::subscribe(receiver, {"tone", snapshot->audio.at("tone"), decoded}).get(),
 			   "audio consumer");
 	for (size_t packet = 0; packet < 8; packet++) {
 		std::vector<uint8_t> data(960 * 2 * sizeof(float));
@@ -424,7 +426,7 @@ int main()
 
 	moq::ServerConfig server_config;
 	server_config.bind = "127.0.0.1:0";
-	server_config.versions = {"moq-lite-07-wip"};
+	server_config.versions = {"moq-lite-07"};
 	server_config.tls.generate = {"localhost"};
 	server_config.publish = origin;
 	auto server = ok(moq::Server::init(server_config), "server init");

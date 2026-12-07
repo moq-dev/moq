@@ -16,7 +16,7 @@ use crate::{Config, Driver, Error, MAX_FRAME_SIZE, Session, Version};
 type Message = tungstenite::Message;
 
 /// The `Stream + Sink` bound a WebSocket needs to carry a session.
-pub trait WsStream:
+pub(crate) trait WsStream:
 	Stream<Item = Result<Message, tungstenite::Error>> + Sink<Message, Error = tungstenite::Error> + Unpin
 {
 }
@@ -59,7 +59,7 @@ impl Ping {
 }
 
 /// A WebSocket carrying a session, pinging on `qmux-00`, whose session can't probe its peer.
-pub struct WsTransport<T> {
+pub(crate) struct WsTransport<T> {
 	ws: T,
 	ping_config: Option<Ping>,
 	ping_changes: Option<kio::Watch<Option<Duration>>>,
@@ -96,12 +96,18 @@ impl<T: WsStream> WsTransport<T> {
 		}
 	}
 
-	/// Start a session and connect the draft-00 Ping timer to runtime limit changes.
-	pub(crate) async fn start(mut self, side: kuic::Side, config: Config) -> Result<(Session, Driver<Self>), Error> {
+	/// Start a session driving the transport as `wrap` returns it, and connect the draft-00 Ping
+	/// timer to runtime limit changes.
+	pub(crate) async fn start<W: Transport>(
+		mut self,
+		side: kuic::Side,
+		config: Config,
+		wrap: impl FnOnce(Self) -> W,
+	) -> Result<(Session, Driver<W>), Error> {
 		self.ping_config = Ping::for_session(&config);
 		let changes = (config.version == Version::QMux00).then(|| kio::Producer::new(None));
 		self.ping_changes = changes.as_ref().map(|changes| changes.consume().into());
-		Session::start_with_ping(self, side, config, changes).await
+		Session::start_with_ping(wrap(self), side, config, changes).await
 	}
 
 	#[cfg(test)]

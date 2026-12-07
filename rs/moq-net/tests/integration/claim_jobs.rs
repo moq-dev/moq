@@ -26,7 +26,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 fn lite06() -> Version {
@@ -263,7 +263,10 @@ async fn a_restarted_job_is_another_stream() {
 		);
 
 		let pinned = edge.consume().request("pool/p", spent.clone()).await.err();
-		assert!(matches!(pinned, Some(Error::Unroutable)), "{pinned:?}");
+		assert!(
+			matches!(pinned, Some(Error::Stream(moq_net::StreamError::Unroutable))),
+			"{pinned:?}"
+		);
 		assert_eq!(worker.served(), 0, "a pinned request woke the worker");
 
 		assert_eq!(watch(false, &edge, "pool/p").await, "w0");
@@ -315,7 +318,11 @@ async fn a_job_priced_above_its_claim_is_refused_across_relays() {
 		settle().await;
 		let asked = asked.borrow();
 		assert_eq!(asked.len(), 1, "the worker was asked for another job");
-		assert!(matches!(asked[0], Some(Error::Unroutable)), "{:?}", asked[0]);
+		assert!(
+			matches!(asked[0], Some(Error::Stream(moq_net::StreamError::Unroutable))),
+			"{:?}",
+			asked[0]
+		);
 	})
 	.await
 	.expect("timed out");

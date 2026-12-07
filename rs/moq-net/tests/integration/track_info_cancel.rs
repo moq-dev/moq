@@ -126,7 +126,7 @@ async fn withdrawn_broadcast_releases_track_info(version: &str, answered: bool, 
 
 #[kio::test]
 async fn a_pending_track_info_ends_with_its_broadcast() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for explicit in [false, true] {
 			withdrawn_broadcast_releases_track_info(version, false, explicit).await;
 		}
@@ -135,7 +135,7 @@ async fn a_pending_track_info_ends_with_its_broadcast() {
 
 #[kio::test]
 async fn an_answered_track_info_ends_with_its_broadcast() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for explicit in [false, true] {
 			withdrawn_broadcast_releases_track_info(version, true, explicit).await;
 		}
