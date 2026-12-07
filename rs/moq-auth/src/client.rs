@@ -54,8 +54,12 @@ impl Client<Http> {
 		// No client-wide timeout: `connect` runs under its caller's deadline, and the
 		// requests that run after the handshake are bounded one by one. Every request carries
 		// a credential in its body, which a followed 307 or 308 would resend to wherever it
-		// points, so a redirect is refused rather than followed.
-		let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+		// points, so a redirect is refused rather than followed. Nor does a request take a detour
+		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
+		// proxy would see the credential in plaintext on `http://` and could answer for the server.
+		let builder = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none());
 
 		let (builder, url) = match url.scheme() {
 			"http" => {
