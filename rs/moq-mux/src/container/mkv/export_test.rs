@@ -1957,6 +1957,43 @@ async fn a_caption_failing_after_the_video_ends_keeps_the_last_cluster() {
 	assert_eq!(blocks(out).len(), 3, "every video frame");
 }
 
+/// A caption track that fails once the video has drained and the catalog has ended still writes
+/// the cue it accepted but hadn't settled before the export ends.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_its_held_cue() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, ".vtt", hang::catalog::TextFormat::Vtt, None, None);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut out = drain_now(&mut export).await.unwrap();
+
+	let frame = |ms, payload: &[u8]| {
+		crate::container::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), payload.to_vec()).with_keyframe(true)
+	};
+	// The cue outlasts the latest text frame, so it is still held when the next frame fails.
+	text.write(frame(2500, b"WEBVTT\n\n00:00:02.500 --> 00:00:04.000\nlast\n"))
+		.unwrap();
+	text.write(frame(3000, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = kio::clock::timeout(std::time::Duration::from_millis(1), export.next())
+		.await
+		.expect("the export ends")
+		.unwrap()
+	{
+		out.extend_from_slice(&chunk);
+	}
+	let (_, blocks) = text_blocks(&out);
+	assert_eq!(
+		blocks.iter().map(|block| block.data.as_str()).collect::<Vec<_>>(),
+		["last"]
+	);
+}
+
 /// A text rendition in a container the export can't read, CMAF or one it doesn't know, is left
 /// out instead of failing the catalog update and with it the video.
 #[tokio::test(start_paused = true)]

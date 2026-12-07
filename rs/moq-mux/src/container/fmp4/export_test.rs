@@ -3457,6 +3457,41 @@ async fn a_caption_failing_after_the_video_ends_keeps_the_last_fragment() {
 	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
 }
 
+/// A caption track that fails once the video has drained and the catalog has ended still writes
+/// the cue it accepted but hadn't settled before the export ends.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_its_held_cue() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	// The cue outlasts the latest text frame, so it is still held when the next frame fails.
+	text.write(text_frame(2500, b"WEBVTT\n\n00:00:02.500 --> 00:00:04.000\nlast\n"))
+		.unwrap();
+	text.write(text_frame(3000, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let end = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
+	assert!(matches!(end, Ok(Ok(None))), "the export ends: {end:?}");
+
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+	let captions = handler_trak(&init, b"text").tkhd.track_id;
+	assert_eq!(
+		track_samples(&fragments, captions),
+		[(2500, 1500, vttc("last"))],
+		"the held cue is written"
+	);
+}
+
 /// A `vtt` rendition in a CMAF container, whose init the fMP4 wire refuses, is left out instead of
 /// failing the catalog update and with it the video.
 #[tokio::test(start_paused = true)]

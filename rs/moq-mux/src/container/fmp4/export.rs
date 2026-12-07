@@ -634,8 +634,8 @@ impl Fmp4Track {
 	}
 
 	/// Read a text track until it makes a sample, which goes out as a fragment of its own: it
-	/// states its duration, so nothing read later changes it. Once the track reads no more, the
-	/// samples its cues reach are written out.
+	/// states its duration, so nothing read later changes it. Once the track reads no more, ended
+	/// or failed, the samples its cues reach are written out.
 	///
 	/// Returns the error a failed track ended with, which fails the rendition alone: its source
 	/// was lost or unreadable, or a frame its format refuses.
@@ -650,6 +650,9 @@ impl Fmp4Track {
 		else {
 			return Ok(None);
 		};
+		// A failure goes back around to write the first held sample now: the export may have
+		// nothing else left to wake it.
+		let mut failed = None;
 		loop {
 			if let Some(sample) = text.next(!matches!(phase, Phase::Reading(_)))? {
 				if waiting {
@@ -657,10 +660,10 @@ impl Fmp4Track {
 				}
 				buffer.push(sample);
 				buffer.close();
-				return Ok(None);
+				return Ok(failed);
 			}
 			let Phase::Reading(subscription) = phase else {
-				return Ok(None);
+				return Ok(failed);
 			};
 			// Any failure reading captions ends only their track, like a frame its format refuses.
 			let event = match subscription.source.poll_event(waiter) {
@@ -669,7 +672,8 @@ impl Fmp4Track {
 						subscription.source.stop();
 					}
 					phase.lose();
-					return Ok(Some(err));
+					failed = Some(err);
+					continue;
 				}
 				Poll::Ready(Ok(event)) => Poll::Ready(event),
 				Poll::Pending => Poll::Pending,
@@ -692,7 +696,7 @@ impl Fmp4Track {
 					subscription.source.stop();
 				}
 				phase.lose();
-				return Ok(Some(err));
+				failed = Some(err);
 			}
 		}
 	}

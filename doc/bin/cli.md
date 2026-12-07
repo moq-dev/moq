@@ -155,7 +155,8 @@ moq ... export --text-name captions.en vtt > captions.vtt
 Text renditions in `vtt`, `ttml`, `utf8`, or `transcript` format reach every
 muxed export: `fmp4` and `mp4` write a `wvtt` WebVTT track (not yet for `ttml`),
 `mkv` an `S_TEXT/WEBVTT` track (`S_TEXT/UTF8` for `utf8`), and `hls` a WebVTT
-subtitles rendition. `vtt` and `subrip` write one text rendition as a sidecar
+subtitles rendition in the playlists it serves (`hls --output` doesn't save subtitles
+yet, see [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852)). `vtt` and `subrip` write one text rendition as a sidecar
 file, in start order; `subrip` is SubRip's full name because `srt` is the SRT
 transport. A transcript exports only its final segments, so an interim revision
 never reaches a file. A cue is written once every cue starting before it is
