@@ -129,11 +129,13 @@ one-group refusal.
   group at a time", and "Refused, not fatal".
 - When this lands, move the cross-relay drill's transport-link subscriber to
   lite-07 (its TODO in `rs/moq-relay/tests/drills.rs`, from
-  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601)) and test
-  `moq-transport` range proxying through a relay connected to a `moq-transport`
-  edge publisher (not a `cluster.connect` relay-to-relay `moq-transport` link,
-  which [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) disallows
-  in `0.23` wire phase).
+  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601); if
+  [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) lands first, it
+  replaces any remaining `PeerLink::Transport` cluster drill with a lite or
+  Kixel peer drill) and test `moq-transport` range proxying through a relay
+  connected to a `moq-transport` edge publisher (not a `cluster.connect`
+  relay-to-relay `moq-transport` link, which `drop-moq-cluster` disallows in
+  `0.23` wire phase).
 
 Test on each upstream source (lite-07, moq-transport drafts 18, 20, 22, and 23,
 lite-05/06) and downstream protocol: a range over cached groups and proven
