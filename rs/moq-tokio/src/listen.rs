@@ -121,7 +121,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the partial `moq-transport-23`.
+	/// By default, the server accepts every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -139,6 +140,7 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -329,19 +331,6 @@ pub(crate) struct Legacy {
 		name = "server-version",
 		long = "server-version",
 		env = "MOQ_SERVER_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
@@ -461,7 +450,7 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Server::new`] rejects them too, so a config that
+	/// can honor them: [`crate::server::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a listener that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
@@ -576,7 +565,7 @@ impl Config {
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
 	///
-	/// Refuses released spellings and invalid combinations, as [`crate::Server::new`]
+	/// Refuses released spellings and invalid combinations, as [`crate::server::Config::init`]
 	/// does. Destructures every field, so a new one fails to compile here until it is
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.

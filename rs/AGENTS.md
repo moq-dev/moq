@@ -4,6 +4,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception).
 - `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
+- kuic runs `kio` and `kongest` per packet, so a change to either that kuic can run is measured under `kuic/AGENTS.md`'s Performance rule.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 - A change spanning another repository (such as moq-dev/kodecs) lands there first; then this workspace bumps to the published version. `just check` rejects any tracked `[patch]` or `.cargo/config.toml` `paths` override; check an unpublished change with an untracked `cargo --config 'patch.crates-io.<crate>.path="..."'`.

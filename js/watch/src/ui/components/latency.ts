@@ -20,11 +20,12 @@ const PRESETS: Preset[] = [
 export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body latency" });
 
-	// Preset chips.
+	// Preset chips. Grouped, as the timeline below, they set nothing and none shows active.
 	const chips = DOM.create("div", { className: "latency-presets" });
 	const buttons = PRESETS.map((preset) => {
 		const chip = DOM.create("button", { className: "chip", type: "button" }, preset.label);
 		parent.event(chip, "click", () => {
+			if (watch.sync.out.timeline.peek().kind === "joined") return;
 			watch.delay = preset.value === "auto" ? "auto" : Duration.millis(preset.value);
 		});
 		chips.appendChild(chip);
@@ -33,10 +34,12 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
+		const held = effect.get(watch.sync.out.timeline).kind === "joined";
 		for (const { preset, chip } of buttons) {
 			const active =
 				preset.value === "auto" ? mode === "auto" : Duration.is(mode) && mode.asMillis() === preset.value;
-			chip.classList.toggle("chip--active", active);
+			chip.classList.toggle("chip--active", active && !held);
+			chip.disabled = held;
 		}
 	});
 
@@ -52,15 +55,19 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
+		const held = effect.get(watch.sync.out.timeline).kind === "joined";
 		const delay = effect.get(watch.sync.out.delay);
-		delayVal.textContent = `${formatMillis(delay.asMillis())}${mode === "auto" ? " (auto)" : ""}`;
+		const suffix = held ? " (group)" : mode === "auto" ? " (auto)" : "";
+		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;
 	});
 
-	const hint = DOM.create(
-		"div",
-		{ className: "tab-hint" },
-		"A larger delay smooths over network jitter at the cost of latency. Auto follows how late frames actually arrive. Drag the timeline to fine-tune.",
-	);
+	const hint = DOM.create("div", { className: "tab-hint" });
+	parent.run((effect) => {
+		hint.textContent =
+			effect.get(watch.sync.out.timeline).kind === "joined"
+				? "This player is in step with its group, which sets the delay."
+				: "A larger delay smooths over network jitter at the cost of latency. Auto follows how late frames actually arrive. Drag the timeline to fine-tune.";
+	});
 
 	container.append(chips, timeline, readout, hint);
 	return container;

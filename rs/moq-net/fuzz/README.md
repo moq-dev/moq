@@ -82,7 +82,8 @@ actions: open or accept a stream, write raw bytes or a framed message, finish, r
 read, send a datagram, advance the clock, or close. A relay origin serves the peer beside a
 bystander that publishes a group a second over one session and reads it back over another.
 It all runs over the in-memory transport on the simulated clock with a fixed seed, so a
-failing input replays exactly. Beyond "does not panic":
+failing input replays the same simulated choices, though std hash order may still differ
+between processes. Beyond "does not panic":
 
 - The bystander reads every group it published, in order and byte for byte.
 - Once the peer is gone and the clock runs past every timeout, the origin is back to what

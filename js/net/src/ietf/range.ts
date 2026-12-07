@@ -24,6 +24,7 @@ export class RangeFetch {
 	readonly #track: track.Producer;
 	readonly #timescale?: Timescale;
 	readonly #version: IetfVersion;
+	readonly #requireGroupEnd: boolean;
 	readonly #changed = new Signal(0);
 	readonly #stop = new AbortController();
 	readonly #done = Promise.withResolvers<void>();
@@ -39,6 +40,7 @@ export class RangeFetch {
 		timescale?: Timescale;
 		last: bigint;
 		bound?: number;
+		requireGroupEnd: boolean;
 		version: IetfVersion;
 	}) {
 		this.fill = options.fill;
@@ -48,6 +50,7 @@ export class RangeFetch {
 		this.#track = options.track;
 		this.#timescale = options.timescale;
 		this.#version = options.version;
+		this.#requireGroupEnd = options.requireGroupEnd;
 	}
 
 	/** Settles when the stream finishes or the request cancels it. */
@@ -224,6 +227,10 @@ export class RangeFetch {
 				next = id + 1;
 				first = false;
 			}
+			// A whole-group request may end at Largest Object before that group finishes.
+			// The end marker already closed the group if it arrived.
+			if (this.#requireGroupEnd && this.#current?.key === this.last)
+				throw new NotFound("FETCH reached Largest Object without a group end");
 			// End Location is the range covered, not the last object sent, on every draft: objects
 			// missing before it do not exist, as timestamp Object IDs skip ticks. A group bounded
 			// inside that the stream never reached is refused for now instead, since objects past

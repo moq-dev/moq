@@ -410,12 +410,16 @@ async fn a_vanished_relay_is_noticed_a_keep_alive_apart() {
 		);
 	}
 	// Pinned: each move is onto a route through the dead `X`, in milliseconds after `X`
-	// vanished.
+	// vanished. Within one instant a relay may show the first equal alternative to land
+	// and then a better-ranked one, in whichever order the scheduler delivers them, so
+	// moves in one instant count once.
 	let moves = |seen: &[Seen]| -> Vec<u128> {
-		(seen.iter())
+		let mut moves: Vec<u128> = (seen.iter())
 			.filter(|seen| seen.available && !withdrawn(seen))
 			.map(|seen| seen.at.as_millis())
-			.collect()
+			.collect();
+		moves.dedup();
+		moves
 	};
 	assert_eq!(moves(&seen[0]), [0, 1_500], "R1: {:?}", seen[0]);
 	assert_eq!(moves(&seen[1]), [1_500], "R2: {:?}", seen[1]);
