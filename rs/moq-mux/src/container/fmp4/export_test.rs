@@ -3365,7 +3365,12 @@ async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
 		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
 		config.track = Some(track);
 		config.container = hang::catalog::Container::Legacy;
-		catalog.modify(None).unwrap().text.renditions.insert(video.clone(), config);
+		catalog
+			.modify(None)
+			.unwrap()
+			.text
+			.renditions
+			.insert(video.clone(), config);
 	});
 	for i in 0..3u64 {
 		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
