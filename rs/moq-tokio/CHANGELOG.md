@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `tls::Listen::resolver` serves the certificates a rustls `ResolvesServerCert` picks, in place of the certificate files, `generate`, or `identity`, for an embedder that obtains its certificates itself, such as from an ACME CA. Client authentication still follows `root`.
 
+- `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
+
 ### Deprecated
 
 - `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.

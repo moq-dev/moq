@@ -1390,7 +1390,9 @@ impl Listen {
 		})))
 	}
 
-	pub(crate) fn configured(&self) -> bool {
+	/// Returns whether any field is set, so a listener given a shared [`Serve`] can
+	/// refuse a second policy instead of silently ignoring it.
+	pub fn configured(&self) -> bool {
 		!self.cert.is_empty()
 			|| !self.key.is_empty()
 			|| !self.generate.is_empty()

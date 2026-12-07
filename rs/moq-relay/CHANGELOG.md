@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `listen.timeout` bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so an auth server answering `connect` late is admitted within the deadline and `"0"` waits through admission too. HTTP reads bound admission by the web listener's timeout. `Auth::admit` and `Cluster::admit` no longer time out on their own; the caller owns the deadline. In-band token verification keeps its ten-second bound.
 
+### Fixed
+
+- The io_uring runtime refuses a shared TLS policy next to any `listen.tls` setting, including `require` and `resolver`, instead of silently ignoring them.
+
 ## [0.17.19](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.18...moq-relay-v0.17.19) - 2026-12-02
 
 ### Fixed
