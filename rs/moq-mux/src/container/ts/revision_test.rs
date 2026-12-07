@@ -2047,6 +2047,128 @@ async fn a_rate_change_applies_behind_the_revision_it_comes_with() {
 	);
 }
 
+/// A slower rate sends audio further ahead, so it waits for the frames keyed before it, and the
+/// revision that brought it goes out at the faster rate. The first unit past those frames leads
+/// the tables again, putting the slower rate in force, rather than the next 500 ms table repeat.
+#[tokio::test(start_paused = true)]
+async fn a_slower_rate_takes_over_past_the_frames_keyed_before_it() {
+	for change in [3_000, 3_400] {
+		let counts = rerated(change, &[(change, Some(rate(4)))]).await;
+		// Each recorded rate gains a packet a slot for the export's own clock and framing.
+		let switch = counts.iter().position(|&(_, n)| n == 5).expect("the slower rate");
+		let (at, _) = counts[switch];
+		assert!(
+			at <= Duration::from_millis(change + 200),
+			"changed at {change} ms, in force from {at:?}"
+		);
+		assert!(counts[..switch].iter().all(|&(_, n)| n == 21), "{counts:?}");
+	}
+}
+
+/// A rate removed while a slower one still waits for the frames keyed before it leaves the output
+/// unpadded without that wait: unpadded audio goes no further ahead than either rate sends it.
+#[tokio::test(start_paused = true)]
+async fn a_rate_removed_while_a_slower_one_waits_unpads_without_the_wait() {
+	for change in [3_000, 3_400] {
+		let slower = rerated(change, &[(change, Some(rate(4)))]).await;
+		let (slower, _) = *slower.iter().find(|&&(_, n)| n == 5).expect("the slower rate");
+		let removed = rerated(change, &[(change, Some(rate(4))), (change + 40, None)]).await;
+		let (unpadded, _) = *removed.iter().find(|&&(_, n)| n < 21).expect("unpadded");
+		assert!(
+			unpadded < slower,
+			"removed at {change} ms: unpadded from {unpadded:?}, the slower rate from {slower:?}"
+		);
+	}
+}
+
+/// A rate that changes mid-stream counts on from the last byte the old one laid, so every PCR
+/// stays the time of its first byte across the change: what each interval between two carries
+/// takes exactly as long at the rate it went out at, the old or the new. Both rates leave a
+/// fraction of a packet a slot, so the new one counted from the start of the timeline would
+/// put the first PCR at it up to a packet off.
+#[tokio::test(start_paused = true)]
+async fn a_rate_change_keeps_each_pcr_on_its_byte() {
+	const OLD: u64 = 700_001;
+	const WRAP: u128 = (1 << 33) * 300;
+	for new in [333_333, 1_234_567] {
+		let ts: Vec<u8> = super::fixture::slots(&rerated_slots(Some(OLD), 3_000, &[(3_000, Some(new))]).await)
+			.iter()
+			.flat_map(|frame| frame.payload.to_vec())
+			.collect();
+		let pcrs: Vec<(usize, u128)> = ts
+			.chunks(188)
+			.enumerate()
+			.filter(|(_, packet)| packet[3] & 0x20 != 0 && packet[4] >= 7 && packet[5] & 0x10 != 0)
+			.map(|(index, packet)| {
+				let base = packet[6..10]
+					.iter()
+					.fold(0u128, |base, &byte| base << 8 | u128::from(byte))
+					<< 1 | u128::from(packet[10] >> 7);
+				(
+					index,
+					base * 300 + (u128::from(packet[10] & 1) << 8 | u128::from(packet[11])),
+				)
+			})
+			.collect();
+		let mut rates = Vec::new();
+		for pair in pcrs.windows(2) {
+			let ((from, before), (to, after)) = (pair[0], pair[1]);
+			let bits = (to - from) as u128 * 188 * 8;
+			// The clock backs off through the 33-bit wrap at the start.
+			let ticks = (after + WRAP - before) % WRAP;
+			let rate = [OLD, new]
+				.map(|rate| rate + super::schedule::PACKET)
+				.into_iter()
+				.find(|&rate| ticks.abs_diff(bits * 27_000_000 / u128::from(rate)) <= 2);
+			let rate = rate.unwrap_or_else(|| panic!("{new} b/s: {ticks} ticks for {bits} bits at packet {from}"));
+			rates.push(rate);
+		}
+		rates.dedup();
+		assert_eq!(rates.len(), 2, "{new} b/s: one change of rate, {rates:?}");
+	}
+}
+
+/// Export AAC padded to 20 packets a slot, changing the recorded rate as `changes` say, and each
+/// slot's timestamp and packet count.
+async fn rerated(from: u64, changes: &[(u64, Option<u64>)]) -> Vec<(Duration, u64)> {
+	super::fixture::slots(&rerated_slots(Some(rate(20)), from, changes).await)
+		.iter()
+		.map(|frame| {
+			let at = Duration::from_micros(frame.timestamp.as_micros().unwrap() as u64);
+			(at, frame.payload.len() as u64 / 188)
+		})
+		.collect()
+}
+
+/// Export AAC padded to `initial` recorded, changing it as `changes` say, until 3 s past `from`.
+async fn rerated_slots(initial: Option<u64>, from: u64, changes: &[(u64, Option<u64>)]) -> Vec<Frame> {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = initial;
+	let (_, mut audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let mut frames = Vec::new();
+	let start = kio::clock::now();
+	let mut export = export_of(&consumer).await;
+	let mut at = 0;
+	for &(change, rate) in changes {
+		live(&mut export, &mut frames, start, &mut [(&mut audio, 0x21)], at, change).await;
+		catalog.modify(None).unwrap().ext.mpegts.mux_rate = rate;
+		at = change;
+	}
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut audio, 0x21)],
+		at,
+		from + 3_000,
+	)
+	.await;
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	drain(&mut export, &mut frames).await;
+	frames
+}
+
 /// A track the catalog withdraws before the PMT lists it, while its first frames wait in the
 /// jitter buffer, and lists again under the same name is the same stream: it is read on.
 #[tokio::test(start_paused = true)]

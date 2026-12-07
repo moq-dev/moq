@@ -337,7 +337,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 		// Every deadline moved later by the shift, so every frame had that much more to spare.
 		let later = shift.as_secs_f64();
-		engine.margin = engine.margin.map(|margin| margin + later);
+		engine.margin = engine.margin.map(|(least, closing)| (least + later, closing + later));
 		if let Some((_, spare)) = &mut engine.spare {
 			*spare += later;
 		}
@@ -638,8 +638,9 @@ pub(crate) struct Engine<K, T> {
 	/// Steps at which the source's clock ran further off ours than the clock may follow.
 	out_of_tolerance: u64,
 	/// The least time any frame arrived before its deadline in the last whole [`MARGIN`], in
-	/// seconds: negative for a frame that missed it.
-	margin: Option<f64>,
+	/// seconds (negative for a frame that missed it), and what the frame read a whole [`MARGIN`]
+	/// on, which closed it, had to spare.
+	margin: Option<(f64, f64)>,
 	/// The [`MARGIN`] under way: when its first frame was read, and the least time to spare so far.
 	spare: Option<(Instant, f64)>,
 }
@@ -1209,11 +1210,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 
 	/// Account for a frame read at `read` that arrived `spare` seconds before its deadline.
 	fn spare(&mut self, read: Instant, spare: f64) {
-		let window = self.spare.get_or_insert((read, spare));
-		window.1 = window.1.min(spare);
-		if read.saturating_duration_since(window.0) >= MARGIN {
-			self.margin = Some(window.1);
-			self.spare = None;
+		match &mut self.spare {
+			Some((start, least)) if read.saturating_duration_since(*start) >= MARGIN => {
+				self.margin = Some((*least, spare));
+				self.spare = None;
+			}
+			Some((_, least)) => *least = least.min(spare),
+			None => self.spare = Some((read, spare)),
 		}
 	}
 
@@ -1734,14 +1737,24 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// in seconds: negative for a frame that missed it. `None` until a second has passed with
 	/// a delay.
 	pub fn margin(&self) -> Option<f64> {
-		self.margin
+		self.margin.map(|(least, closing)| least.min(closing))
+	}
+
+	/// The least time to spare that lasted, in seconds: the greater of the least over the last
+	/// whole second and the least since, the frame that closed it counted with the frames after
+	/// it, so frames late for a moment within either stretch, such as the burst that ends one
+	/// spell of queueing, do not count. `None` until a second has passed, as [`Self::margin`].
+	pub fn lasting_margin(&self) -> Option<f64> {
+		let (least, closing) = self.margin?;
+		let since = self.spare.map_or(closing, |(_, spare)| closing.min(spare));
+		Some(least.max(since))
 	}
 
 	/// The least time a frame arrived before its deadline, in seconds: [`Self::margin`], or before
 	/// a second has passed, so far. `None` until a frame has a deadline, so while the clock is
 	/// still acquired, which anchors it on whatever the frames hold by then.
 	pub fn spare_seen(&self) -> Option<f64> {
-		self.margin.or(self.spare.map(|(_, spare)| spare))
+		self.margin().or(self.spare.map(|(_, spare)| spare))
 	}
 
 	/// How far the clock sits off the source's plus the delay, in seconds, as last measured:
@@ -2345,7 +2358,8 @@ mod tests {
 
 	/// The margin is the least any frame had to spare over a whole second, a frame that missed
 	/// its deadline included, and holds until the next second has passed. Before a second has
-	/// passed, the spare seen is the least so far, and nothing while the clock is acquired.
+	/// passed, the spare seen is the least so far, and nothing while the clock is acquired. The
+	/// lasting margin skips a late frame the frames since have not repeated.
 	#[tokio::test(start_paused = true)]
 	async fn the_margin_is_the_least_spare_over_a_second() {
 		let start = Instant::now();
@@ -2369,6 +2383,11 @@ mod tests {
 		);
 		let margin = buffer.margin().expect("a second has passed");
 		assert!((margin + 0.020).abs() < 1e-6, "margin {margin} s");
+		let lasting = buffer.lasting_margin().unwrap();
+		assert!(
+			(lasting - 0.100).abs() < 1e-6,
+			"the frame that closed the second had 100 ms: {lasting} s"
+		);
 		assert_eq!(
 			buffer.spare_seen(),
 			Some(margin),
@@ -2380,12 +2399,26 @@ mod tests {
 			Push::Queued
 		);
 		assert!(buffer.margin().unwrap() < 0.0, "held until the next second has passed");
+		let lasting = buffer.lasting_margin().unwrap();
+		assert!(
+			(lasting - 0.100).abs() < 1e-6,
+			"the late frame did not last: {lasting} s"
+		);
+		assert_eq!(
+			buffer.push(1, arrival(at(1_700), 1_600, "v1600")).unwrap(),
+			Push::Queued
+		);
+		let lasting = buffer.lasting_margin().unwrap();
+		assert!((lasting - 0.000).abs() < 1e-6, "short in both stretches: {lasting} s");
 		assert_eq!(
 			buffer.push(1, arrival(at(2_500), 2_500, "v2500")).unwrap(),
 			Push::Queued
 		);
 		let margin = buffer.margin().unwrap();
-		assert!((margin - 0.100).abs() < 1e-6, "the next second was clean: {margin} s");
+		assert!(
+			margin.abs() < 1e-6,
+			"the next second held the frame read late: {margin} s"
+		);
 	}
 
 	/// Two buffers fed the same frames with different arrival skew, every frame inside
