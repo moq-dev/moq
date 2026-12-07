@@ -11123,6 +11123,9 @@ async fn audio_subscribe_configuration_boundary() {
 	let consumer = broadcast.consume().unwrap();
 	// The names alone cannot decide: the AAC-LC description may declare SBR,
 	// and a present, malformed OpusHead must never be replaced by catalog fields.
+	// AudioToolbox decodes HE-AAC and multichannel AAC on Apple platforms; the
+	// software decoder only AAC-LC in mono or stereo.
+	let apple = cfg!(any(target_os = "macos", target_os = "ios"));
 	for (codec, description, channels, supported) in [
 		("opus", None, 2, true),
 		("opus", Some(opus_head()), 2, true),
@@ -11135,12 +11138,12 @@ async fn audio_subscribe_configuration_boundary() {
 		("unknown", None, 2, false),
 		("mp4a.40.bad", None, 2, false),
 		("mp4a.40.2", Some(vec![0x11, 0x90]), 2, true),
-		("mp4a.40.2", Some(vec![0x12, 0x10, 0x56, 0xe5, 0x98]), 2, false),
+		("mp4a.40.2", Some(vec![0x12, 0x10, 0x56, 0xe5, 0x98]), 2, apple),
 		("mp4a.40.2", Some(vec![0x11]), 2, false),
 		// Frequency index 15 promises a 24-bit rate that is absent from these two bytes.
 		("mp4a.40.2", Some(vec![0x17, 0x90]), 2, false),
-		("mp4a.40.2", None, 6, false),
-		("mp4a.40.5", None, 2, false),
+		("mp4a.40.2", None, 6, apple),
+		("mp4a.40.5", None, 2, apple),
 	] {
 		let mut config = sibling_audio("");
 		config.codec = codec.into();

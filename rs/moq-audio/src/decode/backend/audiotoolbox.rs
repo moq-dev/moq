@@ -81,6 +81,8 @@ pub(super) struct AudioToolbox {
 	chunk: u32,
 	/// Unwraps ADTS for AAC; `None` for every other codec.
 	aac: Option<aac::Description>,
+	/// E-AC-3, whose packets must carry six audio blocks (see [`eac3_blocks`]).
+	eac3: bool,
 	/// Outputs decoded but not yet received.
 	ready: VecDeque<Decoded>,
 }
@@ -240,6 +242,7 @@ impl AudioToolbox {
 				frames => frames,
 			},
 			aac,
+			eac3: input.mFormatID == kAudioFormatEnhancedAC3,
 			ready: VecDeque::new(),
 		}))
 	}
@@ -332,6 +335,14 @@ impl Backend for AudioToolbox {
 		if payload.is_empty() {
 			return Err(Error::Decode("audiotoolbox cannot decode an empty packet".into()));
 		}
+		if self.eac3 {
+			let blocks = eac3_blocks(payload)?;
+			if blocks != 6 {
+				return Err(Error::Unsupported(format!(
+					"audiotoolbox decodes E-AC-3 with 6 audio blocks per syncframe (got {blocks})"
+				)));
+			}
+		}
 
 		// `pull` returns only once the converter asked for input past the last packet,
 		// so it no longer reads the buffer being replaced.
@@ -389,6 +400,22 @@ fn latency(format: AudioFormatID) -> usize {
 		kAudioFormatAC3 | kAudioFormatEnhancedAC3 => 288,
 		kAudioFormatMPEGLayer3 => 529,
 		_ => 0,
+	}
+}
+
+/// Audio blocks in an E-AC-3 packet's first syncframe, which every substream of the
+/// frame shares. With fewer than six, a packet (256 to 768 frames) is shorter than
+/// the 288 frames the converter withholds after a start, so the first ones ready
+/// nothing and the silence `pull` puts back would no longer line up with them.
+fn eac3_blocks(packet: &[u8]) -> Result<u8, Error> {
+	// syncword (16 bits), strmtyp/substreamid/frmsiz (16), then fscod (2) and numblkscod (2).
+	match packet {
+		[0x0b, 0x77, _, _, info, ..] => Ok(match info >> 6 {
+			// fscod 3 is a reduced sample rate, whose frames always carry six blocks.
+			3 => 6,
+			_ => [1, 2, 3, 6][usize::from((info >> 4) & 0b11)],
+		}),
+		_ => Err(Error::Decode("E-AC-3 packet does not start with a syncframe".into())),
 	}
 }
 

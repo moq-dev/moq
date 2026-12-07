@@ -928,7 +928,7 @@ mod tests {
 
 	#[test]
 	fn audio_config_preserves_a_codec_the_decoder_checks() {
-		// In the catalog, and decodable in a browser, but not by moq-audio.
+		// In the catalog, and decodable in a browser, but not by every moq-audio backend.
 		let config = audio_config(catalog_audio("flac")).unwrap();
 		assert!(matches!(config.codec, hang::catalog::AudioCodec::Flac));
 	}

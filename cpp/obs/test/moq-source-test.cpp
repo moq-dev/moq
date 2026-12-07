@@ -1578,8 +1578,8 @@ int main()
 		flac_audio.bitrate = 6000000;
 		catalog.audio.emplace("flac", flac_audio);
 #if !defined(__APPLE__)
-		// HE-AAC: moq-ffi takes any AAC, but off Apple platforms, which decode it through
-		// AudioToolbox, moq-audio decodes only AAC-LC.
+		// HE-AAC: moq-ffi takes any AAC. Apple platforms decode it through AudioToolbox;
+		// elsewhere moq-audio decodes only AAC-LC.
 		auto he_aac_audio = audio;
 		he_aac_audio.codec = "mp4a.40.5";
 		he_aac_audio.description.reset();
