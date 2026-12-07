@@ -355,16 +355,17 @@ export class AudioBuffer {
 	#heard = Duration.ZERO;
 	// What the worklet reported rendering, oldest first, back to what is sounding now.
 	#rendered: { time: number; timestamp: number }[] = [];
-	// The shared clock the ring plays onto, and the reference it plays from.
-	#sync?: { position(): number | undefined; out: { reference: Getter<number | undefined> } };
+	// The shared clock the ring plays onto, and the anchor its steps follow.
+	#sync?: { position(): number | undefined; anchor(): number | undefined };
 	// The shared clock less the context time sounding at the same instant, in microseconds, as last
 	// sent. A browser that reads its output position only once per render callback reports it up to a
 	// callback early, so the greatest offset is the reading taken nearest a callback's start. It falls
 	// only slowly, as drift needs, unless it moves past any callback, as a delay or reference change
 	// moves it.
 	#offset?: number;
-	// The shared clock's reference as last sent, in milliseconds. One that moved earlier stepped the
-	// clock ahead, which the offset takes whole rather than as where a reading landed.
+	// The shared clock's anchor as last sent, in milliseconds: its reference, or a group's playhead
+	// while in step with one. One that moved earlier stepped the clock ahead, which the offset takes
+	// whole rather than as where a reading landed.
 	#reference?: number;
 
 	#signals = new Effect();
@@ -380,8 +381,8 @@ export class AudioBuffer {
 			bound?: Duration;
 			/** Anchor to the first frame and hold the lookahead upstream until playback starts. */
 			buffered: boolean;
-			/** The shared clock the ring plays onto, and the reference it plays from. */
-			clock?: { position(): number | undefined; out: { reference: Getter<number | undefined> } };
+			/** The shared clock the ring plays onto, and the anchor its steps follow. */
+			clock?: { position(): number | undefined; anchor(): number | undefined };
 			/** Hold consumption until the shared startup floor is ready. */
 			playing?: Getter<boolean>;
 		},
@@ -433,7 +434,7 @@ export class AudioBuffer {
 					if (clock) {
 						const msg: Clock = {
 							type: "clock",
-							...this.#read(clock.position(), clock.out.reference.peek(), heard),
+							...this.#read(clock.position(), clock.anchor(), heard),
 						};
 						this.#worklet.port.postMessage(msg);
 					}
@@ -580,7 +581,7 @@ export class AudioBuffer {
 		const msg: Latency = {
 			type: "latency",
 			...this.#terms(),
-			...(sync && { clock: this.#read(sync.position(), sync.out.reference.peek(), this.#sounding()) }),
+			...(sync && { clock: this.#read(sync.position(), sync.anchor(), this.#sounding()) }),
 		};
 		this.#worklet.port.postMessage(msg);
 	}

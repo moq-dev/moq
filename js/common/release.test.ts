@@ -269,14 +269,14 @@ test("a sibling still propagating through the registry CDN is awaited, then publ
 	expect(result.calls.at(-1)).toEqual(["npm", "publish", "--access", "public"]);
 });
 
-test("a sibling the registry never serves fails after 75 s without publishing", () => {
+test("a sibling the registry never serves fails after 420 s without publishing", () => {
 	const result = run({
 		manifest: { dependencies: { "@moq/net": "^1" } },
 		replies: { "@moq/net@^1": { output: "1.0.0", misses: 99 } },
 	});
 	expect(result.code).not.toBe(0);
 	expect(result.output).toContain("@moq/net@^1");
-	expect(result.output).toContain("waited 75s");
+	expect(result.output).toContain("waited 420s");
 	expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 });
 

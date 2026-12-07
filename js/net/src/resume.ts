@@ -510,7 +510,7 @@ function subscribe(wire: BroadcastWire, name: string, subscription: track.Subscr
 	try {
 		return hooks.parked(wire.subscribe(name, subscription));
 	} catch (err) {
-		const failed = new track.Producer(name);
+		const failed = hooks.pendingTrack(name);
 		hooks.abortTrack(failed, err instanceof Error ? err : new Error(String(err)));
 		return hooks.parked(failed.subscribe(subscription));
 	}

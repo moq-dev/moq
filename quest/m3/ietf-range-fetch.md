@@ -15,10 +15,10 @@ upstream source the track comes from, decided inside moq-net:
   included.
 - **lite-05/06 upstream:** serve cached groups only and refuse the rest.
 
-A lite-07 viewer behind a moq-transport peer link then gets the groups the
+A lite-07 viewer behind a moq-transport upstream link then gets the groups the
 origin still holds instead of `not found`, and a moqx edge in front of a
-moq-relay origin, or two moq-net relays chained over moq-transport, replays
-history in one request.
+moq-relay origin, or a moq-relay proxying a range to a `moq-transport` edge
+publisher, replays history in one request.
 
 Not here: a hole-marker extension of our own (deleted under the IETF scope
 freeze), and JS multi-group `FETCH` (JS single-group `FETCH` serving is restored
@@ -129,7 +129,11 @@ one-group refusal.
   group at a time", and "Refused, not fatal".
 - When this lands, move the cross-relay drill's transport-link subscriber to
   lite-07 (its TODO in `rs/moq-relay/tests/drills.rs`, from
-  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601)).
+  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601)) and test
+  `moq-transport` range proxying through a relay connected to a `moq-transport`
+  edge publisher (not a `cluster.connect` relay-to-relay `moq-transport` link,
+  which [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) disallows
+  in `0.23` wire phase).
 
 Test on each upstream source (lite-07, moq-transport drafts 18, 20, 22, and 23,
 lite-05/06) and downstream protocol: a range over cached groups and proven
@@ -151,8 +155,8 @@ live `Relative(1)` prefix ending at `(G, 9)` preserves that cutoff in draft 23's
 `REQUEST_OK.largest` (`{ G, 9 }`); on a mixed-draft path with a draft-18
 upstream and a draft-22 downstream, an explicit bounded `Absolute` range
 translates to draft-18 `Standalone` and succeeds while a live `Relative(1)`
-refuses cleanly with `NOT_SUPPORTED`; and a chain of two moq-net relays over
-moq-transport replays a multi-group run. Run the interop suite with `--all`.
+refuses cleanly with `NOT_SUPPORTED`; and a relay proxying a multi-group run from a `moq-transport`
+edge publisher replays the full range. Run the interop suite with `--all`.
 
 Public API: none. Wire: none (existing messages only).
 
@@ -168,3 +172,4 @@ Public API: none. Wire: none (existing messages only).
 ## Related
 
 - [Restore single-group moq-transport FETCH serving in js/net](/quest/m3/ietf-js-fetch.md) - restores single-group FETCH serving in JavaScript
+- [Remove moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) - once `moq-cluster` drops in `0.23` wire phase, `moq-transport` becomes edge-only (single-hop `moq-transport` upstream range `FETCH` proxying stays, while relay-to-relay `moq-transport` clustering is removed)

@@ -70,7 +70,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = new track.Producer(name);
+	const producer = hooks.pendingTrack(name);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;
@@ -478,20 +478,6 @@ export class Producer {
 	}
 
 	static {
-		hooks.reserveUnlistedTrack = (broadcast, name) => {
-			const state = broadcast.#state;
-			if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
-			if (lookup(state, name)) throw new Error("duplicate reserved track");
-			const producer = createProducer(state, name);
-			const lookups = new Lookups();
-			state.lookups.set(producer, lookups);
-			state.requests.set(name, producer);
-			void hooks.trackReleased(producer).then(() => {
-				if (state.requests.get(name) === producer) state.requests.delete(name);
-			});
-			return hooks.makeRequest({ name, producer, pending: state.pending, lookups });
-		};
-
 		hooks.onClosed = (producer, fn) => {
 			const closers = producer.#state.closers;
 			closers.add(fn);

@@ -9,7 +9,7 @@ use std::{
 	time::Duration,
 };
 
-use super::super::subscription::{Joining, max_of};
+use super::super::subscription::{Joining, max_of, widest};
 use super::{JoinAsk, Position, Range, Start, Subscription, TrackState, clamp_combined};
 use crate::model::subscription::Policy;
 
@@ -670,14 +670,14 @@ fn moved<T: Copy + Eq + std::hash::Hash>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T
 }
 
 /// Count `value`, returning whether it is new.
-fn add<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) -> bool {
+pub(super) fn add<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) -> bool {
 	let count = counts.entry(value).or_default();
 	*count += 1;
 	*count == 1
 }
 
 /// Uncount `value`, returning whether that was its last.
-fn remove<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) -> bool {
+pub(super) fn remove<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) -> bool {
 	let count = counts.get_mut(&value).expect("registered contribution");
 	*count -= 1;
 	let last = *count == 0;
@@ -852,11 +852,7 @@ impl Prefs {
 
 	/// The widest staleness budget any of these ranges gives a group.
 	pub fn widest(&self) -> Duration {
-		(self.ranges.values())
-			.filter(|range| !range.is_empty())
-			.map(Range::budget)
-			.max()
-			.unwrap_or(Duration::ZERO)
+		widest(self.ranges.values())
 	}
 
 	/// Whether a subscriber joins at the live edge: a live join following it. A time start

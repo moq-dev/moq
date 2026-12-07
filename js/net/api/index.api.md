@@ -811,7 +811,7 @@ export namespace Track {
 		group: bigint;
 	}
 	export class Producer {
-		constructor(name: string, info?: Track.InfoInit);
+		constructor(name: string, info: Track.InfoInit);
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;

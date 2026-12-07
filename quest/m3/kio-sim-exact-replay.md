@@ -14,8 +14,7 @@ exactly.
 
 Non-goals: no opt-in machinery (the `getrandom` override, the re-exec) in
 production builds; no rewrite of maps to ordered ones or of `select!` to
-`biased;`. The orders that follow heap addresses, below, do change in every
-build, since no fresh process removes ASLR.
+`biased;`.
 
 ## Plan
 
@@ -23,7 +22,7 @@ Today `KIO_SIM_SEED` fixes kio's own scheduler, clock, and `rng`, and the
 module docs promise a bit-exact replay, but other inputs still differ from
 run to run. A downstream sweep built on the simulator diverged on the first
 two, found by diffing two runs of one seed and then logging every kio poll
-and wake; review of this plan found the other two:
+and wake; review of this plan found the third:
 
 - **std hash keys.** std keys each thread's `HashMap` and `HashSet` from
   `getrandom` the first time it creates a `RandomState`. Iteration order then decides what a
@@ -34,16 +33,12 @@ and wake; review of this plan found the other two:
   process-wide counter (`loom::std::rand::seed`), so two runs in one process
   never draw alike, even with seeded hash keys. Only a fresh process starts
   the counter at the same place.
-- **Heap addresses.** Some orders follow pointers: kio's task set sorts the
-  wakes it releases by `Arc::as_ptr` (`rs/kio/src/task.rs`), and moq-net's
-  cache keys equal wall-clock deadlines by track address
-  (`rs/moq-net/src/model/cache.rs`). Addresses follow the allocation history
-  and ASLR, so a run inside a sweep and its replay can order these differently.
-  Order them by a stable per-run id (a spawn id or a per-run counter) instead.
 - **Process-wide counters.** Besides tokio's, ids such as moq-net's
   `NEXT_CONSUMER_ID` advance across cases, so a case's state depends on the
-  cases before it in the same process. A fresh process per case removes them
-  all at once.
+  cases before it in the same process. Since
+  [#10624](https://github.com/moq-dev/moq/pull/10624), orders that followed
+  heap addresses (kio's released wakes, moq-net's equal cache deadlines)
+  follow such counters too. A fresh process per case removes them all at once.
 
 That sweep fixed the first two without touching production code: its test binary
 defines glibc's `getrandom` symbol, so a case's thread draws from its case
@@ -85,10 +80,9 @@ Agent's choices, for the implementer to revisit:
   compares a trace each writes. kio supplies the schedule trace itself (each
   poll and wake by per-run task id, with spawn locations for diagnostics,
   since tasks spawned at one site share a location); a caller may add its own.
-- Verify a second way: tests whose schedule depends on `HashMap` iteration,
-  on `select!` order, and on allocation order each replay under the opt-in,
-  and the first two diverge with the seeding disabled, so the check is shown
-  to catch them.
+- Verify a second way: tests whose schedule depends on `HashMap` iteration
+  and on `select!` order each replay under the opt-in, and diverge with the
+  seeding disabled, so the check is shown to catch them.
 - Correct the replay promise in the `sim` module docs and in
   `doc/lib/rs/kio.md`: a plain run's seed covers kio's own scheduler, clock,
   and `rng`, and only the opt-in covers std hashing, tokio, and process-wide

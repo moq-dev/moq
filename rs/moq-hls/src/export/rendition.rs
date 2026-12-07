@@ -399,6 +399,7 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config.jitter = None;
 	config.delay = None;
 	config.label = None;
+	config.lang = None;
 	config.enabled = true;
 	config
 }
@@ -3507,6 +3508,21 @@ mod tests {
 		let mut elsewhere = config.clone();
 		elsewhere.broadcast = Some(moq_net::path::Relative::new("./sibling").unwrap());
 		assert!(!build(&elsewhere).continues(&previous));
+	}
+
+	#[tokio::test]
+	async fn changing_audio_language_preserves_media_identity() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = moq_mux::Source::new(produce_origin().consume(), broadcast.consume());
+		let renditions = renditions::Producer::spawned(Duration::from_secs(30));
+		let build = |config: &AudioConfig| {
+			Rendition::audio("audio".into(), config, &source, interval(), None, renditions.fanout()).unwrap()
+		};
+		let mut config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		let original = build(&config);
+		config.lang = Some("es-419".into());
+		assert!(original.matches_audio(&config));
+		assert_eq!(original.tag, build(&config).tag);
 	}
 
 	#[tokio::test]
