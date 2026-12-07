@@ -20,7 +20,7 @@ cd "$(git rev-parse --show-toplevel)"
 # beside that artifact's `.rmeta`, so the arguments, and the artifact, stay the
 # same from run to run, and a fresh build keeps the MIR it last wrote.
 rmeta=$(cargo rustc --locked -p kuic --lib --message-format=json-render-diagnostics -- --emit mir |
-    jq -r 'select(.reason == "compiler-artifact" and .target.name == "kuic") | .filenames[] | select(endswith(".rmeta"))')
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "kuic") | .filenames[] | gsub("\\\\"; "/") | select(endswith(".rmeta"))')
 mir=$(dirname "$rmeta")/$(basename "$rmeta" .rmeta | sed 's/^lib//').mir
 if [[ ! -f $mir ]]; then
     echo "error: kuic's build left no MIR at $mir; rerun after \`cargo clean -p kuic\`" >&2
@@ -43,6 +43,7 @@ awk '
         next
     }
     /^ +bb[0-9]+( \(cleanup\))?: \{/ { cleanup = ($0 ~ /\(cleanup\)/); next }
+    /drop\(/ { ndrops++ }
     !cleanup && match($0, /drop\([^_]*_[0-9]+/) {
         root = substr($0, RSTART, RLENGTH)
         sub(/^drop\([^_]*/, "", root)
@@ -53,8 +54,10 @@ awk '
             print "error: no Conn::process_payload in kuic'"'"'s MIR; update sh/rs/frame-drop.sh" > "/dev/stderr"
             exit 1
         }
-        if (!nframes) {
-            print "error: no local of type frame::Frame in kuic'"'"'s process_payload MIR; update sh/rs/frame-drop.sh" > "/dev/stderr"
+        # The body always drops something, if only while unwinding, so finding no
+        # drop at all means the printer changed.
+        if (!nframes || !ndrops) {
+            print "error: no local of type frame::Frame, or no drop, in kuic'"'"'s process_payload MIR; update sh/rs/frame-drop.sh" > "/dev/stderr"
             exit 1
         }
         if (bad != "") {
