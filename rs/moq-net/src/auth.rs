@@ -48,7 +48,7 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
 mod tokens;
 
-pub(crate) use tokens::{Dial, locate};
+pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
@@ -228,6 +228,19 @@ struct Attached {
 	/// the session [awaits its answer](Link::await_acceptance) or the version
 	/// [has none](Link::silent).
 	acceptance: Acceptance,
+	/// The session credential this side's moq-transport requests carry, if any.
+	carried: Carried,
+}
+
+/// The session credential a moq-transport dialer copies onto each of its requests, so a peer
+/// that reads tokens only from requests admits it.
+#[derive(Default)]
+struct Carried {
+	token: Option<crate::setup::Token>,
+	/// The dial's URL brought it, as a cluster peer's does, so a token change leaves it.
+	pinned: bool,
+	/// Bumped on each change, so the session's live requests renew with the new one.
+	revision: u64,
 }
 
 /// Whether a session's peer accepted the connection credential.
@@ -335,6 +348,7 @@ impl Attached {
 			scope: None,
 			epoch: 0,
 			acceptance: Acceptance::Accepted,
+			carried: Carried::default(),
 		};
 		attached.rescope(limit);
 		attached
@@ -1103,6 +1117,47 @@ impl Link {
 			let slot = link.slots.get(&auth.presented.id)?;
 			slot.phase.ended().is_none().then(|| slot.token.clone())
 		})
+	}
+
+	/// Carry `token` on this session's moq-transport requests as its session credential: the
+	/// one its SETUP carried, or a `pinned` one its URL brought, which a token change leaves.
+	/// Only an out-of-band token is carried, the only kind a peer verifies.
+	pub(crate) fn carry(&self, token: Option<crate::setup::Token>, pinned: bool) {
+		let token = token.filter(|token| token.kind == crate::setup::Token::OUT_OF_BAND && !token.value.is_empty());
+		self.with(|link| {
+			if !link.requests {
+				return;
+			}
+			link.carried.token = token;
+			link.carried.pinned = pinned;
+			link.carried.revision += 1;
+		});
+	}
+
+	/// The session credential a request carries, recording its revision in `seen`, or `None`
+	/// on a version where requests carry no token or with no credential to carry.
+	pub(crate) fn carried(&self, seen: &mut u64) -> Option<crate::setup::Token> {
+		self.read(|link, _| {
+			*seen = link.carried.revision;
+			link.carried.token.clone()
+		})
+	}
+
+	/// The session credential once it changed since `seen`, advancing `seen`: `Some` for the
+	/// one live requests renew with, `None` when there is none left to carry.
+	pub(crate) fn poll_carried(&self, seen: &mut u64, waiter: &kio::Waiter) -> Poll<Option<crate::setup::Token>> {
+		let id = self.id();
+		let state = ready_or!(self.state().poll(waiter, |state| {
+			match state.links.get(&id) {
+				Some(link) if link.carried.revision == *seen => Poll::Pending,
+				_ => Poll::Ready(()),
+			}
+		}));
+		let Some(link) = state.links.get(&id) else {
+			return Poll::Pending;
+		};
+		*seen = link.carried.revision;
+		Poll::Ready(link.carried.token.clone())
 	}
 
 	/// Verify a route token once per session while any naming request remains open.
@@ -2641,14 +2696,15 @@ fn granted(issue: &Issue) -> bool {
 }
 
 /// A grant issued to one of the peer's tokens, which the session enforces. Dropping it
-/// ends the grant: an AUTH token's leaves the scope, and a request's token ends the request.
+/// ends the grant: a session token's leaves the scope, and a route token's ends the
+/// requests naming it.
 pub struct Issued {
 	issue: kio::Shared<Issue>,
 }
 
 impl Issued {
-	/// Replace the grant, such as with a lowered expiry. A request's token whose new grant
-	/// no longer covers the request ends it.
+	/// Replace the grant, such as with a lowered expiry. A route token whose new grant no
+	/// longer covers its request ends it.
 	pub fn update(&self, grant: Grant) {
 		let mut issue = self.issue.lock();
 		if !issue.done {

@@ -438,6 +438,18 @@ impl Client {
 				// We advertise the request path in our SETUP for URL-less transports.
 				// moq-transport carries no AUTH: a token rides the requests that name it.
 				let auth = self.link(false, true)?;
+				// Each request also carries the session credential, for a peer that reads tokens only
+				// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
+				match &self.setup_token {
+					Some(token) => auth.carry(Some(token.clone()), false),
+					None => auth.carry(
+						self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
+							kind: setup::Token::OUT_OF_BAND,
+							value: jwt.into_bytes(),
+						}),
+						true,
+					),
+				}
 				let peer_implementation = setup::PeerImplementation::default();
 				let (protocol, goaway) = ietf::start(ietf::Config {
 					runtime: runtime.clone(),

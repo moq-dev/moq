@@ -107,9 +107,14 @@ impl Tokens {
 	}
 
 	/// Replace every token, reaching the live session at once and every later dial.
+	///
+	/// On moq-transport the first is also what each new request carries, and every live
+	/// subscription and SUBSCRIBE_NAMESPACE is updated with it, unless the dial's URL brought
+	/// its own credential.
 	pub fn set(&self, tokens: Vec<Token>) {
 		let mut state = self.handle.state.lock();
 		if state.replace(tokens) {
+			state.carry();
 			state.hold();
 		}
 	}
@@ -356,6 +361,23 @@ impl State {
 		true
 	}
 
+	/// Make the configured connection credential what each active moq-transport session's
+	/// requests carry, unless its dial's URL pinned its own.
+	fn carry(&mut self) {
+		let configured = self.configured.as_ref().expect("built by Tokens::new");
+		let token = configured.tokens.first().map(|token| crate::setup::Token {
+			kind: crate::setup::Token::OUT_OF_BAND,
+			value: token.as_str().as_bytes().to_vec(),
+		});
+		for link in self.links.values_mut() {
+			if !link.requests || link.carried.pinned || !link.active() || link.carried.token == token {
+				continue;
+			}
+			link.carried.token = token.clone();
+			link.carried.revision += 1;
+		}
+	}
+
 	/// Whether token `id` is one a [`Tokens`] holds in band.
 	pub(super) fn configured(&self, id: u64) -> bool {
 		self.configured
@@ -518,7 +540,7 @@ fn target_query(url: &Url) -> Option<String> {
 }
 
 /// The non-empty `jwt` the URL's request target already carries.
-fn jwt(url: &Url) -> Option<String> {
+pub(crate) fn jwt(url: &Url) -> Option<String> {
 	let query = target_query(url)?;
 	url::form_urlencoded::parse(query.as_bytes())
 		.find(|(k, v)| k == "jwt" && !v.is_empty())
@@ -1108,4 +1130,56 @@ mod tests {
 		assert_eq!(format!("{token:?}"), "Token(<6 bytes>)");
 		assert!("".parse::<Token>().is_err());
 	}
+
+	/// What `link`'s requests carry now.
+	fn carried(link: &Link) -> Option<Vec<u8>> {
+		link.carried(&mut 0).map(|token| token.value)
+	}
+
+	fn oob(value: &str) -> crate::setup::Token {
+		crate::setup::Token {
+			kind: crate::setup::Token::OUT_OF_BAND,
+			value: value.as_bytes().to_vec(),
+		}
+	}
+
+	/// A token change becomes what an active moq-transport session's requests carry, and
+	/// wakes the requests holding the old one.
+	#[test]
+	fn a_token_change_renews_the_carried_credential() {
+		let set = Tokens::new(tokens(&["first"]));
+		let session = dial(&set, false, true);
+		session.link.carry(Some(oob("first")), false);
+		let mut seen = 0;
+		assert_eq!(session.link.carried(&mut seen).map(|token| token.value), Some(b"first".to_vec()));
+		assert!(session.link.poll_carried(&mut seen, &kio::Waiter::noop()).is_pending());
+
+		set.set(tokens(&["second"]));
+		match session.link.poll_carried(&mut seen, &kio::Waiter::noop()) {
+			Poll::Ready(token) => assert_eq!(token.map(|token| token.value), Some(b"second".to_vec())),
+			Poll::Pending => panic!("the change renews nothing"),
+		}
+		assert!(session.link.poll_carried(&mut seen, &kio::Waiter::noop()).is_pending());
+	}
+
+	/// A credential the dial's URL brought, as a cluster peer's does, outlives a token change.
+	#[test]
+	fn a_pinned_credential_outlives_a_token_change() {
+		let set = Tokens::new(tokens(&["configured"]));
+		let session = dial(&set, false, true);
+		session.link.carry(Some(oob("peer")), true);
+		set.set(tokens(&["rotated"]));
+		assert_eq!(carried(&session.link), Some(b"peer".to_vec()));
+	}
+
+	/// A version whose requests carry no token, such as moq-lite, carries no credential.
+	#[test]
+	fn a_session_without_request_tokens_carries_none() {
+		let set = Tokens::new(tokens(&["first"]));
+		let session = dial(&set, true, false);
+		session.link.carry(Some(oob("first")), false);
+		set.set(tokens(&["second"]));
+		assert_eq!(carried(&session.link), None);
+	}
+
 }
