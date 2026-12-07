@@ -7,7 +7,7 @@ How to update your code for each breaking change, newest first.
 ### A supplied `transport` takes none of the dial's options
 
 `ConnectProps` is now a union: pass either a dial's options (`versions`, `webtransport`, `websocket`, `urlAuth`) or a supplied `transport`, never both.
-`versions` and `urlAuth` used to reject at runtime beside a `transport`, and `webtransport` and `websocket` were silently ignored; all four are now type errors.
+All four are now type errors; `versions` and `urlAuth` also still reject at runtime, while `webtransport` and `websocket` were silently ignored before.
 Drop them when you hand over a session you opened yourself, which already negotiated its subprotocol.
 
 ```ts

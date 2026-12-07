@@ -380,6 +380,11 @@ export function connect(props: ConnectProps): Promise<Session> {
  */
 export async function establish({ url, ...props }: ConnectProps, reached?: Reached): Promise<Session> {
 	const offered = offer(normalizeVersions(props));
+	// The union forbids these beside a transport, but a spread of a wider options object still
+	// carries them at runtime: the URL is never dialed, so `urlAuth` would drop the credential,
+	// and the supplied session already negotiated past any `versions`.
+	if (props.transport && props.versions) throw new TypeError("versions cannot reconfigure a supplied transport");
+	if (props.transport && props.urlAuth) throw new TypeError("urlAuth cannot reach a supplied transport");
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
 	signal.throwIfAborted();

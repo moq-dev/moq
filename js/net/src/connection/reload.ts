@@ -311,14 +311,8 @@ export class Reload {
 	readonly #timeout: Duration | null;
 	readonly #pacing: ReturnType<typeof pacing>;
 	readonly #goaway: Required<Handover>;
-	// Whether the WebTransport options each dial uses pin a certificate. Read from those same
-	// options, so the redirect guard never disagrees with what a session was opened with.
-	#pinned(): boolean {
-		const webtransport = this.#dial.webtransport;
-		return (
-			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined
-		);
-	}
+	// Whether the snapshot of WebTransport options every dial uses pins a certificate.
+	readonly #pinned: boolean;
 
 	/**
 	 * The URL an accepted GOAWAY redirect assigned, or undefined while the loop dials
@@ -409,10 +403,16 @@ export class Reload {
 		};
 		this.#timeout = connectTimeout(props?.timeout);
 		checkCost(props?.cost);
+		// Copied, so editing the caller's object later changes neither the pins a dial presents nor
+		// the redirect guard judging the sessions they opened.
+		const given = props?.webtransport;
+		const webtransport = given && { ...given, serverCertificateHashes: given.serverCertificateHashes?.slice() };
+		this.#pinned =
+			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined;
 		this.#dial = {
 			urlAuth: props?.urlAuth,
 			versions: normalizeVersions(props),
-			webtransport: props?.webtransport,
+			webtransport,
 			websocket: props?.websocket,
 			publish: props?.publish,
 			consume: props?.consume,
@@ -736,7 +736,7 @@ export class Reload {
 					// backoff already paces it, so its replacement dials at once. A fallback that
 					// served past the healthy bar still earns the healthy reset.
 					if (reached) {
-						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned()), href);
+						this.#follow(connection, at, pinnedTransport(connection.transport, this.#pinned), href);
 						this.#recover(connected);
 						continue;
 					}
@@ -872,7 +872,7 @@ export class Reload {
 	 */
 	#migrate(connection: Session, dialing: URL, drain: Goaway): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
-		const pinned = pinnedTransport(connection.transport, this.#pinned());
+		const pinned = pinnedTransport(connection.transport, this.#pinned);
 
 		let next: URL | undefined;
 		try {

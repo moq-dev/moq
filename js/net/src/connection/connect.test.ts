@@ -514,6 +514,14 @@ test("a supplied transport takes none of the dial's options", () => {
 	expect(props).toHaveLength(4);
 });
 
+test("a supplied transport refuses a spread credential or version list at runtime", async () => {
+	const transport = {} as WebTransport;
+	for (const extra of [{ urlAuth: true }, { versions: ["moq-lite-06"] }]) {
+		const spread: { transport: WebTransport } = { transport, ...extra };
+		await expect(connect(url, spread)).rejects.toThrow(TypeError);
+	}
+});
+
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
 	const pair = createMockTransportPair(ALPN_06);
 	const [server, client] = await Promise.all([
