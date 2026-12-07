@@ -14448,7 +14448,10 @@ mod serve_group_test {
 					"routed {routed}: delivery starts at the lowest group {max} ms re-offers"
 				);
 				for key in (placed..start).step_by(20) {
-					assert!(join.run.track.record().told(key), "routed {routed}: {max} ms, group {key}");
+					assert!(
+						join.run.track.record().told(key),
+						"routed {routed}: {max} ms, group {key}"
+					);
 					assert!(
 						widened.iter().all(|&(first, last)| key < first || key > last),
 						"routed {routed}: {max} ms dropped group {key}: {widened:?}"
@@ -14515,7 +14518,10 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let named = drops(&mut writer, &log, Version::Lite06).await.split_off(joined);
 		assert_eq!(
-			named.iter().filter(|&&(first, last)| first <= 650 && 650 <= last).count(),
+			named
+				.iter()
+				.filter(|&&(first, last)| first <= 650 && 650 <= last)
+				.count(),
 			1,
 			"{named:?}"
 		);
