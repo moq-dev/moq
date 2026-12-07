@@ -8,9 +8,11 @@ Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics;
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` after 24h multi-host CPU audit): ✅ split `moq-net`'s inline `#[cfg(test)]` suites out of `rs/moq-net/src/` (rejected: leaving all unit tests inline in `rs/moq-net/src/`). Moved to `m3` on 2026-11-28, since it need not block `0.22.0`.
+Decided 2026-11-26 (maintainer, `/quest-plan` after 24h multi-host CPU audit): ✅ split `moq-net`'s inline `#[cfg(test)]` suites out of `rs/moq-net/src/` into external test crate(s) in `m1` (rejected: leaving all unit tests inline in `rs/moq-net/src/`). Moved to `m3` on 2026-11-28, since it need not block `0.22.0`.
 
-Done in [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872): every inline test-only module under `rs/moq-net/src/` (151 modules, ~145k lines) now lives in its own file declared `#[cfg(test)] mod test;`, so a test-only edit rebuilds neither `moq-net` nor its dependents. After a test-only edit, a `moq-relay` build went from 33.4s (7 crates) to 0.5s (none), and the `moq-net` + `moq-net-tests` test build from 89.7s (3 units) to 37.2s (1 unit). That PR also fixed `sh/rs/select.sh` matching `moq-net` inside `moq-net-tests`.
+Decided 2026-12-06 (maintainer, on [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872#issuecomment-7469001199)): ✅ land the in-crate file split first and keep this quest for the remaining external-crate move (rejected: finishing the move in that PR; dropping the remaining move).
+
+Done in [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872): every inline test-only module under `rs/moq-net/src/` (153 modules, ~145k lines) now lives in its own file declared `#[cfg(test)] mod test;`, so a test-only edit rebuilds neither `moq-net` nor its dependents. After a test-only edit, a `moq-relay` build went from 33.4s (7 crates) to 0.5s (none), and the `moq-net` + `moq-net-tests` test build from 89.7s (3 units) to 37.2s (1 unit). That PR also fixed `sh/rs/select.sh` matching `moq-net` inside `moq-net-tests`.
 
 What remains:
 1. Find the suites that compile against the public API plus `test-support`. The five largest (`model/track/test.rs`, `model/resume/test.rs`, `model/origin/tests.rs`, `lite/subscriber/tests.rs`, `ietf/publisher/serve_tests.rs`, ~70k of the 145k lines) are white-box, so they stay: they reach private items through `use super::*`, and some also use `cfg(test)`-only harnesses (`crate::test_tracing`, `crate::lite::test_transport`) or crate-private modules (`coding`, `route::relay`). Where narrow helpers are needed, gate them behind `#[cfg(feature = "test-support")]` with doc comments (since `sh/text.sh` forbids `#[doc(hidden)]`).
