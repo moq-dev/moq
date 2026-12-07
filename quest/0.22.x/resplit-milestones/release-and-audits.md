@@ -73,8 +73,9 @@ post-publication PR targeting `main` that sets `version.json`
        `cycle-cut.md` and `c-retire.md`) to `<v+2>.0` (`0.25.0`), moves
        `<v>.0-wire`'s remaining quests into a new `<v+1>.0-wire` (`0.24.0-wire`,
        parked until `phase = "wire"`) so `<v>.x < <v>.x-later < <v+1>.0-wire <
-       <v+2>.0 < parked` holds in `comparePaths`, keeps `c-retire.md` in
-       `<v+2>.0` requiring both `<v>.x/release/c-publish.md` and
+       <v+2>.0 < parked` holds in `comparePaths`, preserves `c-retire.md`'s
+       existing `c-publish.md` `Required` link as rewritten by `quest mv` (or
+       absent if `c-publish.md` already finished) alongside
        `/quest/<v+2>.0/cycle-cut.md`, and retires empty `<v>.0`, `<v>.0-wire`,
        and `<v+1>.0` with `quest rm`.
    - Ensure `/quest/0.24.0/cycle-cut.md` exists as the current cycle's ending
@@ -99,9 +100,11 @@ post-publication PR targeting `main` that sets `version.json`
        - Patch-safe non-breaking work and recurring audits -> `<v>.x` or
          `<v>.x-later` by importance (updating each audit's next-run recurrence
          to `<v+2>.0` requiring `/quest/<v+2>.0/cycle-cut.md`).
-       - Breaking API work (including `c-retire.md`, keeping its `Required` on
-         `<v>.x/release/c-publish.md` and dropping the finished cut `Required`)
-         -> `<v+1>.0`, then add `## Parked` for `phase = "api"` to `<v+1>.0`.
+       - Breaking API work (including `c-retire.md`, preserving its existing
+         `c-publish.md` `Required` link as rewritten by `quest mv` or omitting
+         it once `c-publish.md` has finished, and dropping the finished cut
+         `Required`) -> `<v+1>.0`, then add `## Parked` for `phase = "api"` to
+         `<v+1>.0`.
        - Wire-breaking work -> `<v+1>.0-wire`.
        - Low-priority work nobody waits on yet -> `<v+2>.0`.
      - Move the recurring on-demand cut into `<v>.x/release/cut.md`, create the

@@ -15,11 +15,11 @@ retired `m0` so urgent work sorts before version-named milestones (`0.22.x`,
 
 - **Flaky disables (`quest land`):** `quest land` currently files merge-queue
   `flaky/` disable quests into the first milestone in `comparePaths` order
-  (`0-urgent`, via `firstMilestone()`). Because merge-queue flakes that do not
-  hit a release-check suite are non-blocking under the questline's flake rule,
-  move any non-release-blocking `flaky/` quest out of `0-urgent` into the open
-  `test-flakes-N` epic in the active patch milestone's `-later` wave (or keep it
-  here only when it reproduces in a release-check suite).
+  (`0-urgent`, via `firstMilestone()`). Because merge-queue flakes are
+  non-blocking under the questline's flake rule, move every merge-queue
+  `flaky/` quest out of `0-urgent` into the open `test-flakes-N` epic in the
+  active patch milestone's `-later` wave unless a release check or Nightly
+  batch has also hit it.
 - **Red release-gating suites:** maintainers file red release-gating suite
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships
   (which will also target the first milestone in `comparePaths` order).

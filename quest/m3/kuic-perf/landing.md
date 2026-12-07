@@ -80,7 +80,7 @@ Guidance, for the implementer to confirm against the tree:
   far above the 1% bound.
 
 Verify on the real surface: land a scratch change that adds a loop to one
-counted kuic row and check its m0 quest names that PR within minutes, then
+counted kuic row and check its `0-urgent` quest names that PR within minutes, then
 revert it and check the revert's count passes; and check a landing outside
 the trigger runs nothing.
 
