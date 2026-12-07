@@ -2589,7 +2589,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// closed while no claim of the tier is available.
 	pub fn pick(&self, (path, identity): &Broadcast<I>) -> Option<NodeName> {
 		let tier = self.tier(path, identity, ancestors(path).rev());
-		self.resolve(identity, &tier).map(|(origin, ..)| origin)
+		self.resolve(identity, &tier, |_, _| true).map(|(origin, ..)| origin)
 	}
 
 	/// The filings a request for `identity` at `path` resolves against, among `filings`,
@@ -2624,11 +2624,18 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// The claim of `identity` a request resolving against `tier` takes from here, with its
-	/// claimant and the filing it stands at: the closest of each filing's, the best of those.
-	fn resolve<'a>(&'a self, identity: &I, tier: &'a Tier) -> Option<(NodeName, &'a Path, &'a Claim<A>)> {
+	/// claimant and the filing it stands at: the closest of each filing's, the best of those,
+	/// among the claims `admit` lets through by claimant and filing.
+	fn resolve<'a>(
+		&'a self,
+		identity: &I,
+		tier: &'a Tier,
+		admit: impl Fn(NodeName, &Path) -> bool,
+	) -> Option<(NodeName, &'a Path, &'a Claim<A>)> {
 		(tier.iter())
 			.filter_map(|(from, at)| {
-				let (key, claim) = self.closest_of(&(from.clone(), identity.clone()), Some(*at))?;
+				let broadcast = (from.clone(), identity.clone());
+				let (key, claim) = self.closest_of(&broadcast, Some(*at), |origin| admit(origin, from))?;
 				Some((key, from, claim))
 			})
 			.min_by_key(|(key, ..)| *key)
@@ -2854,15 +2861,20 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// claims of the best precedence, reachable or not, the best rank of the route and the
 	/// claim together that a route reaches.
 	fn closest(&self, broadcast: &Broadcast<I>) -> Option<(NodeName, &Claim<A>)> {
-		(self.closest_of(broadcast, None)).map(|((.., origin), claim)| (origin, claim))
+		(self.closest_of(broadcast, None, |_| true)).map(|((.., origin), claim)| (origin, claim))
 	}
 
 	/// As [`Self::closest`], with its order, among the claims of precedence `at`, or of the
-	/// best precedence there without one.
-	fn closest_of(&self, broadcast: &Broadcast<I>, at: Option<Precedence>) -> Option<(ClaimOrder, &Claim<A>)> {
+	/// best precedence there without one, of the claimants `admit` lets through.
+	fn closest_of(
+		&self,
+		broadcast: &Broadcast<I>,
+		at: Option<Precedence>,
+		admit: impl Fn(NodeName) -> bool,
+	) -> Option<(ClaimOrder, &Claim<A>)> {
 		let mut top = at;
 		let mut pick: Option<(ClaimOrder, &Claim<A>)> = None;
-		for (origin, claim) in self.claims_of(broadcast) {
+		for (origin, claim) in self.claims_of(broadcast).filter(|(origin, _)| admit(*origin)) {
 			let precedence = precedence(&claim.item);
 			if top.is_some_and(|top| precedence > top) || at.is_some_and(|at| precedence != at) {
 				continue;
@@ -3104,24 +3116,26 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		};
 		let source = |origin: NodeName, from: &Path| given(origin, from).is_some_and(|source| source.peer == peer);
 		let port = &self.peers[&peer].port;
-		// What a local view is not shown: a claim that entered the origin elsewhere.
+		// What a local view is not shown: a claim that entered the origin elsewhere. It
+		// resolves among the rest, so a better-ranked copy from elsewhere hides nothing.
 		let hidden = |source: Option<Source<N>>| port.view_local && !source.is_some_and(|source| source.local);
+		let shown = |origin: NodeName, from: &Path| !hidden(given(origin, from));
 		// Each claim carries whether it crossed a marked link on its way here, which
 		// `exported` reads.
-		let (from, claim) = match self.resolve(identity, tier) {
-			Some((origin, from, _)) if source(origin, from) || hidden(given(origin, from)) => return None,
+		let (from, claim) = match self.resolve(identity, tier, shown) {
+			Some((origin, from, _)) if source(origin, from) => return None,
 			Some((origin, from, claim)) if self.is_self(origin) => (from, claim.clone()),
 			Some((origin, from, claim)) => (from, claim.over(&self.best[&origin].offer)),
 			None => {
 				let unreachable = (tier.iter())
 					.flat_map(|(from, at)| {
 						(self.claims_of(&(from.clone(), identity.clone())))
-							.filter(move |(_, claim)| precedence(&claim.item) == *at)
+							.filter(move |(origin, claim)| precedence(&claim.item) == *at && shown(*origin, from))
 							.map(move |(origin, claim)| (origin, from, claim))
 					})
 					.min_by_key(|(origin, ..)| *origin);
 				match unreachable {
-					Some((origin, from, _)) if source(origin, from) || hidden(given(origin, from)) => return None,
+					Some((origin, from, _)) if source(origin, from) => return None,
 					Some((origin, from, claim)) => (
 						from,
 						Claim {
