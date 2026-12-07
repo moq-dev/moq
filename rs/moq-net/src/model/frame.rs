@@ -158,6 +158,23 @@ impl From<Bytes> for Payload {
 }
 
 impl Payload {
+	/// A payload of `segments`, each [`SEGMENT`] long but the last, which is never empty.
+	pub(super) fn from_segments(mut segments: Vec<Bytes>) -> Self {
+		debug_assert!(
+			segments.iter().rev().skip(1).all(|segment| segment.len() == SEGMENT),
+			"only the last segment may be short"
+		);
+		debug_assert!(segments.last().is_none_or(|last| !last.is_empty()), "an empty last segment");
+		match segments.len() {
+			0 => Self::default(),
+			1 => Self::Whole(segments.pop().expect("one segment")),
+			_ => Self::Chain(Chain {
+				segments: segments.into(),
+				start: 0,
+			}),
+		}
+	}
+
 	pub fn len(&self) -> usize {
 		match self {
 			Self::Whole(bytes) => bytes.len(),

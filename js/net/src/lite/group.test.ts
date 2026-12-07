@@ -5,6 +5,7 @@ import { hooks } from "../internal.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
+import { Encoder } from "../flate/encoder.ts";
 import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Varint from "../varint.ts";
 import { frameDecoder, Group, readFrames, type WireFrame } from "./group.ts";
@@ -170,6 +171,22 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])(
 		);
 	},
 );
+
+test("a compressed FRAME is capped by its inflated size at its header", async () => {
+	const version = Version.DRAFT_07;
+	const decode = () => frameDecoder({ scale: SCALE, compress: true, lengthFirst: true, frameStart: 1 });
+	// Only the header: the cap must not wait for any slice bytes.
+	const header = (size: number, inflated: number, ...rest: Uint8Array[]) =>
+		streamOf([frameHeader(version, 0n, inflated, size, true, false), ...rest], version);
+	// A slice as large as DEFLATE makes a frame at the plain cap passes that cap, and is taken.
+	const largest = Encoder.bound(MAX_FRAME_BYTES);
+	expect(largest).toBeGreaterThan(MAX_FRAME_BYTES);
+	const decoded = (await header(largest, MAX_FRAME_BYTES, new Uint8Array(largest)).decode(decode())) as WireFrame;
+	expect(decoded.size).toBe(largest);
+	expect(decoded.inflated).toBe(MAX_FRAME_BYTES);
+	await expect(header(Encoder.bound(1000) + 1, 1000).decode(decode())).rejects.toThrow(FrameTooLarge);
+	await expect(header(10, MAX_FRAME_BYTES + 1).decode(decode())).rejects.toThrow(FrameTooLarge);
+});
 
 // Lite-07 varints, as a Group Stream after its header carries them.
 function lite07(...values: (number | bigint)[]): Uint8Array {

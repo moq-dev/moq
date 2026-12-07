@@ -89,9 +89,10 @@ Frames have no size cap either. `group.createFrame({ size })` returns a
 file-sized frame passes through holding only the tail. The tail sheds a large
 frame's oldest 1 MiB segments while it is written, so a chunk reader more than
 the tail behind gets `Evicted`. `readFrame()` still works for any size, but it
-collects the frame into one buffer. A compressed track keeps a 32 MiB frame
-limit, because its header declares each compressed slice's size before the
-bytes:
+collects the frame into one buffer. A compressed track takes a frame of any
+size too, but encodes it whole once written, because its header declares each
+compressed slice's size before the bytes. A peer receives a frame of up to
+32 MiB, compressed or not:
 
 ```ts
 const frame = group.createFrame({ size: file.size });
