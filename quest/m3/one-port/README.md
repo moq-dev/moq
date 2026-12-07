@@ -28,7 +28,7 @@ srt-tokio. Since 2026-11-28 it drives `kodecs-srt`, kodecs's
 unmaintained.
 
 Decided 2026-10-05, from moq.pro's audit: `moq-webrtc` taking a fed socket
-([rtc-feed](/quest/m3/one-port/rtc-feed.md)) joins this line, and
+(landed as `moq_webrtc::Server::feed`) joins this line, and
 [the io_uring demux](/quest/m3/uring-demux.md) is planned beside it, all in
 m2 rather than m3, since moq.pro's edge cutover and its uring rollout wait on
 them.
@@ -76,9 +76,9 @@ One OS socket, or one shard of a reuseport group, is read by the QUIC
 endpoint's own socket, which keeps QUIC in place and copies every other
 class into that stack's bounded feed, shared by every shard. Sends go
 straight to the shared socket, so every stack answers from the same address
-and port. `moq-webrtc`'s `Mux` already demuxes STUN by ufrag
-internally and takes a fed socket in
-[WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md). SRT skips `srt-tokio`,
+and port. `moq-webrtc`'s `Mux` demuxes STUN by ufrag internally, and
+`moq_webrtc::Server::feed` serves it from the `WebRtc` feed, pinning each
+session's selected remote. SRT skips `srt-tokio`,
 which accepts a `tokio::net::UdpSocket` but no abstraction, and feeds
 datagrams to `kodecs-srt`, the sans-io [SRT fork](/quest/m3/srt-fork.md), as
 [SRT demux](/quest/m3/one-port/srt-demux.md) decided.

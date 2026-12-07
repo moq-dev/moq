@@ -81,7 +81,7 @@ int32_t moq_session_request_free(uint32_t request);
 // Origin
 int32_t moq_origin_create(void);
 int32_t moq_origin_create_with(const moq_origin_config *config);
-// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does.
+// config (NULL for the default): proxy forwards broadcasts learned from other sessions to moq-lite-07 peers, as a relay does; standby moves a track read through a peer to the next-best route once its route falls behind.
 int32_t moq_origin_close(uint32_t origin);
 int32_t moq_origin_request(uint32_t origin, const char *path, uintptr_t path_len, uint32_t identity, moq_status_callback on_broadcast, void *user_data);
 int32_t moq_origin_request_cancel(uint32_t task);

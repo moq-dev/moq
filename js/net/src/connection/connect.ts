@@ -127,8 +127,8 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 	serverCertificate?: string | BufferSource;
 }
 
-// The partial draft-23 port is offered only when named.
-const OPT_IN = new Set(["moq-transport-23"]);
+// Work-in-progress lite-08 and the partial draft-23 port are offered only when named.
+const OPT_IN = new Set(["moq-lite-08-wip", "moq-transport-23"]);
 const DEFAULT_VERSIONS = Object.keys(VERSIONS).filter((name) => !OPT_IN.has(name));
 
 /** What one version list offers: the ALPNs in preference order, and the versions offered in SETUP. */
@@ -146,7 +146,8 @@ interface Offer {
 
 // moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
 function hasSetupToken(name: string): boolean {
-	return !name.startsWith("moq-lite-") || name === "moq-lite-07";
+	const version = VERSIONS[name];
+	return "ietf" in version || Lite.hasAuth(version.lite);
 }
 
 function offer(versions?: readonly string[]): Offer {
@@ -296,10 +297,10 @@ export type ConnectProps = {
 	| {
 			/**
 			 * Protocol versions to offer on every transport, most preferred first, spelled like
-			 * `moq-lite-07`. Defaults to every supported version except the partial
-			 * `moq-transport-23`; list every fallback you still want. With a peer that negotiates no
-			 * subprotocol (such as WebTransport in Firefox before 155), the version is negotiated in
-			 * SETUP instead, which moq-transport cannot do.
+			 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
+			 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still
+			 * want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
+			 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
 			 */
 			versions?: readonly string[];
 

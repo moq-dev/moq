@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
@@ -322,6 +322,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
+standby = false                                       # Watch a second route per track and move off one that stalls.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.

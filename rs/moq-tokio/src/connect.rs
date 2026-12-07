@@ -224,6 +224,7 @@ pub(crate) struct Legacy {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
@@ -566,8 +567,8 @@ pub struct Config {
 
 	/// Restrict the client to specific MoQ protocol version(s).
 	///
-	/// By default, the client offers every supported version except the partial
-	/// `moq-transport-23`, newest first, and lets the server choose.
+	/// By default, the client offers every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`, newest first, and lets the server choose.
 	/// Use this to force a specific version, e.g. `--connect-version moq-lite-02`.
 	/// Can be specified multiple times to offer a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -585,6 +586,7 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",

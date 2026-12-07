@@ -15,7 +15,10 @@ implement in an afternoon. The wire spec is
 Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
 through 22. Clients offer `moq-lite-07` first and fall back to older versions.
 moq-lite 07 is the version that carries
-[publisher identities](#publisher-identities).
+[publisher identities](#publisher-identities). moq-lite 08 is in progress as
+`moq-lite-08-wip`, offered only where a peer names it; its wire can change
+between any two builds, so pin it only between peers built from the same
+source.
 
 ## Terminology
 
