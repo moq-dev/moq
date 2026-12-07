@@ -19,10 +19,10 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [A stalled route yields to its standby](/quest/m3/route-health/failover.md) - introduces route-health standby failover and the `FailoverChain.tla` open-finding config
-
 ## Closes
 
 - [#10339](https://github.com/moq-dev/moq/issues/10339)
+
+## Related
+
+- [A stalled route yields to its standby](/quest/m3/route-health/failover.md) - sibling route-health failover work (Rust standby failover and `EndedRead.cfg` already landed in [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314))

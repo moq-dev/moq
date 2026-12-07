@@ -94,7 +94,8 @@ Against the base, every case runs fewer: tcp 13-18%, tls 6-14%, ws 17-21%, and w
 1-13%, the smaller numbers at 16000 B where TLS dominates. Syscalls per message
 (strace, 16 sessions, 1024 B) stayed at about 2.55 on every transport.
 Instructions undercount tungstenite's zero-fill (`rep stos` is one instruction),
-so the [codec](/quest/m4/stream-transports/codec.md) gate must re-profile CPU time. Two
+though tungstenite's 5% share before the 16 KiB stopgap did not justify a
+hand-rolled codec (the former `codec.md` quest was deleted on 2026-12-07). Two
 paired relay runs (`chat` and `fanout` on `ws`, `wss`, `tcp`, `tls`) were
 inconclusive: the QUIC control, untouched by the driver, moved -8% to +25%, and
 most cases changed sign between runs. Only `tls` `fanout` rose in all six pairs

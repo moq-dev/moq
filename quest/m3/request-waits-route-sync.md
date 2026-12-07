@@ -18,6 +18,10 @@ Guidance:
 
 Public API: none expected (a behavior change). Wire: none.
 
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to decide whether `origin::Consumer::request` holds every local answer until route sync or only a refusal or costlier local route (verify: chosen rule is recorded in Plan and this wait is deleted).
+
 ## Closes
 
 - [#10470](https://github.com/moq-dev/moq/issues/10470)

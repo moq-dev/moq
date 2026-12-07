@@ -384,7 +384,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 
 New children:
 - the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); its remaining 1-in-8 stall, a first Initial counted without its AEAD tag, fixed in [moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017)
-- [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md)
+- the aarch64 `wire_ack` step (quest deleted 2026-12-07: x86_64 flat, superseded by later Nightlies)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -441,8 +441,8 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   the night before exactly, though kuic changed in between
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
-- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
-  [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md): it does not reproduce on x86_64.
+- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) was tracked in
+  `wire-ack-creep` (deleted 2026-12-07: does not reproduce on x86_64 and superseded).
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
 this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic
@@ -548,7 +548,7 @@ Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since
 [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
 The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
 the bursty audio rows, which [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037) finished,
-moving the 20 ms bisect to [the opus 20 ms groups](/quest/m3/opus-20ms-groups.md). No new child.
+moving the 20 ms bisect to `opus-20ms-groups` (deleted 2026-12-07: all lite-07 rows pass). No new child.
 
 Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
 them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
@@ -569,7 +569,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-
 Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow beside the Nightly triage above:
 
 - Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `features / Features (rs features)` was cancelled at its 60-minute job limit during the workspace nextest, after ten nights of growth. New child: Features finishes inside its job limit, since Features is a release check.
-- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md) read its cells' head times there and no longer waits.
+- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. `wire-ack-creep` (deleted 2026-12-07) read its cells' head times there and no longer waits.
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
@@ -637,7 +637,7 @@ four crates; Drop).
 - `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
   bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
+  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and `mux-decode-clock-drain` (deleted 2026-12-07 as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
@@ -710,11 +710,11 @@ New children:
   [its child](/quest/m3/ci/nightly/drill-fills-never-asked.md).
 - `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
-- `Nightly (Relay session benchmarks)`: [moq-transport relay delivery](/quest/m3/ci/nightly/ietf-relay-delivery.md),
+- `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (deleted 2026-12-07: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
 - `Nightly (Rust supplemental benchmarks)`: [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
-  [moq-mux's CMAF import](/quest/m3/ci/nightly/mux-cmaf-import.md), +13.6% with one flat round, to confirm first.
+  `mux-cmaf-import` (deleted 2026-12-07 as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
 `stream_limits::javascript_over_websocket`, failing `unroutable` since
 [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595) made lite-07 the default: the fixture's relay origin

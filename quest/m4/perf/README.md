@@ -31,8 +31,8 @@ hot-path survey, so quests don't re-litigate them:
   one `origin::Producer` spans all workers, so a subscriber on worker B reads
   `kio::Lock` state written on worker A. These quests shrink that cost
   in place; they do not attempt per-worker model sharding, unless the
-  [kio channel contention](/quest/m5/kio-channel-contention/README.md)
-  spikes measure a win (decided 2026-10-14).
+  [relay fast-path spike](/quest/m4/relay-fast-path/spike.md) measures a win
+  (superseding the former `kio-channel-contention` epic, deleted 2026-12-07).
 - The batched write/read machinery (`frame::Buffer`, `write_frames`,
   the egress `Prefetch`) already exists in moq-net; egress is amortized,
   ingest and the stream-send path are not.
@@ -87,5 +87,4 @@ L-sized port; they are part of this line, not blockers of it.
 ## Related
 
 - [Relay data-plane 10x to 100x fast path](/quest/m4/relay-fast-path/README.md) - architectural 10x to 100x fast-path epic whose spike may fold or retire overlapping quests here (`relay-allocs`, `route-lock`, `quic-hot-path-allocs`, `cluster-route-memory`)
-- [kio channel contention](/quest/m5/kio-channel-contention/README.md) - workers spend less time blocked on kio channel-state mutexes
 - [Stream transports](/quest/m4/stream-transports/README.md) - qmux drives its own WebSocket and TCP sockets, then serves them from the io_uring workers

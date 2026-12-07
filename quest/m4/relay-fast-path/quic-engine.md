@@ -18,9 +18,9 @@ Workstreams (measure each with `rs/kuic/benches/`, `just bench-runtime`, and `ju
    - Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())` at `rs/moq-uring/src/quic/driver/endpoint.rs:300`), while keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
    - Stop snapshotting `conn.stats()` + BBR3 metrics on every RX/TX (`connection.rs:898`, `endpoint.rs:351`); compute/export stats lazily or per tick.
    - Cache `SendHdr`/`sockaddr_storage`/CMSG templates per transmit path instead of zeroing and rebuilding them per `sendmsg` (`rs/moq-uring/src/udp.rs:1245-1354`). Keep the transmit's local handle, destination, and interface metadata together and refresh the template when they change. Drive `poll_transmit` directly from the worker's fanout batch instead of bouncing through 2,000 separate `kio::Tasks` `Driver` wakeups.
-   - Coordinate fixed-fd/registered TX buffer and `SENDMSG_ZC` payload-size gating with [QUIC I/O boundary](/quest/m5/quic-io-boundary.md), [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md).
+   - Coordinate fixed-fd/registered TX buffer and `SENDMSG_ZC` payload-size gating with [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md) and [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md).
 
-Coordinate with [Eliminate per-packet and per-ACK hot-path allocations in kuic](/quest/m4/perf/quic-hot-path-allocs.md): absorb its overlapping `Schedule`, `SendBuffer`, and double-boxed crypto items or land them first if that quest starts earlier.
+This quest also supersedes the former `quic-hot-path-allocs`, `quic-lock-contention`, and `quic-io-boundary` quests (deleted 2026-12-07).
 
 Acceptance:
 
@@ -36,7 +36,4 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Related
 
-- [Eliminate per-packet and per-ACK hot-path allocations and copies in kuic](/quest/m4/perf/quic-hot-path-allocs.md) - narrower allocation fixes that overlap items 1 and 2
-- [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - earlier `m5` boundary redesign coordinated with item 3
-- [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - `moq-tokio` driver contention profile
 - [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches this ceiling

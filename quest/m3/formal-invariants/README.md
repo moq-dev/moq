@@ -33,4 +33,3 @@ Public API: none. Wire: none.
 - [moq-net's send credit is a pure state machine checked in cargo test](/quest/m3/send-credit-machine.md) - retires `SendCredit.tla` via `kla`
 - Kani proves the varint codecs and length arithmetic for every input (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)) - brings Kani into CI for bounded codec/arithmetic proofs
 - [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/m4/qmux-consolidation/verify.md) - covers QMux state machines via `kla`
-- [Verus proves moq-net's subscription accounting](/quest/m5/verus-subscribe.md) - speculative Verus proof complementing `kla`

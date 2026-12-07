@@ -14,18 +14,14 @@ Root cause verified on `main`: `rs/moq-mux/src/catalog/msf/mod.rs:21-28` (`names
 
 Why normal readers face a real protocol ambiguity: a relay scopes publisher and subscriber roots independently (`rs/moq-relay/src/cluster.rs:1945, 1961`), and normal readers (`consumer.rs:76`, `broadcast.ts:644`) receive only the local broadcast path `base` and the wire `namespace`. For `base = "anon/anon"` and wire `namespace = "anon"`, the reader cannot distinguish a parent broadcast `anon` from a publisher mounted under `/anon` repeating its own un-prefixed namespace `anon` (the `anon/conference.example.com/...` case tested at `consumer.rs:647` and `js/watch/src/msf.test.ts:364`).
 
-Steps once the `## Waiting` decision below is settled:
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ drop `base.ends_with(&namespace)` so only `namespace == base` or `namespace.ends_with(&base)` means self (stripping any known local subscriber mount prefix from `base` first where available), adding zero IETF-only public API and resolving parent broadcasts like `composition/composition -> composition` cleanly in normal readers (rejected: keeping `base.ends_with(&namespace)` with an ambiguity error and optional caller-supplied publisher catalog namespace, which violated `AGENTS.md`'s no-IETF-public-API rule and still errored on normal `composition/composition` readers). Third-party MSF publishers behind a relay-prepended prefix omit `namespace` for self tracks (as MSF allows).
+
+Steps:
 - On **produce** (`rs/moq-mux/src/catalog/producer.rs:1782`): `target` is resolved from `base` in the same coordinate space, so only exact equality (`target == base`) means self; never drop a parent broadcast because its path matches a suffix of `base`.
-- On **consume** in both Rust (`rs/moq-mux/src/catalog/msf/consumer.rs`, `rs/moq-mux/src/container/ts/release.rs`) and JS (`js/watch/src/msf.ts`, `js/watch/src/broadcast.ts`): implement the chosen disambiguation/error rule identically on both sides.
-- Add regression tests in both `moq-mux` and `@moq/watch` covering `composition/composition` with parent `.` (`composition`), `anon/anon` with `namespace: "anon"`, and the subscriber root-prefix (`anon/conference.example.com/...`) case.
+- On **consume** in both Rust (`rs/moq-mux/src/catalog/msf/mod.rs`, `rs/moq-mux/src/catalog/msf/consumer.rs`, `rs/moq-mux/src/container/ts/release.rs`) and JS (`js/watch/src/msf.ts`, `js/watch/src/broadcast.ts`): drop `base.ends_with(&namespace)` so only `namespace == base` or `namespace.ends_with(&base)` means self (updating the mounted-catalog test expectations in `consumer.rs:647` and `js/watch/src/msf.test.ts:364` to match).
+- Add regression tests in both `moq-mux` and `@moq/watch` covering `composition/composition` with parent `.` (`composition`) and `anon/anon` with `namespace: "anon"`.
 
-Public API: none (unless the chosen option adds an optional root/namespace parameter to a public MSF reader entrypoint). Wire: none.
-
-## Waiting
-
-- Maintainer: When an MSF track carries a shorter wire `namespace` that matches a suffix of local `base` (e.g. `base = "composition/composition"` or `"anon/anon"` with `namespace = "composition"` / `"anon"`), normal readers (`rs/moq-mux/src/catalog/msf/consumer.rs:76`, `js/watch/src/broadcast.ts:644`) only have `base` because the relay scopes publisher and subscriber roots independently (`rs/moq-relay/src/cluster.rs:1945, 1961`). How should Rust and `@moq/watch` readers resolve shorter wire namespaces?
-  - Drop `base.ends_with(&namespace)` - only `namespace == base` or `namespace.ends_with(&base)` means self (and strip any known local subscriber mount prefix from `base` first where available), so parent broadcasts like `composition/composition` -> `composition` always resolve cleanly in normal readers; third-party MSF publishers behind a relay-prepended prefix must omit `namespace` for self tracks (as MSF allows)
-  - Keep `base.ends_with(&namespace)` for unambiguous suffixes, error on collision (Recommended) - keeps the mounted-catalog case that `consumer.rs:647` and `js/watch/src/msf.test.ts:364` cover (`anon/conference.example.com/...` would otherwise resolve to the unmounted namespace), and only a genuinely ambiguous reference errors; allow optional caller-supplied publisher catalog namespace for exact resolution, and return an explicit ambiguity error when that mapping is absent and `namespace` is both a parent prefix and a suffix of `base` (note: normal readers on `composition/composition` without a mapping would then error instead of resolving the parent)
+Public API: none. Wire: none.
 
 ## Closes
 

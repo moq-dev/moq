@@ -15,15 +15,17 @@ Nix (`cargoExtraArgs = "-p moq-cli"`), Docker, winget, and
 is a packaging gap, not a documentation one: `doc/bin/cli.md` already
 documents the `--features capture` build.
 
-Decided 2026-10-26 (maintainer): defaults stay lean, and releases build
-everything. A default skips any feature that is expensive to build or relies
-on a system library, so `cargo build` and `cargo install moq-cli` stay fast
-and portable. moq-cli gains a `full` feature that turns on `capture`,
-`play`, `transcode`, `openh264`, `vaapi`, `nvidia`, and `v4l2` where the platform has it,
-and every distribution (the release binaries, Nix, Docker, winget, Homebrew)
-builds with it. `doc/bin/cli.md` tells source builders to pass
-`--features full`. This replaces the earlier plan to turn `capture` and
-`play` on by default.
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit), superseding the
+2026-10-26 "defaults stay lean" rule: ✅ keep `capture` and `play` (and the
+library `capture` defaults in
+[ALSA without a load-time link](/quest/m3/capture-alsa-link.md)) **on by
+default** once Linux audio and PipeWire load their system libraries at runtime,
+keeping individual opt-out flags for minimal `default-features = false` builds
+(rejected: keeping defaults lean and requiring `--features full`). Every
+distribution (`cargo install moq-cli`, Nix, Docker, winget, Homebrew, and
+release binaries) therefore ships capture and playback out of the box, alongside
+`transcode`, `openh264`, `vaapi`, `nvidia`, and `v4l2` where the platform
+supports them. Update `doc/bin/cli.md` accordingly.
 
 The individual sub-features stay, so a self-compiler can still pick a subset.
 `vaapi` and `nvidia` load their driver libraries at runtime (dlopen), so they
@@ -38,13 +40,16 @@ than at run. Then verify the shipped artifact runs `moq devices`,
 `moq play`, and a `transcode` command on each platform, since a feature that compiles into the binary and
 then fails to open a device is the same gap one layer down.
 
-Also enable `v4l2` in the Linux ARM release builds, so a released binary on a
-Raspberry Pi 4 (or a 32-bit board on the armv7 release) publishes from `moq import capture` through the V4L2 M2M
-hardware encoder (`rs/moq-video/src/v4l2.rs`, already run on a Pi 4's
-`bcm2835-codec`) with no GStreamer detour. That Pi 4 run covered only
-640x360 once, so the Pi 4 check also covers `set_bitrate` on a running
-encoder (congestion control retunes through it) and 1080p, which codes as
-1088 rows and relies on the compose rectangle to crop back.
+`rs/moq-cli/Cargo.toml` already includes `v4l2` in `default` (activating whenever
+`capture`/`transcode`/`play` enables `moq-video`). Verify the Linux ARM release
+builds run on a Raspberry Pi 4 (or a 32-bit board on the armv7 release) through
+the V4L2 M2M hardware encoder (`rs/moq-video/src/v4l2.rs`, already run on a Pi
+4's `bcm2835-codec`) with no GStreamer detour. That Pi 4 run covered only
+640x360 once, so the hardware check also covers `set_bitrate` on a running
+encoder (congestion control retunes through it) and 1080p, which codes as 1088
+rows and relies on the compose rectangle to crop back. If no Pi 4 is reachable
+from the implementing host, split or record the Pi 4 hardware run as a
+`Maintainer (PC):` wait rather than stalling packaging.
 
 `moq-cli.yml` already passes `linux-features: v4l2` to `release-binary.yml`,
 a no-op until `capture` is on; `full` replaces it there.

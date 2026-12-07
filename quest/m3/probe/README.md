@@ -43,15 +43,12 @@ publisher-local padding handle:
 - **Automatic, opt-out.** Our publishers (through their reservations) and
   players set targets by default, so probing works without an application
   knowing about it.
-- **Native retransmits, the browser pads.** Where kuic sends, it
+- **Native retransmits; browser padding dropped.** Where kuic sends, it
   resends in-flight data during BBR3's Startup and one ProbeBW_UP per probe
-  wait ([moq-dev/moq#6635](https://github.com/moq-dev/moq/pull/6635)). A browser over WebTransport can't
-  reach its controller, so a lowest-priority padding stream on an ALR probe
-  schedule does ([padding](/quest/m5/probe-padding.md)). Parked 2026-11-06
-  (maintainer, /quest-unblock): the maintainer doubts padding is the right
-  approach, so padding and the [JS rung disable](/quest/m5/probe-rung-disable-js.md),
-  which recovers through it, left this epic for a rethink (both are in m5
-  since 2026-11-12).
+  wait ([moq-dev/moq#6635](https://github.com/moq-dev/moq/pull/6635)). Browser
+  padding probes and JS rung disable were parked on 2026-11-06 and deleted on
+  2026-12-07 (maintainer, `/quest-plan` backlog audit: padding was the wrong
+  approach).
 
 Decided with the maintainer on 2026-10-20:
 
@@ -60,20 +57,14 @@ Decided with the maintainer on 2026-10-20:
   moved to m1, so Rust, FFI, and OBS publishers recover a stopped rendition in
   the next breaking release. Their rung disable needs the target and native
   probing, not padding.
-- Padding is browser-only (WebTransport in `js/net`). kuic with BBR3 is
-  the only native backend with a probing hook; kuic under CUBIC
-  has no sender, keep `Report`, and never
-  disable a rung. Padding left lite-07 on 2026-11-16 (lite-07 freezes with no
-  Padding stream or datagram type); [padding](/quest/m5/probe-padding.md)
-  brings one back in the later lite version that ships it.
-- The JS publisher's rung disable split into its own quest here, since it
-  probes with padding.
-- The target then split: m1 keeps the send target
-  native rung recovery needs, and viewer handles, viewer grants, the peer's
-  PROBE target, and `Increase` came back here as viewer targets, beside their
-  consumers, and landed in [moq-dev/moq#7090](https://github.com/moq-dev/moq/pull/7090).
-  The `js/net` send target moved to [padding](/quest/m5/probe-padding.md), its
-  only sender.
+- Padding left lite-07 on 2026-11-16 (lite-07 froze with no Padding stream or
+  datagram type), and the deferred `probe-padding` / `probe-rung-disable-js`
+  quests were deleted on 2026-12-07. kuic with BBR3 is the only native backend
+  with a probing hook; kuic under CUBIC has no sender, keeps `Report`, and
+  never disables a rung.
+- The target then split: m1 kept the send target native rung recovery needs,
+  and viewer handles, viewer grants, the peer's PROBE target, and `Increase`
+  landed in [moq-dev/moq#7090](https://github.com/moq-dev/moq/pull/7090).
 
 Decided with the maintainer on 2026-11-03, in review of
 [moq-dev/moq#7090](https://github.com/moq-dev/moq/pull/7090):
@@ -90,10 +81,10 @@ Decided with the maintainer on 2026-11-03, in review of
 
 This README's own work, once the children land:
 
-- An end-to-end shaped-uplink test, at least nightly: a Chrome publisher
-  whose top rendition stopped under a constrained uplink resumes when the
-  uplink opens, and a `@moq/watch` viewer on a small rendition up-switches
-  when its downlink opens. Both through a relay, so fan-out is covered.
+- An end-to-end shaped-downlink test, at least nightly: a `@moq/watch` viewer on
+  a small rendition up-switches through a relay when its downlink opens (the
+  browser-padding uplink half was dropped on 2026-12-07 when `probe-padding` was
+  deleted).
 - Docs: probing is automatic and changes what a user would do (opt out,
   override a target), so describe it where bandwidth adaptation is already
   covered, editing the PROBE paragraph in `doc/concept/standard.md` and the

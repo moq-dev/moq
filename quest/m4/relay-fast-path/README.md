@@ -8,7 +8,7 @@ Non-goals: wire changes to `moq-lite-07-wip` (frozen for `0.22.0`); rotating tra
 
 ## Plan
 
-Baseline (2026-11-28, from [release-perf.md](/.github/release-perf.md), [relay-cpu-bisect.md](/.github/relay-cpu-bisect.md), [kio channel contention](/quest/m5/kio-channel-contention/README.md), and [relay-allocs](/quest/m4/perf/relay-allocs.md)):
+Baseline (2026-11-28, from [release-perf.md](/.github/release-perf.md), [relay-cpu-bisect.md](/.github/relay-cpu-bisect.md), and the former `kio-channel-contention` and `relay-allocs` baselines, deleted 2026-12-07 as superseded here):
 
 | Layer | Current (`chat` / `fanout`, 8 tokio workers) | Target after this epic | Target after [AF_XDP QUIC](/quest/m5/quic-af-xdp.md) |
 | --- | ---: | ---: | ---: |
@@ -35,5 +35,4 @@ Execution order:
 ## Related
 
 - [Perf questline](/quest/m4/perf/README.md) - incremental relay perf quests, some of which fold into or retire after this epic's spike
-- [kio channel contention](/quest/m5/kio-channel-contention/README.md) - lock-wait baselines this epic builds on and supersedes `relay-per-thread` for
 - [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace drops below ~10k instr/frame

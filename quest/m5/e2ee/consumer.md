@@ -8,12 +8,10 @@ reinvent decryption and physical-name mapping.
 
 ## Plan
 
-Decided 2026-10-20 (maintainer): the shape is the moq-net consumer traits.
-`moq_e2ee::broadcast::Consumer` and its track and group consumers implement
-them ([net-wrap](/quest/m5/net-wrap/README.md)), so a Rust player, the CLI,
-and `@moq/watch` open an encrypted broadcast as they open any other,
-because every reader already takes the traits. Kept in m2 (decided
-2026-10-17).
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): the speculative
+`net-wrap` generic-trait epic was deleted; `moq_e2ee::broadcast::Consumer` and
+`@moq/e2ee` provide a direct shared consumer wrapper instead of genericizing
+every `moq-net` crate.
 
 What remains here:
 
@@ -37,5 +35,4 @@ Wire: none.
 
 ## Required
 
-- [Wrapper traits over moq-net](/quest/m5/net-wrap/README.md) - Rust and JS readers take the traits the e2ee consumer implements
 - [Rust protected publisher seams](/quest/m5/e2ee/rust-publish.md) - the producer this mirrors

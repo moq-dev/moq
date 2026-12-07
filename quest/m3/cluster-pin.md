@@ -18,6 +18,10 @@ Steps:
 
 Public API: the required quest's pin handle reports whether the origin accepted the pin. Wire: a new cluster pin signal in a moq-lite `-wip` version.
 
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle the cluster-pin wire carrier (dedicated peer-session message vs subscription parameter) and open `version.json` `phase = "wire"` before implementation starts (verify: wire design is recorded in Plan, `version.json` `"phase"` is `"wire"`, and this wait is deleted).
+
 ## Required
 
 - [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - the local pin handle, pin budget, and floor this pin reuses

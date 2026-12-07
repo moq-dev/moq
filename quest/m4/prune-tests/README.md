@@ -2,19 +2,19 @@
 
 ## Goal
 
-Substantially reduce the repository's ~842k lines of tests (43.8% of the 1.92M-line repo) across the highest-volume test suites (`rs/moq-net`, `rs/moq-mux` and `test/ts`, `js/net`, and transport/relay crates) by consolidating duplicated scenario and version permutations into table-driven/property suites and deleting redundant historical regression tests whose invariants are already proved by TLA+ models, fuzzers, or property tests.
+Substantially reduce redundant unit and integration test bloat across the highest-volume test suites (`rs/moq-net`, `rs/moq-mux` and `test/ts`, `js/net`, and transport/relay crates) by consolidating duplicated scenario and version permutations into table-driven/property suites and deleting redundant historical regression tests whose invariants are already proved by `kla` state-machine checks, TypeScript BFS models, fuzzers, or property tests.
 
-Non-goals: deleting or weakening TLA+ specs (`verify/`), fuzzers, property/model tests (`resume_model.rs`, etc.), or cross-language interop tests; dropping any shipped container, gateway, or protocol feature.
+Non-goals: weakening `kla` state-machine proofs, TypeScript BFS models, fuzzers, property/model tests (`resume_model.rs`, etc.), or cross-language interop tests; dropping any shipped container, gateway, or protocol feature.
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
 - Scope: ✅ both non-breaking shrinkage and selected feature/compat cuts (rejected: non-breaking cuts only; breaking feature/compat cuts only; drop).
-- Test pruning guardrail: ✅ keep all TLA+ models, fuzzers, property/model tests, and interop tests intact; consolidate top-crate unit tests into table-driven/property suites AND explicitly delete historical per-bug regression unit tests whose invariant is already proved by TLA+/property tests even if minor helper lines lose coverage (rejected: holding strict ~1% line coverage everywhere; targeting only 3 outliers; leaving test volume as-is).
+- Test pruning guardrail: ✅ keep all `kla`/TS-BFS formal models, fuzzers, property/model tests, and interop tests intact; consolidate top-crate unit tests into table-driven/property suites AND explicitly delete historical per-bug regression unit tests whose invariant is already proved by formal/property tests even if minor helper lines lose coverage (updated 2026-12-07 to match the retirement of `.tla` specs into `kla` / TS BFS and to drop arbitrary LOC percentage targets in favor of before/after runtime and CI-slot benchmarks; rejected: holding strict ~1% line coverage everywhere; keeping arbitrary LOC targets; leaving test volume as-is).
 - Containers and gateways: ✅ keep all containers and gateways intact and prune MPEG-TS test bloat (`rs/moq-mux/src/container/ts` 40.5k test lines + `test/ts` 12.0k) rather than dropping formats or gateways (rejected: dropping MPEG-TS/SRT/RTSP/MKV/FLV/RTMP; keeping only fMP4).
 
-Each child PR measures and reports before/after test LOC, production line coverage (from `just rs coverage` or `just js coverage`), and test runtime/slot time under `quest gate`, and confirms every remaining test uses mocked time where applicable (`AGENTS.md` / `quest context`).
+Each child PR must run and report before/after benchmarks of test compile time, test runtime/slot time under `quest gate`, test LOC, and production line coverage (from `just rs coverage` or `just js coverage`), and confirm every remaining test uses mocked time where applicable (`AGENTS.md` / `quest context`).
 
 This epic has no work of its own beyond its four child quests and completes when they merge.
 

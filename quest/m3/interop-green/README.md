@@ -169,7 +169,7 @@ Three causes, plus one media flake:
   steps have, so a failing cell uploads its relay log and report.
 - Found validating that fix: one Chromium lite-06 cell left 4 subscriptions open, each holding
   group 39's stream after its first frame, though the relay had completed them. Most likely
-  Chromium lost the group's reset ([the Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)),
+  Chromium lost the group's reset (the upstream browser-fix quest was deleted 2026-12-07 because the workaround stays),
   and lite-06 has no drop to name the group. Recurred in scheduled run 46166329015; fixed in
   [moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864): a lite-06 group stream silent for
   the grace after the subscription's end is ended with an error, so the reader fetches it.

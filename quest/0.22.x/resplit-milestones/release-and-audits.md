@@ -2,11 +2,9 @@
 
 ## Goal
 
-Once the post-publication `0.22.0` cut PR on `main`
-([moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802)) merges to
-`main`, any remaining `/quest/m3/release/cut.md` or legacy `m1`/`m3`/`m4` cut
-artifacts are retired or moved (keeping `m4`/`m5` gated until drained), every
-remaining quest in `quest/m3/release/`, all nine `quest/m3/audit-*.md` quests,
+Every remaining `/quest/m3/release/cut.md` or legacy `m1`/`m3`/`m4` cut
+artifact is retired or moved (keeping `m4`/`m5` gated until drained), every
+remaining quest in `quest/m3/release/`, all eleven `quest/m3/audit-*.md` quests,
 and any legacy quests blocked solely on `cut.md` are moved to the versioned
 milestones, and the recurring on-demand cut (`/quest/0.22.x/release/cut.md`)
 and ending cycle cut (`/quest/0.24.0/cycle-cut.md`) carry the canonical
@@ -46,8 +44,8 @@ post-publication PR targeting `main` that sets `version.json`
    - Move `0.22.0` post-publication proofs and adoption quests (`assets-release`,
      `cpp-release`, `dart-publish`, `demos-deploy`, `doc-markdown`,
      `moq-sh-deploy`, `qmux-js-retire`, `qmux-rs-retire`,
-     `relay-loader-adoption`, `retired-names`, `runner-client-bump`,
-     `smoke-bindings-rename`, plus `README.md`) into `quest/0.22.x/release/`.
+     `retired-names`, `runner-client-bump`, plus `README.md`) into
+     `quest/0.22.x/release/`.
    - Move `c-publish.md` to `quest/0.24.0/` requiring
      `/quest/0.24.0/cycle-cut.md` while `moq-c` is unpublished (so it never
      sits inside `0.23.0` or blocks the cut that publishes `moq-c`).
@@ -117,18 +115,16 @@ post-publication PR targeting `main` that sets `version.json`
        version directory (`0.22.x`, `0.22.x-later`, `0.23.0`, `0.23.0-wire`,
        and any empty old holding bucket) with `quest rm`.
 4. **Recurring audits (`quest/m3/audit-*.md`):**
-   - Move `audit-code.md`, `audit-cost.md`, `audit-deps.md`, `audit-docs.md`,
-     `audit-instructions.md`, `audit-interop.md`, `audit-perf.md`,
-     `audit-tests.md`, and `audit-tree.md` into `quest/0.22.x-later/` (and
-     update each quest's next-run recurrence to `quest/0.24.0/` gated on
+   - Move `audit-ci.md`, `audit-code.md`, `audit-cost.md`, `audit-deps.md`,
+     `audit-docs.md`, `audit-instructions.md`, `audit-interop.md`,
+     `audit-invariants.md`, `audit-perf.md`, `audit-tests.md`, and
+     `audit-tree.md` into `quest/0.22.x-later/` (and update each quest's
+     next-run recurrence to `quest/0.24.0/` gated on
      `/quest/0.24.0/cycle-cut.md`).
 5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was
      `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,
-     `crates-trusted-publisher.md`, `moq-wire-crate.md`, `kixel-net/`) into
-     their target versioned milestones (`0.22.x`, `0.23.0`, or `0.23.0-wire`).
+     `crates-trusted-publisher.md`, `moq-wire-crate.md`, `kixel-net/`,
+     `vendor-sync/`) into their target versioned milestones (`0.22.x`,
+     `0.22.x-later`, `0.23.0`, or `0.23.0-wire`).
 6. Move with `quest mv` and verify with `quest check` and `just check`.
-
-## Waiting
-
-- moq-dev/moq: [the post-publication 0.22.0 cut PR on main](https://github.com/moq-dev/moq/pull/10802) merges to `main`. Check with `gh pr view 10802 --json state,baseRefName` (`MERGED` into `main`).

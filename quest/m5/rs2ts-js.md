@@ -52,7 +52,3 @@ Public API: `@moq/net` remains; enumerate any approved changes. Wire: none.
 ## Waiting
 
 - kixel-ai/rust2: its rust2-wasm epic reaches its gate, moq-net running in a browser with the three-way report. Check that rust2's `quest/m2/wasm/README.md` has no children left and its report exists.
-
-## Related
-
-- [Keep moq-net's model in rust2-ts's subset](/quest/m3/rs2ts-model-subset.md) - keeps the translation route measurable

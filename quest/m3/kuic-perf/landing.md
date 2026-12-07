@@ -44,15 +44,15 @@ Guidance, for the implementer to confirm against the tree:
   count agree by construction. No row more than 1% over with every
   opt-in, off-by-default extension unnegotiated; control rows unmoved unless the
   landing touched their code.
-- **Where it runs.** Not a cold build on a hosted runner (landing counts
-  rejected that). Instruction builds bypass `mbx`
-  (`sh/rs/instructions.sh`), so the shared build caches cannot serve them;
-  the only warm build is swole's kept worktree on the host that counted the
-  previous landing. So run every landing count serially on one of our own
-  runners, where the parent is usually the last head it built. Measured on
-  the planning host, one side of kuic's counted rows builds in about a
-  minute and counts in about half a minute on 24 threads; a cold side, as
-  after a toolchain or `Cargo.lock` change, is a full fat-LTO build.
+- **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
+  audit): ✅ run on the generic `public` runner pool (per
+  [ci/README.md](/quest/m3/ci/README.md)'s 2026-12-06 rule banning per-repo
+  pinned runners) rather than pinning a dedicated repository runner, and rely on
+  the runner's shared swole/build cache when present (rejected: pinning a
+  dedicated per-repo runner; deleting this quest in favor of `batch-count.md`
+  alone). Measured on the planning host, one side of kuic's counted rows builds
+  in about a minute and counts in about half a minute on 24 threads; a cold
+  side, as after a toolchain or `Cargo.lock` change, is a full fat-LTO build.
 - **A miss** names the PR (from the squash commit's subject), the rows,
   and the functions that moved (Callgrind diff of the symbol builds), and
   fails the workflow. Kixel Quest's `quest land` files that red run in
@@ -62,9 +62,12 @@ Guidance, for the implementer to confirm against the tree:
   filer to the landing count (a kixel-ai/quest PR, or an issue there if
   it cannot land one). The questline's `0-urgent` list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
-  a maintainer accepts it by deleting it with the decision recorded. A
-  cost the landing's PR already had accepted under the rule still files
-  one; it is expected, and deleting it cites that PR's decision.
+  a maintainer accepts it by deleting it with the decision recorded. Decided
+  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ skip filing a
+  `0-urgent` quest when the landing PR already carries an accepted instruction
+  cost decision under the rule (for example via a recorded PR decision or
+  allowance marker), avoiding repeated manual `0-urgent` deletions (rejected:
+  filing a `0-urgent` quest even on already-accepted PRs).
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
   judged (passed, filed, or accepted), so an accepted regression whose

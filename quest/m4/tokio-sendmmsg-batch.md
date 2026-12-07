@@ -38,5 +38,4 @@ Public API: additive (`kuic_sock::udp::UdpSocketState` batched send method). Wir
 ## Related
 
 - [Fewer ACKs and tail-room piggybacking](/quest/m3/quic-ack-packing-and-pto-duplication.md) - cutting standalone ACKs unlocks the larger -14% CPU win from `sendmmsg`
-- [QUIC I/O boundary](/quest/m5/quic-io-boundary.md) - buffer ownership contract for transmit APIs
 - [Packet, ACK, and syscall count tracking](/quest/m4/quic-packet-count-metrics.md) - tracks `datagrams / ios` batch ratios
