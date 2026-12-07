@@ -56,6 +56,9 @@ struct Held {
 	broadcasts: usize,
 	/// Routes its origin shows under the tenant, available or not.
 	routes: usize,
+	/// Announces its stats hold open for the tenant's broadcasts, both roles. Unlike the
+	/// per-path counts, an announce a churned session left open adds to it.
+	announced: u64,
 	/// Sessions connected: peers and readers.
 	sessions: u64,
 	/// Subscriptions it serves to the broadcast every viewer reads.
@@ -66,21 +69,32 @@ impl Held {
 	fn of(cluster: &cluster::Cluster) -> Self {
 		let mut report = moq_net::stats::Report::default();
 		cluster.stats.report(&mut report, kio::clock::now());
-		let broadcasts = report
+		let tenant = report
 			.traffic
 			.iter()
-			.filter(|entry| !entry.closed && entry.path.as_str().starts_with("tenant-a/"))
+			.filter(|entry| !entry.closed && entry.path.as_str().starts_with("tenant-a/"));
+		let broadcasts = tenant
+			.clone()
 			.map(|entry| entry.path.as_str())
 			.collect::<BTreeSet<_>>()
 			.len();
+		let announced = tenant
+			.map(|entry| held_announces(&entry.publisher) + held_announces(&entry.subscriber))
+			.sum();
 		let sessions = report.sessions.iter().map(|entry| entry.presence.active()).sum();
 		Self {
 			broadcasts,
 			routes: routes(&cluster.origin),
+			announced,
 			sessions,
 			subscriptions: subscriptions(cluster, READ.0),
 		}
 	}
+}
+
+/// The announcements `traffic` still holds.
+fn held_announces(traffic: &moq_net::stats::Traffic) -> u64 {
+	traffic.announces_started - traffic.announces_ended
 }
 
 /// The routes `origin` shows under the tenant.
@@ -292,7 +306,8 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 	// viewer and its dial to the core, and serves each viewer; the core holds the edge's
 	// and the uplink's sessions and serves the edge once; the local relay holds its uplink
 	// and serves the core once. A relay's stats track only broadcasts that carried
-	// traffic or an announce: the local relay's claims cross on the route stream.
+	// traffic or an announce: the local relay's claims cross on the route stream, so it
+	// holds no announce, while the core and the edge each hold one per broadcast.
 	let mesh = [
 		(
 			"edge",
@@ -300,6 +315,7 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			Held {
 				broadcasts,
 				routes: broadcasts,
+				announced: broadcasts as u64,
 				sessions: readers as u64 + 1,
 				subscriptions: readers as u64,
 			},
@@ -310,6 +326,7 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			Held {
 				broadcasts,
 				routes: broadcasts,
+				announced: broadcasts as u64,
 				sessions: 2,
 				subscriptions: 1,
 			},
@@ -320,6 +337,7 @@ async fn sweep(broadcasts: usize, readers: usize) -> Vec<Cycle> {
 			Held {
 				broadcasts: 1,
 				routes: broadcasts,
+				announced: 0,
 				sessions: 1,
 				subscriptions: 1,
 			},

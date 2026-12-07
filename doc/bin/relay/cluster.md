@@ -244,11 +244,12 @@ dies, `local-b` fails over to its own, and `local-a` reaches the CDN through
 own copy over their own uplink, the cheapest first.
 
 A client connected to both the CDN and a local relay ranks its sessions the
-same way: give the CDN session's origin handle a lower priority
-(`origin::Producer::with_priority` in Rust) and keep it as a fallback. Its
-reads move onto the local relay once that session is up, so the CDN serves
-each track once, to the local relay, and holds no unused subscription for
-the client.
+same way: feed both sessions into one origin, give the CDN session's handle
+(`origin::Producer::with_priority` in Rust) a priority below every link on
+the local relay's path to the CDN, and keep it as a fallback. Its reads of a
+CDN broadcast move onto the local relay without a restart once that session
+is up, since both reach the same stream, so the CDN serves each track once,
+to the local relay, and holds no unused subscription for the client.
 
 Two uplinks from one local relay to two CDN relays are two claims of one
 stream there, so a CDN reader moves to the other claim without a restart

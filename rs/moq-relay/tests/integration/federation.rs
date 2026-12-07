@@ -589,7 +589,7 @@ fn a_retained_cdn_session_leaves_no_duplicate_demand() {
 		let client = moq_relay::sim::origin();
 		let fallback = client.clone().with_priority(origin::Priority::new(-1));
 		let dialer = self::client(&net, "client");
-		let _cdn_session = viewer(&net, &dialer, "cdn", fallback).await;
+		let cdn_session = viewer(&net, &dialer, "cdn", fallback).await;
 		let mut reader = Reader::new(&client, "live").await;
 		reader.next().await;
 		kio::clock::sleep(SETTLE).await;
@@ -605,6 +605,10 @@ fn a_retained_cdn_session_leaves_no_duplicate_demand() {
 		for _ in 0..(SETTLE.as_millis() / 100) {
 			reader.next().await;
 		}
+		assert!(
+			cdn_session.connected(),
+			"the CDN session closed instead of staying the fallback"
+		);
 		assert_eq!(subscriptions(&local, "tenant-a/live"), 1, "the client reads locally");
 		assert_eq!(
 			subscriptions(&cdn, "tenant-a/live"),
@@ -613,11 +617,25 @@ fn a_retained_cdn_session_leaves_no_duplicate_demand() {
 		);
 
 		// A second reader on the client joins the local subscription, and a local broadcast
-		// never reaches the CDN as demand at all.
-		read(&client, "live").await;
-		read(&client, "cam").await;
+		// never reaches the CDN as demand at all. Both stay open through the checks, so
+		// demand either briefly opened would still show.
+		let mut second = Reader::new(&client, "live").await;
+		second.next().await;
+		let mut cam = Reader::new(&client, "cam").await;
+		cam.next().await;
 		kio::clock::sleep(SETTLE).await;
 		reader.next().await;
+		second.next().await;
+		cam.next().await;
+		assert!(
+			cdn_session.connected(),
+			"the CDN session closed instead of staying the fallback"
+		);
+		assert_eq!(
+			subscriptions(&local, "tenant-a/live"),
+			1,
+			"a second reader added demand at the local relay"
+		);
 		assert_eq!(
 			subscriptions(&cdn, "tenant-a/live"),
 			1,

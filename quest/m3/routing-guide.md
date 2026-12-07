@@ -44,8 +44,8 @@ moq-dev/moq#10973. They restate the 2026-10-13 decisions (maintainer) for the
 shipped route layer, as reopened 2026-11-15 under
 [cache-aware multicast](https://github.com/moq-dev/moq/blob/41cc107579/quest/m2/multicast/README.md),
 which wins where they differ. The earlier Plan is in
-`git show 4e73451999:quest/m3/cluster-routing/README.md`. The guide explains
-these; later route work keeps them.
+`git show 4e73451999:quest/m3/cluster-routing/README.md`. The concept page
+states each of them, so they outlive this quest; later route work keeps them.
 
 - One routing model serves CDN tiers, outbound local clusters, and
   application-selected peer connections. A routing node is a node that
