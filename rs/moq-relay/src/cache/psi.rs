@@ -6,21 +6,25 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
+use futures::StreamExt;
+use futures::channel::mpsc;
 
 /// Fire once some task stalled on memory for 100 ms within a 2 s window. Two seconds
 /// is the shortest window Linux lets an unprivileged process arm (since 6.5; earlier
 /// kernels refuse unprivileged triggers, and the governor falls back to its interval).
-const TRIGGER: &str = "some 100000 2000000";
+///
+/// NUL-terminated: `/proc/pressure/*` overwrites the last byte written with one, which
+/// would otherwise cut the window to 200 ms and fail the unprivileged arm.
+const TRIGGER: &[u8] = b"some 100000 2000000\0";
 
 /// The host-wide pressure file, which counts every task's stalls.
 const HOST: &str = "/proc/pressure/memory";
 
-/// Armed triggers, not yet registered with a runtime.
+/// Armed triggers, not yet watched.
 pub(super) struct Triggers(Vec<(PathBuf, File)>);
 
 impl Triggers {
@@ -43,14 +47,17 @@ impl Triggers {
 		(!armed.is_empty()).then_some(Self(armed))
 	}
 
-	/// Register every trigger with the current tokio runtime.
+	/// Watch every trigger from a thread of its own blocked in `poll(2)`, so the governor
+	/// runs on any executor (the cluster driver needs no Tokio runtime).
 	pub(super) fn watch(self) -> io::Result<Watch> {
-		let fds = self
-			.0
-			.into_iter()
-			.map(|(_, file)| AsyncFd::with_interest(file, Interest::PRIORITY))
-			.collect::<io::Result<_>>()?;
-		Ok(Watch(fds))
+		let (stop, hangup) = UnixStream::pair()?;
+		// One slot: a wake already pending covers any that fire before the governor takes it.
+		let (fired, wakes) = mpsc::channel(0);
+		let files = self.0.into_iter().map(|(_, file)| file).collect();
+		std::thread::Builder::new()
+			.name("moq-relay-psi".into())
+			.spawn(move || wait(files, hangup, fired))?;
+		Ok(Watch { wakes, _stop: stop })
 	}
 }
 
@@ -62,44 +69,76 @@ impl std::fmt::Debug for Triggers {
 	}
 }
 
-/// Registered triggers.
-pub(super) struct Watch(Vec<AsyncFd<File>>);
+/// Watched triggers. Dropping it ends the watching thread.
+pub(super) struct Watch {
+	wakes: mpsc::Receiver<io::Result<()>>,
+	// Dropping it hangs up the thread's end, which wakes the thread to return.
+	_stop: UnixStream,
+}
 
 impl Watch {
 	/// Resolve once any trigger fires, or with the error that one reports.
-	pub(super) async fn fired(&self) -> io::Result<()> {
-		let waits = self.0.iter().map(|fd| {
-			Box::pin(async move {
-				let mut guard = fd.ready(Interest::PRIORITY).await?;
-				if guard.ready().is_error() {
-					return Err(io::Error::other("pressure trigger reported an error"));
-				}
-				guard.clear_ready();
-				Ok(())
-			})
-		});
-		futures::future::select_all(waits).await.0
+	pub(super) async fn fired(&mut self) -> io::Result<()> {
+		self.wakes
+			.next()
+			.await
+			.unwrap_or_else(|| Err(io::Error::other("memory pressure watch ended")))
 	}
 }
 
-/// This process's cgroup v2 directory, unless it sits in the root, whose pressure is
-/// the host's.
+/// Block on every trigger and `hangup`, sending a wake on each firing until `hangup` is
+/// hung up or the governor stops listening.
+fn wait(files: Vec<File>, hangup: UnixStream, mut fired: mpsc::Sender<io::Result<()>>) {
+	let pollfd = |fd: i32, events: i16| libc::pollfd { fd, events, revents: 0 };
+	let mut fds: Vec<_> = files
+		.iter()
+		.map(|file| pollfd(file.as_raw_fd(), libc::POLLPRI))
+		.chain([pollfd(hangup.as_raw_fd(), libc::POLLIN)])
+		.collect();
+	let count = libc::nfds_t::try_from(fds.len()).expect("a handful of descriptors");
+
+	loop {
+		// SAFETY: `fds` holds `count` initialized entries, whose descriptors `files` and
+		// `hangup` keep open for the call.
+		let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, -1) };
+		if ready < 0 {
+			// Only a signal or a transient allocation failure can fail it; poll again.
+			continue;
+		}
+		let (triggers, stop) = fds.split_at_mut(files.len());
+		if stop[0].revents != 0 || fired.is_closed() {
+			return;
+		}
+		let mut any = false;
+		for fd in triggers.iter_mut() {
+			let revents = std::mem::take(&mut fd.revents);
+			if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+				let _ = fired.try_send(Err(io::Error::other("pressure trigger reported an error")));
+				return;
+			}
+			any |= revents & libc::POLLPRI != 0;
+		}
+		if any {
+			// Full means a wake is already pending, which covers this one.
+			let _ = fired.try_send(Ok(()));
+		}
+	}
+}
+
+/// This process's cgroup v2 directory. Inside a private cgroup namespace the process
+/// reports the root, and `/sys/fs/cgroup` is the container's own cgroup; on a host's
+/// root it is the host's, which only repeats [`HOST`].
 fn own_cgroup() -> Option<PathBuf> {
 	let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
 	let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
-	let path = path.trim_start_matches('/');
-	(!path.is_empty()).then(|| Path::new("/sys/fs/cgroup").join(path))
+	Some(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
 }
 
 /// Open `path` and arm [`TRIGGER`] on it; the trigger lives as long as the file.
 fn open(path: &Path) -> io::Result<File> {
-	let mut file = std::fs::OpenOptions::new()
-		.read(true)
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(path)?;
+	let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
 	// One write: the kernel parses the whole trigger from a single buffer.
-	let written = file.write(TRIGGER.as_bytes())?;
+	let written = file.write(TRIGGER)?;
 	if written != TRIGGER.len() {
 		return Err(io::Error::other("short write arming the pressure trigger"));
 	}
@@ -110,14 +149,23 @@ fn open(path: &Path) -> io::Result<File> {
 mod tests {
 	use super::*;
 
-	/// Every trigger that arms registers with the runtime, so the governor never fails
-	/// starting on a host that offers PSI. A host without it arms none, which the
+	/// Every trigger that arms is watched outside any async runtime, so the governor never
+	/// fails starting on a host that offers PSI. A host without it arms none, which the
 	/// governor answers with its interval.
-	#[tokio::test]
-	async fn armed_triggers_register() {
+	#[test]
+	fn armed_triggers_watch_without_a_runtime() {
 		if let Some(triggers) = Triggers::arm() {
-			let count = triggers.0.len();
-			assert_eq!(triggers.watch().expect("register").0.len(), count);
+			drop(triggers.watch().expect("watch"));
 		}
+	}
+
+	/// The trigger the kernel parses, after it NUL-terminates the buffer in place, keeps
+	/// its 2 s window.
+	#[test]
+	fn trigger_survives_the_kernel_terminator() {
+		let mut parsed = TRIGGER.to_vec();
+		*parsed.last_mut().unwrap() = 0;
+		let text = std::ffi::CStr::from_bytes_until_nul(&parsed).unwrap().to_str().unwrap();
+		assert_eq!(text, "some 100000 2000000");
 	}
 }

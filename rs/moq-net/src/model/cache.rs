@@ -398,7 +398,12 @@ impl Pool {
 		{
 			let count = u64::try_from(tracks.len()).unwrap_or(u64::MAX);
 			let share = excess.div_ceil(count);
-			tracks.retain(|track| self.excess().is_none() || track.reclaim(share) > 0);
+			// Each track pays at most what is still owed, so one that overshoots its share
+			// leaves the rest less to pay.
+			tracks.retain(|track| match self.excess() {
+				None => true,
+				Some(excess) => track.reclaim(share.min(excess)) > 0,
+			});
 		}
 	}
 
@@ -1737,9 +1742,10 @@ impl Track {
 		}
 	}
 
-	/// Pay up to `share` bytes of the pool's excess with this track's stalest whole groups
-	/// and records, without waiting for a write. Returns what it freed. Takes the track lock:
-	/// call with none held.
+	/// Pay up to `share` bytes of the pool's excess with this track's stale whole groups,
+	/// without waiting for a write. Returns what it freed. An ended track pays nothing: its
+	/// channel no longer grants the lock, and the sweep expires what stale consumers still
+	/// hold. Takes the track lock: call with none held.
 	pub(super) fn reclaim(&self, share: u64) -> u64 {
 		let Some(state) = self.state.upgrade() else {
 			return 0;

@@ -4570,16 +4570,12 @@ impl TrackState {
 	/// never records, frames being read, or the live edge. Returns what it freed.
 	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
 		let pool = self.cache.pool().clone();
-		self.debt = self.debt.max(share).min(pool.reclaimable());
-		let mut paid = 0u64;
-		// One payment examines a handful of groups, so keep paying while each frees something.
-		while self.debt > 0 && paid < share {
-			let freed = self.pay_debt(&pool, share - paid, Payment::Shrink);
-			if freed == 0 {
-				break;
-			}
-			paid = paid.saturating_add(freed);
-		}
+		// Paid from a budget of its own, so what the shrink leaves unpaid never becomes debt a
+		// later write pays by shedding what a shrink spares.
+		let owed = std::mem::replace(&mut self.debt, share.min(pool.reclaimable()));
+		let budget = self.debt;
+		let paid = self.pay_debt(&pool, share, Payment::Shrink);
+		self.debt = owed.saturating_sub(budget - self.debt);
 		paid
 	}
 
@@ -4612,10 +4608,17 @@ impl TrackState {
 	/// over, so a small write never evicts a huge group (once the debt does cover
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
 	///
-	/// A [`Payment::Shrink`] stops after the whole groups: with no write to pay for, nothing
+	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
+	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
 	/// justifies costing a reader its records or the frames it is reading.
 	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
+		// A write samples a handful of candidates; a shrink, which nothing retries, offers
+		// every one.
+		let scan = match payment {
+			Payment::Write => EVICT_SCAN,
+			Payment::Shrink => self.evict.len(),
+		};
 		let mut paid = 0u64;
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
@@ -4623,7 +4626,7 @@ impl TrackState {
 		// itself cannot pay.
 		let mut swept = true;
 		for _ in 0..self.evict.len() {
-			if self.debt == 0 || paid >= cap || scanned >= EVICT_SCAN {
+			if self.debt == 0 || paid >= cap || scanned >= scan {
 				swept = self.debt == 0 || paid >= cap;
 				break;
 			}
@@ -32782,6 +32785,37 @@ mod test {
 		assert!(consumer.peek_group(1).is_none(), "the stale group went");
 		assert!(consumer.peek_group(2).is_some(), "the group written since stays");
 		assert!(consumer.peek_group(3).is_some(), "the live edge stays");
+	}
+
+	/// A shrink reaches stale groups queued behind more fresh ones than a write samples: a
+	/// replay fetching the oldest groups leaves them at the front of the eviction order.
+	#[test]
+	fn a_shrink_evicts_stale_groups_behind_fresh_ones() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		let replayed = EVICT_SCAN as u64 + 2;
+		for _ in 0..2 * replayed {
+			finished_group(&mut producer, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		let consumer = producer.consume();
+		for key in 0..replayed {
+			consumer
+				.fetch_group(key, None)
+				.now_or_never()
+				.expect("cached")
+				.expect("fetched");
+		}
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and the replayed groups: everything behind them goes.
+		pool.resize((replayed + 1) * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		for key in 0..replayed {
+			assert!(consumer.peek_group(key).is_some(), "replayed group {key} stays");
+		}
+		for key in replayed..2 * replayed {
+			assert!(consumer.peek_group(key).is_none(), "stale group {key} went");
+		}
+		assert!(consumer.peek_group(2 * replayed).is_some(), "the live edge stays");
 	}
 
 	/// A plain reader inflating a finished compressed track pays the debt its inflated copies

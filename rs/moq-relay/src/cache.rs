@@ -227,11 +227,11 @@ impl Pressure {
 		Self::Interval
 	}
 
-	/// Start watching, inside the runtime that will poll [`Watch::fired`].
+	/// Start watching, once the governor runs.
 	fn watch(self) -> Watch {
 		match self {
 			#[cfg(target_os = "linux")]
-			Self::Psi(triggers) => Watch::Psi(triggers.watch().expect("register memory pressure triggers")),
+			Self::Psi(triggers) => Watch::Psi(triggers.watch().expect("watch memory pressure triggers")),
 			Self::Interval => Watch::Interval,
 		}
 	}
@@ -256,13 +256,14 @@ enum Watch {
 
 impl Watch {
 	/// Resolve once memory may have tightened outside the pool.
-	async fn fired(&self) {
+	async fn fired(&mut self) {
 		match self {
 			#[cfg(target_os = "linux")]
 			Self::Psi(watch) => {
 				if let Err(err) = watch.fired().await {
 					// A trigger is lost only with its cgroup, which cannot go while this
-					// process is in it: fail the driver rather than leave the target fixed.
+					// process is in it; a process moved out watches the wrong cgroup anyway.
+					// Fail the driver, so a restart re-arms, rather than leave the target fixed.
 					panic!("memory pressure trigger failed: {err}");
 				}
 			}
@@ -296,7 +297,7 @@ async fn governor(
 	headroom: u64,
 	pressure: Pressure,
 ) {
-	let watch = pressure.watch();
+	let mut watch = pressure.watch();
 	let step = step(headroom);
 
 	loop {
@@ -305,6 +306,9 @@ async fn governor(
 			return;
 		};
 
+		// Marked before sampling, so what writes charge during the sample and the resize's
+		// eviction counts toward the next wake rather than vanishing into this one.
+		let next = strong.charged().saturating_add(step);
 		let available = memory();
 
 		// Whatever is free beyond the headroom is the cache's to grow into; a
@@ -319,7 +323,6 @@ async fn governor(
 		tracing::trace!(used, available, target, "cache governor sample");
 		strong.resize(target);
 
-		let next = strong.charged().saturating_add(step);
 		drop(strong);
 
 		tokio::select! {
