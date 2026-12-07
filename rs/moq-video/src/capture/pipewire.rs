@@ -432,6 +432,7 @@ impl DmaBufFrame for PipeWireDmaBuf {
 				.get(self.data_offset..)
 				.ok_or_else(|| Error::codec(anyhow::anyhow!("DMA-BUF chunk starts outside its allocation")))?;
 
+			let size = Size::new(self.layout.width, self.layout.height);
 			match self.format {
 				DrmFormat::NV12 => {
 					let frame = nv12_to_i420(data, self.layout)?;
@@ -440,16 +441,12 @@ impl DmaBufFrame for PipeWireDmaBuf {
 						None => frame,
 					})
 				}
-				DrmFormat::XRGB8888 | DrmFormat::ARGB8888 => I420::from_bgra(
-					data,
-					self.layout.stride,
-					crate::Size::new(self.layout.width, self.layout.height),
-				),
-				DrmFormat::XBGR8888 | DrmFormat::ABGR8888 => I420::from_rgba(
-					data,
-					self.layout.stride,
-					crate::Size::new(self.layout.width, self.layout.height),
-				),
+				DrmFormat::XRGB8888 | DrmFormat::ARGB8888 => {
+					I420::from_bgra(data, self.layout.stride, size, Color::infer(size))
+				}
+				DrmFormat::XBGR8888 | DrmFormat::ABGR8888 => {
+					I420::from_rgba(data, self.layout.stride, size, Color::infer(size))
+				}
 				other => Err(Error::codec(anyhow::anyhow!(
 					"cannot download DMA-BUF format {:#x}",
 					other.as_raw()
@@ -1523,25 +1520,22 @@ enum Picture {
 
 /// Convert one strided frame to tightly-packed I420.
 fn convert(format: VideoFormat, bytes: &[u8], layout: FrameLayout, color: Option<Color>) -> Result<I420, Error> {
+	let size = Size::new(layout.width, layout.height);
 	match format {
 		VideoFormat::NV12 | VideoFormat::YUY2 => {
 			let frame = match format {
 				VideoFormat::NV12 => nv12_to_i420(bytes, layout)?,
-				_ => I420::from_yuyv(bytes, layout.stride, crate::Size::new(layout.width, layout.height))?,
+				_ => I420::from_yuyv(bytes, layout.stride, size)?,
 			};
 			Ok(match color {
 				Some(color) => frame.with_color(color),
 				None => frame,
 			})
 		}
-		VideoFormat::BGRx | VideoFormat::BGRA => {
-			I420::from_bgra(bytes, layout.stride, crate::Size::new(layout.width, layout.height))
-		}
-		VideoFormat::RGBx | VideoFormat::RGBA => {
-			I420::from_rgba(bytes, layout.stride, crate::Size::new(layout.width, layout.height))
-		}
+		VideoFormat::BGRx | VideoFormat::BGRA => I420::from_bgra(bytes, layout.stride, size, Color::infer(size)),
+		VideoFormat::RGBx | VideoFormat::RGBA => I420::from_rgba(bytes, layout.stride, size, Color::infer(size)),
 		// Only a camera negotiates MJPEG, which the format records as `Encoded`.
-		VideoFormat::Encoded => I420::from_mjpeg(bytes, crate::Size::new(layout.width, layout.height)),
+		VideoFormat::Encoded => I420::from_mjpeg(bytes, size),
 		other => Err(Error::codec(anyhow::anyhow!(
 			"pipewire negotiated an unsupported video format {other:?}"
 		))),

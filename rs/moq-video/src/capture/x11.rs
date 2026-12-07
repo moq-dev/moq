@@ -32,7 +32,7 @@ use super::settle::{Settle, Settled};
 use super::watch::{Pace, Publisher};
 use super::{Config, Desktop, Display, Icon, Stream, Watch, Window};
 use crate::frame::{I420, Surface};
-use crate::{Error, Size};
+use crate::{Color, Error, Size};
 
 const DEFAULT_FRAMERATE: u32 = 30;
 
@@ -700,7 +700,9 @@ impl Capture {
 			let (x, y) = self.origin()?;
 			blend_cursor(&mut self.rgb, self.width, self.height, x, y, &cursor);
 		}
-		let frame = I420::from_rgb(&self.rgb, Size::new(self.width, self.height))?;
+		// X11 dimensions are 16-bit, so the row pitch cannot overflow.
+		let size = Size::new(self.width, self.height);
+		let frame = I420::from_rgb(&self.rgb, size.width * 3, size, Color::infer(size))?;
 		let frame = if frame.size() == self.output {
 			frame
 		} else {
@@ -1735,7 +1737,8 @@ mod tests {
 					let rgb: Vec<_> = (0..height)
 						.flat_map(|_| (0..width).flat_map(|x| [if (x < width / 2) ^ inverted { 0 } else { 255 }; 3]))
 						.collect();
-					let frame = I420::from_rgb(&rgb, crate::Size::new(width.into(), height.into())).unwrap();
+					let size = crate::Size::new(width.into(), height.into());
+					let frame = I420::from_rgb(&rgb, size.width * 3, size, crate::Color::infer(size)).unwrap();
 					(rgb, frame)
 				})
 				.collect();
@@ -2159,7 +2162,8 @@ mod tests {
 				panic!("X11 pictures are CPU pixels");
 			};
 			assert_eq!(picture.size(), size);
-			let expected = I420::from_rgb(&[0, 200, 0].repeat(160 * 120), size).unwrap();
+			let expected =
+				I420::from_rgb(&[0, 200, 0].repeat(160 * 120), 160 * 3, size, crate::Color::infer(size)).unwrap();
 			let off = picture
 				.data()
 				.iter()
