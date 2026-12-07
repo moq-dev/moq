@@ -134,7 +134,23 @@ its measurements are not a nightly series. Each shape reports delivered frames,
 p99 latency, relay CPU and RSS; the group-size suffix is the number of frames
 after the keyframe (0, 4, 9), so each group carries 1, 5 or 10 frames. These
 synthetic payloads measure group overhead; they do not measure codec loss
-concealment.
+concealment. p50 latency stays within a few milliseconds; p99 is the join tail,
+the first, older group a late subscriber receives, so it grows with the span.
+
+The 100 ms default (`moq_mux::container::Join::DEFAULT`) was weighed against
+200 ms in [moq-dev/moq#11028](https://github.com/moq-dev/moq/pull/11028), two
+runs per arm on one Linux host:
+
+| shape (50 fps) | 100 ms CPU / RSS | 200 ms CPU / RSS | p99 100 / 200 ms |
+| --- | --- | --- | --- |
+| room 32 x 8 | 0.66-0.88 cores / 63-64 MiB | 0.70-0.72 cores / 56 MiB | 1927-1945 / 2033-2054 |
+| fanout 201 | 0.72-0.74 cores / 61-64 MiB | 0.59-0.63 cores / 60-67 MiB | 1642-1654 / 1717 |
+
+200 ms saves about 12% RSS in the room and 10-15% CPU, the CPU inside the
+spread between runs, and `just test audio-quality` (both arms through the
+container importers) showed no consistent difference outside run-to-run noise.
+That is not a clear win over 100 ms, which stays the default because a lost group
+then fits within what a player conceals.
 
 Compare the current tree with another revision:
 
