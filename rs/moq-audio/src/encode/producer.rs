@@ -56,6 +56,29 @@ pub struct Options {
 	/// across a pause or [`Producer::reanchor`] until the next write; use
 	/// [`Producer::discontinuity`] to close it when capture stops.
 	pub join: std::time::Duration,
+	/// Which clock stamps the published audio. Defaults to [`Clock::Samples`].
+	pub clock: Clock,
+}
+
+/// The clock an encode follows when it stamps the audio it publishes, set by [`Options::clock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+	/// Advance the timeline by the count of samples written, taking only the first frame's
+	/// timestamp as its anchor. For audio that is not captured live, such as a decoded file, or
+	/// whose source has no clock of its own to follow.
+	#[default]
+	Samples,
+	/// Follow the host's clock, for a live capture device.
+	///
+	/// A device counts samples on a clock of its own, so a timeline advanced by the sample count
+	/// alone drifts from audio and video stamped on the host's clock (0.36 s an hour at 100 ppm).
+	/// Here each frame's timestamp is read as when its first sample was captured, and the encode
+	/// resamples by up to 2000 ppm to stay on it, re-anchoring when the stamps jump further than
+	/// that can follow. Write each frame stamped with the capture time of its first sample, on the
+	/// same clock as the broadcast's video (map it through the catalog's
+	/// [`clock`](moq_mux::catalog::Producer::clock)) and without smoothing it first.
+	/// `publish_capture` (the `capture` feature) sets this.
+	Host,
 }
 
 impl Default for Options {
@@ -65,6 +88,7 @@ impl Default for Options {
 			config: Config::default(),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			join: moq_mux::container::Join::DEFAULT,
+			clock: Clock::default(),
 		}
 	}
 }
@@ -204,8 +228,9 @@ impl Reserved {
 impl Registered {
 	/// Build the encoder for `input` and the rendition describing it, before any track exists,
 	/// so a layout the codec rejects fails before a request is accepted or a track created. A
-	/// `drift` encode always resamples, so its ratio can follow the input's timestamps.
-	fn new(input: Input, options: &Options, drift: Option<Drift>) -> Result<Self, Error> {
+	/// [`Clock::Host`] encode always resamples, so its ratio can follow the input's timestamps.
+	fn new(input: Input, options: &Options) -> Result<Self, Error> {
+		let drift = (options.clock == Clock::Host).then(Drift::new);
 		if options.join.is_zero() {
 			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
 		}
@@ -348,7 +373,7 @@ impl Producer {
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, None, named(broadcast, options))
+		Self::build(catalog, input, options, named(broadcast, options))
 	}
 
 	/// Publish a track encoding `input` on the track a subscriber's `request` asks for,
@@ -373,7 +398,7 @@ impl Producer {
 		let claims = catalog.clone();
 		let built = match options.track {
 			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
-			None => Self::build(catalog, input, options, None, |info| {
+			None => Self::build(catalog, input, options, |info| {
 				let name = request.as_ref().expect("accepted once").name();
 				if claims.is_claimed::<hang::catalog::AudioConfig>(name) {
 					return Err(hang::Error::Duplicate(name.to_owned()).into());
@@ -389,34 +414,13 @@ impl Producer {
 		built
 	}
 
-	/// Publish a track encoding `input` from a capture device into `broadcast`, as
-	/// [`new`](Self::new) does, but following the host clock rather than the device's.
-	///
-	/// A device counts samples on a clock of its own, so a timeline advanced by the sample
-	/// count alone drifts from audio and video stamped on the host's clock. Here each frame's
-	/// timestamp is read as when its first sample was captured, and the encode resamples by up
-	/// to 2000 ppm to stay on it, re-anchoring when the stamps jump further than that can
-	/// follow. Write each frame with the capture time the device reported, converted to the
-	/// host clock, without smoothing them first. `publish_capture` (the `capture` feature) builds
-	/// its producer this way. Use this for a capture loop of your own, and [`new`](Self::new)
-	/// for audio that is not captured live, such as a decoded file.
-	pub fn capture<E: CatalogExt>(
-		broadcast: &moq_net::broadcast::Producer,
-		catalog: moq_mux::catalog::Producer<E>,
-		input: Input,
-		options: &Options,
-	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, Some(Drift::new()), named(broadcast, options))
-	}
-
 	fn build<E: CatalogExt>(
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
-		drift: Option<Drift>,
 		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
 	) -> Result<Self, Error> {
-		let registered = Registered::new(input, options, drift)?;
+		let registered = Registered::new(input, options)?;
 		// A failure from here drops the track unfinished.
 		let reserved = Reserved::new(catalog, &registered, create)?;
 		Ok(reserved.encode(registered))
@@ -556,14 +560,16 @@ impl Producer {
 	/// frame is carried to the next call.
 	///
 	/// The first frame after construction (or [`reanchor`](Self::reanchor))
-	/// anchors the timeline: its timestamp becomes the anchor, and emitted PTS
-	/// then advances purely by the running sample count, so subsequent frames'
-	/// timestamps are ignored, unless a [`capture`](Self::capture) producer
-	/// steers by them. A timeline only moves forward, so an anchor before
-	/// where the packets already stamped end is raised to there. An idle gap is
-	/// only reflected in the PTS if you call [`reanchor`](Self::reanchor) on
-	/// resume (which re-anchors from the next frame's wall-clock stamp); writing
-	/// straight across a gap without resetting compresses it out.
+	/// anchors the timeline: its timestamp becomes the anchor. With
+	/// [`Clock::Samples`], emitted PTS then advances purely by the running sample
+	/// count, so subsequent frames' timestamps are ignored, an idle gap is only
+	/// reflected in the PTS if you call [`reanchor`](Self::reanchor) on resume
+	/// (which re-anchors from the next frame's wall-clock stamp), and writing
+	/// straight across a gap without resetting compresses it out. With
+	/// [`Clock::Host`], every frame's timestamp steers the timeline, which
+	/// re-anchors on a gap itself and drops input stamped behind audio already
+	/// published, so a stall needs no `reanchor`. A timeline only moves forward,
+	/// so an anchor before where the packets already stamped end is raised to there.
 	///
 	/// [`Frame::activity`] is ignored: the encoder classifies what it actually
 	/// produced, which [`activity`](Self::activity) reports.
@@ -1121,6 +1127,45 @@ mod tests {
 			packet(&mut reader).await.unwrap().timestamp,
 			Timestamp::from_micros(20_000).unwrap()
 		);
+	}
+
+	/// The clock is an option, so a requested producer follows capture stamps as a new one does:
+	/// stamps that jump forward and stay there for a window move its PTS with them, where
+	/// [`Clock::Samples`] counts on from the first frame.
+	#[kio::test]
+	async fn a_requested_producer_follows_the_clock_it_is_given() {
+		let last_pts = |clock: Clock| async move {
+			let input = Input::default();
+			let options = Options {
+				config: Config::from_input(super::super::Codec::Pcm, &input),
+				clock,
+				..Options::default()
+			};
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut requests = broadcast.requests();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let track = consumer.track("audio").unwrap().subscribe(None);
+			let request = requests.requested_track().await.unwrap();
+			let mut producer = Producer::requested(request, catalog, input, &options).unwrap();
+			let mut reader = moq_mux::container::Consumer::new(
+				track.await.unwrap(),
+				moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
+			);
+			let mut last = 0;
+			// 20 ms frames, 4 s in all, whose stamps jump 10 s forward after the first 2 s.
+			for index in 0..200_u64 {
+				let jump = if index >= 100 { 10_000_000 } else { 0 };
+				producer.write(&pcm_frame(&[0.5; 1920], index * 20_000 + jump)).unwrap();
+				while let Some(Some(packet)) = now_or_never(packet(&mut reader)) {
+					last = packet.timestamp.as_micros().unwrap();
+				}
+				kio::clock::sim::yield_now().await;
+			}
+			last
+		};
+		assert!(last_pts(Clock::Samples).await < 5_000_000);
+		assert!(last_pts(Clock::Host).await > 10_000_000);
 	}
 
 	/// A packet that fails to publish drops the track and releases its catalog rendition while the
@@ -3041,12 +3086,13 @@ mod tests {
 		let options = Options {
 			track: Some("audio".into()),
 			config,
+			clock: Clock::Host,
 			..Options::default()
 		};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::capture(&broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 		let mut reader =
 			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));

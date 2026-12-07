@@ -8,7 +8,7 @@ use moq_net::clock::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
 
-use super::{Options, Producer};
+use super::{Clock, Options, Producer};
 use crate::capture;
 use crate::{Error, Frame, Level};
 
@@ -121,11 +121,13 @@ struct Published {
 pub fn publish_capture<E: CatalogExt>(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
-	options: Capture,
+	mut options: Capture,
 ) -> Result<(Publication, Driver), Error> {
+	// The device counts samples on its own clock; follow the host's, as the video does.
+	options.encode.clock = Clock::Host;
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
-	let producer = Producer::capture(&broadcast, catalog, input, &options.encode)?;
+	let producer = Producer::new(&broadcast, catalog, input, &options.encode)?;
 	let track_name: Arc<str> = producer.track_name().into();
 	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
 	let state = kio::Producer::new(Published {
