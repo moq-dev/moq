@@ -389,16 +389,11 @@ export class Decoder {
 		const held = ring ? ring.held(delay) : delay;
 		this.#delay.set({ min: delay, max });
 		this.#subscribeMinDelay.set(delay.add(warmup));
-		// Upstream gets the sync's coarse budget in place of the max delay, with the same reach past it.
-		const lookahead = budget.maxDelay.saturatingSub(delay);
-		const upstream = effect.get(this.sync.out.budget);
-		const wire = maxDelay({ delay: upstream.saturatingSub(lookahead), maxDelay: upstream });
-		this.#subscribeMaxDelay.set(wire.add(warmup));
+		this.#subscribeMaxDelay.set(max.add(warmup));
 		this.#readMaxDelay.set(holeWait(held, bound(budget)).add(warmup));
 	}
 
-	// The shared delay and max delay, and the stretch threshold the ring skips past. Not the coarse
-	// bound asked upstream, which the ring's terms don't depend on.
+	// The shared delay and max delay, and the stretch threshold the ring skips past.
 	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration } {
 		return {
 			delay: effect.get(this.sync.out.delay),
@@ -1086,9 +1081,7 @@ export class Decoder {
 		const end = written();
 		this.#declare(end ?? 0);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
-		if (effect.abort.aborted) return;
-		this.#finish.set("played");
-		this.#track.finish();
+		if (!effect.abort.aborted) this.#finish.set("played");
 	}
 
 	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.
