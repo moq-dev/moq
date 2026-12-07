@@ -1120,6 +1120,48 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
+	// A tail without a declared end ends where it was written, so its graph is released once it plays
+	// out even if the successor never sends audio.
+	it("releases a reshaped tail's graph once it plays out, with the successor still silent", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.successor("audio", { numberOfChannels: 1 });
+			await waitFor(
+				() => contexts.length,
+				(value) => value === 2,
+			);
+			const [old, next] = contexts;
+			expect(old.calls.close).toBe(0);
+			expect(await playOut(ring)).toBeGreaterThan(0);
+			await waitFor(
+				() => old.calls.close,
+				(value) => value === 1,
+			);
+			expect(next.calls.close).toBe(0);
+			expect(playback.resets()).toBe(0);
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A short utterance abandoned below a buffered target never fills the decode gate, so its cut must
+	// not wait for room to place what it holds.
+	it("cuts a short abandoned utterance in buffered playback and opens the successor", async () => {
+		const playback = await play(Duration.millis(2000), true);
+		try {
+			await playback.play(3);
+			playback.abandon();
+			playback.successor();
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(playback.track()).toBe("audio-2");
+		} finally {
+			playback.close();
+		}
+	});
+
 	// Closing the decoder releases a graph still playing a tail.
 	it("releases a graph playing a tail when the decoder closes", async () => {
 		const playback = await play(Duration.millis(100), true);

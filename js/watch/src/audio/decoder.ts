@@ -230,8 +230,8 @@ export class Decoder {
 	// The graph built for the current shape, and the rings of earlier graphs still playing out the
 	// audio they held when the shape changed, each with what releases it.
 	#graph?: Graph;
-	#tails = new Map<AudioBuffer, () => void>();
-	// Bumped once the successor's first frame declares where the tails without an end stop.
+	#tails = new Map<AudioBuffer, { release: () => void; open: boolean }>();
+	// Bumped once the successor's first frame cuts the tails that had no end of their own.
 	#tailEnds = new Signal(0);
 
 	// The rendition is absent and the ring has drained its tail, so the graph has nothing to play.
@@ -348,12 +348,12 @@ export class Decoder {
 		this.#running = this.#signals.computed((effect) => effect.get(this.#phase).kind === "running");
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
-			const phase = effect.get(this.#phase);
-			if (phase.kind === "running" && phase.retiring) return false;
 			const ring = effect.get(this.#ring);
+			// A ring still reporting the silence of an earlier pause can hold the next clip, so silence
+			// counts only once the playhead reached the end declared for what the ring holds.
 			return (
 				(effect.get(this.#out.stalled) && effect.get(this.#decodeBuffered).length === 0) ||
-				(!!ring && effect.get(ring.silent))
+				(!!ring && effect.get(ring.silent) && ring.played(effect.get(ring.timestamp)))
 			);
 		});
 
@@ -479,10 +479,14 @@ export class Decoder {
 				if (!this.#tails.delete(ring)) return;
 				graph.effect.close();
 			};
-			this.#tails.set(ring, release);
-			// Played out once the playhead reaches the end declared for it: a finish, or the successor's
-			// first frame. A playhead that moved or a ring that fell silent says nothing before then, since
-			// the next utterance after a pause moves both before it plays.
+			// Nothing more reaches this ring, so audio without a declared end ends where it was written,
+			// which the successor's first frame can cut shorter.
+			const open = !ring.ending;
+			if (open) ring.end(ring.written ?? ring.timestamp.peek());
+			this.#tails.set(ring, { release, open });
+			// Played out once the playhead reaches the end declared for it. A playhead that moved or a ring
+			// that fell silent says nothing before then, since the next utterance after a pause moves both
+			// before it plays.
 			graph.effect.run((effect) => {
 				effect.get(this.#tailEnds);
 				effect.get(ring.silent);
@@ -495,7 +499,7 @@ export class Decoder {
 
 	// Release every graph still playing a tail.
 	#closeTails(): void {
-		for (const release of [...this.#tails.values()]) release();
+		for (const { release } of [...this.#tails.values()]) release();
 	}
 
 	#runWorklet(effect: Effect): void {
@@ -697,20 +701,18 @@ export class Decoder {
 			disabled = outgoing === "disabled";
 			// A removed rendition reads on until its track's own end decides: a clean finish drains what
 			// it queued, and a track that ended unfinished cuts it.
-			const reading =
+			const kept =
 				running &&
 				broadcast &&
 				effect.get(broadcast.in.enabled) &&
 				phase.catalog === catalog &&
-				phase.buffered === buffered &&
-				(outgoing === "absent" || phase.retiring) &&
-				!effect.get(phase.delivery.drained);
-			if (reading && outgoing === "absent") {
+				phase.buffered === buffered;
+			if (kept && outgoing === "absent" && !effect.get(phase.delivery.drained)) {
 				if (!phase.retiring) this.#phase.set({ ...phase, retiring: true });
 				return;
 			}
-			// Restored before its track ended, so the reader it kept carries on.
-			if (reading && outgoing === "offered" && track === phase.key.id) {
+			// Restored, so the reader it kept carries on, or stays at the end its track reached.
+			if (kept && phase.retiring && outgoing === "offered" && track === phase.key.id) {
 				this.#phase.set({ ...phase, retiring: false });
 				return;
 			}
@@ -917,12 +919,17 @@ export class Decoder {
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
 				if (effect.abort.aborted) return;
+				// The track ended unfinished, so what it queued is cut rather than played out, unless nothing
+				// followed its last declared end, without waiting for room to place the head it holds.
+				if (!next && this.#discardUnfinished()) {
+					this.#track.reset();
+					drained.set(true);
+					break;
+				}
 				if (next?.kind !== "frame") {
 					// The track ending, or a gap or end, cuts a held head short.
 					if (!(await play(order.flush()))) return;
 					if (!next) {
-						// The track ended unfinished, so what it queued is cut rather than played out.
-						if (this.#discardUnfinished()) this.#track.reset();
 						drained.set(true);
 						break;
 					}
@@ -1014,12 +1021,17 @@ export class Decoder {
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
 				if (effect.abort.aborted) return;
+				// The track ended unfinished, so what it queued is cut rather than played out, unless nothing
+				// followed its last declared end, without waiting for room to place the head it holds.
+				if (!next && this.#discardUnfinished()) {
+					this.#track.reset();
+					drained.set(true);
+					break;
+				}
 				if (next?.kind !== "frame") {
 					// The track ending, or a gap or end, cuts a held head short.
 					if (!(await play(order.flush()))) return;
 					if (!next) {
-						// The track ended unfinished, so what it queued is cut rather than played out.
-						if (this.#discardUnfinished()) this.#track.reset();
 						drained.set(true);
 						break;
 					}
@@ -1352,8 +1364,8 @@ export class Decoder {
 		if (takeover) {
 			// A tail without a declared end stops where the replacement starts, as on a shared ring.
 			// Ended where its audio stops, so a tail short of its startup floor still plays out.
-			for (const tail of this.#tails.keys()) {
-				if (tail.ending) continue;
+			for (const [tail, { open }] of this.#tails) {
+				if (!open) continue;
 				tail.truncate(timestamp);
 				tail.end(tail.written ?? timestamp);
 			}
@@ -1465,8 +1477,6 @@ export class Decoder {
 	}
 }
 
-// Run `task` for one decode attempt. A setup, read, or decode failure that is not the attempt's
-// cancellation fails its source through `failure`, which latches it and tears the attempt down.
 // How a catalog offers an audio rendition: selectable, disabled, or absent.
 type Offer = "offered" | "disabled" | "absent";
 
@@ -1476,6 +1486,8 @@ function offering(catalog: Catalog.Root | undefined, id: string): Offer {
 	return renditions[id].enabled === false ? "disabled" : "offered";
 }
 
+// Run `task` for one decode attempt. A setup, read, or decode failure that is not the attempt's
+// cancellation fails its source through `failure`, which latches it and tears the attempt down.
 function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: () => Promise<void>): void {
 	effect.spawn(async () => {
 		try {
