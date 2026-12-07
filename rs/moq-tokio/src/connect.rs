@@ -652,7 +652,7 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Client::new`] rejects them too, so a config that
+	/// can honor them: [`crate::client::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a dial that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
