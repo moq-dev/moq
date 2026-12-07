@@ -121,9 +121,8 @@ pub(crate) struct Descriptor {
 	pub sync_byte: u8,
 	/// Parse one frame header at the start of the slice, of any frame the stream may carry.
 	pub parse: fn(&[u8]) -> Result<Header>,
-	/// Whether the frame at the start of the slice, whose header parses, is one the track
-	/// carries, rather than a substream beside it that an import skips.
-	pub carried: fn(&[u8]) -> bool,
+	/// What the track does with the frame at the start of the slice, whose header parses.
+	pub carriage: fn(&[u8]) -> Carriage,
 	/// A sibling format the same stream type can carry that the track cannot, which an
 	/// import refuses rather than scan for sync it never finds.
 	pub refused: Option<Refused>,
@@ -139,9 +138,21 @@ pub(crate) struct Refused {
 	pub header_len: usize,
 }
 
-/// [`Descriptor::carried`] for a codec whose every frame is the track's.
-pub(crate) fn every(_: &[u8]) -> bool {
-	true
+/// What a track does with one frame of its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Carriage {
+	/// The track publishes it.
+	Carried,
+	/// A substream beside the carried one, skipped by its length.
+	Beside,
+	/// Skipped by its length, and one only a stream of another codec carries, so the stream's
+	/// label names the wrong codec.
+	Mislabelled,
+}
+
+/// [`Descriptor::carriage`] for a codec whose every frame is the track's.
+pub(crate) fn every(_: &[u8]) -> Carriage {
+	Carriage::Carried
 }
 
 /// Catalog config for a legacy audio track. Both fields come from the frame

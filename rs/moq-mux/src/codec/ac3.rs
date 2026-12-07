@@ -16,7 +16,13 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	// 7.1 stream of an AC-3 core and an E-AC-3 dependent substream imports as its core, and a pure
 	// E-AC-3 stream is refused once a resync budget of skipped frames goes by.
 	parse: super::eac3::frame_header,
-	carried: super::eac3::ac3_core,
+	carriage: |data| match (super::eac3::ac3_core(data), super::eac3::begins_unit(data)) {
+		(true, _) => legacy::Carriage::Carried,
+		// Only an E-AC-3 stream carries an independent substream 0 of its own: a 7.1 stream's
+		// E-AC-3 substreams extend its AC-3 core.
+		(false, true) => legacy::Carriage::Mislabelled,
+		(false, false) => legacy::Carriage::Beside,
+	},
 	refused: None,
 };
 

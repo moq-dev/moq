@@ -21,7 +21,10 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	// Every substream parses, so one beside independent substream 0 is skipped by its length
 	// rather than lost sync.
 	parse: frame_header,
-	carried: |data| ac3_core(data) || begins_unit(data),
+	carriage: |data| match ac3_core(data) || begins_unit(data) {
+		true => legacy::Carriage::Carried,
+		false => legacy::Carriage::Beside,
+	},
 	refused: None,
 };
 

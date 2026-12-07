@@ -3851,8 +3851,8 @@ struct Parsed<H> {
 	/// Samples in this frame, across its units: E-AC-3 varies it per frame.
 	samples: u64,
 	sample_rate: u32,
-	/// Whether the track carries this frame, rather than a substream beside it that is skipped.
-	carried: bool,
+	/// Whether the track carries this frame or skips it.
+	carriage: legacy::Carriage,
 }
 
 /// The importer a [`FramedStream`] publishes through.
@@ -3943,7 +3943,7 @@ impl Framing for Aac {
 			len: header.frame_len,
 			samples: 1024 * u64::from(header.blocks),
 			sample_rate: header.sample_rate,
-			carried: true,
+			carriage: legacy::Carriage::Carried,
 			header,
 		})
 	}
@@ -4042,7 +4042,7 @@ impl Framing for Legacy {
 			len: header.len,
 			samples: header.samples,
 			sample_rate: header.sample_rate,
-			carried: (self.descriptor.carried)(data),
+			carriage: (self.descriptor.carriage)(data),
 			header,
 		})
 	}
@@ -4331,10 +4331,13 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			}
 			// A substream beside the one the track carries shares its unit's time, so it is passed
 			// over whole without moving the clock. The stream is in sync all the same.
-			if !frame.carried {
-				// Stop withholding the catalog for a track no frame has configured yet, such as E-AC-3
-				// under an AC-3 label, so the program's other tracks are listed while the budget runs.
-				if self.import.is_none() {
+			if frame.carriage != legacy::Carriage::Carried {
+				// A confirmed frame of another codec, such as E-AC-3's own independent substream 0
+				// under an AC-3 label, stops withholding the catalog for a track no frame has
+				// configured yet, so the program's other tracks are listed while the budget runs. A
+				// substream beside the carried one doesn't: a 7.1 stream whose first AC-3 core was
+				// damaged still lists its core in the first catalog.
+				if frame.carriage == legacy::Carriage::Mislabelled && self.import.is_none() {
 					self.reserved.take();
 				}
 				self.skipped += frame.len;

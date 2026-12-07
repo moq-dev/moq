@@ -363,6 +363,81 @@ async fn eac3_under_a_dvb_ac3_descriptor_withholds_no_catalog() {
 	assert_eq!(codecs, ["mp4a.40.2"]);
 }
 
+/// A 7.1 stream under a DVB AC-3 descriptor whose first AC-3 core is damaged resyncs on the
+/// E-AC-3 dependent substream after it. Skipping that substream keeps the catalog withheld, so the
+/// first catalog lists the AC-3 track rather than the program without it.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_first_ac3_core_withholds_the_catalog_until_the_core() {
+	const DVB_AC3: &[u8] = &[0x6a, 0x01, 0x00];
+	let mut mux = program(&[(0x06, AUDIO_PID, DVB_AC3), (0x0f, OTHER_PID, &[])]);
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	pes(&mut mux, OTHER_PID, 90_000, &aac);
+	pes(
+		&mut mux,
+		AUDIO_PID,
+		90_000,
+		&[vec![0x00; 128], eac3_frame(true, 0, 0x20)].concat(),
+	);
+	// The next core arrives split over two PES. Its header confirms the substream, and the core
+	// itself waits for the rest of its bytes.
+	let core = ac3_frame(0x01);
+	pes(&mut mux, AUDIO_PID, 92_880, &core[..64]);
+	// The frame after it confirms the first AAC frame, which configures the AAC track.
+	pes(&mut mux, OTHER_PID, 91_920, &aac);
+	let skipped = mux.bytes();
+	pes(
+		&mut mux,
+		AUDIO_PID,
+		92_880,
+		&[&core[64..], &eac3_frame(true, 0, 0x21)].concat(),
+	);
+	for i in 2..5 {
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			92_880 + (i - 1) * 2_880,
+			&[ac3_frame(i as u8), eac3_frame(true, 0, 0x20)].concat(),
+		);
+		pes(&mut mux, OTHER_PID, 90_000 + i * 1_920, &aac);
+	}
+	let all = mux.bytes();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default()),
+	)
+	.unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	let track = consumer.track(crate::catalog::CatalogFormat::Hang.track()).unwrap();
+	let mut reader = crate::catalog::hang::Consumer::<Ext>::new(track);
+
+	import.decode(&skipped).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(50), reader.next())
+			.await
+			.is_err(),
+		"no catalog before the AC-3 track is configured"
+	);
+
+	import.decode(&all[skipped.len()..]).unwrap();
+	let published = kio::clock::timeout(Duration::from_millis(50), reader.next())
+		.await
+		.expect("the catalog was published")
+		.unwrap()
+		.expect("a catalog");
+	let mut codecs: Vec<_> = published
+		.value
+		.audio
+		.renditions
+		.values()
+		.map(|config| config.codec.to_string())
+		.collect();
+	codecs.sort();
+	assert_eq!(codecs, ["ac-3", "mp4a.40.2"]);
+}
+
 /// A DVB AC-3 descriptor labelling a 7.1 stream, an AC-3 core extended by an E-AC-3 dependent
 /// substream, carries the AC-3 core and passes over the substream, rather than ending the import.
 #[tokio::test(start_paused = true)]
