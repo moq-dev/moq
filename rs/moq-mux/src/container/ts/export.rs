@@ -1048,7 +1048,7 @@ impl Timing {
 			None => (level.bit_rate, level.cpb),
 		};
 		Some(Buffer {
-			rate: bit_rate.saturating_mul(level.factor) / 1_000,
+			rate: bit_rate.saturating_mul(level.factor.0) / level.factor.1,
 			leak: Some(level.leak),
 			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
 			transport: 512,
@@ -5137,20 +5137,20 @@ struct Level {
 	/// 2.14.3.1), and the profile's CpbNalFactor * MaxBR for H.265.
 	leak: u64,
 	/// BitRate without an HRD, which `factor` scales to Rx: the profile's cpbBrNalFactor *
-	/// MaxBR for H.264 and CpbBrVclFactor * MaxBR for H.265.
+	/// MaxBR for H.264 and CpbBrVclFactor * MaxBR for H.265 (CpbVclFactor * HbrFactor, A.4.2).
 	bit_rate: u64,
 	/// EB without an HRD: 1200 * MaxCPB for H.264 whatever the profile, and the profile's
 	/// CpbNalFactor * MaxCPB for H.265.
 	cpb: u64,
-	/// Rx over an HRD's BitRate, in thousandths: 1.2 for H.264, CpbBrNalFactor /
-	/// CpbBrVclFactor for H.265.
-	factor: u64,
+	/// Rx over an HRD's BitRate, as (numerator, denominator): 1.2 for H.264, CpbBrNalFactor /
+	/// CpbBrVclFactor for H.265, which HbrFactor cancels out of.
+	factor: (u64, u64),
 }
 
 /// A video rendition's level limits from its catalog codec (H.264 Tables A-1 and A-2, H.265
 /// Tables A.8 and A.9), scaled by its profile's factors. A level the tables don't list takes
-/// the lowest, and a profile they don't list the least factor, which only send its units
-/// earlier.
+/// the lowest, and a profile they don't list Main's factors, at or below its own, so both only
+/// send its units earlier.
 fn video_level(config: &VideoConfig, name: &str) -> Level {
 	let level = match &config.codec {
 		VideoCodec::H264(h264) => {
@@ -5187,7 +5187,7 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				leak: 1_200 * max_br,
 				bit_rate: nal * max_br,
 				cpb: 1_200 * max_cpb,
-				factor: 1_200,
+				factor: (1_200, 1_000),
 			})
 		}
 		VideoCodec::H265(h265) => {
@@ -5214,11 +5214,12 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				_ => None,
 			};
 			let (vcl, nal) = h265_cpb_factors(h265);
+			let hbr = h265_hbr_factor(h265);
 			limits.map(|(max_br, max_cpb)| Level {
 				leak: nal * max_br,
-				bit_rate: vcl * max_br,
+				bit_rate: hbr * vcl * max_br,
 				cpb: nal * max_cpb,
-				factor: 1_100,
+				factor: (nal, vcl),
 			})
 		}
 		_ => None,
@@ -5229,7 +5230,7 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 			leak: 1_200 * 64,
 			bit_rate: 1_200 * 64,
 			cpb: 1_200 * 175,
-			factor: 1_200,
+			factor: (1_200, 1_000),
 		}
 	})
 }
@@ -5237,13 +5238,15 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 /// An H.265 profile's (CpbVclFactor, CpbNalFactor) (H.265 Table A.9). The range extensions
 /// profiles take theirs from the format their general constraint flags cap them at (A.3.5):
 /// chroma from `general_max_422chroma` and `general_max_monochrome`, depth from
-/// `general_max_8bit`, `_10bit` and `_12bit`. Main, Main 10, Main Still Picture and any other
-/// profile take Main's.
+/// `general_max_8bit`, `_10bit` and `_12bit`. Main, Main 10, Main Still Picture, any other
+/// profile, and range extensions flags that name no profile take Main's.
 fn h265_cpb_factors(h265: &hang::catalog::H265) -> (u64, u64) {
+	const MAIN: (u64, u64) = (1_000, 1_100);
 	if h265.profile_idc != 4 {
-		return (1_000, 1_100);
+		return MAIN;
 	}
 	let [flags, more, ..] = h265.constraint_flags;
+	let intra = more & 0x20 != 0;
 	let depth = match () {
 		_ if flags & 0x02 != 0 => 8,
 		_ if flags & 0x04 != 0 => 10,
@@ -5254,6 +5257,9 @@ fn h265_cpb_factors(h265: &hang::catalog::H265) -> (u64, u64) {
 	let chroma_420 = more & 0x80 != 0;
 	let chroma_422 = flags & 0x01 != 0;
 	match (monochrome, chroma_420, chroma_422, depth) {
+		// Only Monochrome 16 and the intra profiles lift every depth cap (Table A.2), so color
+		// at 16 bits without the intra flag is no profile, such as a catalog that drops the flags.
+		(false, _, _, 16) if !intra => MAIN,
 		(true, _, _, 8) => (667, 733),
 		(true, _, _, 10) => (833, 917),
 		(true, _, _, 12) => (1_000, 1_100),
@@ -5266,6 +5272,16 @@ fn h265_cpb_factors(h265: &hang::catalog::H265) -> (u64, u64) {
 		(false, false, false, 10) => (2_500, 2_750),
 		(false, false, false, 12) => (3_000, 3_300),
 		(false, false, false, _) => (4_000, 4_400),
+	}
+}
+
+/// An H.265 profile's HbrFactor (A.4.2): 2 - `general_lower_bit_rate_constraint_flag` for the
+/// range extensions intra profiles, else 1. It scales only BitRate, not the CPB or Rbx.
+fn h265_hbr_factor(h265: &hang::catalog::H265) -> u64 {
+	let more = h265.constraint_flags[1];
+	match h265.profile_idc == 4 && more & 0x20 != 0 {
+		true => 2 - u64::from(more & 0x08 != 0),
+		false => 1,
 	}
 }
 
@@ -6388,7 +6404,7 @@ mod tests {
 			let level = super::video_level(&config, "video");
 			assert_eq!(
 				(level.leak, level.bit_rate, level.cpb, level.factor),
-				(1_200 * 20_000, nal * 20_000, 1_200 * 25_000, 1_200),
+				(1_200 * 20_000, nal * 20_000, 1_200 * 25_000, (1_200, 1_000)),
 				"profile {profile}"
 			);
 		}
@@ -6396,31 +6412,43 @@ mod tests {
 
 	/// Each H.265 profile scales its level's MaxBR and MaxCPB by its CpbVclFactor and
 	/// CpbNalFactor (Table A.9), range extensions profiles by the format their general
-	/// constraint flags cap them at: level 4.1 Main tier is 20 Mb/s and 20 Mb of CPB at Main's.
+	/// constraint flags cap them at, and the intra ones their BitRate by HbrFactor (A.4.2):
+	/// level 4.1 Main tier is 20 Mb/s and 20 Mb of CPB at Main's. Rx is BitRate times the
+	/// exact NAL/VCL ratio.
 	#[test]
 	fn h265_t_std_limits_scale_by_profile() {
 		// (profile_idc, first two general constraint flag bytes as Table A.2 sets them for the
-		// profile, CpbVclFactor, CpbNalFactor).
+		// profile, CpbVclFactor, CpbNalFactor, HbrFactor).
 		let cases = [
-			(1, [0x90, 0x00], 1_000, 1_100),
-			(2, [0x90, 0x00], 1_000, 1_100),
+			(1, [0x90, 0x00], 1_000, 1_100, 1),
+			(2, [0x90, 0x00], 1_000, 1_100, 1),
 			// Main 12: 4:2:0 at 12 bits.
-			(4, [0x99, 0x80], 1_500, 1_650),
+			(4, [0x99, 0x80], 1_500, 1_650, 1),
 			// Main 4:2:2 10 and 12.
-			(4, [0x9d, 0x00], 1_667, 1_833),
-			(4, [0x99, 0x00], 2_000, 2_200),
-			// Main 4:4:4, 4:4:4 10, 4:4:4 12 and 4:4:4 16 Intra.
-			(4, [0x9e, 0x00], 2_000, 2_200),
-			(4, [0x9c, 0x00], 2_500, 2_750),
-			(4, [0x98, 0x00], 3_000, 3_300),
-			(4, [0x90, 0x20], 4_000, 4_400),
+			(4, [0x9d, 0x00], 1_667, 1_833, 1),
+			(4, [0x99, 0x00], 2_000, 2_200, 1),
+			// Main 4:4:4, 4:4:4 10 and 4:4:4 12.
+			(4, [0x9e, 0x00], 2_000, 2_200, 1),
+			(4, [0x9c, 0x00], 2_500, 2_750, 1),
+			(4, [0x98, 0x00], 3_000, 3_300, 1),
+			// Main 4:4:4 Intra and 4:4:4 16 Intra, at the high bit rate unless the lower bit rate
+			// constraint flag is set.
+			(4, [0x9e, 0x20], 2_000, 2_200, 2),
+			(4, [0x90, 0x20], 4_000, 4_400, 2),
+			(4, [0x90, 0x28], 4_000, 4_400, 1),
+			// Main Intra: 4:2:0 at 8 bits.
+			(4, [0x9f, 0xa0], 1_000, 1_100, 2),
 			// Monochrome, 10, 12 and 16.
-			(4, [0x9f, 0xc0], 667, 733),
-			(4, [0x9d, 0xc0], 833, 917),
-			(4, [0x99, 0xc0], 1_000, 1_100),
-			(4, [0x91, 0xc0], 1_333, 1_467),
+			(4, [0x9f, 0xc0], 667, 733, 1),
+			(4, [0x9d, 0xc0], 833, 917, 1),
+			(4, [0x99, 0xc0], 1_000, 1_100, 1),
+			(4, [0x91, 0xc0], 1_333, 1_467, 1),
+			// Color with no depth cap and no intra flag is no profile, so Main's: a catalog that
+			// drops the flags, or keeps only the source flags.
+			(4, [0x00, 0x00], 1_000, 1_100, 1),
+			(4, [0x90, 0x00], 1_000, 1_100, 1),
 		];
-		for (profile_idc, [first, second], vcl, nal) in cases {
+		for (profile_idc, [first, second], vcl, nal, hbr) in cases {
 			let config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
 				in_band: false,
 				profile_space: 0,
@@ -6432,8 +6460,8 @@ mod tests {
 			});
 			let level = super::video_level(&config, "video");
 			assert_eq!(
-				(level.leak, level.bit_rate, level.cpb),
-				(nal * 20_000, vcl * 20_000, nal * 20_000),
+				(level.leak, level.bit_rate, level.cpb, level.factor),
+				(nal * 20_000, hbr * vcl * 20_000, nal * 20_000, (nal, vcl)),
 				"profile {profile_idc} flags {first:#04x} {second:#04x}"
 			);
 		}
