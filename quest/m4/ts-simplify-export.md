@@ -21,4 +21,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Fix semantic TS export T-STD, table repeat, SCTE-35, and blackout bugs](/quest/m3/ts-export-bugs/README.md) - lands behavioral fixes before restructuring
-- [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - moves SI onto `Schedule` first

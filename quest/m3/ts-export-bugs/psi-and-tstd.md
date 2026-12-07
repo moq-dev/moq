@@ -11,7 +11,3 @@ Defects to fix (each with a regression test):
 2. **H.264/H.265 profile scaling & HRD clamping** (`video_level` and T-STD setup in `export.rs`): apply profile-specific `cpbBrNalFactor` multipliers (H.264 Baseline/Main `1200`, High `1500`, High 10 `3600`, High 4:2:2/4:4:4 `4800`; H.265 RExt multipliers) and honor SPS VUI HRD `bit_rate` instead of clamping MB leak down to `level.leak`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - edits the same wire-time table scheduler

@@ -1,7 +1,7 @@
 //! Lays a TS export's packets onto its PCR grid.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::time::Duration;
 
 use mpeg2ts::ts::TsPacket;
@@ -229,6 +229,39 @@ pub(super) struct Psi {
 	pub clock: u16,
 }
 
+/// An SI table's PID and table ID.
+pub(super) type SiKey = (u16, u8);
+
+/// An SI table as it stands, which the grid repeats on its PID ([`Schedule::set_si`]).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Si {
+	/// Its sections' packets, unflagged.
+	pub packets: Vec<u8>,
+	/// How often the media lead a copy: half its limit.
+	pub period: Duration,
+}
+
+/// The grid's state for one SI table ([`Schedule::set_si`]).
+struct SiRepeat {
+	si: Si,
+	/// The first section's header, which tells a copy of this version going out.
+	head: Vec<u8>,
+	/// The slot the last copy went out in, the grid's or one the media lead.
+	heard: Option<u128>,
+	/// The version as it stands has yet to go out ahead of the media it was muxed with, so the
+	/// grid repeats none: a copy would announce it early.
+	revising: bool,
+}
+
+impl SiRepeat {
+	/// The slots after the last copy the grid adds one: half a period past the media's cadence,
+	/// so copies the media lead on time need none, and a quarter of the limit short of it, which
+	/// a copy takes far less to go out in.
+	fn after(&self) -> u128 {
+		(self.si.period.as_nanos() * 3 / 2 / PCR_INTERVAL.as_nanos()).max(1)
+	}
+}
+
 /// Program tables to go out ahead of the next unit pushed ([`Schedule::lead`]).
 pub(super) struct Tables {
 	/// The multiplex rate from the slot after the one they finish in.
@@ -271,6 +304,8 @@ struct Unit {
 	/// For a copy of the tables in force that the grid repeats ([`Schedule::repeat`]), the
 	/// [`Schedule::set_psi`] it lays: no access unit, and nothing to put in force.
 	repeat: Option<u64>,
+	/// For a copy of an SI table the grid repeats ([`Schedule::repeat_si`]), the table's key.
+	si: Option<SiKey>,
 	/// The payload of the frames it carries, counted once it has gone out.
 	charges: Vec<Charge>,
 }
@@ -299,7 +334,30 @@ impl Unit {
 	/// A repeat not yet begun, which goes out in whichever slot is laid next and so keeps no
 	/// slot going on its own.
 	fn idle(&self) -> bool {
-		self.repeat.is_some() && self.sent == 0
+		(self.repeat.is_some() || self.si.is_some()) && self.sent == 0
+	}
+
+	/// An access unit, not a copy of tables the grid or the media lead.
+	fn is_media(&self) -> bool {
+		!self.is_tables() && self.si.is_none()
+	}
+
+	/// Whether a section starting with `head` on `pid` is still to go out ahead of the access
+	/// unit it carries, where the media lead a copy of an SI table.
+	fn leads(&self, pid: u16, head: &[u8]) -> bool {
+		self.packets.as_chunks::<{ TsPacket::SIZE }>().0[self.sent..]
+			.iter()
+			.take_while(|packet| self::pid(*packet) != self.pid)
+			.any(|packet| self::pid(packet) == pid && packet[1] & 0x40 != 0 && section(packet).starts_with(head))
+	}
+
+	/// Whether its next packet on `pid` continues a section begun on the wire.
+	fn open_on(&self, pid: u16) -> bool {
+		self.sent > 0
+			&& self.packets.as_chunks::<{ TsPacket::SIZE }>().0[self.sent..]
+				.iter()
+				.find(|packet| self::pid(*packet) == pid)
+				.is_some_and(|packet| packet[1] & 0x40 == 0)
 	}
 
 	/// For a copy of the tables as some [`Schedule::set_psi`] stated them, unflagged, which one.
@@ -432,6 +490,15 @@ fn held_back(units: &VecDeque<Unit>, i: usize) -> bool {
 						.any(|own| own.pid == run.pid && own.table != run.table)
 				}))
 	})
+}
+
+/// The section a packet starting one carries, from its pointer field on.
+fn section(packet: &[u8]) -> &[u8] {
+	let payload = payload(packet);
+	payload
+		.first()
+		.and_then(|&pointer| payload.get(1 + usize::from(pointer)..))
+		.unwrap_or_default()
 }
 
 fn pid(packet: &[u8]) -> u16 {
@@ -775,6 +842,8 @@ pub(super) struct Schedule {
 	/// The [`Self::set_psi`] the last unflagged copy of the tables to go whole into Bsys lays,
 	/// and when its last byte leaves Bsys: until then another copy of them adds nothing.
 	held: Option<(u64, i128)>,
+	/// The SI tables the grid repeats, by PID and table ID, from [`Self::set_si`].
+	si: BTreeMap<SiKey, SiRepeat>,
 	/// Whether the grid repeats the tables, and copies of them share its obligation, off only for
 	/// a test comparing against neither.
 	#[cfg(test)]
@@ -820,6 +889,7 @@ impl Schedule {
 			revising: false,
 			repeated: None,
 			held: None,
+			si: BTreeMap::new(),
 			#[cfg(test)]
 			grid: true,
 			lead: None,
@@ -987,6 +1057,53 @@ impl Schedule {
 			self.units.retain(|unit| unit.repeat.is_none() || unit.sent > 0);
 		}
 		self.retable();
+	}
+
+	/// Repeat the SI table `key` (its PID and table ID) as `si` states it on the grid, as
+	/// [`Self::repeat`] does the program tables. A changed version waits to go out ahead of
+	/// the media it was muxed with before the grid repeats it.
+	pub fn set_si(&mut self, key: SiKey, si: Si) {
+		if let Some(entry) = self.si.get_mut(&key)
+			&& entry.si.packets == si.packets
+		{
+			entry.si.period = si.period;
+			return;
+		}
+		// A repeat not yet begun would follow the new version out with the old.
+		self.units.retain(|unit| unit.si != Some(key) || unit.sent > 0);
+		let head = si
+			.packets
+			.get(..TsPacket::SIZE)
+			.map(|packet| {
+				let section = section(packet);
+				section[..section.len().min(8)].to_vec()
+			})
+			.unwrap_or_default();
+		self.si.insert(
+			key,
+			SiRepeat {
+				si,
+				head,
+				heard: None,
+				revising: true,
+			},
+		);
+	}
+
+	/// Change how often the SI table `key` repeats, if the grid repeats it. A zero period leaves
+	/// it to the media, which carry it with every frame.
+	pub fn retime_si(&mut self, key: SiKey, period: Duration) {
+		if period.is_zero() {
+			self.forget_si(key);
+		} else if let Some(entry) = self.si.get_mut(&key) {
+			entry.si.period = period;
+		}
+	}
+
+	/// Stop repeating the SI table `key`.
+	pub fn forget_si(&mut self, key: SiKey) {
+		self.si.remove(&key);
+		self.units.retain(|unit| unit.si != Some(key) || unit.sent > 0);
 	}
 
 	/// Lay the tables as they stand in each unit of them still to begin, the first flagging
@@ -1192,6 +1309,7 @@ impl Schedule {
 			runs,
 			tables,
 			repeat: None,
+			si: None,
 			charges: Vec::new(),
 		});
 		self.units.back_mut().expect("the unit just pushed")
@@ -1281,6 +1399,10 @@ impl Schedule {
 		self.lead = None;
 		// The tables go out again before the grid repeats them.
 		self.repeated = None;
+		for entry in self.si.values_mut() {
+			entry.heard = None;
+			entry.revising = true;
+		}
 		self.held = None;
 		self.revising = true;
 		// An opening still pending stays: its tables never went out, so the reader has no clock
@@ -1394,6 +1516,7 @@ impl Schedule {
 			self.last = last;
 		}
 		self.repeat(index);
+		self.repeat_si(index);
 		// A long outage jumps to the start of its backfill. Flag that first PCR, not a
 		// still-queued slot on the old clock, nor the media slot after the backfill.
 		let discontinuity = self.next.is_some_and(|next| index > next);
@@ -1401,6 +1524,7 @@ impl Schedule {
 		if let Some(rate) = self.rate {
 			let mut out = self.padded(index, rate)?;
 			out.discontinuity = discontinuity;
+			self.heard(index, &out.packets);
 			return Ok(Some(out));
 		}
 
@@ -1492,7 +1616,7 @@ impl Schedule {
 				begun += usize::from(unit.tables.is_some());
 				// Only the tables muxed ahead of a frame that wrote nothing, or repeated, are no
 				// access unit.
-				if !unit.is_tables() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
+				if unit.is_media() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
 					units.extend(std::iter::repeat_n(unit.pid, unit.frames.len().max(1)));
 				}
 			}
@@ -1507,6 +1631,7 @@ impl Schedule {
 			.filter(|&i| self.units[i].remaining() == 0 && self.enforce(i, index))
 			.count();
 		self.retire();
+		self.heard(index, &packets);
 		Ok(Some(Slot {
 			index,
 			rate: None,
@@ -1546,7 +1671,7 @@ impl Schedule {
 			.any(|unit| unit.tables.as_ref().is_some_and(|program| program.rate != self.rate));
 		// Only media still to go out is repeated around: a clock running on without it, through
 		// a stall or as a tail ahead of a switch, carries only the clock.
-		let flowing = self.units.iter().any(|unit| !unit.is_tables());
+		let flowing = self.units.iter().any(Unit::is_media);
 		if self.opening
 			|| self.revising
 			|| pending
@@ -1581,6 +1706,75 @@ impl Schedule {
 		unit.late = true;
 		unit.repeat = Some(stated);
 		self.last = last;
+	}
+
+	/// Queue a copy of each SI table the wire has gone without for [`SiRepeat::after`] slots by
+	/// slot `index`. The media lead copies on their own timeline, which a frame's send-ahead
+	/// moves on the wire, so the grid fills the gaps a change in it leaves, such as video far
+	/// ahead followed by audio alone. A copy ahead of a unit released to go out now covers it, and
+	/// like [`Self::repeat`] it adds none while no media is still to go out. The copy goes first
+	/// in the slot and is due in it, and none goes while a copy of a section on its PID is
+	/// part-way, so the sections on a PID never interleave.
+	fn repeat_si(&mut self, index: u128) {
+		if self.opening || !self.units.iter().any(Unit::is_media) {
+			return;
+		}
+		let due: Vec<(SiKey, Vec<u8>)> =
+			self.si
+				.iter()
+				.filter(|(key, entry)| {
+					!entry.revising
+						&& entry.heard.is_none_or(|heard| index >= heard + entry.after())
+						&& !self.units.iter().any(|unit| {
+							unit.si == Some(**key)
+								|| unit.open_on(key.0) || (self.release(unit) <= index && unit.leads(key.0, &entry.head))
+						})
+				})
+				.map(|(key, entry)| (*key, entry.si.packets.clone()))
+				.collect();
+		for (key, packets) in due {
+			let by = (index + 1) * PCR_INTERVAL.as_nanos();
+			// It follows no unit, so the next one pushed keeps its own start.
+			let last = self.last;
+			let unit = self.enqueue(key.0, Timing { by, decode: by }, packets, None);
+			unit.late = true;
+			unit.si = Some(key);
+			self.last = last;
+			let unit = self.units.pop_back().expect("the unit just pushed");
+			self.units.push_front(unit);
+		}
+	}
+
+	/// Note each SI table whose version as it stands begins in `packets`, laid in slot `index`:
+	/// it covers its period, and once the copy the media leads is out the grid repeats it.
+	fn heard(&mut self, index: u128, packets: &[u8]) {
+		if self.si.is_empty() {
+			return;
+		}
+		for packet in packets.as_chunks::<{ TsPacket::SIZE }>().0 {
+			if packet[1] & 0x40 == 0 {
+				continue;
+			}
+			let (pid, section) = (pid(packet), section(packet));
+			for (_, entry) in self.si.range_mut((pid, 0)..=(pid, u8::MAX)) {
+				if !entry.head.is_empty() && section.starts_with(&entry.head) {
+					entry.revising = false;
+					entry.heard = entry.heard.max(Some(index));
+				}
+			}
+		}
+	}
+
+	/// Whether unit `i`'s next packet, on SI `pid`, must wait for a section another unit has
+	/// part-way on it, so the two never interleave.
+	fn si_held(&self, i: usize, pid: u16) -> bool {
+		self.si.range((pid, 0)..=(pid, u8::MAX)).next().is_some()
+			&& !self.units[i].open_on(pid)
+			&& self
+				.units
+				.iter()
+				.enumerate()
+				.any(|(j, unit)| j != i && unit.open_on(pid))
 	}
 
 	/// Plan the packets and null positions together, against the actual transport clock.
@@ -1753,7 +1947,7 @@ impl Schedule {
 					(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(buffer.rate))
 				});
 				let tb = self.transport_buffer(pid);
-				if tb == 0 && held_back(&self.units, i) {
+				if (tb == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
@@ -1891,7 +2085,7 @@ impl Schedule {
 				if unit.sent == 0 {
 					out.keyframe |= unit.keyframe;
 					out.begun += usize::from(unit.tables.is_some());
-					if !unit.is_tables() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
+					if unit.is_media() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
 						out.units
 							.extend(std::iter::repeat_n(unit.pid, unit.frames.len().max(1)));
 					}
@@ -2064,7 +2258,7 @@ impl Schedule {
 				while n < unit.remaining() && budget > 0 {
 					let pid = unit.pid_at(unit.sent + n);
 					// As padded, tables wait for any others already on their way.
-					if self.transport_buffer(pid) == 0 && held_back(&self.units, i) {
+					if (self.transport_buffer(pid) == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
 						break;
 					}
 					let cap = self
@@ -2738,6 +2932,85 @@ mod tests {
 				*pats.last().unwrap() <= last,
 				"{rate:?} {known:?}: the clock runs on with no tables"
 			);
+		}
+	}
+
+	/// The packets of a three-packet SI section on PID 0x11, its first starting it.
+	fn si_section() -> Vec<u8> {
+		let mut packets = unit(0x11, 3);
+		packets[1] = 0x40;
+		packets[4..13].copy_from_slice(&[0, 0x42, 0xf0, 0x20, 0, 1, 0xc1, 0, 0]);
+		packets
+	}
+
+	/// Video going out a second ahead of its decode time, then audio alone going out barely
+	/// ahead, each leading a copy of an SI table of a 1 s limit every 500 ms of media time:
+	/// the grid fills the gap the change of send-ahead leaves on the wire, and the sections on
+	/// the PID never interleave.
+	#[test]
+	fn the_grid_repeats_si_across_a_send_ahead_spread() {
+		const AUDIO: Buffer = Buffer {
+			rate: 2_000_000,
+			leak: None,
+			size: Some(3_584),
+			transport: 512,
+			reach: Duration::from_millis(40),
+		};
+		for rate in [None, Some(RATE)] {
+			let mut schedule = Schedule::new(Duration::from_secs(2));
+			schedule.set_rate(rate);
+			schedule.set_tables(100);
+			schedule.set_clock(1);
+			schedule.set_buffer(1, VIDEO);
+			schedule.set_buffer(2, AUDIO);
+			schedule.set_buffer(0x11, Buffer::SYSTEM);
+			set_psi(&mut schedule);
+			schedule.set_si(
+				(0x11, 0x42),
+				Si {
+					packets: si_section(),
+					period: Duration::from_millis(500),
+				},
+			);
+			schedule.lead(Tables {
+				rate,
+				added: Vec::new(),
+			});
+			for ms in (0..6_000).step_by(40) {
+				let (pid, media) = if ms < 2_000 { (1, unit(1, 2)) } else { (2, unit(2, 1)) };
+				let packets = match ms % 500 < 40 {
+					true => [si_section(), media].concat(),
+					false => media,
+				};
+				schedule.push(pid, timing(ms), packets, ms == 0).unwrap();
+			}
+			let (mut copies, mut last, mut open) = (Vec::new(), 0, 0);
+			while let Some(slot) = schedule.next(None).unwrap() {
+				for packet in slot.packets.as_chunks::<{ TsPacket::SIZE }>().0 {
+					match pid(packet) {
+						0x11 if packet[1] & 0x40 != 0 => {
+							assert_eq!(open, 0, "{rate:?}: a section begins inside another");
+							copies.push(slot.index);
+							open = 2;
+						}
+						0x11 => {
+							assert!(open > 0, "{rate:?}: a section continues none");
+							open -= 1;
+						}
+						2 => last = slot.index,
+						_ => {}
+					}
+				}
+			}
+			let audio = copies.iter().filter(|&&index| index > slot(ms(1_000))).count();
+			assert!(audio > 4, "{rate:?}: the SI repeats while the audio flows");
+			copies.push(last);
+			for pair in copies.windows(2) {
+				assert!(
+					(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000),
+					"{rate:?}: SI {pair:?} slots apart, past its 1 s limit"
+				);
+			}
 		}
 	}
 

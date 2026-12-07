@@ -1446,6 +1446,13 @@ impl SiTrack {
 		}
 	}
 
+	/// How often an ordinary table repeats, on the media timeline and on the schedule's grid. A
+	/// declared interval is its limit, and a copy goes out within its period, so a period of half
+	/// of it keeps two copies inside the limit.
+	fn cadence(interval: Option<Duration>) -> Duration {
+		interval.map_or(PSI_INTERVAL, |limit| limit / 2)
+	}
+
 	/// The snapshot an inline-form entry's sections reduce to.
 	fn inline(entry: &catalog::SiEntry) -> super::si::Snapshot {
 		let mut snapshot = super::si::Snapshot::default();
@@ -1620,7 +1627,9 @@ impl SiTrack {
 		);
 	}
 
-	/// Take a due snapshot, keeping revisions and repeats on their respective cadence.
+	/// Take a due snapshot, keeping revisions and repeats on their respective cadence. Ordinary
+	/// tables repeat on the media timeline as PAT and PMT do, which the schedule's grid fills in
+	/// between on the wire ([`Self::cadence`]); clock values never repeat unchanged.
 	fn emit(&mut self, timestamp: Timestamp) -> Option<Vec<Bytes>> {
 		self.advance(timestamp);
 		let interval = self.interval.unwrap_or(PSI_INTERVAL);
@@ -1631,11 +1640,7 @@ impl SiTrack {
 			} else {
 				si_due(timestamp, self.last_emit, floor)
 			};
-		// A declared interval is the table's limit. The sections go out with the frame they are
-		// muxed ahead of, up to its send-ahead late on the media timeline, so they repeat at
-		// half of it.
-		let cadence = self.interval.map_or(PSI_INTERVAL, |limit| limit / 2);
-		let repeat = !self.clock && due(timestamp, self.last_emit, cadence);
+		let repeat = !self.clock && due(timestamp, self.last_emit, Self::cadence(self.interval));
 		if self.active.is_empty() || !(revision || repeat) {
 			return None;
 		}
@@ -2567,9 +2572,14 @@ where
 		// after the PAT/PMT is built (a table acquired late): they ride standalone
 		// PIDs outside the program, so unlike the elementary tracks below they are
 		// not part of the latched layout.
-		self.program
-			.si
-			.retain(|key, _| mpegts.si.get(&key.0).is_some_and(|t| t.contains_key(&key.1)));
+		let schedule = &mut self.program.schedule;
+		self.program.si.retain(|key, _| {
+			let kept = mpegts.si.get(&key.0).is_some_and(|t| t.contains_key(&key.1));
+			if !kept {
+				schedule.forget_si(*key);
+			}
+			kept
+		});
 		for pid in mpegts.si.keys() {
 			ensure!(
 				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
@@ -2599,7 +2609,12 @@ where
 						*existing = replacement;
 					}
 					Some(existing) => {
-						existing.interval = entry.interval;
+						if existing.interval != entry.interval {
+							existing.interval = entry.interval;
+							self.program
+								.schedule
+								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+						}
 						// Inline sections arrive with the catalog itself, so a revised
 						// table shows up here rather than on a track.
 						if !entry.sections.is_empty() {
@@ -4028,16 +4043,29 @@ where
 		// Clock revisions wait for their stamped position on the revision grid, independent
 		// of arrival or join time. Ordinary SI keeps its revision floor and absolute repeat
 		// cadence. Clock values never repeat unchanged: that would re-assert an old time.
-		let pending: Vec<(u16, Vec<Bytes>)> = self
+		let pending: Vec<(schedule::SiKey, Option<Duration>, Vec<Bytes>)> = self
 			.program
 			.si
 			.iter_mut()
-			.filter_map(|((pid, _), si)| si.emit(frame.timestamp).map(|sections| (*pid, sections)))
+			.filter_map(|(key, si)| si.emit(frame.timestamp).map(|sections| (*key, si.interval, sections)))
 			.collect();
-		for (pid, sections) in pending {
+		for (key, interval, sections) in pending {
+			let pid = key.0;
 			self.program.schedule.set_buffer(pid, Buffer::SYSTEM);
+			let mut packets = Vec::new();
 			for section in &sections {
-				self.write_section(&mut out, pid, section)?;
+				if self.write_section(&mut out, pid, section)? {
+					section_packets(&mut packets, pid, section, false)?;
+				}
+			}
+			// A zero interval rides every frame, which no grid period between them adds to.
+			let period = SiTrack::cadence(interval);
+			if self.program.si[&key].clock || period.is_zero() {
+				self.program.schedule.forget_si(key);
+			} else {
+				self.program
+					.schedule
+					.set_si(key, super::schedule::Si { packets, period });
 			}
 		}
 		// A reader drops SI it cannot place on the program clock, so while the opening's PCR
