@@ -11,7 +11,6 @@ import { Delivered } from "./delivered.ts";
 import { answered, type Change, type Edit, type JoinAsk, joinTick, Prefs, Subscriptions } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
-	FrameTooLarge,
 	ProtocolViolation,
 	Skipped,
 	StreamCode,
@@ -21,7 +20,6 @@ import {
 	toStreamCode,
 } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
-import { encodable } from "./flate/group.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import type { IetfVersion } from "./ietf/version.ts";
@@ -3232,8 +3230,6 @@ export class Producer {
 	#checkFirst(size: number): void {
 		if (this.#meta) throw new Error("a metadata group holds no payload");
 		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
-		// A compressed frame is sent whole, so it has to encode.
-		if (this.#state.info.peek()?.compression === "deflate" && !encodable(size)) throw new FrameTooLarge();
 	}
 
 	// Append a group at `key`, past every group held, skipping what it leaves below.
@@ -7010,6 +7006,9 @@ export class Subscriber {
 					return undefined;
 				case "error":
 					throw recv.error;
+				case "idle":
+				case "boundary":
+					break;
 			}
 
 			// While open, wait for more groups or a cap raise.
@@ -7573,6 +7572,8 @@ export class Subscriber {
 					return undefined;
 				case "error":
 					throw recv.error;
+				case "idle":
+					break;
 			}
 			await this.#wait();
 		}

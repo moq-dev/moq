@@ -2,7 +2,7 @@
 
 ## Goal
 
-Eliminate the remaining duplicated connection and async handle state machines between `rs/qmux`, `rs/kuic`, `rs/moq-tokio`, and `rs/moq-uring`, and prove the unified state machines with pure `kio::model` checks and deterministic Rust-to-JS wire conformance vectors.
+Eliminate the remaining duplicated connection and async handle state machines between `rs/qmux`, `rs/kuic`, `rs/moq-tokio`, and `rs/moq-uring`, and prove the unified state machines with pure `kla` checks and deterministic Rust-to-JS wire conformance vectors.
 
 Boundaries and non-goals: no wire breaks, no breaking public API changes, and no WASM compilation of `js/qmux`.
 
@@ -15,7 +15,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit):
 
 Superseded 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ use pure `kio::model` state machines instead of new TLA+ models for `verify.md`, retiring Rust TLA+ models across `rs/` (rejected: adding new standalone TLA+ specs).
 
-Joins `m4` (behind the release cut) because consolidation and formal proofs are internal architecture and verification work with no blocking release consumer. Split into three independently completable quests: sans-IO core unification (`core.md`), shared async handles (`handles.md`), and `kio::model` plus Rust-to-JS conformance verification (`verify.md`).
+Joins `m4` (behind the release cut) because consolidation and formal proofs are internal architecture and verification work with no blocking release consumer. Split into three independently completable quests: sans-IO core unification (`core.md`), shared async handles (`handles.md`), and `kla` plus Rust-to-JS conformance verification (`verify.md`).
 
 ## Related
 

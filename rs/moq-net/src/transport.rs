@@ -341,6 +341,9 @@ pub enum Liveness {
 	Stale,
 }
 
+/// The framing before a message: a type and a size prefix, each a varint of at most 8 bytes.
+const PREFIXES: u64 = 16;
+
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB
 /// storage segment.
 ///
@@ -349,8 +352,6 @@ pub enum Liveness {
 /// A frame returns its credit a segment at a time, so its size never matters here, and a
 /// legacy announcement set is capped to fit the same segment.
 pub const MIN_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let message = <crate::lite::AnnounceInit as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	let segment = crate::frame::SEGMENT as u64;
 	if message > segment { message } else { segment }
@@ -363,8 +364,6 @@ pub const MIN_RECEIVE_WINDOW: u64 = {
 /// its full window could bank it and spend it after a lower window or a bitrate cap
 /// arrives; the server opens the full window only once it admits the session.
 pub const SETUP_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let setup = crate::setup::MAX_SETUP_SIZE as u64 + PREFIXES;
 	let auth = <crate::lite::Auth as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	setup + auth
@@ -898,6 +897,18 @@ pub mod poll {
 		fn poll_acked(&self, waiter: &kio::Waiter, offset: &Self::Offset) -> Poll<Result<(), Self::Error>> {
 			let _ = (waiter, offset);
 			Poll::Ready(Ok(()))
+		}
+
+		/// How many of the bytes below `offset` have yet to go out on the wire once.
+		///
+		/// Bytes still queued in the transport have not; a byte that went out stays so after a
+		/// reset or a stop, whether or not it ever arrives, and a retransmit sends nothing new.
+		/// It never waits: [`poll_acked`](Self::poll_acked) waits on what follows. The default,
+		/// for a transport that cannot see transmissions, is zero: the bytes it took are all it
+		/// knows. An offset minted by another stream may panic.
+		fn unsent(&self, offset: &Self::Offset) -> u64 {
+			let _ = offset;
+			0
 		}
 
 		/// Poll to write some of the buffer to the stream, returning how many bytes were

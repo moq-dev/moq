@@ -328,7 +328,8 @@ const ROUTE_LINGER: Duration = Duration::from_millis(32 * 25);
 
 /// Drop what a cell built on `rt` and assert every task its sessions and origins spawned
 /// ends with it: a task that outlives its handles leaks for as long as a relay runs. The
-/// origins may first wait out [`ROUTE_LINGER`], on a paused clock so the wait costs nothing.
+/// origins may first wait out [`ROUTE_LINGER`], on a paused clock so the wait costs nothing,
+/// or by moving a manual clock the runtime has installed.
 fn retire<T>(rt: &tokio::runtime::Runtime, built: T) {
 	drop(built);
 	rt.block_on(async {
@@ -344,7 +345,12 @@ fn retire<T>(rt: &tokio::runtime::Runtime, built: T) {
 			}
 		};
 		settle().await;
-		tokio::time::sleep(ROUTE_LINGER).await;
+		match kio::clock::Installed::current() {
+			Some(clock) => {
+				clock.advance(ROUTE_LINGER).expect("the linger fits the clock");
+			}
+			None => tokio::time::sleep(ROUTE_LINGER).await,
+		}
 		settle().await;
 	});
 	assert_eq!(rt.metrics().num_alive_tasks(), 0, "tasks outlived the cell's handles");
@@ -1227,7 +1233,14 @@ impl Report {
 pub(crate) type Delivering<B> = Running<Room<B>>;
 
 pub(crate) fn delivering<B: Backend>(case: Case) -> Delivering<B> {
-	Running::retired(runtime(), Room::<B>::new(case.version, case.shape))
+	let rt = runtime();
+	// A datagram track ages what it holds on the clock it captured, here every track in the
+	// room: frozen, so a slow round measures its cost rather than losing the datagrams it
+	// held past their age. `retire` moves it past the route linger.
+	if case.shape.datagrams {
+		kio::clock::Manual::new().install(rt.handle());
+	}
+	Running::retired(rt, Room::<B>::new(case.version, case.shape))
 }
 
 /// Advance the cache clock before a round, outside the measurement: its cost grows with the

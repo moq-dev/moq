@@ -115,6 +115,7 @@ test:
     slot; run bun sh/gh/queue.test.ts & pids+=($!)
     slot; run python3 sh/gh/install-formula.test.py & pids+=($!)
     slot; run sh/gh/release.test.sh & pids+=($!)
+    slot; run sh/api-diff/breaks.test.sh & pids+=($!)
     slot; run python3 sh/gh/ffi.test.py & pids+=($!)
     slot; run bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts & pids+=($!)
     slot; run python3 sh/rs/package-rename.test.py & pids+=($!)

@@ -39,7 +39,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10619](https://github.com/moq-dev/moq/issues/10619)
-
-## Related
-
-- [Fix TS export blackout, dead PMT PIDs, and SCTE-35 jitter drops](/quest/m3/ts-export-bugs/blackout-and-pmt-withdrawal.md) - withdraws a failed track's PID under `Export::survive`

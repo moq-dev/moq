@@ -1,4 +1,4 @@
-//! A received lite-07 copy's proven gaps checked exhaustively with [`kio::model`].
+//! A received lite-07 copy's proven gaps checked exhaustively with [`kla`].
 //!
 //! A state is the history of what a lite-07 subscription delivered to one copy, as the
 //! subscriber session applies it: whole groups (with or without a `GROUP_END`, whose span
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
-use kio::model::{self, Disabled, Explore, Machine};
+use kla::{Disabled, Explore, Machine};
 
 use crate::frame::Frame;
 use crate::track::{Hole, Item, Position, Received, Subscription};
@@ -286,6 +286,15 @@ impl Machine for Gaps {
 }
 
 impl Explore for Gaps {
+	/// Only the depth bound ends a history: every shorter one has an event left to take.
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.ops.len() >= self.depth {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Op>) {
 		if self.ops.len() >= self.depth {
 			return;
@@ -303,18 +312,21 @@ impl Explore for Gaps {
 }
 
 /// Check every history of up to `depth` deliveries naming `keys` keys.
-fn explore(keys: u64, depth: usize) -> model::Stats {
-	match model::check(Gaps {
+fn explore(keys: u64, depth: usize) -> kla::Stats {
+	match kla::checker(Gaps {
 		ops: Vec::new(),
 		keys,
 		depth,
-	}) {
+	})
+	.check()
+	{
 		Ok(stats) => stats,
-		Err(violation) => {
-			let ops = &violation.trace.steps.last().expect("the empty history").1.ops;
+		Err(kla::Error::Violation(violation)) => {
+			let ops = &violation.trace.steps.last().expect("the empty history").state.ops;
 			let (_, early, late) = replay(ops).unwrap();
 			panic!("{}: {ops:?}\nearly {early:?}\nlate {late:?}", violation.rule);
 		}
+		Err(err) => panic!("{err:?}"),
 	}
 }
 

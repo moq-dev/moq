@@ -103,8 +103,8 @@ fn admission(&Case { a: pids, b: frames }: &Admission, skipped: bool) {
 				.unwrap();
 		}
 	}
-	while let Some(slot) = schedule.next(None).unwrap() {
-		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)));
+	while let Some(mut slot) = schedule.next(None).unwrap() {
+		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
 	}
 }
 
@@ -174,8 +174,8 @@ fn ts_schedule_tables(&Case { a: tracks, b: size }: &Tables) {
 				.unwrap();
 		}
 	}
-	while let Some(slot) = schedule.next(None).unwrap() {
-		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)));
+	while let Some(mut slot) = schedule.next(None).unwrap() {
+		black_box(slot.layout(&packet(1), 100, &packet(0x1fff)).0);
 	}
 }
 

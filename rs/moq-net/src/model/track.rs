@@ -86,6 +86,17 @@ const EVICT_SLACK: usize = 64;
 /// groups, small enough that a write never scans a long queue.
 const EVICT_SCAN: usize = 4;
 
+/// What a debt payment may shed once no stale whole group is left to evict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payment {
+	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
+	/// records, so a writing track never grows without bound.
+	Write,
+	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
+	/// a judgment, which only a write's growth justifies.
+	Shrink,
+}
+
 /// One pass over the eviction order at a fixed cache time.
 #[derive(Clone, Copy)]
 pub(super) struct ExpiryScan {
@@ -683,6 +694,14 @@ impl Fed {
 	fn is_none(&self) -> bool {
 		matches!(self, Self::Groups(groups) if groups.is_empty())
 	}
+
+	/// Whether a subscription feeds group `key` to the copy.
+	fn covers(&self, key: u64) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
@@ -806,6 +825,8 @@ pub(crate) struct TrackState {
 	// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
 	// track's largest position once it was reported: anything received past that outdates it.
 	object_edge: Option<((u64, u64), Position)>,
+	// The immediate upstream speaks moq-transport, even if it sent no Track Properties.
+	moq_transport_upstream: bool,
 	// The narrowest budget any upstream subscription feeding this copy asked, `None` while none
 	// asked a live join: a group whose stream that upstream reset as too old may have been
 	// judged under it, so the verdict stands only for a reader no wider.
@@ -1665,6 +1686,26 @@ impl TrackState {
 	/// The copy serving the cached group `key`, if the cache holds it.
 	pub(super) fn cached_handle(&self, key: u64) -> Option<group::Handle> {
 		self.lookup.get(&key).map(|slot| slot.serving().clone())
+	}
+
+	/// See [`Consumer::owed_from`].
+	fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		if self.dropped.contains(&key) {
+			return None;
+		}
+		match self.cached_handle(key) {
+			Some(group) if group.is_aborted() || group.is_finished() => None,
+			// Still arriving, even below the start: an older subscription's group a reader drains.
+			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
+			// Below the start, or past what its subscription feeds, only a fetch still waiting
+			// on it is owed.
+			None if self.start.key().is_some_and(|start| key < start) || !self.fed.covers(key) => {
+				self.fills.read().awaits(key).then_some(from)
+			}
+			// Arrived and since let go, or a gap the live feed gave up on.
+			None if self.arrivals.covers(key..key.saturating_add(1)) => None,
+			None => Some(from),
+		}
 	}
 
 	/// The head lent for group `key`, taken; see [`Consumer::lend_head`].
@@ -2625,7 +2666,7 @@ impl TrackState {
 	fn kept_drops(&self) -> u64 {
 		match self.anchors.received() {
 			true => u64::MAX,
-			false => self.edge(),
+			false => self.next_key(),
 		}
 	}
 
@@ -4013,16 +4054,6 @@ impl TrackState {
 		self.pin_held(flips);
 	}
 
-	/// Whether fill `id` holds `accepted` and awaits `awaiting` already.
-	pub(super) fn fill_holds_as(
-		&self,
-		id: u64,
-		accepted: Option<u64>,
-		awaiting: &Option<(ops::Range<u64>, Order)>,
-	) -> bool {
-		self.fill_holds.is(id, accepted, awaiting)
-	}
-
 	/// Publishing ended: drop the ingress scope, whose session a reader still draining the
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
@@ -4324,8 +4355,8 @@ impl TrackState {
 		Deferred(std::mem::take(&mut self.deferred))
 	}
 
-	/// One past every key this track holds, or 0 on an empty track. No key exceeds the reserved
-	/// `u64::MAX`, so it never overflows.
+	/// One past every key this track holds, or 0 on an empty track: where the live edge
+	/// stands against the end. No key exceeds the reserved `u64::MAX`, so it never overflows.
 	fn next_key(&self) -> u64 {
 		self.max_key.map_or(0, |max| max + 1)
 	}
@@ -4556,12 +4587,26 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(pool, cap);
+				self.pay_debt(pool, cap, Payment::Write);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
 			None => self.debt = 0,
 		}
+	}
+
+	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
+	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
+	/// never records, frames being read, or the live edge. Returns what it freed.
+	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
+		let pool = self.cache.pool().clone();
+		// Paid from a budget of its own, so what the shrink leaves unpaid never becomes debt a
+		// later write pays by shedding what a shrink spares.
+		let owed = std::mem::replace(&mut self.debt, share.min(pool.reclaimable()));
+		let budget = self.debt;
+		let paid = self.pay_debt(&pool, share, Payment::Shrink);
+		self.debt = owed.saturating_sub(budget - self.debt);
+		paid
 	}
 
 	/// Whether this track's oldest evictable group was accessed at or before the
@@ -4592,8 +4637,18 @@ impl TrackState {
 	/// is larger than the remaining debt it is left in place and the debt carries
 	/// over, so a small write never evicts a huge group (once the debt does cover
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
-	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64) -> u64 {
+	///
+	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
+	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
+	/// justifies costing a reader its records or the frames it is reading.
+	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
+		// A write samples a handful of candidates; a shrink, which nothing retries, offers
+		// every one.
+		let scan = match payment {
+			Payment::Write => EVICT_SCAN,
+			Payment::Shrink => self.evict.len(),
+		};
 		let mut paid = 0u64;
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
@@ -4601,7 +4656,7 @@ impl TrackState {
 		// itself cannot pay.
 		let mut swept = true;
 		for _ in 0..self.evict.len() {
-			if self.debt == 0 || paid >= cap || scanned >= EVICT_SCAN {
+			if self.debt == 0 || paid >= cap || scanned >= scan {
 				swept = self.debt == 0 || paid >= cap;
 				break;
 			}
@@ -4643,7 +4698,8 @@ impl TrackState {
 			// The full footprint including overhead, so even empty groups repay
 			// their share of the budget when evicted.
 			let size = slot.cache_size();
-			if size > self.debt {
+			// A shrink has no later write to carry the rest to, so its last victim may overshoot.
+			if size > self.debt && payment == Payment::Write {
 				self.evict.push_front((key, stamp));
 				return paid;
 			}
@@ -4656,6 +4712,9 @@ impl TrackState {
 			let freed = size.saturating_sub(self.lost_bill.size().saturating_sub(billed));
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(size);
+		}
+		if payment == Payment::Shrink {
+			return paid;
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -5145,7 +5204,7 @@ impl TrackState {
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
 	fn reaches(&self, fin: u64) -> bool {
-		let edge = self.edge();
+		let edge = self.next_key();
 		edge >= fin
 			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.drops.gaps(&(edge..fin)).next().is_none()
@@ -5157,11 +5216,6 @@ impl TrackState {
 	/// it after this: not a late group below it, nor a recreated or fetched copy of it.
 	fn largest_settled(&self) -> bool {
 		self.is_complete() && !self.cache.largest_open()
-	}
-
-	/// One past the highest key produced: where the live edge stands against the end.
-	fn edge(&self) -> u64 {
-		self.max_key.map_or(0, |max| max + 1)
 	}
 
 	/// Whether a group below `fin` the wire subscription still owes has yet to arrive.
@@ -7071,11 +7125,22 @@ impl Producer {
 	/// session's wire reports where its publisher placed them (see [`Self::anchored`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn received(&self) {
-		if let Ok(mut state) = self.modify()
-			&& state.anchors == Anchors::Local
-		{
-			state.anchors = Anchors::Refused;
-			state.placing += 1;
+		self.received_from(false);
+	}
+
+	/// Mark a copy received over moq-transport before exposing it to readers.
+	#[cfg(feature = "async")]
+	pub(crate) fn received_moq_transport(&self) {
+		self.received_from(true);
+	}
+
+	fn received_from(&self, moq_transport: bool) {
+		if let Ok(mut state) = self.modify() {
+			state.moq_transport_upstream = moq_transport;
+			if state.anchors == Anchors::Local {
+				state.anchors = Anchors::Refused;
+				state.placing += 1;
+			}
 		}
 	}
 
@@ -8662,6 +8727,23 @@ impl TrackWeak {
 		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
 	}
 
+	/// The widest staleness budget the readers' subscriptions ask (see
+	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
+	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
+	pub(super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
+		let state = self.state.read();
+		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
+		drop(state);
+		let mut subs = subs.lock();
+		subs.watch(waiter);
+		// A history range or an unlimited live one asks no limit, which the bound would mistake
+		// for one as wide as the cache.
+		(subs.len() != 0).then(|| match subs.max_delay() {
+			Duration::MAX => Duration::MAX,
+			widest => clamp_max_delay(widest, bound),
+		})
+	}
+
 	/// The readers' aggregate demand and contribution count, or `None` without one.
 	pub(super) fn subscription(&self) -> Option<(Subscription, usize)> {
 		let state = self.state.read();
@@ -9113,6 +9195,36 @@ impl Consumer {
 		self.with_state(|state| state?.read().declared())
 	}
 
+	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
+	/// `None` once it owes nothing of the group from there: it gave the group up (skipped,
+	/// dropped, superseded, or cut), holds it whole, started past it or is fed no subscription
+	/// covering it with no fetch waiting on it, or let go of it after it arrived. A copy whose
+	/// track ended still owes the rest of a group it holds part of, or fetches. A front's
+	/// logical track answers for its serving copy. What a standby compares another route's
+	/// reports with.
+	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+		if let Some(serving) = self.serving() {
+			return serving.owed_from(key, from);
+		}
+		self.with_state(|state| state?.read().owed_from(key, from))
+	}
+
+	/// The newest group this copy holds and how many of its frames it committed, or `None`
+	/// while that group has none: whether it moved, for a standby telling a quiet track from a
+	/// stalled one. A group opened without a frame is no progress, so a route delivering only
+	/// group headers stays stalled.
+	pub(super) fn progress(&self) -> Option<(u64, usize)> {
+		if let Some(serving) = self.serving() {
+			return serving.progress();
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			let key = state.latest_group?;
+			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
+			(committed != 0).then_some((key, committed))
+		})
+	}
+
 	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
@@ -9270,6 +9382,24 @@ impl Consumer {
 			return serving.reported_object();
 		}
 		self.with_state(|state| state?.read().object_edge())
+	}
+
+	/// The source's reported Largest in frame ordinals, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(crate) fn reported_frame(&self) -> Option<Position> {
+		if let Some(serving) = self.serving() {
+			return serving.reported_frame();
+		}
+		self.with_state(|state| state?.read().cache.reported_largest())
+	}
+
+	/// Whether the serving copy received this track directly over moq-transport.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_moq_transport_upstream(&self) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.is_moq_transport_upstream();
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().moq_transport_upstream))
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
@@ -15400,6 +15530,17 @@ impl Subscriber {
 					.settle_with(|| state.read().cache.clone(), &mut (), reader, skips)
 			}
 		}
+	}
+
+	/// Leave this reader's track's readers `debt` to pay, as a reclaim that found nothing cheaper
+	/// to shed would, so the next settle folds what each record settled for good.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn owe(&self, mut debt: u64) {
+		let cache = match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().cache.clone(),
+			Inner::Resume(_, logical) => logical.state.read().cache.clone(),
+		};
+		cache.owe_readers(&mut debt);
 	}
 
 	/// What this reader settled.
@@ -32698,6 +32839,135 @@ mod test {
 		assert!(subscriber.assert_group().start > 0, "evicted group is not delivered");
 	}
 
+	/// A track with nothing stale in a shrink's first round still pays in a later one: the
+	/// stale groups another track evicted no longer hold the pool's mean access time down.
+	#[test]
+	fn a_shrink_retries_tracks_the_rising_mean_makes_stale() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..3 {
+			finished_group(&mut b, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		for _ in 0..4 {
+			finished_group(&mut a, 10_000);
+		}
+		finished_group(&mut b, 10_000);
+
+		// Room for the two live edges alone: b's old groups go first, then a's.
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		pool.resize(2 * group + cache::ENTRY_OVERHEAD);
+		assert!(
+			pool.used() <= 2 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the live edges: {}",
+			pool.used()
+		);
+	}
+
+	/// A shrink below what idle tracks cache evicts their stalest groups at once, across
+	/// tracks and with no write behind it, keeping every live edge.
+	#[test]
+	fn a_shrink_evicts_idle_groups_without_a_write() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..8 {
+			finished_group(&mut a, 10_000);
+			finished_group(&mut b, 10_000);
+		}
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		assert!(pool.used() >= 16 * group, "everything cached: {}", pool.used());
+
+		// Room for the two live edges and two more groups: neither track writes again.
+		pool.resize(4 * group);
+		assert!(
+			pool.used() <= 4 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the target: {}",
+			pool.used()
+		);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives");
+			assert!(consumer.peek_group(0).is_none(), "the stalest group went first");
+		}
+
+		// A target below the live edges evicts everything else and keeps them.
+		pool.resize(0);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives a zero target");
+			assert!(
+				(0..7).all(|key| consumer.peek_group(key).is_none()),
+				"nothing else stays"
+			);
+		}
+	}
+
+	/// A shrink evicts the stalest groups first: one written since outlives them.
+	#[test]
+	fn a_shrink_evicts_the_stalest_groups_first() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+		pool.step(Duration::from_secs(1));
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and one more group: the stale two go, the fresh one stays.
+		pool.resize(2 * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		let consumer = producer.consume();
+		assert!(consumer.peek_group(0).is_none(), "the stale group went");
+		assert!(consumer.peek_group(1).is_none(), "the stale group went");
+		assert!(consumer.peek_group(2).is_some(), "the group written since stays");
+		assert!(consumer.peek_group(3).is_some(), "the live edge stays");
+	}
+
+	/// A shrink reaches stale groups queued behind more fresh ones than a write samples: a
+	/// replay fetching the oldest groups leaves them at the front of the eviction order.
+	#[test]
+	fn a_shrink_evicts_stale_groups_behind_fresh_ones() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		let replayed = EVICT_SCAN as u64 + 2;
+		for _ in 0..2 * replayed {
+			finished_group(&mut producer, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		let consumer = producer.consume();
+		for key in 0..replayed {
+			consumer
+				.fetch_group(key, None)
+				.now_or_never()
+				.expect("cached")
+				.expect("fetched");
+		}
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and the replayed groups: everything behind them goes.
+		pool.resize((replayed + 1) * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		for key in 0..replayed {
+			assert!(consumer.peek_group(key).is_some(), "replayed group {key} stays");
+		}
+		for key in replayed..2 * replayed {
+			assert!(consumer.peek_group(key).is_none(), "stale group {key} went");
+		}
+		assert!(consumer.peek_group(2 * replayed).is_some(), "the live edge stays");
+	}
+
 	/// A plain reader inflating a finished compressed track pays the debt its inflated copies
 	/// add, though no writer is left to: the pool returns to its capacity.
 	#[test]
@@ -33588,12 +33858,14 @@ mod test {
 	/// backlog in a single call.
 	#[test]
 	fn payment_capped_per_write() {
-		let (mut producer, pool) = pooled_producer(1 << 40);
+		// Opened in an inert pool, so no shrink reaches the track: only its writes pay.
+		let pool = cache::Pool::unbounded();
+		let mut producer = track_producer_pooled("test", pool.clone());
+		pool.resize(1 << 40);
 		for _ in 0..10 {
 			finished_group(&mut producer, 1_000);
 		}
 
-		// The governor slashes the target; nothing is reclaimed synchronously.
 		pool.resize(100);
 		let before = pool.used();
 
@@ -37283,12 +37555,15 @@ mod test {
 			fill.next_run().is_some_and(|run| run.contains(&9)),
 			"the fill awaits group 9"
 		);
-		// Group 9 lands from elsewhere, held for the fill, and a debt evicts it with no room to
-		// hold it again.
+		// Group 9 lands from elsewhere, held for the fill, and a shrink evicts it at once with
+		// no room to hold it again.
 		write_sized(producer.create_empty(group::Info { start: 9 }).map(Some), 9, 100_000);
 		assert!(producer.state.read().fill_holds.holds(9), "held as it lands");
 		pool.resize(pool.pinned() + 1_000);
-		producer.evict_for_debt(9);
+		assert!(
+			!producer.state.read().lookup.contains_key(&9),
+			"the shrink evicted group 9"
+		);
 		assert!(
 			fill.unfit().iter().eq(std::iter::once(&(9..10))),
 			"group 9 does not fit"
@@ -39481,9 +39756,14 @@ mod test {
 				..Default::default()
 			}])
 		};
+		// Tracks opened in an inert pool, so the shrink below is paid on hand-out: a shrink
+		// evicts at once from a track opened under a capacity, before the hand-out this
+		// exercises.
 		// Plain subscriber under pool debt.
 		{
-			let (producer, pool) = pooled_producer(1 << 20);
+			let pool = cache::Pool::unbounded();
+			let producer = track_producer_pooled("test", pool.clone());
+			pool.resize(1 << 20);
 			producer.received();
 			let mut sub = producer.subscribe(from_zero());
 			// Mark as drop-reporting (as TrackRun does before receiving groups).
@@ -39514,7 +39794,7 @@ mod test {
 		}
 		// Front (resume) subscriber under pool debt.
 		{
-			let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 20));
+			let pool = crate::cache::Pool::unbounded();
 			let broadcast = Arc::new(broadcast::Info {
 				pool: pool.clone(),
 				..Default::default()
@@ -39526,6 +39806,7 @@ mod test {
 			let source = Producer::new(broadcast, "sparse", crate::track::Info::timed());
 			source.received();
 			routes.serve(source.consume());
+			pool.resize(1 << 20);
 
 			let mut sub = match logical.consume().subscribe(from_zero()).poll_ok(&kio::Waiter::noop()) {
 				Poll::Ready(Ok(sub)) => sub,

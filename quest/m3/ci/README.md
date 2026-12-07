@@ -55,8 +55,8 @@ Decisions (maintainer, 2026-10-13):
 - Decided 2026-10-19: the merge queue is trusted like `main`, since a queued
   PR is about to land. Rust cache writers are the jobs on `main` and in its
   queue, and no separate warm rebuilds what landed. Since
-  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on the
-  self-hosted `moq-queue` runner with mbx's local store, so the cache writers are
+  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on a
+  self-hosted runner with mbx's local store, so the cache writers are
   the hosted scheduled jobs on `main`: Nightly and the workflows it calls,
   Instructions, Interop and TS.
 - Self-hosted CI is dropped: hosted runners plus the R2 caches replace the
@@ -73,7 +73,13 @@ Decisions (maintainer, 2026-10-13):
   CI host should run mostly sandboxed through kernel primitives (namespaces,
   cgroups and slices, seccomp), which the container already uses, so a VM is
   not needed for isolation. The `nix/runner` VM module is not the deployment
-  target.
+  target. Superseded 2026-12-06: the queue runs on the generic `public` pool.
+- Decided 2026-12-06 (maintainer), superseding the per-repository queue runner:
+  no per-repository runners. Every job runs on a generic runner class whose
+  org-level group admits allowlisted workflows, so the queue build runs on the
+  `public` pool, which admits this repository's `queue-build.yml` at
+  `refs/heads/main`
+  ([#10813](https://github.com/moq-dev/moq/issues/10813)).
 
 Decided 2026-10-26 (maintainer), from 414 queue merges over 2026-10-23 to
 10-26: the queue's latency is serial waiting (98%), not GitHub's overhead

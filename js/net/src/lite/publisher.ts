@@ -2593,6 +2593,8 @@ export class Publisher {
 						finished = true;
 						return true;
 					}
+					case "group":
+						break;
 				}
 
 				const group = recv.group;
@@ -2861,7 +2863,8 @@ export class Publisher {
 	}
 
 	// Hold `consumer`'s track from its position for the SUBSCRIBE alongside until `hold`
-	// aborts, as a passive observer in place of `consumer`.
+	// aborts, as a passive observer in place of `consumer`. The track holds each datagram for
+	// only 20 ms, so a SUBSCRIBE arriving later skips what expired.
 	#holdDatagrams(consumer: datagram.Consumer, hold: AbortSignal) {
 		const held = hooks.observeDatagramConsumer(consumer);
 		consumer.close();

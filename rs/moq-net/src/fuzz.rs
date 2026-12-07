@@ -170,7 +170,7 @@ pub fn object_group(frames: usize, properties: bool) -> (broadcast::Producer, tr
 /// The moq-timestamp Object ID of a timed group's last frame, which a moq-transport join
 /// reports as its Largest Object.
 pub fn last_timed_id(group: &group::Consumer) -> Option<u64> {
-	group.last_timed_id()
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// A private frame batch for the model's batch read and write benchmarks.
@@ -248,6 +248,21 @@ impl LiveEdges {
 	/// Write a `frame`-byte frame to the written edge and read it.
 	pub fn write(&mut self) {
 		self.0.write()
+	}
+}
+
+/// A front with standbys on, for the standby bench.
+pub struct Standbys(crate::model::StandbyBench);
+
+impl Standbys {
+	/// `tracks` read tracks, each watching one of `alternates` alternate routes.
+	pub fn new(tracks: usize, alternates: usize) -> Self {
+		Self(crate::model::StandbyBench::new(tracks, alternates))
+	}
+
+	/// A reader arriving on one more track and leaving it.
+	pub fn churn(&mut self) {
+		self.0.churn()
 	}
 }
 
@@ -2483,6 +2498,21 @@ impl RequestValidity {
 		let route = route.clone();
 		self.periods.push(period);
 		route
+	}
+}
+
+/// Kani proofs of the fuzz bodies over every input up to a bound (`just rs kani`): what
+/// the fuzzer samples, proved for every input. Each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	/// The `varint` target, for every selector and every byte string up to the longest
+	/// encoding: it never panics, and its round-trip assertions hold.
+	#[kani::proof]
+	#[kani::unwind(11)]
+	fn varint_target() {
+		let bytes: [u8; 1 + crate::coding::varint::MAX_LEN] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= bytes.len());
+		super::varint(&bytes[..len]);
 	}
 }
 

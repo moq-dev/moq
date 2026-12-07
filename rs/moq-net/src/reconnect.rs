@@ -404,8 +404,8 @@ pub struct Reconnect<A, E> {
 	retry: Retry<E>,
 	redirects: Redirects,
 	phase: Phase<E>,
-	/// The failures of the walk under way.
-	walk: Walk<E>,
+	/// The latest failure of the walk under way that a retry may repair.
+	walk: Option<E>,
 	/// Whether any session was established: [`Action::Established`] was reported for it. Until
 	/// then, a failed walk or a closed session ends the policy.
 	established: bool,
@@ -525,22 +525,6 @@ impl<E> Probe<E> {
 	}
 }
 
-struct Walk<E> {
-	/// The latest failure a retry may repair.
-	transient: Option<E>,
-	/// The latest failure of any kind.
-	last: Option<E>,
-}
-
-impl<E> Default for Walk<E> {
-	fn default() -> Self {
-		Self {
-			transient: None,
-			last: None,
-		}
-	}
-}
-
 /// Why a live session stopped being the live one.
 enum Ended {
 	Closed(Error),
@@ -567,7 +551,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			failure: None,
 			redirects: Redirects::default(),
 			phase: Phase::Start,
-			walk: Walk::default(),
+			walk: None,
 			established: false,
 			predecessor: None,
 			queue: VecDeque::new(),
@@ -830,7 +814,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		if let Some(tokens) = &self.tokens {
 			tokens.connected(&session);
 		}
-		self.walk = Walk::default();
+		self.walk = None;
 		self.phase = Phase::Live(Box::new(Live {
 			goaway: Some(session.draining()),
 			session,
@@ -951,6 +935,21 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 	}
 
+	/// Report that the peer refused the dial asked for with `err` before any session, such as
+	/// with HTTP 401, and why as `refusal`. The connection credential that dial carried takes
+	/// `refusal` as its verdict, and the walk settles as for [`Verdict::Settled`].
+	///
+	/// Ignored unless a dial is in flight, as after [`Action::Abandon`].
+	pub fn refused(&mut self, now: Instant, err: E, refusal: Error) {
+		if !matches!(self.phase, Phase::Dialing(_)) {
+			return;
+		}
+		if let Some(tokens) = &self.tokens {
+			tokens.refused(refusal);
+		}
+		self.fail(now, err, Verdict::Settled);
+	}
+
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.
@@ -965,11 +964,15 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		self.phase = Phase::Next { index: 0 };
 	}
 
-	/// The attempt dialing the target at `index`, and the tokens it presents, read without
-	/// touching the live session's tokens.
-	fn attempt(&self, index: usize) -> (Attempt<A>, Option<auth::Dial>) {
+	/// The attempt dialing the target at `index`, and the tokens it presents: the `signed` ones
+	/// a [`Dial`] answered with, or else the held ones, read without touching the live
+	/// session's tokens.
+	fn attempt(&self, index: usize, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<auth::Dial>) {
 		let target = self.targets[index].clone();
-		let presented = self.tokens.as_ref().map(|tokens| tokens.preview(target.url()));
+		let presented = match signed {
+			Some(tokens) => Some(auth::Tokens::preview_signed(target.url(), tokens)),
+			None => self.tokens.as_ref().map(|tokens| tokens.preview(target.url())),
+		};
 		let token = presented.as_ref().and_then(|presented| presented.token.clone());
 		let auth = self.tokens.as_ref().map(auth::Tokens::handle);
 		(Attempt { target, token, auth }, presented)
@@ -998,7 +1001,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			self.set_probe(Probing::Signing { deadline, pending });
 			return None;
 		}
-		let (attempt, presented) = self.attempt(index);
+		let (attempt, presented) = self.attempt(index, None);
 		Some(self.probing(attempt, presented, deadline))
 	}
 
@@ -1020,14 +1023,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		let answer = std::task::ready!(poll_answer(pending, waiter));
 		match answer {
 			Ok(tokens) => {
-				let target = self.targets[index].clone();
-				let presented = auth::Tokens::preview_signed(target.url(), tokens);
-				let attempt = Attempt {
-					token: presented.token.clone(),
-					auth: self.tokens.as_ref().map(auth::Tokens::handle),
-					target,
-				};
-				Poll::Ready(Some(self.probing(attempt, Some(presented), deadline)))
+				let (attempt, presented) = self.attempt(index, Some(tokens));
+				Poll::Ready(Some(self.probing(attempt, presented, deadline)))
 			}
 			Err(err) => {
 				tracing::warn!(%err, "a probe's dial failed; skipping it");
@@ -1089,7 +1086,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			return None;
 		}
 
-		let (dial, presented) = self.attempt(index);
+		let (dial, presented) = self.attempt(index, None);
 		Some(self.dialing(dial, presented, index, deadline))
 	}
 
@@ -1098,14 +1095,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		let Phase::Signing { index, deadline, .. } = std::mem::replace(&mut self.phase, Phase::Start) else {
 			unreachable!("checked by the caller");
 		};
-		let target = self.targets[index].clone();
-		let presented = auth::Tokens::preview_signed(target.url(), tokens);
-		let dial = Attempt {
-			token: presented.token.clone(),
-			auth: self.tokens.as_ref().map(auth::Tokens::handle),
-			target,
-		};
-		self.dialing(dial, Some(presented), index, deadline)
+		let (dial, presented) = self.attempt(index, Some(tokens));
+		self.dialing(dial, presented, index, deadline)
 	}
 
 	/// Hand the caller `dial`, presenting `presented`, as the dial in flight.
@@ -1145,11 +1136,10 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			// the peer's other addresses, and a later transport failure would overwrite the
 			// real reason.
 			Verdict::Settled => return self.walk_failed(now, err, verdict),
-			Verdict::Retry => self.walk.transient = Some(err.clone()),
+			Verdict::Retry => self.walk = Some(err.clone()),
 			Verdict::Unusable => {}
 		}
 		tracing::debug!(peer = %Shown(self.targets[index].url()), %err, "address unreachable");
-		self.walk.last = Some(err);
 
 		if index + 1 < self.targets.len() {
 			self.phase = Phase::Next { index: index + 1 };
@@ -1157,15 +1147,14 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 
 		// One unusable target must not turn another target's transient failure terminal.
-		let walk = std::mem::take(&mut self.walk);
-		match walk.transient {
-			Some(err) => self.walk_failed(now, err, Verdict::Retry),
-			None => self.walk_failed(now, walk.last.expect("a failed walk"), Verdict::Unusable),
+		match self.walk.take() {
+			Some(transient) => self.walk_failed(now, transient, Verdict::Retry),
+			None => self.walk_failed(now, err, Verdict::Unusable),
 		}
 	}
 
 	fn walk_failed(&mut self, now: Instant, err: E, verdict: Verdict) {
-		self.walk = Walk::default();
+		self.walk = None;
 		// Otherwise a walk fails fast until a session was established: a peer that never
 		// accepted one is more likely misconfigured (an unknown host, an untrusted certificate,
 		// no version in common) than restarting, and only the caller can fix that.
@@ -1217,7 +1206,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			self.phase,
 			Phase::Dialing(_) | Phase::Signing { .. } | Phase::Next { .. }
 		) {
-			self.walk = Walk::default();
+			self.walk = None;
 		}
 		match self.phase {
 			Phase::Dialing(_) => {
@@ -1443,23 +1432,13 @@ fn poll_answer<E: Clone + From<Failure>>(
 	pending: &dials::Pending<E>,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Vec<auth::Token>, E>> {
-	let taken = pending.poll(waiter, |answer| match answer.is_some() {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
-	});
-	match taken {
-		Poll::Pending => Poll::Pending,
-		Poll::Ready(Err(_)) => Poll::Ready(Err(Failure::Unanswered.into())),
-		Poll::Ready(Ok(())) => {
-			// Read once: the dial that answered is gone, and the policy drops this right after.
-			let answer = pending.read();
-			Poll::Ready(match answer.as_ref() {
-				Some(dials::Answer::Present(tokens)) => Ok(tokens.clone()),
-				Some(dials::Answer::Fail(err)) => Err(err.clone()),
-				None => Err(Failure::Unanswered.into()),
-			})
-		}
-	}
+	let answer = std::task::ready!(pending.poll(waiter, |answer| match &**answer {
+		Some(dials::Answer::Present(tokens)) => Poll::Ready(Ok(tokens.clone())),
+		Some(dials::Answer::Fail(err)) => Poll::Ready(Err(err.clone())),
+		None => Poll::Pending,
+	}));
+	// Closed unanswered: the dial was dropped.
+	Poll::Ready(answer.unwrap_or_else(|_| Err(Failure::Unanswered.into())))
 }
 
 /// Between half of `delay` and all of it, so a fleet knocked offline together spreads out.

@@ -38,6 +38,10 @@ impl<T> Slots<T> {
 		self.slots.get_mut(&key)
 	}
 
+	pub fn len(&self) -> usize {
+		self.slots.len()
+	}
+
 	pub fn is_empty(&self) -> bool {
 		self.slots.is_empty()
 	}
