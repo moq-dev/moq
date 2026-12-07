@@ -407,7 +407,11 @@ async fn a_finished_rendition_alone_leaves_the_transcript_open() {
 		kio::clock::sleep(Duration::from_millis(10)).await;
 	}
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	assert_eq!(fake.opened.load(Ordering::SeqCst), 1, "no session reopens on the finished rendition");
+	assert_eq!(
+		fake.opened.load(Ordering::SeqCst),
+		1,
+		"no session reopens on the finished rendition"
+	);
 	let next = tokio::time::timeout(Duration::from_secs(5), subscriber.recv_group()).await;
 	assert!(next.is_err(), "the transcript stays open");
 }

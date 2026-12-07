@@ -326,7 +326,11 @@ async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &Fi
 	let heard = ctx.store.heard(time);
 	// A group ending at or before the time still answers it, once a run heard on to the time:
 	// the reader starts at its end.
-	if let Some((key, kept)) = ctx.store.newest(floor..=time).filter(|(_, kept)| kept.end > time || heard) {
+	if let Some((key, kept)) = ctx
+		.store
+		.newest(floor..=time)
+		.filter(|(_, kept)| kept.end > time || heard)
+	{
 		publish(claims, Some(fill), key, &kept)?;
 		return Ok(());
 	}
@@ -361,7 +365,11 @@ async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &Fi
 	)
 	.await?;
 
-	let answer = heard.iter().map(|(key, _)| *key).filter(|key| (floor..=time).contains(key)).max();
+	let answer = heard
+		.iter()
+		.map(|(key, _)| *key)
+		.filter(|key| (floor..=time).contains(key))
+		.max();
 	for (key, kept) in heard {
 		publish(claims, (Some(key) == answer).then_some(fill), key, &kept)?;
 	}
