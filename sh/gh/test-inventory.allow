@@ -39,15 +39,10 @@ ignore rs/moq-video/src/frame.rs::d3d11_resize_matches_cpu /quest/m5/video-hardw
 ignore rs/moq-video/src/frame.rs::wgc_conversion_crops_odd_edges_and_preserves_color /quest/m5/video-hardware.md
 ignore rs/moq-video/src/frame.rs::wgc_conversion_scales_to_the_asked_size /quest/m5/video-hardware.md
 ignore rs/moq-video/src/frame.rs::wgc_conversion_workload /quest/m5/video-hardware.md
-ignore rs/moq-video/src/frame/cuda_test.rs::vulkan_cuda_auto_external_encode /quest/m3/gpu-ci.md
-ignore rs/moq-video/src/frame/cuda_test.rs::vulkan_cuda_convert_resize_encode /quest/m3/gpu-ci.md
-ignore rs/moq-video/src/frame/cuda_test.rs::vulkan_cuda_three_view_workload /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::radv_encodes_a_native_bgra_slot_at_two_sizes /quest/m3/gpu-ci.md
-ignore rs/moq-video/src/frame/vulkan_test.rs::vulkan_cuda_slot_reuse_and_teardown /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::vulkan_gpu_device /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/export/dx12.rs::exports_an_nv12_texture /quest/m5/video-hardware.md
 ignore rs/moq-video/src/render/export/dx12.rs::media_foundation_encodes_the_export_in_place /quest/m5/video-hardware.md
-ignore rs/moq-video/src/render/export/vulkan.rs::nvenc_encodes_the_export_in_place /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/export/vulkan.rs::radv_exporter_prefers_vulkan_to_vaapi /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/export/vulkan.rs::vulkan_export_round_trips /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/renderer.rs::decoded_frames_reach_the_gpu_without_a_download /quest/m3/vaapi-render-tests.md

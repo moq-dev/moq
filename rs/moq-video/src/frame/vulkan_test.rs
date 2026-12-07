@@ -3,116 +3,116 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::AtomicPtr;
 
 use ash::vk;
-#[cfg(feature = "nvidia")]
-use cudarc::driver::sys;
 
 use super::*;
 
-/// Real hardware only: a native Vulkan producer clears one exportable image to
-/// distinct identities, CUDA imports it once, and the same producer slot makes
-/// sixteen synchronized round trips. The one CUDA-to-host copy per iteration is
-/// test instrumentation; the production API exposes no CPU pixel path.
 #[cfg(feature = "nvidia")]
-#[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external-memory support"]
-async fn vulkan_cuda_slot_reuse_and_teardown() {
-	let producer = Producer::new(Size::new(64, 32)).expect("NVIDIA Vulkan device required by opted-in test");
+mod nvidia {
+	use super::*;
+	use cudarc::driver::sys;
 
-	let importer = super::super::cuda_vulkan::Importer::new(0).expect("CUDA importer");
-	let image = producer.contract();
-	let (released, release) = tokio::sync::oneshot::channel();
-	let owner = Owner(Some(released));
-	// SAFETY: the slot owns the exact producer whose handles it exports.
-	let mut slot =
-		unsafe { Slot::new(producer.export(), image, (producer, owner)) }.expect("import Vulkan image into CUDA");
+	/// Real hardware only: a native Vulkan producer clears one exportable image to
+	/// distinct identities, CUDA imports it once, and the same producer slot makes
+	/// sixteen synchronized round trips. The one CUDA-to-host copy per iteration is
+	/// test instrumentation; the production API exposes no CPU pixel path.
+	#[tokio::test]
+	#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external-memory support; run just rs nvidia"]
+	async fn vulkan_cuda_slot_reuse_and_teardown() {
+		let producer = Producer::new(Size::new(64, 32)).expect("NVIDIA Vulkan device required by opted-in test");
 
-	for identity in 1u8..=16 {
-		let ready = u64::from(identity) * 2 - 1;
-		let complete = ready + 1;
-		slot.owner_mut()
-			.0
-			.clear(identity, (ready > 1).then_some(ready - 1), ready);
-		eprintln!("vulkan clear identity={identity} ready={ready}");
+		let importer = crate::frame::cuda_vulkan::Importer::new(0).expect("CUDA importer");
+		let image = producer.contract();
+		let (released, release) = tokio::sync::oneshot::channel();
+		let owner = Owner(Some(released));
+		// SAFETY: the slot owns the exact producer whose handles it exports.
+		let mut slot =
+			unsafe { Slot::new(producer.export(), image, (producer, owner)) }.expect("import Vulkan image into CUDA");
 
+		for identity in 1u8..=16 {
+			let ready = u64::from(identity) * 2 - 1;
+			let complete = ready + 1;
+			slot.owner_mut()
+				.0
+				.clear(identity, (ready > 1).then_some(ready - 1), ready);
+			eprintln!("vulkan clear identity={identity} ready={ready}");
+
+			// SAFETY: clear submitted the release and timeline signal.
+			let (frame, mut completion) = unsafe { slot.publish(Timeline::new(ready, complete).unwrap()) }.unwrap();
+			let held = frame.clone();
+			let imported = importer.import(&frame).expect("CUDA image import");
+			let pixels = readback(&imported);
+			drop(imported);
+			eprintln!("cuda validation readback identity={identity} bytes={}", pixels.len());
+			assert_eq!(&pixels[..4], &[identity, 255 - identity, identity / 2, 255]);
+
+			drop(frame);
+			assert!(
+				completion.try_wait().unwrap().is_none(),
+				"a held reader returned the producer slot"
+			);
+			drop(held);
+			slot = completion.wait().await.expect("completion worker stopped");
+			eprintln!("cuda complete={complete}; producer slot returned");
+		}
+
+		// Cancellation drops the receiver, but the completion worker still makes
+		// progress and release the producer-owned slot after GPU completion.
+		let ready = 33;
+		slot.owner_mut().0.clear(33, Some(32), ready);
 		// SAFETY: clear submitted the release and timeline signal.
-		let (frame, mut completion) = unsafe { slot.publish(Timeline::new(ready, complete).unwrap()) }.unwrap();
-		let held = frame.clone();
-		let imported = importer.import(&frame).expect("CUDA image import");
-		let pixels = readback(&imported);
-		drop(imported);
-		eprintln!("cuda validation readback identity={identity} bytes={}", pixels.len());
-		assert_eq!(&pixels[..4], &[identity, 255 - identity, identity / 2, 255]);
-
+		let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, 34).unwrap()) }.unwrap();
+		drop(completion);
+		drop(importer.import(&frame).expect("CUDA image import"));
 		drop(frame);
-		assert!(
-			completion.try_wait().unwrap().is_none(),
-			"a held reader returned the producer slot"
-		);
-		drop(held);
-		slot = completion.wait().await.expect("completion worker stopped");
-		eprintln!("cuda complete={complete}; producer slot returned");
+		drop(importer);
+		release.await.expect("owner release sender dropped");
+		eprintln!("cancelled consumer drained; imported resources and producer owner released");
 	}
 
-	// Cancellation drops the receiver, but the completion worker still makes
-	// progress and release the producer-owned slot after GPU completion.
-	let ready = 33;
-	slot.owner_mut().0.clear(33, Some(32), ready);
-	// SAFETY: clear submitted the release and timeline signal.
-	let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, 34).unwrap()) }.unwrap();
-	drop(completion);
-	drop(importer.import(&frame).expect("CUDA image import"));
-	drop(frame);
-	drop(importer);
-	release.await.expect("owner release sender dropped");
-	eprintln!("cancelled consumer drained; imported resources and producer owner released");
-}
+	#[derive(Debug)]
+	struct Owner(Option<tokio::sync::oneshot::Sender<()>>);
 
-#[cfg(feature = "nvidia")]
-#[derive(Debug)]
-struct Owner(Option<tokio::sync::oneshot::Sender<()>>);
-
-#[cfg(feature = "nvidia")]
-impl Drop for Owner {
-	fn drop(&mut self) {
-		if let Some(released) = self.0.take() {
-			let _ = released.send(());
+	impl Drop for Owner {
+		fn drop(&mut self) {
+			if let Some(released) = self.0.take() {
+				let _ = released.send(());
+			}
 		}
 	}
-}
 
-#[cfg(feature = "nvidia")]
-fn readback(frame: &super::super::cuda_vulkan::Frame) -> Vec<u8> {
-	let width = frame.width() as usize;
-	let height = frame.height() as usize;
-	let mut pixels = vec![0u8; width * height * 4];
-	let copy = sys::CUDA_MEMCPY2D {
-		srcXInBytes: 0,
-		srcY: 0,
-		srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_ARRAY,
-		srcHost: std::ptr::null(),
-		srcDevice: 0,
-		srcArray: frame.cuda_array(),
-		srcPitch: 0,
-		dstXInBytes: 0,
-		dstY: 0,
-		dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_HOST,
-		dstHost: pixels.as_mut_ptr().cast(),
-		dstDevice: 0,
-		dstArray: std::ptr::null_mut(),
-		dstPitch: width * 4,
-		WidthInBytes: width * 4,
-		Height: height,
-	};
-	// SAFETY: the frame owns a live CUDA array and `pixels` remains allocated
-	// until the stream synchronization below completes the asynchronous copy.
-	unsafe { sys::cuMemcpy2DAsync_v2(&copy, frame.cuda_stream().cu_stream()) }
-		.result()
-		.expect("CUDA image readback");
-	frame
-		.cuda_stream()
-		.synchronize()
-		.expect("CUDA validation synchronization");
-	pixels
+	fn readback(frame: &crate::frame::cuda_vulkan::Frame) -> Vec<u8> {
+		let width = frame.width() as usize;
+		let height = frame.height() as usize;
+		let mut pixels = vec![0u8; width * height * 4];
+		let copy = sys::CUDA_MEMCPY2D {
+			srcXInBytes: 0,
+			srcY: 0,
+			srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_ARRAY,
+			srcHost: std::ptr::null(),
+			srcDevice: 0,
+			srcArray: frame.cuda_array(),
+			srcPitch: 0,
+			dstXInBytes: 0,
+			dstY: 0,
+			dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_HOST,
+			dstHost: pixels.as_mut_ptr().cast(),
+			dstDevice: 0,
+			dstArray: std::ptr::null_mut(),
+			dstPitch: width * 4,
+			WidthInBytes: width * 4,
+			Height: height,
+		};
+		// SAFETY: the frame owns a live CUDA array and `pixels` remains allocated
+		// until the stream synchronization below completes the asynchronous copy.
+		unsafe { sys::cuMemcpy2DAsync_v2(&copy, frame.cuda_stream().cu_stream()) }
+			.result()
+			.expect("CUDA image readback");
+		frame
+			.cuda_stream()
+			.synchronize()
+			.expect("CUDA validation synchronization");
+		pixels
+	}
 }
 
 /// A native Vulkan producer of one exportable image, shared with the CUDA
@@ -144,8 +144,8 @@ pub(crate) struct Producer {
 
 impl Producer {
 	#[cfg(feature = "nvidia")]
-	pub(crate) fn new(size: Size) -> Option<Self> {
-		Self::on(size, 0x10de, Format::Rgba8).ok()
+	pub(crate) fn new(size: Size) -> anyhow::Result<Self> {
+		Self::on(size, 0x10de, Format::Rgba8)
 	}
 
 	pub(crate) fn on(size: Size, vendor: u32, format: Format) -> anyhow::Result<Self> {

@@ -101,7 +101,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 	crate::encode::Encoder::new(&config).expect("open NVENC")
 }
 
-/// Real hardware only, and loud about it: the opt-in `just rs gpu`
+/// Real hardware only, and loud about it: the opt-in `just rs nvidia`
 /// recipe runs this, and a machine without the GPU path fails rather than
 /// reporting a pass it did not earn.
 ///
@@ -111,7 +111,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 /// stage against a CPU reference; they are instrumentation, the production API
 /// exposes no CPU pixel path.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_convert_resize_encode() {
 	// Both renditions clear NVENC's minimum encode width, which an RTX 3070 Ti
 	// reports as 145: 160x96 opens a session, 144x128 is refused with "Frame
@@ -381,7 +381,7 @@ impl Stage {
 /// only host traffic is each rendition's compressed bitstream; run the binary
 /// under `nsys profile --trace=cuda` to see that no `cuMemcpy` happens at all.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_three_view_workload() {
 	const VIEWS: usize = 3;
 	const WARMUP: u64 = 10;
@@ -554,7 +554,7 @@ fn auto_external_captures_are_distinguishable() {
 /// the CPU conversion and resize of what the producer uploaded, so stale,
 /// black, or channel-swapped output fails.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_auto_external_encode() {
 	let size = Size::new(320, 192);
 	let color = Color::BT709;

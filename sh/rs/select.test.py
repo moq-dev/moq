@@ -147,6 +147,26 @@ class SelectTest(unittest.TestCase):
                     calls = self.selected(path, action=action)
                     self.assertTrue(any(call.startswith(f"rs {action} --workspace ") for call in calls), calls)
 
+    def test_nvidia_scope_follows_the_test_crates_and_their_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "changed"
+            for path, affected in (
+                ("Cargo.lock", "true"),
+                ("flake.lock", "true"),
+                ("sh/rs/nvidia.sh", "true"),
+                ("rs/moq-video/src/frame.rs", "true"),
+                ("rs/moq-transcode/src/lib.rs", "true"),
+                ("rs/moq-mux/src/lib.rs", "true"),
+                ("rs/moq-cli/src/main.rs", "false"),
+                ("doc/setup/dev.md", "false"),
+            ):
+                with self.subTest(path=path):
+                    changed.write_text(path + "\n")
+                    output = subprocess.check_output(
+                        ["bash", "sh/rs/select.sh", "nvidia", str(changed)], cwd=ROOT, text=True
+                    )
+                    self.assertEqual(output.strip(), affected)
+
     def test_hakari_configuration_selects_workspace(self):
         # It shapes the workspace-hack every crate depends on, and the lint checks it.
         calls = self.selected(".config/hakari.toml")

@@ -1,7 +1,7 @@
 name: Queue (pull request)
 
 # Reports the context the `main` and `release` rulesets require, `Merge queue /
-# CI`, on each pull request to either as skipped: GitHub admits a PR to the merge queue only once its
+# CI`, and main's `NVIDIA gate / Tests`, as skipped: GitHub admits a PR to the merge queue only once its
 # required checks pass on the PR itself, a skipped job satisfies them, and
 # queue.yml builds the merge group. Its own file, apart from queue.yml, keeps a
 # skipped job out of the merge group, where it would pass the group before its
@@ -42,10 +42,11 @@ jobs:
     permissions:
       checks: write
       pull-requests: read
-    steps:
+    env:
+      CONTEXT: Merge queue / CI
+    steps: &report-skipped
       - name: Report the skipped context
         env:
-          CONTEXT: Merge queue / CI
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.sha }}
@@ -59,3 +60,15 @@ jobs:
           [[ -n "$prs" ]] || { echo "::error::$SHA is not the head of an open pull request into main or release" >&2; exit 1; }
           gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
             -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+
+  nvidia:
+    name: NVIDIA gate / Tests
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: write
+      pull-requests: read
+    env:
+      CONTEXT: NVIDIA gate / Tests
+    steps: *report-skipped

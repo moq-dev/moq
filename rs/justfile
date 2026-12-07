@@ -447,6 +447,20 @@ lint-targets *args:
 gpu:
     sh/rs/gpu.sh
 
+# Exercise NVDEC, NVENC, and Vulkan/CUDA with the Linux host's NVIDIA driver.
+nvidia:
+    sh/rs/nvidia.sh
+
+# Report whether a merge group changes inputs to the NVIDIA tests.
+[positional-arguments]
+nvidia-affected base:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    changed=$(mktemp)
+    trap 'rm -f "$changed"' EXIT
+    git diff --name-only --no-renames "$1" HEAD > "$changed"
+    sh/rs/select.sh nvidia "$changed"
+
 # The media tasks run against a recorder rather than a device (see
 # `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
 # binary's own tests: the integration tests spawn verbs `play` leaves alone,

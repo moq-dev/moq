@@ -3,13 +3,13 @@
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, and `cross` lints for both from any host.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by.
 set -euo pipefail
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -169,6 +169,15 @@ names=$(id_names <<<"$packages")
 wants() {
     [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
 }
+
+if [[ "$action" == nvidia ]]; then
+    if wants '(moq-video|moq-transcode)' || grep -qxE '(flake\.(lock|nix)|nix/.*|sh/rs/nvidia\.sh|\.github/workflows/queue(-nvidia|-build)?\.yml)' "$list"; then
+        echo true
+    else
+        echo false
+    fi
+    exit 0
+fi
 
 # True when the diff directly seeded a crate whose whole name matches the
 # pattern (or selected ALL).
