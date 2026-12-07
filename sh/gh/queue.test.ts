@@ -41,10 +41,7 @@ assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build ge
 const nvidia = await workflow("queue-nvidia");
 assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
 assert.equal(queue.jobs.nvidia.needs, "build");
-assert.equal(
-	queue.jobs.nvidia.if,
-	"github.event.merge_group.base_ref == 'refs/heads/main'",
-);
+assert.equal(queue.jobs.nvidia.if, "github.event.merge_group.base_ref == 'refs/heads/main'");
 assert.equal(
 	queue.jobs.nvidia.with.affected,
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
@@ -86,8 +83,12 @@ assert.equal(reportJob.name, context);
 assert.equal(reportJob.if, "github.event_name == 'workflow_dispatch'", "it must skip on a pull request");
 assert.deepEqual(reportJob.permissions, { checks: "write", "pull-requests": "read" });
 assert.equal(reportJob.steps.length, 1, "the report checks nothing out and runs no code from a PR");
-assert.equal(reportJob.env.CONTEXT, context);
-assert.deepEqual(queuePr.jobs.nvidia, { ...reportJob, name: nvidiaContext, env: { CONTEXT: nvidiaContext } });
+assert.equal(reportJob.steps[0].env.CONTEXT, context);
+assert.equal(reportJob.steps[0].env.NVIDIA_CONTEXT, nvidiaContext);
+assert.equal(queuePr.jobs.nvidia.name, nvidiaContext);
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(queuePr.jobs.nvidia.if, "${{ false }}");
+assert.equal(queuePr.jobs.nvidia.permissions, undefined);
 // A dispatch posts its context only on an open main or release PR's head, never on a merge group's commit.
 const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
 try {
@@ -118,13 +119,14 @@ try {
 				REPO: "o/r",
 				SHA: sha,
 				CONTEXT: context,
+				NVIDIA_CONTEXT: nvidiaContext,
 			},
 		});
 		assert.equal(run.exitCode === 0, posts, `at ${sha} exit`);
 		const posted = readFileSync(args, "utf8").split("\n");
-		assert.equal(posted.includes("repos/o/r/check-runs"), posts, `at ${sha} posts`);
+		assert.equal(posted.filter((arg) => arg === "repos/o/r/check-runs").length, posts ? 2 : 0, `at ${sha} posts`);
 		if (posts) {
-			for (const arg of [`name=${context}`, `head_sha=${sha}`, "conclusion=skipped"])
+			for (const arg of [`name=${context}`, `name=${nvidiaContext}`, `head_sha=${sha}`, "conclusion=skipped"])
 				assert.ok(posted.includes(arg), `posts ${arg}`);
 		}
 	}

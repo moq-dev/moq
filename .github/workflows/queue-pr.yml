@@ -42,11 +42,11 @@ jobs:
     permissions:
       checks: write
       pull-requests: read
-    env:
-      CONTEXT: Merge queue / CI
-    steps: &report-skipped
+    steps:
       - name: Report the skipped context
         env:
+          CONTEXT: Merge queue / CI
+          NVIDIA_CONTEXT: NVIDIA gate / Tests
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.sha }}
@@ -58,17 +58,14 @@ jobs:
             gh api --paginate "repos/$REPO/pulls?state=open&base=$base&per_page=100" --jq '.[] | select(.head.sha == env.SHA) | .number'
           done)
           [[ -n "$prs" ]] || { echo "::error::$SHA is not the head of an open pull request into main or release" >&2; exit 1; }
-          gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
-            -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          for context in "$CONTEXT" "$NVIDIA_CONTEXT"; do
+            gh api "repos/$REPO/check-runs" -f name="$context" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
+              -f "output[title]=$context" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
+          done
 
   nvidia:
     name: NVIDIA gate / Tests
-    if: github.event_name == 'workflow_dispatch'
+    if: ${{ false }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      checks: write
-      pull-requests: read
-    env:
-      CONTEXT: NVIDIA gate / Tests
-    steps: *report-skipped
+    steps:
+      - run: "true"
