@@ -48,8 +48,9 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s current run, found through the broadcast's track
-	/// listing; see [`Self::totals`]. Fails with the listing's error, or with
-	/// [`NotFound`](moq_net::StreamError::NotFound) when the listing has no such bucket.
+	/// listing; see [`Self::totals`]. Fails with the listing's error,
+	/// [`NotFound`](moq_net::StreamError::NotFound) when the listing has no such bucket, or
+	/// [`Unroutable`](moq_net::StreamError::Unroutable) when the broadcast ended before it synced.
 	#[cfg(feature = "async")]
 	pub async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
 		let name = crate::listed_bucket_track(&self.broadcast, &bucket.into()).await?;

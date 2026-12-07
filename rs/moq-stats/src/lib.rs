@@ -258,8 +258,9 @@ pub fn parse_bucket_track(name: &str) -> Option<(Path, Epoch)> {
 
 /// The name of `bucket`'s run that `broadcast` lists now.
 ///
-/// Fails with the listing's own error, or with
-/// [`NotFound`](moq_net::StreamError::NotFound) once the listing synced without the bucket.
+/// Fails with the listing's own error, with [`NotFound`](moq_net::StreamError::NotFound) once the
+/// listing synced without the bucket, or with [`Unroutable`](moq_net::StreamError::Unroutable) when
+/// the broadcast ended before it synced.
 #[cfg(feature = "async")]
 pub(crate) async fn listed_bucket_track(
 	broadcast: &moq_net::broadcast::Consumer,
@@ -289,11 +290,12 @@ pub(crate) async fn listed_bucket_track(
 			} if listed.as_deref() == Some(&*name) => {
 				listed = None;
 			}
-			TracksEvent::Synced => break,
+			TracksEvent::Synced => return listed.ok_or(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 			_ => {}
 		}
 	}
-	listed.ok_or(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+	// The broadcast ended before the listing synced, so only another route can say.
+	Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 }
 
 /// `<key>/<kind>`, or `<kind>` for the empty key.
