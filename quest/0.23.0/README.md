@@ -16,10 +16,12 @@ start breaking PRs while `just api-diff --deny` refuses them. The maintainer
 opens this milestone in the PR that sets `version.json` `phase = "api"` by
 removing `## Parked` below.
 
-API-only breaks may ship in an optional mid-cycle `0.23.0` cut (which then
-advances the subsequent wire cut to `0.24.0`) or together with `0.23.0-wire`
-at the cycle cut. Retire this milestone with `quest rm` once empty after its
-cut ships.
+API-only breaks may ship in an optional mid-cycle `0.23.0` cut or together with
+`0.23.0-wire` at the cycle cut; see
+[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+(and `/quest/0.24.0/cycle-cut.md` once created) for the exact version rollover
+and wire-milestone rename rules. Retire this milestone with `quest rm` once
+empty after its cut ships.
 
 ## Parked
 

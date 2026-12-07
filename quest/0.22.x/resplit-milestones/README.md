@@ -107,14 +107,18 @@ Classify each quest by **release compatibility** first (per
      `/quest/0.23.0-wire/README.md`.
    - Replace `quest/parked/README.md`'s temporary `## Parked` section with
      `## Required` pointing to `/quest/0.24.0/cycle-cut.md`.
-3. Run `git grep 'quest/m[0-5]/' -- ':!quest'` and update every live non-quest
-   path reference (including `sh/gh/test-inventory.allow`,
-   `test/mesh-replay/script.toml`, `test/quic-interop/cases.toml`,
-   `.claude/skills/`, `flake.nix`, `bench/README.md`, `infra/README.md`,
-   `BREAKING.md`, `.github/`, `sh/`, and source `#[ignore]` / comment paths in
-   `rs/` and `js/`), leaving only historical commit-pinned blob URLs, changelogs,
-   and unit-test fixtures (`sh/changed.test.py`, `sh/dispatch-query.test.py`,
-   `sh/gh/test-inventory.test.py`).
+3. Run `git grep 'quest/m[0-5]/'` across the whole repository and update:
+   - every live non-quest path reference (including `sh/gh/test-inventory.allow`,
+     `test/mesh-replay/script.toml`, `test/quic-interop/cases.toml`,
+     `.claude/skills/`, `flake.nix`, `bench/README.md`, `infra/README.md`,
+     `BREAKING.md`, `.github/`, `sh/`, and source `#[ignore]` / comment paths
+     in `rs/` and `js/`), and
+   - any remaining active prose inside `quest/` that still tells implementers to
+     file release blockers into or gate on retired `m0`/`quest/m0/` instead of
+     `0-urgent`,
+   leaving only historical commit-pinned blob URLs, dated historical decision
+   entries, changelogs, and unit-test fixtures (`sh/changed.test.py`,
+   `sh/dispatch-query.test.py`, `sh/gh/test-inventory.test.py`).
 4. Retire empty legacy milestones `m1`, `m3`, `m4`, and `m5` with `quest rm`
    (once no open PR claims remain on them; `m0` and `m2` are already retired),
    and remove the legacy drain note from [quest/README.md](/quest/README.md).

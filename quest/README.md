@@ -16,16 +16,18 @@ order, digits before letters), so finished version directories retire with
   (broken release checks, regressions and flakes found in release-check suites
   by a release check or Nightly batch, [kuic landing-count](/quest/m3/kuic-perf/landing.md)
   regressions, and fixes that cannot wait for their milestone, breaking or not).
-  `quest land` already targets the first milestone in `comparePaths` order
-  ([kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)), so
-  bot-filed `flaky/` quests land here automatically; maintainers file red
-  release-gating suite blockers here manually until `kixel-ai/quest`'s
-  `red-suites` filer ships. Before queueing any cut, backport, or `release-plz`
-  patch into `release`, confirm that `main`'s `quest/0-urgent/` holds no quest
-  (see [Releases](/RELEASE.md#releases)). Porting a fix onto `release`
-  is release work, not a blocker: the fix lands on `main` and deletes its
-  `0-urgent` quest, and the port quest goes in the active patch milestone
-  (`0.22.x`), so it never blocks the backport it describes.
+  `quest land` currently files merge-queue `flaky/` disables into the first
+  milestone in `comparePaths` order (`0-urgent`, via
+  [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)); move
+  non-release-blocking `flaky/` quests out into `test-flakes-N` in the active
+  patch milestone's `-later` wave. Maintainers file red release-gating suite
+  blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
+  Before queueing any cut, backport, or `release-plz` patch into `release`,
+  confirm that `main`'s `quest/0-urgent/` holds no quest (see
+  [Releases](/RELEASE.md#releases)). Porting a fix onto `release` is release
+  work, not a blocker: the fix lands on `main` and deletes its `0-urgent`
+  quest, and the port quest goes in the active patch milestone, so it never
+  blocks the backport it describes.
 - [0.22.x](/quest/0.22.x/README.md) (Wave 1 patch-safe): high-priority additive
   features and bug fixes with no public API break and no wire change,
   prioritizing what `moq.pro` (`m1`-`m2`) and `kixel.ai` (`m1`) wait on now,
@@ -66,10 +68,25 @@ from the post-publication `0.22.0` cut PR
 legacy re-split). Place every new quest directly in the versioned milestones
 above. Every quest is clamped by both release compatibility (per
 [Releases](/RELEASE.md#releases)) and `Required` prerequisites (no quest may
-require a quest in a later milestone). After each breaking cut publishes minor
-`<v>`, move the recurring on-demand cut into `<v>.x/release/cut.md`, create
-successor version milestones derived from `<v>` as needed, and retire finished
-version directories with `quest rm`.
+require a quest in a later milestone). See
+[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+(and `/quest/0.24.0/cycle-cut.md` once created) for the canonical optional API
+cut and ending cycle-cut rollover rules.
+
+Test flakes are planned without asking (decided 2026-11-05, maintainer), and
+where one goes depends on what found it. A flake a release check or a Nightly
+batch finds in a suite the release checks run (Gate, a `Tests` lane, or
+another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
+in `0-urgent`, moving its quest there if the open epic already holds it.
+Every other flake, such as one `main`'s merge queue, a local run, or a
+signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
+the active patch milestone's `-later` wave (currently `0.22.x-later`), or of a
+fresh one carrying the last epic's rules from git history when none is open
+(the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
+except that an Interop flake goes to
+[interop green](/quest/m3/interop-green/README.md). Skills that plan follow-ups
+plan a reported flake without asking whether or where; the planning PR's review
+is the check.
 
 Historical notes below predate the 2026-12-06 switch to version-named
 milestones and stay for context:
@@ -238,16 +255,3 @@ The [release execution](/quest/m3/release/README.md) starts once m2 is done.
 It publishes artifacts before downstream adoption and rollout can complete.
 Critical fixes continue to reach the existing release through backports.
 
-Test flakes are planned without asking (decided 2026-11-05, maintainer), and
-where one goes depends on what found it. A flake a release check or a Nightly
-batch finds in a suite the release checks run (Gate, a `Tests` lane, or
-another member [release checks](/quest/m3/ci/release-checks.md) lists) is filed
-in `0-urgent`, moving its quest there if the open epic already holds it.
-Every other flake, such as one `main`'s merge queue, a local run, or a
-signal-only suite finds, becomes a child of the open `test-flakes-N` epic in
-`0.22.x-later`, or of a fresh one carrying the last epic's rules from git
-history when none is open (the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
-except that an Interop flake goes to
-[interop green](/quest/m3/interop-green/README.md), as above. Skills that plan
-follow-ups plan a reported flake without asking whether or where; the planning
-PR's review is the check.

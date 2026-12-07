@@ -1,9 +1,9 @@
-# [L] Re-split legacy m3 top-level quests (a-g)
+# [L] Re-split legacy m3 top-level quests (0-9 and a-g)
 
 ## Goal
 
-Every unclaimed top-level quest `quest/m3/[a-g]*.md` (excluding `audit-*.md` and
-`README.md`) whose `Required` prerequisites allow moving is classified by
+Every unclaimed top-level quest `quest/m3/[0-9a-g]*.md` (excluding `audit-*.md`
+and `README.md`) whose `Required` prerequisites allow moving is classified by
 release compatibility and downstream importance and moved into `0-urgent`,
 `0.22.x`, `0.22.x-later`, `0.23.0`, `0.23.0-wire`, `0.24.0`, or `parked`.
 
@@ -13,9 +13,11 @@ Follow the shared rubric, downstream consumer map, and mechanical rules in
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md).
 
 Scope:
-- Top-level files matching `quest/m3/[a-g]*.md`, **excluding** `quest/m3/audit-*.md`
-  (owned by [release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)).
-  Touch no subdirectories and no files outside `[a-g]*.md`.
+- Top-level files matching `quest/m3/[0-9a-g]*.md` (including digit-prefixed
+  files such as `3115-moqsink-the-publication-has-no-generation-so-a-flush.md`),
+  **excluding** `quest/m3/audit-*.md` (owned by
+  [release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)).
+  Touch no subdirectories and no files outside `[0-9a-g]*.md`.
 
 Notes:
 - Watch for breaking API quests (`error-matches.md`, `ffi-exporter.md`,
