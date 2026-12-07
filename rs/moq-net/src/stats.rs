@@ -80,8 +80,9 @@
 //!   late each complete frame arrived against the track's best pace over the last
 //!   [`DRIFT_WINDOW`]; `timestamp_regressions` counts frames below the newest
 //!   timestamp of the group before theirs; `stalls` counts gaps longer than [`STALL`]
-//!   between complete frames of one publisher's broadcast, on any of its tracks. Groups a
-//!   fill answers and untimed tracks are left out.
+//!   between complete frames of one publisher's broadcast, on any of its tracks. History
+//!   (a fill's groups, or those the upstream publisher already held when it answered) and
+//!   untimed tracks are left out.
 //! * `requests` ([`Presence`]): cumulative request/response admissions under the
 //!   label and tier at admission. [`Handle::request`] meters their traffic
 //!   without starting or ending a connected session.
@@ -209,7 +210,7 @@ use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
 use timeliness::{Arrivals, HistogramCounters};
 pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
-pub(crate) use timeliness::{Ingesting, Timing};
+pub(crate) use timeliness::{Ingest, Timing};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
 ///
@@ -642,9 +643,10 @@ pub struct Traffic {
 	pub timestamp_regressions: u64,
 	/// Ingress only: gaps longer than [`STALL`] between two complete frames of one
 	/// publisher's broadcast, on any of its live timed tracks: a publisher that stopped
-	/// sending. Only while one of its tracks ingests throughout: a gap while none does, as
-	/// on a relay between viewers, is none. A sparse track is covered by the others it
-	/// ingests beside; one ingesting alone, a lone viewer's captions say, counts each gap.
+	/// sending. A gap spanning any of its tracks' upstream feeds stopping, as when a viewer
+	/// pauses a track or a relay's viewers leave, is none. A sparse track is covered by the
+	/// others it ingests beside; one ingesting alone, a lone viewer's captions say, counts
+	/// each gap.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub stalls: u64,
 }
@@ -2183,7 +2185,10 @@ impl Meter {
 		if timestamp.scale().is_none() {
 			return;
 		}
-		let (Some(counters), Some(timeliness)) = (self.counters(), timing.lock()) else {
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		let Some(timeliness) = timing.lock() else {
 			return;
 		};
 		if timeliness.regressed(group, timestamp.value()) {
@@ -2212,13 +2217,14 @@ impl Meter {
 		let Ok(media) = timestamp.as_micros() else {
 			return;
 		};
-		let (Some(counters), Some(mut timeliness)) = (self.counters(), timing.lock()) else {
+		let Some(counters) = self.counters() else {
 			return;
 		};
-		let drift = timeliness.completed(media, now);
-		drop(timeliness);
+		let Some((drift, stalled)) = timing.completed(media, now) else {
+			return;
+		};
 		counters.drift.record(drift, bytes);
-		if timing.broadcast().is_some_and(|broadcast| broadcast.arrived(now)) {
+		if stalled {
 			counters.stalls.fetch_add(1, Ordering::Relaxed);
 		}
 	}
@@ -2558,13 +2564,13 @@ impl Scope {
 		self.session.inner.is_some() && self.tagged.is_some()
 	}
 
-	/// A fresh timeline for one of this broadcast's ingress tracks, empty unless the scope
-	/// is a tagged ingress one.
-	pub(crate) fn timing(&self) -> Timing {
+	/// A fresh timeline for one of this broadcast's ingress tracks, held until the track
+	/// stops ingesting; empty unless the scope is a tagged ingress one.
+	pub(crate) fn ingest(&self) -> Ingest {
 		self.tagged
 			.as_ref()
 			.and_then(|tagged| tagged.arrivals.clone())
-			.map(Timing::new)
+			.map(|arrivals| Ingest::new(Timing::new(arrivals)))
 			.unwrap_or_default()
 	}
 

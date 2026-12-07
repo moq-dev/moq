@@ -49,6 +49,7 @@ mod history_join;
 mod identity;
 mod idle_cancel_refetch;
 mod idle_session;
+mod ingress_timeliness;
 mod ietf_keys;
 mod implementation;
 mod late_lower_group;

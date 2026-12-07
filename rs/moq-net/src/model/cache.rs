@@ -1369,7 +1369,6 @@ impl Track {
 	}
 
 	/// The source's greatest reported frame position, independent of cached writes.
-	#[cfg(feature = "async")]
 	pub(super) fn reported_largest(&self) -> Option<Position> {
 		self.largest.read().reported
 	}

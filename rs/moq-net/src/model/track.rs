@@ -800,10 +800,8 @@ pub(crate) struct TrackState {
 	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
 	ingress: stats::Scope,
 	// The track's timeline at ingest, which the live groups metered against `ingress`
-	// sample. Empty until an ingress scope is attached.
-	timing: stats::Timing,
-	// Counts the track among its broadcast's ingesting ones while `ingress` is attached.
-	ingesting: stats::Ingesting,
+	// sample, held while `ingress` is attached. Empty until then.
+	ingest: stats::Ingest,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -4063,15 +4061,21 @@ impl TrackState {
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
-		self.timing = stats::Timing::default();
-		self.ingesting = stats::Ingesting::default();
+		self.ingest = stats::Ingest::default();
 	}
 
 	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
 	fn attach_ingress(&mut self, scope: stats::Scope) {
-		self.timing = scope.timing();
-		self.ingesting = self.timing.ingesting();
+		self.ingest = scope.ingest();
 		self.ingress = scope;
+	}
+
+	/// Whether group `key` arriving now is the publisher's live feed: newer than every group
+	/// the upstream publisher reported holding when it answered, which arrive as history.
+	fn feeds_live(&self, key: u64) -> bool {
+		let reported = self.cache.reported_largest().map(|largest| largest.group);
+		let object = self.object_edge.map(|((group, _), _)| group);
+		reported.max(object).is_none_or(|edge| key > edge)
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -4338,8 +4342,9 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
-	/// rather than one answering a fill, samples the track's timeline too.
+	/// copy's holds each frame's header alone. A `live` group, one the publisher produced
+	/// since it answered rather than history a fill or the subscription delivers, samples the
+	/// track's timeline too.
 	fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
@@ -4347,7 +4352,7 @@ impl TrackState {
 		};
 		let group = group.with_meter(self.ingress.meter());
 		match live {
-			true => group.with_timing(self.timing.clone()),
+			true => group.with_timing(self.ingest.timing().clone()),
 			false => group,
 		}
 	}
@@ -5450,6 +5455,7 @@ impl TrackState {
 	/// stale, so readers get nothing from it until the route answers again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn set_idle(&mut self) {
+		self.ingest.stop();
 		let newest = self
 			.lookup
 			.iter()
@@ -5602,6 +5608,7 @@ impl TrackState {
 		if !matches!(self.feed, Feed::Idle { .. }) {
 			return;
 		}
+		self.ingest.resume();
 		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
 		// late only from now.
 		let now = self.cache.pool().now_wall();
@@ -6586,7 +6593,8 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track, true);
+		let live = state.feeds_live(info.start);
+		let mut group = state.new_group(info, track, live);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}

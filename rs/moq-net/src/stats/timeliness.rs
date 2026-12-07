@@ -160,69 +160,38 @@ impl HistogramCounters {
 	}
 }
 
-/// When one publisher session's broadcast last completed a live timed frame, on any of
-/// its tracks, and how many of its tracks ingest now: shared by the broadcast's ingress
-/// scope and every track it meters, so a sparse track never reads as a stall while
-/// another keeps pace. A gap while none ingests, as when a relay between viewers drops
-/// its upstream subscriptions, is no stall.
+/// When one publisher session's broadcast last completed a live timed frame on a track
+/// whose feed runs: shared by the broadcast's ingress scope and every track it meters, so a
+/// sparse track never reads as a stall while another keeps pace. Any of its tracks' feeds
+/// stopping clears it, so a gap spanning one, as when a viewer pauses a track and the relay
+/// drops its upstream subscription, is no stall.
 #[derive(Clone, Default)]
-pub(super) struct Arrivals(Arc<Mutex<Arrived>>);
-
-#[derive(Default)]
-struct Arrived {
-	last: Option<Instant>,
-	ingesting: usize,
-}
+pub(super) struct Arrivals(Arc<Mutex<Option<Instant>>>);
 
 impl Arrivals {
-	fn lock(&self) -> MutexGuard<'_, Arrived> {
+	fn lock(&self) -> MutexGuard<'_, Option<Instant>> {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`]. One completing
-	/// while no track ingests, of a group still arriving as its track was released, starts none.
-	pub(super) fn arrived(&self, now: Instant) -> bool {
-		let mut arrived = self.lock();
-		if arrived.ingesting == 0 {
-			return false;
-		}
-		let stalled = arrived
-			.last
-			.is_some_and(|last| now.saturating_duration_since(last) > STALL);
+	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`].
+	fn arrived(&self, now: Instant) -> bool {
+		let mut last = self.lock();
+		let stalled = last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
 		// Frames of different tracks complete on their own tasks, so `now` may run behind.
-		if arrived.last.is_none_or(|last| now > last) {
-			arrived.last = Some(now);
+		if last.is_none_or(|last| now > last) {
+			*last = Some(now);
 		}
 		stalled
 	}
 
-	/// One more track of the broadcast ingests, until the guard drops.
-	fn ingest(&self) -> Ingesting {
-		self.lock().ingesting += 1;
-		Ingesting(Some(self.clone()))
+	/// A track's feed stopped: the next frame starts a new gap.
+	fn clear(&self) {
+		*self.lock() = None;
 	}
 }
 
-/// One track of a broadcast ingesting, from its ingress scope's attach to its release.
-/// Once none does, the broadcast's next frame starts a new gap. Empty by default.
-#[derive(Default)]
-pub(crate) struct Ingesting(Option<Arrivals>);
-
-impl Drop for Ingesting {
-	fn drop(&mut self) {
-		let Some(arrivals) = &self.0 else {
-			return;
-		};
-		let mut arrived = arrivals.lock();
-		arrived.ingesting -= 1;
-		if arrived.ingesting == 0 {
-			arrived.last = None;
-		}
-	}
-}
-
-/// One live ingress track's timeline, shared by the meters of its live groups, and its
-/// broadcast's [`Arrivals`]. Empty (sampling nothing) by default.
+/// One live ingress track's timeline, shared by the track and the meters of its live
+/// groups, and its broadcast's [`Arrivals`]. Empty (sampling nothing) by default.
 #[derive(Clone, Default)]
 pub(crate) struct Timing(Option<Arc<(Mutex<Timeliness>, Arrivals)>>);
 
@@ -232,20 +201,69 @@ impl Timing {
 		Self(Some(Arc::new((Default::default(), broadcast))))
 	}
 
-	pub(super) fn lock(&self) -> Option<std::sync::MutexGuard<'_, Timeliness>> {
+	pub(super) fn lock(&self) -> Option<MutexGuard<'_, Timeliness>> {
 		self.0
 			.as_ref()
 			.map(|shared| shared.0.lock().unwrap_or_else(PoisonError::into_inner))
 	}
 
-	pub(super) fn broadcast(&self) -> Option<&Arrivals> {
-		self.0.as_ref().map(|shared| &shared.1)
+	/// A frame at `timestamp` microseconds of media time completed at `now`: how late it
+	/// arrived against the track's best pace, and whether it ends a stall of the broadcast.
+	/// `None` for an empty timeline.
+	pub(super) fn completed(&self, timestamp: u128, now: Instant) -> Option<(Duration, bool)> {
+		let (timeliness, broadcast) = &**self.0.as_ref()?;
+		let mut timeliness = timeliness.lock().unwrap_or_else(PoisonError::into_inner);
+		let drift = timeliness.completed(timestamp, now);
+		// Under the timeline's lock, so a feed stopping meanwhile leaves no stale arrival.
+		let stalled = !timeliness.stopped && broadcast.arrived(now);
+		Some((drift, stalled))
 	}
 
-	/// The track this timeline belongs to ingests, until the guard drops: held by the
-	/// track, not by its groups, which a cache keeps after the track stops.
-	pub(crate) fn ingesting(&self) -> Ingesting {
-		self.broadcast().map(Arrivals::ingest).unwrap_or_default()
+	/// The track's feed stopped, or `!stopped` started again. A frame of a stopped feed still
+	/// samples drift as it completes, but is no arrival of the broadcast.
+	fn feed(&self, stopped: bool) {
+		let Some((timeliness, broadcast)) = self.0.as_deref() else {
+			return;
+		};
+		let mut timeliness = timeliness.lock().unwrap_or_else(PoisonError::into_inner);
+		timeliness.stopped = stopped;
+		if stopped {
+			broadcast.clear();
+		}
+	}
+}
+
+/// A track's ingress [`Timing`], held by the track from its ingress scope's attach to its
+/// release, which stops its feed. Empty by default.
+#[derive(Default)]
+pub(crate) struct Ingest(Timing);
+
+impl Ingest {
+	/// Ingest into `timing`.
+	pub(super) fn new(timing: Timing) -> Self {
+		Self(timing)
+	}
+
+	/// The timeline the track's live groups sample.
+	pub(crate) fn timing(&self) -> &Timing {
+		&self.0
+	}
+
+	/// The track's upstream feed stopped while the track stays, as a relay's cached copy
+	/// does once its viewers leave: a gap until it resumes is no stall.
+	pub(crate) fn stop(&self) {
+		self.0.feed(true);
+	}
+
+	/// The track's upstream feed started again.
+	pub(crate) fn resume(&self) {
+		self.0.feed(false);
+	}
+}
+
+impl Drop for Ingest {
+	fn drop(&mut self) {
+		self.stop();
 	}
 }
 
@@ -260,6 +278,8 @@ pub(super) struct Timeliness {
 	window: VecDeque<(u64, i128)>,
 	/// The latest groups by key, each with its newest timestamp in the track's timescale.
 	groups: BTreeMap<u64, u64>,
+	/// The track's feed stopped; see [`Ingest::stop`].
+	stopped: bool,
 }
 
 impl Timeliness {
@@ -292,7 +312,9 @@ impl Timeliness {
 		let base = *self.base.get_or_insert(now);
 		let arrival = now.saturating_duration_since(base);
 		let offset = arrival.as_micros() as i128 - timestamp as i128;
-		let slot = arrival.as_secs() / SLOT.as_secs();
+		// Groups complete on their own tasks, so `now` may run behind the newest slot.
+		let newest = self.window.back().map_or(0, |&(slot, _)| slot);
+		let slot = (arrival.as_secs() / SLOT.as_secs()).max(newest);
 
 		while self.window.front().is_some_and(|&(first, _)| first + SLOTS < slot) {
 			self.window.pop_front();
@@ -373,7 +395,6 @@ mod tests {
 	fn a_paused_publisher_records_a_stall_and_no_drift() {
 		let mut timeliness = Timeliness::default();
 		let arrivals = Arrivals::default();
-		let _video = arrivals.ingest();
 		let start = Instant::now();
 		let mut stalls = 0;
 		// Paused from 10 s to 40 s, then resuming on a timeline re-anchored to real time.
@@ -388,7 +409,6 @@ mod tests {
 	#[test]
 	fn a_sparse_track_is_no_stall_while_another_keeps_pace() {
 		let arrivals = Arrivals::default();
-		let (_video, _data) = (arrivals.ingest(), arrivals.ingest());
 		let start = Instant::now();
 		let at = |ms| start.saturating_add(Duration::from_millis(ms));
 		let mut stalls = 0;
@@ -447,23 +467,43 @@ mod tests {
 		assert!(!accept(&mut timeliness, 2, 1040));
 	}
 
+	/// A gap spanning any track's feed stopping, as when a viewer pauses it, is no stall,
+	/// and a frame of a stopped feed still completing starts none.
 	#[test]
-	fn a_gap_while_no_track_ingests_is_no_stall() {
+	fn a_stopped_feed_starts_a_new_gap() {
 		let arrivals = Arrivals::default();
 		let start = Instant::now();
+		let video = Ingest::new(Timing::new(arrivals.clone()));
+		let audio = Ingest::new(Timing::new(arrivals.clone()));
+		let frame = |ingest: &Ingest, ms: u64| {
+			let at = start.saturating_add(Duration::from_millis(ms));
+			let (_, stalled) = ingest.timing().completed(ms as u128 * 1000, at).unwrap();
+			stalled
+		};
+		assert!(!frame(&video, 0));
+		assert!(!frame(&audio, 0));
+		video.stop();
+		assert!(!frame(&video, 2500), "a group of the stopped feed still arriving");
+		video.resume();
+		assert!(!frame(&video, 30_000), "the viewer resumes");
+		assert!(frame(&video, 32_000), "a pause while the feed runs");
+		// Audio's feed ends with its track.
+		drop(audio);
+		assert!(!frame(&video, 34_000));
+	}
+
+	/// A frame whose group read the clock before another's completed lands in the newest
+	/// slot, so the window stays in slot order and expires on time.
+	#[test]
+	fn a_frame_completing_behind_keeps_the_window_in_order() {
+		let mut timeliness = Timeliness::default();
+		let start = Instant::now();
 		let at = |ms| start.saturating_add(Duration::from_millis(ms));
-		let video = arrivals.ingest();
-		let captions = arrivals.ingest();
-		assert!(!arrivals.arrived(at(0)));
-		drop(video);
-		assert!(arrivals.arrived(at(2000)), "a track still ingests");
-		drop(captions);
-		// A group still arriving as its track is released completes after.
-		assert!(!arrivals.arrived(at(2500)));
-		// The relay resubscribes a minute later, for a new viewer.
-		let _video = Timing::new(arrivals.clone()).ingesting();
-		assert!(!arrivals.arrived(at(62_000)));
-		assert!(arrivals.arrived(at(64_000)));
+		timeliness.completed(0, at(0));
+		timeliness.completed(5_000_000, at(5000));
+		timeliness.completed(4_800_000, at(4900));
+		let slots: Vec<_> = timeliness.window.iter().map(|&(slot, _)| slot).collect();
+		assert!(slots.is_sorted(), "{slots:?}");
 	}
 
 	#[test]
