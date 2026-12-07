@@ -188,17 +188,25 @@ delay. It takes no `--mux-rate`.
 and which ones, its sequence number and its 90 kHz timestamp follow from their
 place on the source's PCR at `--rtp-rate`, the multiplex's exact rate in b/s.
 Two exports reading the source through independent importers and relays so send
-the same datagrams, under the same `--ssrc` (by default a hash of the broadcast
-name). The export anchors on eight consecutive PCRs, then sends each datagram
-once the next PCR confirms that no packet before it was lost, 100 ms after its
-last packet's time. Those released while it anchors wait until it has, up to
-seven PCR intervals, and go out together if that is later. A datagram it cannot place as its partner does, at a join,
-around a loss, after a clock break or where the PCRs' phase crosses a packet
-boundary, it withholds, for the receiver to take
-from the other leg. It counts the PCR's 26.5 h wraps from the wall clock, so
-the legs need clocks within a minute of each other, and it fails rather than
-number a multiplex apart from its partner: PCRs drifting off `--rtp-rate`, or
-sitting within their jitter of a packet boundary.
+the same datagrams, under the same `--ssrc` (by default a hash of the
+broadcast's path from the relay's root, however a leg splits it between
+`--connect` and `--broadcast`). The export anchors on eight consecutive PCRs,
+then sends each datagram once the next PCR confirms that no packet before it
+was lost, 100 ms after its last packet's time. A datagram it cannot place as
+its partner does, at a join, around a loss, after a clock break or where the
+PCRs' phase crosses a packet boundary, it withholds, for the receiver to take
+from the other leg, as it does one already past its time when a PCR confirms
+it: the packets an anchoring waited on. A packet flagged with a transport error
+is carried, but its PCR is not read. It counts the PCR's 26.5 h wraps from the
+wall clock, so the legs need clocks within a minute of each other, and it fails
+rather than number a multiplex apart from its partner: PCRs moving off
+`--rtp-rate` in step with the packets counted, or sitting within their jitter
+or their 500 ns accuracy of a packet boundary; a source whose PCR sits within a
+minute of half a wrap from the wall clock, about one in 800, which every
+attempt refuses until the two drift apart; or a clock break that steps back
+behind the datagrams sent, whose sequence numbers it would reuse, after which
+every leg restarts with another `--ssrc`. It sends from the operating system's
+default interface, and to a multicast group with its default TTL of 1.
 
 `--follow` and `--stitch` carry it across the broadcast's returns and
 replacements: a restarted import is a new publisher identity, so `--stitch`

@@ -347,6 +347,7 @@ pub fn rtp_destination(url: &str) -> anyhow::Result<&str> {
 /// of its last packet.
 struct RtpSender {
 	socket: std::net::UdpSocket,
+	destination: std::net::SocketAddr,
 	packetizer: moq_mux::container::ts::rtp::Packetizer,
 	queue: std::collections::VecDeque<moq_mux::container::ts::rtp::Datagram>,
 	unsent: Unsent,
@@ -367,6 +368,7 @@ impl RtpSender {
 		let packetizer = moq_mux::container::ts::rtp::Packetizer::new(args.rate, ssrc)?;
 		Ok(Self {
 			socket,
+			destination: addr,
 			packetizer,
 			queue: Default::default(),
 			unsent: Unsent::default(),
@@ -395,8 +397,13 @@ impl RtpSender {
 		let now = kio::clock::now();
 		while self.due().is_some_and(|due| due <= now) {
 			let datagram = self.queue.pop_front().expect("a datagram is due");
-			self.unsent.send(|| self.socket.send(&datagram.payload));
+			self.send(&datagram.payload);
 		}
+	}
+
+	/// Send `payload` now, or count it lost.
+	fn send(&mut self, payload: &[u8]) {
+		self.unsent.send(|| self.socket.send_to(payload, self.destination));
 	}
 
 	/// Send what is queued, each when it is due, as the source ends.
@@ -434,20 +441,9 @@ struct Unsent {
 impl Unsent {
 	/// Send a datagram now with `send`, or count it lost: a full send queue or a route briefly
 	/// down loses that datagram, as the network would, not the stream, and the export never
-	/// waits on the socket. A receiver not listening yet answers with ICMP, which a connected
-	/// socket reports on its next send in place of sending it, so that send is tried once more.
-	/// The retry sends, into the void until the receiver starts, and so is not counted lost.
-	fn send(&mut self, mut send: impl FnMut() -> std::io::Result<usize>) {
-		let refused = |result: &std::io::Result<usize>| {
-			result
-				.as_ref()
-				.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
-		};
-		let mut result = send();
-		if refused(&result) {
-			result = send();
-		}
-		if let Err(err) = result {
+	/// waits on the socket.
+	fn send(&mut self, send: impl FnOnce() -> std::io::Result<usize>) {
+		if let Err(err) = send() {
 			self.count += 1;
 			self.last = Some(err);
 		}
@@ -462,16 +458,16 @@ impl Unsent {
 	}
 }
 
-/// A UDP socket bound to an ephemeral port and connected to `addr`. It is nonblocking, and sent
-/// on directly ([`Unsent::send`]): tokio's own readiness would refuse a send until its reactor
-/// first saw the socket writable.
+/// A nonblocking UDP socket bound to an ephemeral port for `addr`'s family, sent on directly
+/// ([`Unsent::send`]): tokio's own readiness would refuse a send until its reactor first saw the
+/// socket writable. It is not connected, so a receiver not listening yet, which answers with
+/// ICMP, costs no later send.
 fn rtp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
 	let local: std::net::SocketAddr = match addr {
 		std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
 		std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
 	};
 	let socket = std::net::UdpSocket::bind(local)?;
-	socket.connect(addr)?;
 	socket.set_nonblocking(true)?;
 	Ok(socket)
 }
@@ -837,34 +833,31 @@ impl Subscribe {
 mod tests {
 	use super::*;
 
-	/// The send that reports a receiver's earlier ICMP refusal sends nothing, so it is tried
-	/// again: a receiver that started since still gets the datagram, which is not counted lost,
-	/// and one refused again is.
+	/// A receiver not listening answers each datagram with ICMP, which a connected socket would
+	/// report on its next send in place of sending it: every datagram is sent regardless.
+	#[tokio::test]
+	async fn a_receiver_not_listening_costs_no_send() {
+		let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+		let mut sender = RtpSender::open(&RtpArgs {
+			destination: format!("udp://{closed}"),
+			rate: 26_000_000,
+			ssrc: Some(1),
+		})
+		.await
+		.unwrap();
+		for _ in 0..3 {
+			sender.send(&[0; 12]);
+			kio::clock::sleep(std::time::Duration::from_millis(20)).await;
+		}
+		assert_eq!(sender.unsent.count, 0, "{:?}", sender.unsent.last);
+	}
+
+	/// A send that fails, a full send queue say, loses that datagram and is counted.
 	#[test]
-	fn a_refused_send_is_tried_again() {
+	fn a_failed_send_is_counted_lost() {
 		let mut unsent = Unsent::default();
-		let mut tries = 0;
-		unsent.send(|| {
-			tries += 1;
-			match tries {
-				1 => Err(std::io::ErrorKind::ConnectionRefused.into()),
-				_ => Ok(1),
-			}
-		});
-		assert_eq!((tries, unsent.count), (2, 0));
-
-		let mut tries = 0;
-		unsent.send(|| {
-			tries += 1;
-			Err(std::io::ErrorKind::ConnectionRefused.into())
-		});
-		assert_eq!(
-			(tries, unsent.count),
-			(2, 1),
-			"a retry refused again sends nothing either"
-		);
-
 		unsent.send(|| Err(std::io::ErrorKind::WouldBlock.into()));
-		assert_eq!(unsent.count, 2, "a full send queue loses the datagram");
+		unsent.send(|| Ok(1));
+		assert_eq!(unsent.count, 1);
 	}
 }

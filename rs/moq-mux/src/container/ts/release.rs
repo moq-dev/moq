@@ -80,6 +80,8 @@ pub struct Release {
 	skipped: u64,
 	/// The object going out, a run at a time.
 	spread: Option<Spread>,
+	/// The PID whose PCRs placed the object going out.
+	spread_pid: Option<u16>,
 	timer: Option<Pin<Box<Sleep>>>,
 	estimate_timer: Option<Pin<Box<Sleep>>>,
 	replay: bool,
@@ -109,6 +111,7 @@ struct Held {
 	frame: Frame,
 	/// It follows a loss, so the object before it on the wire is not its predecessor.
 	after_loss: bool,
+	pcr_pid: Option<u16>,
 }
 
 /// An object's runs, each due at its first byte's time on the way from the object's time to the next's.
@@ -260,6 +263,7 @@ impl Release {
 			lost: false,
 			skipped: 0,
 			spread: None,
+			spread_pid: None,
 			timer: None,
 			estimate_timer: None,
 			replay: false,
@@ -302,9 +306,10 @@ impl Release {
 		self.jitter.out_of_tolerance()
 	}
 
-	/// The PID whose PCRs time the release, once the catalog or the multiplex's PMT names it.
+	/// The PID whose PCRs placed the run last returned, as the catalog or the multiplex's PMT
+	/// named it when the run was read: a PMT read ahead that moves the clock does not change it.
 	pub fn pcr_pid(&self) -> Option<u16> {
-		self.clock.pid()
+		self.spread_pid
 	}
 
 	/// Snapshot how the release clock is keeping up with the source.
@@ -372,6 +377,7 @@ impl Release {
 					),
 				),
 			};
+			self.spread_pid = ready.item.pcr_pid;
 			self.spread = Some(Spread::new(ready.item.frame, start, next));
 		}
 		if let Some(spread) = self.spread.as_mut() {
@@ -419,6 +425,7 @@ impl Release {
 				restart,
 				after_loss,
 				provisional,
+				pcr_pid,
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
@@ -436,6 +443,7 @@ impl Release {
 					item: Held {
 						frame,
 						after_loss: after_loss || lost,
+						pcr_pid,
 					},
 				};
 				if self.jitter.push((), arrival)? == Push::Late {

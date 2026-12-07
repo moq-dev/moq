@@ -1469,6 +1469,46 @@ async fn releases_of_independent_imports_send_the_same_rtp() {
 	assert!(a.range(first..=last).all(|(sequence, _)| b.contains_key(sequence)));
 }
 
+/// A PMT that moves the clock to another PID names it for the runs read after it, not for the
+/// runs queued before it that the release returns later, so a packetizer judges each run's PCRs
+/// on the PID they ride.
+#[tokio::test(start_paused = true)]
+async fn each_run_names_the_pcr_pid_it_was_read_under() {
+	let mut mux = fixture::Mux::default();
+	for i in 0..200u64 {
+		let clock = if i < 100 { 0x1ff } else { 0x100 };
+		if i % 10 == 0 {
+			let streams: &[(u8, u16, &[u8])] = &[(0x1b, 0x100, &[]), (0x0f, 0x101, &[])];
+			mux.pat(&[(1, 0x20)])
+				.pmt_at(u8::from(i >= 100), 0x20, 1, clock, streams, 0);
+			mux.packet(0x100, fixture::ACCESS);
+		}
+		mux.packet(clock, fixture::Flags::pcr(1_000 * fixture::MS + i * 40 * fixture::MS));
+		mux.fill(0x100, 20);
+	}
+	let imported = import(&mux.bytes()).await;
+	let source = crate::source::announced(&imported.consumer).await;
+	let mut release = Release::new(source, CatalogFormat::Hang, RECORDING)
+		.await
+		.unwrap()
+		.with_replay();
+	let mut clocks = Vec::new();
+	while let Ok(next) = kio::clock::timeout(STALL, release.next()).await {
+		let Some(run) = next.unwrap() else {
+			break;
+		};
+		for packet in run.payload.as_chunks::<188>().0 {
+			if super::import::pcr(packet).is_some() {
+				let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+				assert_eq!(release.pcr_pid(), Some(pid), "a run's PCR on {pid:#x}");
+				clocks.push(pid);
+			}
+		}
+	}
+	assert!(clocks.len() > 150, "{} PCRs", clocks.len());
+	assert!(clocks.contains(&0x1ff) && clocks.contains(&0x100));
+}
+
 #[test]
 fn an_overdue_padded_run_keeps_its_byte_time() {
 	let start = kio::clock::now();

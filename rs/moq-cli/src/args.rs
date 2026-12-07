@@ -1061,7 +1061,8 @@ pub struct Export {
 
 	/// Publish feedback where the broadcast's catalog solicits it: a `<NAME>.echo` broadcast
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
-	/// received. One path segment, not starting with `.`. The stdout container exports only.
+	/// received. One path segment, not starting with `.`. Container exports to stdout or
+	/// `--rtp` only.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 

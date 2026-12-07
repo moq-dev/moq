@@ -14,9 +14,12 @@
 //! own, puts it where the anchor does: no packet was lost or added before it, and no leg
 //! anchoring on that PCR could number it apart. A datagram it cannot fill with packets it is
 //! sure of, at a join, a loss, a clock break or a phase crossing a packet boundary, is
-//! withheld rather than padded, so a receiver merging the pair takes the partner's intact copy. A PCR off its anchored place by less than a packet
-//! means the multiplex does not run at `rate`, and fails the export: numbering it would split
-//! the pair silently.
+//! withheld rather than padded, so a receiver merging the pair takes the partner's intact
+//! copy; so is one already past its send time when the PCR confirms it. A PCR off its anchored
+//! place by less than a packet, or PCRs moving off their places in step with the packets
+//! counted, mean the multiplex does not run at `rate`, and fail the export: numbering it would
+//! split the pair silently. So does a clock break that places packets behind those already
+//! sent, whose sequence numbers and timestamps it would reuse.
 //!
 //! The 33-bit PCR wraps every 26.5 hours. Each anchoring counts the wraps from the wall clock,
 //! which every leg reads alike when NTP keeps them within a minute, so legs that anchored on
@@ -38,8 +41,8 @@ pub const PACKETS: usize = 7;
 
 /// How long after the release of its last packet a datagram is due: ISO 13818-1's longest PCR
 /// interval, so the PCR confirming its packets' place has arrived by then, and each datagram
-/// keeps the spacing the release gave its packets. Those released while the packetizer anchors
-/// wait until it has, up to seven PCR intervals, and any then past due go out together.
+/// keeps the spacing the release gave its packets. Those already past it when a PCR confirms
+/// them, the packets an anchoring waited on, are withheld rather than sent in a burst.
 pub const HOLD: Duration = Duration::from_millis(100);
 
 /// The consecutive PCRs that must agree on the packets' places before any is numbered.
@@ -61,6 +64,9 @@ const PACKET_BITS: u64 = TsPacket::SIZE as u64 * 8;
 /// comparison of a PCR with a packet count is exact.
 const PACKET: i128 = PACKET_BITS as i128 * PCR_HZ as i128;
 
+/// The PCR's accuracy, ISO 13818-1's 500 ns, in half ticks.
+const ACCURACY: i128 = 27;
+
 /// How near half a wrap from the wall clock a PCR may anchor: past it, two legs whose wall
 /// clocks differ by that much could count its wraps one apart.
 const WRAP_MARGIN: u128 = 60 * PCR_HZ;
@@ -80,8 +86,11 @@ pub struct Packetizer {
 	ready: VecDeque<Datagram>,
 	withheld: u64,
 	anchors: u64,
-	/// PCRs in a row that moved off the one before while anchoring.
-	moved: usize,
+	/// The span in packets and the deviation of each PCR in a row that moved off the one before
+	/// while anchoring.
+	moves: VecDeque<(u64, i128)>,
+	/// The stream index past the last datagram cut.
+	next: Option<i128>,
 }
 
 enum State {
@@ -185,42 +194,44 @@ impl Packetizer {
 			ready: VecDeque::new(),
 			withheld: 0,
 			anchors: 0,
-			moved: 0,
+			moves: VecDeque::new(),
+			next: None,
 		})
 	}
 
 	/// Take the next run of whole TS packets, released at `released`, placed by the PCRs on
 	/// `pcr_pid`, with `wall` the wall time, from which an anchoring counts the PCR's wraps.
 	///
-	/// Fails if the PCRs show that the multiplex does not run at the rate given, or sit so near
-	/// a packet boundary or half a wrap that two legs could number them apart.
+	/// Fails if the PCRs show that the multiplex does not run at the rate given, sit so near a
+	/// packet boundary or half a wrap that two legs could number them apart, or step back behind
+	/// the datagrams already sent.
 	pub fn push(&mut self, packets: &[u8], pcr_pid: u16, released: Instant, wall: Wall) -> crate::Result<()> {
 		let (packets, rest) = packets.as_chunks::<{ TsPacket::SIZE }>();
 		if !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
-			return Err(crate::Error::InvalidTsObject);
+			return Err(crate::Error::from(super::Error::InvalidObject));
 		}
 		if self.pid != Some(pcr_pid) {
 			self.pid = Some(pcr_pid);
-			self.restart();
+			self.restart(released)?;
 		}
 		for packet in packets {
+			// A packet the demodulator flagged corrupt is counted, but its clock is not read.
+			let clock = packet_pid(packet) == pcr_pid && packet[1] & 0x80 == 0;
+			if clock && discontinuity_indicator(packet) {
+				self.restart(released)?;
+			}
 			let offset = self.pushed;
 			self.pushed += 1;
-			let clock = packet_pid(packet) == pcr_pid;
-			if clock && discontinuity_indicator(packet) {
-				self.restart();
-			}
 			self.pending.push_back((*packet, released));
 			if clock && let Some(pcr) = pcr(packet) {
-				self.clock(offset, pcr, wall)?;
+				self.clock(offset, pcr, wall, released)?;
 			}
 			// No PCR has confirmed a second of packets: what they hold is past placing.
 			if self.pending.len() as u64 > self.rate / PACKET_BITS {
-				self.restart();
+				self.restart(released)?;
 			}
 		}
-		self.cut();
-		Ok(())
+		self.cut(released)
 	}
 
 	/// The next datagram due, oldest first.
@@ -238,10 +249,13 @@ impl Packetizer {
 		self.anchors
 	}
 
-	/// Withhold every packet pending and anchor afresh.
-	fn restart(&mut self) {
+	/// Cut what the PCRs confirmed, withhold every other packet pending and anchor afresh.
+	fn restart(&mut self, now: Instant) -> crate::Result<()> {
+		self.cut(now)?;
 		self.withhold(self.pending.len());
 		self.state = State::Acquiring(Vec::new());
+		self.moves.clear();
+		Ok(())
 	}
 
 	fn withhold(&mut self, count: usize) {
@@ -273,8 +287,22 @@ impl Packetizer {
 		.into()
 	}
 
+	/// Whether the PCRs that moved in a row, `ACQUIRE` of them, all moved by one drift per packet
+	/// counted, as a wrong rate moves them, rather than by the whole and varying number of
+	/// packets a loss does.
+	fn drifting(&self) -> bool {
+		if self.moves.len() < ACQUIRE {
+			return false;
+		}
+		let span: i128 = self.moves.iter().map(|(span, _)| i128::from(*span)).sum();
+		let deviation: i128 = self.moves.iter().map(|(_, deviation)| deviation).sum();
+		self.moves.iter().all(|(packets, moved)| {
+			(moved * span - deviation * i128::from(*packets)).unsigned_abs() <= (PACKET * span).unsigned_abs() / 4
+		})
+	}
+
 	/// Place the PCR the packet at `offset` carries.
-	fn clock(&mut self, offset: u64, pcr: u64, wall: Wall) -> crate::Result<()> {
+	fn clock(&mut self, offset: u64, pcr: u64, wall: Wall, now: Instant) -> crate::Result<()> {
 		let rate = self.rate;
 		match &mut self.state {
 			State::Acquiring(marks) => {
@@ -282,20 +310,23 @@ impl Packetizer {
 					Some(last) => last.next(offset, pcr),
 					None => Mark::first(offset, pcr, wall)?,
 				};
-				let deviation = marks.first().map(|first| mark.residual(rate) - first.residual(rate));
+				let first = marks.first().copied();
+				let deviation = first.map(|first| mark.residual(rate) - first.residual(rate));
 				match deviation.map(Self::judge) {
 					None => {}
-					Some(Judged::On) => self.moved = 0,
+					Some(Judged::On) => self.moves.clear(),
 					Some(Judged::Off(deviation)) => return Err(self.off_rate(deviation)),
-					// Every PCR packets off the one before, which began its anchoring: no loss
-					// does that, a rate a long way off does.
-					Some(Judged::Moved) if self.moved + 1 >= ACQUIRE => {
-						return Err(self.off_rate(deviation.unwrap_or_default()));
-					}
 					Some(Judged::Moved) => {
-						self.moved += 1;
+						let (first, deviation) = (first.expect("a PCR moved off one"), deviation.unwrap_or_default());
+						self.moves.push_back((offset - first.offset, deviation));
+						if self.moves.len() > ACQUIRE {
+							self.moves.pop_front();
+						}
+						if self.drifting() {
+							return Err(self.off_rate(deviation));
+						}
 						self.state = State::Acquiring(Vec::new());
-						return self.clock(offset, pcr, wall);
+						return self.clock(offset, pcr, wall, now);
 					}
 				}
 				if marks.is_empty() {
@@ -308,7 +339,7 @@ impl Packetizer {
 					let anchor = Self::anchor(marks, rate)?;
 					self.state = State::Anchored(anchor);
 					self.anchors += 1;
-					self.moved = 0;
+					self.moves.clear();
 				}
 			}
 			State::Anchored(anchor) => {
@@ -323,10 +354,10 @@ impl Packetizer {
 					// Packets lost or added, or a PCR within its jitter of the anchor that places its
 					// packet one over: a leg anchoring on it would number the stream apart.
 					Judged::On | Judged::Moved => {
-						self.cut();
+						self.cut(now)?;
 						self.withhold_before(offset);
 						self.state = State::Acquiring(Vec::new());
-						return self.clock(offset, pcr, wall);
+						return self.clock(offset, pcr, wall, now);
 					}
 				}
 			}
@@ -342,12 +373,14 @@ impl Packetizer {
 			(low.min(residual), high.max(residual))
 		});
 		let residual = residuals.sum::<i128>().div_euclid(marks.len() as i128);
-		let spread = high - low;
-		if place(low - spread) != place(high + spread) {
+		// What the PCRs vary by, and what each may be off by even when none varies: two legs'
+		// importers could each read a constant error of opposite sign.
+		let bound = high - low + ACCURACY * i128::from(rate) / 2;
+		if place(low - bound) != place(high + bound) {
 			return Err(unsupported!(
 				"MPEG-TS PCRs sit too near the boundary between two packets at --rtp-rate for legs to agree \
-				 which packet each is on: the multiplex does not run at --rtp-rate, or its PCRs jitter more \
-				 than a constant-rate clock's"
+				 which packet each is on: the multiplex does not run at --rtp-rate, its PCRs jitter more \
+				 than a constant-rate clock's, or they sit within the PCR's 500 ns accuracy of half a packet"
 			)
 			.into());
 		}
@@ -361,10 +394,13 @@ impl Packetizer {
 	}
 
 	/// Cut every datagram the confirmed packets complete, withholding the packets of one begun
-	/// before them.
-	fn cut(&mut self) {
+	/// before them or already past its send time at `now`.
+	///
+	/// Fails on a datagram behind one already cut: a PCR stepped back, and its sequence number
+	/// and timestamp were already sent under this SSRC.
+	fn cut(&mut self, now: Instant) -> crate::Result<()> {
 		let State::Anchored(anchor) = &self.state else {
-			return;
+			return Ok(());
 		};
 		let (base, confirmed) = (anchor.base, anchor.confirmed);
 		loop {
@@ -374,13 +410,26 @@ impl Packetizer {
 			if into != 0 {
 				let partial = (PACKETS - into).min(self.pending.len());
 				if partial == 0 {
-					return;
+					return Ok(());
 				}
 				self.withhold(partial);
 				continue;
 			}
 			if front + PACKETS as u64 > confirmed {
-				return;
+				return Ok(());
+			}
+			if self.next.is_some_and(|next| index < next) {
+				return Err(unsupported!(
+					"an MPEG-TS PCR stepped back behind the RTP datagrams already sent, whose sequence numbers \
+					 and timestamps it would reuse: restart every leg with another --ssrc"
+				)
+				.into());
+			}
+			self.next = Some(index + PACKETS as i128);
+			let released = self.pending[PACKETS - 1].1;
+			if released.saturating_add(HOLD) < now {
+				self.withhold(PACKETS);
+				continue;
 			}
 			let mut payload = Vec::with_capacity(HEADER + PACKETS * TsPacket::SIZE);
 			payload.extend_from_slice(&[VERSION, PAYLOAD_TYPE]);
