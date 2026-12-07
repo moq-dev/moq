@@ -10,14 +10,7 @@ import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { webTransportDialed } from "./browser.ts";
-import {
-	type ConnectProps,
-	establish,
-	normalizeVersions,
-	Reached,
-	reachable,
-	refusedCredential,
-} from "./connect.ts";
+import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
