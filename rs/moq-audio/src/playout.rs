@@ -406,7 +406,8 @@ impl<O: Output> Playout<O> {
 				// Stop reading while play is held with more than the age budget queued,
 				// so the subscription evicts the excess instead of this queue growing
 				// without bound.
-				let budget = max_delay + seen;
+				// A history subscription may hold back without limit.
+				let budget = max_delay.saturating_add(seen);
 				let stale =
 					|queue: &VecDeque<Received>| queue.front().is_some_and(|front| front.queued.elapsed() > budget);
 				if stale(&received.read()) {
@@ -663,23 +664,30 @@ impl<O: Output> Playout<O> {
 				// clock holds the whole measured target, which the subscription follows,
 				// though the sink holds no more of it than its cap: the rest stays encoded.
 				let device = peak.observe(sink.output_latency(), Instant::now());
+				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
+				let ends = moq_net::Timestamp::try_from(end).ok();
 				let held = audible(delay, device);
 				*jitter.lock().unwrap() = Some(held);
 				stated = control.delay();
 				role.set_target(capped(held, stated));
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
-				// that little waits here instead of overflowing the sink. A change to the
+				// that little waits here instead of overflowing the sink: until the frame
+				// starts within the cap, and ends within what the sink has room for, which
+				// for a bus is a hard reach. A change to the
 				// shared or the catalog delay while asleep recomputes the deadline, and the
 				// speaker may run dry meanwhile, so its underruns fold on the report interval.
+				let room = sink.room();
 				let mut held_back = false;
 				loop {
 					let seen = schedule.delay();
-					let Some(at) = presentation
+					let starts = presentation
 						.due(frame.timestamp)
-						.and_then(|due| due.checked_sub(reach(device)))
-						.filter(|at| *at > Instant::now())
-					else {
+						.and_then(|due| due.checked_sub(reach(device)));
+					let fits = ends
+						.and_then(|end| presentation.due(end))
+						.and_then(|due| due.checked_sub(room));
+					let Some(at) = starts.max(fits).filter(|at| *at > Instant::now()) else {
 						break;
 					};
 					held_back = true;
@@ -781,8 +789,7 @@ impl<O: Output> Playout<O> {
 					};
 				}
 
-				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
-				wrote = moq_net::Timestamp::try_from(end).ok().map(|end| (end, timing.end));
+				wrote = ends.map(|end| (end, timing.end));
 				steer(wrote);
 				observing.wrote(timing.end, sink.buffered(), Instant::now());
 			}

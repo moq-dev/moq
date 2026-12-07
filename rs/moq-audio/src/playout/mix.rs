@@ -20,7 +20,8 @@ const CONTIGUOUS: Duration = Duration::from_millis(1);
 /// [`bus::Strip`]'s source, for a mixer that runs on a program clock.
 ///
 /// The bus must be advanced sample-exact from `start`: bus position `p` sounds
-/// at `start + p / rate`. The audio a playout hands it is then placed where its
+/// at `start + p / rate`. A channel takes the bus's rate, so the playout's
+/// consumer must decode to it (`decode::Output::sample_rate`). The audio a playout hands it is then placed where its
 /// clock says it is due, as a playback sink plays onto it.
 #[derive(Clone)]
 pub struct Mix {
@@ -158,12 +159,12 @@ impl Sink for Channel {
 		bus::REACH - LEAD
 	}
 
+	/// Wait for the bus to mix everything placed, since a channel taken out of
+	/// the bus takes what it still queues with it.
 	fn finish(self) -> impl Future<Output = ()> + Send {
-		let until = self.end.map(|end| self.start.saturating_add(self.duration(end)));
+		let played = self.channel.played();
 		async move {
-			if let Some(until) = until {
-				kio::clock::sleep_until(until).await;
-			}
+			played.await;
 			drop(self);
 		}
 	}

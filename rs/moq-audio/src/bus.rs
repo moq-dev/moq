@@ -130,6 +130,9 @@ struct Inner {
 	config: Config,
 	mixer: Mutex<Mixer>,
 	next: AtomicU64,
+	/// [`Mixer::position`] as of the last advance, which wakes a positioned
+	/// channel playing out. Closed with the driver.
+	advanced: kio::Producer<u64>,
 }
 
 /// Everything [`Driver::advance`] touches, under one lock it holds for one block.
@@ -379,6 +382,7 @@ impl Bus {
 				closed: false,
 			}),
 			next: AtomicU64::new(0),
+			advanced: kio::Producer::new(0),
 		});
 		let driver = Driver {
 			inner: inner.clone(),
@@ -667,6 +671,11 @@ impl Driver {
 		sources.retain(|_, source| !source.closed());
 
 		*position += frames as u64;
+		let position = *position;
+		drop(mixer);
+		if let Ok(mut advanced) = self.inner.advanced.write() {
+			*advanced = position;
+		}
 	}
 
 	/// Frames advanced so far, which is the position of the next block.
@@ -677,6 +686,7 @@ impl Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
+		let _ = self.inner.advanced.close();
 		let mut mixer = self.inner.mixer.lock().unwrap();
 		mixer.closed = true;
 		for routed in mixer.mixes.iter().flatten() {
@@ -1140,6 +1150,30 @@ impl Positioned {
 		(!mixer.closed).then_some(mixer.position)
 	}
 
+	/// Resolves once the bus has mixed everything this channel queued, or is gone.
+	pub(crate) fn played(&self) -> impl Future<Output = ()> + Send + use<> {
+		let bus = self.port.bus.clone();
+		let (strip, id) = (key(&self.port.strip), self.port.id);
+		async move {
+			let Some(advanced) = bus.upgrade().map(|bus| bus.advanced.consume()) else {
+				return;
+			};
+			loop {
+				let seen = *advanced.read();
+				if !queued(&bus, strip, id) {
+					return;
+				}
+				let next = advanced.wait(|now| match **now != seen {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				});
+				if next.await.is_err() {
+					return;
+				}
+			}
+		}
+	}
+
 	/// [`write`](Self::write) as much of `data` as fits, returning how many of its
 	/// frames were mixed.
 	///
@@ -1287,6 +1321,24 @@ impl Port {
 		}
 		Ok(pcm)
 	}
+}
+
+/// Whether channel `id` of strip `strip` still holds audio the bus has yet to mix.
+fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
+	let Some(bus) = bus.upgrade() else { return false };
+	let mixer = bus.mixer.lock().unwrap();
+	if mixer.closed {
+		return false;
+	}
+	let feed = mixer
+		.sources
+		.get(&strip)
+		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
+	feed.is_some_and(|feed| match &feed.queue {
+		Queue::Live(ring) => ring.available() > 0,
+		Queue::Positioned(queue) => !queue.is_empty(),
+		Queue::Stretched(stretching) => stretching.ring.available() > 0,
+	})
 }
 
 impl Drop for Port {
