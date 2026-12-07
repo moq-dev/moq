@@ -279,6 +279,7 @@ async fn utf8_subtitles_line_up_with_the_video() {
 
 /// A DASH player keeps the adaptation sets of the first manifest it loads, so the first one waits
 /// for each text rendition to list, which happens only once the media passed its declared lag.
+#[cfg(feature = "server")]
 #[tokio::test(start_paused = true)]
 async fn the_first_manifest_waits_for_the_subtitles() {
 	let mut config = TextConfig::new(TextFormat::Utf8);

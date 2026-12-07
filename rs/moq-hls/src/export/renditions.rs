@@ -656,11 +656,7 @@ impl Producer {
 	/// first manifest a DASH player loads carries its text adaptation sets: a player keeps the sets
 	/// of the first manifest, and a text rendition lists only once the media passed its declared
 	/// lag. A lazy one lists only on demand, so it is not waited for.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
-	#[cfg_attr(test, kio::wrapper)]
+	#[cfg(feature = "server")]
 	pub(crate) fn poll_subtitled(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let poll = self.state.poll_ref(waiter, |current| {
 			let waiting = current.listed().0.values().any(|rendition| {

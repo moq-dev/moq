@@ -568,11 +568,8 @@ impl Broadcaster {
 
 	/// Wait until every enabled text rendition lists a segment, so the first DASH manifest carries
 	/// its text adaptation sets. Bounding the wait is the caller's policy.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
-	#[cfg_attr(any(test, feature = "server"), kio::wrapper)]
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
 	pub(crate) fn poll_subtitled(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.renditions.poll_subtitled(waiter)
 	}
