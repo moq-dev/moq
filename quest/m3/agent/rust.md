@@ -65,8 +65,9 @@ Guidance:
 - **API & tests:** follow `AGENTS.md` and `REVIEW.md` (single lifecycle enum
   per session/turn state, no callback parameters, return handles/streams,
   bound all per-peer state). Write deterministic unit tests on a manual/paused
-  clock covering lookahead pacing, barge-in track rotation and PTS rewind,
-  idle re-anchoring, reconnect deduplication, multi-input attribution,
+  clock covering lookahead pacing, barge-in track rotation with the
+  successor anchored at the media time its first audio is ready, idle
+  re-anchoring, reconnect deduplication, multi-input attribution,
   fanout to multiple subscribers, and optional timeline window pruning.
 
 Public API: a new `moq-agent` workspace crate. Wire: implements
