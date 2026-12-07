@@ -72,7 +72,7 @@ first output so it stays sample-aligned with a raw decoder, as encoders expect, 
 those bounds require that padding to be exact silence and compare only what follows. The
 HE-AAC figure was checked against the source on an afconvert encode: FFmpeg's output
 sits 962 frames behind the 2112-frame core priming afconvert's edit list declares, and
-AudioToolbox's on it.
+AudioToolbox's on it. The same 962 frames align these Fraunhofer-encoded vectors.
 At a flush the converter still holds that much again, past the last packet, where FFmpeg
 stops too, so the backend drops it and every packet readies exactly one output. AC-3 and E-AC-3 are the exception: AudioToolbox trims 256
 frames of the overlap and holds back the last 32 frames, never returning them, so their
@@ -104,7 +104,7 @@ AudioToolbox, measured on macOS 26 on Apple silicon:
 | Family | Maximum RMS error | Maximum peak error | RMS bound | Peak bound |
 | --- | ---: | ---: | ---: | ---: |
 | AAC-LC (speech, stereo tones, 5.1 tones) | 1.336e-3 | 1.044e-2 | 2^-9 | 2^-6 |
-| HE-AAC v1 and v2 speech | 1.401e-7 | 3.118e-6 | 2^-22 | 2^-18 |
+| HE-AAC v1 and v2 tones | 1.419e-6 | 3.374e-5 | 2^-19 | 2^-14 |
 | AC-3 and E-AC-3 5.1 tones | 6.531e-5 | 5.793e-4 | 2^-13 | 2^-10 |
 | MP3 stereo tones | 9.751e-6 | 2.968e-5 | 2^-16 | 2^-15 |
 | FLAC stereo tones | 0 | 0 | 0 | 0 |

@@ -90,8 +90,8 @@ const AUDIOTOOLBOX_AAC: Errors = Errors {
 	peak: power(6),
 };
 const AUDIOTOOLBOX_HE: Errors = Errors {
-	rms: power(22),
-	peak: power(18),
+	rms: power(19),
+	peak: power(14),
 };
 const AUDIOTOOLBOX_DOLBY: Errors = Errors {
 	rms: power(13),
