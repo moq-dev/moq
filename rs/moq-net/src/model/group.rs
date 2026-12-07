@@ -892,7 +892,7 @@ impl Inflate {
 					let entry = Entry {
 						owner: Mutex::new(None),
 						frame: Cached {
-							payload: frame.into(),
+							payload: frame,
 							..slice.frame.clone()
 						},
 						fields: slice.fields.clone(),

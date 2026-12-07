@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
+import { Encoder } from "../flate/encoder.ts";
 import { Producer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
-import { Encoder } from "../flate/encoder.ts";
 import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Varint from "../varint.ts";
 import { frameDecoder, Group, readFrames, type WireFrame } from "./group.ts";

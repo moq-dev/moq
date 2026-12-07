@@ -649,7 +649,11 @@ test("a received slice is capped by the plain size it declares", () => {
 	const group = new Producer(0n);
 	hooks.bindGroupCompression(group, true);
 	const write = (size: number, inflated: number) =>
-		hooks.writeGroupFrame(group, { payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) }, inflated);
+		hooks.writeGroupFrame(
+			group,
+			{ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) },
+			inflated,
+		);
 	expect(() => write(10, MAX + 1)).toThrow(FrameTooLarge);
 	expect(() => write(Encoder.bound(1000) + 1, 1000)).toThrow(FrameTooLarge);
 	expect(hooks.groupFrameCount(group)).toBe(0);

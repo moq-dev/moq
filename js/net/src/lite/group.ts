@@ -1,5 +1,6 @@
 import { race } from "@moq/signals";
 import { error, FrameTooLarge, StreamCode, StreamError } from "../error.ts";
+import { acceptable } from "../flate/group.ts";
 import type * as netGroup from "../group.ts";
 import { hooks } from "../internal.ts";
 import { decodePayload, receiveFrame, type WirePayload } from "../payload.ts";
@@ -8,7 +9,6 @@ import * as Time from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
 import { isDecodeError } from "../util/decode_error.ts";
 import { RESERVED } from "../util/key.ts";
-import { acceptable } from "../flate/group.ts";
 import * as Message from "./message.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 

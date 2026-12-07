@@ -117,7 +117,7 @@ impl Decoder {
 	/// [`Error::MalformedTrack`] if the slice is not DEFLATE or ends the stream, which a group
 	/// never does.
 	pub(super) fn frame(&mut self, slice: &Payload, size: usize) -> Result<Payload> {
-		if slice.len() == 0 {
+		if slice.is_empty() {
 			return match size {
 				0 => Ok(Payload::default()),
 				_ => Err(Error::WrongSize),
@@ -297,7 +297,10 @@ mod test {
 			rest = next;
 			let slice = enc.frame(frame);
 			assert!(slice.len() > CHUNK);
-			assert!(inflate(&mut dec, &slice, len).unwrap() == frame, "{len} byte frame corrupted");
+			assert!(
+				inflate(&mut dec, &slice, len).unwrap() == frame,
+				"{len} byte frame corrupted"
+			);
 		}
 	}
 
@@ -306,8 +309,14 @@ mod test {
 	fn the_declared_size_must_match() {
 		let payload = vec![0u8; 1024];
 		let slice = Encoder::new().frame(&payload);
-		assert!(matches!(inflate(&mut Decoder::new(), &slice, 512), Err(Error::WrongSize)));
-		assert!(matches!(inflate(&mut Decoder::new(), &slice, 2048), Err(Error::WrongSize)));
+		assert!(matches!(
+			inflate(&mut Decoder::new(), &slice, 512),
+			Err(Error::WrongSize)
+		));
+		assert!(matches!(
+			inflate(&mut Decoder::new(), &slice, 2048),
+			Err(Error::WrongSize)
+		));
 		assert!(matches!(inflate(&mut Decoder::new(), b"", 1), Err(Error::WrongSize)));
 	}
 

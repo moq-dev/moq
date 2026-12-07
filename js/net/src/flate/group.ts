@@ -3,9 +3,9 @@ import { StreamCode, StreamError } from "../error.ts";
 import type { Frame } from "../group.ts";
 import { Queue } from "../queue.ts";
 import type { Timestamp } from "../time.ts";
+import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
-import { MAX_FRAME_BYTES } from "../util/limits.ts";
 
 /** A stored slice and its declared plain size. Package-private wire metadata. */
 export interface Stored {

@@ -377,7 +377,10 @@ async fn an_incompressible_frame_at_the_cap_crosses_a_relay() {
 			let mut received = fixture.subscriber.recv_group().await.unwrap().expect("group");
 			let read = received.read_frame().await.unwrap().expect("frame");
 			assert!(read.payload == frame, "{downstream}: the capped frame differs");
-			assert!(received.read_frame().await.unwrap().is_none(), "{downstream}: extra frame");
+			assert!(
+				received.read_frame().await.unwrap().is_none(),
+				"{downstream}: extra frame"
+			);
 		})
 		.await
 		.unwrap_or_else(|_| panic!("{downstream}: timed out"));

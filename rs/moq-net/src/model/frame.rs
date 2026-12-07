@@ -164,7 +164,10 @@ impl Payload {
 			segments.iter().rev().skip(1).all(|segment| segment.len() == SEGMENT),
 			"only the last segment may be short"
 		);
-		debug_assert!(segments.last().is_none_or(|last| !last.is_empty()), "an empty last segment");
+		debug_assert!(
+			segments.last().is_none_or(|last| !last.is_empty()),
+			"an empty last segment"
+		);
 		match segments.len() {
 			0 => Self::default(),
 			1 => Self::Whole(segments.pop().expect("one segment")),
@@ -182,7 +185,6 @@ impl Payload {
 		}
 	}
 
-	#[cfg(feature = "async")]
 	pub fn is_empty(&self) -> bool {
 		self.len() == 0
 	}
