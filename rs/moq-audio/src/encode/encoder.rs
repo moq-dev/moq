@@ -299,7 +299,10 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 ///
 /// Every frame becomes exactly one packet, in order, though a codec that
 /// pipelines returns it from a later call, so the `n`th packet always starts
-/// `n` frames into the stream.
+/// `n` frames into the stream. AAC's stream starts with the encoder's priming
+/// (2112 frames on AudioToolbox), which the AudioSpecificConfig cannot declare:
+/// a [`Producer`](super::Producer) stamps each packet that much earlier, and a
+/// caller publishing packets itself does the same, or the audio decodes late.
 pub struct Encoder {
 	backend: Box<dyn backend::Backend>,
 	config: Config,
@@ -416,8 +419,10 @@ impl Encoder {
 	pub fn set_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
 		let previous = self.backend.bitrate();
 		self.backend.set_bitrate(bitrate.as_bps())?;
-		if bitrate.as_bps() != previous {
-			self.config.bitrate = Some(bitrate);
+		// The rate the codec resolved, which may round the request.
+		let resolved = self.backend.bitrate();
+		if resolved != previous {
+			self.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(resolved));
 		}
 		Ok(())
 	}
@@ -480,9 +485,9 @@ impl Encoder {
 	/// Mark the end of input, so [`receive`](Self::receive) returns every packet
 	/// the codec still holds. Frames encoded afterwards start new input.
 	///
-	/// Pads nothing, so the codec's lookahead stays inside it: reach for this at a
-	/// boundary the packets have to respect, and for [`finish`](Self::finish) at
-	/// the end of the stream.
+	/// Pads nothing, so the codec's lookahead stays inside it, and a codec with
+	/// priming primes again: reach for this at a boundary the packets have to
+	/// respect, and for [`finish`](Self::finish) at the end of the stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
 		self.backend.flush()
 	}

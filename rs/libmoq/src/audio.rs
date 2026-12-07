@@ -527,6 +527,7 @@ pub(crate) fn encoder_config(
 		rated.sample_rate = sample_rate;
 	}
 	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, &rated);
+	// Opus snaps the rated input to a rate it codes, so an explicit rate still wins here.
 	if let Some(sample_rate) = zeroable(output.sample_rate) {
 		config.sample_rate = sample_rate;
 	}

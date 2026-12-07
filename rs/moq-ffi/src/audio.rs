@@ -383,6 +383,11 @@ fn audio_packets(packets: impl IntoIterator<Item = moq_audio::encode::Encoded>) 
 impl MoqAudioEncoder {
 	/// Open a codec-only encoder from codec-side output settings.
 	///
+	/// AAC from a platform encoder starts with its priming (2112 samples on AudioToolbox),
+	/// which the AudioSpecificConfig cannot declare: stamp packet `n` at `n * 1024 - 2112`
+	/// samples, as the audio producer does, or the audio decodes that much late. A flush
+	/// ends the input, so frames encoded after it are primed again.
+	///
 	/// Async and named `open` to match [`MoqVideoEncoder::open`](crate::video::MoqVideoEncoder::open).
 	#[uniffi::constructor]
 	pub async fn open(output: MoqAudioEncoderOutput) -> Result<Arc<Self>, MoqError> {
