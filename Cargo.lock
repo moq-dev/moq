@@ -3694,6 +3694,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kla"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8078936546a04c5ac991e3baaa216542c477279995ae06177cfb43b3e8b0f299"
+dependencies = [
+ "hashbrown 0.17.2",
+ "siphasher",
+]
+
+[[package]]
 name = "kodecs-h264"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4687,6 +4697,7 @@ dependencies = [
  "futures",
  "hashbrown 0.17.2",
  "kio",
+ "kla",
  "libc",
  "moq-net",
  "num_enum",
@@ -5054,6 +5065,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
+ "naga",
  "ndk",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -10443,6 +10455,7 @@ name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -10497,6 +10510,8 @@ dependencies = [
  "md-5 0.11.0",
  "memchr",
  "mio",
+ "naga",
+ "naga-types",
  "nom 7.1.3",
  "nom 8.0.0",
  "num-bigint",

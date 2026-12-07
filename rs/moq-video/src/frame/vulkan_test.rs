@@ -1,7 +1,9 @@
 use std::ffi::CStr;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::atomic::AtomicPtr;
 
 use ash::vk;
+#[cfg(feature = "nvidia")]
 use cudarc::driver::sys;
 
 use super::*;
@@ -10,24 +12,30 @@ use super::*;
 /// distinct identities, CUDA imports it once, and the same producer slot makes
 /// sixteen synchronized round trips. The one CUDA-to-host copy per iteration is
 /// test instrumentation; the production API exposes no CPU pixel path.
+#[cfg(feature = "nvidia")]
 #[tokio::test]
 #[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external-memory support"]
 async fn vulkan_cuda_slot_reuse_and_teardown() {
-	let mut producer = Producer::new(Size::new(64, 32)).expect("NVIDIA Vulkan device required by opted-in test");
+	let producer = Producer::new(Size::new(64, 32)).expect("NVIDIA Vulkan device required by opted-in test");
 
 	let importer = super::super::cuda_vulkan::Importer::new(0).expect("CUDA importer");
-	let image = producer.contract(Format::Rgba8);
+	let image = producer.contract();
 	let (released, release) = tokio::sync::oneshot::channel();
 	let owner = Owner(Some(released));
-	let mut slot = Slot::new(producer.export(), image, owner).expect("import Vulkan image into CUDA");
+	// SAFETY: the slot owns the exact producer whose handles it exports.
+	let mut slot =
+		unsafe { Slot::new(producer.export(), image, (producer, owner)) }.expect("import Vulkan image into CUDA");
 
 	for identity in 1u8..=16 {
 		let ready = u64::from(identity) * 2 - 1;
 		let complete = ready + 1;
-		producer.clear(identity, (ready > 1).then_some(ready - 1), ready);
+		slot.owner_mut()
+			.0
+			.clear(identity, (ready > 1).then_some(ready - 1), ready);
 		eprintln!("vulkan clear identity={identity} ready={ready}");
 
-		let (frame, mut completion) = slot.publish(Timeline::new(ready, complete).unwrap()).unwrap();
+		// SAFETY: clear submitted the release and timeline signal.
+		let (frame, mut completion) = unsafe { slot.publish(Timeline::new(ready, complete).unwrap()) }.unwrap();
 		let held = frame.clone();
 		let imported = importer.import(&frame).expect("CUDA image import");
 		let pixels = readback(&imported);
@@ -48,8 +56,9 @@ async fn vulkan_cuda_slot_reuse_and_teardown() {
 	// Cancellation drops the receiver, but the completion worker still makes
 	// progress and release the producer-owned slot after GPU completion.
 	let ready = 33;
-	producer.clear(33, Some(32), ready);
-	let (frame, completion) = slot.publish(Timeline::new(ready, 34).unwrap()).unwrap();
+	slot.owner_mut().0.clear(33, Some(32), ready);
+	// SAFETY: clear submitted the release and timeline signal.
+	let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, 34).unwrap()) }.unwrap();
 	drop(completion);
 	drop(importer.import(&frame).expect("CUDA image import"));
 	drop(frame);
@@ -58,9 +67,11 @@ async fn vulkan_cuda_slot_reuse_and_teardown() {
 	eprintln!("cancelled consumer drained; imported resources and producer owner released");
 }
 
+#[cfg(feature = "nvidia")]
 #[derive(Debug)]
 struct Owner(Option<tokio::sync::oneshot::Sender<()>>);
 
+#[cfg(feature = "nvidia")]
 impl Drop for Owner {
 	fn drop(&mut self) {
 		if let Some(released) = self.0.take() {
@@ -69,6 +80,7 @@ impl Drop for Owner {
 	}
 }
 
+#[cfg(feature = "nvidia")]
 fn readback(frame: &super::super::cuda_vulkan::Frame) -> Vec<u8> {
 	let width = frame.width() as usize;
 	let height = frame.height() as usize;
@@ -111,30 +123,38 @@ pub(crate) struct Producer {
 	device: ash::Device,
 	queue: vk::Queue,
 	command_pool: vk::CommandPool,
+	queue_family: u32,
+	format: Format,
 	image: vk::Image,
 	memory: vk::DeviceMemory,
 	semaphore: vk::Semaphore,
 	/// Host-visible staging for `upload`, mapped for the producer's lifetime.
 	staging: vk::Buffer,
 	staging_memory: vk::DeviceMemory,
-	staging_ptr: *mut u8,
+	staging_ptr: AtomicPtr<u8>,
 	pub(crate) uuid: [u8; 16],
 	pub(crate) driver_uuid: [u8; 16],
 	pub(crate) memory_type: u32,
 	pub(crate) size: Size,
 	pub(crate) allocation_size: u64,
 	first: bool,
-	pending_commands: Vec<vk::CommandBuffer>,
+	fence: vk::Fence,
+	command: vk::CommandBuffer,
 }
 
 impl Producer {
+	#[cfg(feature = "nvidia")]
 	pub(crate) fn new(size: Size) -> Option<Self> {
-		// SAFETY: ash loads the system Vulkan loader and all owned handles are
-		// destroyed in reverse order by Producer::drop.
-		unsafe { Self::open(size).ok() }
+		Self::on(size, 0x10de, Format::Rgba8).ok()
 	}
 
-	unsafe fn open(size: Size) -> anyhow::Result<Self> {
+	pub(crate) fn on(size: Size, vendor: u32, format: Format) -> anyhow::Result<Self> {
+		// SAFETY: ash loads the system Vulkan loader and all owned handles are
+		// destroyed in reverse order by Producer::drop.
+		unsafe { Self::open(size, vendor, format) }
+	}
+
+	unsafe fn open(size: Size, vendor: u32, format: Format) -> anyhow::Result<Self> {
 		let entry = unsafe { ash::Entry::load()? };
 		let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
 		let instance =
@@ -143,7 +163,7 @@ impl Producer {
 		let mut selected = None;
 		for physical in unsafe { instance.enumerate_physical_devices()? } {
 			let properties = unsafe { instance.get_physical_device_properties(physical) };
-			if properties.vendor_id != 0x10de {
+			if properties.vendor_id != vendor {
 				continue;
 			}
 			let queue_family = unsafe { instance.get_physical_device_queue_family_properties(physical) }
@@ -160,7 +180,7 @@ impl Producer {
 			}
 		}
 		let (physical, queue_family, properties) =
-			selected.ok_or_else(|| anyhow::anyhow!("no NVIDIA Vulkan device"))?;
+			selected.ok_or_else(|| anyhow::anyhow!("no Vulkan device for vendor {vendor:#x}"))?;
 
 		let mut id = vk::PhysicalDeviceIDProperties::default();
 		let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
@@ -194,22 +214,7 @@ impl Producer {
 
 		let mut external =
 			vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-		let image_info = vk::ImageCreateInfo::default()
-			.push_next(&mut external)
-			.image_type(vk::ImageType::TYPE_2D)
-			.format(vk::Format::R8G8B8A8_UNORM)
-			.extent(vk::Extent3D {
-				width: size.width,
-				height: size.height,
-				depth: 1,
-			})
-			.mip_levels(1)
-			.array_layers(1)
-			.samples(vk::SampleCountFlags::TYPE_1)
-			.tiling(vk::ImageTiling::OPTIMAL)
-			.usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE)
-			.sharing_mode(vk::SharingMode::EXCLUSIVE)
-			.initial_layout(vk::ImageLayout::UNDEFINED);
+		let image_info = ash_contract::image(size, format).push_next(&mut external);
 		let image = unsafe { device.create_image(&image_info, None)? };
 		let requirements = unsafe { device.get_image_memory_requirements(image) };
 		let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -283,29 +288,48 @@ impl Producer {
 				.cast::<u8>()
 		};
 
+		// SAFETY: the command pool belongs to this device and the fence is idle.
+		let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+		let command = unsafe {
+			device.allocate_command_buffers(
+				&vk::CommandBufferAllocateInfo::default()
+					.command_pool(command_pool)
+					.level(vk::CommandBufferLevel::PRIMARY)
+					.command_buffer_count(1),
+			)?
+		}[0];
+
 		Ok(Self {
 			_entry: entry,
 			instance,
 			device,
 			queue,
 			command_pool,
+			queue_family,
+			format,
 			image,
 			memory,
 			semaphore,
 			staging,
 			staging_memory,
-			staging_ptr,
+			staging_ptr: AtomicPtr::new(staging_ptr),
 			uuid,
 			driver_uuid: id.driver_uuid,
 			memory_type,
 			size,
 			allocation_size: requirements.size,
 			first: true,
-			pending_commands: Vec::new(),
+			fence,
+			command,
 		})
 	}
 
-	pub(crate) fn contract(&self, format: Format) -> Image {
+	pub(crate) fn slot(self) -> Slot<Self> {
+		// SAFETY: the slot owns the exact producer whose handles it exports.
+		unsafe { Slot::new(self.export(), self.contract(), self) }.unwrap()
+	}
+
+	pub(crate) fn contract(&self) -> Image {
 		Image {
 			device: Device {
 				device_uuid: self.uuid,
@@ -317,7 +341,7 @@ impl Producer {
 			},
 			size: self.size,
 			allocation_size: self.allocation_size,
-			format,
+			format: self.format,
 		}
 	}
 
@@ -352,6 +376,7 @@ impl Producer {
 	}
 
 	/// Clear the whole image to a color derived from `identity`.
+	#[cfg(feature = "nvidia")]
 	fn clear(&mut self, identity: u8, wait: Option<u64>, signal: u64) {
 		let color = vk::ClearColorValue {
 			float32: [
@@ -375,7 +400,7 @@ impl Producer {
 		);
 		// SAFETY: the mapping is `pixels.len()` bytes and stays mapped until
 		// drop; the previous upload's copy finished before the slot came back.
-		unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.staging_ptr, pixels.len()) };
+		unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), *self.staging_ptr.get_mut(), pixels.len()) };
 		let staging = self.staging;
 		let extent = vk::Extent3D {
 			width: self.size.width,
@@ -403,33 +428,21 @@ impl Producer {
 		signal: u64,
 		record: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Image, vk::ImageSubresourceRange),
 	) {
-		if !self.pending_commands.is_empty() {
-			// The caller only starts the next transfer after CUDA returned the
-			// slot, which is later than this queue submission and its external
-			// signal.
+		let command = self.command;
+		if !self.first {
+			// SAFETY: the previous submission owns this fence. Waiting locally
+			// makes its command buffer reusable independently of the importer's timeline.
 			unsafe {
 				self.device
-					.free_command_buffers(self.command_pool, &self.pending_commands)
-			};
-			self.pending_commands.clear();
+					.wait_for_fences(&[self.fence], true, u64::MAX)
+					.expect("wait for producer transfer");
+				self.device.reset_fences(&[self.fence]).expect("reset producer fence");
+				self.device
+					.reset_command_pool(self.command_pool, vk::CommandPoolResetFlags::empty())
+					.expect("reset producer command buffer");
+			}
 		}
-		let command = unsafe {
-			self.device
-				.allocate_command_buffers(
-					&vk::CommandBufferAllocateInfo::default()
-						.command_pool(self.command_pool)
-						.level(vk::CommandBufferLevel::PRIMARY)
-						.command_buffer_count(1),
-				)
-				.expect("allocate Vulkan command buffer")[0]
-		};
-		let range = vk::ImageSubresourceRange {
-			aspect_mask: vk::ImageAspectFlags::COLOR,
-			base_mip_level: 0,
-			level_count: 1,
-			base_array_layer: 0,
-			layer_count: 1,
-		};
+		let range = ash_contract::RANGE;
 		unsafe {
 			self.device
 				.begin_command_buffer(
@@ -437,37 +450,34 @@ impl Producer {
 					&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
 				)
 				.expect("begin Vulkan commands");
-			let barrier = vk::ImageMemoryBarrier::default()
-				.src_access_mask(if self.first {
-					vk::AccessFlags::empty()
-				} else {
-					vk::AccessFlags::MEMORY_READ
-				})
-				.dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-				.old_layout(if self.first {
-					vk::ImageLayout::UNDEFINED
-				} else {
-					vk::ImageLayout::GENERAL
-				})
-				.new_layout(vk::ImageLayout::GENERAL)
-				.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-				.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-				.image(self.image)
-				.subresource_range(range);
+			let acquire = if self.first {
+				ash_contract::ownership(self.image, vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+					.old_layout(vk::ImageLayout::UNDEFINED)
+			} else {
+				ash_contract::ownership(self.image, vk::QUEUE_FAMILY_EXTERNAL, self.queue_family)
+			}
+			.dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
 			self.device.cmd_pipeline_barrier(
 				command,
-				if self.first {
-					vk::PipelineStageFlags::TOP_OF_PIPE
-				} else {
-					vk::PipelineStageFlags::ALL_COMMANDS
-				},
+				vk::PipelineStageFlags::TOP_OF_PIPE,
 				vk::PipelineStageFlags::TRANSFER,
 				vk::DependencyFlags::empty(),
 				&[],
 				&[],
-				&[barrier],
+				&[acquire],
 			);
 			record(&self.device, command, self.image, range);
+			let release = ash_contract::ownership(self.image, self.queue_family, vk::QUEUE_FAMILY_EXTERNAL)
+				.src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+			self.device.cmd_pipeline_barrier(
+				command,
+				vk::PipelineStageFlags::TRANSFER,
+				vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+				vk::DependencyFlags::empty(),
+				&[],
+				&[],
+				&[release],
+			);
 			self.device.end_command_buffer(command).expect("end Vulkan commands");
 		}
 
@@ -477,7 +487,7 @@ impl Producer {
 			.wait_semaphore_values(&waits)
 			.signal_semaphore_values(&signals);
 		let wait_semaphores = wait.map_or_else(Vec::new, |_| vec![self.semaphore]);
-		let stages = wait.map_or_else(Vec::new, |_| vec![vk::PipelineStageFlags::TRANSFER]);
+		let stages = wait.map_or_else(Vec::new, |_| vec![vk::PipelineStageFlags::ALL_COMMANDS]);
 		let commands = [command];
 		let signal_semaphores = [self.semaphore];
 		let submit = vk::SubmitInfo::default()
@@ -486,8 +496,7 @@ impl Producer {
 			.wait_dst_stage_mask(&stages)
 			.command_buffers(&commands)
 			.signal_semaphores(&signal_semaphores);
-		unsafe { self.device.queue_submit(self.queue, &[submit], vk::Fence::null()) }.expect("submit Vulkan transfer");
-		self.pending_commands.push(command);
+		unsafe { self.device.queue_submit(self.queue, &[submit], self.fence) }.expect("submit Vulkan transfer");
 		self.first = false;
 	}
 }
@@ -499,6 +508,7 @@ impl Drop for Producer {
 			self.device.unmap_memory(self.staging_memory);
 			self.device.destroy_buffer(self.staging, None);
 			self.device.free_memory(self.staging_memory, None);
+			self.device.destroy_fence(self.fence, None);
 			self.device.destroy_command_pool(self.command_pool, None);
 			self.device.destroy_semaphore(self.semaphore, None);
 			self.device.destroy_image(self.image, None);
@@ -523,4 +533,164 @@ fn vulkan_gpu_device() {
 		.any(|physical| unsafe { instance.get_physical_device_properties(physical) }.vendor_id == vendor);
 	unsafe { instance.destroy_instance(None) };
 	assert!(found, "no Vulkan driver exposes detected PCI GPU vendor {vendor:#x}");
+}
+
+#[cfg(feature = "vulkan-video")]
+#[tokio::test]
+#[ignore = "requires AMD RADV with H.264 and H.265 Vulkan Video encode; run just rs gpu"]
+async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
+	use crate::encode::{Codec, Config, Encoder};
+	use crate::{Color, FrameRate, Surface};
+	use moq_net::Timestamp;
+
+	let size = Size::new(320, 192);
+	let producer = Producer::on(size, 0x1002, Format::Bgra8).expect("AMD RADV producer");
+	let device = producer.contract().device;
+	let mut slot = producer.slot();
+	let mut renditions = Vec::new();
+	for codec in [Codec::H264, Codec::H265] {
+		for output in [size, Size::new(166, 98)] {
+			let mut config = Config::new(output.width, output.height, FrameRate::new(30, 1).unwrap());
+			config.input = Some(device);
+			config.color = Some(Color::BT709);
+			config.codec = codec;
+			let rendition = config
+				.probe()
+				.await
+				.expect("describe the external rendition before any frame arrives");
+			assert_eq!(rendition.coded_width, Some(output.width));
+			assert_eq!(rendition.coded_height, Some(output.height));
+			let encoder = Encoder::new(&config).expect("open an AMD Vulkan encoder with this profile");
+			assert_eq!(encoder.name(), "vulkan");
+			renditions.push((codec, output, encoder));
+		}
+	}
+	// Vary both axes and the capture identity. Decoding on the host verifies
+	// cropping, chroma order, scaling, references, and which capture survived.
+	for capture in 0..6 {
+		let red = 240 - capture as u8 * 20;
+		let mut bgra = Vec::new();
+		for y in 0..size.height {
+			for x in 0..size.width {
+				bgra.extend_from_slice(&[
+					if y >= size.height / 2 { 220 } else { 0 },
+					if x >= size.width / 2 { 180 } else { 0 },
+					red,
+					255,
+				]);
+			}
+		}
+		let ready = capture * 2 + 1;
+		slot.owner_mut()
+			.upload(&bgra, (capture > 0).then_some(ready - 1), ready);
+		// SAFETY: the upload acquired a reused slot and queued the release before ready.
+		let (surface, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
+		let timestamp = Timestamp::from_micros(capture * 33_333).unwrap();
+		let frame = crate::Frame::new(timestamp, Surface::Vulkan(surface));
+		for (_, _, encoder) in &mut renditions {
+			if capture == 2 {
+				// A raise past the advertised level's limit is refused and changes
+				// nothing; adapting downwards retunes live.
+				let opening = encoder.bitrate();
+				let past = moq_net::bandwidth::Rate::from_bps(1_000_000_000);
+				assert!(encoder.set_bitrate(past).is_err());
+				assert_eq!(encoder.bitrate(), opening);
+				let half = moq_net::bandwidth::Rate::from_bps(opening.as_bps() / 2);
+				encoder.set_bitrate(half).unwrap();
+			}
+			if capture == 4 {
+				encoder.cut().unwrap();
+			}
+			encoder.encode(&frame).unwrap();
+		}
+		drop(frame);
+		slot = completion.wait().await.unwrap();
+	}
+	for (codec, size, mut encoder) in renditions {
+		let mut packets = Vec::new();
+		encoder.flush().unwrap();
+		while let Some(packet) = encoder.receive().unwrap() {
+			packets.push(packet);
+		}
+		assert_eq!(packets.len(), 6);
+		for (i, packet) in packets.iter().enumerate() {
+			assert_eq!(packet.keyframe, i == 0 || i == 4);
+			assert_eq!(packet.timestamp, Timestamp::from_micros(i as u64 * 33_333).unwrap());
+		}
+		// Decode each group independently to prove a reader can join at the cut.
+		let mut frames = decode_rgb(codec, &packets[..4]);
+		frames.extend(decode_rgb(codec, &packets[4..]));
+		let stride = size.width as usize * 3;
+		let bytes = stride * size.height as usize;
+		assert_eq!(frames.len(), bytes * 6);
+		for (i, frame) in frames.chunks_exact(bytes).enumerate() {
+			for (x, y, green, blue) in [(1, 1, 0, 0), (3, 1, 180, 0), (1, 3, 0, 220), (3, 3, 180, 220)] {
+				let offset = y * size.height as usize / 4 * stride + x * size.width as usize / 4 * 3;
+				let expected = [240 - i as u8 * 20, green, blue];
+				for (actual, expected) in frame[offset..offset + 3].iter().zip(expected) {
+					assert!(
+						actual.abs_diff(expected) < 22,
+						"{codec:?} {size} frame {i} at {x},{y}: {:?}, expected channel {expected}",
+						&frame[offset..offset + 3]
+					);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(feature = "vulkan-video")]
+fn decode_rgb(codec: crate::encode::Codec, packets: &[crate::encode::Encoded]) -> Vec<u8> {
+	use std::{
+		io::Write,
+		process::{Command, Stdio},
+	};
+	let format = match codec {
+		crate::encode::Codec::H264 => "h264",
+		crate::encode::Codec::H265 => "hevc",
+	};
+	let mut ffmpeg = Command::new("ffmpeg")
+		.args([
+			"-hide_banner",
+			"-loglevel",
+			"error",
+			"-xerror",
+			"-threads",
+			"1",
+			"-f",
+			format,
+			"-i",
+			"pipe:0",
+			"-f",
+			"rawvideo",
+			"-threads",
+			"1",
+			"-pix_fmt",
+			"rgb24",
+			"pipe:1",
+		])
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.expect("ffmpeg software decoder");
+	let mut input = ffmpeg.stdin.take().unwrap();
+	let result = std::thread::scope(|scope| {
+		let write = scope.spawn(move || {
+			for packet in packets {
+				input.write_all(&packet.payload)?;
+			}
+			Ok::<_, std::io::Error>(())
+		});
+		let result = ffmpeg.wait_with_output().unwrap();
+		let written = write.join().unwrap();
+		assert!(
+			result.status.success(),
+			"ffmpeg: {}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+		written.unwrap();
+		result
+	});
+	result.stdout
 }

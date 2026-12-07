@@ -5434,17 +5434,21 @@ async fn a_restored_end_owes_what_a_narrower_one_cut_out() {
 	assert_eq!(join.run.owed(), served..start);
 }
 
-/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start and
-/// end, served a random number of steps between them, name exactly what a brute-force model
-/// owes: every drop goes out within the ranges asked for when it does, and once served, every
-/// key the ranges ask for between where delivery starts and where it first started is told.
+/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start, end,
+/// and budget, served a random number of steps between them, name exactly what a brute-force
+/// model owes: every drop goes out within the ranges asked for when it does and names no cached
+/// group, which a wider budget may still serve, and once served, every key the ranges ask for
+/// between where delivery starts and where it first started is told.
 #[kio::test]
 async fn what_a_lowered_start_owes_matches_a_model() {
 	use rand::{RngExt, SeedableRng};
-	// Within the ranges asked for. A group served before they moved off it goes out as a drop
-	// once its stream is cut, which is no verdict on history.
+	// Within the ranges asked for, over gaps alone. A group served before they moved off it goes
+	// out as a drop once its stream is cut, which is no verdict on history.
 	let within = |low: u64, high: u64, start: Option<u64>, end: Option<u64>| {
-		(low == high && low.is_multiple_of(20)) || (start.unwrap_or(0) <= low && end.is_none_or(|end| high <= end))
+		(low == high && low.is_multiple_of(20))
+			|| (start.unwrap_or(0) <= low
+				&& end.is_none_or(|end| high <= end)
+				&& !(low..=high).any(|key| key.is_multiple_of(20)))
 	};
 	for routed in [false, true] {
 		let mut rng = rand::rngs::StdRng::seed_from_u64(0x6f776564);
@@ -5453,20 +5457,22 @@ async fn what_a_lowered_start_owes_matches_a_model() {
 			let first = join.start;
 			let mut seen = join.drops().await.len();
 			let (mut start, mut end): (Option<u64>, Option<u64>) = (None, None);
+			let mut max = 100;
 			let mut trace = Vec::new();
 			for _ in 0..8 {
 				let floor = start.unwrap_or(0);
-				match rng.random_range(0..4) {
+				match rng.random_range(0..5) {
 					0 => start = Some(rng.random_range(0..floor.max(1))),
 					1 => start = Some(rng.random_range(floor..first)),
 					2 => end = Some(rng.random_range(start.unwrap_or(0)..first)),
-					_ => end = None,
+					3 => end = None,
+					_ => max = [50, 100, 200, 400][rng.random_range(0..4)],
 				}
 				if end.is_some_and(|end| end < start.unwrap_or(0)) {
 					end = start;
 				}
-				trace.push((start, end));
-				join.restate(start, end, 100);
+				trace.push((start, end, max));
+				join.restate(start, end, max);
 				let steps = rng.random_range(0..40);
 				for _ in 0..steps {
 					// Each step its own poll, as the session's would be.
@@ -5564,10 +5570,12 @@ fn a_fresh_start_judges_within_the_cap_and_defers_to_an_answering_upstream() {
 	assert_eq!(reader.fresh_start(0, budget, None), 0);
 }
 
-/// A wider budget serves the cached groups it newly covers below the start, and names the gaps
-/// between them and the history below them as one stale drop, not a drop per gap and group: a
-/// lite-06 track keyed by timestamp holds thousands a minute. On lite-05 the start pins the
-/// floor, so it serves none. A start lowered after that names nothing left untold.
+/// A wider budget serves the cached groups it newly covers below the start, names the gaps
+/// between them, and of the history below them only the drop reaching up to the lowest: the
+/// stale groups past it a still wider budget may serve, and naming each gap past them would cost
+/// a drop per gap and group, as a lite-06 track keyed by timestamp holds thousands a minute. On
+/// lite-05 the start pins the floor, so it serves none. A start lowered after that names every
+/// gap left untold.
 #[kio::test]
 async fn a_widened_budget_names_the_history_once() {
 	for (version, routed) in [Version::Lite05, Version::Lite06]
@@ -5580,8 +5588,9 @@ async fn a_widened_budget_names_the_history_once() {
 		let mut widened = join.drops().await;
 		widened.sort();
 		let covered: Vec<_> = match version.resolves_start() {
-			true => std::iter::once((0, start - 101))
-				.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+			true => (start - 120..start - 20)
+				.step_by(20)
+				.map(|key| (key + 1, key + 19))
 				.collect(),
 			false => Vec::new(),
 		};
@@ -5605,8 +5614,8 @@ async fn a_widened_budget_names_the_history_once() {
 }
 
 /// A relay's copy whose own feed starts above history it holds from an earlier feed vouches
-/// for none of that history, so a wider budget names what the copy vouches for once and none
-/// of the rest: the scan holds it below where delivery starts.
+/// for none of that history, so a wider budget names none of it: the scan holds it below where
+/// delivery starts.
 #[kio::test]
 async fn a_widened_budget_names_no_history_below_a_copys_feed() {
 	let mut join = GappedJoin::fed(Version::Lite06, true, Some(500)).await;
@@ -5614,8 +5623,9 @@ async fn a_widened_budget_names_no_history_below_a_copys_feed() {
 	join.update(None, 200);
 	let mut widened = join.drops().await;
 	widened.sort();
-	let covered: Vec<_> = std::iter::once((500, start - 101))
-		.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+	let covered: Vec<_> = (start - 120..start - 20)
+		.step_by(20)
+		.map(|key| (key + 1, key + 19))
 		.collect();
 	assert_eq!(widened, covered);
 }
@@ -5651,10 +5661,112 @@ async fn back_to_back_widenings_name_the_history_of_the_last() {
 	join.update(None, 200);
 	let mut widened = join.drops().await;
 	widened.sort();
-	let covered: Vec<_> = std::iter::once((0, start - 101))
-		.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+	let covered: Vec<_> = (start - 120..start - 20)
+		.step_by(20)
+		.map(|key| (key + 1, key + 19))
 		.collect();
 	assert_eq!(widened, covered);
+}
+
+/// A narrower budget names none of the cached history below the start, so a wider one after it
+/// still serves every group it re-offers there, and a wider one still the groups below those:
+/// only drops and skips are final, never a group a budget left stale.
+#[kio::test]
+async fn a_narrowed_budget_leaves_the_history_a_later_widening_serves() {
+	for routed in [false, true] {
+		let mut join = GappedJoin::new(Version::Lite06, routed).await;
+		let start = join.start;
+		join.update(None, 50);
+		assert_eq!(join.drops().await, [], "routed {routed}: a narrowed budget");
+		let mut named = 0;
+		for (max, placed) in [(200, start - 100), (400, start - 300)] {
+			join.update(None, max);
+			let drops = join.drops().await;
+			let widened = &drops[named..];
+			named = drops.len();
+			assert_eq!(
+				join.run.answer.resolved(),
+				Some(placed),
+				"routed {routed}: delivery starts at the lowest group {max} ms re-offers"
+			);
+			for key in (placed..start).step_by(20) {
+				assert!(
+					join.run.track.record().told(key),
+					"routed {routed}: {max} ms, group {key}"
+				);
+				assert!(
+					widened.iter().all(|&(first, last)| key < first || key > last),
+					"routed {routed}: {max} ms dropped group {key}: {widened:?}"
+				);
+			}
+			assert!(
+				widened.contains(&(placed - 19, placed - 1)),
+				"routed {routed}: {max} ms names the drop below the lowest group: {widened:?}"
+			);
+		}
+	}
+}
+
+/// History a widening named is withdrawable until it goes out, so a fold under cache debt
+/// leaves it. A second widening read before it drains takes it back, judging it afresh, and a
+/// start lowered later still owes it, rather than finding it settled though no drop went out.
+#[kio::test]
+async fn a_double_widening_under_cache_debt_leaves_the_queued_history_owed() {
+	let pool = crate::cache::Pool::unbounded();
+	let info = Arc::new(crate::broadcast::Info {
+		pool: pool.clone(),
+		..Default::default()
+	});
+	let mut track = track::Producer::new(info, "test", track::Info::timed());
+	// Two old groups below the live ones, each with the keys up to the next dropped: the history
+	// a widening names then reaches down to the oldest, so a fold could raise the floor over it.
+	for (key, next) in [(0, 700), (700, 880)] {
+		write_group(&mut track, key, key);
+		track.drop_groups(key + 1..next);
+	}
+	for key in (880..1000).step_by(20) {
+		write_group(&mut track, key, key);
+		track.drop_groups(key + 1..key + 20);
+	}
+	let subscription = track::Subscription::default().with_max(Duration::from_millis(100));
+	let subscriber = track.subscribe(subscription);
+	let (mut run, mut writer, log) = lite_run(Version::Lite06, SinkSession::new(Log::default()), subscriber);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.answer.resolved(), Some(880));
+	let joined = drops(&mut writer, &log, Version::Lite06).await.len();
+	let update = |run: &mut TrackRun, start: Option<u64>, max: u64| {
+		run.replace(lite::SubscribeUpdate {
+			wanted_group: None,
+			order: crate::track::Order::Descending,
+			priority: 1,
+			max_delay: Some(Duration::from_millis(max)),
+			ranges: vec![lite::Range::span(start, 0, None, None)],
+		})
+	};
+	// 200 ms re-offers the group at 700 and queues the drop below it; 250 ms leaves 0 stale.
+	update(&mut run, None, 200);
+	assert!(run.track.record().told(650), "queued");
+	// The pool runs short before it drains, so the next update's settle folds what is final.
+	pool.resize(1);
+	run.track.owe(u64::MAX);
+	update(&mut run, None, 250);
+	assert!(!run.track.record().folded(650), "folded while queued");
+	pool.resize(None);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	// The pressure shed the old groups and their drops; the drops arrive again, as a relay's
+	// upstream sends them once a lowered start asks.
+	track.drop_groups(1..700);
+	update(&mut run, Some(1), 250);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let named = drops(&mut writer, &log, Version::Lite06).await.split_off(joined);
+	assert_eq!(
+		named
+			.iter()
+			.filter(|&&(first, last)| first <= 650 && 650 <= last)
+			.count(),
+		1,
+		"{named:?}"
+	);
 }
 
 /// History a widening named that has yet to go out is judged again by an update keeping the

@@ -263,7 +263,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Origin (advanced)
 
-- **`OriginProducer(*, cache_capacity_bytes=None, proxy=False, standby=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, `proxy` to forward broadcasts between sessions as a relay does (on moq-lite-07, an origin otherwise sends a peer only the broadcasts published on it), and `standby` to move a track read through a peer to the next-best route to the same publisher once the route it reads falls behind.
+- **`OriginProducer(*, cache_capacity_bytes=None, proxy=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, and `proxy` to forward broadcasts between sessions as a relay does: on moq-lite-07, an origin otherwise sends a peer only the broadcasts published on it.
   - `.consume() → OriginConsumer`
   - `.route(path, *, hidden=False, cost=0, identity=None) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity by default. For a stable stream, pass `identity=moq.StableIdentity(id=camera, epoch=run)` to `.route()` or `.claim()`.
   - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.

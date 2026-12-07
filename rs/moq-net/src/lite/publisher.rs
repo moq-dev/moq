@@ -57,7 +57,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then does a publication outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
+	/// outside our grant abort.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
@@ -261,8 +262,9 @@ pub(super) struct Publisher {
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
-	/// Aborts the session on a publication outside our grant (dialing side only), boxed
-	/// because a server holds none and its state is most of this struct.
+	/// Aborts the session on a publication outside our grant (dialing side only, and not on
+	/// a cluster link), boxed because a server holds none and its state is most of this
+	/// struct.
 	enforce: Option<Box<Enforce>>,
 }
 
@@ -273,7 +275,10 @@ impl Publisher {
 		// across every session, required for cross-session loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
 		let accept = config.session.clone();
-		let enforce = (config.client && config.version.has_auth()).then(Box::<Enforce>::default);
+		// A cluster link serves every broadcast its origin holds, so a grant narrower than
+		// that only bounds what crosses: the answer leaves the rest out.
+		let enforce = (config.client && config.version.has_auth() && config.origin.link() == origin::Link::Local)
+			.then(Box::<Enforce>::default);
 		Self {
 			enforce,
 			shared: Arc::new(Shared {
@@ -4383,9 +4388,9 @@ struct TrackRun {
 	refused: Option<Error>,
 	// Where delivery starts, which SUBSCRIBE_START reports.
 	answer: Answer,
-	/// Before lite-07: the history an update named, told already, to go out as drops one per
-	/// step; see [`Self::name_history`].
-	history: VecDeque<(Range<u64>, Hole)>,
+	/// Before lite-07: the history an update named, told as withdrawable until it goes out as
+	/// drops one per step; see [`Self::name_history`].
+	history: VecDeque<Range<u64>>,
 	/// Before lite-07: where delivery first started, once a lowered start owes the drops below
 	/// it; see [`Self::owed`].
 	first_start: Option<u64>,
@@ -4745,21 +4750,25 @@ impl TrackRun {
 	}
 
 	/// Before lite-07, after an update that names no start and changes the budget, `before` the
-	/// widest it was: name the history below the first group the budget reaches, and below where
-	/// delivery started, as one stale drop. The budget places delivery afresh, so the change judges
-	/// that history again, which a rescan would name gap by gap and group by group, though the
-	/// subscriber is owed none of it: a lite-06 track keyed by timestamp holds a gap per group,
-	/// thousands a minute. Only the history this copy vouches for, from where a join with no budget
-	/// would start: a relay's copy below where its own feed starts may still receive the groups a
-	/// wider budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
-	/// lowers the start as it is served, owing the gaps between them (see [`Self::lower_from`]).
+	/// widest it was: name the history just below the first group the budget reaches, and below
+	/// where delivery started, as one drop. The budget places delivery afresh, so a reader filling
+	/// below the new start (a relay whose reader reaches lower) learns nothing there exists, as the
+	/// join's [`Self::name_skipped`] tells it below the first start. Only the verdicts reaching up
+	/// to that group unbroken that no later budget change can reverse: drops and skips, never a cached
+	/// group or a stale run, which a wider budget or a capped read may still serve, nor a key this
+	/// copy let go of, which upstream may still deliver. Naming every gap and group would cost a
+	/// drop each, and a lite-06 track keyed by timestamp holds a gap per group, thousands a minute;
+	/// they stay untold until a start lowered to them owes them (see [`Self::lower_from`]). Only
+	/// the history this copy vouches for, from where a join with no budget would start: a relay's
+	/// copy below where its own feed starts may still receive the groups a wider budget re-offers
+	/// upstream, and the upstream's drops of the rest.
 	fn name_history(&mut self, before: Duration) {
 		let budget = self.track.subscription().widest();
 		// History an earlier change named that has yet to go out is judged again under this
 		// update, whatever it changed, which may serve some of it or end before it: only the wire
 		// settles a key for good.
 		let pending = !self.history.is_empty();
-		for (range, _) in std::mem::take(&mut self.history) {
+		for range in std::mem::take(&mut self.history) {
 			self.track.record_mut().untell(range);
 		}
 		if budget == before && !pending {
@@ -4775,20 +4784,53 @@ impl TrackRun {
 			.min(self.track.join_start(self.floor, budget))
 			.min(from);
 		let vouched = self.track.join_start(self.floor, Duration::MAX);
-		if vouched >= placed {
+		let Some(reach) = self.final_reach(vouched..placed) else {
 			return;
-		}
-		// The scan leaves what it reached below the start untold, so it is named with the rest
-		// and the drop is one run per stretch untold. The wire is told, so these keys stay
-		// settled, as every drop leaves them.
+		};
+		// Withdrawable until it goes out: a fold under cache debt settles only what is final, so
+		// an update before then can still take it back.
 		let record = self.track.record_mut();
-		let history = record.untold(vouched..placed);
+		let history = record.untold(reach..placed);
 		for gap in history.iter() {
-			record.tell(gap.clone(), Report::Final);
+			record.tell(gap.clone(), Report::Withdrawable);
 		}
-		let hole = Hole::stale(budget);
-		self.history
-			.extend(history.into_iter().map(|range| (range, hole.clone())));
+		self.history.extend(history);
+	}
+
+	/// The lowest key of `keys` from which up to its end every key is a verdict no budget change
+	/// reverses (a drop or a skip, not a stale run), `None` when the key just below its end is
+	/// not. Found by a binary search that walks each verdict at most once: a probe that reaches
+	/// the lowest key known to reach the end lowers it, and one that breaks rules out every key
+	/// up to the break. So a long history costs the verdicts walked, never one lookup per gap.
+	/// A front whose serving route has yet to answer knows no verdict, so nothing is final there.
+	fn final_reach(&self, keys: Range<u64>) -> Option<u64> {
+		let last = keys.end.checked_sub(1).filter(|last| *last >= keys.start)?;
+		// Where a walk up from `from` over adjacent final verdicts stops: `to` or past it once it
+		// reaches it, else the first key none covers.
+		let walk = |from: u64, to: u64| {
+			let mut at = from;
+			while at < to {
+				match self.track.next_settled_drop(at..to, &kio::Waiter::noop()) {
+					Poll::Ready(Some((range, hole))) if range.start == at && hole.stale_budget().is_none() => {
+						at = range.end;
+					}
+					_ => break,
+				}
+			}
+			at
+		};
+		if walk(last, keys.end) < keys.end {
+			return None;
+		}
+		let (mut low, mut reach) = (keys.start, last);
+		while low < reach {
+			let mid = low + (reach - low) / 2;
+			match walk(mid, reach) {
+				stop if stop >= reach => reach = mid,
+				stop => low = stop + 1,
+			}
+		}
+		Some(reach)
 	}
 
 	/// Before lite-07, for a subscription naming no start: where delivery starts, below which no
@@ -5270,8 +5312,11 @@ impl TrackRun {
 		}
 		// One per step, each once the last one flushed: a start lowered over a long history owes a
 		// drop per run, which the subscriber's credit paces rather than a backlog buffered at once.
-		if let Some((range, hole)) = self.history.pop_front() {
-			self.buffer_hole(range, hole, writer)?;
+		if let Some(range) = self.history.pop_front() {
+			self.buffer_hole(range.clone(), Hole::Drop, writer)?;
+			// Final only once sent: until then a fold under cache debt must not settle it, or an
+			// update judging it again could not take it back.
+			self.track.record_mut().tell(range, Report::Final);
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		if self.name_owed(writer, waiter)? {
