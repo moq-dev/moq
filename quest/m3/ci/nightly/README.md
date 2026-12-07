@@ -589,7 +589,7 @@ Fixed in this triage's PR:
 New children (outside m0, by the questline's routing):
 - [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
-- [the supplemental benchmarks' split](/quest/m3/ci/bench-extra-split.md): timed out two minutes short, a repeat of 11-25.
+- the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
 - [kuic on a reused address](/quest/m3/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
 
@@ -634,8 +634,6 @@ Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
 unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
 four crates; Drop).
 
-- `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
-  bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
   [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
@@ -673,7 +671,6 @@ New children:
   `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
 
 Owned elsewhere:
-- `Tests (test drill-sensitivity)`: [fills-never-asked](/quest/m3/ci/nightly/drill-fills-never-asked.md).
 - `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
   [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
 - Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
@@ -706,13 +703,12 @@ New children:
   Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
   `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
 - `Tests (test drill-sensitivity)`: [the backpressure drill misses subscriber-leaks-broadcasts](/quest/m3/ci/nightly/drill-leaks-broadcasts.md),
-  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595). `fills-never-asked` stays with
-  [its child](/quest/m3/ci/nightly/drill-fills-never-asked.md).
+  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
 - `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
-- `Nightly (Rust supplemental benchmarks)`: [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
   `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
