@@ -435,6 +435,11 @@ impl Client {
 		if self.simulated() && !simulated_scheme(addr.url().scheme()) {
 			return Err(Error::SimScheme(addr.url().scheme().to_string()));
 		}
+		// The walk already skips such an address; failing here names the cause rather than
+		// whichever backend tripped first, and lets `Error::retry` answer that it never works.
+		if !self.reaches(addr.url()) {
+			return Err(Error::NoBackend("no enabled transport can dial this URL's scheme"));
+		}
 		#[cfg(test)]
 		if let Some(dialer) = &self.dialer {
 			return dialer(addr, moq).await;
@@ -787,8 +792,25 @@ mod tests {
 				matches!(scheme, "http" | "ws" | "tcp" | "unix"),
 				"{scheme}: {err}"
 			);
+			let retry = if refused { moq_net::Retry::Never } else { moq_net::Retry::Same };
+			assert_eq!(err.retry(), retry, "{scheme}: {err}");
 		}
 		assert_eq!(*dialed.lock().unwrap(), ["https", "wss", "moqt", "moql", "tls"]);
+	}
+
+	/// A URL none of the client's transports dials fails before any backend runs, and never works.
+	#[tokio::test]
+	async fn an_undialable_url_never_works() {
+		let mut config = crate::connect::Config::default();
+		config.websocket.enabled = Some(false);
+		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		for url in ["wss://relay.invalid/", "moqz://relay.invalid/"] {
+			let Err(err) = client.connect(url.parse::<Url>().unwrap()).await else {
+				panic!("{url} connected");
+			};
+			assert!(matches!(err, Error::NoBackend(_)), "{url}: {err}");
+			assert_eq!(err.retry(), moq_net::Retry::Never, "{url}: {err}");
+		}
 	}
 
 	#[tokio::test]
@@ -855,6 +877,7 @@ mod tests {
 		let result = connection.closed().await;
 		if pinned {
 			assert!(matches!(result, Err(crate::Error::PinnedRedirect)));
+			assert_eq!(result.unwrap_err().retry(), moq_net::Retry::Never);
 		} else {
 			assert!(result.is_ok());
 		}
