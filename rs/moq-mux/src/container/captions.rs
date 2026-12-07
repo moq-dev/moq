@@ -361,9 +361,11 @@ impl Captions {
 			let behind = channel
 				.written
 				.is_some_and(|written| unit.pts < written || (keyframe && unit.pts == written));
-			// Nor below where the departed owner's groups reached, which a hand-off's marker holds.
+			// Nor below where the departed owner's groups reached: its cut's end, or the start of the
+			// newest group, such as a hand-off's marker.
 			let taking = !channel.written_by(self.id);
-			if behind || taking && channel.track.live_edge().is_some_and(|edge| unit.pts < edge) {
+			let below = |edge: Option<moq_net::Timestamp>| edge.is_some_and(|edge| unit.pts < edge);
+			if behind || taking && (below(channel.track.live_edge()) || below(channel.track.newest_start())) {
 				continue;
 			}
 			channel.track.write(crate::container::Frame {
@@ -836,6 +838,40 @@ mod tests {
 		second.push(at(2100), None, true, au(&[[0x94, 0x2f]]));
 		assert!(second.owns(0));
 		assert!(matches!(second.state, State::Live(_)), "the source kept publishing");
+	}
+
+	/// A lost segment's marker and then a hand-off's marker sit past the live edge, so a source
+	/// taking the channel over with a caption exactly on that edge skips it rather than write a
+	/// rewind and stop.
+	#[tokio::test(start_paused = true)]
+	async fn a_takeover_on_the_edge_after_a_loss_waits_past_both_markers() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut first = Captions::new(catalog.clone(), Codec::H264);
+		first.declare(Some(0));
+		let mut second = Captions::new(catalog.clone(), Codec::H264);
+		second.declare(Some(0));
+		first.push(at(1800), None, true, au(&[[0x94, 0x20]]));
+		// A silent keyframe closes the group at 2.0 s, then a lost segment marks a discontinuity there.
+		first.push(at(2000), None, true, au(&[]));
+		first.rejoin();
+		drop(first);
+		let edge = {
+			let elected = second.owners.lock();
+			let track = &elected.channels[0].as_ref().unwrap().track;
+			assert!(
+				track.newest_start() > track.live_edge(),
+				"the hand-off's marker passed the edge"
+			);
+			track.live_edge().unwrap()
+		};
+		assert_eq!(edge, at(2000));
+		second.push(edge, None, true, au(&[[0x94, 0x20]]));
+		assert!(!second.owns(0), "on the edge, below the markers");
+		assert!(matches!(second.state, State::Live(_)), "the source kept publishing");
+		second.push(at(2100), None, true, au(&[[0x94, 0x2f]]));
+		assert!(second.owns(0));
 	}
 
 	/// A declared reorder depth (3 for an 8-frame B-pyramid) releases each access unit as a decoder
