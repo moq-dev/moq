@@ -35,9 +35,14 @@ const SOURCE_BITRATE_SCALE: u64 = 4;
 /// pacing well inside that keeps every group, however slowly a rung encodes.
 const LEAD: f64 = 0.5;
 
-/// How long the source waits on a rung that makes no progress before the run fails,
-/// rather than feeding ahead and letting the rung lose groups.
-const STALL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the source waits on a rung that decodes nothing new before admitting one
+/// more frame anyway. A rung's encoder may skip a burst of frames longer than LEAD, and
+/// only more source frames end it. One frame per wait cannot run a second ahead of a
+/// rung that is merely slow, and a lost group fails the run regardless.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the transcoder may take to publish its ladder.
+const LADDER: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(usage_rs::Cli)]
 #[usage(bin = "video-quality", unknown_flags = "error", args_override_self = false)]
@@ -304,6 +309,7 @@ impl EncodeRun {
 /// What reading one track produced.
 struct Read {
 	size: Size,
+	groups: u64,
 	coded: Vec<Coded>,
 	decoded: Vec<u64>,
 }
@@ -331,6 +337,7 @@ async fn read_track(
 		]);
 	let mut subscriber = track.subscribe(subscription).await.context("subscribing")?;
 
+	let mut groups = 0;
 	let mut coded = Vec::new();
 	let mut decoded = Vec::new();
 	let mut write = |frame: moq_video::Frame, decoded: &mut Vec<u64>| -> anyhow::Result<()> {
@@ -351,6 +358,7 @@ async fn read_track(
 		.await
 		.context("receiving a group")?
 	{
+		groups += 1;
 		let mut first = true;
 		while let Some(frame) = group.read_frame().await.context("reading a frame")? {
 			for frame in wire.decode(frame)? {
@@ -382,7 +390,12 @@ async fn read_track(
 		}
 	}
 	writer.finish()?;
-	Ok(Read { size, coded, decoded })
+	Ok(Read {
+		size,
+		groups,
+		coded,
+		decoded,
+	})
 }
 
 /// The video renditions in a broadcast's first catalog that names any, by name.
@@ -442,7 +455,11 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 	);
 	let (_, source_rendition) = tracks.remove(0);
 
-	let mut rungs = renditions(&derived).await.context("the derived catalog")?;
+	// A source smaller than every rung yields a catalog with no video, which never fills.
+	let mut rungs = tokio::time::timeout(LADDER, renditions(&derived))
+		.await
+		.with_context(|| format!("the transcoder published no rung within {LADDER:?}"))?
+		.context("the derived catalog")?;
 	// Smallest first, named by height.
 	rungs.sort_by_key(|(_, config)| config.coded_height);
 
@@ -479,19 +496,16 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 
 	// Feed the source no further ahead of the slowest rung than LEAD, by the rungs'
 	// progress rather than the wall clock, so a slow runner loses no group and every run
-	// scores the same pictures. An encoder-skipped frame does not hold a rung back: the
-	// next picture it decodes, within LEAD, passes it.
+	// scores the same pictures. A rung idle for IDLE is let one frame further behind.
 	let lead = (rate.as_f64() * LEAD).ceil() as u64;
 	let mut next = 0u64;
 	while let Some(picture) = input.next()? {
 		if let Some(behind) = next.checked_sub(lead) {
-			for (receiver, label) in progress.iter_mut().zip(labels.iter().skip(1)) {
-				// A reader that failed closes its channel and reports why when joined below.
+			for receiver in &mut progress {
 				let caught_up = receiver.wait_for(|latest| latest.is_some_and(|latest| latest >= behind));
-				tokio::time::timeout(STALL, caught_up)
-					.await
-					.with_context(|| format!("{label} decoded nothing past frame {behind} for {STALL:?}"))?
-					.ok();
+				// A reader that failed closes its channel and reports why when joined below;
+				// an idle one is let one frame further behind.
+				let _ = tokio::time::timeout(IDLE, caught_up).await;
 			}
 		}
 		let timestamp = moq_net::Timestamp::from_micros(micros(next, rate))?;
@@ -516,6 +530,16 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 	transcoder.await??;
 	drop(finished);
 	drop(broadcast);
+
+	// Every source group reaches every rung, which opens a group of its own on each.
+	let source_groups = reads["source"].groups;
+	for label in labels.iter().skip(1) {
+		let groups = reads[label].groups;
+		anyhow::ensure!(
+			groups == source_groups,
+			"{label} received {groups} of the source's {source_groups} groups"
+		);
+	}
 
 	for label in &labels {
 		let read = &reads[label];

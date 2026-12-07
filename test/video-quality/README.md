@@ -38,8 +38,11 @@ transcode's loss is separated from the source's, and it is bicubic-upscaled to
 the source's size first, per VMAF convention. The source is OpenH264 at four
 times the default cap on every host, so a hardware row's rungs start from the
 same stream as the software row's. The source is fed no further than half a
-second ahead of the slowest rung, which keeps the transcoder's live decode from
-giving up a group, so a run is deterministic.
+second ahead of the slowest rung's decoded output, which keeps the transcoder's
+live decode from giving up a group, so a run is deterministic; a rung that
+decodes nothing for a second is let one frame further behind, so an encoder's
+burst of skipped frames cannot stall it. A rung that still receives fewer groups
+than the source fails the row.
 
 A frame the encoder skipped has no decoded counterpart and is left out of the
 score; the report lists every coded frame and every decoded one.
