@@ -6,11 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_audio::playback::Input;
 
 use moq_audio::Error;
-use moq_audio::playback::Write;
-use moq_audio::playout::Sink;
+use moq_audio::playout::{Sink, Stream};
 
 use super::output::Output;
 use super::window::Event;
@@ -101,8 +99,7 @@ impl Output for Recorder {
 impl moq_audio::playout::Output for Recorder {
 	type Sink = FakeSink;
 
-	fn sink(&self, input: Input, _stretch: Duration) -> Result<FakeSink, Error> {
-		assert_eq!(input.format, moq_audio::Format::F32, "the fake sink only reads f32");
+	fn sink(&mut self, input: Stream) -> Result<FakeSink, Error> {
 		let id = {
 			let mut state = self.state.lock().unwrap();
 			state.sinks += 1;
@@ -178,7 +175,7 @@ impl Sink for FakeSink {
 	}
 
 	/// Playing onto the clock is the real ring's stretch, which this fake leaves out.
-	fn due(&mut self, _at: Instant, _stretch: Duration) -> Result<(), Error> {
+	fn due(&mut self, _at: Instant) -> Result<(), Error> {
 		Ok(())
 	}
 
@@ -193,7 +190,7 @@ impl Sink for FakeSink {
 		kio::clock::sleep_until(self.end).await;
 	}
 
-	fn write(&mut self, samples: &[u8]) -> Result<Write, Error> {
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
 		assert!(samples.len().is_multiple_of(self.stride), "misaligned write");
 		let now = Instant::now();
 		// DSP and clock drift are tested in moq-audio's real ring. This fake
@@ -229,11 +226,9 @@ impl Sink for FakeSink {
 			.first_chunk::<4>()
 			.map(|bytes| f32::from_le_bytes(*bytes))
 			.unwrap_or_default();
-		let mut written = Write::default();
 		// A write past the ring's capacity is dropped, as the real ring drops it.
 		if self.buffered() + duration > self.capacity {
-			written.dropped_sample_frames = frames as usize;
-			return Ok(written);
+			return Ok(0);
 		}
 		if self.refill {
 			self.pending.push((sample, duration));
@@ -244,8 +239,7 @@ impl Sink for FakeSink {
 		} else {
 			self.play(sample, duration);
 		}
-		written.accepted_sample_frames = frames as usize;
-		Ok(written)
+		Ok(frames as usize)
 	}
 
 	fn silence(&mut self) {
@@ -346,18 +340,19 @@ mod tests {
 	#[tokio::test]
 	async fn underrun_waits_for_a_cushion_of_received_audio() {
 		tokio::time::pause();
-		let recorder = Recorder::default();
-		let mut sink = moq_audio::playout::Output::sink(&recorder, Input::default(), Duration::ZERO).unwrap();
+		let mut recorder = Recorder::default();
+		let stream = Stream::new(48_000, moq_audio::Layout::Stereo);
+		let mut sink = moq_audio::playout::Output::sink(&mut recorder, stream).unwrap();
 		let pcm = [0u8; 960 * 2 * 4];
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		tokio::time::advance(Duration::from_millis(100)).await;
 		// The cushion, not the target, however deep the target is.
 		sink.set_latency(Duration::from_millis(500)).unwrap();
 		let heard = recorder.played().len();
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		assert_eq!(sink.buffered(), Duration::from_millis(20));
 		assert_eq!(recorder.played().len(), heard);
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		let played = recorder.played();
 		assert_eq!(played.len(), heard + 2);
 		assert_eq!(played[heard].from, Instant::now());
@@ -367,11 +362,12 @@ mod tests {
 	#[tokio::test]
 	async fn finish_releases_a_short_refill_without_padding() {
 		tokio::time::pause();
-		let recorder = Recorder::default();
-		let mut sink = moq_audio::playout::Output::sink(&recorder, Input::default(), Duration::ZERO).unwrap();
-		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap().accepted_sample_frames, 960);
+		let mut recorder = Recorder::default();
+		let stream = Stream::new(48_000, moq_audio::Layout::Stereo);
+		let mut sink = moq_audio::playout::Output::sink(&mut recorder, stream).unwrap();
+		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap(), 960);
 		tokio::time::advance(Duration::from_millis(100)).await;
-		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap(), 960);
 		assert_eq!(recorder.played().len(), 1);
 		let now = Instant::now();
 		sink.finish().await;

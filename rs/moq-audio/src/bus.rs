@@ -1134,7 +1134,6 @@ impl Positioned {
 	}
 
 	/// The next frame the bus mixes, or `None` once the bus is gone.
-	#[cfg(feature = "playback")]
 	pub(crate) fn mixed(&self) -> Option<u64> {
 		let bus = self.port.bus.upgrade()?;
 		let mixer = bus.mixer.lock().unwrap();
@@ -1148,7 +1147,6 @@ impl Positioned {
 	/// already holds is cut. Either way, so is the tail past the bus's reach or
 	/// the channel's room. Checked under the mixer's lock, so the bus advancing
 	/// meanwhile only leaves more room.
-	#[cfg(feature = "playback")]
 	pub(crate) fn write_within(&mut self, position: u64, data: &[u8]) -> Result<usize, Error> {
 		self.place(position, data, true)
 	}

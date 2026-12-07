@@ -89,7 +89,6 @@ pub mod encode;
 
 #[cfg(feature = "playback")]
 pub mod playback;
-#[cfg(feature = "playback")]
 pub mod playout;
 
 pub use activity::Activity;

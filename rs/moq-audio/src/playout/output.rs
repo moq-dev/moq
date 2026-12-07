@@ -4,112 +4,171 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 
-use crate::Error;
-use crate::playback::{self, Input, Write};
+use crate::{Error, Layout};
 
-/// How far past the latency it opened on a [`playback::Sink`] may be asked to hold.
-/// Its ring reaches three seconds past that latency, less a 30 ms processing window
-/// ([`playback::Sink::set_latency`]), so this leaves margin, and it covers audio's
-/// reach past the delay.
-const SINK_ROOM: Duration = Duration::from_secs(2);
+/// One stream a [`Playout`](super::Playout) opens: interleaved native-endian
+/// `f32` PCM in this shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stream {
+	/// Samples per second per channel.
+	pub sample_rate: u32,
+	/// Speaker meaning and channel order.
+	pub layout: Layout,
+	/// How much audio to hold ahead of where it is heard, which also sizes what
+	/// the stream holds. Never below [`MIN_LATENCY`](super::MIN_LATENCY).
+	pub latency: Duration,
+	/// How far audio may trail its clock before it skips onto it; zero turns the
+	/// time stretch off, placing each write exactly.
+	pub stretch: Duration,
+}
+
+impl Stream {
+	/// A stream of `layout` at `sample_rate`, held [`MIN_LATENCY`](super::MIN_LATENCY)
+	/// deep with the time stretch off.
+	pub fn new(sample_rate: u32, layout: Layout) -> Self {
+		Self {
+			sample_rate,
+			layout,
+			latency: super::MIN_LATENCY,
+			stretch: Duration::ZERO,
+		}
+	}
+}
 
 /// Opens the streams a [`Playout`](super::Playout) writes to: one per stretch of
 /// continuous media, since a break the player skips starts a fresh one.
-pub trait Output: Send + Sync + 'static {
+pub trait Output: Send + 'static {
 	/// One stream of PCM.
 	type Sink: Sink;
 
-	/// Open a stream of PCM in `input`'s format, holding `input.latency` ahead of
-	/// where it is heard, and trailing its clock by at most `stretch` before it
-	/// skips onto it.
-	fn sink(&self, input: Input, stretch: Duration) -> Result<Self::Sink, Error>;
+	/// Open a stream of PCM shaped as `stream` says.
+	fn sink(&mut self, stream: Stream) -> Result<Self::Sink, Error>;
 }
 
 /// One stream of PCM on its way to be heard, cut off when dropped.
 ///
-/// The operations a [`Playout`](super::Playout) needs of a [`playback::Sink`], which
-/// implements it, so the same placement can write to a [`bus`](crate::bus) instead
-/// through [`Mix`](super::Mix).
+/// What a [`Playout`](super::Playout) needs of a stream. The defaults suit an
+/// output with no device of its own, such as a [`bus`](crate::bus) through
+/// [`Mix`](super::Mix).
 pub trait Sink: Send + 'static {
-	/// Queue samples behind what is already written.
-	fn write(&mut self, samples: &[u8]) -> Result<Write, Error>;
+	/// Queue interleaved `f32` samples behind what is already written, returning
+	/// how many sample frames it accepted. The rest were dropped to keep it live.
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error>;
 
-	/// Hold `latency` against jitter, without replacing the stream.
-	fn set_latency(&mut self, latency: Duration) -> Result<(), Error>;
-
-	/// The audio written so far is due to finish sounding at `at`; trailing that
-	/// by more than `stretch` is skipped. A zero `stretch` turns the time stretch off.
-	fn due(&mut self, at: Instant, stretch: Duration) -> Result<(), Error>;
+	/// The audio written so far is due to finish sounding at `at`.
+	fn due(&mut self, at: Instant) -> Result<(), Error>;
 
 	/// How much audio is queued ahead of where it is heard.
 	fn buffered(&self) -> Duration;
 
-	/// How long the device takes to sound what it reads, once it has reported it.
-	fn output_latency(&self) -> Option<Duration>;
-
 	/// How far ahead of its due time audio may be written: what the stream can hold.
 	fn room(&self) -> Duration;
 
-	/// How many times the stream ran dry while still being written.
-	fn underruns(&self) -> u64;
-
-	/// The audio written so far is followed by a declared silence.
-	fn silence(&mut self);
-
-	/// The next write starts the next utterance after a declared silence.
-	fn resume(&mut self);
-
 	/// Play every queued sample before releasing the stream.
 	fn finish(self) -> impl Future<Output = ()> + Send;
-}
 
-impl Output for playback::Engine {
-	type Sink = playback::Sink;
-
-	fn sink(&self, input: Input, _stretch: Duration) -> Result<playback::Sink, Error> {
-		playback::Engine::sink(self, input)
-	}
-}
-
-impl Sink for playback::Sink {
-	fn write(&mut self, samples: &[u8]) -> Result<Write, Error> {
-		playback::Sink::write(self, samples)
-	}
-
+	/// Hold `latency` against jitter, without replacing the stream. By default the
+	/// positions [`due`](Self::due) gives carry the delay, so there is none to hold.
 	fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
-		playback::Sink::set_latency(self, latency)
-	}
-
-	fn due(&mut self, at: Instant, stretch: Duration) -> Result<(), Error> {
-		playback::Sink::due(self, at, stretch);
+		let _ = latency;
 		Ok(())
 	}
 
-	fn buffered(&self) -> Duration {
-		playback::Sink::buffered(self)
-	}
-
+	/// How long the device takes to sound what it reads, once it has reported it.
+	/// `None` by default: no device.
 	fn output_latency(&self) -> Option<Duration> {
-		playback::Sink::output_latency(self)
+		None
 	}
 
-	fn room(&self) -> Duration {
-		self.input().latency + SINK_ROOM
-	}
-
+	/// How many times the stream ran dry while still being written. Zero by
+	/// default: a stream without a device of its own never runs dry.
 	fn underruns(&self) -> u64 {
-		self.stats().underruns
+		0
 	}
 
-	fn silence(&mut self) {
-		playback::Sink::silence(self);
+	/// The audio written so far is followed by a declared silence. Nothing by
+	/// default: a stream that runs out plays silence.
+	fn silence(&mut self) {}
+
+	/// The next write starts the next utterance after a declared silence.
+	/// Nothing by default: each write is placed by [`due`](Self::due).
+	fn resume(&mut self) {}
+}
+
+#[cfg(feature = "playback")]
+mod device {
+	use std::time::Duration;
+
+	use kio::clock::Instant;
+
+	use super::{Output, Sink, Stream};
+	use crate::{Error, Format, playback};
+
+	/// How far past the latency it opened on a [`playback::Sink`] may be asked to hold.
+	/// Its ring reaches three seconds past that latency, less a 30 ms processing window
+	/// ([`playback::Sink::set_latency`]), so this leaves margin, and it covers audio's
+	/// reach past the delay.
+	const SINK_ROOM: Duration = Duration::from_secs(2);
+
+	impl Output for playback::Engine {
+		type Sink = playback::Sink;
+
+		fn sink(&mut self, stream: Stream) -> Result<playback::Sink, Error> {
+			let mut sink = playback::Engine::sink(
+				self,
+				playback::Input {
+					format: Format::F32,
+					sample_rate: stream.sample_rate,
+					layout: stream.layout,
+					latency: stream.latency,
+				},
+			)?;
+			sink.stretch = stream.stretch;
+			Ok(sink)
+		}
 	}
 
-	fn resume(&mut self) {
-		playback::Sink::resume(self);
-	}
+	impl Sink for playback::Sink {
+		fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
+			Ok(playback::Sink::write(self, samples)?.accepted_sample_frames)
+		}
 
-	fn finish(self) -> impl Future<Output = ()> + Send {
-		playback::Sink::finish(self)
+		fn due(&mut self, at: Instant) -> Result<(), Error> {
+			playback::Sink::due(self, at, self.stretch);
+			Ok(())
+		}
+
+		fn buffered(&self) -> Duration {
+			playback::Sink::buffered(self)
+		}
+
+		fn room(&self) -> Duration {
+			self.input().latency + SINK_ROOM
+		}
+
+		fn finish(self) -> impl Future<Output = ()> + Send {
+			playback::Sink::finish(self)
+		}
+
+		fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
+			playback::Sink::set_latency(self, latency)
+		}
+
+		fn output_latency(&self) -> Option<Duration> {
+			playback::Sink::output_latency(self)
+		}
+
+		fn underruns(&self) -> u64 {
+			self.stats().underruns
+		}
+
+		fn silence(&mut self) {
+			playback::Sink::silence(self);
+		}
+
+		fn resume(&mut self) {
+			playback::Sink::resume(self);
+		}
 	}
 }

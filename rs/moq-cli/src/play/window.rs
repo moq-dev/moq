@@ -45,14 +45,14 @@ pub(super) enum Event {
 	/// still queued, then stop.
 	Ended,
 	Failed(String),
-	/// Audio resumed after a declared silence, starting at this media timestamp.
-	Utterance(Duration),
+	/// Audio resumed after a declared silence.
+	Utterance(moq_audio::playout::Utterance),
 	/// Received audio the player discarded rather than played to bound its
-	/// delay: skipped at the fast threshold, or refused by a full sink. `skip`
-	/// marks the first frame of a spell, one jump however many frames it spans.
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
+	/// counts the spells it started, each one jump however many frames it spans.
 	Trimmed {
 		audio: Duration,
-		skip: bool,
+		skips: u64,
 	},
 }
 

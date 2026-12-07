@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 
-use super::output::{Output, Sink};
+use super::output::{Output, Sink, Stream};
 use crate::Error;
-use crate::playback::{Input, Write};
 
 /// What [`playback::Sink`](crate::playback::Sink) reports as its room past the latency it opened on.
 const SINK_ROOM: Duration = Duration::from_secs(2);
@@ -57,8 +56,7 @@ impl Recorder {
 impl Output for Recorder {
 	type Sink = FakeSink;
 
-	fn sink(&self, input: Input, _stretch: Duration) -> Result<FakeSink, Error> {
-		assert_eq!(input.format, crate::Format::F32, "the fake sink only reads f32");
+	fn sink(&mut self, input: Stream) -> Result<FakeSink, Error> {
 		let id = {
 			let mut state = self.state.lock().unwrap();
 			state.sinks += 1;
@@ -133,7 +131,7 @@ impl Sink for FakeSink {
 	}
 
 	/// Playing onto the clock is the real ring's stretch, which this fake leaves out.
-	fn due(&mut self, _at: Instant, _stretch: Duration) -> Result<(), Error> {
+	fn due(&mut self, _at: Instant) -> Result<(), Error> {
 		Ok(())
 	}
 
@@ -148,7 +146,7 @@ impl Sink for FakeSink {
 		kio::clock::sleep_until(self.end).await;
 	}
 
-	fn write(&mut self, samples: &[u8]) -> Result<Write, Error> {
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
 		assert!(samples.len().is_multiple_of(self.stride), "misaligned write");
 		let now = Instant::now();
 		// DSP and clock drift are tested in moq-audio's real ring. This fake
@@ -186,11 +184,9 @@ impl Sink for FakeSink {
 			.first_chunk::<4>()
 			.map(|bytes| f32::from_le_bytes(*bytes))
 			.unwrap_or_default();
-		let mut written = Write::default();
 		// A write past the ring's capacity is dropped, as the real ring drops it.
 		if self.buffered() + duration > self.capacity {
-			written.dropped_sample_frames = frames as usize;
-			return Ok(written);
+			return Ok(0);
 		}
 		if self.refill {
 			self.pending.push((sample, duration));
@@ -201,8 +197,7 @@ impl Sink for FakeSink {
 		} else {
 			self.play(sample, duration);
 		}
-		written.accepted_sample_frames = frames as usize;
-		Ok(written)
+		Ok(frames as usize)
 	}
 
 	fn silence(&mut self) {

@@ -8,25 +8,31 @@
 //! declared silence as comfort noise until the next utterance is due, and resumes
 //! a replacement track where the one it replaces ended.
 //!
-//! It writes to an [`Output`]: a [`playback::Engine`](crate::playback::Engine),
-//! whose sinks mix on a device, or a [`Mix`], whose channels mix on a
-//! [`bus`](crate::bus) a program clock advances.
+//! It writes to an [`Output`]: a `playback::Engine` (with the `playback`
+//! feature), whose sinks mix on a device, or a [`Mix`], whose channels mix on a
+//! [`bus`](crate::bus) a program clock advances. A [`Control`] steers it while it
+//! runs, and an [`Observer`] reads what it played.
 //!
 //! ```no_run
-//! # async fn example(audio: moq_audio::decode::Consumer) -> Result<(), moq_audio::Error> {
-//! use moq_audio::{playback, playout};
+//! # async fn example(
+//! #     audio: moq_audio::decode::Consumer,
+//! #     output: impl moq_audio::playout::Output,
+//! # ) -> Result<(), moq_audio::Error> {
+//! use moq_audio::playout::{self, Sink as _};
 //!
-//! let engine = playback::Engine::open(playback::Config::default()).await?;
 //! let clock = moq_mux::sync::Producer::new(std::time::Duration::from_millis(100));
-//! let playout = playout::Playout::new(audio, clock, engine, playout::Config::default());
-//! // Plays until the track ends, then hands back the sink still holding its delay.
-//! let tail = playout.run(std::future::pending()).await?;
+//! let playout = playout::Playout::new(audio, clock, output, playout::Config::default())?;
+//! let control = playout.control();
+//! // Plays until the track ends or `control.retire()`, then hands back the sink
+//! // still holding its delay.
+//! let tail = playout.run().await?;
 //! tail.sink.finish().await;
 //! # Ok(())
 //! # }
 //! ```
 
 mod mix;
+mod observe;
 mod output;
 mod timeline;
 
@@ -37,6 +43,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 // The ambient clock, which follows tokio's paused clock when a test drives it.
@@ -44,11 +51,12 @@ use kio::clock::Instant;
 use moq_mux::sync;
 
 pub use mix::{Channel, Mix};
-pub use output::{Output, Sink};
+pub use observe::{Observation, Observer, Playhead, Utterance};
+pub use output::{Output, Sink, Stream};
 
 use crate::decode::{self, Read};
-use crate::playback::Input;
 use crate::{Error, Format};
+use observe::Observing;
 use timeline::Timeline;
 
 /// The shallowest a sink opens: [`Config::latency`]'s floor, and the depth a sink
@@ -70,6 +78,10 @@ const SILENCE: usize = 960;
 /// about once a second, as the hang draft asks of a producer.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How far past the shared delay the subscription still waits on and observes
+/// media, so every frame late enough to move the target is measured.
+const REACH: Duration = Duration::from_secs(2);
+
 /// How a [`Playout`] places its track.
 ///
 /// `#[non_exhaustive]`: construct via [`Config::default`] and set fields.
@@ -82,9 +94,6 @@ pub struct Config {
 	/// How far audio may trail the clock before it skips ahead; zero turns the
 	/// time stretch off.
 	pub stretch: Duration,
-	/// How far past the shared delay the subscription still waits on and
-	/// observes media, so every frame late enough to move the target is measured.
-	pub reach: Duration,
 	/// Where the media of the track this one replaces ended, so a join reaching
 	/// back past it resumes there rather than replay what that track already played.
 	pub resume: Option<Duration>,
@@ -98,67 +107,59 @@ impl Default for Config {
 		Self {
 			latency: MIN_LATENCY,
 			stretch: Duration::ZERO,
-			reach: Duration::from_secs(2),
 			resume: None,
 			report: None,
 		}
 	}
 }
 
-/// What a [`Playout`] reports as it plays, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Event {
-	/// The shared clock moved, so anything asleep on a deadline computed from it
-	/// is due earlier or later now.
-	Moved,
-	/// A fresh sink opened, on a timeline unrelated to what was written before.
-	Restarted,
-	/// Media written so far ends at `end` on the track's timeline, of which
-	/// `buffered` was still queued at `at`.
-	#[non_exhaustive]
-	Wrote {
-		/// Where the media written ends, holes included.
-		end: Duration,
-		/// How much of it was still queued.
-		buffered: Duration,
-		/// When it was written.
-		at: Instant,
-	},
-	/// Audio resumed after a declared silence, starting at this media time.
-	Utterance(Duration),
-	/// Received audio discarded rather than played, to bound the delay.
-	#[non_exhaustive]
-	Trimmed {
-		/// How much was discarded.
-		audio: Duration,
-		/// The first discard of a spell, one jump however many frames it spans.
-		skip: bool,
-	},
-}
-
-/// The events a [`Playout`] reports, read in order. Ends once the playout does.
-///
-/// Unread events queue until read, so drop this rather than leave it unread.
-pub struct Events(tokio::sync::mpsc::UnboundedReceiver<Event>);
-
-impl Events {
-	/// The next event, or `None` once the playout ended and every event was read.
-	pub async fn next(&mut self) -> Option<Event> {
-		self.0.recv().await
-	}
-}
-
-/// Sets the rendition's catalog `delay` a [`Playout`] holds on top of its jitter
-/// target. Cheap to clone.
+/// Steers a [`Playout`] while it runs: the catalog delay it holds, and when it
+/// retires. Cheap to clone.
 #[derive(Clone)]
-pub struct Delay(Arc<tokio::sync::watch::Sender<Option<Duration>>>);
+pub struct Control(kio::Shared<Controls>);
 
-impl Delay {
-	/// Hold `delay` on top of the jitter target, at most
+#[derive(Default)]
+struct Controls {
+	delay: Option<Duration>,
+	retired: bool,
+}
+
+impl Control {
+	/// Hold the rendition's catalog `delay` on top of the jitter target, at most
 	/// [`DELAY_MAX`](moq_mux::container::DELAY_MAX) together with it.
-	pub fn set(&self, delay: Option<Duration>) {
-		self.0.send_if_modified(|held| std::mem::replace(held, delay) != delay);
+	pub fn set_delay(&self, delay: Option<Duration>) {
+		if self.0.read().delay != delay {
+			self.0.lock().delay = delay;
+		}
+	}
+
+	/// End the playout where it stands, as its track ending would: [`Playout::run`]
+	/// hands back the sink with the delay it still holds.
+	pub fn retire(&self) {
+		if !self.0.read().retired {
+			self.0.lock().retired = true;
+		}
+	}
+
+	fn delay(&self) -> Option<Duration> {
+		self.0.read().delay
+	}
+
+	/// The catalog delay once it differs from `seen`.
+	fn poll_delay(&self, waiter: &kio::Waiter, seen: Option<Duration>) -> Poll<Option<Duration>> {
+		let state = ready!(self.0.poll(waiter, |state| match state.delay != seen {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}));
+		Poll::Ready(state.delay)
+	}
+
+	fn poll_retired(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let _ = ready!(self.0.poll(waiter, |state| match state.retired {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}));
+		Poll::Ready(())
 	}
 }
 
@@ -180,64 +181,63 @@ pub struct Playout<O: Output> {
 	clock: sync::Producer,
 	output: O,
 	config: Config,
-	delay: Delay,
-	events: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+	control: Control,
+	observing: Observing,
 }
 
 impl<O: Output> Playout<O> {
 	/// Play `consumer` on `clock` through `output`.
 	///
-	/// The clock keeps one track per kind, so one playout holds its audio track at a time.
-	pub fn new(consumer: decode::Consumer, clock: sync::Producer, output: O, config: Config) -> Self {
-		Self {
+	/// The clock keeps one track per kind, so one playout holds its audio track at
+	/// a time. Fails unless `consumer` decodes to [`Format::F32`], which every
+	/// output takes.
+	pub fn new(consumer: decode::Consumer, clock: sync::Producer, output: O, config: Config) -> Result<Self, Error> {
+		let format = consumer.options().output.format;
+		if format != Format::F32 {
+			return Err(Error::Unsupported(format!(
+				"a playout reads interleaved f32 (got {format:?})"
+			)));
+		}
+		Ok(Self {
 			consumer,
 			clock,
 			output,
 			config,
-			delay: Delay(Arc::new(tokio::sync::watch::channel(None).0)),
-			events: None,
-		}
+			control: Control(kio::Shared::new(Controls::default())),
+			observing: Observing::default(),
+		})
 	}
 
-	/// The handle that sets the rendition's catalog delay.
-	pub fn delay(&self) -> Delay {
-		self.delay.clone()
+	/// The handle that steers it while it runs.
+	pub fn control(&self) -> Control {
+		self.control.clone()
 	}
 
-	/// What it reports as it plays. A second call ends the first's events.
-	pub fn events(&mut self) -> Events {
-		let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-		self.events = Some(sender);
-		Events(receiver)
+	/// The handle that reads what it played, which ends once [`run`](Self::run) returns.
+	pub fn observe(&self) -> Observer {
+		self.observing.observer()
 	}
 
-	/// Play until the track ends, or until `retire` resolves, which ends it where
-	/// it stands. Either way it hands back the sink with the delay it still holds.
+	/// Play until the track ends, or until [`Control::retire`], which ends it
+	/// where it stands. Either way it hands back the sink with the delay it still holds.
 	///
 	/// Fails if the track does, or a sink can't be opened or written.
-	pub async fn run(self, retire: impl Future<Output = ()>) -> Result<Tail<O::Sink>, Error> {
+	pub async fn run(self) -> Result<Tail<O::Sink>, Error> {
 		let Self {
 			consumer,
 			clock: presentation,
-			output,
+			mut output,
 			config,
-			delay,
-			events,
+			control,
+			mut observing,
 		} = self;
 		let Config {
 			latency,
 			stretch,
-			reach: subscribed,
 			resume,
 			report,
 		} = config;
 		let latency = latency.max(MIN_LATENCY);
-		let emit = |event: Event| {
-			if let Some(events) = &events {
-				let _ = events.send(event);
-			}
-		};
-		let stated = delay.0.subscribe();
 
 		// The playout delay is the consumer's to size, from how unevenly packets arrive,
 		// and the sink is where it lives: a sample handed over now sounds that much
@@ -249,9 +249,8 @@ impl<O: Output> Playout<O> {
 		// plays onto that clock in the steady state without letting a stall hold video.
 		let mut consumer = Reading::new(consumer, report.clone());
 		let role = presentation.track(moq_mux::container::Kind::Audio);
-		let received = Mutex::new(VecDeque::new());
-		let arrived = tokio::sync::Notify::new();
-		let popped = tokio::sync::Notify::new();
+		// What the receiver read and the player has yet to place.
+		let received = kio::Shared::new(VecDeque::<Received>::new());
 		let max_delay = consumer.max_delay();
 		let estimate = consumer.options().estimate;
 		// The furthest this track's Latest join reaches back: its playout delay, which an estimate
@@ -266,16 +265,16 @@ impl<O: Output> Playout<O> {
 		let sample_rate = consumer.sample_rate();
 		let layout = consumer.layout();
 		let channels = layout.channels();
-		let mut input = Input {
-			format: Format::F32,
+		let mut stream = Stream {
 			sample_rate,
 			layout,
 			// The floor the sink opens on, and what sizes its ring, so a fixed delay
 			// must fit from setup. An estimated target moves: update the callback's
 			// target on each write and let it stretch received PCM to converge.
 			latency,
+			stretch,
 		};
-		let mut sink = Reported::new(output.sink(input.clone(), stretch)?, report.clone());
+		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone());
 
 		// One sample across every channel, the unit a write has to stay aligned to.
 		let stride = channels as usize * size_of::<f32>();
@@ -299,15 +298,12 @@ impl<O: Output> Playout<O> {
 
 		let mut timeline = Timeline::default();
 
-		// The device's output latency the clock holds for.
-		let peak = Mutex::new(Peak::default());
 		// Audio is placed on the clock where it is heard, so the device's output
-		// latency is part of the delay video waits for too. A fixed delay is floored
-		// at it instead, since audio cannot sound any sooner. Capped as the catalog
-		// delay is, so a hostile advertised jitter cannot make playback retain media
-		// without bound.
-		let audible = |delay: Duration| {
-			let device = peak.lock().unwrap().peak();
+		// latency (its recent peak) is part of the delay video waits for too. A fixed
+		// delay is floored at it instead, since audio cannot sound any sooner. Capped
+		// as the catalog delay is, so a hostile advertised jitter cannot make playback
+		// retain media without bound.
+		let audible = |delay: Duration, device: Option<Duration>| {
 			if estimate {
 				delay + device.unwrap_or_default()
 			} else {
@@ -318,14 +314,16 @@ impl<O: Output> Playout<O> {
 
 		// How far ahead of its due time a write may sound: what the sink holds, at
 		// most its cap, plus the device's latency after it.
-		let reach = || cap + peak.lock().unwrap().peak().unwrap_or_default();
+		let reach = |device: Option<Duration>| cap + device.unwrap_or_default();
 
 		// A replacement's opening cushion and its timeline plan must agree. The
 		// callback now owns target convergence, rather than write-time padding
 		// subtracting the incoming frame before it reaches the sink. Like a hole,
 		// the cushion is silence the sink must hold, and a write ahead of its due
 		// time leads it by the device's latency too.
-		let lead = |delay: Duration| latency.max(audible(delay).min(reach()).max(MIN_LATENCY));
+		let lead = |delay: Duration, device: Option<Duration>| {
+			latency.max(audible(delay, device).min(reach(device)).max(MIN_LATENCY))
+		};
 
 		let schedule = presentation.consume();
 		// The consumer decodes a packet once the sink has room for it. Its playhead is
@@ -363,7 +361,7 @@ impl<O: Output> Playout<O> {
 				.ok()
 				.and_then(|end| presentation.due(end))
 			{
-				Some(at) => sink.due(at, stretch),
+				Some(at) => sink.due(at),
 				None => Ok(()),
 			}
 		};
@@ -378,13 +376,10 @@ impl<O: Output> Playout<O> {
 		};
 		let retarget = |delay: Option<Duration>| {
 			let Some(jitter) = *jitter.lock().unwrap() else { return };
-			if role.set_target(capped(jitter, delay)) {
-				emit(Event::Moved);
-			}
+			role.set_target(capped(jitter, delay));
 		};
 		let receive = async {
-			let mut stated = stated.clone();
-			let mut retire = std::pin::pin!(retire);
+			let mut stated = control.delay();
 			let mut resume = resume;
 			// Media went missing since the last frame, so the next one does not continue it.
 			let mut lost = None;
@@ -403,7 +398,7 @@ impl<O: Output> Playout<O> {
 			let mut folding = kio::clock::interval(REPORT_INTERVAL);
 			loop {
 				let seen = schedule.delay();
-				let max = seen.saturating_add(subscribed).max(floor);
+				let max = seen.saturating_add(REACH).max(floor);
 				if max != asked {
 					consumer.set_max_delay(max);
 					asked = max;
@@ -411,26 +406,57 @@ impl<O: Output> Playout<O> {
 				// Stop reading while play is held with more than the age budget queued,
 				// so the subscription evicts the excess instead of this queue growing
 				// without bound.
-				while received
-					.lock()
-					.unwrap()
-					.front()
-					.is_some_and(|received: &Received| received.queued.elapsed() > max_delay + schedule.delay())
-				{
-					tokio::select! {
-						() = popped.notified() => {}
-						Ok(()) = stated.changed() => retarget(*stated.borrow_and_update()),
+				let budget = max_delay + seen;
+				let stale =
+					|queue: &VecDeque<Received>| queue.front().is_some_and(|front| front.queued.elapsed() > budget);
+				if stale(&received.read()) {
+					let changed = kio::wait(|waiter| {
+						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
+							return Poll::Ready(Some(delay));
+						}
+						received
+							.poll(waiter, |queue| match stale(queue) {
+								true => Poll::Pending,
+								false => Poll::Ready(()),
+							})
+							.map(|_| None)
+					})
+					.await;
+					if let Some(delay) = changed {
+						stated = delay;
+						retarget(delay);
 					}
+					continue;
 				}
-				let read = tokio::select! {
-					read = consumer.read() => read,
-					() = &mut retire => Ok(None),
-					Ok(()) = stated.changed() => {
-						retarget(*stated.borrow_and_update());
+				let wake = {
+					let mut read = std::pin::pin!(consumer.read());
+					kio::wait(|waiter| {
+						if control.poll_retired(waiter).is_ready() {
+							return Poll::Ready(Wake::Retired);
+						}
+						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
+							return Poll::Ready(Wake::Delay(delay));
+						}
+						if role.poll_delay_changed(waiter, seen).is_ready() {
+							return Poll::Ready(Wake::Moved);
+						}
+						if report.is_some() && folding.poll_tick(&mut waiter.context()).is_ready() {
+							return Poll::Ready(Wake::Fold);
+						}
+						waiter.poll_future(read.as_mut()).map(Wake::Read)
+					})
+					.await
+				};
+				let read = match wake {
+					Wake::Read(read) => read,
+					Wake::Retired => Ok(None),
+					Wake::Delay(delay) => {
+						stated = delay;
+						retarget(delay);
 						continue;
 					}
-					_ = role.delay_changed(seen) => continue,
-					_ = folding.tick(), if report.is_some() => {
+					Wake::Moved => continue,
+					Wake::Fold => {
 						consumer.fold();
 						continue;
 					}
@@ -497,12 +523,11 @@ impl<O: Output> Playout<O> {
 					}
 				};
 				let ended = item.is_none();
-				received.lock().unwrap().push_back(Received {
+				received.lock().push_back(Received {
 					item,
 					delay: consumer.delay(),
 					queued: consumer.arrival().unwrap_or_else(Instant::now),
 				});
-				arrived.notify_one();
 				if ended {
 					// A switch point no frame passed is still where the timeline was last heard.
 					return Ok::<_, Error>(resume);
@@ -510,30 +535,10 @@ impl<O: Output> Playout<O> {
 			}
 		};
 		let play = async {
-			let mut catalog = stated.clone();
-			// Sleep until `deadline`, recomputing it whenever the shared or the catalog delay
-			// changes, so a change while asleep never leaves audio on a stale deadline.
-			// Reports whether it slept at all. The speaker may run dry meanwhile, so its underruns
-			// fold on the report interval here too.
-			let wait = async |catalog: &mut tokio::sync::watch::Receiver<Option<Duration>>,
-			                  sink: &mut Reported<O::Sink>,
-			                  folding: &mut kio::clock::Interval,
-			                  deadline: &(dyn Fn() -> Option<Instant> + Sync)| {
-				let mut slept = false;
-				loop {
-					let seen = schedule.delay();
-					let Some(at) = deadline().filter(|at| *at > Instant::now()) else {
-						return slept;
-					};
-					slept = true;
-					tokio::select! {
-						() = kio::clock::sleep_until(at) => {}
-						_ = role.delay_changed(seen) => {}
-						Ok(()) = catalog.changed() => retarget(*catalog.borrow_and_update()),
-						_ = folding.tick(), if report.is_some() => sink.fold(),
-					}
-				}
-			};
+			// The catalog delay as of the last write or wake.
+			let mut stated;
+			// The device's output latency the clock holds for.
+			let mut peak = Peak::default();
 			let mut phase = Phase::Fresh { silent: false };
 			// The last frame written was trimmed, so a trim of this one continues that skip.
 			let mut trimming = false;
@@ -542,18 +547,30 @@ impl<O: Output> Playout<O> {
 			let mut folding = kio::clock::interval(REPORT_INTERVAL);
 			loop {
 				let Received { item, delay, queued } = loop {
-					if let Some(received) = received.lock().unwrap().pop_front() {
-						popped.notify_one();
-						break received;
-					}
 					let seen = schedule.delay();
-					tokio::select! {
-						() = arrived.notified() => {}
+					let next = kio::wait(|waiter| {
+						if let Poll::Ready(mut queue) = received.poll(waiter, |queue| match queue.is_empty() {
+							true => Poll::Pending,
+							false => Poll::Ready(()),
+						}) {
+							return Poll::Ready(Next::Received(queue.pop_front().expect("not empty")));
+						}
 						// A speaker running dry while nothing arrives reaches the feedback as it reports,
 						// on a period no other wake restarts.
-						_ = folding.tick(), if report.is_some() => sink.fold(),
+						if report.is_some() && folding.poll_tick(&mut waiter.context()).is_ready() {
+							return Poll::Ready(Next::Fold);
+						}
+						match role.poll_delay_changed(waiter, seen) {
+							Poll::Ready(_) => Poll::Ready(Next::Moved),
+							Poll::Pending => Poll::Pending,
+						}
+					})
+					.await;
+					match next {
+						Next::Received(received) => break received,
+						Next::Fold => sink.fold(),
 						// No write may come to carry a delay change, so the speaker follows it now.
-						_ = role.delay_changed(seen) => {
+						Next::Moved => {
 							steer(wrote);
 							let latency = target(&sink);
 							sink.set_latency(latency)?;
@@ -565,7 +582,7 @@ impl<O: Output> Playout<O> {
 				};
 				// A replacement sink must open with the current cushion, not the
 				// old floor and a target update after its initial silence was fixed.
-				input.latency = lead(delay);
+				stream.latency = lead(delay, peak.peak());
 				let frame = match item {
 					Some(Item::Frame(frame, crossing)) => {
 						match crossing {
@@ -623,8 +640,8 @@ impl<O: Output> Playout<O> {
 					// The media either side of the break is unrelated, so its arrivals
 					// stop holding the clock and the playhead starts over.
 					role.reset();
-					emit(Event::Restarted);
-					sink = Reported::new(output.sink(input.clone(), stretch)?, report.clone());
+					observing.restarted();
+					sink = Reported::new(output.sink(stream.clone())?, report.clone());
 					// An utterance still starts on the new sink, which places it one cushion out.
 					phase = match phase {
 						Phase::Resuming { declared } => Phase::Resuming { declared },
@@ -640,24 +657,57 @@ impl<O: Output> Playout<O> {
 				// The arrival, not the write: how far the speaker trails is what the clock
 				// steers, never what moves it. The target is this track's own jitter
 				// target, which playback holds unless another track asks for more.
-				let mut moved = role.received(frame.timestamp, queued);
+				role.received(frame.timestamp, queued);
 				// The publisher's encoder delay is on top of the arrival jitter, so the
 				// clock holds both while the sink keeps sizing for jitter alone. The
 				// clock holds the whole measured target, which the subscription follows,
 				// though the sink holds no more of it than its cap: the rest stays encoded.
-				peak.lock().unwrap().observe(sink.output_latency(), Instant::now());
-				let held = audible(delay);
+				let device = peak.observe(sink.output_latency(), Instant::now());
+				let held = audible(delay, device);
 				*jitter.lock().unwrap() = Some(held);
-				moved |= role.set_target(capped(held, *stated.borrow()));
+				stated = control.delay();
+				role.set_target(capped(held, stated));
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
-				// that little waits here instead of overflowing the sink.
-				let held_back = wait(&mut catalog, &mut sink, &mut folding, &|| {
-					presentation
+				// that little waits here instead of overflowing the sink. A change to the
+				// shared or the catalog delay while asleep recomputes the deadline, and the
+				// speaker may run dry meanwhile, so its underruns fold on the report interval.
+				let mut held_back = false;
+				loop {
+					let seen = schedule.delay();
+					let Some(at) = presentation
 						.due(frame.timestamp)
-						.and_then(|due| due.checked_sub(reach()))
-				})
-				.await;
+						.and_then(|due| due.checked_sub(reach(device)))
+						.filter(|at| *at > Instant::now())
+					else {
+						break;
+					};
+					held_back = true;
+					let mut sleep = std::pin::pin!(kio::clock::sleep_until(at));
+					let woke = kio::wait(|waiter| {
+						if waiter.poll_future(sleep.as_mut()).is_ready()
+							|| role.poll_delay_changed(waiter, seen).is_ready()
+						{
+							return Poll::Ready(Woke::Due);
+						}
+						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
+							return Poll::Ready(Woke::Delay(delay));
+						}
+						if report.is_some() && folding.poll_tick(&mut waiter.context()).is_ready() {
+							return Poll::Ready(Woke::Fold);
+						}
+						Poll::Pending
+					})
+					.await;
+					match woke {
+						Woke::Due => {}
+						Woke::Delay(delay) => {
+							stated = delay;
+							retarget(delay);
+						}
+						Woke::Fold => sink.fold(),
+					}
+				}
 				// A fresh sink plays its first write behind an opening cushion sized before
 				// the delay was known, and a held frame behind only what was already
 				// written, so the rest of the lead goes in as silence ahead of the frame,
@@ -688,35 +738,35 @@ impl<O: Output> Playout<O> {
 				let mut quiet = timing.silence.max(short);
 				while quiet > 0 && !silence.is_empty() {
 					let frames = quiet.min((silence.len() / stride) as u64) as usize;
-					let written = sink.write(&silence[..frames * stride])?;
+					let accepted = sink.write(&silence[..frames * stride])?;
 					// Once full, padding is dropped just like live media. A catalog's
 					// rate must not make us walk seconds of refused input samples.
-					if written.dropped_sample_frames != 0 {
+					if accepted < frames {
 						break;
 					}
 					quiet -= frames as u64;
 				}
-				let written = sink.write(&frame.data)?;
+				let accepted = sink.write(&frame.data)?;
 				sink.fold();
 				anchor(&mut sink, timing.end)?;
-				let trimmed = written.dropped_sample_frames as u64;
+				let trimmed = length.saturating_sub(accepted) as u64;
 				if trimmed > 0 {
 					if let Some(report) = &report {
 						report.late(1);
 					}
-					emit(Event::Trimmed {
-						audio: Duration::from_secs_f64(trimmed as f64 / sample_rate as f64),
-						skip: !std::mem::replace(&mut trimming, true),
-					});
+					observing.trimmed(
+						Duration::from_secs_f64(trimmed as f64 / sample_rate as f64),
+						!std::mem::replace(&mut trimming, true),
+					);
 				} else {
 					trimming = false;
 				}
 				// A dropped write leaves the sink where it was: a fresh one still opens on
 				// its next write, and an utterance starts on the next frame it accepts.
-				if written.accepted_sample_frames > 0 {
+				if accepted > 0 {
 					phase = match phase {
 						Phase::Resuming { declared } => {
-							emit(Event::Utterance(start));
+							observing.utterance(start, Instant::now());
 							// Its own end is already declared, so the sink is told it is followed by silence.
 							if declared {
 								sink.silence();
@@ -734,16 +784,7 @@ impl<O: Output> Playout<O> {
 				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
 				wrote = moq_net::Timestamp::try_from(end).ok().map(|end| (end, timing.end));
 				steer(wrote);
-				emit(Event::Wrote {
-					end: timing.end,
-					buffered: sink.buffered(),
-					at: Instant::now(),
-				});
-				// A move has to wake whatever sleeps on a deadline computed from the old
-				// schedule, since every queued frame is due earlier now.
-				if moved {
-					emit(Event::Moved);
-				}
+				observing.wrote(timing.end, sink.buffered(), Instant::now());
 			}
 
 			let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
@@ -752,11 +793,56 @@ impl<O: Output> Playout<O> {
 				end,
 			})
 		};
-		let (unpassed, mut tail) = tokio::try_join!(receive, play)?;
+
+		// Run both until both finish, or either fails.
+		let mut receive = std::pin::pin!(receive);
+		let mut play = std::pin::pin!(play);
+		let (mut unpassed, mut tail) = (None, None);
+		kio::wait(|waiter| {
+			if unpassed.is_none()
+				&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
+			{
+				unpassed = Some(result?);
+			}
+			if tail.is_none()
+				&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
+			{
+				tail = Some(result?);
+			}
+			match unpassed.is_some() && tail.is_some() {
+				true => Poll::Ready(Ok::<_, Error>(())),
+				false => Poll::Pending,
+			}
+		})
+		.await?;
+		let mut tail = tail.expect("joined");
 		// A replacement that wrote nothing hands on the switch point it inherited.
-		tail.end = tail.end.or(unpassed);
+		tail.end = tail.end.or(unpassed.flatten());
 		Ok(tail)
 	}
+}
+
+/// What woke the receiver.
+enum Wake {
+	Read(Result<Option<Read>, Error>),
+	Retired,
+	Delay(Option<Duration>),
+	Moved,
+	Fold,
+}
+
+/// What woke the player waiting for a read.
+enum Next {
+	Received(Received),
+	Fold,
+	Moved,
+}
+
+/// What woke the player holding a frame back until it fits.
+enum Woke {
+	Due,
+	Delay(Option<Duration>),
+	Fold,
 }
 
 /// Where the sink stands between writes.

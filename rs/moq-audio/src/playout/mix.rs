@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 
-use super::output::{Output, Sink};
-use crate::playback::{Input, Write};
+use super::output::{Output, Sink, Stream};
 use crate::{Error, Format, bus};
 
 /// How far ahead of the bus a [`Channel`] is written at most, short of
@@ -41,24 +40,18 @@ impl Output for Mix {
 	type Sink = Channel;
 
 	/// Open a positioned channel on the bus, trailing its positions by at most
-	/// `stretch`. Takes interleaved `f32` at the bus's rate; `input.latency` is
-	/// the playout's concern, since positions place each write.
-	fn sink(&self, input: Input, stretch: Duration) -> Result<Channel, Error> {
-		if input.format != Format::F32 {
-			return Err(Error::Unsupported(format!(
-				"a mix takes interleaved f32 (got {:?})",
-				input.format
-			)));
-		}
-		let mut channel = crate::encode::Input::new(input.sample_rate, input.layout);
-		channel.format = input.format;
-		let positioned = self.bus.positioned(channel, self.strip.clone(), stretch)?;
+	/// `stream.stretch`. Its latency is the playout's concern, since positions
+	/// place each write.
+	fn sink(&mut self, stream: Stream) -> Result<Channel, Error> {
+		let mut channel = crate::encode::Input::new(stream.sample_rate, stream.layout);
+		channel.format = Format::F32;
+		let positioned = self.bus.positioned(channel, self.strip.clone(), stream.stretch)?;
 		Ok(Channel {
 			channel: positioned,
 			rate: self.bus.config().sample_rate,
-			stride: input.layout.channels() as usize * size_of::<f32>(),
+			stride: stream.layout.channels() as usize * size_of::<f32>(),
 			start: self.start,
-			exact: stretch.is_zero(),
+			exact: stream.stretch.is_zero(),
 			pending: Vec::new(),
 			end: None,
 		})
@@ -110,7 +103,7 @@ impl Sink for Channel {
 	/// Queue samples, placed by the next [`due`](Sink::due). Counted as accepted:
 	/// what the bus cuts once they are placed is gone without a trace, as audio
 	/// a playback sink skips onto its clock is.
-	fn write(&mut self, samples: &[u8]) -> Result<Write, Error> {
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
 		if !samples.len().is_multiple_of(self.stride) {
 			return Err(Error::Misaligned {
 				got: samples.len(),
@@ -118,20 +111,12 @@ impl Sink for Channel {
 			});
 		}
 		self.pending.extend_from_slice(samples);
-		Ok(Write {
-			accepted_sample_frames: samples.len() / self.stride,
-			..Default::default()
-		})
-	}
-
-	/// The positions carry the playout delay, so the channel holds no target of its own.
-	fn set_latency(&mut self, _latency: Duration) -> Result<(), Error> {
-		Ok(())
+		Ok(samples.len() / self.stride)
 	}
 
 	/// Place what was written since the last call to end at bus position `at`.
 	/// A stretched channel glides onto it, by the stretch it was opened with.
-	fn due(&mut self, at: Instant, _stretch: Duration) -> Result<(), Error> {
+	fn due(&mut self, at: Instant) -> Result<(), Error> {
 		let length = (self.pending.len() / self.stride) as i128;
 		if length == 0 {
 			return Ok(());
@@ -169,25 +154,9 @@ impl Sink for Channel {
 		self.duration(self.end.unwrap_or(next) - next)
 	}
 
-	/// A bus has no device of its own.
-	fn output_latency(&self) -> Option<Duration> {
-		None
-	}
-
 	fn room(&self) -> Duration {
 		bus::REACH - LEAD
 	}
-
-	/// A bus never runs dry: an empty channel mixes silence on the bus's clock.
-	fn underruns(&self) -> u64 {
-		0
-	}
-
-	/// A channel mixes silence once its audio runs out, and has no comfort noise.
-	fn silence(&mut self) {}
-
-	/// Each write is placed on the clock, so an utterance needs no cushion of its own.
-	fn resume(&mut self) {}
 
 	fn finish(self) -> impl Future<Output = ()> + Send {
 		let until = self.end.map(|end| self.start.saturating_add(self.duration(end)));

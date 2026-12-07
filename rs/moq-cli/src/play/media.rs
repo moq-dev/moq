@@ -11,7 +11,7 @@ use hang::catalog::Orientation;
 use moq_audio::playout::Tail;
 use moq_mux::catalog::{self, Stream};
 
-use super::args::{Args, REACH};
+use super::args::Args;
 use super::output::{Output, Sink};
 use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
@@ -208,9 +208,6 @@ impl<O: Output> Media<O> {
 							let finished = if current {
 								let (finished, tail) = result?;
 								if kind == Kind::Audio {
-									// A replacement is a track boundary whose timestamps need not
-									// continue this one.
-									self.playhead.restart();
 									// The track released its target, which can lower the delay that
 									// video's decoder and window are asleep on.
 									self.drained.notify_one();
@@ -355,7 +352,7 @@ impl<O: Output> Media<O> {
 								if audio.hand_over(next)
 									&& let Some(running) = audio.running()
 								{
-									running.data.retire.notify_one();
+									running.data.control.retire();
 								}
 							}
 							Some(ready) => {
@@ -382,7 +379,6 @@ impl<O: Output> Media<O> {
 										.map(|(_, at)| at),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
-								let retire = Arc::new(tokio::sync::Notify::new());
 								let demand = Demand {
 									name: ready.name,
 									_stop: stop,
@@ -391,16 +387,16 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
-								let consumer = ready.consumer;
-								let retired = retire.clone();
+								let playing = player.open(ready.consumer)?;
+								let control = playing.control();
 								// The tail carries its own track, which the half may no longer hold
 								// as running by the time it is collected.
 								let track = ready.reference.clone();
 								tasks.spawn(async move {
-									let result = until_stopped(play_audio(consumer, player, retired.notified()), stopped).await;
+									let result = until_stopped(playing.run(), stopped).await;
 									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
 								});
-								let listening = Listening { demand, retire, outranked };
+								let listening = Listening { demand, control, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
 							}
 							None => audio.give_up(),
@@ -539,7 +535,7 @@ impl<O: Output> Media<O> {
 									&& audio.retire()
 									&& let Some(running) = audio.running()
 								{
-									running.data.retire.notify_one();
+									running.data.control.retire();
 								}
 								if let Some(running) = video.running() {
 									let demand = &running.data.demand;
@@ -1056,7 +1052,8 @@ impl Demand {
 /// finished, playing out what its sink holds, once the catalog moves it.
 struct Listening {
 	demand: Demand,
-	retire: Arc<tokio::sync::Notify>,
+	/// Retires it once the catalog moves it.
+	control: moq_audio::playout::Control,
 	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
 	outranked: Option<Outranked>,
 }
@@ -1145,62 +1142,101 @@ struct AudioPlayback<O: Output> {
 	resume: Option<Duration>,
 }
 
-/// Play a track until it ends, or until `retired` resolves, which ends it where
-/// it stands. Either way it hands back the sink with the delay it still holds.
+impl<O: Output> AudioPlayback<O> {
+	/// Place `consumer` on the shared clock through the speaker, ready to play.
+	fn open(self, consumer: moq_audio::decode::Consumer) -> anyhow::Result<AudioPlay<O>> {
+		let mut config = moq_audio::playout::Config::default();
+		config.latency = self.latency;
+		config.stretch = self.stretch;
+		config.resume = self.resume;
+		config.report = self.report;
+		let playout = moq_audio::playout::Playout::new(consumer, self.presentation.clone(), self.speaker, config)?;
+		Ok(AudioPlay {
+			playout,
+			changed: self.changed,
+			presentation: self.presentation,
+			playhead: self.playhead,
+			output: self.output,
+			delay: self.delay,
+		})
+	}
+}
+
+/// An audio track placed on the shared clock, ready to play.
 ///
 /// The placement is `moq_audio::playout`'s; this follows the rendition's catalog
-/// delay into it, and its events out to the window and the playhead.
-async fn play_audio<O: Output>(
-	consumer: moq_audio::decode::Consumer,
-	playback: AudioPlayback<O>,
-	retired: impl Future<Output = ()>,
-) -> anyhow::Result<Tail<Sink<O>>> {
-	let AudioPlayback {
-		changed,
-		speaker,
-		presentation,
-		playhead,
-		latency,
-		output,
-		delay: mut stated,
-		stretch,
-		report,
-		resume,
-	} = playback;
-	let mut config = moq_audio::playout::Config::default();
-	config.latency = latency;
-	config.stretch = stretch;
-	config.reach = REACH;
-	config.resume = resume;
-	config.report = report;
-	let mut playout = moq_audio::playout::Playout::new(consumer, presentation, speaker, config);
-	let delay = playout.delay();
-	delay.set(*stated.borrow_and_update());
-	let mut events = playout.events();
-	// Ends once the playout does, which drops its end of the events.
-	let follow = async {
-		loop {
-			tokio::select! {
-				event = events.next() => match event {
-					Some(moq_audio::playout::Event::Moved) => {
-						// Whatever sleeps on a deadline computed from the old schedule wakes,
-						// since every queued frame is due earlier now.
+/// delay into it, and what it played out to the window and the playhead.
+struct AudioPlay<O: Output> {
+	playout: moq_audio::playout::Playout<O::Speaker>,
+	changed: Arc<tokio::sync::Notify>,
+	presentation: Presentation,
+	playhead: Playhead,
+	output: O,
+	/// The rendition's catalog `delay`, added to the jitter target this track holds.
+	delay: tokio::sync::watch::Receiver<Option<Duration>>,
+}
+
+impl<O: Output> AudioPlay<O> {
+	/// What retires it, playing out what its sink holds as its track ending would.
+	fn control(&self) -> moq_audio::playout::Control {
+		self.playout.control()
+	}
+
+	/// Play until the track ends or it retires, handing back the sink with the
+	/// delay it still holds.
+	async fn run(self) -> anyhow::Result<Tail<Sink<O>>> {
+		let Self {
+			playout,
+			changed,
+			presentation,
+			playhead,
+			output,
+			delay: mut stated,
+		} = self;
+		let control = playout.control();
+		control.set_delay(*stated.borrow_and_update());
+		let observer = playout.observe();
+		let clock = presentation.consume();
+		// Ends once the playout does, and its observer with it.
+		let follow = async {
+			let mut seen = moq_audio::playout::Observation::default();
+			let mut schedule = clock.schedule();
+			let mut utterances = true;
+			loop {
+				tokio::select! {
+					observed = observer.changed(seen) => {
+						let Some(observed) = observed else { break };
+						if let Some(at) = observed.playhead {
+							playhead.set(at);
+						}
+						let audio = observed.trimmed.saturating_sub(seen.trimmed);
+						if !audio.is_zero() {
+							output.send(Event::Trimmed { audio, skips: observed.skips - seen.skips });
+						}
+						seen = observed;
+					}
+					utterance = observer.utterance(), if utterances => match utterance {
+						Some(utterance) => output.send(Event::Utterance(utterance)),
+						None => utterances = false,
+					},
+					// Whatever sleeps on a deadline computed from the old schedule wakes,
+					// since every queued frame may be due earlier now.
+					moved = clock.changed(schedule) => {
+						schedule = moved;
 						changed.notify_one();
 						output.send(Event::Wake);
 					}
-					Some(moq_audio::playout::Event::Restarted) => playhead.restart(),
-					Some(moq_audio::playout::Event::Wrote { end, buffered, at, .. }) => playhead.wrote(end, buffered, at),
-					Some(moq_audio::playout::Event::Utterance(timestamp)) => output.send(Event::Utterance(timestamp)),
-					Some(moq_audio::playout::Event::Trimmed { audio, skip, .. }) => output.send(Event::Trimmed { audio, skip }),
-					Some(_) => {}
-					None => return,
-				},
-				Ok(()) = stated.changed() => delay.set(*stated.borrow_and_update()),
+					Ok(()) = stated.changed() => control.set_delay(*stated.borrow_and_update()),
+				}
 			}
-		}
-	};
-	let (tail, ()) = tokio::join!(playout.run(retired), follow);
-	Ok(tail?)
+			// The utterances it queued before it ended.
+			while let Some(utterance) = observer.utterance().await {
+				output.send(Event::Utterance(utterance));
+			}
+		};
+		let (tail, ()) = tokio::join!(playout.run(), follow);
+		Ok(tail?)
+	}
 }
 
 /// Play out what a retired sink still holds, instead of cutting the tail off
@@ -1413,7 +1449,7 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let audio_task = tokio::spawn(async move {
-			play_audio(consumer, audio_play, std::future::pending()).await.unwrap();
+			audio_play.open(consumer).unwrap().run().await.unwrap();
 		});
 		let video_task = tokio::spawn(video_play.run(
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
@@ -1558,7 +1594,10 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let audio_task = tokio::spawn(async move {
-			play_audio(consumer, audio_play, std::future::pending())
+			audio_play
+				.open(consumer)
+				.unwrap()
+				.run()
 				.await
 				.unwrap()
 				.sink
