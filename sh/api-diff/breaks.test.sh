@@ -14,7 +14,7 @@ check() {
     printf '%s\n' "$old" >"$tmp/old"
     printf '%s\n' "$new" >"$tmp/new"
     full=$(git diff --no-index --no-color -U"$(($(wc -l <"$tmp/old") + $(wc -l <"$tmp/new")))" "$tmp/old" "$tmp/new" | tail -n +5) || [[ $? == 1 ]]
-    if awk -v lang="$lang" -f "$awk_file" <<<"$full"; then got=break; else got=additions; fi
+    if awk -v lang="$lang" -f "$awk_file" <<<"$full"; then got="break"; else got="additions"; fi
     if [[ $got != "$want" ]]; then
         echo "$lang $name: want $want, got $got" >&2
         fail=1
