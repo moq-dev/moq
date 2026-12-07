@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Tests breaks.awk on the full-context diffs run.sh feeds it, one API report
+# change at a time.
+set -euo pipefail
+
+awk_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/breaks.awk"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+
+# check <break|additions> <lang> <name>: the baseline is $old, the current report $new.
+check() {
+    local want=$1 lang=$2 name=$3 full got
+    printf '%s\n' "$old" >"$tmp/old"
+    printf '%s\n' "$new" >"$tmp/new"
+    full=$(git diff --no-index --no-color -U"$(($(wc -l <"$tmp/old") + $(wc -l <"$tmp/new")))" "$tmp/old" "$tmp/new" | tail -n +5) || [[ $? == 1 ]]
+    if awk -v lang="$lang" -f "$awk_file" <<<"$full"; then got=break; else got=additions; fi
+    if [[ $got != "$want" ]]; then
+        echo "$lang $name: want $want, got $got" >&2
+        fail=1
+    fi
+}
+
+old='export class Connection {
+	constructor();
+	close(): void;
+}'
+new='export class Connection {
+	constructor();
+	close(): void;
+	watch(token: string): Signals.Getter<Connection.TokenStatus>;
+}'
+check additions js "a method added to a class"
+check break ffi "a line added inside a C declaration"
+
+new='export class Connection {
+	constructor();
+	close(): void;
+	read(options?: {
+		signal?: AbortSignal;
+	}): Promise<string>;
+	readonly url: Signals.Getter<URL | undefined>;
+	get count(): number;
+}'
+check additions js "a multi-line method, a property, and an accessor added to a class"
+
+old='export namespace Connection {
+	export type Status = "connected" | "disconnected";
+}'
+new='export namespace Connection {
+	export type Status = "connected" | "disconnected";
+	export interface TokenStatus {
+		readonly grant: Auth.Grant | undefined;
+	}
+}'
+check additions js "a declaration added to a namespace"
+
+old='export interface Options {
+	path: string;
+}'
+new='export interface Options {
+	path: string;
+	wait?: boolean;
+	close(): void;
+}'
+check additions js "an optional property and a method added to an interface"
+
+new='export interface Options {
+	path: string;
+	wait: boolean;
+}'
+check break js "a required property added to an interface"
+
+new='export interface Options {
+	[name: string]: string;
+	path: string;
+}'
+check break js "an index signature added to an interface"
+
+old='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+};'
+new='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+	stretch?: Clock.Duration;
+};'
+check additions js "an optional property added to an object type"
+
+new='export type SyncInput = {
+	delay: Signals.Getter<Delay>;
+	stretch: Clock.Duration;
+};'
+check break js "a required property added to an object type"
+
+old='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+new='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+check additions js "an optional zod field added to a schema"
+
+new='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniString<string>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+check break js "a required zod field added to a schema"
+
+old='export interface Options {
+	path: string;
+}
+
+export type Kind = "track" | "datagrams";'
+new='export interface Options {
+	path: string;
+}
+
+export type Kind = "track" | "datagrams";
+
+export class Timeline {
+	constructor();
+	path: string;
+}'
+check additions js "a new declaration"
+
+new='export interface Options {
+	path: "a" | "b";
+}
+
+export type Kind = "track" | "datagrams";'
+check break js "a narrowed property type"
+
+new='export interface Options {
+	file: string;
+}
+
+export type Kind = "track" | "datagrams";'
+check break js "a renamed property"
+
+new='export interface Options {
+	path: string;
+}'
+check break js "a removed declaration"
+
+old='export class Connection {
+	constructor();
+	close(): void;
+}'
+new='export class Connection {
+	constructor();
+}'
+check break js "a method removed from a class"
+
+old='struct moq_origin_config {
+	bool hidden;
+};'
+new='struct moq_origin_config {
+	bool hidden;
+	bool standby;
+};'
+check break ffi "a field added to a C struct"
+
+exit "$fail"
