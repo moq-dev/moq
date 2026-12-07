@@ -96,7 +96,7 @@ impl Consumer {
 		}
 		self.with_state(|state| {
 			let state = state?.read();
-			let key = state.latest_group?;
+			let key = state.cache_ref()?.latest_group?;
 			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
 			(committed != 0).then_some((key, committed))
 		})
@@ -239,20 +239,20 @@ impl Consumer {
 	/// whatever it last declared, since nothing will resolve it anymore.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_state_start(state: &kio::Consumer<TrackState>, waiter: &kio::Waiter) -> Poll<Option<u64>> {
-		let res = state.poll(waiter, |state| match state.upstream.start {
+		let res = state.poll(waiter, |state| match state.cache_state().upstream.start {
 			FeedStart::Pending(_) if state.outcome.aborted().is_none() => Poll::Pending,
 			start => Poll::Ready(start.key()),
 		});
 		match ready!(res) {
 			Ok(start) => Poll::Ready(start),
-			Err(state) => Poll::Ready(state.upstream.start.key()),
+			Err(state) => Poll::Ready(state.cache_state().upstream.start.key()),
 		}
 	}
 
 	/// The narrowest budget an upstream subscription feeding this copy asked (see
 	/// [`Producer::judge_under`]), `None` while none asked one.
 	pub(crate) fn judged_under(&self) -> Option<Duration> {
-		self.with_state(|state| state?.read().upstream.judging)
+		self.with_state(|state| state?.read().cache_ref()?.upstream.judging)
 	}
 
 	/// The upstream publisher's Largest Object, independently of which groups are cached.
@@ -279,7 +279,9 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_moq_transport_upstream();
 		}
-		self.with_state(|state| state.is_some_and(|state| state.read().upstream.moq_transport))
+		self.with_state(|state| {
+			state.is_some_and(|state| state.read().cache_ref().is_some_and(|c| c.upstream.moq_transport))
+		})
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
@@ -290,7 +292,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.peek_latest();
 		}
-		let key = self.with_state(|state| state?.read().max_key)?;
+		let key = self.with_state(|state| state?.read().cache_ref()?.max_key)?;
 		self.peek_group(key)
 	}
 
@@ -305,6 +307,7 @@ impl Consumer {
 		self.with_state(|state| {
 			state?
 				.read()
+				.cache_ref()?
 				.lookup
 				.range(..key)
 				.rev()
@@ -324,7 +327,7 @@ impl Consumer {
 		}
 		self.with_state(|state| {
 			let state = state?.read();
-			let slot = state.lookup.get(&key).filter(|slot| slot.serves_end())?;
+			let slot = state.cache_ref()?.lookup.get(&key).filter(|slot| slot.serves_end())?;
 			Some(slot.serving().consume())
 		})
 	}
@@ -352,7 +355,7 @@ impl Consumer {
 				let now = state.cache.pool().now_wall();
 				let res = state.poll_arrival(key, now, grace, waiter);
 				if res.is_pending() {
-					let Some(at) = state.production.arrivals.folds_at(key, grace) else {
+					let Some(at) = state.cache_state().production.arrivals.folds_at(key, grace) else {
 						// No later arrival yet: only this wait uses the track's change channel.
 						return Poll::Pending;
 					};
@@ -405,8 +408,8 @@ impl Consumer {
 			};
 			let state = state.read();
 			state
-				.lookup
-				.get(&key)
+				.cache_ref()
+				.and_then(|c| c.lookup.get(&key))
 				.map_or_else(Vec::new, |slot| slot.copies().cloned().collect())
 		});
 		// With the track lock released (lock order is track then group): adopting settles
@@ -450,7 +453,7 @@ impl Consumer {
 
 	/// How many groups arrived here so far; see [`Self::poll_arrived`].
 	pub(in super::super) fn arrived(&self) -> usize {
-		self.with_state(|state| state.map_or(0, |state| state.read().next_arrival))
+		self.with_state(|state| state.map_or(0, |state| state.read().cache_ref().map_or(0, |c| c.next_arrival)))
 	}
 
 	/// Ready once more than `seen` groups arrived here. A received copy still takes the groups
@@ -460,9 +463,11 @@ impl Consumer {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
-			match state.poll(waiter, |state| match state.next_arrival > seen {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
+			match state.poll(waiter, |state| {
+				match state.cache_ref().is_some_and(|c| c.next_arrival > seen) {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				}
 			}) {
 				Poll::Ready(Ok(())) => Poll::Ready(()),
 				_ => Poll::Pending,
@@ -495,7 +500,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_proven();
 		}
-		self.with_state(|state| state.is_some_and(|state| state.read().upstream.proven))
+		self.with_state(|state| state.is_some_and(|state| state.read().cache_ref().is_some_and(|c| c.upstream.proven)))
 	}
 
 	/// The wall clock this track's cache judges ages by.
@@ -536,7 +541,7 @@ impl Consumer {
 		key: u64,
 		frame_start: u64,
 	) -> Option<(kio::Consumer<TrackState>, group::Consumer)> {
-		let copy = self.with_state(|state| state?.read().routes.as_ref()?.parked())?;
+		let copy = self.with_state(|state| state?.read().routes()?.parked())?;
 		copy.with_state(|state| {
 			let state = state?;
 			let group = {
@@ -587,7 +592,7 @@ impl Consumer {
 	/// Request a new group from the identity this handle reads; see [`Subscriber::refresh`].
 	pub(super) fn request(&self) -> Refreshing {
 		self.with_state(|state| match state {
-			Some(state) if state.read().routes.is_some() => Refreshing::front(state),
+			Some(state) if state.read().routes().is_some() => Refreshing::front(state),
 			Some(state) => TrackState::request(state),
 			None => Refreshing::done(),
 		})
@@ -604,10 +609,9 @@ impl Consumer {
 		self.with_state(|state| {
 			state.is_some_and(|state| {
 				let state = state.read();
-				state.routes.is_none()
+				state.cache_ref().is_some_and(|c| c.upstream.feed.is_live())
 					&& state.minted()
 					&& !state.outcome.is_released()
-					&& state.upstream.feed.is_live()
 			})
 		})
 	}
@@ -643,7 +647,9 @@ impl Consumer {
 		let state = self.resolve(None).0;
 		{
 			let state = state.read();
-			if state.lookup.get(&key).is_none_or(Slot::is_aborted)
+			if state
+				.cache_ref()
+				.is_none_or(|c| c.lookup.get(&key).is_none_or(Slot::is_aborted))
 				|| state.info.as_ref().is_none_or(|info| info.compressed())
 			{
 				request.options.frame_start = 0;
@@ -671,7 +677,7 @@ impl Consumer {
 		// Nothing more feeds a whole group, so no route needs to stay up for it: the copy a
 		// front parked serves it without reviving the logical track for one read.
 		if let Some((state, group)) = self.parked_whole(key, options.frame_start) {
-			let fills = state.read().fills.clone();
+			let fills = state.read().cache_state().fills.clone();
 			return kio::Pending::new(Fetching {
 				state,
 				fills,
@@ -688,13 +694,13 @@ impl Consumer {
 		}
 
 		let state = self.resolve(None).0;
-		let resume = state.read().routes.clone();
+		let resume = state.read().routes().cloned();
 
 		// A front's logical track caches nothing: the serving route answers.
 		if let Some(resume) = resume {
 			return kio::Pending::new(Fetching {
 				state: state.clone(),
-				fills: state.read().fills.clone(),
+				fills: kio::Shared::default(),
 				key,
 				frame_start: options.frame_start,
 				frame_end,
@@ -738,7 +744,7 @@ impl Consumer {
 
 	/// The front's routes, on a logical track.
 	pub(super) fn routes(&self) -> Option<super::super::resume::Consumer> {
-		self.with_state(|state| state?.read().routes.clone())
+		self.with_state(|state| state?.read().routes().cloned())
 	}
 
 	/// Every run the publisher declared skipped, on a front's logical track those of the copies
@@ -786,11 +792,11 @@ impl Consumer {
 			// Read once under the lock: a closed channel still runs this before it says so.
 			let mut found = RangeSet::new();
 			let _ = state?.poll(waiter, |state| {
-				found = (state.drops.changes.since(seen.revision))
+				found = (state.cache_state().drops.changes.since(seen.revision))
 					.filter(|run| run.start < below && state.skipped(run.start))
 					.map(|run| run.start..run.end.min(below))
 					.collect();
-				seen.revision = state.drops.changes.revision();
+				seen.revision = state.cache_state().drops.changes.revision();
 				Poll::<()>::Pending
 			});
 			Some(found)
@@ -855,8 +861,10 @@ impl Consumer {
 				return Vec::new();
 			};
 			let state = state.read();
-			state
-				.lookup
+			let Some(c) = state.cache_ref() else {
+				return Vec::new();
+			};
+			c.lookup
 				.range(span)
 				.filter(|(_, slot)| slot.serves_end())
 				.map(|(key, _)| *key)
@@ -898,7 +906,7 @@ impl Consumer {
 			};
 			let (routes, cache) = {
 				let state = state.read();
-				(state.routes.clone(), state.cache.clone())
+				(state.routes().cloned(), state.cache.clone())
 			};
 			match routes {
 				Some(routes) => routes.largest_finished(position),
@@ -922,7 +930,7 @@ impl Consumer {
 			};
 			let (routes, cache) = {
 				let state = state.read();
-				(state.routes.clone(), state.cache.clone())
+				(state.routes().cloned(), state.cache.clone())
 			};
 			match routes {
 				Some(routes) => routes.poll_largest(seen, bounds, waiter),
@@ -942,7 +950,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.latest_key();
 		}
-		self.with_state(|state| state?.read().max_key)
+		self.with_state(|state| state?.read().cache_ref()?.max_key)
 	}
 
 	/// See [`TrackState::skipped_below`].
@@ -971,16 +979,16 @@ impl Consumer {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
-			let routes = state.read().routes.clone();
+			let routes = state.read().routes().cloned();
 			if let Some(routes) = routes {
 				return routes.poll_grouped(waiter);
 			}
-			match state.poll(waiter, |state| match state.max_key {
+			match state.poll(waiter, |state| match state.cache_state().max_key {
 				Some(_) => Poll::Ready(()),
 				None => Poll::Pending,
 			}) {
 				Poll::Ready(Ok(())) => Poll::Ready(()),
-				Poll::Ready(Err(closed)) if closed.max_key.is_some() => Poll::Ready(()),
+				Poll::Ready(Err(closed)) if closed.cache_ref().and_then(|c| c.max_key).is_some() => Poll::Ready(()),
 				_ => Poll::Pending,
 			}
 		})
@@ -1155,7 +1163,7 @@ impl Subscribing {
 		let info = ready!(self.state.poll(waiter, |state| state.poll_info()))
 			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
 
-		let resume = self.state.read().routes.clone();
+		let resume = self.state.read().routes().cloned();
 		// Resolved, so a history read is judged now: a logical track asks the copy serving it
 		// too, which holds what the front has not read yet.
 		self.subscription.settle(|subscription| {
@@ -1342,7 +1350,7 @@ impl Fetching {
 		};
 		let (fills, cached) = {
 			let state = state.read();
-			(state.fills.clone(), state.poll_fetch_cached(key, frames))
+			(state.cache_state().fills.clone(), state.poll_fetch_cached(key, frames))
 		};
 		let result = match cached.is_pending() {
 			true => queue(&fills, key, &request),
@@ -1397,7 +1405,7 @@ impl Fetching {
 		// Made before a front took its logical track, which caches nothing: the serving
 		// route answers instead.
 		if self.resume.is_none()
-			&& let Some(routes) = self.state.read().routes.clone()
+			&& let Some(routes) = self.state.read().routes().cloned()
 		{
 			let options = group::Fetch {
 				priority: self.priority,

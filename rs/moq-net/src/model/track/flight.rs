@@ -17,6 +17,7 @@ pub(in super::super) fn successor(
 		// that takes the group over, which continues this reader too. One on a copy still
 		// arriving waits on that copy, which the reader takes instead.
 		if state
+			.cache_state()
 			.copies
 			.holds
 			.get(&key)
@@ -27,6 +28,7 @@ pub(in super::super) fn successor(
 		// Every copy, since one that fails or cannot serve the frame may sit before one that can.
 		Poll::Ready(
 			state
+				.cache_state()
 				.lookup
 				.get(&key)
 				.into_iter()
@@ -73,7 +75,7 @@ pub(in super::super) fn board(track: &kio::Producer<TrackState>, reader: &group:
 
 /// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`.
 pub(super) fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Asking) -> Option<Boarding> {
-	let fills = track.read().fills.clone();
+	let fills = track.read().cache_state().fills.clone();
 	// One group either way, so it never turns a wider fill it joins newest first.
 	let asking = fill::Asking {
 		order: Order::Ascending,
@@ -163,7 +165,7 @@ impl Refly {
 
 /// Whether `track`'s [`Requests`] handlers can serve a flight, which [`board`] asks of them.
 pub(in super::super) fn flies(track: &kio::Producer<TrackState>) -> bool {
-	track.read().fills.read().has_handlers()
+	track.read().cache_state().fills.read().has_handlers()
 }
 
 /// The copy `reader`, riding a flight, hands over to: one further along that admits it,
@@ -380,7 +382,7 @@ pub(in super::super) fn first_open(
 /// end that is not reached yet does not count: an idle copy's largest is still only what
 /// its ended feed left.
 pub(super) fn largest_live(state: &TrackState, waiter: &kio::Waiter) -> Poll<()> {
-	match state.upstream.feed.is_live() || state.outcome.is_final() || state.largest_settled() {
+	match state.cache_state().upstream.feed.is_live() || state.outcome.is_final() || state.largest_settled() {
 		true => Poll::Ready(()),
 		false => {
 			state.watch_tail(waiter);
@@ -447,7 +449,7 @@ impl Drop for Hold {
 		let Ok(mut state) = track.write() else {
 			return;
 		};
-		if let btree_map::Entry::Occupied(mut holds) = state.copies.holds.entry(self.key) {
+		if let btree_map::Entry::Occupied(mut holds) = state.cache_state_mut().copies.holds.entry(self.key) {
 			if let Some(at) = holds.get().iter().position(|held| held.is_copy(&self.arriving)) {
 				holds.get_mut().swap_remove(at);
 			}
