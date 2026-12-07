@@ -9,35 +9,61 @@
 # TypeScript property (`name?: T`) adds, since no caller must pass it. For JS, so
 # does a new declaration in a namespace, a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
-# in a zod object. A new overload of a function the baseline declares breaks, since
-# `Parameters` and `ReturnType` read the last one. Every other added line breaks,
-# such as a required property of an interface or a field of a C struct.
+# in a zod object. A new overload of a function the baseline declares in the same
+# namespace breaks, since `Parameters` and `ReturnType` read the last one. Every
+# other added line breaks, such as a required property of an interface or a field
+# of a C struct.
 /^(@@|\\)/ { next }
-{
-    lines[++n] = $0
-    if (lang == "js" && $0 ~ /^[ -]/ && (name = function_name(substr($0, 2))) != "") declared[name] = 1
-}
+{ lines[++n] = $0 }
 END {
+    # First the functions the baseline declares, each keyed by its enclosing declarations and name.
     for (i = 1; i <= n; i++) {
-        mark = substr(lines[i], 1, 1)
-        line = substr(lines[i], 2)
-        if (mark == "-") exit 0
-        if (line ~ /^[[:space:]]*$/) continue
-        match(line, /^[[:space:]]*/)
-        width = RLENGTH
-        sibling = ""
-        while (depth && indent[depth] >= width) { if (indent[depth] == width) sibling = parent[depth]; depth-- }
+        if (!enter(i)) continue
+        if ((name = function_name(line)) != "") {
+            key[i] = path() SUBSEP name
+            if (mark != "+") declared[key[i]] = 1
+        }
+        push()
+    }
+    depth = 0
+    for (i = 1; i <= n; i++) {
+        if (substr(lines[i], 1, 1) == "-") exit 0
+        if (!enter(i)) continue
         # A closing bracket ends the added line it lines up with, such as an optional property's inline object type.
         closes = sibling == "+" && line ~ /^[[:space:]]*[]})]/
         if (mark == "+" && (!depth || parent[depth] == " ") && !closes) {
-            if ((name = function_name(line)) != "" && name in declared) exit 0
+            if (i in key && key[i] in declared) exit 0
             if (depth && !adds(text[depth], line)) exit 0
         }
-        indent[++depth] = width
-        parent[depth] = mark
-        text[depth] = line
+        push()
     }
     exit 1
+}
+
+# Read line `i` into `mark` and `line`, and close the declarations it is not inside, noting in
+# `sibling` the mark of one it lines up with. False for a blank line.
+function enter(i) {
+    mark = substr(lines[i], 1, 1)
+    line = substr(lines[i], 2)
+    if (line ~ /^[[:space:]]*$/) return 0
+    match(line, /^[[:space:]]*/)
+    width = RLENGTH
+    sibling = ""
+    while (depth && indent[depth] >= width) { if (indent[depth] == width) sibling = parent[depth]; depth-- }
+    return 1
+}
+
+# Open the line `enter` read as a declaration that later lines may sit inside.
+function push() {
+    indent[++depth] = width
+    parent[depth] = mark
+    text[depth] = line
+}
+
+# The declarations enclosing the line `enter` read, as one key.
+function path(   j, joined) {
+    for (j = 1; j <= depth; j++) joined = joined SUBSEP text[j]
+    return joined
 }
 
 # Whether `member`, added inside the unchanged declaration `owner`, only adds.

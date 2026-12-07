@@ -165,6 +165,33 @@ new='export namespace Frame {
 export function decode(bytes: Uint8Array): Frame;'
 check additions js "a function added to a namespace"
 
+old='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+}'
+new='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+	export function toJSON(report: Report): string;
+}'
+check additions js "a function named like one in another namespace"
+
+new='export namespace Echo {
+	export function toJSON(echo: Echo): string;
+	export function toJSON(echo: Echo, indent: number): string;
+}
+
+export namespace Report {
+	export function parse(text: string): Report;
+}'
+check break js "an overload added beside a same-named function in another namespace"
+
 old='export interface Options {
 	path: string;
 }
