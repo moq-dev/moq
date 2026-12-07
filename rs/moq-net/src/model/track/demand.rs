@@ -1058,6 +1058,9 @@ pub(in crate::model) struct Preferences(Arc<Preference>);
 struct Preference {
 	value: kio::Producer<Prefs>,
 	subscriptions: Option<SubscriptionsLock>,
+	/// When the subscription was registered, on its track's pool clock: a group that arrived
+	/// since may answer it, however old it is.
+	opened: crate::clock::Instant,
 }
 
 impl Registration {
@@ -1076,6 +1079,7 @@ impl Preferences {
 	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
+		let opened = state.cache.pool().now_wall();
 		let shaped = value.history && value.exact_bounded();
 		let reached = shaped && state.reached(&value);
 		// A logical track asks the copy serving it too, which holds what the front has not read.
@@ -1098,7 +1102,13 @@ impl Preferences {
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(value),
 			subscriptions,
+			opened,
 		}))
+	}
+
+	/// When this subscription was registered; see [`TrackState::unfed_expired`].
+	pub(super) fn opened(&self) -> crate::clock::Instant {
+		self.0.opened
 	}
 
 	/// Judge a history read again once its track resolved, as one registered while the
@@ -1296,6 +1306,7 @@ impl From<Subscription> for Preferences {
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(Prefs::new(value, 0)),
 			subscriptions: None,
+			opened: crate::clock::Instant::ZERO,
 		}))
 	}
 }

@@ -463,6 +463,13 @@ default. Max age ages a group by the
 same two clocks as a live join's max, and makes the newest group stale only once it
 finished whole and its own end stands in for a successor. A fetch
 obeys the same bound and names none of its own.
+
+A moq-lite 07 relay trusts the declared max age: it serves a group it holds to a fetch or a
+bounded range without asking upstream while the max age keeps the group fresh, and refuses
+one as old itself once a successor or the group's own end proves it past. A group it holds
+with neither, and no live subscription that would bring a successor, expires by its arrival
+at the relay instead, at once under a max age of zero: the next read of it is a cache miss
+that asks upstream, and readers already holding it read on.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
 

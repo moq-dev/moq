@@ -857,6 +857,9 @@ class TrackState {
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
+	// When the producer registered this sink: a cached group that arrived since may be the answer
+	// to its read, so {@link Producer} never expires it for this sink.
+	opened?: Instant;
 	// Bumped when a wire subscription declares or resolves where its live feed starts, so a
 	// publisher holding its first group for that answer wakes.
 	startChanged = new Signal(0);
@@ -1668,19 +1671,69 @@ export class Producer {
 	#openAccount(pool: cache.Pool): cache.Track<CachedGroup> {
 		return new cache.Track(pool, {
 			protects: (entry) => this.#protects(entry),
-			evict: (entry) => {
-				const span = hooks.groupSpan(entry.group);
-				const wholeEnd = hooks.groupWholeEnd(entry.group);
-				this.#evict(entry);
-				this.#uncache(entry, true);
-				if (wholeEnd !== undefined && wholeEnd > entry.group.start + 1n)
-					this.#skipReceived(entry.group.start + 1n, wholeEnd);
-				if (!entry.fetched && span.started && !span.failed) this.#depart(entry, span);
-			},
+			evict: (entry) => this.#letGo(entry, true),
 			settle: () => this.#settle(),
 			expireDrops: (now) => this.#expireDrops(now),
 			holdsDrops: () => (this.#state.drops.all[0]?.start ?? UNBOUNDED) < this.#keptDrops(),
 		});
+	}
+
+	// Take a cached group out of the cache for good: out of every sink that has not read it, failing
+	// the readers that hold it when `abort`, and recorded departed for the groups below it. Mirrors
+	// the Rust `TrackState::let_go`.
+	#letGo(entry: CachedGroup, abort: boolean): void {
+		const span = hooks.groupSpan(entry.group);
+		const wholeEnd = hooks.groupWholeEnd(entry.group);
+		if (abort) this.#evict(entry);
+		else this.#unlink(entry);
+		this.#uncache(entry, true);
+		if (wholeEnd !== undefined && wholeEnd > entry.group.start + 1n)
+			this.#skipReceived(entry.group.start + 1n, wholeEnd);
+		if (!entry.fetched && span.started && !span.failed) this.#depart(entry, span);
+	}
+
+	// Whether cached group `entry` outlived the track's max age by its own arrival here with nothing
+	// that would ever judge it against the publisher's live edge: no subscription feeds this copy past
+	// it, it has no timed end, and no successor arrived or departed. Upstream may since have moved on,
+	// so the group expires from new reads into a miss rather than this copy answering it stale. Judged
+	// for a read opened at `opened`: a group that arrived since may be the answer to it, so it stays.
+	//
+	// Only a copy whose wire answers a range by its start can ask for the group again: over an older
+	// wire, a subscription starts at the latest group, so a miss would lose it instead. Mirrors the
+	// Rust `TrackState::unfed_expired`.
+	#unfedExpired(entry: CachedGroup, opened: Instant): boolean {
+		const info = this.#state.info.peek();
+		const maxAge = info?.maxAge;
+		const key = entry.group.start;
+		if (!this.#wire || !this.#proven || !maxAge || !entry.arrived.lt(opened)) return false;
+		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
+		const wholeEnd = hooks.groupWholeEnd(entry.group);
+		if (info.timescale !== null && wholeEnd !== undefined && wholeEnd > key) return false;
+		if (this.#departed.some((gone) => gone.start > key)) return false;
+		const keys = this.#keys;
+		for (let i = keyIndex(keys, key + 1n); i < keys.length; i++) {
+			if (!(this.#cached.get(keys[i])?.group.closed.peek() instanceof Error)) return false;
+		}
+		return true;
+	}
+
+	// Whether a live subscription feeds this copy from `key` onward, which brings its successor or
+	// says the track ended. A run the feed serves to an end does not, nor does a copy no wire feeds.
+	// Mirrors the Rust `Fed::feeds_from`.
+	#feedsFrom(key: bigint): boolean {
+		if (!this.#wire) return false;
+		const feed = this.#wire.served?.feed;
+		return feed === undefined || feed.some((run) => run.start <= key && run.end === UNBOUNDED);
+	}
+
+	// Mirror cached group `entry` into `sink`, unless a bounded read finds it expired unfed (see
+	// {@link #unfedExpired}): then the cache lets it go, leaving readers already holding it to read
+	// on, and `sink` misses it, asking upstream as any miss does.
+	#offer(entry: CachedGroup, sink: TrackState): void {
+		const ranges = sink.update.peek()?.ranges ?? [];
+		const bounded = sink.fetch || (ranges.length > 0 && ranges.every((range) => range.end !== undefined));
+		if (bounded && sink.opened && this.#unfedExpired(entry, sink.opened)) this.#letGo(entry, false);
+		else this.#mirror(entry, sink);
 	}
 
 	// Give up `[start, end)` as `hole` says, or forget it without one, dating each run against the
@@ -2106,14 +2159,14 @@ export class Producer {
 			for (const entry of producer.#cache) {
 				const key = entry.group.start;
 				if (key < start || key >= end || held.has(key) || !offer(key)) continue;
-				producer.#mirror(entry, sink);
+				producer.#offer(entry, sink);
 			}
 		};
 		reofferKeys = (producer, sink, keys) => {
 			const held = new Set(sink.groups.peek().map((group) => group.start));
 			for (const key of keys) {
 				const entry = producer.#cached.get(key);
-				if (entry && !held.has(key)) producer.#mirror(entry, sink);
+				if (entry && !held.has(key)) producer.#offer(entry, sink);
 			}
 		};
 		mayLand = (producer, land) => producer.#landable(land) !== undefined;
@@ -2598,6 +2651,7 @@ export class Producer {
 	// track still drains the buffered groups before seeing the end.
 	#addSink(sink: TrackState): void {
 		sink.producer = this;
+		sink.opened = now();
 		sink.drops = this.#state.drops;
 		const info = this.#state.info.peek();
 		if (info) sink.info.set(info);
@@ -2653,7 +2707,7 @@ export class Producer {
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
 		this.#evictExpired(true);
-		if (sink.closed.peek() === undefined) for (const entry of this.#cache) this.#mirror(entry, sink);
+		if (sink.closed.peek() === undefined) for (const entry of [...this.#cache]) this.#offer(entry, sink);
 
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
