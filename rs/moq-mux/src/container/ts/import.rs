@@ -4332,6 +4332,11 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			// A substream beside the one the track carries shares its unit's time, so it is passed
 			// over whole without moving the clock. The stream is in sync all the same.
 			if !frame.carried {
+				// Stop withholding the catalog for a track no frame has configured yet, such as E-AC-3
+				// under an AC-3 label, so the program's other tracks are listed while the budget runs.
+				if self.import.is_none() {
+					self.reserved.take();
+				}
 				self.skipped += frame.len;
 				if self.skipped > Resync::BUDGET {
 					// Such as an E-AC-3 stream with no independent substream 0, which the spec

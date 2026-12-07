@@ -318,6 +318,51 @@ async fn eac3_under_a_dvb_ac3_descriptor_refuses_only_its_pid() {
 	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
 }
 
+/// While a pure E-AC-3 stream under a DVB AC-3 descriptor runs down its budget, its catalog
+/// reservation is released, so the program's other tracks are listed without waiting for it.
+#[tokio::test(start_paused = true)]
+async fn eac3_under_a_dvb_ac3_descriptor_withholds_no_catalog() {
+	const DVB_AC3: &[u8] = &[0x6a, 0x01, 0x00];
+	let mut mux = program(&[(0x06, AUDIO_PID, DVB_AC3), (0x0f, OTHER_PID, &[])]);
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	// Well short of the budget.
+	for i in 0..20 {
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			90_000 + i * 2_880,
+			&eac3_frame(false, 0, 0x10).repeat(2),
+		);
+		pes(&mut mux, OTHER_PID, 90_000 + i * 1_920, &aac);
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default()),
+	)
+	.unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	import.decode(&mux.bytes()).unwrap();
+
+	let track = consumer.track(crate::catalog::CatalogFormat::Hang.track()).unwrap();
+	let mut reader = crate::catalog::hang::Consumer::<Ext>::new(track);
+	let published = kio::clock::timeout(Duration::from_millis(50), reader.next())
+		.await
+		.expect("the catalog was published")
+		.unwrap()
+		.expect("a catalog");
+	let codecs: Vec<_> = published
+		.value
+		.audio
+		.renditions
+		.values()
+		.map(|config| config.codec.to_string())
+		.collect();
+	assert_eq!(codecs, ["mp4a.40.2"]);
+}
+
 /// A DVB AC-3 descriptor labelling a 7.1 stream, an AC-3 core extended by an E-AC-3 dependent
 /// substream, carries the AC-3 core and passes over the substream, rather than ending the import.
 #[tokio::test(start_paused = true)]
