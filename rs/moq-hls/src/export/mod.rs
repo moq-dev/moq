@@ -36,6 +36,8 @@
 //! whose segments span the same grid lines, so they share the media's segment numbers. A segment
 //! is listed once every cue starting in it is final, and a quiet span once the media passed it;
 //! it is decoded from the track's groups per request, like any segment.
+//! A DASH manifest lists a text set only once it has a segment, and a player keeps the sets of
+//! the first manifest it loads, so one that loads before the text lists gets no subtitles.
 
 #[cfg(test)]
 mod archive_tests;
