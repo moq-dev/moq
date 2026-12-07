@@ -25,6 +25,12 @@ so it measures what users can install (rejected: quarterly; one-off).
 - Run phase 3 for each agent in its own disposable VM (Windows for the Windows
   runs) with network access and no other sessions or workspaces, so its full
   permissions reach nothing else, and discard the VM afterwards.
+- Give phase 3 a model credential dedicated to the audit on both agents: a
+  short-lived, budget-limited key or token (for Codex, the `auth.json` in the
+  VM's fresh `CODEX_HOME`; for Claude, an API key in the VM's environment),
+  revoked after the run. Never seed the VM with the operator's own login,
+  since the unsandboxed builds can read and copy it, and discarding the VM
+  leaves a copied token valid.
 - Keep prompts one or two sentences, phrased as a user would ask.
 
 ### Prompts (run each on both agents)
