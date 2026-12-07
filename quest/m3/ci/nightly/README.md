@@ -637,7 +637,10 @@ four crates; Drop).
 - `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
   bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
+  moq-e2ee protection, and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
+  moq-e2ee's slowdown is the per-group and per-datagram-run key derivation `moq-e2ee-01` requires
+  ([moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)), plus a more realistic datagram bench; accepted in
+  [moq-dev/moq#11058](https://github.com/moq-dev/moq/pull/11058).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
