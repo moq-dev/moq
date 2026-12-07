@@ -389,11 +389,18 @@ impl Producer {
 		built
 	}
 
-	/// [`new`](Self::new) for a capture device, whose samples keep its own clock: each frame's
-	/// timestamp is when its first sample was captured on the host's clock, and the encode
-	/// resamples by up to 2000 ppm to stay on it rather than drift from it by the sample count.
-	#[cfg(any(feature = "capture", test))]
-	pub(crate) fn capture<E: CatalogExt>(
+	/// Publish a track encoding `input` from a capture device into `broadcast`, as
+	/// [`new`](Self::new) does, but following the host clock rather than the device's.
+	///
+	/// A device counts samples on a clock of its own, so a timeline advanced by the sample
+	/// count alone drifts from audio and video stamped on the host's clock. Here each frame's
+	/// timestamp is read as when its first sample was captured, and the encode resamples by up
+	/// to 2000 ppm to stay on it, re-anchoring when the stamps jump further than that can
+	/// follow. Write each frame with the capture time the device reported, converted to the
+	/// host clock, without smoothing them first. `publish_capture` (the `capture` feature) builds
+	/// its producer this way. Use this for a capture loop of your own, and [`new`](Self::new)
+	/// for audio that is not captured live, such as a decoded file.
+	pub fn capture<E: CatalogExt>(
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
@@ -551,7 +558,8 @@ impl Producer {
 	/// The first frame after construction (or [`reanchor`](Self::reanchor))
 	/// anchors the timeline: its timestamp becomes the anchor, and emitted PTS
 	/// then advances purely by the running sample count, so subsequent frames'
-	/// timestamps are ignored. A timeline only moves forward, so an anchor before
+	/// timestamps are ignored, unless a [`capture`](Self::capture) producer
+	/// steers by them. A timeline only moves forward, so an anchor before
 	/// where the packets already stamped end is raised to there. An idle gap is
 	/// only reflected in the PTS if you call [`reanchor`](Self::reanchor) on
 	/// resume (which re-anchors from the next frame's wall-clock stamp); writing

@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stamps that stay over 100 ms behind for a second, such as a suspended host,
   re-anchor so the gap lands in the PTS; over 100 ms ahead, input is dropped
   until they catch up.
+- `encode::Producer::capture` is public and no longer needs the `capture`
+  feature, so an application running its own capture loop gets the same drift
+  correction: build the producer with it and write each buffer stamped with its
+  capture time on the host clock.
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.
