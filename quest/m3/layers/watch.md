@@ -35,6 +35,9 @@ Follow the 2026-12-02 replan decisions in
   `catalog.json` video) alone while keeping unmuted source audio subscribed and
   mixed (per [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)),
   so portrait viewers still hear the composed sound.
+- Show `.compose` broadcasts in the watch inspector: its announcement filter in
+  `demo/web/src/index.ts` keeps only `.hang` and `.msf`, so accept `.compose`
+  there and name it in `demo/web/src/watch.html`'s help text.
 - Prove placement, animation, audio mixing, and timing against the epic's shared
   fixture, matching `moq play` within its tolerance.
 
