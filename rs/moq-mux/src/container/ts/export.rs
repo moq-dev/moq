@@ -1039,8 +1039,7 @@ impl Timing {
 
 	/// The receiver's buffers (H.222.0 2.14.3.1, 2.17.2): EB is the HRD's CPB, else the
 	/// level's; the transport buffer drains at Rx, scaled from the HRD's BitRate or else the
-	/// level's; and MB passes payload on into EB at the level's Rbx, or the HRD's BitRate where
-	/// it declares more, so MB never drains slower than the CPB the source was coded for fills.
+	/// level's; and MB passes payload on into EB at the level's Rbx whatever the HRD declares.
 	/// EB reaches the HRD's buffer delay ahead, else what the level's CPB holds at its top rate.
 	fn buffer(&self) -> Option<Buffer> {
 		let level = self.level?;
@@ -1050,7 +1049,7 @@ impl Timing {
 		};
 		Some(Buffer {
 			rate: bit_rate.saturating_mul(level.factor) / 1_000,
-			leak: Some(self.hrd.map_or(level.leak, |hrd| level.leak.max(hrd.bit_rate))),
+			leak: Some(level.leak),
 			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
 			transport: 512,
 			reach: self.buffer_delay().unwrap_or_else(|| fill(level.cpb, level.leak)),
@@ -6437,32 +6436,6 @@ mod tests {
 				(nal * 20_000, vcl * 20_000, nal * 20_000),
 				"profile {profile_idc} flags {first:#04x} {second:#04x}"
 			);
-		}
-	}
-
-	/// MB passes payload into EB at least as fast as the SPS's HRD declares the CPB fills, even
-	/// past the level's Rbx; below it, Rbx stands.
-	#[test]
-	fn the_hrd_bit_rate_raises_the_mb_leak() {
-		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			profile: 77,
-			constraints: 0,
-			level: 30,
-			in_band: true,
-		});
-		let rbx = 1_200 * 10_000;
-		for (bit_rate, leak) in [(rbx / 2, rbx), (2 * rbx, 2 * rbx)] {
-			let timing = super::Timing {
-				level: Some(super::video_level(&config, "video")),
-				hrd: Some(crate::codec::video::Hrd {
-					bit_rate,
-					cpb_size: 1_000_000,
-				}),
-				..Default::default()
-			};
-			let buffer = timing.buffer().unwrap();
-			assert_eq!(buffer.leak, Some(leak), "HRD at {bit_rate} b/s");
-			assert_eq!(buffer.rate, bit_rate * 12 / 10);
 		}
 	}
 
