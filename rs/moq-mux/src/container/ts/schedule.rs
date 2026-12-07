@@ -124,7 +124,9 @@ const BITS: u128 = TsPacket::SIZE as u128 * 8;
 /// every exporter of a broadcast lays them alike. A rate that takes over from another counts on
 /// from where that one's last byte ends, so every byte keeps one clock across the change and each
 /// PCR stays the time of its first byte: counted from slot zero instead, the new rate's lattice
-/// would start its first slot up to a packet off the old one's.
+/// would start its first slot up to a packet off the old one's. Exporters then lay slots alike
+/// only when they saw the same rate history: one that joins after the change counts from slot
+/// zero, at a different packet phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Pace {
 	/// In bits per second.
@@ -161,6 +163,12 @@ impl Pace {
 	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
 	fn time(&self, packet: u128) -> u128 {
 		self.at + packet * BITS * 1_000_000_000 / u128::from(self.rate)
+	}
+
+	/// The first of the rate's packets from [`Self::from`] that starts at or after `time`, in
+	/// nanoseconds: the inverse of [`Self::time`].
+	fn packet_at(&self, time: u128) -> u128 {
+		(time.saturating_sub(self.at) * u128::from(self.rate)).div_ceil(BITS * 1_000_000_000)
 	}
 
 	/// When slot `index`'s first byte goes out, before backing off one slot like its PCR.
@@ -1595,7 +1603,8 @@ impl Schedule {
 	/// as soon as TBsys and Bsys take it, past the copies the media leads when it matches them,
 	/// never past a different version; padded, a copy of the same tables still in Bsys covers
 	/// it ([`Self::covered`]), and unpadded, one laid before it in the same slot. Periods are
-	/// absolute on the grid, so two exporters of a broadcast repeat in the same slots.
+	/// absolute on the grid, so two exporters of a broadcast that saw the same rate history
+	/// repeat in the same slots.
 	fn repeat(&mut self, index: u128) {
 		let period = index / REPEAT_SLOTS;
 		// Tables too large for Bsys to take each period repeat as fast as it takes them.
@@ -2013,8 +2022,7 @@ impl Schedule {
 			} else if let Some(Reverse((next, _))) = waiting.peek() {
 				// Nothing can use intervening null positions. Jump to the first packet at the
 				// receiver event instead of scanning the multiplex rate's worth of padding.
-				let absolute = (*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128;
-				let packet = (absolute * u128::from(rate)).div_ceil(TsPacket::SIZE as u128 * 8 * 1_000_000_000);
+				let packet = pace.packet_at((*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128);
 				position = (packet.saturating_sub(first) as usize).max(position + 1);
 			} else {
 				break;
@@ -4103,8 +4111,8 @@ mod tests {
 
 	/// Each PCR is the time of its slot's first byte at the rate, to within a tick of the
 	/// system clock, so a rate that does not divide into whole packets per slot moves it off
-	/// the grid by less than a packet. Both are functions of the slot alone, so a schedule
-	/// started later lays the same slot alike.
+	/// the grid by less than a packet. Under a rate set from the start, both are functions of
+	/// the slot alone, so a schedule started later lays the same slot alike.
 	#[test]
 	fn the_pcr_is_its_byte_position_at_the_rate() {
 		let mut schedule = Schedule::new(Duration::ZERO);
@@ -4193,6 +4201,50 @@ mod tests {
 			}
 		}
 		assert!(changes > rates.len(), "every rate change is crossed: {changes}");
+	}
+
+	/// After a rate takes over mid-stream, a PID waiting on its transport buffer resumes where
+	/// the buffer frees, counted from the pace's own first packet: counted from slot zero, the
+	/// jump would skip the rest of every slot the PID still fits in.
+	#[test]
+	fn a_waiting_pid_resumes_in_its_slot_after_a_rate_change() {
+		// 1 Mb/s is 16.6 packets a slot, a few at a time through a 512-byte transport buffer.
+		let slow = Buffer {
+			rate: 1_000_000,
+			leak: None,
+			size: Some(1_000_000),
+			transport: 512,
+			reach: Duration::from_secs(4),
+		};
+		let mut schedule = Schedule::new(Duration::from_secs(4));
+		schedule.set_rate(Some(20_000_000));
+		schedule.set_clock(7);
+		schedule.set_buffer(7, VIDEO);
+		schedule.set_buffer(9, slow);
+		schedule.push(9, timing(5_000), unit(9, 600), false).unwrap();
+		let mut sent = Vec::new();
+		let mut changed = false;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let packets = slot
+				.packets
+				.as_chunks::<{ TsPacket::SIZE }>()
+				.0
+				.iter()
+				.filter(|packet| pid(*packet) == 9)
+				.count();
+			if changed {
+				sent.push(packets);
+			} else if packets > 0 {
+				schedule.set_rate(Some(10_000_000));
+				changed = true;
+			}
+		}
+		while sent.last() == Some(&0) {
+			sent.pop();
+		}
+		assert!(sent.len() > 10, "the backlog spans the change: {sent:?}");
+		// Every slot but the backlog's last carries what the PID's Rx passes on.
+		assert!(sent[..sent.len() - 1].iter().all(|&packets| packets >= 15), "{sent:?}");
 	}
 
 	/// A cleared schedule starts a new timeline, which counts its rate from slot zero again

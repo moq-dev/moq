@@ -2919,6 +2919,26 @@ where
 				.map(|(decode, ..)| nanos(decode))
 				.max();
 			self.program.rate_from = newest.map(|decode| decode + 2 * grown.as_nanos() + PCR_INTERVAL.as_nanos());
+		} else if self.program.mux_rate != previous {
+			// A rate that sends audio no further ahead than the one the tables carry waits for no
+			// frames, so one replacing a slower rate still waiting takes over at once.
+			let (led, delay) = (self.program.led_rate, self.program.delay);
+			let waits = self
+				.program
+				.tracks
+				.values()
+				.filter(|track| track.kind.class() == super::stats::Class::Audio)
+				.filter_map(|track| track.buffer.as_ref())
+				.any(|buffer| {
+					let carried = Buffer {
+						reach: audio_reach(buffer, led, delay).min(buffer.reach),
+						..*buffer
+					};
+					schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&carried), window)
+				});
+			if !waits {
+				self.program.rate_from = None;
+			}
 		}
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
@@ -3907,12 +3927,9 @@ where
 	}
 
 	/// Hand the program tables to the schedule ahead of the next unit, decoding at `decode`, if
-	/// they are due, or if they carry a rate that was waiting for frames keyed before `decode`.
+	/// they are due.
 	fn lead_tables(&mut self, decode: Timestamp) -> Result<()> {
-		// The revision that brought the rate went out with the rate before it, so the first unit
-		// past the frames it waited on leads the tables again, rather than the next table repeat.
-		let rated = self.program.rate_from.is_some_and(|from| nanos(decode) >= from);
-		if !std::mem::take(&mut self.program.psi_due) && !rated {
+		if !std::mem::take(&mut self.program.psi_due) {
 			return Ok(());
 		}
 		let rate = match self.program.rate_from {
@@ -4010,6 +4027,13 @@ where
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
 		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
+		// The revision that brought a rate waiting for the frames keyed before it went out with
+		// the rate before, so the first frame past them leads the tables again as a revision,
+		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
+		// already due takes it instead of the frames after leading again.
+		if !self.program.psi_due && self.program.rate_from.is_some_and(|from| nanos(decode) >= from) {
+			self.program.revised = true;
+		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
 		if psi {
 			// A receiver tunes in at the tables, so each AAC PID's next frame repeats its program

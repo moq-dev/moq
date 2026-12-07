@@ -2065,6 +2065,99 @@ async fn a_slower_rate_takes_over_past_the_frames_keyed_before_it() {
 	}
 }
 
+/// The tables that put a slower rate in force, past the frames keyed before it, lead the next
+/// AAC frame as any revision does: its program config element repeats behind them, for a
+/// receiver that tunes in there.
+#[tokio::test(start_paused = true)]
+async fn a_slower_rate_takes_over_with_the_program_config() {
+	let mut quad = vec![0x11, 0x80, 0x04, 0xC4, 0x04, 0x00, 0x21, 0x10, 0x0C];
+	quad.extend_from_slice(b"Lavc63.1.101");
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(rate(20));
+	let (name, mut audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	{
+		let mut guard = catalog.modify(None).unwrap();
+		let config = guard.audio.renditions.get_mut(&name).unwrap();
+		config.channel_count = 4;
+		config.description = Some(bytes::Bytes::from(quad));
+	}
+	let mut frames = Vec::new();
+	let start = kio::clock::now();
+	let mut export = export_of(&consumer).await;
+	// Past the revision, so the rate waits for frames keyed before it rather than riding it.
+	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x21)], 0, 3_400).await;
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(rate(4));
+	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x21)], 3_400, 6_000).await;
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	drain(&mut export, &mut frames).await;
+
+	let slots = super::fixture::slots(&frames);
+	// Each recorded rate gains a packet a slot for the export's own clock and framing.
+	let switch = slots
+		.iter()
+		.position(|frame| frame.payload.len() / 188 == 5)
+		.expect("the slower rate");
+	let before = slots[..switch].iter().map(|frame| frame.payload.len() / 188).sum();
+	// Each PAT, and each AAC PES a program config element leads, as (packet, is a PAT). A PES
+	// carrying the element may trail its tables by older frames, while a table copy covers it.
+	let mut events = Vec::new();
+	for (index, packet) in packets(&slots).enumerate() {
+		if pid(packet) == 0 && packet[1] & 0x40 != 0 {
+			events.push((index, true));
+		}
+		if pid(packet) != AUDIO_PID || packet[1] & 0x40 == 0 {
+			continue;
+		}
+		let at = match packet[3] & 0x20 != 0 {
+			true => 5 + usize::from(packet[4]),
+			false => 4,
+		};
+		let data = &packet[at + 9 + usize::from(packet[at + 8])..];
+		let header = super::adts::Header::parse(data).unwrap();
+		// ID_PCE in the first three bits of the raw data block.
+		if data[header.header_len] >> 5 == 5 {
+			events.push((index, false));
+		}
+	}
+	for pair in events.windows(2) {
+		assert!(
+			pair[0].1 || pair[1].1,
+			"the element rides only with the tables: {pair:?}"
+		);
+	}
+	// The last tables before the slower rate are the ones that carried it.
+	let led = events
+		.iter()
+		.rposition(|&(index, pat)| pat && index < before)
+		.expect("the tables carrying the slower rate");
+	assert_eq!(
+		events.get(led + 1).map(|&(_, pat)| pat),
+		Some(false),
+		"the program config element follows the tables carrying the rate"
+	);
+}
+
+/// A faster rate replacing a slower one still waiting for the frames keyed before it takes over as
+/// soon as it would have alone: it sends audio no further ahead than the rate in force.
+#[tokio::test(start_paused = true)]
+async fn a_faster_rate_replacing_a_waiting_slower_one_takes_over_without_the_wait() {
+	for change in [3_000, 3_400] {
+		let alone = rerated(change, &[(change + 40, Some(rate(30)))]).await;
+		let (alone, _) = *alone.iter().find(|&&(_, n)| n == 31).expect("the faster rate");
+		let replaced = rerated(change, &[(change, Some(rate(4))), (change + 40, Some(rate(30)))]).await;
+		let (faster, _) = *replaced.iter().find(|&&(_, n)| n == 31).expect("the faster rate");
+		assert!(
+			faster <= alone,
+			"replaced at {change} ms: in force from {faster:?}, alone from {alone:?}"
+		);
+		assert!(
+			replaced.iter().all(|&(_, n)| n != 5),
+			"the slower rate never takes over"
+		);
+	}
+}
+
 /// A rate removed while a slower one still waits for the frames keyed before it leaves the output
 /// unpadded without that wait: unpadded audio goes no further ahead than either rate sends it.
 #[tokio::test(start_paused = true)]

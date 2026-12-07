@@ -1743,11 +1743,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// The least time to spare that lasted, in seconds: the greater of the least over the last
 	/// whole second and the least since, the frame that closed it counted with the frames after
 	/// it, so frames late for a moment within either stretch, such as the burst that ends one
-	/// spell of queueing, do not count. `None` until a second has passed, as [`Self::margin`].
+	/// spell of queueing, do not count. Until a frame follows the one that closed the second,
+	/// the least over the second alone, so one frame never outweighs a second's shortfall.
+	/// `None` until a second has passed, as [`Self::margin`].
 	pub fn lasting_margin(&self) -> Option<f64> {
 		let (least, closing) = self.margin?;
-		let since = self.spare.map_or(closing, |(_, spare)| closing.min(spare));
-		Some(least.max(since))
+		Some(match self.spare {
+			Some((_, spare)) => least.max(closing.min(spare)),
+			None => least,
+		})
 	}
 
 	/// The least time a frame arrived before its deadline, in seconds: [`Self::margin`], or before
@@ -2359,7 +2363,8 @@ mod tests {
 	/// The margin is the least any frame had to spare over a whole second, a frame that missed
 	/// its deadline included, and holds until the next second has passed. Before a second has
 	/// passed, the spare seen is the least so far, and nothing while the clock is acquired. The
-	/// lasting margin skips a late frame the frames since have not repeated.
+	/// lasting margin skips a late frame the frames since have not repeated, but not on the word
+	/// of the closing frame alone.
 	#[tokio::test(start_paused = true)]
 	async fn the_margin_is_the_least_spare_over_a_second() {
 		let start = Instant::now();
@@ -2385,8 +2390,8 @@ mod tests {
 		assert!((margin + 0.020).abs() < 1e-6, "margin {margin} s");
 		let lasting = buffer.lasting_margin().unwrap();
 		assert!(
-			(lasting - 0.100).abs() < 1e-6,
-			"the frame that closed the second had 100 ms: {lasting} s"
+			(lasting + 0.020).abs() < 1e-6,
+			"the frame that closed the second, alone since, outweighs none of it: {lasting} s"
 		);
 		assert_eq!(
 			buffer.spare_seen(),
