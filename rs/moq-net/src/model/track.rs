@@ -3927,7 +3927,7 @@ impl TrackState {
 	/// Apply a scan previously selected by [`Self::expiry_scan`] or
 	/// [`Self::expiry_scan_drain`].
 	pub(super) fn evict_expired_scan(&mut self, scan: ExpiryScan) {
-		self.lapse_pins(scan.now);
+		self.lapse_pins(self.cache.pool().now_wall());
 		let len = self.evict.len();
 		if len > 0 {
 			let start = scan.start % len;
@@ -4095,7 +4095,9 @@ impl TrackState {
 	/// no pin holds yet.
 	pub(super) fn pin(&mut self, groups: (ops::Bound<u64>, ops::Bound<u64>)) -> Option<u64> {
 		let pool = self.cache.pool().clone();
-		let now = pool.now();
+		// Measured from when the pin is taken, on the wall clock: the pool's tick runs behind it
+		// between driver polls.
+		let now = pool.now_wall();
 		self.lapse_pins(now);
 		// An inverted range names no group, where `BTreeMap::range` would panic.
 		let inverted = match groups {
@@ -4124,7 +4126,7 @@ impl TrackState {
 		if !pool.reserve_pins(size) {
 			return None;
 		}
-		let deadline = now.saturating_add(cache::Pool::ticks(self.retention()));
+		let deadline = now.saturating_add(self.retention());
 		let (id, fresh) = self.pins.add(keys, deadline);
 		for key in fresh {
 			self.mark_kept(key, cache::Mark::Pinned, true);
@@ -4141,8 +4143,8 @@ impl TrackState {
 		}
 	}
 
-	/// Drop the pins whose retention passed by the pool's tick `now`.
-	pub(super) fn lapse_pins(&mut self, now: u64) {
+	/// Drop the pins whose retention passed by the wall-clock instant `now`.
+	pub(super) fn lapse_pins(&mut self, now: crate::clock::Instant) {
 		for key in self.pins.lapse(now) {
 			self.mark_kept(key, cache::Mark::Pinned, false);
 		}
@@ -4155,6 +4157,8 @@ impl TrackState {
 	fn floor_moved(&mut self, demoted: u64) {
 		let floor = self.cache.floor().min(self.retention());
 		if floor.is_zero() {
+			// A retention cut to zero (a new max age) leaves nothing for the floor to span.
+			self.release_floor();
 			return;
 		}
 		let Some(latest) = self.latest_group.and_then(|key| self.lookup.get(&key)) else {
@@ -4803,7 +4807,7 @@ impl TrackState {
 	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
 	/// justifies costing a reader its records or the frames it is reading.
 	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
-		self.lapse_pins(pool.now());
+		self.lapse_pins(pool.now_wall());
 		let average = pool.average().unwrap_or(0);
 		// A write samples a handful of candidates; a shrink, which nothing retries, offers
 		// every one.

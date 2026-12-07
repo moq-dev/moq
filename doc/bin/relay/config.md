@@ -244,6 +244,9 @@ reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
 are never touched. `"none"` means no bound, and a zero is refused.
+The same bound also bills the 5 s floor of recent groups the cache keeps behind
+each track the session publishes. A session past it first gives up its floors'
+protection, evicting nothing, and only then sheds live edges.
 Peers default to none: a peer link carries every publisher behind it, and each
 is bounded where it connects.
 

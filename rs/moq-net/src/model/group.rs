@@ -3860,6 +3860,11 @@ impl Handle {
 				}
 			}
 			cache::Mark::Pinned | cache::Mark::Floor => {
+				// Marks change only under the track lock, so a copy already as asked takes no
+				// write, which would wake its readers: removing a slot clears every mark.
+				if self.state.read().charge.marked(mark) == on {
+					return;
+				}
 				if let Ok(mut state) = self.state.write() {
 					state.charge.mark(mark, on);
 					if let Some(content) = &state.content {

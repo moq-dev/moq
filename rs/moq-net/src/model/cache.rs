@@ -220,9 +220,9 @@ struct Inner {
 	pins: AtomicI64,
 	// What consumer pins may hold in all; `None` is unbounded.
 	pin_budget: Option<u64>,
-	// Each track's pin deadlines, by tick, which the next pin lapses once due (see
+	// Each track's pin deadlines, on the wall clock, which the next pin lapses once due (see
 	// [`Pool::lapse_pins`]), so a lapsed pin stops spending the budget without a timer.
-	pin_deadlines: Mutex<BTreeMap<(u64, Id), Weak<Track>>>,
+	pin_deadlines: Mutex<BTreeMap<(crate::clock::Instant, Id), Weak<Track>>>,
 	// The recent groups a local track keeps past pressure; zero keeps none.
 	floor: Duration,
 	// The part of `used` the floors of sessions with no live-edge budget hold, apart from
@@ -431,13 +431,17 @@ impl Pool {
 	/// before a new pin reads it, however quiet the pool. Each pin's deadline is visited once.
 	/// Takes track locks: call with none held.
 	pub(super) fn lapse_pins(&self) {
-		let now = self.now();
-		let due = {
+		let now = self.now_wall();
+		let mut due = Vec::new();
+		{
 			let mut deadlines = self.inner.pin_deadlines.lock().unwrap_or_else(PoisonError::into_inner);
-			let later = deadlines.split_off(&(now.saturating_add(1), Id(0)));
-			std::mem::replace(&mut *deadlines, later)
-		};
-		for track in due.into_values() {
+			while let Some(entry) = deadlines.first_entry()
+				&& entry.key().0 <= now
+			{
+				due.push(entry.remove());
+			}
+		}
+		for track in due {
 			if let Some(track) = track.upgrade() {
 				track.lapse_pins();
 			}
@@ -451,11 +455,6 @@ impl Pool {
 				.pins
 				.fetch_sub(size.min(i64::MAX.unsigned_abs()).cast_signed(), Ordering::Relaxed);
 		}
-	}
-
-	/// `duration` in the pool's coarse ticks, rounded up.
-	pub(super) fn ticks(duration: Duration) -> u64 {
-		u64::try_from(duration.as_millis().div_ceil(u128::from(TICK_MS))).unwrap_or(u64::MAX)
 	}
 
 	/// Whether what fills hold fits the capacity beside the pins, so eviction spares it. Past
@@ -1761,8 +1760,8 @@ impl Track {
 		self.edges.bounded() || self.pool.floors_fit()
 	}
 
-	/// Have [`Pool::lapse_pins`] visit the track once its tick reaches `deadline`.
-	pub(super) fn pin_due(self: &Arc<Self>, deadline: u64) {
+	/// Have [`Pool::lapse_pins`] visit the track once the wall clock reaches `deadline`.
+	pub(super) fn pin_due(self: &Arc<Self>, deadline: crate::clock::Instant) {
 		self.pool
 			.inner
 			.pin_deadlines
@@ -1777,7 +1776,7 @@ impl Track {
 		if let Some(state) = self.state.upgrade()
 			&& let Ok(mut state) = state.write()
 		{
-			state.lapse_pins(self.pool.now());
+			state.lapse_pins(self.pool.now_wall());
 		}
 	}
 
@@ -2797,6 +2796,11 @@ impl Charge {
 		if let Some(track) = &self.track {
 			self.footprint.mark(track, mark, on);
 		}
+	}
+
+	/// Whether this copy itself carries `mark`.
+	pub(super) fn marked(&self, mark: Mark) -> bool {
+		self.marks() & mark.bit() != 0
 	}
 
 	/// The marks on this copy.
