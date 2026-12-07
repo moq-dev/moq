@@ -54,7 +54,7 @@ measured window starts before the step, and `--duration` must exceed 30 s so pla
 congested link's does, rather than random loss. The tone needs about 140 kbit/s, so for a second and
 a half the queue holds its full second of wait and drops the rest, longer than any row's target.
 When the rate returns, the transport delivers the backlog, the queue's and every retransmit. The
-row grades the audio the player trimmed and reports how long audio took to return to the clock
+row grades the audio the player trimmed and how long audio took to return to the clock
 (`recover_ms`). Like the step, the change is timed from shaper startup, and `--duration` must
 exceed 30 s.
 
@@ -347,8 +347,8 @@ player's own count, which its stats panel shows, is read alongside:
   video from (`sync::Consumer::position`).
 - `recover_ms`: the longest audio took to return after a disturbance: from the ring stalling, or
   audio more than one codec frame off where it rested (its median lag over the 5 s before), either
-  way, to audio back within a frame of that rest. Reported, not budgeted: it is how long a stall
-  costs, which a player may trade against the audio it keeps.
+  way, to audio back within a frame of that rest: how long a stall costs, which a player may trade
+  against the audio it keeps. Budgeted on every browser and native row with a 1000 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.
 - `render_load`: Chromium's render capacity, the share of each quantum's budget the graph used.
@@ -386,8 +386,8 @@ one needs a reason in review. The file's `note` says how the current ceilings we
 browser and native rows come from seven clean scheduled nightly runs, not a developer machine.
 
 The nightly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
-only, until an intermittent two-second device stall that voids about one AAC native row in seven is
-fixed. It keeps every run directory for a week as the `audio-quality-run` artifact: each process's log, the shaper's counters, every row's raw
+only, until native congestion's A/V lag p95 and native Opus step's return to the clock hold their
+ceilings on every night, as the budget note records. It keeps every run directory for a week as the `audio-quality-run` artifact: each process's log, the shaper's counters, every row's raw
 samples and summary. The
 replays run under `--enforce` in `just ci` on every diff that touches the player's packages
 (`js/watch`, `js/hang`, `js/net`, `js/signals`, `js/clock`) or the harness (`test/audio-quality`,

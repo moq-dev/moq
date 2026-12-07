@@ -47,8 +47,9 @@ Recommendations:
   (`test/interop/clients/js/src/native.ts`, run by `run_native_media` in
   `test/interop/interop.sh`); the browser fixture publisher works otherwise.
 - Budgets come from nightly runs by the rule in `budgets.json`'s note, not a
-  developer machine. The native `pulse` ceilings there are provisional
-  developer-host numbers; re-measure them from nightlies before enforcing.
+  developer machine. The native `pulse` ceilings there were re-measured from
+  seven nightlies on 2026-12-06; before enforcing them, native congestion's
+  A/V lag p95 and native Opus step's return to the clock must hold on every night.
 - Priorities are signed since
   [moq-dev/moq#6142](https://github.com/moq-dev/moq/pull/6142); assert on
   behavior, not on the 80 and 60 constants.
