@@ -188,7 +188,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let mut rtc = session::rtc_config()
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -208,8 +208,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let mut session = session::Session::ingest(rtc, socket, sink)?;
+	let socket = crate::ice::Socket::new(mux.transmit(), mux.candidates().to_vec(), inbound)?;
+	let mut session = session::Session::ingest(rtc, socket, sink);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();
@@ -313,11 +313,10 @@ mod tests {
 		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
 	}
 
-	/// A session that ends without a DELETE, here one that never connects, ends its tracks
-	/// with the transport cause, so a reader sees the publisher go rather than a producer
-	/// dropped unfinished.
+	/// A session that ends without a DELETE, here one that never connects, drops its tracks
+	/// unfinished rather than ending them cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn a_session_ending_without_a_delete_ends_its_tracks() {
+	async fn a_session_ending_without_a_delete_drops_its_tracks() {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -345,7 +344,7 @@ mod tests {
 				end => break end.map(|_| ()),
 			}
 		};
-		assert!(matches!(end, Err(moq_net::Error::Transport(_))), "{end:?}");
+		assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
 	}
 
 	/// An encoder reconnecting to the same broadcast while its stale session is still

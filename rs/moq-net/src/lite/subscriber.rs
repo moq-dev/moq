@@ -3032,7 +3032,7 @@ impl SourceServe {
 					}
 					if !self.subscriber.version.has_tracks() {
 						// An empty answer would claim the peer lists nothing.
-						self.lister.abort(Error::Unsupported);
+						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
 					listing = Some(TracksRecv {
@@ -3321,7 +3321,7 @@ impl DatagramServe {
 				DatagramState::Open { request } => {
 					self.validity.check(waiter)?;
 					if !version.has_datagrams() || !version.has_track_stream() || self.closed.max_datagram_size() == 0 {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					let priority = request.priority().unwrap_or_default();
 					if !version.has_datagram_tracks() {
@@ -3711,7 +3711,12 @@ mod tests {
 		track.received();
 		let dynamic = track.requests();
 		let fetching = track.consume().fetch_group(key, None);
-		let req = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let req = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		(track, fetching, req)
 	}
 
@@ -3800,7 +3805,12 @@ mod tests {
 				..Default::default()
 			},
 		);
-		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let second = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 
 		let mut fetches = FeedFetches::new(&clock);
 		fetches.push(first, &track.consume());
@@ -4258,7 +4268,14 @@ mod tests {
 		let mut requests = Vec::new();
 		for key in keys {
 			callers.push(track.consume().fetch_group(key, None));
-			requests.push(dynamic.requested_fill().now_or_never().expect("queued").unwrap());
+			requests.push(
+				dynamic
+					.requested_fill()
+					.now_or_never()
+					.expect("queued")
+					.unwrap()
+					.expect("a live track"),
+			);
 		}
 		(track, callers, requests)
 	}
@@ -4482,7 +4499,12 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		// Reading judges the reader's misses.
 		let _ = reader.poll_recv_group(&waiter);
-		let fill = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (0, WIDE));
 
 		let mut fetches = FeedFetches::new(&clock);
@@ -4550,7 +4572,8 @@ mod tests {
 			.requested_fill()
 			.now_or_never()
 			.expect("replacement queued")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		fetches.push(req, &track.consume());
 		fetches.poll(&sub, start, &kio::Waiter::noop());
 		assert_eq!(fetches.held.len(), 1);
@@ -6064,7 +6087,10 @@ mod tests {
 	async fn a_lite07_rewind_is_refused() {
 		// Frame 0 at group 5's start, 5ms, before group 4's 1000ms.
 		let (res, _track) = receive_group(Version::Lite07, &[5]).await;
-		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
 	}
 
 	/// A received lite-07 timestamp past 2^61 - 1 is refused, so a relay never holds one that
@@ -6730,13 +6756,19 @@ mod tests {
 	async fn an_answer_read_after_a_replacement_is_refused() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let res = answer_after(version, |selection| selection.replace()).await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 			let res = answer_after(version, |selection| {
 				selection.withdraw();
 				selection.replace();
 			})
 			.await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 		}
 	}
 
@@ -7035,7 +7067,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_max(None).with_range(0..4))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0..4 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("groups 0..4 are a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7086,7 +7118,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7143,7 +7175,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		if lands {
@@ -7241,7 +7273,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..2))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0 and 1 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7372,7 +7404,7 @@ mod tests {
 			)
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("the read is a miss");
 		};
 		let mut fills = fills::RangeFills::new(version);
@@ -7592,6 +7624,70 @@ mod tests {
 
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(fills.recovering(), "group 3 may still land");
+	}
+
+	/// A publisher holding its drops until a recovery's SUBSCRIBE_START names the groups below that
+	/// start dropped right after it. Before lite-07 a drop reads as stale, but the START already
+	/// answered them: the reader gets NotFound, not Old.
+	#[kio::test]
+	async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let responses = encode_responses(
+				version,
+				[
+					lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: Some(4),
+						largest: lite::Edge::Unknown,
+					}),
+					lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 2..4 }),
+				],
+			);
+			let session = crate::lite::test_transport::ScriptedSession::new(responses);
+			let serve = serve_over(session.clone(), version);
+			let waiter = kio::Waiter::noop();
+			let copy = crate::track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info::default()
+					.with_timescale(crate::Timescale::MILLI)
+					.with_max_age(None),
+			);
+			let requests = copy.requests();
+			// Groups 0..6 written and 2..4 evicted again, which the reader reads.
+			for key in 0..6 {
+				let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::from_millis(key * 1000).unwrap(),
+						b"x".as_slice(),
+					))
+					.unwrap();
+				group.finish().unwrap();
+			}
+			for key in 2..4 {
+				copy.evict(key);
+			}
+			let mut reader = copy
+				.subscribe(crate::track::Subscription::default().with_range(2..4))
+				.ordered();
+			assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("the read is a miss");
+			};
+			let mut fills = fills::RangeFills::new(version);
+			fills.push(fill);
+			// The recovery opens, reads both responses, and the next poll answers the fill.
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			let next = reader
+				.poll_next_group(&waiter)
+				.map(|next| next.map(|group| group.is_some()));
+			assert!(
+				matches!(next, Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))),
+				"{version:?}: {next:?}"
+			);
+		}
 	}
 
 	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
@@ -7951,6 +8047,73 @@ mod tests {
 		assert!(reader.poll_drop(&waiter).is_pending());
 		let group = reader.recv_group().await.unwrap().unwrap();
 		assert_eq!(group.start, 5, "the group that arrived is kept");
+	}
+
+	/// Before lite-07 a SUBSCRIBE_DROP reads as stale, but from lite-05 a group a whole-group fill
+	/// still owes is left to the fill's recovery, which asks with no max delay: the publisher
+	/// answers both, and which lands first must not decide what the reader gets. The rest of the
+	/// run is given up. That includes a whole-group fill split off a partial one already covering
+	/// the group, even once that one is abandoned. Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+	#[kio::test]
+	#[expect(clippy::single_range_in_vec_init, reason = "the owed runs are a list, here one")]
+	async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
+		for version in [Version::Lite03, Version::Lite04, Version::Lite05, Version::Lite06] {
+			// A partial fetch first, and whether it is abandoned before the drop.
+			for (partial_first, abandoned) in [(false, false), (true, false), (true, true)] {
+				let budget = Duration::from_millis(500);
+				let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
+				let lag = Some(Duration::from_secs(10));
+				let mut reader = serving
+					.serving
+					.subscribe(
+						crate::track::Subscription::default().with_ranges([crate::track::Range::from(
+							crate::track::Start::Live {
+								min: lag,
+								max: Some(budget),
+							},
+						)]),
+					);
+				serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+				let _requests = serving.serving.requests();
+				let mut partial = partial_first.then(|| {
+					serving.serving.consume().fetch_group(
+						1,
+						group::Fetch {
+							frame_start: 5,
+							..Default::default()
+						},
+					)
+				});
+				let fetch = serving.serving.consume().fetch_group(1, None);
+				if abandoned {
+					partial = None;
+				}
+				assert_eq!(
+					serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
+					[1..2],
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}: the whole fetch's fill owes group 1"
+				);
+
+				serving
+					.apply_response(
+						&serve,
+						lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
+					)
+					.unwrap();
+				assert!(tail.read().covers(1..3), "{version:?}: accounted for");
+				let given = match version.has_track_stream() {
+					true => 2..3,
+					false => 1..3,
+				};
+				let waiter = kio::Waiter::noop();
+				assert_eq!(
+					reader.poll_drop(&waiter),
+					Poll::Ready((given, track::Hole::superseded())),
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}"
+				);
+				drop((fetch, partial));
+			}
+		}
 	}
 
 	/// A late DROP ends only the group being written by its own subscription.
@@ -9019,7 +9182,10 @@ mod tests {
 				session.push(&info);
 				let result = fetch.poll_fetch(&run.serve, true, &waiter);
 				if replace {
-					assert!(matches!(result, Poll::Ready(Err(Error::Unroutable))), "{version}");
+					assert!(
+						matches!(result, Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))),
+						"{version}"
+					);
 				} else {
 					assert!(matches!(result, Poll::Ready(Ok(_))), "{version}");
 				}
@@ -9598,7 +9764,10 @@ mod tests {
 		drop(selected);
 		drop(token);
 		assert!(kio::Task::poll(&mut serve, &kio::Waiter::noop()).is_ready());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.bi_opens(), 0);
 	}
 
@@ -9619,7 +9788,10 @@ mod tests {
 
 		selection.replace();
 		let _ = kio::Task::poll(&mut serve, &kio::Waiter::noop());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.resets(), vec![crate::StreamError::Unroutable.to_code()]);
 	}
 
@@ -13755,7 +13927,7 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 /// this route cannot prove the track's end, so another one is asked, and the session stays up.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Unroutable
+	Error::Stream(crate::StreamError::Unroutable)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -15090,7 +15262,7 @@ impl FinishedServe {
 			let info = FetchInfo::Known(serving.info().clone());
 			self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 		} else {
-			fill.refuse(Error::Unsupported);
+			fill.refuse(Error::Stream(crate::StreamError::NotSupported));
 		}
 	}
 
@@ -15101,12 +15273,12 @@ impl FinishedServe {
 				return Poll::Ready(());
 			};
 			match self.dynamic.poll_requested_fill(waiter) {
-				Poll::Ready(Ok(fill)) => {
+				Poll::Ready(Ok(Some(fill))) => {
 					self.take_fill(serve, fill);
 					continue;
 				}
-				// Aborted through another handle: nothing is left to serve.
-				Poll::Ready(Err(_)) => {
+				// Ended or aborted through another handle: nothing is left to serve.
+				Poll::Ready(Ok(None) | Err(_)) => {
 					self.serving = None;
 					return Poll::Ready(());
 				}
@@ -15486,7 +15658,7 @@ impl TrackServeRun {
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
 					// An older wire's fills wait for the copy, which routes each.
-					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
+					while let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(waiter) {
 						let ranged = self.serve.subscriber.version.has_ranges();
 						if !ranged || (whole_groups(&fill) && (spans_groups(&fill) || pipelined.is_some())) {
 							pending_fills.push(fill);
@@ -15547,7 +15719,7 @@ impl TrackServeRun {
 							let broadcast = self.serve.subscriber.log_path(&self.serve.path);
 							match &err {
 								// A request racing the route's removal: a normal outcome.
-								Error::Unroutable | Error::Stream(crate::StreamError::Unroutable) => {
+								Error::Stream(crate::StreamError::Unroutable) => {
 									tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed")
 								}
 								err => tracing::warn!(%broadcast, track = %self.serve.name, %err, "track info failed"),
@@ -15796,7 +15968,7 @@ impl TrackInfoFetch {
 		} else {
 			self.validity.check(waiter)?;
 			if withdrawn(serve, waiter) {
-				return Poll::Ready(Err(Error::Unroutable));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 			}
 		}
 
@@ -15839,8 +16011,8 @@ impl TrackInfoFetch {
 			stream.reader.poll_decode::<lite::ietf::TrackProperties>(waiter)
 		})?;
 		// Refused as moq-transport ingress refuses it.
-		if let Some(err) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
-			return Poll::Ready(Err(err));
+		if let Some(refusal) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
+			return Poll::Ready(Err(refusal.into()));
 		}
 		info.properties = properties.0;
 		Poll::Ready(Ok((info, HeldTrack(stream))))
@@ -16022,6 +16194,24 @@ impl FeedFetches {
 			self.arrivals = Some(arrivals);
 		}
 		self.hold(fill, true);
+	}
+
+	/// Before lite-07 the subscription gave up `groups` as stale without the track recording
+	/// it, as a whole-group fill's recovery answers them: each fill waiting on the feed for
+	/// one of them, a frame slice that recovery does not serve, moves past it with Old.
+	fn give_up_stale(&mut self, groups: &rangemap::RangeSet<u64>) {
+		let keys: Vec<u64> = groups
+			.iter()
+			.flat_map(|run| self.held.range(run.clone()).map(|(key, _)| *key))
+			.collect();
+		for key in keys {
+			for held in self.held.remove(&key).into_iter().flatten() {
+				if held.fill.wanted() == Some(key) {
+					held.fill.group(key).reject(Error::Stream(crate::StreamError::Old));
+				}
+				self.hold(held.fill, false);
+			}
+		}
 	}
 
 	/// Wait on the next group `fill` still owes, if any.
@@ -16560,7 +16750,9 @@ impl ServeLoop {
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
 			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read.
+			// superseded, as it always read. A group a fill still owes is left to the fill's
+			// recovery, which asks with no max delay: the publisher answers both, and which lands
+			// first must not decide what the reader gets.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
@@ -16581,7 +16773,21 @@ impl ServeLoop {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(groups.clone(), now);
 						}
-						self.serving.give_up(groups.clone(), track::Hole::superseded());
+						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
+						// drop is recorded for it too.
+						let owed = match serve.subscriber.version.has_track_stream() {
+							true => self.serving.fills_owe(groups.clone()),
+							false => rangemap::RangeSet::new(),
+						};
+						let mut given = rangemap::RangeSet::new();
+						given.insert(groups.clone());
+						for owed in owed.iter() {
+							given.remove(owed.clone());
+						}
+						for given in given.iter() {
+							self.serving.give_up(given.clone(), track::Hole::superseded());
+						}
+						self.feed_fetches.give_up_stale(&owed);
 						self.range_fills.refuse(groups, Refusal::Stale);
 					}
 				}
@@ -16793,11 +16999,12 @@ impl ServeLoop {
 					// which the publisher already ended, so it waits for the finished copy.
 					if !serve.subscriber.version.has_ranges() {
 						match self.dynamic.poll_requested_fill(waiter) {
-							Poll::Ready(Ok(fill)) => {
+							Poll::Ready(Ok(Some(fill))) => {
 								self.take_fill(serve, fill);
 								continue;
 							}
 							Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+							Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 							Poll::Pending => {}
 						}
 					}
@@ -16918,12 +17125,13 @@ impl ServeLoop {
 					// A fill is bounded and serves readers already waiting, so serve it ahead of
 					// subscription churn.
 					match self.dynamic.poll_requested_fill(waiter) {
-						Poll::Ready(Ok(fill)) => {
+						Poll::Ready(Ok(Some(fill))) => {
 							self.take_fill(serve, fill);
 							continue;
 						}
 						// A live clone can abort the producer with a specific cause.
 						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+						Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 						Poll::Pending => {}
 					}
 					match self.serving.poll_subscription_changed(waiter) {

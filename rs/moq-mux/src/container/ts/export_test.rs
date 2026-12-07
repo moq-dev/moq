@@ -2736,7 +2736,7 @@ async fn aac_program_config_leads_a_packed_pes() {
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
-		producer.end_with(None).unwrap();
+		producer.finish_in_place().unwrap();
 	}
 	let ts = drain(consumer).await;
 
@@ -5280,11 +5280,11 @@ fn make_short_section(table_id: u8, body: &[u8]) -> Vec<u8> {
 	s
 }
 
-/// Aborting the importer must remove the advertised SI entries from the catalog:
-/// a map naming aborted tracks would strand every later exporter on subscriptions
+/// Dropping the importer must remove the advertised SI entries from the catalog:
+/// a map naming dropped tracks would strand every later exporter on subscriptions
 /// that can never deliver.
 #[tokio::test(start_paused = true)]
-async fn abort_removes_si_catalog_entries() {
+async fn dropping_the_import_removes_si_catalog_entries() {
 	let sdt = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 4]);
 	// Twice: sync lock needs a second packet before the first routes at all.
 	let mut input = si_packet(0x0011, &sdt);
@@ -5296,10 +5296,10 @@ async fn abort_removes_si_catalog_entries() {
 		"the SDT entry was advertised"
 	);
 
-	rig.import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	drop(rig.import);
 	assert!(
 		rig.catalog.snapshot().ext.mpegts.si.is_empty(),
-		"abort removed the advertised entries"
+		"the drop removed the advertised entries"
 	);
 }
 
@@ -6065,8 +6065,8 @@ impl Interleave {
 	}
 
 	fn finish(&mut self) {
-		self.video.end_with(None).unwrap();
-		self.audio.end_with(None).unwrap();
+		self.video.finish_in_place().unwrap();
+		self.audio.finish_in_place().unwrap();
 	}
 }
 
@@ -8345,8 +8345,8 @@ impl Reordered {
 	}
 
 	fn finish(&mut self) {
-		self.video.end_with(None).unwrap();
-		self.audio.end_with(None).unwrap();
+		self.video.finish_in_place().unwrap();
+		self.audio.finish_in_place().unwrap();
 	}
 }
 
@@ -9046,8 +9046,8 @@ async fn moved_export(
 		frames.extend(drain_frames(&mut export).await);
 	}
 	match broadcast {
-		None => moving.b.end_with(None).unwrap(),
-		Some(_) => moving.other.end_with(None).unwrap(),
+		None => moving.b.finish_in_place().unwrap(),
+		Some(_) => moving.other.finish_in_place().unwrap(),
 	}
 	moving.catalog.finish().unwrap();
 	let (rest, end) = drain_to_end(&mut export).await;
@@ -9191,7 +9191,7 @@ async fn a_failed_rendition_is_replaced_while_the_rest_plays_on() {
 	let mut frames = poll_frames(&mut export);
 
 	// The failed track stays listed while its retained groups drain, as a capture's does.
-	failing.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(failing);
 	for ms in (200..300).step_by(20) {
 		write_aac(&mut kept, ms);
 	}
@@ -9252,7 +9252,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	let mut frames = poll_frames(&mut export);
 	assert_eq!(pes_count(&frames), 0, "the program waits on the video's config");
 
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	for ms in (100..200).step_by(20) {
 		write_aac(&mut audio, ms);
 	}
@@ -9390,7 +9390,7 @@ async fn same_identity_returns(finish: bool) {
 	}
 	let mut frames = drain_frames(&mut export).await;
 	if finish {
-		track.end_with(None).unwrap();
+		track.finish_in_place().unwrap();
 		catalog.finish().unwrap();
 	}
 	drop((broadcast, catalog, track));
@@ -10127,42 +10127,28 @@ fn finish((broadcast, mut catalog): (moq_net::origin::Route, crate::catalog::Pro
 	drop((broadcast, catalog));
 }
 
-/// A failure whose cause is not the publisher leaving is the export's own: it fails at once,
-/// however long the follow.
-#[tokio::test(start_paused = true)]
-async fn a_follower_fails_at_once_on_its_own_failure() {
+/// A failure whose cause is not the publisher leaving is the export's own: the follower fails at
+/// once on it, however long the follow.
+#[test]
+fn a_follower_fails_at_once_on_its_own_failure() {
 	let causes = [
 		moq_net::Error::MalformedTrack,
 		moq_net::Error::Stream(moq_net::StreamError::NotFound),
 		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 	];
 	for cause in causes {
-		let origin = crate::source::produce_origin();
-		let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
-		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux yet");
-
-		track.abort(cause.clone());
-		let start = kio::clock::now();
-		let end = follower.next().await;
-		assert!(
-			matches!(&end, Err(crate::Error::Moq(err)) if err.to_string() == cause.to_string()),
-			"{cause}: {end:?}"
-		);
-		assert_eq!(start.elapsed(), Duration::ZERO, "{cause}");
+		assert!(!super::follower::left(&crate::Error::Moq(cause.clone())), "{cause}");
 	}
 }
 
 /// A track that failed to deliver, as `retry` answers, says the publisher left even with the
-/// broadcast still announced: a lost route, an ended session, a cancel, or a going away. The
-/// follower waits out the follow for a return, then fails with that cause. moq-transport's
-/// PUBLISH_DONE has no code for a lost route, so a relay's copy reads there as an unregistered
-/// one.
-#[tokio::test(start_paused = true)]
-async fn a_follower_waits_out_the_follow_on_a_lost_route() {
+/// broadcast still announced: a lost route, an ended session, a cancel, or a going away.
+/// moq-transport's PUBLISH_DONE has no code for a lost route, so a relay's copy reads there as an
+/// unregistered one.
+#[test]
+fn a_lost_route_says_the_publisher_left() {
 	let causes = [
-		moq_net::Error::Unroutable,
+		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
@@ -10170,24 +10156,37 @@ async fn a_follower_waits_out_the_follow_on_a_lost_route() {
 		moq_net::Error::Stream(moq_net::StreamError::Internal),
 		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		moq_net::Error::Remote(0),
+		moq_net::Error::Dropped,
 	];
 	for cause in causes {
-		let origin = crate::source::produce_origin();
-		let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
-		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		let follow = Duration::from_secs(10);
-		let mut follower = follower(&origin).await.with_follow(follow);
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux yet");
-
-		track.abort(cause.clone());
-		let start = kio::clock::now();
-		let end = follower.next().await;
-		assert!(
-			matches!(&end, Err(crate::Error::Moq(err)) if err.to_string() == cause.to_string()),
-			"{cause}: {end:?}"
-		);
-		assert_eq!(start.elapsed(), follow, "{cause}");
+		assert!(super::follower::left(&crate::Error::Moq(cause.clone())), "{cause}");
 	}
+}
+
+/// A track its publisher dropped unfinished says the publisher left: the follower waits out the
+/// follow for a return, then fails with that cause.
+#[tokio::test(start_paused = true)]
+async fn a_follower_waits_out_the_follow_on_a_dropped_track() {
+	let origin = crate::source::produce_origin();
+	let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
+	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
+	let follow = Duration::from_secs(10);
+	let mut follower = follower(&origin).await.with_follow(follow);
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), follower.next())
+			.await
+			.is_err(),
+		"nothing to mux yet"
+	);
+
+	drop(track);
+	let start = kio::clock::now();
+	let end = follower.next().await;
+	assert!(
+		matches!(&end, Err(crate::Error::Moq(moq_net::Error::Dropped))),
+		"{end:?}"
+	);
+	assert_eq!(start.elapsed(), follow);
 }
 
 /// A replacement followed with stitching is awaited until its catalog arrives, with no deadline
@@ -10250,7 +10249,7 @@ async fn a_follower_awaits_a_return_catalog_until_it_fails() {
 		"awaiting the return's catalog past the follow"
 	);
 
-	silent.abort(moq_net::Error::Unroutable).unwrap();
+	drop(silent);
 	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
 		.await
 		.expect("the failed return ends the wait");
@@ -10563,8 +10562,8 @@ async fn a_follower_follows_a_return_after_a_lost_route() {
 	let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
 	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux yet");
 
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	drop(track);
+	drop(catalog);
 	drop(broadcast);
 	let (broadcast, mut catalog) = publish_bare(&origin, Some(&identity));
 	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
@@ -10758,8 +10757,8 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 
 	// Left unpolled across the handoff, and long enough for the first route's retraction to
 	// end the export's request before the second arrives.
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	drop(track);
+	drop(catalog);
 	drop(exact);
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let hidden = moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), 0);
@@ -10835,8 +10834,8 @@ async fn a_follower_carries_on_into_a_return_while_it_plays_out() {
 		});
 		for frame in 0..20 {
 			if Some(frame) == leave {
-				track.abort(moq_net::Error::Unroutable);
-				catalog.abort(moq_net::Error::Unroutable);
+				drop(track);
+				drop(catalog);
 				drop(route_held);
 				kio::clock::sleep(Duration::from_millis(100)).await;
 				(route_held, catalog) = publish_live::<()>(&origin, route.clone());
@@ -10982,8 +10981,8 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		.await
 		.expect("the expired follow releases the old catalog");
 
-		audio.abort(moq_net::Error::Unroutable);
-		catalog.abort(moq_net::Error::Unroutable);
+		drop(audio);
+		drop(catalog);
 		drop(second);
 		assert!(
 			waits(&mut follower, Duration::from_secs(1)).await,
@@ -11491,7 +11490,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		.unwrap();
 	}
 	if let Some(video) = video.as_mut() {
-		video.end_with(None).unwrap();
+		video.finish_in_place().unwrap();
 	}
 	let _finished = audio.finish().unwrap();
 	let _finished = data.finish().unwrap();
@@ -12434,8 +12433,8 @@ async fn a_publisher_that_leaves_drains_its_buffered_tail_before_the_end() {
 		if elapsed < left {
 			write_aac(&mut publisher.as_mut().unwrap().1, elapsed.as_millis() as u64);
 		} else if let Some((catalog, audio)) = publisher.take() {
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			drop(audio);
+			drop(catalog);
 		}
 		tokio::task::yield_now().await;
 		let end = loop {
@@ -12520,8 +12519,8 @@ async fn a_replacement_leaving_before_it_commits_keeps_the_old_program() {
 		// Before the replacement's clock acquires, a delay after its first frame.
 		if ms == 1200 {
 			let (new, catalog, audio) = replacement.take().unwrap();
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			drop(audio);
+			drop(catalog);
 			drop(new);
 		}
 		tokio::task::yield_now().await;

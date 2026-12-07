@@ -9,7 +9,8 @@ grouped into milestones ordered by priority.
 
 m0 holds what blocks every release: broken release checks, the regressions
 and flakes a release check or a Nightly batch finds in a suite the release
-checks run (signal-only suites file in m3, below), and any fix that cannot
+checks run, a regression [kuic's landing count](/quest/m3/kuic-perf/landing.md)
+finds (signal-only suites file in m3, below), and any fix that cannot
 wait for its milestone, breaking or not. Porting a fix onto `release` is release work, not a blocker: the fix
 lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
 it never holds the backport it describes.
@@ -17,7 +18,7 @@ Until the `0.22.0` cut, m1 holds this cycle's in-flight additive work (improveme
 fixes that need no semver-breaking release), and m2 holds the `0.22.0` breaking release:
 every change that would need one if it landed right after the cut. The
 [release cut](/quest/m3/release/cut.md) waits on m2, all of m0, and
-the pre-cut release reviews (not m1, apart from the m1 quests its `Required`
+its migration audit (not m1, apart from the m1 quests its `Required`
 names). m3 and m4
 are later work split by priority: m3 holds what a named consumer waits on,
 release execution, bug fixes in shipped code, and active correctness, formal
@@ -38,7 +39,7 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of
 every release: the cut, a release-plz patch, and a backport (rejected: only the
 cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
 regression or flake in a suite the release checks run, whether a release check
-or a Nightly batch finds it, is filed in m0, and a maintainer accepts it by
+or a Nightly batch finds it, or a regression kuic's landing count finds, is filed in m0, and a maintainer accepts it by
 deleting its quest with the decision recorded. A signal-only suite's failure
 (Interop, quic-interop, ietf-conformance, Smoke, Cache, sizes, the OSS
 scanner, the emulated legs, and the weekly tier) goes to m3 instead: Interop's
@@ -50,8 +51,8 @@ once a package publishes, joins m3 or waits under `## Parked`, so it never holds
 the release it waits on. The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
 into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
-`quest land` is to file a red release check, or a red Nightly batch suite
-the release checks also run, in m0 (a signal-only suite files in m3, below), as
+`quest land` is to file a red release check, a red Nightly batch suite
+the release checks also run, or a red kuic landing count, in m0 (a signal-only suite files in m3, below), as
 kixel-ai/quest's
 [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
 and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
@@ -94,7 +95,7 @@ Until the cut, [m4](/quest/m4/README.md) and [m5](/quest/m5/README.md)
 require the [release cut](/quest/m3/release/cut.md) (decided 2026-11-13,
 maintainer), so spare capacity goes to m0 to m3
 instead of to later features. m3 stays open, since it holds the cut and its
-reviews. The cut's PR lifts m4's gate and moves m5's to the next cycle's
+migration audit. The cut's PR lifts m4's gate and moves m5's to the next cycle's
 cycle cut (`/quest/m4/cycle-cut.md`), below.
 
 No quest requires one in a later milestone (decided 2026-11-13, maintainer):

@@ -909,7 +909,8 @@ impl Session {
 				if let Some(cancel) = latest.take() {
 					let _ = cancel.send(true);
 				}
-				latest = Some(self.play(&mut runs, moq_mux::Source::new(origin.clone(), broadcast)));
+				// The follower hands out each identity, so a run never moves off its own.
+				latest = Some(self.play(&mut runs, moq_mux::Source::pinned(origin.clone(), broadcast)));
 			}
 		};
 
@@ -2573,8 +2574,6 @@ mod session_tests {
 			moq_net::Error::WrongSize,
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
-			moq_net::Error::Stream(moq_net::StreamError::NotFound),
-			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 			moq_net::Error::Stream(moq_net::StreamError::App(1)),
 		] {
@@ -2583,7 +2582,7 @@ mod session_tests {
 		for err in [
 			moq_net::Error::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Cancel),
-			moq_net::Error::Unroutable,
+			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Session(moq_net::SessionError::from_code(0x6)),
@@ -3714,8 +3713,8 @@ mod session_tests {
 		};
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
-		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		// A drop discards what its readers have yet to take, so it waits for the frame above.
+		drop(producer);
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -4744,11 +4743,7 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first
-			.video
-			.take()
-			.unwrap()
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(first.video.take().unwrap());
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {

@@ -311,15 +311,6 @@ pub(crate) struct VideoEncoder {
 	children: crate::publish::Children,
 }
 
-impl crate::publish::Abort for Shared<VideoEncoder> {
-	fn abort(self, err: moq_net::Error) {
-		// The encoder and the bandwidth claim close with the producer.
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 /// A delivered frame: the decoded picture, retained until its id is freed, and
 /// the packed pixels [`moq_decode_video_read`] produces from it on first use.
 ///
@@ -428,8 +419,8 @@ impl VideoEncoder {
 
 	/// Drain and finish the encoder behind handle `id`.
 	///
-	/// A drain that fails ends the track with an error instead, since a clean finish promises
-	/// the subscriber everything the publisher produced.
+	/// A drain that fails drops the track unfinished instead, so subscribers see it end with
+	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
 		match block_on(self.producer.finish()) {
@@ -537,8 +528,8 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
-							let broadcast = crate::consume::Rendition::resolve(broadcast, origin, &catalog).await?;
-							Ok(moq_video::decode::Consumer::new(&broadcast, &catalog, name, options).await?)
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());

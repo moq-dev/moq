@@ -659,11 +659,8 @@ pub(crate) async fn serve_publish(
 			publisher.wait().await;
 			Ok(())
 		}
-		// The socket or demux failed: abort with the real cause so subscribers see it.
-		Err(err) => {
-			publisher.abort(moq_net::Error::Transport(err.to_string()));
-			Err(err)
-		}
+		// The socket or demux failed: returning drops the publisher's tracks unfinished.
+		Err(err) => Err(err),
 	}
 }
 

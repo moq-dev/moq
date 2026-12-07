@@ -312,7 +312,7 @@ function configured(): Promise<AudioEncoderConfig> {
 async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 	const configuring = configured();
 
-	const track = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
 	const written: [number, number][] = [];
 	const groups: number[] = [];
 	const appended: ReturnType<typeof track.appendGroup>[] = [];
@@ -522,7 +522,7 @@ test("a closed track's held audio stays off its replacement", async () => {
 		rendition.track.set(undefined);
 		await settle();
 
-		const replacement = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MICRO });
+		const replacement = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
 		encode.mockClear();
 		rendition.track.set(replacement);
 		await push(200_000, 4);
@@ -942,6 +942,22 @@ test("never enables Opus DTX", async () => {
 	expect(env.config.opus?.usedtx).toBeUndefined();
 });
 
+test("publishes live language metadata without reconfiguring the encoder", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using env = await setup(new Order(), "opus");
+	const { encoder } = env;
+	const instances = FakeAudioEncoder.instances.length;
+	encoder.config.update((config) => ({ ...config, lang: "es-419" }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ lang: "es-419" });
+
+	env.enabled.set(false);
+	encoder.config.update((config) => ({ ...config, lang: undefined }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ lang: undefined, enabled: false });
+	expect(FakeAudioEncoder.instances).toHaveLength(instances);
+});
+
 // The catalog bitrate is a maximum: lowering the knob retunes the encoder, raising it raises both.
 test("the catalog bitrate only rises", async () => {
 	using _webcodecs = installFakeWebCodecs();
@@ -1141,7 +1157,7 @@ test("a failed audio encoder keeps its last catalog config disabled", async () =
 	const failure = new Error("audio encoder failed");
 	live.fail(failure);
 	for (let i = 0; i < 10; i++) await Promise.resolve();
-	expect(env.track.closed.peek()).toBe(failure);
+	expect(env.track.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
 	expect(env.encoder.out.error.peek()).toBe(failure);
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ codec: "opus", enabled: false });
 	expect(env.encoder.out.active.peek()).toBe(false);
@@ -1204,7 +1220,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		const failure = new Error("audio codec failed");
 		live.fail(failure);
 		await settle();
-		expect(subscriber.closed.peek()).toBe(failure);
+		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect((await catalog.latest())?.value.audio?.renditions.audio?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
@@ -1282,6 +1298,11 @@ test("an audio failure without demand still recovers under a fresh track name", 
 		const failed = net.track("audio").subscribe();
 		expect(failed.closed.peek()).toBeDefined();
 		failed.close();
+		encoder.config.update((config) => ({ ...config, lang: "es-419" }));
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.catalog.peek()).toMatchObject({ lang: "es-419", enabled: false });
+
 		const reconfiguring = configured();
 		encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 64_000 } }));
 		await reconfiguring;
@@ -1467,7 +1488,7 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 		subscriber = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
 		expect(encoder.out.error.peek()).toBe(failure);
-		expect(subscriber.closed.peek()).toBe(failure);
+		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
 	} finally {
 		subscriber?.close();
 		encoder.close();

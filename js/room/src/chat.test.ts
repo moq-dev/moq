@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Broadcast, Time } from "@moq/net";
+import { Broadcast, StreamCode, Time } from "@moq/net";
 import { Consumer, HISTORY, info, Producer, TRACK } from "./chat.ts";
 import { defined } from "./defined.test-util.ts";
 
@@ -47,8 +47,8 @@ test("chat rejects non-string window records and propagates track failures", asy
 			timestamp: Time.Timestamp.now(),
 		});
 		await expect(consumer.next()).rejects.toThrow("chat record must be a string");
-		track.abort(new Error("chat aborted"));
-		await expect(consumer.next()).rejects.toThrow("chat aborted");
+		track.close();
+		await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
 	} finally {
 		consumer.close();
 		broadcast.close();

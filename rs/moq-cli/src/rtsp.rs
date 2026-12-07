@@ -109,8 +109,8 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	// would tell readers to stop if the next run dropped.
 	let finished = match &end {
 		Ok(_) => catalog.finish(),
-		Err(err) => {
-			catalog.abort(moq_net::Error::Transport(err.to_string()));
+		Err(_) => {
+			drop(catalog);
 			Ok(())
 		}
 	};

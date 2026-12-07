@@ -119,10 +119,10 @@ mod tests {
 /// reads the cached group first.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotProducer {
 	inner: Arc<std::sync::Mutex<Option<moq_mux::json::Snapshot<Value>>>>,
@@ -156,13 +156,13 @@ impl MoqJsonSnapshotProducer {
 }
 
 impl Child for MoqJsonSnapshotProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
+		// Taken out of the slot the refresh task shares, so its clone of the slot holds no
+		// producer, then released outside the lock.
 		let producer = self.inner.lock().unwrap().take();
 		let _ = self.alive.close();
-		if let Some(producer) = producer {
-			let _ = producer.abort(err);
-		}
+		drop(producer);
 	}
 }
 
@@ -275,13 +275,64 @@ impl MoqJsonValue {
 /// Consumes a JSON snapshot track, yielding each reconstructed state or skipping to the newest.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotConsumer {
-	reads: Polled<moq_json::snapshot::Consumer<Value>>,
+	reads: Polled<Snapshot>,
+}
+
+/// A snapshot track's reader, once its subscription answers.
+#[allow(
+	clippy::large_enum_variant,
+	reason = "one per consumer, opening only until its first read answers"
+)]
+enum Snapshot {
+	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
+	Opening(moq_mux::binding::Open<SnapshotOpening>),
+	Reading(moq_json::snapshot::Consumer<Value>),
+	/// The subscription failed during construction, surfaced on the first read.
+	Failed(moq_mux::Error),
+}
+
+impl Snapshot {
+	fn poll_reading(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
+		if let Self::Opening(open) = self {
+			match ready!(open.poll_ok(waiter)) {
+				Ok((_, consumer)) => *self = Self::Reading(consumer),
+				Err(err) => {
+					*self = Self::Failed(err.clone());
+					return Poll::Ready(Err(err.into()));
+				}
+			}
+		}
+		match self {
+			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
+			Self::Failed(err) => Poll::Ready(Err(err.clone().into())),
+			Self::Opening(..) => unreachable!("opened above"),
+		}
+	}
+}
+
+/// Opens a snapshot reader on a track at once, answering when the reader's own subscription
+/// resolves, so it subscribes without first waiting for the track's info.
+struct SnapshotOpening(Option<moq_json::snapshot::Consumer<Value>>);
+
+impl kio::Task for SnapshotOpening {
+	type Output = moq_mux::Result<moq_json::snapshot::Consumer<Value>>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
+		Poll::Ready(Ok(self.0.take().expect("answers once")))
+	}
 }
 
 #[uniffi::export]
 impl MoqJsonSnapshotConsumer {
 	/// Subscribe to the track `name` on `broadcast` and read it as a JSON snapshot track (lossy
 	/// latest-value).
+	///
+	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
+	/// every read of `broadcast` does.
 	///
 	/// The consumer owns its subscription, at `config`'s priority and delay (null for priority 0 and
 	/// a zero delay): a read waits for it to resolve and fails if it cannot. Reads a compressed
@@ -293,10 +344,28 @@ impl MoqJsonSnapshotConsumer {
 		config: Option<MoqJsonSnapshotConsumerConfig>,
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let config = config.map(Into::into).unwrap_or_default();
-		let consumer = moq_json::snapshot::Consumer::<Value>::new(broadcast.inner.track(&name)?, config);
+		let config: moq_json::snapshot::consumer::Config = config.map(Into::into).unwrap_or_default();
+		let snapshot = match broadcast.routed_binding()? {
+			Some(binding) => {
+				let mut open = binding
+					.open(move |broadcast| {
+						Ok(SnapshotOpening(Some(moq_json::snapshot::Consumer::new(
+							broadcast.track(&name)?,
+							config.clone(),
+						))))
+					})
+					.into_inner();
+				// Start the subscription now so publisher demand is visible before the first read.
+				match open.poll_ok(&kio::Waiter::noop()) {
+					Poll::Ready(Ok((_, consumer))) => Snapshot::Reading(consumer),
+					Poll::Ready(Err(err)) => Snapshot::Failed(err),
+					Poll::Pending => Snapshot::Opening(open),
+				}
+			}
+			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
+		};
 		Ok(Arc::new(Self {
-			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
+			reads: Polled::new(snapshot).supervised(broadcast.driver.clone()),
 		}))
 	}
 
@@ -306,7 +375,10 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|snapshot, waiter| {
+				let consumer = ready!(snapshot.poll_reading(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?))
+			})
 			.await?;
 		MoqJsonValue::new(value)
 	}
@@ -317,7 +389,10 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn latest(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?)))
+			.wait(|snapshot, waiter| {
+				let consumer = ready!(snapshot.poll_reading(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?))
+			})
 			.await?;
 		MoqJsonValue::new(value)
 	}
@@ -334,25 +409,25 @@ impl MoqJsonSnapshotConsumer {
 
 /// Publishes an ordered log of JSON records, one record per append.
 ///
-/// Released unfinished, it ends its track cleanly while nobody wants it. Once it appended a record,
-/// a reader that still does reads `Dropped` (a remote reader sees `Internal`), since another producer
-/// could not continue its log. Released before its first record, a reader that still wants it is
-/// served by the broadcast's next request for the track, or reads
-/// `Dropped` with no request handler, or when this producer served such a request and no reader
-/// joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// Released unfinished, it ends its track cleanly while nobody wants it. A reader that still does
+/// reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track request
+/// and a request handler is live: then the broadcast's next request for the track serves it, once
+/// per join so a handler failing every time cannot loop. Still open when its broadcast closes, it
+/// is released then, and a reader still reading reads `Unroutable`.
+///
+/// A log has a single incarnation, since another producer could not continue it. Don't release and
+/// recreate one a reader may still want under the same name; keep it while idle, or publish a fresh
+/// log under a new name or broadcast.
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamProducer {
 	inner: std::sync::Mutex<Option<moq_mux::json::Stream<Value>>>,
 }
 
 impl Child for MoqJsonStreamProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().unwrap().take();
-		if let Some(producer) = producer {
-			let _ = producer.abort(err);
-		}
+		drop(producer);
 	}
 }
 
@@ -467,13 +542,15 @@ impl MoqJsonStreamConsumer {
 /// A join that finds the open group's edits outweigh the track's `refresh.ratio` gets the window
 /// restated in a fresh group, by a task this producer runs until it is finished or dropped.
 ///
-/// Released unfinished, it ends its track cleanly while nobody wants it. Once it pushed a record, a
-/// reader that still does reads `Dropped` (a remote reader sees `Internal`), since another producer
-/// would number its records afresh. Released before its first record, a reader that still wants it
-/// is served by the broadcast's next request for the track, or reads
-/// `Dropped` with no request handler, or when this producer served such a request and no reader
-/// joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// Released unfinished, it ends its track cleanly while nobody wants it. A reader that still does
+/// reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track request
+/// and a request handler is live: then the broadcast's next request for the track serves it, once
+/// per join so a handler failing every time cannot loop. Still open when its broadcast closes, it
+/// is released then, and a reader still reading reads `Unroutable`.
+///
+/// A window has a single incarnation, since another producer would number its records afresh.
+/// Don't release and recreate one a reader may still want under the same name; keep it while idle,
+/// or publish a fresh window under a new name or broadcast.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowProducer {
 	inner: Arc<std::sync::Mutex<Option<moq_json::window::Producer<Value>>>>,
@@ -523,13 +600,13 @@ impl MoqJsonWindowProducer {
 }
 
 impl Child for MoqJsonWindowProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
+		// Taken out of the slot the refresh task shares, so its clone of the slot holds no
+		// producer, then released outside the lock.
 		let producer = self.inner.lock().unwrap().take();
 		let _ = self.alive.close();
-		if let Some(producer) = producer {
-			let _ = producer.abort(err);
-		}
+		drop(producer);
 	}
 }
 
@@ -555,7 +632,7 @@ impl MoqJsonWindowProducer {
 		let config = config.try_into()?;
 		let this = track.adopt(|track, family| {
 			if track.info().timescale.is_none() {
-				return Err(moq_net::Error::TimestampMismatch.into());
+				return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 			}
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(moq_json::window::Producer::new(

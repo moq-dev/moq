@@ -252,6 +252,35 @@ fresh `track` name. A new network broadcast (a rename or a `maxAge` change)
 also starts the encoder over, under the catalog ID, with its advertised
 maxima reset.
 
+## Alternate audio and captions
+
+Attach each language's audio source to its own capture and encoder. These
+encoders share the broadcast from the previous example.
+
+```ts
+const english = new Publish.Audio.Capture({ source: englishTrack });
+const spanish = new Publish.Audio.Capture({ source: spanishTrack });
+new Publish.Audio.Encoder("audio/en", { broadcast, capture: english, config: { lang: "en" } });
+new Publish.Audio.Encoder("audio/es", { broadcast, capture: spanish, config: { lang: "es-419" } });
+```
+
+Register a text rendition and write cues on the same media clock. This example
+writes a UTF-8 cue on each new track. An empty cue clears the displayed text.
+
+```ts
+const captions = broadcast.text("captions/en");
+captions.config.set({ format: "utf8", role: "caption", lang: "en", container: { kind: "legacy" } });
+const cues = new Publish.Signals.Effect();
+cues.run((effect) => {
+    const track = effect.get(captions.track);
+    if (!track) return;
+    const legacy = Publish.Hang.Container.Legacy;
+    const producer = new legacy.Producer(track, new legacy.Format("data"));
+    producer.encode(new TextEncoder().encode("Welcome"), Publish.MediaClock.now(), true);
+    producer.cut();
+});
+```
+
 ## Strict CSP
 
 The audio worklet and the capture worker load from `blob:` URLs by default, so

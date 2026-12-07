@@ -7,7 +7,7 @@ use std::task::{Poll, ready};
 use bytes::Buf;
 use moq_mux::catalog::hang::Extra;
 
-use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription, map_fetch_error};
+use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
@@ -1054,8 +1054,7 @@ struct MediaStreamProducer {
 ///
 /// Released before its finish, it ends each track with `Dropped` (a remote reader sees `Internal`):
 /// its input stopped mid-stream, and it serves no on-demand track. Still open when its broadcast
-/// closes, it ends them with `Unroutable`, which a moq-transport reader sees as `Internal`: its
-/// wire has no such code.
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaContainerProducer {
 	driver: crate::ffi::Background,
@@ -1066,10 +1065,10 @@ pub struct MoqMediaContainerProducer {
 /// Imports complete encoded frames onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackProducer {
 	inner: std::sync::Mutex<Option<MediaProducer>>,
@@ -1079,41 +1078,37 @@ pub struct MoqMediaTrackProducer {
 /// Imports a video byte stream onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackStreamProducer {
 	inner: std::sync::Mutex<Option<MediaStreamProducer>>,
 	children: Children,
 }
 
-// A media handle closed with its broadcast before its finish ends its tracks with the close's
-// cause. A released track handle lets its track end the way a dropped track does; a released
-// container ends its tracks with `Dropped`, since its importer would otherwise finish them as if
-// the input had ended, and it serves no on-demand track.
+// A media handle closed with its broadcast before its finish releases its importer, as dropping
+// the handle does.
 impl Child for MoqMediaContainerProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(container) = self.inner.lock().unwrap().take() {
-			container.import.abort(err);
-		}
+		let container = self.inner.lock().unwrap().take();
+		drop(container);
 	}
 }
 
 impl Drop for MoqMediaContainerProducer {
 	fn drop(&mut self) {
-		self.abort(moq_net::Error::Dropped);
+		Child::close(self);
 	}
 }
 
 impl Child for MoqMediaTrackProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(media) = self.inner.lock().unwrap().take() {
-			media.import.abort(err);
-		}
+		let media = self.inner.lock().unwrap().take();
+		drop(media);
 	}
 }
 
@@ -1125,11 +1120,10 @@ impl Drop for MoqMediaTrackProducer {
 }
 
 impl Child for MoqMediaTrackStreamProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Some(media) = self.inner.lock().unwrap().take() {
-			media.import.abort(err);
-		}
+		let media = self.inner.lock().unwrap().take();
+		drop(media);
 	}
 }
 
@@ -1374,12 +1368,12 @@ impl MoqMediaTrackProducer {
 	/// Finish this track and finalize encoding.
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish ends the track with its error instead.
+	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().unwrap();
 		let media = guard.take().ok_or(MoqError::Closed)?;
-		// A failed finish already ended the track with its cause.
+		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;
@@ -1434,7 +1428,7 @@ impl MoqMediaContainerProducer {
 	/// Finish every track this container publishes.
 	///
 	/// The broadcast keeps the finished tracks until it ends, so its finish still holds them. A
-	/// failed finish ends the tracks with its error instead. A track that failed on its own (a
+	/// failed finish drops the tracks unfinished instead. A track that failed on its own (a
 	/// text cue the input never ended) also returns an error naming it, while the rest stay
 	/// finished.
 	pub fn finish(&self) -> Result<(), MoqError> {
@@ -1502,12 +1496,12 @@ impl MoqMediaTrackStreamProducer {
 	/// Finalize the track, publishing the last access unit still waiting for a following start code.
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish ends the track with its error instead.
+	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().unwrap();
 		let media = guard.take().ok_or(MoqError::Closed)?;
-		// A failed finish already ended the track with its cause.
+		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;
@@ -1968,10 +1962,20 @@ impl MoqMediaCatalogConsumer {
 		broadcast
 			.driver
 			.watch(async {
-				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
-				// Resolve on the consumer's own subscription, so a refusal of it fails here.
-				let mut consumer = hang::catalog::Consumer::new(track, delay);
-				kio::wait(|waiter| consumer.poll_info(waiter)).await?;
+				// Through the broadcast's source, which follows a cold claim onto its job and settles
+				// the identity its renditions then read. Resolved on the consumer's own subscription,
+				// so a refusal of it fails here.
+				let (_, consumer) = broadcast
+					.binding(None)?
+					.open(move |broadcast| {
+						let track = broadcast.track(hang::catalog::Catalog::DEFAULT_NAME)?;
+						let mut consumer = Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay));
+						Ok(move |waiter: &kio::Waiter| {
+							ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;
+							Poll::Ready(moq_mux::Result::Ok(consumer.take().expect("answers once")))
+						})
+					})
+					.await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 				}))
@@ -2005,7 +2009,7 @@ impl MoqMediaTrackConsumer {
 		// Parse the container before resolving or subscribing so we don't leave a dangling
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		let binding = broadcast.binding(reference.as_deref())?;
 		let (subscription, delay) = match subscription {
 			Some(subscription) => subscription.resolve()?,
 			None => (
@@ -2015,9 +2019,10 @@ impl MoqMediaTrackConsumer {
 		};
 		let playout = moq_mux::container::Playout::new(delay, warmup);
 		let subscription = playout.subscription(subscription);
+		// Through the binding, which follows a cold claim onto its job.
 		let track = broadcast
 			.driver
-			.watch(async { Ok(resolved.track(&name)?.subscribe(subscription).await?) })
+			.watch(async { Ok(binding.subscribe(&name, subscription).await?.1) })
 			.await?;
 		let consumer = playout.consumer(track, media);
 		Ok(Arc::new(MoqMediaTrackConsumer {
@@ -2065,14 +2070,9 @@ impl MoqMediaGroupConsumer {
 		// Parse the container before fetching so invalid CMAF init data does not leave a
 		// dynamic group request waiting for a consumer that can never read it.
 		let media = media_container(container, kind)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 		let options = options.map(moq_net::group::Fetch::from);
 		let group = broadcast
-			.driver
-			.watch(async {
-				let track = resolved.track(&name).map_err(map_fetch_error)?;
-				track.fetch_group(start, options).await.map_err(map_fetch_error)
-			})
+			.fetch(broadcast.binding(reference.as_deref())?, &name, start, options)
 			.await?;
 		Ok(Arc::new(MoqMediaGroupConsumer::from_inner(
 			group,

@@ -655,7 +655,7 @@ impl Track {
 					// Media is timed: a scale-less track's unscaled key has no time to mux at. Refused
 					// here, so every frame the exporter holds has one (see [`nanos`]).
 					if frame.timestamp.scale().is_none() {
-						return Err(moq_net::Error::TimestampMismatch.into());
+						return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 					}
 					let mut pending = Pending {
 						frame,
@@ -5681,7 +5681,7 @@ mod tests {
 				for at in (40..=end).step_by(40) {
 					publisher.write(frame(at)).unwrap();
 				}
-				publisher.end_with(None).unwrap();
+				publisher.finish_in_place().unwrap();
 			}
 			let waiter = kio::Waiter::noop();
 			for index in order {

@@ -59,11 +59,6 @@ pub trait MediaSink: Send {
 	/// loop has already converted the timestamp to microseconds.
 	fn on_frame(&mut self, mid: str0m::media::Mid, frame: codec::Frame) -> Result<()>;
 
-	/// Called once when the session ends other than by the peer's clean end, so the sink can
-	/// abort its tracks, the catalog included, with the real cause instead of a bare
-	/// `Error::Dropped`.
-	fn abort(&mut self, err: moq_net::Error);
-
 	/// Called once when the peer ends the session cleanly after its final media: finish
 	/// every track and return the broadcast. The finished tracks stay servable while the sink
 	/// is held.
@@ -125,10 +120,10 @@ pub struct Session {
 
 impl Session {
 	/// Convenience for the ingest case (WHIP server, WHEP client). The socket's
-	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>) -> Result<Self> {
-		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+	/// `inbound` comes from the server mux, or its own reader for a 1:1 client socket ([`crate::ice::Socket::udp`]).
+	pub fn ingest(rtc: Rtc, socket: crate::ice::Socket, sink: Box<dyn MediaSink>) -> Self {
+		Self {
+			agent: crate::ice::Agent::new(rtc, socket),
 			role: MediaRole::Ingest(sink),
 			opened_media: HashSet::new(),
 			writes_rx: None,
@@ -137,16 +132,16 @@ impl Session {
 			egress_clock: EgressClock::default(),
 			rate: None,
 			ingest_order: IngestOrder::default(),
-		})
+		}
 	}
 
 	/// Convenience for the egress case (WHEP server, WHIP client). The socket's
-	/// `inbound` comes from the server mux, or [`crate::ice::reader`] for a 1:1 client socket.
-	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource) -> Result<Self> {
+	/// `inbound` comes from the server mux, or its own reader for a 1:1 client socket ([`crate::ice::Socket::udp`]).
+	pub fn egress(rtc: Rtc, socket: crate::ice::Socket, mut source: EgressSource) -> Self {
 		let writes_rx = source.take_writes();
 		let catalog_end = source.take_catalog_end();
-		Ok(Self {
-			agent: crate::ice::Agent::new(rtc, socket)?,
+		Self {
+			agent: crate::ice::Agent::new(rtc, socket),
 			role: MediaRole::Egress(Box::new(source)),
 			opened_media: HashSet::new(),
 			writes_rx: Some(writes_rx),
@@ -155,7 +150,7 @@ impl Session {
 			egress_clock: EgressClock::default(),
 			rate: None,
 			ingest_order: IngestOrder::default(),
-		})
+		}
 	}
 
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
@@ -193,18 +188,9 @@ impl Session {
 	/// Drive the media session until it fails, the peer disconnects, or an egress has sent its
 	/// broadcast's end and closed; the last two are `Ok`.
 	pub async fn run(&mut self) -> Result<()> {
-		let result = self.run_loop().await;
-		// Any end but the peer's DELETE, a disconnect or an offer that never connected
-		// included, ends the sink's tracks with its cause, so subscribers see the publisher
-		// go rather than its tracks dropped unfinished.
-		if let MediaRole::Ingest(sink) = &mut self.role {
-			let cause = match &result {
-				Ok(()) => "session closed".to_string(),
-				Err(err) => err.to_string(),
-			};
-			sink.abort(moq_net::Error::Transport(cause));
-		}
-		result
+		// Any end but the peer's DELETE, a disconnect or an offer that never connected included,
+		// leaves an ingest's tracks to drop unfinished with the session.
+		self.run_loop().await
 	}
 
 	/// Returns `Ok` only when the peer disconnects or an egress closed after its broadcast's end.
@@ -863,16 +849,6 @@ impl Bridges {
 		}
 		Ok(())
 	}
-
-	/// Abort every bridge's track with `err` so subscribers see the real cause
-	/// rather than a bare `Error::Dropped`.
-	///
-	/// Aborting consumes each bridge, so the map is emptied: the session is over.
-	pub fn abort(&mut self, err: moq_net::Error) {
-		for bridge in std::mem::take(&mut self.inner).into_values() {
-			bridge.abort(err.clone());
-		}
-	}
 }
 
 /// Build a [`Rtc`] with `CodecConfig` restricted to the supplied codecs.
@@ -925,7 +901,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 }
 
 /// Bind an ephemeral UDP socket for a single client session, read by its own
-/// [`crate::ice::reader`], advertising the bound address (loopback when it is
+/// reader, advertising the bound address (loopback when it is
 /// unspecified).
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
@@ -933,7 +909,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 pub async fn bind_udp() -> Result<crate::ice::Socket> {
 	let udp = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
 	let locals = advertised_candidates(&[], udp.local_addr()?)?;
-	Ok(crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?)
+	Ok(crate::ice::Socket::udp(udp, locals)?)
 }
 
 /// The ICE host candidates to advertise for a socket bound at `local`, validated.

@@ -172,7 +172,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -183,8 +183,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let answer = rtc.sdp_api().accept_offer(offer).map_err(Error::rtc)?;
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let session = session::Session::egress(rtc, socket, source)?;
+	let socket = crate::ice::Socket::new(mux.transmit(), mux.candidates().to_vec(), inbound)?;
+	let session = session::Session::egress(rtc, socket, source);
 
 	// Register before returning so a DELETE that races startup still finds the
 	// session; Response::run unregisters itself when it ends.
@@ -214,14 +214,14 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 ///
 /// Both waits share one bound, or an unannounced broadcast, or an announced-but-catalog-less
 /// one, would park the handler forever. No route by the deadline is
-/// [`moq_net::Error::Unroutable`], so the WHEP client sees a 404 and retries (typical).
+/// [`moq_net::StreamError::Unroutable`], so the WHEP client sees a 404 and retries (typical).
 async fn resolve(subscriber: &moq_net::origin::Consumer, path: moq_net::Path) -> Result<EgressSource> {
 	let deadline = kio::clock::now().saturating_add(CATALOG_TIMEOUT);
 	let mut following = subscriber.follow(path, None)?;
 	let broadcast = kio::clock::timeout_at(deadline, following.available())
 		.await
-		.map_err(|_| Error::Moq(moq_net::Error::Unroutable))??
-		.ok_or(Error::Moq(moq_net::Error::Unroutable))?;
+		.map_err(|_| Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))??
+		.ok_or(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))?;
 	kio::clock::timeout_at(
 		deadline,
 		EgressSource::new(moq_mux::Source::new(subscriber.clone(), broadcast)),
@@ -236,9 +236,10 @@ fn status_for(err: &Error) -> StatusCode {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
 		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
-		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound) | moq_net::Error::Unroutable) => {
-			StatusCode::NOT_FOUND
-		}
+		Error::Moq(
+			moq_net::Error::Stream(moq_net::StreamError::NotFound)
+			| moq_net::Error::Stream(moq_net::StreamError::Unroutable),
+		) => StatusCode::NOT_FOUND,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
@@ -345,7 +346,7 @@ mod tests {
 			.await
 			.expect("sync timed out");
 		assert!(
-			matches!(missing, Err(moq_net::Error::Unroutable)),
+			matches!(missing, Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
 			"the missing path resolved"
 		);
 

@@ -81,6 +81,7 @@ export const AudioConfigSchema: ZodMiniObject<{
 	enabled: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
 	layout: ZodMiniOptional<ZodMiniString<string>>;
 	numberOfChannels: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	sampleRate: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
@@ -116,6 +117,7 @@ export const AudioSchema: ZodMiniObject<{
 		enabled?: boolean | undefined;
 		jitter?: U53 | undefined;
 		label?: string | undefined;
+		lang?: string | undefined;
 		layout?: string | undefined;
 		numberOfChannels: U53;
 		sampleRate: U53;
@@ -382,6 +384,7 @@ export const RootSchema: ZodMiniObject<{
 			enabled?: boolean | undefined;
 			jitter?: U53 | undefined;
 			label?: string | undefined;
+			lang?: string | undefined;
 			layout?: string | undefined;
 			numberOfChannels: U53;
 			sampleRate: U53;

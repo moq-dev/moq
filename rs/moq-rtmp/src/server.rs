@@ -639,12 +639,9 @@ impl<S: Stream> Publish<S> {
 			}
 			// The connection dropped without unpublishing: flush, then close at once.
 			Ok(End::Disconnected) => publisher.close()?,
-			// The pump failed (e.g. the client went silent): abort with the real cause so
-			// subscribers see it instead of a bare drop's Error::Dropped.
-			Err(err) => {
-				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(crate::Error::session(err));
-			}
+			// The pump failed (e.g. the client went silent): returning drops the publisher's
+			// tracks unfinished.
+			Err(err) => return Err(crate::Error::session(err)),
 		}
 		Ok(())
 	}
@@ -779,9 +776,20 @@ impl<S: Stream> Play<S> {
 
 		// Resolve the catalog and reject the play up front if the client can't handle its
 		// codecs, before telling the viewer playback started.
-		let mut check = moq_mux::catalog::Consumer::new(&broadcast, CatalogFormat::default())
-			.await
-			.map_err(|e| crate::Error::Session(format!("init catalog check: {e}")))?;
+		// Through the source the export reads, so a cold claim is followed onto its job once and
+		// both catalog reads answer from it.
+		// Opening it waits on the job a cold claim hands off to, so it shares the timeout and the
+		// disconnect check with the first snapshot.
+		let source = moq_mux::Source::new(origin.clone(), broadcast);
+		let check = async {
+			let mut check = source
+				.catalog::<()>(CatalogFormat::default())
+				.await
+				.map_err(|e| crate::Error::Session(format!("init catalog check: {e}")))?;
+			CatalogStream::next(&mut check)
+				.await
+				.map_err(|e| crate::Error::Session(format!("play catalog: {e}")))
+		};
 		let catalog = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
@@ -789,14 +797,14 @@ impl<S: Stream> Play<S> {
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
-			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, CatalogStream::next(&mut check)) => {
+			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, check) => {
 				match catalog {
 					Ok(Ok(Some(catalog))) => catalog.value,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
 						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
-					Ok(Err(e)) => return Err(crate::Error::Session(format!("play catalog: {e}"))),
+					Ok(Err(e)) => return Err(e),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog resolve timed out");
 						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
@@ -804,7 +812,6 @@ impl<S: Stream> Play<S> {
 				}
 			}
 		};
-		drop(check);
 		let select = match play_selection(&catalog, &self.capabilities) {
 			Ok(select) => select,
 			Err(reason) => {
@@ -817,7 +824,6 @@ impl<S: Stream> Play<S> {
 		// subscription narrowed to what the client can play. It reads the broadcast the
 		// check resolved, so a publisher that reconnected since then doesn't split the
 		// catalog from its media.
-		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let stream = source
 			.catalog::<()>(CatalogFormat::default())
 			.await
@@ -1590,17 +1596,6 @@ impl Publisher {
 		self.route.broadcast().close();
 		Ok(())
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the client disconnected, a protocol error) rather than a generic
-	/// `Error::Dropped` from the importer being dropped.
-	///
-	/// Consumes the publisher and closes the broadcast.
-	fn abort(self, err: moq_net::Error) {
-		self.catalog.abort(err.clone());
-		self.importer.abort(err);
-		self.route.broadcast().close();
-	}
 }
 
 #[cfg(test)]
@@ -1650,7 +1645,7 @@ mod tests {
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
-		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(publisher);
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
@@ -1775,7 +1770,7 @@ mod tests {
 			"127.0.0.1:1935".parse().unwrap(),
 		)
 		.await;
-		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(publisher);
 		assert!(result.is_err(), "a restarted timestamp domain kept publishing");
 	}
 
@@ -2481,7 +2476,7 @@ mod tests {
 		assert!(video && body.starts_with(&[0x27, 0x01]), "{body:?}");
 		assert!(body.ends_with(OLD_DELTA), "the play left its identity: {body:?}");
 
-		old.abort(moq_net::Error::Transport("connection lost".into()));
+		drop(old);
 		drop(old_catalog);
 		drop(old_route);
 		let played = kio::clock::timeout(Duration::from_secs(5), played)

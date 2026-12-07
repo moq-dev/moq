@@ -16,9 +16,9 @@ use crate::{Error, Frame, Level};
 ///
 /// Samples are stamped on the catalog's [`clock`](moq_mux::catalog::Producer::clock), the one
 /// its consumers are told about, so a concurrent video capture on the same catalog stays aligned.
-/// A microphone buffer is placed at the capture instant of its first sample, mapped through the
-/// catalog clock's own correlation. A host that reports no usable capture time, and system audio,
-/// are stamped once by the capture producer before fanout.
+/// A microphone or Windows loopback buffer is placed at the capture instant of its first sample,
+/// mapped through the catalog clock's own correlation. A source with no usable capture time, such
+/// as macOS system audio, is stamped once by the capture producer before fanout.
 ///
 /// The device counts samples on its own clock, so the encode resamples by up to 2000 ppm to keep
 /// each buffer at its capture instant rather than drift from it by the sample count. Stamps that
@@ -68,12 +68,12 @@ pub enum Status {
 	/// Post-processing samples are being encoded and published.
 	Live,
 	/// The source failed, or the driver ended with a conversion, encoding, or
-	/// publishing error. Either aborts the track, discarding any retained history.
+	/// publishing error. Either drops the track unfinished, discarding any retained history.
 	Failed(Error),
 	/// The MoQ track ended, so the driver has stopped.
 	Ended,
 	/// The [`Driver`] or its [`run`](Driver::run) future was dropped before it
-	/// finished, cancelling the track.
+	/// finished, dropping the track unfinished.
 	Cancelled,
 }
 
@@ -102,7 +102,7 @@ impl State {
 
 	/// The concrete microphone in use, or the last one that failed while live.
 	///
-	/// This is `None` for system-audio capture.
+	/// This is `None` for system and application audio capture.
 	pub fn device(&self) -> Option<&capture::Device> {
 		self.device.as_ref()
 	}
@@ -262,10 +262,9 @@ impl fmt::Debug for Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
-		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
-		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
+		// Dropped before `run` finished, e.g. a sibling task failed: the track drops unfinished
+		// before observers learn of the cancellation.
+		drop(self.producer.take());
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);
 		publish_level(&self.level, Level::default());
@@ -283,8 +282,8 @@ enum End {
 impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
-	/// A source failure aborts the track with the failure, discarding any retained history,
-	/// and returns it.
+	/// A source failure drops the track unfinished, discarding any retained history, and returns
+	/// the failure.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -293,7 +292,7 @@ impl Driver {
 		let mut finished = None;
 		let result = match end {
 			Ok(End::Failed(failure)) => {
-				producer.abort(moq_net::Error::Transport(failure.to_string()));
+				drop(producer);
 				// The meter goes quiet before observers learn of the failure.
 				self.publish_level(Level::default());
 				self.update(Status::Failed(failure.clone()));
@@ -302,10 +301,10 @@ impl Driver {
 			// The track closed, or encoding or publishing failed.
 			end => {
 				let ended = match end.and_then(|_| producer.set_active(false, now)) {
-					// A finish that fails ends the track with an error itself.
+					// A finish that fails drops the track unfinished itself.
 					Ok(()) => producer.finish().map(|track| finished = Some(track)),
 					Err(err) => {
-						producer.abort(moq_net::Error::Transport(err.to_string()));
+						drop(producer);
 						Err(err)
 					}
 				};
@@ -329,7 +328,7 @@ impl Driver {
 
 	async fn drive(&mut self) -> Result<End, Error> {
 		let producer = self.producer.as_mut().unwrap();
-		let track = producer.track().clone();
+		let track = producer.track()?.clone();
 		let mut retention = Retention {
 			track: track.clone(),
 			on_demand: self.on_demand,
@@ -627,7 +626,9 @@ mod tests {
 				while !(listed(moq_hls::export::Kind::Video, "video") && listed(moq_hls::export::Kind::Audio, "audio"))
 				{
 					assert!(frame < 1_000, "the viewer never got both renditions listed");
-					samples.try_push(Ok(Samples::plain(vec![0.25; 1920], false))).unwrap();
+					samples
+						.try_push(Ok(Samples::plain(vec![0.25; 1920], false, 0)))
+						.unwrap();
 					if frame.is_multiple_of(5) && wanted.wanted() {
 						// A 2s GOP, opening with a keyframe once the capture starts.
 						let keyframe = video.needs_keyframe() || frame.is_multiple_of(100);
@@ -702,7 +703,7 @@ mod tests {
 				for (index, gap) in [false, true, false].into_iter().enumerate() {
 					let captured = epoch.saturating_add(Duration::from_millis([100, 200, 220][index]));
 					let value = (index + 1) as f32 / 8.0;
-					let mut block = Samples::plain(vec![value; 1920], gap);
+					let mut block = Samples::plain(vec![value; 1920], gap, 0);
 					block.captured = Some(captured);
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
@@ -734,7 +735,7 @@ mod tests {
 				assert_eq!(&bus_pcm[4800..], expected);
 				drop(bus_run);
 				let captured = epoch.saturating_add(Duration::from_millis(240));
-				let mut block = Samples::plain(vec![0.625; 1920], false);
+				let mut block = Samples::plain(vec![0.625; 1920], false, 0);
 				block.captured = Some(captured);
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -742,7 +743,9 @@ mod tests {
 				encode_task.abort();
 				assert!(encode_task.await.unwrap_err().is_cancelled());
 				// The capture and independent observer remain live after the encoder goes away too.
-				samples.try_push(Ok(Samples::plain(vec![0.75; 1920], false))).unwrap();
+				samples
+					.try_push(Ok(Samples::plain(vec![0.75; 1920], false, 0)))
+					.unwrap();
 				assert_eq!(observer.read().await.unwrap().data[0], 0.75);
 				capture_task.abort();
 				assert!(capture_task.await.unwrap_err().is_cancelled());
@@ -804,7 +807,7 @@ mod tests {
 					let capture_task = tokio::task::spawn_local(capture.run());
 					let encode_task = tokio::spawn(driver.run());
 					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 					samples.try_push(Ok(block)).unwrap();
 					observer.read().await.unwrap();
@@ -816,7 +819,7 @@ mod tests {
 					let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
 					if expire {
 						// Only fresh capture, resuming after the discontinuity, reaches the subscriber.
-						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true))).unwrap();
+						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true, 0))).unwrap();
 						observer.read().await.unwrap();
 						assert!(packet(&mut track).await.timestamp.as_micros().unwrap() > 30_000_000);
 					} else {
@@ -852,7 +855,7 @@ mod tests {
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-				let mut block = Samples::plain(vec![0.25; 1920], false);
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -877,7 +880,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_source_aborts_the_track_discarding_retained_history() {
+	async fn a_failed_source_drops_the_track_discarding_retained_history() {
 		tokio::task::LocalSet::new()
 			.run_until(async {
 				let Fixture {
@@ -893,7 +896,7 @@ mod tests {
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-				let mut block = Samples::plain(vec![0.25; 1920], false);
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -906,7 +909,7 @@ mod tests {
 				assert!(
 					matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
 				);
-				// The aborted track leaves the broadcast, so a subscriber arriving after the failure
+				// The dropped track leaves the broadcast, so a subscriber arriving after the failure
 				// finds no retained history to subscribe to.
 				assert!(broadcast.track("audio").is_err());
 				assert!(capture_task.await.unwrap().is_err());
@@ -915,7 +918,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn dropping_an_unfinished_driver_cancels_its_track() {
+	async fn dropping_an_unfinished_driver_drops_its_track() {
 		let Fixture {
 			driver,
 			broadcast,
@@ -925,7 +928,7 @@ mod tests {
 		let mut track = subscribe(&broadcast, Duration::ZERO).await;
 		drop(driver);
 		let error = track.read().await.unwrap_err();
-		assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+		assert!(format!("{error:?}").contains("Dropped"), "{error:?}");
 		let state = publication.changed().await.expect("the cancellation is observed");
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());
@@ -960,13 +963,13 @@ mod tests {
 						2 => (Some(now.saturating_add(Duration::from_secs(1))), 1_000_000),
 						_ => (None, 1_000_000),
 					};
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = captured;
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
 					assert_eq!(observed.captured, captured.unwrap_or(now));
 					assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), expected);
-					let mut block = Samples::plain(vec![0.5; 1920], true);
+					let mut block = Samples::plain(vec![0.5; 1920], true, 0);
 					block.captured = Some(now);
 					samples.try_push(Ok(block)).unwrap();
 					assert!(observer.read().await.unwrap().gap);

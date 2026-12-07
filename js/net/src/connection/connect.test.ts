@@ -609,7 +609,7 @@ test("SETUP refuses a version the client did not name", async () => {
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
 	const pair = createMockTransportPair("");
-	const accepting = accept({ url, transport: pair.server, version: Lite.DRAFT_05 });
+	const accepting = accept({ url, transport: pair.server, versions: ["moq-lite-05"] });
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });

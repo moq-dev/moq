@@ -92,20 +92,14 @@ impl Identity {
 		listed(&mut self.pending, &self.route)
 	}
 
-	/// Finish the media tracks, then the catalog while it still lists them, aborting both with the
-	/// cause of a failure.
+	/// Finish the media tracks, then the catalog while it still lists them, dropping both on a
+	/// failure.
 	///
 	/// The `last` identity announces if its drain released the first catalog, and fails when the
 	/// input declared no track. One a step ended is withdrawn as it drops, so it does neither: a
 	/// source can step before its first catalog goes out, such as within the mux rate's window.
 	fn finish(mut self, last: bool) -> Result<Finished> {
-		let import = match self.import.finish() {
-			Ok(import) => import,
-			Err(err) => {
-				self.catalog.abort(moq_net::Error::Transport(format!("{err:#}")));
-				return Err(err);
-			}
-		};
+		let import = self.import.finish()?;
 		// The drain at end of input can release the first catalog. Without one the input declared
 		// no track, and announcing would only advertise an empty broadcast.
 		let declared = match last {
@@ -115,13 +109,7 @@ impl Identity {
 			}),
 			false => Ok(()),
 		};
-		let declared = declared.and_then(|()| Ok(self.catalog.finish()?));
-		if let Err(err) = declared {
-			let reason = moq_net::Error::Transport(format!("{err:#}"));
-			import.abort(reason.clone());
-			self.catalog.abort(reason);
-			return Err(err);
-		}
+		declared.and_then(|()| Ok(self.catalog.finish()?))?;
 		Ok(Finished {
 			import,
 			_catalog: self.catalog,
@@ -263,8 +251,8 @@ impl Republish {
 	///
 	/// Input still held after a [`Republished`], or while a step was judged, is read first,
 	/// republishing again at any step in it. Fails when the input ended before the identity
-	/// declared a track, so nothing was announced. A finish that fails aborts every track with
-	/// the cause.
+	/// declared a track, so nothing was announced. A finish that fails drops every track
+	/// unfinished.
 	pub fn finish(mut self) -> Result<Finished> {
 		loop {
 			let next = match self.decode(&[]) {
@@ -276,19 +264,9 @@ impl Republish {
 					tracing::warn!(step = %republished.step, "the source changed at end of input; republishing")
 				}
 				Ok(None) => return self.identity.finish(true),
-				Err(err) => {
-					self.abort(moq_net::Error::Transport(format!("{err:#}")));
-					return Err(err);
-				}
+				Err(err) => return Err(err),
 			}
 		}
-	}
-
-	/// Abort the current identity's catalog and media tracks with `err`. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		let Identity { import, catalog, .. } = self.identity;
-		catalog.abort(err.clone());
-		import.abort(err);
 	}
 }
 
@@ -326,12 +304,6 @@ impl Finished {
 	/// What every elementary stream delivered; see [`Import::stats`].
 	pub fn stats(&self) -> stats::Snapshot {
 		self.import.stats()
-	}
-
-	/// Abort every track with `err`. Readers still draining a track get its clean end instead once
-	/// every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
 	}
 }
 
@@ -518,10 +490,10 @@ mod tests {
 		);
 	}
 
-	/// Held input that fails to decode at the finish aborts the identity reading it, so its
-	/// readers get the cause rather than a clean end.
+	/// Held input that fails to decode at the finish drops the identity reading it unfinished, so
+	/// its readers get an error rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failure_in_held_input_aborts_the_identity() {
+	async fn a_failure_in_held_input_drops_the_identity() {
 		let mut data = CLIP.to_vec();
 		data.extend(shift(CLIP, |_| -SWITCH));
 		// A second program appearing mid-stream ends an import that picked none.
@@ -540,8 +512,7 @@ mod tests {
 		.unwrap();
 		republish.decode(&data).unwrap().expect("a switch");
 		// The next identity's media tracks only exist within the finish, so read its catalog, which
-		// is aborted with them. A held copy keeps a mere drop from ending it.
-		let _copy = republish.catalog().clone();
+		// drops with them.
 		let mut catalog = republish
 			.broadcast()
 			.consume()
@@ -561,7 +532,10 @@ mod tests {
 		})
 		.await
 		.expect("the catalog ends");
-		assert!(ended.is_some(), "the catalog ends with the cause, not cleanly");
+		assert!(
+			matches!(ended, Some(moq_net::Error::Dropped)),
+			"the catalog ends unfinished, not cleanly: {ended:?}"
+		);
 	}
 
 	/// Input that ends before declaring a track fails, and nothing was announced.

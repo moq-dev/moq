@@ -1591,7 +1591,7 @@ async fn a_revision_out_before_the_one_it_follows_takes_its_version() {
 	)
 	.await;
 	for track in [&mut first, &mut added, &mut cue] {
-		track.end_with(None).unwrap();
+		track.finish_in_place().unwrap();
 	}
 	catalog.finish().unwrap();
 	drain(&mut export, &mut frames).await;
@@ -1664,7 +1664,7 @@ async fn a_stream_taking_a_pid_over_leaves_the_buffer_before_it() {
 	private.cut(None).unwrap();
 	live(&mut export, &mut frames, start, &mut [(&mut first, 0x21)], 6_000, 9_000).await;
 	for track in [&mut first, &mut private] {
-		track.end_with(None).unwrap();
+		track.finish_in_place().unwrap();
 	}
 	catalog.finish().unwrap();
 	drain(&mut export, &mut frames).await;
@@ -1850,7 +1850,7 @@ async fn the_clock_moves_behind_the_last_packet_of_the_pmt_naming_its_pid() {
 					})
 					.collect();
 				drop(guard);
-				clock.end_with(None).unwrap();
+				clock.finish_in_place().unwrap();
 			}
 			_ => {}
 		}
@@ -2066,7 +2066,7 @@ async fn a_stream_waiting_for_a_pid_leaves_its_buffer_through_a_rate_change() {
 	)
 	.await;
 	for track in [&mut first, &mut after] {
-		track.end_with(None).unwrap();
+		track.finish_in_place().unwrap();
 	}
 	catalog.finish().unwrap();
 	drain(&mut export, &mut frames).await;

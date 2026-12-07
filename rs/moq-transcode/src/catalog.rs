@@ -430,8 +430,13 @@ impl Derived {
 		let at = hang::Catalog::default_track_info().rescale(at)?;
 		match self.last {
 			Some(last) if at.value() <= last.value() => {
-				let scale = last.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-				let next = last.value().checked_add(1).ok_or(moq_net::Error::TimestampMismatch)?;
+				let scale = last
+					.scale()
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				let next = last
+					.value()
+					.checked_add(1)
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 				Ok(moq_net::Timestamp::new(next, scale)?)
 			}
 			_ => Ok(at),
@@ -441,11 +446,6 @@ impl Derived {
 	/// End the derivative catalog cleanly, once the source ends.
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		Ok(self.producer.finish()?)
-	}
-
-	/// End the derivative catalog with `err`, keeping an earlier clean finish or error.
-	pub(crate) fn abort(&self, err: moq_net::Error) {
-		self.producer.clone().abort(err);
 	}
 }
 

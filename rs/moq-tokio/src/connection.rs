@@ -38,7 +38,7 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 	tokio::select! {
 		res = &mut close => res,
 		_ = kio::clock::sleep_until(deadline) => {
-			abort.abort(moq_net::Error::GoawayTimeout);
+			abort.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 			close.await
 		}
 	}
@@ -471,6 +471,15 @@ struct Draining {
 	session: moq_net::Session,
 	deadline: kio::clock::Instant,
 	transport: crate::Transport,
+	/// Its estimates when the GOAWAY arrived, restored if it serves again.
+	frozen: Estimates,
+}
+
+/// A session's send and receive estimates, as the handle last published them.
+#[derive(Clone, Copy, Default)]
+struct Estimates {
+	send: Option<moq_net::bandwidth::Rate>,
+	recv: Option<moq_net::bandwidth::Rate>,
 }
 
 impl Lifecycle {
@@ -520,6 +529,18 @@ struct Shared {
 }
 
 impl Shared {
+	/// What the handle's estimates read now, which a GOAWAY freezes for the draining session.
+	///
+	/// Reads through short-lived consumers, which are demand: call it only with no forward
+	/// running, so the momentary demand reaches no session (the next [`Forward`] reads
+	/// demand afresh).
+	fn published(&self) -> Estimates {
+		Estimates {
+			send: self.send_bw.consume().peek(),
+			recv: self.recv_bw.consume().peek(),
+		}
+	}
+
 	/// A session is live and serving.
 	fn connected(&self, session: &moq_net::Session, transport: crate::Transport) {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
@@ -564,7 +585,10 @@ impl Shared {
 	/// Either the live session got the GOAWAY and is that predecessor, so only the status
 	/// moves, or the replacement serving on top of the mirrored predecessor closed, and the
 	/// handle serves on the predecessor again rather than on a closed session.
-	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant) {
+	///
+	/// `frozen` is what the handle last published for the live session, which a predecessor keeps
+	/// to serve on again: once nothing reads its estimates, the session clears them.
+	fn migrating(&self, session: &moq_net::Session, deadline: kio::clock::Instant, frozen: Estimates) {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
@@ -584,15 +608,16 @@ impl Shared {
 				live.session = predecessor.session.clone();
 				live.transport = predecessor.transport;
 				// The closed replacement's estimates are gone, and the predecessor's no
-				// longer forward, so freeze on its latest like any handover does.
-				let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
-				let _ = self.recv_bw.set(session.recv_bandwidth().and_then(|bw| bw.peek()));
+				// longer forward, so freeze on its last like any handover does.
+				let _ = self.send_bw.set(predecessor.frozen.send);
+				let _ = self.recv_bw.set(predecessor.frozen.recv);
 			}
 			None => {
 				live.predecessor = Some(Box::new(Draining {
 					session: session.clone(),
 					deadline,
 					transport: live.transport,
+					frozen,
 				}));
 			}
 		}
@@ -953,7 +978,7 @@ pub struct Connection {
 	/// The tokens every dial of the loop presents.
 	tokens: moq_net::auth::Tokens,
 	/// Persistent send-bitrate estimate, fed by the loop from each live session.
-	send_bandwidth: BandwidthConsumer,
+	send_bandwidth: moq_net::bandwidth::Weak,
 	/// Divides `send_bandwidth`, and every session the loop dials probes for its reservations.
 	bandwidth: moq_net::bandwidth::Allocator,
 	/// Persistent recv-bitrate estimate, fed by the loop from each live session.
@@ -1174,9 +1199,10 @@ impl Connection {
 		// (unlike a session's own bandwidth consumer, which dies with the session).
 		let send_bw = BandwidthProducer::new();
 		let recv_bw = BandwidthProducer::new();
-		let send_bandwidth = send_bw.consume();
+		let send_bandwidth = send_bw.weak();
 		let recv_bandwidth = recv_bw.weak();
-		let bandwidth = moq_net::bandwidth::Allocator::new(send_bandwidth.clone());
+		// Holds the estimate passively: only its reservations request it.
+		let bandwidth = moq_net::bandwidth::Allocator::new(send_bandwidth.consume());
 		let viewers = moq_net::bandwidth::Viewers::new(recv_bandwidth.clone());
 		let client = client.with_allocator(bandwidth.clone()).with_viewers(viewers.clone());
 		// Every session of one connection reaches the same peer, so they share one hop: a
@@ -1307,7 +1333,7 @@ impl Connection {
 	/// route of their claim that is not, and keeps serving it, so its readers can move to another
 	/// route and the session go idle; with no such route, they stay until `timeout`.
 	///
-	/// At `timeout` the session is closed with [`moq_net::Error::GoawayTimeout`] on
+	/// At `timeout` the session is closed with [`moq_net::SessionError::GoawayTimeout`] on
 	/// this side's own timer, so a peer stalling the GOAWAY's write, or still reading
 	/// through the session, cannot hold it open. A predecessor still finishing a
 	/// handover closes as in [`close`](Self::close), aborted by `timeout` if its
@@ -1315,7 +1341,7 @@ impl Connection {
 	/// the session that serves. Tokens stay presented until both end. Returns `Ok`
 	/// when nothing was live or the peer left before `timeout`, whatever its close
 	/// code, the close's result when the session went idle first, and
-	/// [`moq_net::Error::GoawayTimeout`] when `timeout` closed the session.
+	/// [`moq_net::SessionError::GoawayTimeout`] when `timeout` closed the session.
 	pub async fn drain(self, timeout: Duration) -> crate::Result<()> {
 		let running = self.task.running.upgrade();
 		let deadline = kio::clock::now().saturating_add(timeout);
@@ -1340,9 +1366,9 @@ impl Connection {
 				biased;
 				_ = session.closed() => Ok(()),
 				() = kio::clock::sleep_until(deadline) => {
-					session.abort(moq_net::Error::GoawayTimeout);
+					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 					session.closed().await;
-					Err(moq_net::Error::GoawayTimeout)
+					Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
 				}
 				() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
 					tracing::debug!("drained session carries nothing; closing");
@@ -1496,7 +1522,7 @@ impl Connection {
 				Action::Established(session) => {
 					if let Some(transport) = pending.take() {
 						shared.connected(&session, transport);
-						forward = Some(Forward::new(&session));
+						forward = Some(Forward::default());
 					}
 				}
 				Action::Abandon => {
@@ -1513,11 +1539,15 @@ impl Connection {
 				}
 				Action::Migrating => {
 					left_fallback(&mut probe, &mut fallback);
+					// What the handle published, not what the forward mirrors: a GOAWAY before the
+					// forward first polls still freezes the estimate the connect seeded. Read after
+					// the forward drops, so the read's demand reaches no session.
 					forward = None;
+					let frozen = shared.published();
 					// One write publishes the predecessor with this status, so a close woken by
 					// it finds the predecessor and honors its handover deadline.
 					if let Some((session, deadline)) = policy.predecessor() {
-						shared.migrating(session, deadline);
+						shared.migrating(session, deadline, frozen);
 					}
 				}
 				Action::Retired => shared.retired(),
@@ -1621,9 +1651,13 @@ impl Connection {
 	///
 	/// Unlike the session's, this handle is persistent: the reconnect loop forwards each session's
 	/// estimate into it, so it survives reconnects. Its value is `None` while disconnected or when the
-	/// backend has no estimate, and is already set when a watcher sees the connect.
+	/// backend has no estimate, and is already set when a watcher holding it sees the connect.
+	///
+	/// Holding it (or a reservation on [`allocator`](Self::allocator)) is what makes the live
+	/// session sample its transport, like holding the session's own. A handle taken while nothing
+	/// else held one reads `None` until the loop forwards the live estimate.
 	pub fn send_bandwidth(&self) -> BandwidthConsumer {
-		self.send_bandwidth.clone()
+		self.send_bandwidth.consume()
 	}
 
 	/// Divides [`send_bandwidth`](Self::send_bandwidth) among this connection's senders,
@@ -1725,36 +1759,34 @@ fn quic_scheme(url: &url::Url) -> bool {
 
 /// Mirrors one live session's send and receive estimates into the persistent producers, so
 /// [`Connection`] consumers track the live estimates across the connection.
+///
+/// Each direction holds the session's consumer only while something reads the persistent one: a
+/// session samples its transport for as long as its send estimate is wanted, and requests PROBE
+/// for as long as its receive estimate is.
+#[derive(Default)]
 struct Forward {
-	send: Option<BandwidthConsumer>,
-	recv: RecvBandwidth,
+	send: Mirror,
+	recv: Mirror,
 }
 
 impl Forward {
-	fn new(session: &moq_net::Session) -> Self {
-		Self {
-			send: session.send_bandwidth(),
-			recv: RecvBandwidth::default(),
-		}
-	}
-
 	/// A `poll_*` step: on return, `waiter` is registered for the next change.
 	fn poll(&mut self, shared: &Shared, session: &moq_net::Session, waiter: &kio::Waiter) {
-		poll_forward(&mut self.send, &shared.send_bw, waiter);
+		self.send.poll(&shared.send_bw, waiter, || session.send_bandwidth());
 		self.recv.poll(&shared.recv_bw, waiter, || session.recv_bandwidth());
 	}
 }
 
-/// Own the live session's receive consumer only while an external consumer needs it.
+/// Own one live session estimate's consumer only while an external consumer needs it.
 #[derive(Default)]
-struct RecvBandwidth {
+struct Mirror {
 	// Watches `out`, taken on the first poll.
 	demand: Option<moq_net::bandwidth::Demand>,
 	wanted: bool,
 	source: Option<BandwidthConsumer>,
 }
 
-impl RecvBandwidth {
+impl Mirror {
 	fn poll(
 		&mut self,
 		out: &BandwidthProducer,
@@ -1988,7 +2020,7 @@ mod tests {
 	fn poll_forward_mirrors_until_the_source_closes() {
 		let src = BandwidthProducer::new();
 		let out = BandwidthProducer::new();
-		let out_rx = out.consume();
+		let out_rx = out.weak().consume();
 		let waiter = kio::Waiter::noop();
 
 		// No estimate yet: nothing forwarded, source retained.
@@ -2023,13 +2055,13 @@ mod tests {
 	}
 
 	#[test]
-	fn receive_demand_is_forwarded_across_sessions_without_becoming_demand() {
+	fn demand_is_forwarded_across_sessions_without_becoming_demand() {
 		let out = BandwidthProducer::new();
 		let handle = out.weak();
 		let waiter = kio::Waiter::noop();
 		let first = BandwidthProducer::new();
 		first.set(Some(moq_net::bandwidth::Rate::from_bps(123))).unwrap();
-		let mut forward = RecvBandwidth::default();
+		let mut forward = Mirror::default();
 		forward.poll(&out, &waiter, || Some(first.consume()));
 		assert!(!first.demand().wanted(), "the connection handle is not demand");
 		let reader = handle.consume();
@@ -2056,7 +2088,7 @@ mod tests {
 		assert_eq!(reader.peek(), None, "disconnected");
 		let second = BandwidthProducer::new();
 		second.set(Some(moq_net::bandwidth::Rate::from_bps(456))).unwrap();
-		let mut forward = RecvBandwidth::default();
+		let mut forward = Mirror::default();
 		forward.poll(&out, &waiter, || Some(second.consume()));
 		assert!(
 			second.demand().wanted(),
@@ -2069,7 +2101,7 @@ mod tests {
 	}
 
 	#[test]
-	fn receive_demand_arriving_during_retirement_is_forwarded() {
+	fn demand_arriving_during_retirement_is_forwarded() {
 		use std::sync::{Arc, Mutex};
 		use std::task::{Wake, Waker};
 
@@ -2093,12 +2125,12 @@ mod tests {
 			consumer: Mutex::new(None),
 		});
 		let waiter = kio::Waiter::new(Waker::from(demand.clone()));
-		let mut reader = out.consume();
+		let mut reader = out.weak().consume();
 		assert!(reader.poll_changed(&waiter).is_ready());
 		assert!(reader.poll_changed(&waiter).is_pending());
 		drop(reader);
 		let source = BandwidthProducer::new();
-		let mut forward = RecvBandwidth::default();
+		let mut forward = Mirror::default();
 		// Clearing the unused estimate wakes the old reader's waiter. It creates
 		// fresh demand precisely between the unused and used checks.
 		forward.poll(&out, &kio::Waiter::noop(), || Some(source.consume()));
@@ -2291,7 +2323,7 @@ mod tests {
 	fn a_loop_ending_on_an_aborted_session_is_still_a_clean_stop() {
 		let shared = shared();
 		let state = shared.state.consume();
-		*shared.closed.lock().unwrap() = Some(moq_net::Error::App(9));
+		*shared.closed.lock().unwrap() = Some(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		shared.end(Some(Error::MoqNet(moq_net::Error::Stream(
 			moq_net::StreamError::Cancel,
 		))));
@@ -2684,13 +2716,18 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		outlast_fast().await;
-		connection.auth().abort(moq_net::Error::App(9));
+		connection
+			.auth()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the loop kept redialing on an ended auth handle");
 		assert!(
-			matches!(closed, Err(Error::MoqNet(moq_net::Error::App(9)))),
+			matches!(
+				closed,
+				Err(Error::MoqNet(moq_net::Error::Stream(moq_net::StreamError::App(9))))
+			),
 			"{closed:?}"
 		);
 	}
@@ -2711,7 +2748,7 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let (woken, _waiter) = Woken::watch(&monitor);
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the connection did not close");
@@ -2745,7 +2782,7 @@ mod tests {
 		let connection = once().connect(url(&format!("tcp://{addr}/")));
 		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed()).await.unwrap();
 		assert!(closed.is_err(), "{closed:?}");
 	}
@@ -3490,7 +3527,7 @@ mod tests {
 		assert!(accepted.try_recv().is_err(), "redialed while the session served");
 
 		outlast_fast().await;
-		session.abort(moq_net::Error::GoawayTimeout);
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		kio::clock::timeout(WAIT, reaches(&connection, disconnected))
 			.await
 			.unwrap()
