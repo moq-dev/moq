@@ -875,10 +875,16 @@ function print(type: SomeType | undefined, indent: string, at: Position = "top")
 		case "intersection":
 			return wrap(type.types.map((member) => print(member, indent, "intersection")).join(" & "), ["operand"]);
 		case "union":
-			return wrap(type.types.map((member) => print(member, indent, "union")).join(" | "), [
-				"intersection",
-				"operand",
-			]);
+			// TypeScript orders a union's members by when the checker first created each type, which
+			// depends on what the program loaded first, so the same union reads differently from a
+			// built package and from a baseline's declarations. Sort them: the order means nothing.
+			return wrap(
+				type.types
+					.map((member) => print(member, indent, "union"))
+					.sort()
+					.join(" | "),
+				["intersection", "operand"],
+			);
 		case "intrinsic":
 			return type.name;
 		case "unknown":
