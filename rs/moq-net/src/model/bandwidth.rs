@@ -709,8 +709,11 @@ impl Reservation {
 		match &self.0 {
 			Claims::One(claim) => claim.share.grant(),
 			Claims::Lowest(claims) => {
-				let slices: Vec<_> = claims.iter().map(|claim| claim.share.slice()).collect();
-				lowest(&slices).map(|(_, rate)| rate)
+				let mut lowest = Lowest::default();
+				for claim in claims {
+					lowest.add(claim.share.slice(), false);
+				}
+				lowest.rate()
 			}
 		}
 	}
@@ -795,20 +798,41 @@ impl Drop for Claim {
 	}
 }
 
-/// The slice a combined reservation follows among its connections' `slices`, with the index
-/// of each connection counted: those reading the track while any does, else every one with
-/// an estimate. `None` while none has an estimate.
-fn lowest(slices: &[Option<Slice>]) -> Option<(Vec<usize>, Rate)> {
-	let read = slices.iter().flatten().any(|slice| slice.read);
-	let counted: Vec<usize> = (slices.iter().enumerate())
-		.filter_map(|(index, slice)| slice.filter(|slice| slice.read || !read).map(|_| index))
-		.collect();
-	let rate = counted
-		.iter()
-		.filter_map(|index| slices[*index])
-		.map(|slice| slice.rate)
-		.min()?;
-	Some((counted, rate))
+/// What a combined reservation follows, folded over its connections' slices: the lowest
+/// among those reading the track while any does, else among every one with an estimate.
+#[derive(Default)]
+struct Lowest {
+	/// The lowest slice of a connection reading the track, and whether every such one probes.
+	read: Option<(Rate, bool)>,
+	/// The lowest slice of any connection with an estimate, and whether every one probes.
+	any: Option<(Rate, bool)>,
+}
+
+impl Lowest {
+	/// Count one connection's slice, `None` without an estimate, and whether it is probed.
+	fn add(&mut self, slice: Option<Slice>, probed: bool) {
+		let Some(slice) = slice else {
+			return;
+		};
+		let fold = |current: Option<(Rate, bool)>| match current {
+			Some((rate, all)) => (rate.min(slice.rate), all && probed),
+			None => (slice.rate, probed),
+		};
+		self.any = Some(fold(self.any));
+		if slice.read {
+			self.read = Some(fold(self.read));
+		}
+	}
+
+	/// The slice followed, or `None` while no connection has an estimate.
+	fn rate(&self) -> Option<Rate> {
+		self.read.or(self.any).map(|(rate, _)| rate)
+	}
+
+	/// Whether every connection counted toward [`Self::rate`] is probed, so it can rise.
+	fn probed(&self) -> bool {
+		self.read.or(self.any).is_some_and(|(_, probed)| probed)
+	}
 }
 
 /// An allocator with nothing to divide, so a config that never sets one leaves its
@@ -1470,26 +1494,15 @@ impl Plan {
 /// or registry is gone for good drops out; `None` once every one has.
 fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rate>, bool)> {
 	let mut live = false;
-	let mut slices = Vec::with_capacity(shares.len());
-	let mut probed = Vec::with_capacity(shares.len());
+	let mut lowest = Lowest::default();
 	for share in shares.iter_mut() {
-		let (slice, probes) = match share.poll_slice(waiter) {
-			Ok(polled) => {
-				live = true;
-				polled
-			}
-			Err(_) => (None, false),
-		};
-		slices.push(slice);
-		probed.push(probes);
+		// One gone for good drops out.
+		if let Ok((slice, probed)) = share.poll_slice(waiter) {
+			live = true;
+			lowest.add(slice, probed);
+		}
 	}
-	if !live {
-		return None;
-	}
-	Some(match lowest(&slices) {
-		Some((counted, rate)) => (Some(rate), counted.iter().all(|index| probed[*index])),
-		None => (None, false),
-	})
+	live.then(|| (lowest.rate(), lowest.probed()))
 }
 
 /// Consumes bandwidth estimates, allowing reads and async change notifications.
@@ -1520,8 +1533,11 @@ impl Consumer {
 			Inner::Whole(state) => state.read().bitrate,
 			Inner::Share(share) => share.grant(),
 			Inner::Lowest(shares) => {
-				let slices: Vec<_> = shares.iter().map(Share::slice).collect();
-				lowest(&slices).map(|(_, rate)| rate)
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.slice(), false);
+				}
+				lowest.rate()
 			}
 			Inner::Unavailable => None,
 		}
@@ -1542,8 +1558,11 @@ impl Consumer {
 		match &self.inner {
 			Inner::Share(share) => share.probed(),
 			Inner::Lowest(shares) => {
-				let slices: Vec<_> = shares.iter().map(Share::slice).collect();
-				lowest(&slices).is_some_and(|(counted, _)| counted.iter().all(|index| shares[*index].probed()))
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.slice(), share.probed());
+				}
+				lowest.probed()
 			}
 			Inner::Whole(_) | Inner::Unavailable => false,
 		}

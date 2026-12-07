@@ -9317,7 +9317,7 @@ impl Consumer {
 
 	/// Attach an egress stats scope, inherited by the subscriptions, fetches, and
 	/// groups derived from this handle. Called by a tagged [`broadcast::Consumer`].
-	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+	pub(crate) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.stats = scope;
 		self
 	}

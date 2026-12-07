@@ -1111,6 +1111,19 @@ impl ProbeTarget {
 	}
 }
 
+/// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
+/// counts the subscription as its own reader, for the bandwidth bench.
+pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
+	let scope = crate::stats::Session::default()
+		.with_audience(allocator.audience())
+		.egress(crate::Path::default());
+	let pending = track.consume().with_stats(scope).subscribe(None).into_inner();
+	match pending.poll_ok(&kio::Waiter::noop()) {
+		std::task::Poll::Ready(Ok(subscriber)) => subscriber,
+		_ => panic!("a local track resolves at once"),
+	}
+}
+
 /// A payload-byte meter for the stats write-path benchmark.
 pub struct Meter(crate::stats::Meter);
 

@@ -149,9 +149,10 @@ pub(super) struct Subscriptions {
 	pub(super) account: Option<Arc<crate::model::cache::Track>>,
 	/// The subscriptions each connection holds, counted (see [`Audience`]).
 	audiences: BTreeMap<Audience, usize>,
-	/// Woken when a connection takes its first subscription or drops its last, apart from
-	/// [`Self::waiters`] so an allocator watching it never wakes for a range change.
-	seated: kio::WaiterList,
+	/// Woken when that connection takes its first subscription or drops its last, apart from
+	/// [`Self::waiters`] so an allocator watching it never wakes for a range change, nor for
+	/// another connection. Held for a connection whose allocator watches the track.
+	seated: BTreeMap<Audience, kio::WaiterList>,
 }
 
 /// The connection a subscription serves, so a bandwidth allocator can tell its own readers
@@ -486,14 +487,14 @@ impl Subscriptions {
 			false => remove(&mut self.audiences, audience),
 		};
 		match moved {
-			true => self.seated.take(),
+			true => self.seated.remove(&audience).unwrap_or_default(),
 			false => Default::default(),
 		}
 	}
 
 	/// Whether `audience` holds a subscription, arming `waiter` for that to change.
 	pub(super) fn poll_seated(&mut self, audience: Audience, waiter: &kio::Waiter) -> bool {
-		waiter.register(&mut self.seated);
+		waiter.register(self.seated.entry(audience).or_default());
 		self.audiences.contains_key(&audience)
 	}
 
