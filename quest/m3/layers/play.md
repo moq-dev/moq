@@ -26,7 +26,7 @@ Follow the 2026-12-02 replan decisions in
   composition's priorities through moq-lite subscription priorities, and
   unsubscribe a toggled-off source. Subscriptions are per track, not per
   picture: a source shown by several pictures stays subscribed while any of them
-  is on, at the highest priority among them.
+  is on, at its source's `priority`.
 - Render all drawn sources uniformly from `pictures` (supporting PiP,
   split-screen, and multiview with plain `opacity`, `crop`, and eased
   `keyframes`), and handle audio-only compositions when `layouts` is
@@ -39,7 +39,8 @@ Follow the 2026-12-02 replan decisions in
   from the fallback `catalog.json` or a picked rendition, re-selecting when the
   viewport resizes, and letterbox or pillarbox its canvas into the viewport.
   Only visible pictures in the active layout subscribe to video, and each
-  picture's on-screen `rect` size drives its source's rendition selection.
+  picture's on-screen `rect` size drives its source's rendition selection
+  (the largest visible on-screen `rect` among a source's pictures wins).
   Unmuted source audio stays subscribed and mixed across layout changes, so
   portrait viewers still hear the composed sound (per the epic's 2026-12-07
   Orientation decision, revising

@@ -22,9 +22,9 @@ Follow the 2026-12-02 replan decisions in
   subscribe on ordinary `.hang` broadcasts. Report untimed or
   unsupported-version `compose.json` tracks loudly.
 - Fetch only sources used by a visible picture in the active layout or an
-  unmuted `sound`, at the composition's priorities through moq-lite subscription priorities, and
-  unsubscribe a toggled-off source. Multiple pictures naming one source share
-  one subscription at the highest active priority.
+  unmuted `sound`, at the composition's priorities through moq-lite
+  subscription priorities, and unsubscribe a toggled-off source. Multiple
+  pictures naming one source share one subscription at its source's `priority`.
 - Render all drawn sources uniformly from `pictures` (supporting PiP,
   split-screen, and multiview with plain `opacity`, `crop`, and eased
   `keyframes`), and handle audio-only compositions when `layouts` is
@@ -34,7 +34,8 @@ Follow the 2026-12-02 replan decisions in
   from the fallback `catalog.json` or a picked rendition, re-selecting when the
   viewport resizes, and letterbox or pillarbox its canvas into the viewport.
   Only visible pictures in the active layout subscribe to video, and each
-  picture's on-screen `rect` size drives its source's rendition selection.
+  picture's on-screen `rect` size drives its source's rendition selection
+  (the largest visible on-screen `rect` among a source's pictures wins).
   Unmuted source audio stays subscribed and mixed across layout changes, so
   portrait viewers still hear the composed sound (per the epic's 2026-12-07
   Orientation decision, revising
