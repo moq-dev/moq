@@ -78,8 +78,7 @@ Update `doc/concept/hang.md`, which promises sibling alignment but says
 `@moq/watch` plays one broadcast at a time, and `doc/lib/js/watch` for
 `<moq-sync>`.
 
-Public API: additive in `@moq/watch` (`Player`'s `sync` option,
-`<moq-sync>`, the out-of-sync signal and attribute). No wire change.
+Public API: breaking in `@moq/watch` as it landed (see below); no wire change.
 
 Landed 2026-12-06 as [moq-dev/moq#9688](https://github.com/moq-dev/moq/pull/9688)
 (a shared `Timeline` and `<moq-sync>`) and reverted to keep the 0.22 additive
@@ -89,8 +88,12 @@ phase: it added required properties to published `@moq/watch` types,
 0.22.0. Callers pass these records only through `Signals.Inputs`, which makes
 every key optional, but the maintainer kept the JS rule strict (2026-12-07):
 only class members, namespace declarations, and zod optional fields count as
-additions. Re-land from that PR's diff once the API phase opens; it is breaking,
-so its PR title takes `!` and its Impact says how to migrate.
+additions. That PR superseded the shared-`Sync` design above: players link through a
+shared `Timeline` (a `timeline` input on `Player` and `Sync`) inside
+`<moq-sync>`. Re-land from that PR's diff, not from the Plan bullets, once the
+API phase opens; it is breaking, so its PR title takes `!` and its Impact says
+how to migrate. Two of its fixes stayed on `main` with the revert: `Sync.fold`
+reads the lookahead from its inputs, and the latency slider clamps its handle.
 
 ## Waiting
 
