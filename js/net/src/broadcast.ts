@@ -382,6 +382,9 @@ async function fetchGroup(
 					throw recv.error;
 				case "done":
 					throw new NotFound(`group ${key}`);
+				case "idle":
+				case "boundary":
+					break;
 			}
 			await untilAborted(changed(subscriber), options.signal);
 		}

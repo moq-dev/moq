@@ -1379,6 +1379,7 @@ export class Subscriber {
 				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
 				last: covered,
 				bound: bound === undefined ? undefined : Number(bound),
+				requireGroupEnd: isDraft23(version) && ok.largest?.group === covered,
 				version,
 			});
 			accepted.resolve(receiving);

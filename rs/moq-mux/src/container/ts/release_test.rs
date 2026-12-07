@@ -778,7 +778,7 @@ fn an_object_spreads_across_a_pcr_interval_its_drift_stretched() {
 			moq_net::Timestamp::from_micros(micros).unwrap(),
 		);
 		super::release::Spread::new(frame.clone(), start, Some(next))
-			.take(start)
+			.take(start, true)
 			.unwrap()
 			.payload
 			.len()
@@ -1409,4 +1409,30 @@ async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading(
 	assert!(tail[..taken].iter().all(|object| object.group == reading));
 	assert_paced(&released, &[&head, &tail[taken..]]);
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
+}
+#[test]
+fn an_overdue_padded_run_keeps_its_byte_time() {
+	let start = kio::clock::now();
+	for packets in [16, 17] {
+		let micros = packets as u64 * 1_504;
+		let next = start.saturating_add(Duration::from_micros(micros));
+		let frame = Frame {
+			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
+			duration: None,
+			payload: Bytes::from(vec![0x47; packets * 188]),
+			keyframe: true,
+		};
+		let end = moq_net::Timestamp::from_micros(micros).unwrap();
+		let mut spread = super::release::Spread::paced(frame, start, Some((next, end)));
+		let first = spread.take(next, false).unwrap();
+		assert_eq!(first.payload.len(), 7 * 188);
+		assert_eq!(
+			spread.deadline(),
+			Some(start.saturating_add(Duration::from_micros(10_528)))
+		);
+		let second = spread.take(next, false).unwrap();
+		assert_eq!(second.timestamp.as_micros().unwrap(), 10_528);
+		assert_eq!(second.payload.len(), 7 * 188);
+	}
 }

@@ -1098,13 +1098,14 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	out.token = request
 		.token()
 		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
-	out.remote = request.remote_addr();
-	out.local = request.local_addr();
+	let link = request.link();
+	out.remote = link.remote;
+	out.local = link.local;
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
 	// without having selected a certificate, so a session without SNI reports none.
-	out.server_name = request.server_name().map(str::to_owned);
+	out.server_name = link.server_name.clone();
 	out.host = request.authority().map(str::to_owned);
-	out.alpn = request.alpn().map(str::to_owned);
+	out.alpn = link.alpn.clone();
 	out.role = request.role().and_then(role);
 	out.implementation = request.peer_implementation().map(str::to_owned);
 	out.tls = request.peer_identity().as_ref().and_then(peer);

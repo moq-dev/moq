@@ -1196,6 +1196,7 @@ struct Readers {
 #[derive(Default)]
 struct Largest {
 	position: Option<Position>,
+	reported: Option<Position>,
 	status: LargestGroup,
 	// The track ended, so no newer position can follow.
 	ended: bool,
@@ -1255,6 +1256,12 @@ impl Track {
 		self.largest.read().position
 	}
 
+	/// The source's greatest reported frame position, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(super) fn reported_largest(&self) -> Option<Position> {
+		self.largest.read().reported
+	}
+
 	/// Whether the largest group's content may still grow.
 	pub(super) fn largest_open(&self) -> bool {
 		let largest = self.largest.read();
@@ -1270,6 +1277,7 @@ impl Track {
 	/// The source reported `position` as its largest, its group ended there when `finished`.
 	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
 		let mut largest = self.largest.lock();
+		largest.reported = largest.reported.max(Some(position));
 		if largest.position.is_none_or(|current| position > current) {
 			largest.advance(position);
 		}

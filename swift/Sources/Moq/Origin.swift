@@ -8,10 +8,12 @@ public final class OriginProducer: Sendable {
     /// Create a standalone origin, optionally capping its cache at `cacheCapacityBytes`
     /// (nil uses the default capacity). Set `proxy` to forward broadcasts between sessions,
     /// as a relay does: a moq-lite-07 peer then also sees broadcasts this origin learned from
-    /// its other sessions, not only those published on it.
-    public init(cacheCapacityBytes: UInt64? = nil, proxy: Bool = false) {
+    /// its other sessions, not only those published on it. With `standby`, a track read
+    /// through a peer moves to the next-best route to the same publisher once the route it
+    /// reads falls behind.
+    public init(cacheCapacityBytes: UInt64? = nil, proxy: Bool = false, standby: Bool = false) {
         ffi = MoqOriginProducer(
-            config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes, proxy: proxy))
+            config: MoqOriginConfig(cacheCapacityBytes: cacheCapacityBytes, proxy: proxy, standby: standby))
     }
 
     init(_ ffi: MoqOriginProducer) {

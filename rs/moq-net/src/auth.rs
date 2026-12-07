@@ -49,7 +49,7 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 mod tokens;
 
 pub(crate) use tokens::{Dial, jwt, locate};
-pub use tokens::{EmptyToken, Token, Tokens};
+pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
 pub(crate) fn protocol_error(err: Error) -> Error {
@@ -191,6 +191,8 @@ struct Entry {
 	answered: Option<Result<Answer>>,
 	/// Why the token ended for good: a peer's refusal or revocation, or the handle's end.
 	ended: Option<Error>,
+	/// Whether any session's peer granted it in band, whatever it first answered.
+	inband: bool,
 }
 
 /// One session's side of a handle.
@@ -202,8 +204,6 @@ struct Attached {
 	requests: bool,
 	/// Set once the session ends.
 	closed: Option<Error>,
-	/// The tokens still unanswered when the session ended, whose answer is that end.
-	cut: Vec<u64>,
 	/// The session's GOAWAY: once either side sends one, the session is draining.
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
@@ -262,6 +262,9 @@ struct Slot {
 	/// Presented by the session itself at setup, so enforcement waits on it.
 	setup: bool,
 	phase: Phase,
+	/// The peer's latest verdict on this session: `Ok` once granted, or the final refusal,
+	/// revocation, or clean close that ended it. A lost stream or the session's close is none.
+	verdict: Option<Result<()>>,
 }
 
 /// Where one session is with one token. Each `backoff` is the delay before the last retry,
@@ -338,7 +341,6 @@ impl Attached {
 			supported,
 			requests,
 			closed: None,
-			cut: Vec::new(),
 			goaway: None,
 			slots: BTreeMap::new(),
 			opening: VecDeque::new(),
@@ -383,6 +385,7 @@ impl Attached {
 				token: token.clone(),
 				setup: false,
 				phase,
+				verdict: None,
 			},
 		);
 		if self.supported {
@@ -501,6 +504,7 @@ impl State {
 			Ok(answer) => {
 				if let Some(token) = self.tokens.get_mut(&id) {
 					token.answered.get_or_insert(Ok(answer));
+					token.inband |= answer == Answer::Granted;
 				}
 				if answer == Answer::Requests {
 					self.unsupported(id);
@@ -543,6 +547,7 @@ impl State {
 				value: token.clone(),
 				answered: None,
 				ended: None,
+				inband: false,
 			},
 		);
 		let answers: Vec<_> = self
@@ -1088,6 +1093,8 @@ impl Link {
 				Slot {
 					token,
 					setup: true,
+					// Only requests carry it, so the SETUP that carried it accepted it.
+					verdict: matches!(phase, Phase::Requests).then_some(Ok(())),
 					phase,
 				},
 			);
@@ -1341,6 +1348,7 @@ impl Link {
 				link.acceptance = Acceptance::Accepted;
 			}
 			slot.phase = Phase::Granted(grant);
+			slot.verdict = Some(Ok(()));
 			link.replied = true;
 			link.recompute();
 			state.answer(id, Ok(Answer::Granted));
@@ -1495,6 +1503,9 @@ impl Link {
 				&& link.closed.is_none()
 				&& slot.phase.live()
 				&& (bound || verdict(&slot.phase, &err));
+			if slot.phase.live() && verdict(&slot.phase, &err) {
+				slot.verdict = Some(Err(err.clone()));
+			}
 			match slot.phase {
 				Phase::Ended(_) => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
@@ -1698,12 +1709,6 @@ impl Link {
 			let link = attached(&mut state.links, link);
 			link.closed = Some(err.clone());
 			link.opening.clear();
-			link.cut = link
-				.slots
-				.iter()
-				.filter(|(_, slot)| !slot.phase.answered())
-				.map(|(id, _)| *id)
-				.collect();
 			for slot in link.slots.values_mut() {
 				if !matches!(slot.phase, Phase::Ended(_)) {
 					slot.phase = Phase::Ended(err.clone());

@@ -229,6 +229,8 @@ class HandleState {
 	closed?: Error;
 	/** The handle's end, for a watcher that outlives its sessions. */
 	readonly end = new Signal<Error | undefined>(undefined);
+	/** Bumped whenever a grant on any of its sessions may have changed. */
+	readonly revision = new Signal(0);
 	/** Every token the application added that has not ended. */
 	readonly tokens = new Set<Token>();
 	/** Every open session built on this handle, oldest first. */
@@ -270,6 +272,7 @@ class HandleState {
 			const grant = live?.grantOf(token);
 			if (!grantsEqual(grant, token.grant.peek())) token.grant.set(grant);
 		}
+		this.revision.update((n) => n + 1);
 	}
 
 	add(bytes: Uint8Array): Token {
@@ -357,6 +360,16 @@ export function ending(handle: Handle): Getter<Error | undefined> {
 export function renewCarried(handle: Handle, token: string | undefined) {
 	const bytes = token === undefined ? undefined : new TextEncoder().encode(token);
 	for (const session of stateOf(handle).sessions) session.renew(bytes);
+}
+
+/**
+ * Bumps whenever a grant on any session of `handle` may have changed, including a session's
+ * own {@link AuthSession.credentialGrant}.
+ *
+ * @internal
+ */
+export function revision(handle: Handle): Getter<number> {
+	return stateOf(handle).revision;
 }
 
 /**
@@ -671,6 +684,8 @@ export class AuthSession {
 	#credential = new Signal<Error | null | undefined>(undefined);
 	// Whether the peer said it accepts the connection credential, which a silent version never does.
 	#accepted = new Signal(false);
+	// The connection credential's own grant on this session, undefined until its first and once it ends.
+	#credentialGrant = new Signal<Grant | undefined>(undefined);
 	#silent: boolean;
 	#closed = false;
 	// The session credential this side's moq-transport requests carry, and whether the dial's
@@ -763,6 +778,11 @@ export class AuthSession {
 		if (this.#wire) return;
 		this.#credential.set(null);
 		this.#accepted.set(true);
+	}
+
+	/** The connection credential's own grant on this session: undefined until its peer grants it in band, and once it ends here. */
+	get credentialGrant(): Getter<Grant | undefined> {
+		return this.#credentialGrant;
 	}
 
 	/** The union of this session's grants, undefined until its peer first answers. */
@@ -1161,9 +1181,12 @@ export class AuthSession {
 	#recompute() {
 		this.#recount();
 		const granted: Grant[] = [];
+		let credential: Grant | undefined;
 		for (const presented of this.#presented) {
 			if (presented.grant) granted.push(presented.grant);
+			if (presented.setup) credential = presented.grant;
 		}
+		if (!grantsEqual(credential, this.#credentialGrant.peek())) this.#credentialGrant.set(credential);
 		// Undefined until the first reply; an empty union afterwards grants nothing.
 		if (granted.length > 0 || this.#replied) {
 			const next = union(granted);

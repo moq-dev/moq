@@ -529,6 +529,8 @@ struct RangeFetch {
 	start: u64,
 	/// The exclusive last Object ID of `last`, when FETCH_OK's End Location falls inside it.
 	end: Option<u64>,
+	/// Largest Object bounds this draft-23 answer to a whole-group request.
+	require_group_end: bool,
 }
 
 /// The groups one fetch stream writes into its fill, a group at a time.
@@ -4614,7 +4616,7 @@ impl SubscribeOnce {
 				(track, dynamic)
 			}
 		};
-		track.received();
+		track.received_moq_transport();
 		track.anchored();
 		track.starts_at_keys();
 		// Object IDs can start past zero or skip, while readers see frame ordinals, so only
@@ -6107,7 +6109,7 @@ impl LearnTrackStatus {
 		let track = request.idle().stage(accepted_info(&ok.properties, this.version));
 		// Marked received before any reader sees it, so none resolves an anchor this
 		// wire dropped.
-		track.received();
+		track.received_moq_transport();
 		track.anchored();
 		track.starts_at_keys();
 		if let Some(largest) = ok.largest {
@@ -7986,6 +7988,7 @@ impl FetchRun {
 				last: covered,
 				start,
 				end: bound,
+				require_group_end: ok.largest.is_some_and(|largest| largest.group == covered),
 			});
 		}
 
@@ -8294,6 +8297,11 @@ impl GroupFetchObjects {
 				}
 			};
 			self.payload = Some((key, id, payload));
+		}
+
+		// Largest Object may be in an open group. An end marker would have closed it already.
+		if writer.fetch.require_group_end && writer.key() == Some(writer.fetch.last) {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
 		}
 
 		// End Location is the range covered, not the last object sent, on every draft
@@ -17744,6 +17752,7 @@ mod stitch_tests {
 					last,
 					start: 0,
 					end: Some(2),
+					require_group_end: false,
 				}));
 				let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
 				assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
@@ -17945,6 +17954,7 @@ mod stitch_tests {
 				last: 6,
 				start: 0,
 				end: None,
+				require_group_end: false,
 			}));
 			let res = kio::clock::timeout(
 				Duration::from_secs(1),
@@ -18071,6 +18081,64 @@ mod stitch_tests {
 		}
 	}
 
+	#[kio::test]
+	async fn a_draft23_whole_group_fetch_at_largest_object_needs_a_group_end() {
+		let version = Version::Draft23;
+		for marker in [None, Some(false), Some(true)] {
+			let mut objects = group_fetch_objects(KEY, 0, &[b"a", b"b"]);
+			if let Some(track) = marker {
+				objects.extend(group_end(track));
+			}
+			let mut run = GroupFetchRun::new(version, objects).await;
+			let dynamic = run.track.requests();
+			let track = run.track.consume();
+			let mut fetching = track.fetch_group(KEY, None);
+			assert!(futures::poll!(&mut fetching).is_pending());
+			let fill = dynamic.requested_fill().await.unwrap().unwrap();
+			let fetch = FetchRun::new(
+				run.subscriber.clone(),
+				Path::from_static("broadcast"),
+				"video".into(),
+				std::sync::Arc::new(fill),
+				KEY..KEY + 1,
+				Later::Known(None),
+				None,
+			);
+			let stream = Stream::open(&run.subscriber.session, version).await.unwrap();
+			let registered = GroupFetchEntry::new(&run.subscriber.state, RequestId(0), fetch.slot.clone());
+			let largest = ietf::Location { group: KEY, object: 1 };
+			let accepted = fetch.answered(
+				FetchRequest { stream, registered },
+				ietf::FetchOk {
+					end_of_track: false,
+					end_location: largest,
+					largest: Some(largest),
+					properties: Default::default(),
+				},
+				None,
+			);
+			assert!(matches!(accepted, FetchRunStep::Receive { .. }));
+			let res = run
+				.subscriber
+				.recv_group_fetch(&mut run.stream, fetch.slot.clone())
+				.await;
+			if marker.is_some() {
+				res.unwrap();
+				let mut group = fetching.await.unwrap();
+				for payload in [b"a", b"b"] {
+					assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), payload);
+				}
+				assert!(group.read_frame().await.unwrap().is_none());
+			} else {
+				assert!(matches!(res, Err(Error::Stream(crate::StreamError::NotFound))));
+				assert!(
+					track.peek_group(KEY).is_none(),
+					"an incomplete group cannot be served from cache"
+				);
+			}
+		}
+	}
+
 	/// Past an End of Group the group takes no more objects, and a fetch stream cannot
 	/// start with one. Drafts before 23 have no such indicator at all.
 	#[kio::test]
@@ -18146,6 +18214,7 @@ mod stitch_tests {
 			last: KEY,
 			start: 0,
 			end: None,
+			require_group_end: false,
 		}));
 		run.subscriber
 			.recv_group_fetch(&mut run.stream, slot)
@@ -18307,6 +18376,7 @@ mod stitch_tests {
 				last: KEY,
 				start: 0,
 				end,
+				require_group_end: false,
 			}));
 			(slot, fetch)
 		}
@@ -19795,6 +19865,11 @@ mod joining_fetch_tests {
 					.varint(1u64)
 					.unwrap();
 				objects.extend_from_slice(&payload[..]);
+			}
+			if version == Version::Draft23 {
+				ietf::FetchObject::EndOfGroup { track: false }
+					.encode(&mut crate::coding::Encoder::new(&mut objects, version.into()), version)
+					.unwrap();
 			}
 
 			// Each request carries the session credential, the fill FETCH included.

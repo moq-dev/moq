@@ -40,7 +40,9 @@ peers that predate it. `listen.version` and `connect.version` replace the
 default list rather than adding to it, so a relay that sets either keeps
 moq-lite-07 only by listing it. A list that names the retired
 `moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
-`moq-lite-06` while older relays remain.
+`moq-lite-06` while older relays remain. The work-in-progress
+`moq-lite-08-wip` is negotiated only where both lists name it, and its wire can
+change between builds, so name it only on relays built from the same source.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
@@ -344,6 +346,30 @@ QUIC uses the smaller of the two endpoints' idle timeouts
 so either relay on a link can shorten it for both. A set `quic.idle_timeout`
 governs WebSocket links too; unset, they keep 30s, since their probes wait
 behind TCP's retransmit backoff.
+
+A route can stop delivering without going away: a peer that vanished without a
+close keeps its session until the idle timeout, and one whose payload stalls
+while the session stays up never times out. With `cluster.standby`, a relay
+watches each track it reads from a peer on the next-best route to the same
+identity, through a metadata subscription that carries frame headers alone. Once
+a frame that route reported is still missing from the route the track reads after
+the readers' max age (2 s for readers asking none), the track moves to the
+standby's route, continuing from the first frame its readers lack, and stays
+there while that route delivers.
+
+```toml
+[cluster]
+standby = true
+```
+
+The same setting is `--cluster-standby` or `MOQ_CLUSTER_STANDBY`, and it is off
+by default. Each read track then costs its standby's metadata subscription on a
+second route. A group the serving route gives up as stale while it keeps
+delivering newer groups on time is no reason to move, and a track quiet on both
+routes never moves. A track moves alone: the rest of the broadcast stays on the
+route it reads. A track whose subscription the serving route never answers moves
+the same way. Only a route to a moq-lite-07 peer can be a standby: only that version
+carries the broadcast's identity, which says two routes serve the same stream.
 
 ## Authentication
 
