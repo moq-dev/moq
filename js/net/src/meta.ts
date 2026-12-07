@@ -136,26 +136,11 @@ export class Ordered {
 		makeOrdered = (inner) => new Ordered(inner);
 	}
 
-	/** The track's publisher properties, once the subscription is established. */
-	info(): Promise<track.Info> {
-		return this.#inner.info();
-	}
-
-	/** Resolve with the track's exclusive end once it is known, as `Track.Ordered.finished` does. */
-	finished(): Promise<track.Position> {
-		return this.#inner.finished();
-	}
-
 	/** The next group in key order, or a gap this reader gave up on, as `Track.Ordered.nextItem` does. */
 	async nextItem(): Promise<Item | undefined> {
 		const item = await this.#inner.nextItem();
 		if (item?.kind !== "group") return item;
 		return { kind: "group", group: makeGroup(item.group) };
-	}
-
-	/** Replace this subscription's options; see `Track.Ordered.update`. */
-	update(options: track.Subscription): void {
-		this.#inner.update(options);
 	}
 
 	/** Close the subscription (optionally with an error). Idempotent. */
