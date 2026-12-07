@@ -36,5 +36,4 @@ Public API: none. Wire: restores serving published `moq-lite-05/06` `FETCH` (`0x
 ## Related
 
 - [Spike client-side moq-lite-05/06 FETCH](/quest/m3/lite06-fetch-client-spike.md) - evaluates whether sending FETCH to lite-05/06 publishers earns its code cost
-- [Fix lite-05/06 name_history marking queued and narrowed-budget history Final (Rust and JS)](/quest/m3/lite06-name-history-fixes.md) - separate lite-05/06 SUBSCRIBE history bug
 - [A relay answers a range FETCH by its upstream source](/quest/m3/ietf-range-fetch.md) - multi-group range FETCH still treats lite-05/06 upstreams as cache-only

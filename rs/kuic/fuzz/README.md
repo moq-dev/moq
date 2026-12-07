@@ -1,8 +1,9 @@
 # Fuzzing kuic
 
 Coverage-guided fuzzing of the QUIC state machine: the packet header and transport
-parameter parsers, the frame decoder, stream bookkeeping, and a connected client and
-server driven by an arbitrary op sequence. These are the bytes and events a relay
+parameter parsers, the frame decoder, stream bookkeeping, a connected client and
+server driven by an arbitrary op sequence, an endpoint and its tokens taking raw
+datagrams, and the QMux codecs and connection. These are the bytes and events a relay
 takes from an untrusted peer.
 
 ```bash
@@ -10,7 +11,8 @@ cargo install --locked cargo-fuzz
 just rs fuzz connection
 ```
 
-The targets are `packet`, `params`, `streamid`, `streams`, `frame`, and `connection`.
+The targets are `packet`, `params`, `streamid`, `streams`, `frame`, `connection`,
+`endpoint`, and `mux_wire`.
 Extra arguments pass through to libFuzzer, so `just rs fuzz connection -- -max_total_time=300`
 bounds a run.
 
@@ -44,9 +46,14 @@ symbol stripping. Prefix direct calls with
 "does not panic":
 
 - A decoded packet header and its coalesced remainder account for every input byte.
+
 - Transport parameters that decode re-encode to bytes that decode to the same values.
+
 - A stream ID keeps the initiator, direction, and index it was built from.
-- ACK ranges walk downward without overlapping.
+
+- ACK ranges walk downward without overlapping, and `ACK_RECEIVE_TIMESTAMPS` timestamps
+  name acknowledged packets in arrival order, newest first.
+
 - `connection` handshakes a client and server, then applies opens, accepts,
   writes, finishes, resets (plain and at an offset), acknowledgment queries, stops, reads that hold or
   release credit, leases that wait for a unit, eviction ranks, runtime limit and window changes, datagrams, key updates, and time
@@ -58,12 +65,34 @@ symbol stripping. Prefix direct calls with
   and every leased stream holding credit is ranked for eviction. The network drains at the
   end, so whatever is still in flight is checked too.
 
+  An input starting with `kuic-extensions` also negotiates `ACK_FREQUENCY` and receive
+  timestamps, may drop or reorder the handshake's first flight, and interleaves the
+  ops above with send groups (open, close, reprioritize, join, grouped datagrams),
+  leases that wait, set a window, or restore, send and receive rate limits, probe
+  targets, quiesce and its abandonment, ECN codepoints on arriving datagrams, and client
+  rebinding to a new port. Its corpus is kept apart so the committed regressions
+  replay as before.
+
   Both sides run `fuzz::Plaintext`, crypto with no TLS and no packet protection, so a
   run skips the TLS handshake and a corrupted or injected packet decrypts and reaches
   the frame layer. Since such a packet can carry valid STREAM and DATAGRAM frames, the
   content checks skip the streams and datagrams it carried; the read order check and
   "does not panic" still cover them. `Plaintext` is only reachable through the `fuzz`
   feature, which the benches also enable, so it never ships in a normal build.
+
+- `endpoint` hands a server endpoint a datagram from an unknown client, accepting the
+  attempt it starts in the two phases a driver uses (a repeat Initial buffers until
+  the accept finishes), or hands a dialing client a datagram from its server, or
+  decodes an address validation or Retry token, raw or sealed under the harness's key
+  so the payload parser is reached. A token that decodes re-encodes to its input. Both
+  endpoints run on fixed keys, the client on zero-length connection IDs and the server
+  on unauthenticated ones, so the seeds (a Retry, the Initial answering it, and the
+  server's first flight) replay into the same paths: the client's connection, the
+  token checks, and the stateless reset.
+
+- `mux_wire` decodes a QMux transport parameter block, which re-encodes stably, or
+  hands a fresh QMux connection a peer's records at any draft, decoding each frame and
+  running the connection's writes, timers, stream reads, and datagram reads after each.
 
 A parse that fails is not a finding, and neither is a connection the ops close.
 

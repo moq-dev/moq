@@ -353,6 +353,22 @@ impl ExportSource {
 		Ok(Some(export))
 	}
 
+	/// Subscribe to a text rendition. Text has no codec-shape transform or description.
+	///
+	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
+	pub(crate) fn for_text(
+		source: &crate::Source,
+		name: &str,
+		config: &hang::catalog::TextConfig,
+		delay: crate::container::Delay,
+	) -> Result<Option<Self>, crate::Error> {
+		let media = HangWire::new(&config.container, crate::container::Kind::Data)?;
+		let Some(target) = Target::of(source, name, config) else {
+			return Ok(None);
+		};
+		Ok(Some(Self::new(source, name, target, media, delay)))
+	}
+
 	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
 	/// No codec-shape transform and no description: the frames are Legacy-framed
 	/// verbatim bytes the muxer writes back out as PES or private sections.

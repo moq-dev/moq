@@ -4293,6 +4293,7 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "objc2 0.6.5",
+ "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-core-audio-types",
  "objc2-core-media",
@@ -4310,6 +4311,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-test",
  "windows",
  "windows-core",
  "workspace-hack",
@@ -4981,6 +4983,8 @@ dependencies = [
  "moq-net",
  "moq-tokio",
  "moq-video",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5065,10 +5069,9 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
+ "naga",
  "ndk",
  "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-application-services",
  "objc2-av-foundation",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -5520,29 +5523,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-app-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
-dependencies = [
- "bitflags 2.13.2",
- "objc2 0.6.5",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "objc2-application-services"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "objc2-audio-toolbox"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5826,7 +5806,7 @@ checksum = "a1a1ae721c5e35be65f01a03b6d2ac13a54cb4fa70d8a5da293d7b0020261398"
 dependencies = [
  "block2 0.5.1",
  "objc2 0.5.2",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
 ]
 
@@ -10374,7 +10354,7 @@ dependencies = [
  "memmap2",
  "ndk",
  "objc2 0.5.2",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
  "objc2-ui-kit",
  "orbclient",
@@ -10454,6 +10434,7 @@ name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -10508,6 +10489,8 @@ dependencies = [
  "md-5 0.11.0",
  "memchr",
  "mio",
+ "naga",
+ "naga-types",
  "nom 7.1.3",
  "nom 8.0.0",
  "num-bigint",
@@ -10516,6 +10499,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "objc2 0.6.5",
+ "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-core-audio",
  "objc2-core-audio-types",

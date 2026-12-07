@@ -110,14 +110,14 @@ to [interop green](/quest/m3/interop-green/README.md), the rest to the open
 suites gate no release). Work that can only run after a release, such as archiving a mirror
 once a package publishes, joins m3, so it never holds the release it waits on
 (a quest parked in m0 still holds every release). The `release` branch's merge queue (to be renamed
-`stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
-into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
+`stable` under kixel-ai/quest's main/stable contract) and every publisher are
+to refuse a release while `main`'s `quest/0-urgent/` holds any quest, through moq's
+own `0-urgent` gate in the [release checks](/quest/m3/ci/release-checks.md), since
+kixel-ai/quest dropped its `quest check --release` on 2026-12-04. Kixel Quest's
 `quest land` is to file a red release check, a red Nightly batch suite
-the release checks also run, or a red kuic landing count, in m0 (a signal-only suite files in m3, below), as
-kixel-ai/quest's
-[m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
-and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
-quests plan (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
+the release checks also run, or a red kuic landing count, in m0 (a signal-only suite files in m3, below), as kixel-ai/quest's
+[red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
+quest plans (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
 replacing the `kixel.quest release` check moq had planned, which let backports
 pass).
 

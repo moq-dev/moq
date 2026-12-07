@@ -6,6 +6,7 @@ import * as Json from "@moq/json";
 import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { identity } from "./publication.ts";
 
 test("catalog producer seeds subscribers and fans out edits", async () => {
 	const catalog = new CatalogProducer();
@@ -566,4 +567,10 @@ test("catalog lets a renamed track start its estimates over", () => {
 			};
 		}),
 	).toThrow("jitter cannot decrease");
+});
+
+test("a caption channel is part of a text track's identity", () => {
+	const cc1 = { format: "cea608", container: { kind: "legacy" }, channel: "CC1", label: "CC1" };
+	expect(identity("text", { ...cc1, label: "English" })).toEqual(identity("text", cc1));
+	expect(identity("text", { ...cc1, channel: "CC3" })).not.toEqual(identity("text", cc1));
 });
