@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `playback::Engine` no longer rebuilds its output after a burst of errors cpal can't classify while the stream keeps playing; it rebuilds only a stream that completes no callback for 500 ms after one. ALSA over PulseAudio reports thousands of transient `EIO`s at onset and after an underrun, which restarted the output, sometimes repeatedly, and delayed the first audio or a switch.
+- A playback sink that joins its clock by skipping through its startup silence no longer snaps again on the next device callback, which clicked about 10 ms after onset or a switch.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.

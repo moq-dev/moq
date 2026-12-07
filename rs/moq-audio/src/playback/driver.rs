@@ -1041,7 +1041,10 @@ impl Driver {
 		match self.wake.take() {
 			Some(Wake::Reopen(_)) => true,
 			Some(Wake::Check { played, .. }) => {
-				let now = self.failures.as_ref().map_or(played, |f| f.played.load(Ordering::Relaxed));
+				let now = self
+					.failures
+					.as_ref()
+					.map_or(played, |f| f.played.load(Ordering::Relaxed));
 				if now > played {
 					tracing::debug!("audio output played through its errors");
 					return false;
@@ -1517,7 +1520,10 @@ mod tests {
 			for _ in 0..4_000 {
 				failures.record(cpal::ErrorKind::BackendError);
 			}
-			assert!(!driver.should_restart(), "round {round}: an error count rebuilt the stream");
+			assert!(
+				!driver.should_restart(),
+				"round {round}: an error count rebuilt the stream"
+			);
 			assert!(
 				matches!(driver.wake, Some(Wake::Check { .. })),
 				"round {round}: nothing will check the stream recovered"
@@ -1552,7 +1558,10 @@ mod tests {
 			assert!(!driver.should_restart());
 			assert!(matches!(driver.wake, Some(Wake::Check { at: later, .. }) if later == at));
 
-			assert!(driver.due(), "a stream that stopped playing ({played} callbacks) was kept");
+			assert!(
+				driver.due(),
+				"a stream that stopped playing ({played} callbacks) was kept"
+			);
 		}
 	}
 
