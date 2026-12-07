@@ -139,7 +139,7 @@ pub struct MoqQuicConfig {
 	/// Path MTU discovery: probes for the largest packet size the path allows.
 	#[uniffi(default = None)]
 	pub mtu_discovery: Option<bool>,
-	/// The congestion control algorithm, BBR v3 when null.
+	/// The congestion control algorithm, KBR when null.
 	#[uniffi(default = None)]
 	pub congestion_control: Option<Arc<MoqCongestionControl>>,
 	/// Directory, which must exist, to write qlog traces into.
@@ -161,8 +161,14 @@ pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
 
 #[uniffi::export]
 impl MoqCongestionControl {
-	/// BBR v3, the default: keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited,
+	/// aged bandwidth estimate, and RTT-based lossless step-down).
+	#[uniffi::constructor]
+	pub fn kbr() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Kbr))
+	}
+
+	/// BBR v3: tracks delivery rate and RTT without MoQ's live-media extensions.
 	#[uniffi::constructor]
 	pub fn bbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))

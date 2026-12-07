@@ -9,7 +9,7 @@ import (
 // ffi.MoqPosition, constructible and comparable across the boundary.
 type (
 	// CongestionControl is the congestion control algorithm for a QUIC connection. Build one with
-	// BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
+	// KBRCongestionControl, BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
 	// joins as a new builder named after it.
 	CongestionControl = ffi.MoqCongestionControl
 	// ErrorScope is whether a protocol code is from the session or stream registry.
@@ -80,7 +80,12 @@ func DeflateCompression() *Compression {
 	return ffi.MoqCompressionDeflate()
 }
 
-// BBRCongestionControl is BBR v3, the default: it keeps queues short and the send rate steady.
+// KBRCongestionControl is KBR, the default: BBR v3 tuned for live media.
+func KBRCongestionControl() *CongestionControl {
+	return ffi.MoqCongestionControlKbr()
+}
+
+// BBRCongestionControl is vanilla BBR v3 without MoQ's live-media extensions.
 func BBRCongestionControl() *CongestionControl {
 	return ffi.MoqCongestionControlBbr()
 }

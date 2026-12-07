@@ -54,7 +54,7 @@ impl Default for Config {
 			idle_timeout: Some(std::time::Duration::from_secs(10)),
 			handshake_timeout: kuic::transport::Config::default().handshake_timeout,
 			limits: Limits::default(),
-			congestion: std::sync::Arc::new(kongest::bbr3::Config::default()),
+			congestion: std::sync::Arc::new(kongest::bbr3::Config::kbr()),
 			mtu_discovery: false,
 			qlog: None,
 		}

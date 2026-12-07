@@ -247,9 +247,9 @@ const std::vector<Field> &Fields()
 
 		// QUIC transport.
 		f.push_back(Choose(QUIC_CONGESTION_CONTROL, "Congestion control",
-				   {{"Automatic", AUTO}, {"BBR", "bbr"}, {"CUBIC", "cubic"}}, false,
-				   "BBR, the default, keeps queues short and the send rate steady enough for an "
-				   "encoder to track. CUBIC chases throughput instead."));
+				   {{"Automatic", AUTO}, {"KBR", "kbr"}, {"BBR", "bbr"}, {"CUBIC", "cubic"}}, false,
+				   "KBR, the default, is BBR v3 tuned for live media. BBR is vanilla BBR v3. "
+				   "CUBIC chases throughput instead."));
 		f.push_back(Number(QUIC_MAX_STREAMS, "Max concurrent streams",
 				   static_cast<long long>(d.quic.max_streams.value_or(0)), 1, 65536, 1,
 				   "MoQ opens a stream per group, so a busy publisher wants this high."));
@@ -402,13 +402,15 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 	// library default. A scene saved with a released family name (`delay`, `loss`) is
 	// refused rather than mapped, and the message tells the user how to fix it.
 	if (const char *algorithm = OptionalString(settings, QUIC_CONGESTION_CONTROL)) {
-		if (strcmp(algorithm, "bbr") == 0)
+		if (strcmp(algorithm, "kbr") == 0)
+			config.quic.congestion_control = moq::CongestionControl::kbr();
+		else if (strcmp(algorithm, "bbr") == 0)
 			config.quic.congestion_control = moq::CongestionControl::bbr();
 		else if (strcmp(algorithm, "cubic") == 0)
 			config.quic.congestion_control = moq::CongestionControl::cubic();
 		else
 			Refuse(error, std::string("congestion control '") + algorithm +
-					      "' is not supported: pick BBR or CUBIC for Congestion control in "
+					      "' is not supported: pick KBR, BBR, or CUBIC for Congestion control in "
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);

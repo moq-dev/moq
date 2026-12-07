@@ -97,10 +97,11 @@ pub(crate) struct Forward {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
-	/// BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting
-	/// for loss, which keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited,
+	/// aged bandwidth estimate, and RTT-based lossless capacity-drop step-down).
 	#[default]
+	Kbr,
+	/// BBR v3: draft-ietf-ccwg-bbr-07 / Linux BBRv3 without MoQ's live-media extensions.
 	Bbr,
 	/// CUBIC: grows until it drops packets, so the send rate sawtooths.
 	/// Throughput-oriented, and the default on most stacks.
@@ -124,11 +125,16 @@ pub enum CongestionControl {
 
 impl CongestionControl {
 	/// The algorithm names a text form accepts, with each one's CLI help.
-	const NAMED: [(&'static str, Self, &'static str); 3] = [
+	const NAMED: [(&'static str, Self, &'static str); 4] = [
+		(
+			"kbr",
+			Self::Kbr,
+			"KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited, aged bandwidth estimate, and RTT-based lossless step-down).",
+		),
 		(
 			"bbr",
 			Self::Bbr,
-			"BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
+			"BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, without MoQ's live-media extensions.",
 		),
 		(
 			"cubic",
@@ -146,7 +152,7 @@ impl CongestionControl {
 /// Written by hand because [`CongestionControl::Custom`] has no text form, which the derive
 /// can't express: only the named algorithms are words.
 impl usage_rs::argv::spec::ValueEnum for CongestionControl {
-	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0];
+	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0, Self::NAMED[3].0];
 	const DETAILS: &'static [usage_rs::argv::spec::ChoiceMeta<'static>] = &[
 		usage_rs::argv::spec::ChoiceMeta {
 			value: Self::NAMED[0].0,
@@ -166,6 +172,12 @@ impl usage_rs::argv::spec::ValueEnum for CongestionControl {
 			hide: false,
 			aliases: &[],
 		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[3].0,
+			help: Some(Self::NAMED[3].2),
+			hide: false,
+			aliases: &[],
+		},
 	];
 	const IGNORE_CASE: bool = true;
 
@@ -176,19 +188,20 @@ impl usage_rs::argv::spec::ValueEnum for CongestionControl {
 	}
 }
 
-/// Parses the same spellings the CLI and TOML accept (`bbr`, `cubic`, `unlimited`), case-insensitively.
+/// Parses the same spellings the CLI and TOML accept (`kbr`, `bbr`, `cubic`, `unlimited`), case-insensitively.
 impl std::str::FromStr for CongestionControl {
 	type Err = String;
 
 	fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
 		<Self as usage_rs::argv::spec::ValueEnum>::from_choice(s)
-			.ok_or_else(|| format!("unknown congestion control: {s} (expected bbr, cubic, or unlimited)"))
+			.ok_or_else(|| format!("unknown congestion control: {s} (expected kbr, bbr, cubic, or unlimited)"))
 	}
 }
 
 impl std::fmt::Debug for CongestionControl {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
+			Self::Kbr => f.write_str("Kbr"),
 			Self::Bbr => f.write_str("Bbr"),
 			Self::Cubic => f.write_str("Cubic"),
 			Self::Unlimited => f.write_str("Unlimited"),
@@ -226,6 +239,7 @@ impl std::hash::Hash for CongestionControl {
 impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
+			CongestionControl::Kbr => std::sync::Arc::new(kongest::bbr3::Config::kbr()),
 			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
 			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
 			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
@@ -816,7 +830,7 @@ pub struct Resolved {
 	pub ping_interval: Option<Duration>,
 	/// Whether to run path MTU discovery.
 	pub mtu_discovery: bool,
-	/// Congestion control algorithm, defaulting to [`CongestionControl::Bbr`].
+	/// Congestion control algorithm, defaulting to [`CongestionControl::Kbr`].
 	pub congestion_control: CongestionControl,
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
@@ -951,10 +965,11 @@ mod tests {
 	}
 
 	/// Each algorithm is spelled the same on the CLI, in TOML, and through `FromStr`,
-	/// and unset resolves to BBR.
+	/// and unset resolves to KBR.
 	#[test]
 	fn congestion_control_parses_by_algorithm_name() {
 		for (word, algorithm) in [
+			("kbr", CongestionControl::Kbr),
 			("bbr", CongestionControl::Bbr),
 			("cubic", CongestionControl::Cubic),
 			("unlimited", CongestionControl::Unlimited),
@@ -965,7 +980,7 @@ mod tests {
 			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			assert_eq!(word.to_uppercase().parse(), Ok(algorithm));
 		}
-		assert_eq!(Resolved::default().congestion_control, CongestionControl::Bbr);
+		assert_eq!(Resolved::default().congestion_control, CongestionControl::Kbr);
 	}
 
 	/// The released family names are refused rather than aliased, with an error that
@@ -974,17 +989,17 @@ mod tests {
 	fn congestion_control_family_names_are_refused() {
 		for family in ["loss", "delay", "none"] {
 			let err = try_parse(&["--quic-congestion-control", family]).expect_err(family);
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 			let err = toml::from_str::<Config>(&format!("congestion_control = \"{family}\""))
 				.expect_err(family)
 				.to_string();
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 			let err = family.parse::<CongestionControl>().expect_err(family);
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 		}
@@ -997,7 +1012,7 @@ mod tests {
 	fn custom_congestion_control_has_no_text_form() {
 		use usage_rs::argv::spec::ValueEnum;
 
-		assert_eq!(CongestionControl::CHOICES, ["bbr", "cubic", "unlimited"]);
+		assert_eq!(CongestionControl::CHOICES, ["kbr", "bbr", "cubic", "unlimited"]);
 		let named: Vec<_> = CongestionControl::NAMED.iter().map(|(name, ..)| *name).collect();
 		assert_eq!(named, CongestionControl::CHOICES);
 		let details: Vec<_> = CongestionControl::DETAILS.iter().map(|detail| detail.value).collect();

@@ -1717,7 +1717,7 @@ pub struct moq_client_config {
 	/// Whether `quic_mtu_discovery` is present.
 	pub has_quic_mtu_discovery: bool,
 
-	/// Congestion control algorithm name (`bbr`, `cubic`, or `unlimited`), or NULL for the default, BBR v3.
+	/// Congestion control algorithm name (`kbr`, `bbr`, `cubic`, or `unlimited`), or NULL for the default, KBR.
 	pub quic_congestion_control: *const c_char,
 	/// The length in bytes of `quic_congestion_control`.
 	pub quic_congestion_control_len: usize,

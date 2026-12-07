@@ -8993,6 +8993,15 @@ fn config_rejects_unknown_congestion_control() {
 	config.quic_congestion_control_len = delay.len();
 	assert_eq!(dial(Some(&config)), Error::InvalidConfig(String::new()).code());
 
+	let kbr = "kbr";
+	let mut config = client_config();
+	config.quic_congestion_control = kbr.as_ptr() as *const c_char;
+	config.quic_congestion_control_len = kbr.len();
+	assert_eq!(
+		parsed(&config).quic.congestion_control,
+		Some(moq_tokio::quic::CongestionControl::Kbr)
+	);
+
 	let cubic = "cubic";
 	let mut config = client_config();
 	config.quic_congestion_control = cubic.as_ptr() as *const c_char;
