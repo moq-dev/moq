@@ -778,7 +778,7 @@ size up to a whole `AUTH_OK`) and `moq-mux`'s
 `containers` (CMAF and Annex-B import/export). Container cases vary frame count
 and payload size; CMAF also varies track count, with rates in frames.
 Fixture generation, publisher setup and destruction stay outside timing.
-The `rust-shared` nightly group times both targets.
+Nightly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
 
 ## Auth verification
 

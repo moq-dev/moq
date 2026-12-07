@@ -46,9 +46,8 @@ Recommended, for the implementer to confirm:
 - **Bounds from the rule, in one place.** No row more than 1% over with
   every opt-in, off-by-default extension unnegotiated; the control rows unmoved
   unless the PR touched their code; cycles and refills per instruction
-  inside the A/A, and time per iteration (Criterion's thread-CPU estimate
-  from normal runs, never a fixed-duration run's `task-clock`, and the
-  paired relay rounds) too.
+  inside the A/A, and time per call (`swole bench`'s paired change, never a
+  fixed-duration run's `task-clock`, and the paired relay rounds) too.
   A miss prints the functions that moved (a Callgrind diff of the
   symbol builds, `cargo bloat`).
 - **Rows a PR adds, and rows only the head can run,** follow the rule in

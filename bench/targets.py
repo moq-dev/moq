@@ -43,7 +43,9 @@ class Tree:
 
     def manifests(self) -> list[str]:
         if self.rev is None:
-            files = [str(p.relative_to(ROOT)) for p in ROOT.glob("rs/**/Cargo.toml")]
+            # The files on disk Git tracks or doesn't ignore, so ignored fuzz corpora aren't walked.
+            listed = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "rs").splitlines()
+            files = [f for f in listed if (ROOT / f).exists()]
         else:
             files = git("ls-tree", "-r", "--name-only", self.rev, "--", "rs").splitlines()
         return [f for f in files if f.endswith("/Cargo.toml")]
