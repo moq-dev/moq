@@ -2,67 +2,83 @@
 
 ## Goal
 
-Conversational AI agents (voice, text, and multimodal) and their clients
-speak native MoQ to each other in Rust (`moq-agent`) and TypeScript
-(`@moq/agent`), layered directly on `hang` broadcasts and `catalog.json`.
-Agents take advantage of MoQ's native fanout (one agent broadcast consumed by
-any number of subscribers), multi-input sessions (one agent consuming
-multiple participant broadcasts under an `Origin` prefix), dedicated
-per-session spawning over `Origin` announce prefixes, faster-than-real-time
-audio with instant barge-in track rotation, structured transcripts, tool
-calls, and an optional standardized latency timeline window.
+Conversational AI agents (voice, text, and multimodal) and their clients speak
+native MoQ to each other in Rust (`rs/moq-agent`) and TypeScript
+(`js/agent`, `@moq/agent`), layered directly on Hang broadcasts while embracing
+native MoQ tracks and groups. Agents are 1-to-N fanout publishers (never
+unicast per-individual responders) supporting multi-participant `Origin` prefix
+rooms, dedicated per-session worker spawning, faster-than-real-time audio with
+Hang rendition `start`/`end` barge-in, structured transcripts, streaming turns,
+and user text prompts.
 
 Non-goals: vendor-specific WebSocket bridges (such as a Deepgram Voice Agent
 bridge that must run on an edge close to the provider), fleet hosting,
-admission/billing, and protected media.
+admission/billing, protected media, per-individual unicast agent replies,
+client-side tool calls in v1 (deferred until core voice, turns, transcripts,
+and prompts ship), and hardcoded pipeline latency telemetry (`Measurement` /
+`voice.json` milestones) in the v1 wire format.
 
-This README's own work is the end-user docs, once the children land:
-`doc/lib/rs/moq-agent.md`, `doc/lib/js/agent.md`, their index rows, and
-updating [MoQ for AI](/doc/concept/use-case/ai.md) to show `moq-agent` and
-`@moq/agent` in practice.
+This README's own work, once the Rust and TypeScript implementations interop,
+is generating `drafts/draft-lcurley-moq-agent.md` from the working
+implementation (matching `draft-lcurley-moq-mpegts.md`) and writing the
+end-user docs: `doc/lib/rs/moq-agent.md`, `doc/lib/js/agent.md`, their index
+rows, and updating [MoQ for AI](/doc/concept/use-case/ai.md) to show
+`moq-agent` and `@moq/agent` in practice.
 
 ## Plan
 
-Decided 2026-11-27 (maintainer, `/quest-plan`):
+Decided 2026-12-07 (maintainer, redesign after closing
+[moq-dev/moq#10827](https://github.com/moq-dev/moq/pull/10827),
+[moq-dev/moq#10941](https://github.com/moq-dev/moq/issues/10941), and
+[moq-dev/moq#11031](https://github.com/moq-dev/moq/issues/11031)):
 
-- ✅ Plan a generic MoQ-to-MoQ `moq-agent` wire spec, Rust crate
-  (`moq-agent`), and TypeScript package (`@moq/agent`) in `moq-dev/moq`,
-  while keeping vendor-specific WebSocket edge bridges (such as Deepgram
-  Voice Agent) out of this repository (rejected: shipping a Deepgram-only
-  Voice Agent bridge crate in `moq-dev/moq`; shipping an optional Deepgram
-  backend in `moq-dev/moq`; dropping agent work from `moq-dev/moq`). Why: a
-  WebSocket bridge has to run on a CDN edge close to the provider rather than
-  over the public internet, whereas an open MoQ-to-MoQ agent protocol lets
-  browsers, native apps, edge workers, and providers speak native MoQ
-  directly.
-- ✅ Build directly on `hang` broadcasts and `catalog.json`, adding a new
-  catalog extension section for non-media agent metadata/tracks (turn state,
-  text/tool streams, capabilities) and choosing a clear broadcast path
-  extension (such as `.agent`, brainstormed in
-  [spec.md](/quest/m3/agent/spec.md)), while putting anything media-specific
-  into the `hang` spec itself so generic `@moq/watch` players support it
-  (rejected: a standalone non-hang broadcast format or uncataloged fixed
-  track names like `transcript.json.z`).
-- ✅ Support multimodal `hang` broadcasts: audio, optional video, structured
-  transcripts, text prompts and replies, tool calls/results, and turn events
-  (rejected: voice + transcripts + barge-in only).
-- ✅ Rotate the agent's audio track on barge-in (dropping the retired audio
-  producer from the catalog when unplayed audio is in flight, rewinding PTS
-  as specified in [spec.md](/quest/m3/agent/spec.md), and opening a successor
-  `<track>-<n>`, while re-anchoring across idle turn gaps), matching the
-  proven Pipecat MoQ transport design (rejected: reusing one persistent audio
-  track with one group per turn). Why: faster-than-real-time TTS writes
-  future-dated timestamps seconds ahead, so reusing a monotonic track breaks
-  timestamps and STT interruption alignment.
-- ✅ Take advantage of MoQ fanout and multi-participant `Origin` prefixes:
-  one agent broadcast can be watched by many subscribers, one agent can
-  consume multiple input broadcasts under a shared prefix (room mode), and
-  pure MoQ `Origin` prefix/announce conventions support spawning a dedicated
-  agent session per announced request or lazy subscription (rejected: 1:1
-  paired broadcasts only; building a job-queue broker/claim protocol inside
-  `moq-agent`).
-- ✅ Include an optional standardized latency timeline window (a `moq-json`
-  window modeled on `voice.json`: frame arrivals, VAD/turn transitions,
-  LLM/TTS milestones, word spans, and track retirements) so demos and
-  benchmarks share one observability format (rejected: leaving diagnostic
-  timelines entirely to callers).
+- ✅ Keep `rs/moq-agent` and `js/agent` (`@moq/agent`) inside `moq-dev/moq`,
+  and keep `rs/hang` and `js/hang` free of agent types: agent catalog extension
+  and track schemas live in `moq-agent` / `@moq/agent` via `hang::Catalog<E>`
+  and `z.extend(Catalog.RootSchema, ...)`, matching how `mpegts` lives in
+  `moq-mux` (rejected: exporting `hang::agent` / `@moq/hang` `Agent`; creating
+  a separate `moq-dev/agent` repository; moving to `kixel-ai/kixel.ai`).
+- ✅ Code-first, MoQ-native multi-track wire redesign: delete the spec-first
+  `spec.md` bottleneck and generate `draft-lcurley-moq-agent.md` from the
+  working Rust + JS implementation here once interop passes (rejected: freezing
+  an unimplemented IETF draft ahead of code).
+- ✅ Embrace native MoQ tracks and groups instead of multiplexing everything
+  into one double-checkpointed `moq-json` window:
+  - Broadcast `Identity` replaces manual `epoch` strings.
+  - `state` (`moq-json` `snapshot`, high priority) carries live turn state and
+    participant interrupt signals with zero application checkpoints.
+  - `turns` (unscaled track, 1 Group per turn keyed by `turn_id`) streams
+    reply text; `GROUP_END` + `FIN` marks completion, Group abort marks
+    interruption, and relays cache from frame 0 (no `textFinal` duplication).
+  - `prompts` (unscaled track, 1 Group per prompt keyed by `seq`) delivers user
+    text prompts; reconnect recovery uses native MoQ `SUBSCRIBE` ranges against
+    retained groups (no `acks`, `receipts`, `pending[]`, or `"to"` fields).
+  (Rejected: single `events` `moq-json` window with nested checkpoints, `epoch`,
+  `seq`, `receipts`, and `"to"` addressing.)
+- ✅ Agents are 1-to-N fanout publishers and never reply to individuals; drop
+  client-side tool calls and hardcoded pipeline `Measurement` latency telemetry
+  from v1 (rejected: per-recipient `"to"` addressing; per-peer tool-call
+  broadcasts/tracks in v1; baking 12 cascaded `VAD/LLM/TTS` telemetry
+  milestones into v1).
+- ✅ Replace unfinished-track-end barge-in cutting with declarative Hang
+  rendition `start`/`end`/`timescale` windows in
+  [Hang rendition start/end windows](/quest/0.23.0-wire/hang-rendition-window.md):
+  on barge-in, set `end` on the outgoing rendition, stop writing it, open
+  `<name>-<n>` with `start` when the next turn's audio is ready, and prune
+  ended renditions from the catalog once they age out (rejected: cutting on
+  unfinished track end `Err`; removing renditions immediately on barge-in).
+
+Decided 2026-11-27 (maintainer, `/quest-plan`, retained where not superseded
+above):
+
+- ✅ Plan a generic MoQ-to-MoQ `moq-agent` Rust crate (`rs/moq-agent`) and
+  TypeScript package (`js/agent`) in `moq-dev/moq`, keeping vendor-specific
+  WebSocket edge bridges (such as Deepgram Voice Agent) out of this repository
+  (rejected: bundling a Deepgram bridge in `moq-dev/moq`).
+- ✅ Layer directly on Hang broadcasts and `catalog.json` (standard audio,
+  optional video, and `transcript` text renditions) so generic Hang players can
+  play the media without understanding the agent extension (rejected: a
+  standalone non-Hang broadcast format or uncataloged fixed track names).
+- ✅ Support MoQ fanout, multi-participant `Origin` prefix rooms, and dedicated
+  per-request worker spawning over `Origin` announce/subscribe prefixes
+  (rejected: 1:1 pairs only; built-in job-queue broker protocol).
