@@ -68,17 +68,6 @@ An av1C without a sequence header in its `configOBUs` no longer publishes a rend
 
 `container::Producer::{set, set_bitrate, modify, timestamp}` exist only for a published rendition type. A custom `RenditionConfig<E>` needs `impl catalog::Published for X {}`.
 
-### One error for fragmented and regular MP4
-
-`container::fmp4::Error` moved to `container::isobmff::Error`, since regular MP4 files report it too, and the crate error's `Error::Cmaf` is now `Error::Isobmff`. The variants are the same.
-
-```rust
-// Before
-Err(moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::NoMoov)) => {}
-// After
-Err(moq_mux::Error::Isobmff(moq_mux::container::isobmff::Error::NoMoov)) => {}
-```
-
 ### Selection never holds a disabled rendition ([#7942](https://github.com/moq-dev/moq/pull/7942))
 
 `select::Broadcast::retain` and `catalog::Select` never select a rendition the catalog marks `enabled: false`, and drop one already selected on the snapshot that disables it. No API change.
