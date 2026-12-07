@@ -503,7 +503,8 @@ impl Producer {
 	/// partial input frame. Call this when resuming after an idle gap (e.g. a
 	/// released-then-reopened microphone) so the gap appears in the PTS and
 	/// audio stays aligned with a wall-clock video track, rather than the gap
-	/// being compressed out by the running sample count. If the codec had
+	/// being compressed out by the running sample count ([`Clock::Samples`]) or
+	/// left to the [`Clock::Host`] steering to notice a second later. If the codec had
 	/// started, a marker group is published before the next packet so
 	/// subscribers jump the playhead.
 	///
@@ -567,9 +568,12 @@ impl Producer {
 	/// (which re-anchors from the next frame's wall-clock stamp), and writing
 	/// straight across a gap without resetting compresses it out. With
 	/// [`Clock::Host`], every frame's timestamp steers the timeline, which
-	/// re-anchors on a gap itself and drops input stamped behind audio already
-	/// published, so a stall needs no `reanchor`. A timeline only moves forward,
-	/// so an anchor before where the packets already stamped end is raised to there.
+	/// re-anchors itself on a gap it was not told of, but only after a full second
+	/// of input stays over 100 ms off, and drops input stamped behind audio already
+	/// published. Call [`reanchor`](Self::reanchor) before the first buffer after a
+	/// gap you know of, as `publish_capture` does, rather than rely on that.
+	/// A timeline only moves forward, so an anchor before where the packets
+	/// already stamped end is raised to there.
 	///
 	/// [`Frame::activity`] is ignored: the encoder classifies what it actually
 	/// produced, which [`activity`](Self::activity) reports.

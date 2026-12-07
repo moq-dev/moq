@@ -33,7 +33,8 @@ use crate::{Error, Frame, Level};
 pub struct Capture {
 	/// An independent reader from the shared capture producer.
 	pub capture: capture::Consumer,
-	/// The track's stable codec and encode settings.
+	/// The track's stable codec and encode settings. [`publish_capture`] sets its
+	/// [`clock`](Options::clock) to [`Clock::Host`] whatever it holds.
 	pub encode: Options,
 	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
 	/// meanwhile.
