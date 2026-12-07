@@ -491,10 +491,14 @@ stream reset before its acknowledgment, as when a subscriber skips stale groups,
 switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
 payload once it first went out on the wire instead: what a reset discarded after
 it went out still counts, what was still queued in the transport does not, and a
-retransmit counts nothing more. `wire_tx - transmitted_bytes` is then transport
-overhead alone: framing, acknowledgments, control, and retransmits. A transport
-that cannot see when bytes go out counts them as the stream takes them, and
-other payload, such as datagrams and HTTP responses, counts in both at once. A
+retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
+the `transmitted_bytes` delta is then transport overhead alone: framing,
+acknowledgments, control, and retransmits. Take deltas, never the absolute
+difference: a `presence.json` hold starts `wire_tx` from zero, while
+`transmitted_bytes` stays cumulative like `sent_bytes`. A transport that cannot
+see when bytes go out counts them as the stream takes them, and datagrams count
+in both as the transport takes them. Payload no wire counter covers, such as
+HTTP responses, counts only in `sent_bytes`, so it never reads as overhead. A
 relay that predates the field omits it, and a sum over such a relay, as when
 merging several, omits it too rather than report overhead from part of the
 sessions behind its `wire_tx`. Read a missing `transmitted_bytes` as unknown,

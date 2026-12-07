@@ -85,11 +85,13 @@
 //!   first went out on the wire rather than once acknowledged
 //!   ([`SendStream::unsent`](crate::transport::poll::SendStream::unsent)). Payload on a stream reset
 //!   before its acknowledgment still counts, payload still queued in the transport does not, and
-//!   a retransmit counts nothing, so `wire_tx - transmitted_bytes` is transport overhead alone:
-//!   framing, acknowledgments, control, and retransmits. It is `None` on a readout that sums a
-//!   node too old to report it, since overhead from part of the sessions behind `wire_tx` would
-//!   read as overhead; take overhead only from a readout where it is `Some`. Payload no wire
-//!   stream carries, such as datagrams, counts in both at once.
+//!   a retransmit counts nothing, so over a window the `wire_tx` delta minus its delta is
+//!   transport overhead alone: framing, acknowledgments, control, and retransmits. Take deltas,
+//!   since a presence track rebases `wire_*` to its hold but not this. It is `None` on a readout
+//!   that sums a node too old to report it, since overhead from part of the sessions behind
+//!   `wire_tx` would read as overhead; take overhead only from a readout where it is `Some`.
+//!   Datagrams count in both as the transport takes them, and payload of a context no wire
+//!   counter reports, such as an HTTP request, counts only in `sent_bytes`.
 //! * `sessions_started` / `sessions_ended` ([`Presence`]): cumulative count of
 //!   sessions connected/disconnected under a label on this tier.
 //!   Driven by [`Handle::session`] (the [`Session`] context); a
@@ -531,10 +533,11 @@ impl SessionBytes {
 			}
 			let current = arrival.traffic.load();
 			let sample = &mut arrival.sample;
-			if current != sample.seen {
-				sample.seen = current;
+			// Activity follows delivered payload, not first transmissions.
+			if (current.sent, current.received) != (sample.seen.sent, sample.seen.received) {
 				sample.moved = Some(now);
 			}
+			sample.seen = current;
 			if arrival.traffic.connected.load(Ordering::Relaxed) {
 				match sample.moved {
 					Some(moved) if now.saturating_duration_since(moved) < Activity::WINDOW => activity.active += 1,
@@ -675,8 +678,9 @@ pub struct Presence {
 	/// Cumulative payload bytes received by sessions under this label.
 	pub received_bytes: u64,
 	/// Cumulative payload bytes sent by sessions under this label, each once it first went out,
-	/// whether or not it then arrived. `None` when a readout it sums lacks it, as from an older
-	/// node, so `wire_tx` minus it is transport overhead only while it is `Some`.
+	/// whether or not it then arrived, on sessions a wire counter reports. `None` when a readout
+	/// it sums lacks it, as from an older node; while `Some`, the `wire_tx` delta minus its delta
+	/// over a window is transport overhead.
 	// Absent from an older publisher's frame, which a field default keeps apart from zero.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub transmitted_bytes: Option<u64>,
@@ -1797,6 +1801,9 @@ struct SessionTraffic {
 	transmitted: AtomicU64,
 	/// A connected session that has not ended: its [`Activity`] counts. Requests never set it.
 	connected: AtomicBool,
+	/// A wire counter reports this context's `wire_tx`, so `transmitted` pairs with it. Payload
+	/// with no wire behind it, such as an HTTP request's, never counts as transmitted.
+	wired: AtomicBool,
 }
 
 impl SessionTraffic {
@@ -1836,6 +1843,7 @@ impl Session {
 		let Some(shared) = &inner.registry.shared else {
 			return Wire::default();
 		};
+		inner.traffic.wired.store(true, Ordering::Relaxed);
 		let source = Arc::new(WireInner {
 			session: inner.clone(),
 			counters,
@@ -2235,7 +2243,9 @@ impl Meter {
 		if n == 0 || self.delegated || !matches!(self.side, Side::Publisher) {
 			return;
 		}
-		if let Some(traffic) = &self.traffic {
+		if let Some(traffic) = &self.traffic
+			&& traffic.wired.load(Ordering::Relaxed)
+		{
 			traffic.transmitted.fetch_add(n, Ordering::Relaxed);
 		}
 	}
@@ -2340,9 +2350,11 @@ impl Delivery {
 		if through <= self.sent {
 			return;
 		}
+		// Frames wholly transmitted stay queued for their acknowledgment; skip them.
+		let first = self.frames.partition_point(|&(_, end, _)| end <= self.sent);
 		let bytes: u64 = self
 			.frames
-			.iter()
+			.range(first..)
 			.take_while(|&&(start, ..)| start < through)
 			.map(|&(start, end, _)| end.min(through).saturating_sub(start.max(self.sent)))
 			.sum();
@@ -2797,6 +2809,22 @@ mod tests {
 		assert_eq!(sum.transmitted_bytes, Some(5));
 		sum.add(older);
 		assert_eq!(sum.transmitted_bytes, None);
+	}
+
+	/// Payload counts as transmitted only on a context a wire counter reports, so a label that
+	/// also serves requests, which have none, never reads their payload as missing overhead.
+	#[test]
+	fn transmitted_bytes_counts_only_beside_a_wire() {
+		let registry = test_stats();
+		let tier = registry.tier(Tier::default());
+		let request = tier.request(SessionInfo::new(crate::Path::from_static("root")));
+		request.egress(crate::Path::from_static("demo/bbb")).meter().bytes(7);
+		let session = tier.session(SessionInfo::new(crate::Path::from_static("root")));
+		let _wire = session.wire(crate::transport::Wire::new());
+		session.egress(crate::Path::from_static("demo/bbb")).meter().bytes(5);
+		let report = drain(&registry);
+		let row = report.sessions.iter().find(|row| row.label.as_str() == "root").unwrap();
+		assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
 	}
 
 	#[test]

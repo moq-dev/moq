@@ -72,6 +72,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// bills each frame acknowledged before it.
 	fn ask(&mut self) {
 		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
+			billing.mark(stream, self.written);
 			billing.ask(stream, self.written, false);
 		}
 	}
@@ -384,6 +385,10 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 struct Billing<O> {
 	delivery: crate::stats::Delivery,
 	ack: Ack<O>,
+	/// An offset minted at the end of the newest write while payload waited, with the bytes the
+	/// stream had taken then. Asked about instead of the stream's current offset, which a reset
+	/// the session makes (a preemption) shortens to what the reset still delivers.
+	mark: Option<(O, u64)>,
 }
 
 /// What a [`Billing`] learned from the transport about acknowledgments.
@@ -404,6 +409,15 @@ impl<O> Billing<O> {
 		Self {
 			delivery: crate::stats::Delivery::new(meter),
 			ack: Ack::Asking(Default::default()),
+			mark: None,
+		}
+	}
+
+	/// Mint the offset [`Self::transmit`] asks about once `stream` took `written` bytes, while
+	/// payload it took waits to count as transmitted.
+	fn mark<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
+		if self.delivery.untransmitted(written) {
+			self.mark = Some((stream.offset(), written));
 		}
 	}
 
@@ -426,14 +440,16 @@ impl<O> Billing<O> {
 		ask && asked.len() == 1
 	}
 
-	/// Count what `stream` put on the wire of its `written` bytes as transmitted. Checked before
-	/// an acknowledgment can fail, since a reset keeps what went out.
+	/// Count what `stream` put on the wire of the bytes it took through the newest mark as
+	/// transmitted. Checked before an acknowledgment can fail, since a reset keeps what went out.
 	///
 	/// The transport is asked nothing while no payload waits on it, since it may lock to answer.
-	fn transmit<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
-		if self.delivery.untransmitted(written) {
-			let unsent = stream.unsent(&stream.offset());
-			self.delivery.transmit(written.saturating_sub(unsent));
+	fn transmit<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S) {
+		if let Some((offset, marked)) = &self.mark
+			&& self.delivery.untransmitted(*marked)
+		{
+			let unsent = stream.unsent(offset);
+			self.delivery.transmit(marked.saturating_sub(unsent));
 		}
 	}
 
@@ -447,7 +463,7 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
-		self.transmit(stream, written);
+		self.transmit(stream);
 		loop {
 			let Ack::Asking(asked) = &mut self.ack else {
 				return;
@@ -701,6 +717,13 @@ mod tests {
 			state.sent = state.sent.max(through);
 		}
 
+		/// A reset the session makes, which shortens the offset to what it still delivers.
+		fn preempt(&self, delivers: u64) {
+			let mut state = self.0.lock().unwrap();
+			state.reset = true;
+			state.written = delivers;
+		}
+
 		fn waits(&self) -> usize {
 			std::mem::take(&mut self.0.lock().unwrap().waits)
 		}
@@ -798,6 +821,8 @@ mod tests {
 		let session = registry
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("demo")));
+		// Transmitted payload pairs with a wire counter, so the session reports one.
+		drop(session.wire(crate::transport::Wire::new()));
 		let mut meter = session.egress(crate::Path::from_static("demo/live")).meter();
 		let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
 		writer.bill(meter.delegate());
@@ -960,6 +985,21 @@ mod tests {
 		writer.abort(&Error::Stream(StreamError::Cancel));
 		stream.ack(u64::MAX);
 		assert_eq!(counts(), (100, Some(230)));
+	}
+
+	/// A reset the session makes shortens the stream's offset, which must not turn the queued
+	/// rest into transmitted payload.
+	#[test]
+	fn egress_counts_transmitted_payload_through_a_preemption() {
+		let stream = Acking::default();
+		let (mut writer, readout, _session) = session_billing(&stream);
+		write_frame(&mut writer, 100, 100);
+		write_frame(&mut writer, 100, 100);
+		stream.send(1 + 102 + 2 + 30);
+		stream.preempt(0);
+		writer.poll_settle(&kio::Waiter::noop());
+		let presence = readout();
+		assert_eq!((presence.sent_bytes, presence.transmitted_bytes), (0, Some(130)));
 	}
 
 	/// A transport that cannot see transmissions counts the payload the stream took as sent.
