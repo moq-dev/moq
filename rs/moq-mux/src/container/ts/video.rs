@@ -574,12 +574,25 @@ mod tests {
 		let (eos, layered_eos) = ([0x48, 0x01], [0x48, 0x09]);
 		let staging = Arc::default();
 		let mut assembly = Assembly::new(Codec::Hevc);
-		let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &eos, &[0, 0, 1], &layered_eos, &[0, 0, 1], &next].concat();
+		let data = [
+			&[0, 0, 1][..],
+			&base,
+			&[0, 0, 1],
+			&eos,
+			&[0, 0, 1],
+			&layered_eos,
+			&[0, 0, 1],
+			&next,
+		]
+		.concat();
 		assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
 		let mut units = Vec::new();
 		drain(&mut assembly, true, &mut units);
 		assert_eq!(units.len(), 2);
-		assert_eq!(units[0].data.as_ref(), [START_CODE.as_ref(), &base, &START_CODE, &eos].concat());
+		assert_eq!(
+			units[0].data.as_ref(),
+			[START_CODE.as_ref(), &base, &START_CODE, &eos].concat()
+		);
 		assert!(units[0].end_sequence);
 		assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
 	}
