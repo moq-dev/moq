@@ -93,3 +93,22 @@ Retained from earlier settled decisions:
 Milestone: `m3` (does not block `0.22.0`): moq-dev/studio is the named consumer,
 replacing its prototype composition and player with `compose.json` v1
 ([moq-dev/studio#319](https://github.com/moq-dev/studio/issues/319)).
+
+Decided 2026-12-06 (maintainer, `/quest-import` of
+[moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)), newer than
+the replan and carried into it:
+
+- **Orientation:** ✅ key picture placements per orientation
+  (landscape/portrait) matching the picked video rendition's aspect, with
+  picture rendering falling back to the main rendition alone when no placement
+  exists for that orientation while keeping unmuted source audio subscribed and
+  mixed (rejected: keying placements by explicit video rendition name or
+  arbitrary aspect shape). Source sound is independent of canvas orientation,
+  so portrait viewers keep the composed sound from the one shared audio track
+  without duplicating audio tracks or breaking single-canvas compositions. In
+  the `compose.json` model, the main rendition is the composition broadcast's
+  optional fallback `catalog.json` video.
+
+## Closes
+
+- [#10930](https://github.com/moq-dev/moq/issues/10930)

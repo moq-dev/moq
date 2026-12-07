@@ -27,7 +27,7 @@ use crate::{
 	ConnectionId, Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, Side, StreamId, VarInt,
 	coding::BufMutExt,
 	connection::{Retransmits, Streams, StreamsState},
-	frame::{self, Frame},
+	frame::{self, Frame, FrameType},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
 	transport_parameters::{PreferredAddress, TransportParameters},
 };
@@ -243,32 +243,86 @@ pub fn streams(data: &[u8]) -> bool {
 	true
 }
 
-/// A decrypted packet payload: every frame `frame::Iter` yields, until one fails.
+/// A decrypted packet payload: every frame `frame::Iter` yields, until one fails, decoded both
+/// with multipath negotiated and without.
 ///
-/// An ACK's ranges walk downward from its largest acknowledged packet without
-/// overlapping, which is what the decoder's block scan promises the iterator.
+/// An ACK's or PATH_ACK's ranges walk downward from its largest acknowledged packet without
+/// overlapping, which is what the decoder's block scan promises the iterator. Without
+/// multipath, the decoder yields the same frames, field for field, up to the first of RFC
+/// 10069's, which fails there as an unknown type.
 pub fn frame(data: &[u8]) -> bool {
-	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data)) else {
+	let payload = Bytes::copy_from_slice(data);
+	let Ok(mut with) = frame::Iter::new(payload.clone(), true) else {
 		return false;
 	};
+	let mut without = Some(frame::Iter::new(payload, false).expect("the same payload"));
+	// What any type the decoder does not know fails with
+	let unknown = frame::Iter::new(Bytes::from_static(&[0x40, 0x3d]), false)
+		.expect("not empty")
+		.next()
+		.expect("one frame")
+		.expect_err("an unknown type")
+		.reason;
 
 	let mut decoded = false;
-	for frame in iter {
+	while let Some((frame, size)) = with.next_with_size() {
+		let ty = match &frame {
+			Ok(frame) => Some(frame.ty()),
+			Err(err) => err.ty,
+		};
+		if let Some(iter) = &mut without {
+			let (other, other_size) = iter.next_with_size().expect("frames end at the same place");
+			if ty.is_some_and(|ty| MULTIPATH_FRAME_TYPES.contains(&ty)) {
+				let err = other.expect_err("an RFC 10069 frame decoded without multipath");
+				assert_eq!(
+					(err.ty, err.reason),
+					(ty, unknown),
+					"refused other than as an unknown type"
+				);
+				assert!(iter.next().is_none(), "decoding went on past a refused frame");
+				without = None;
+			} else {
+				// `Debug` shows every decoded field, or the error's type and reason
+				assert_eq!(
+					(format!("{other:?}"), other_size),
+					(format!("{frame:?}"), size),
+					"multipath changed how an RFC 9000 frame decodes"
+				);
+			}
+		}
+
 		let Ok(frame) = frame else {
 			return false;
 		};
 		decoded = true;
 
-		if let Frame::Ack(ack) = &frame {
-			let mut floor = ack.largest + 1;
-			for range in ack.iter() {
-				assert!(range.end() < &floor, "ACK ranges overlap or ascend");
-				floor = *range.start();
-			}
+		let ack = match frame {
+			Frame::Ack(ack) => ack,
+			Frame::PathAck(ack) => ack.into(),
+			_ => continue,
+		};
+		let mut floor = ack.largest + 1;
+		for range in ack.iter() {
+			assert!(range.end() < &floor, "ACK ranges overlap or ascend");
+			floor = *range.start();
 		}
 	}
 	decoded
 }
+
+/// RFC 10069's frame types, which decode only with multipath
+const MULTIPATH_FRAME_TYPES: [FrameType; 10] = [
+	FrameType::PATH_ACK,
+	FrameType::PATH_ACK_ECN,
+	FrameType::PATH_ABANDON,
+	FrameType::PATH_STATUS_BACKUP,
+	FrameType::PATH_STATUS_AVAILABLE,
+	FrameType::PATH_NEW_CONNECTION_ID,
+	FrameType::PATH_RETIRE_CONNECTION_ID,
+	FrameType::MAX_PATH_ID,
+	FrameType::PATHS_BLOCKED,
+	FrameType::PATH_CIDS_BLOCKED,
+];
 
 /// Truncate a fuzzer integer into the varint range.
 fn varint(x: u64) -> VarInt {
@@ -350,6 +404,7 @@ fn transport_parameters(side: Side) -> TransportParameters {
 		grease_quic_bit: true,
 		min_ack_delay: Some(2_000u32.into()),
 		reset_stream_at: true,
+		initial_max_path_id: Some(crate::path::Id(4)),
 		..TransportParameters::default()
 	};
 	if side.is_client() {
@@ -367,9 +422,11 @@ fn transport_parameters(side: Side) -> TransportParameters {
 }
 
 /// Every frame type the decoder dispatches: RFC 9000's, RESET_STREAM_AT, IMMEDIATE_ACK,
-/// DATAGRAM, and ACK_FREQUENCY.
+/// DATAGRAM, ACK_FREQUENCY, and RFC 10069's.
 fn frame_types() -> impl Iterator<Item = u64> {
-	(0x00..=0x1f).chain([0x24, 0x30, 0x31, 0xaf])
+	(0x00..=0x1f)
+		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
+		.chain(0x3e75..=0x3e7c)
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,
@@ -425,6 +482,17 @@ mod tests {
 			.filter(|&ty| !FRAME_FILLS.iter().any(|&fill| frame(&frame_seed(ty, fill))))
 			.collect();
 		assert!(missing.is_empty(), "no frame seed decodes for {missing:02x?}");
+	}
+
+	/// Multipath changes how no one- or two-byte frame type decodes but RFC 10069's, which fail
+	/// without it as unknown types; `frame` asserts both.
+	#[test]
+	fn multipath_changes_only_its_frames() {
+		for ty in 0..=0x3fff {
+			for fill in FRAME_FILLS {
+				frame(&frame_seed(ty, fill));
+			}
+		}
 	}
 
 	/// Replay the crash inputs committed under `fuzz/regressions/`, so a bug the fuzzer

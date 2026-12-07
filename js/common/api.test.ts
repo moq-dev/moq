@@ -89,7 +89,7 @@ export const Value: ((text: string) => Value) & {
 	readonly zero: Value;
 };
 
-export type Value = string | (() => string)[];
+export type Value = (() => string)[] | string;
 
 declare const _default: Reader;
 export default _default;
@@ -252,7 +252,7 @@ export interface Counts {
 	[name: string]: number;
 }
 
-export interface List extends Array<string | List> {}
+export interface List extends Array<List | string> {}
 `);
 });
 

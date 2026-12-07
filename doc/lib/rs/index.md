@@ -48,13 +48,13 @@ missing required CPU feature before starting transport cryptography.
 | [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
 | [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
-| [moq-vaapi](https://docs.rs/moq-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime. |
+| [kodecs-vaapi](https://docs.rs/kodecs-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [moq-audio](/lib/rs/moq-audio) | Microphone and speaker, Opus/PCM/AAC codecs, echo cancellation. |
 | [moq-transcode](https://docs.rs/moq-transcode) | Just-in-time rendition ladders, GPU-resident on NVIDIA. |
 | [moq-auth](/lib/rs/moq-auth) | Relay authorization: JWT signing and verification, and the auth server contract. |
 | [moq-json](/lib/rs/moq-json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
 | [moq-e2ee](https://docs.rs/moq-e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read; implements the [e2ee draft](/draft/moq-e2ee). |
-| [moq-loc](https://docs.rs/moq-loc), [moq-msf](https://docs.rs/moq-msf) | The IETF LOC container and MSF catalog. |
+| [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
 | [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
 | [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://github.com/moq-dev/moq/tree/main/rs/moq-rtsp), [moq-webrtc](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
@@ -115,10 +115,12 @@ already queued, then `Client::close` sends the QUIC close. Runnable examples:
 URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
 `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://` (WebSocket), or
 `tcp://`/`tls://`/`unix://` (qmux). Put credentials in
-`connect::Config::tokens` rather than the URL: the first rides SETUP (and
+`Client::with_credentials` (or `connect::Target::tokens`) rather than the URL: the first rides SETUP (and
 `?jwt=` while an offered version needs it), each other widens the grant in band,
 and `Connection::tokens().set(...)` replaces them before they expire, with
-`answered().await` reporting the relay's verdict. A `?jwt=`
+`answered().await` reporting the relay's verdict and `watch(&token)` following one
+token's own verdict and grant, revocations included (and, for the connection credential,
+a dial the relay refuses for auth before any session, such as with HTTP 401). A `?jwt=`
 already in the URL stays the connection credential, which reaches an older
 relay. `http://` is for a relay on localhost only: it fetches the certificate
 fingerprint unauthenticated, so never send a token over it. QUIC tuning shares

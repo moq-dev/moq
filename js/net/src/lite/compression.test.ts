@@ -10,9 +10,9 @@ import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import { ALPN_06, ALPN_07_WIP } from "./version.ts";
+import { ALPN_06, ALPN_07 } from "./version.ts";
 
-for (const downstream of [ALPN_06, ALPN_07_WIP]) {
+for (const downstream of [ALPN_06, ALPN_07]) {
 	test(`compressed publishing on ${downstream}, FETCH and independent datagrams`, async () => {
 		const clock = new Manual();
 		const installed = clock.install();
@@ -45,7 +45,7 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 			const request = destination.request(Path.from("compressed"));
 			const active = await request.broadcast();
 			const remote = active.track("data");
-			expect((await remote.info()).compression).toBe(downstream === ALPN_07_WIP ? "deflate" : "none");
+			expect((await remote.info()).compression).toBe(downstream === ALPN_07 ? "deflate" : "none");
 			const reader = remote.subscribe(withMax({ delay: { max: Duration.millis(1000) } }));
 			const group = hooks.appendNext(track);
 			const payloads = [new Uint8Array(4096).fill(7), new Uint8Array(), new Uint8Array(4096).fill(7)];
@@ -77,6 +77,61 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 			for (const peer of peers) peer.abort();
 			await clock.advance(Duration.ZERO);
 			installed.close();
+		}
+	});
+}
+
+/** `payload` as a DEFLATE slice of non-final stored blocks of `block` bytes, as an encoder that cannot shrink it emits. */
+function stored(payload: Uint8Array, block: number): Uint8Array {
+	const blocks = Math.ceil(payload.length / block);
+	const out = new Uint8Array(payload.length + 5 * blocks);
+	let at = 0;
+	for (let start = 0; start < payload.length; start += block) {
+		const len = Math.min(block, payload.length - start);
+		out.set([0, len & 0xff, len >> 8, ~len & 0xff, (~len >> 8) & 0xff], at);
+		out.set(payload.subarray(start, start + len), at + 5);
+		at += 5 + len;
+	}
+	return out;
+}
+
+// A frame at the plain cap that DEFLATE cannot shrink is a slice past the cap, which a peer still
+// takes: lite-07 forwards the slice as received, and lite-06 gets it inflated. The slice is built
+// from stored blocks, as zlib emits for noise, since deflating 32 MiB here would take seconds.
+for (const downstream of [ALPN_06, ALPN_07]) {
+	test(`a compressed frame at the cap whose slice passes it crosses ${downstream}`, async () => {
+		const MAX = 32 * 1024 * 1024;
+		const plain = Uint8Array.from({ length: MAX }, (_, index) => index % 251);
+		// zlib's stored blocks at its default memory level: 16 KiB each.
+		const slice = stored(plain, 16 * 1024);
+		expect(slice.length).toBeGreaterThan(MAX);
+		const source = new Producer();
+		const destination = new Producer();
+		const route = source.route(Path.from("compressed"), { hidden: true });
+		const track = defined(route.broadcast.createTrack("data", { compression: "deflate" }));
+		route.announce();
+		const pair = createMockTransportPair(downstream);
+		const url = new URL("https://localhost/compressed");
+		const peers = await Promise.all([
+			connect({ url, transport: pair.client, consume: destination }),
+			accept({ url, transport: pair.server, publish: source.consume() }),
+		]);
+		try {
+			const active = await destination.request(Path.from("compressed")).broadcast();
+			const reader = active.track("data").subscribe();
+			const group = hooks.appendNext(track);
+			hooks.writeGroupFrame(group, { payload: slice, timestamp: Timestamp.unscaled(group.start) }, MAX);
+			group.finish();
+			const received = defined(await reader.recvGroup());
+			const frame = defined(await received.readFrame());
+			expect(frame.payload.length).toBe(MAX);
+			expect(Buffer.compare(frame.payload, plain)).toBe(0);
+			expect(await received.readFrame()).toBeUndefined();
+			received.close();
+			reader.close();
+		} finally {
+			for (const origin of [source, destination]) origin.close();
+			for (const peer of peers) peer.abort();
 		}
 	});
 }

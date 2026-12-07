@@ -18,14 +18,8 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use super::{err, extent, finish};
-use crate::frame::vulkan::{self, Completion, Format, Handles, Image, Memory, Slot, Timeline};
+use crate::frame::vulkan::{self, Completion, Format, Handles, Image, Memory, Slot, Timeline, ash_contract};
 use crate::{Error, Size, Surface};
-
-const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-	vk::ImageUsageFlags::TRANSFER_DST.as_raw()
-		| vk::ImageUsageFlags::SAMPLED.as_raw()
-		| vk::ImageUsageFlags::STORAGE.as_raw(),
-);
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -48,6 +42,7 @@ pub(super) struct Export {
 	semaphore_fd: ash::khr::external_semaphore_fd::Device,
 	memory: vk::PhysicalDeviceMemoryProperties,
 	identity: vulkan::Device,
+	family: u32,
 	size: Size,
 	pipeline: wgpu::ComputePipeline,
 	layout: wgpu::BindGroupLayout,
@@ -69,10 +64,14 @@ struct Target {
 	/// Holds the texture, which owns the image and its memory; wgpu frees them
 	/// once no submission uses them.
 	view: wgpu::TextureView,
+	image: vk::Image,
 	raw: Arc<ash::Device>,
 	semaphore: vk::Semaphore,
 	/// The last timeline value handed out.
 	value: u64,
+	/// Whether a submitted copy released the image to `VK_QUEUE_FAMILY_EXTERNAL`,
+	/// so the next copy acquires it back first.
+	released: bool,
 }
 
 impl Drop for Target {
@@ -112,6 +111,7 @@ impl Export {
 		let instance = shared.raw_instance().clone();
 		let physical = hal.raw_physical_device();
 		let raw = Arc::new(hal.raw_device().clone());
+		let family = hal.queue_family_index();
 		drop(hal);
 
 		// SAFETY: `physical` is the live physical device behind `device`, and
@@ -135,7 +135,7 @@ impl Export {
 				.format(vk::Format::R8G8B8A8_UNORM)
 				.ty(vk::ImageType::TYPE_2D)
 				.tiling(vk::ImageTiling::OPTIMAL)
-				.usage(USAGE)
+				.usage(ash_contract::USAGE)
 				.push_next(&mut external);
 			let mut exportable = vk::ExternalImageFormatProperties::default();
 			let mut properties = vk::ImageFormatProperties2::default().push_next(&mut exportable);
@@ -224,6 +224,7 @@ impl Export {
 			memory: unsafe { instance.get_physical_device_memory_properties(physical) },
 			raw,
 			identity,
+			family,
 			size,
 			pipeline,
 			layout,
@@ -268,7 +269,49 @@ impl Export {
 			pass.set_bind_group(0, &bind, &[]);
 			pass.dispatch_workgroups(self.size.width.div_ceil(8), self.size.height.div_ceil(8), 1);
 		}
-		let submission = self.queue.submit([encoder.finish()]);
+		let target = slot.owner();
+		let commands = (|| {
+			let mut release = self.device.create_command_encoder(&Default::default());
+			ownership(
+				&mut release,
+				&self.raw,
+				ash_contract::ownership(target.image, self.family, vk::QUEUE_FAMILY_EXTERNAL)
+					.src_access_mask(vk::AccessFlags::SHADER_WRITE),
+				vk::PipelineStageFlags::COMPUTE_SHADER,
+				// Chains into the next copy's acquire when a dropped copy gives its
+				// slot straight back, with no consumer in between.
+				vk::PipelineStageFlags::COMPUTE_SHADER,
+			)?;
+			// Either a completion observed the consumer's timeline signal, or
+			// the release was this queue's own. Put the acquire before the copy's
+			// command buffer, including the first image barrier wgpu inserts
+			// based on its tracked layout.
+			let acquire = target
+				.released
+				.then(|| {
+					let mut acquire = self.device.create_command_encoder(&Default::default());
+					ownership(
+						&mut acquire,
+						&self.raw,
+						ash_contract::ownership(target.image, vk::QUEUE_FAMILY_EXTERNAL, self.family)
+							.dst_access_mask(vk::AccessFlags::SHADER_WRITE),
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+					)?;
+					Ok::<_, Error>(acquire.finish())
+				})
+				.transpose()?;
+			Ok(acquire.into_iter().chain([encoder.finish(), release.finish()]))
+		})();
+		let submission = match commands {
+			Ok(commands) => self.queue.submit(commands),
+			Err(error) => {
+				self.pool.lock().unwrap().free.push(slot);
+				return Err(error);
+			}
+		};
+		let mut slot = slot;
+		slot.owner_mut().released = true;
 
 		Ok(Some(Copy {
 			slot: Some(slot),
@@ -310,7 +353,7 @@ impl Export {
 
 	/// Wait for every slot the encoder holds to come back, so a test can expect
 	/// the next copy to reuse one instead of racing the completion worker.
-	#[cfg(all(test, feature = "nvidia"))]
+	#[cfg(all(test, any(feature = "nvidia", all(feature = "vulkan-video", feature = "vaapi"))))]
 	async fn settle(&self) {
 		let busy = std::mem::take(&mut self.pool.lock().unwrap().busy);
 		for completion in busy {
@@ -332,22 +375,7 @@ impl Export {
 
 		let mut external =
 			vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-		let info = vk::ImageCreateInfo::default()
-			.push_next(&mut external)
-			.image_type(vk::ImageType::TYPE_2D)
-			.format(vk::Format::R8G8B8A8_UNORM)
-			.extent(vk::Extent3D {
-				width: self.size.width,
-				height: self.size.height,
-				depth: 1,
-			})
-			.mip_levels(1)
-			.array_layers(1)
-			.samples(vk::SampleCountFlags::TYPE_1)
-			.tiling(vk::ImageTiling::OPTIMAL)
-			.usage(USAGE)
-			.sharing_mode(vk::SharingMode::EXCLUSIVE)
-			.initial_layout(vk::ImageLayout::UNDEFINED);
+		let info = ash_contract::image(self.size, Format::Rgba8).push_next(&mut external);
 		// SAFETY: the create info chains only locals that outlive the call.
 		let image = unsafe { self.raw.create_image(&info, None) }.map_err(vk_err("image"))?;
 		// Destroys what exists so far if a later step fails.
@@ -470,9 +498,11 @@ impl Export {
 		};
 		let target = Target {
 			view: texture.create_view(&Default::default()),
+			image,
 			raw: self.raw.clone(),
 			semaphore,
 			value: 0,
+			released: false,
 		};
 
 		let image = Image {
@@ -482,7 +512,9 @@ impl Export {
 			allocation_size: requirements.size,
 			format: Format::Rgba8,
 		};
-		Slot::new(handles, image, target)
+		// SAFETY: the exported handles and metadata come from this exact
+		// allocation. wgpu owns and retains the image through queued work.
+		unsafe { Slot::new(handles, image, target) }
 	}
 }
 
@@ -525,28 +557,27 @@ pub(super) struct Copy {
 impl Copy {
 	pub fn wait(mut self, device: &wgpu::Device) -> Result<Surface, Error> {
 		finish(device, self.submission.clone())?;
-		let mut slot = self.slot.take().expect("held until wait");
-		let target = slot.owner_mut();
-		let ready = target.value + 1;
-		target.value += 2;
-		let timeline = Timeline::new(ready, target.value)?;
+		let target = self.slot.as_mut().expect("held until wait").owner_mut();
+		let complete = target
+			.value
+			.checked_add(2)
+			.ok_or_else(|| err("Vulkan export timeline exhausted"))?;
+		let timeline = Timeline::new(complete - 1, complete)?;
 		let signal = vk::SemaphoreSignalInfo::default()
 			.semaphore(target.semaphore)
-			.value(ready);
-		// SAFETY: the semaphore is a live timeline semaphore of `raw`'s, and
-		// `ready` exceeds every value signalled on it before.
-		let signalled = unsafe { target.raw.signal_semaphore(&signal) };
-		if let Err(e) = signalled {
-			// Still idle, so the slot goes back for the next copy.
-			self.pool.lock().unwrap().free.push(slot);
-			return Err(err(format!("Vulkan export signal: {e}")));
-		}
-
-		let (frame, completion) = match slot.publish(timeline) {
+			.value(timeline.ready);
+		// SAFETY: the semaphore is a live timeline semaphore of `raw`'s,
+		// and the copy and its release barrier finished before this signal.
+		unsafe { target.raw.signal_semaphore(&signal) }.map_err(|e| err(format!("Vulkan export signal: {e}")))?;
+		target.value = complete;
+		let slot = self.slot.take().expect("held until wait");
+		// SAFETY: the copy released ownership to EXTERNAL before the ready
+		// signal. The next copy acquires only after completion returns the slot.
+		let (frame, completion) = match unsafe { slot.publish(timeline) } {
 			Ok(published) => published,
 			Err(e) => {
 				let (e, slot) = e.into_parts();
-				self.pool.lock().unwrap().free.push(slot);
+				self.slot = Some(slot);
 				return Err(e);
 			}
 		};
@@ -557,11 +588,41 @@ impl Copy {
 
 impl Drop for Copy {
 	fn drop(&mut self) {
-		// Never published, so the slot is still the producer's: a later copy on
-		// the same queue runs after this one.
+		// Never published, so no consumer can read it: the next copy into it
+		// queues behind this one and acquires it back from the release.
 		if let Some(slot) = self.slot.take() {
 			self.pool.lock().unwrap().free.push(slot);
 		}
+	}
+}
+
+// Record inside wgpu's command buffers so it continues to serialize queue access.
+fn ownership(
+	encoder: &mut wgpu::CommandEncoder,
+	raw: &ash::Device,
+	barrier: vk::ImageMemoryBarrier<'_>,
+	before: vk::PipelineStageFlags,
+	after: vk::PipelineStageFlags,
+) -> Result<(), Error> {
+	// SAFETY: the encoder is Vulkan and the image belongs to this device.
+	// The copy retains the image for the full submission and tracks GENERAL
+	// on both sides of the handoff.
+	unsafe {
+		encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal| {
+			let command = hal
+				.ok_or_else(|| err("could not record Vulkan ownership transfer"))?
+				.raw_handle();
+			raw.cmd_pipeline_barrier(
+				command,
+				before,
+				after,
+				vk::DependencyFlags::empty(),
+				&[],
+				&[],
+				&[barrier],
+			);
+			Ok(())
+		})
 	}
 }
 
@@ -700,6 +761,7 @@ mod tests {
 		unsafe {
 			let hal = device.as_hal::<wgpu::hal::api::Vulkan>().unwrap();
 			let raw = hal.raw_device().clone();
+			let family = hal.queue_family_index();
 			let instance = hal.shared_instance().raw_instance().clone();
 			drop(hal);
 			let handles = image.handles().unwrap();
@@ -718,7 +780,6 @@ mod tests {
 				)
 				.unwrap();
 			let value = raw.get_semaphore_counter_value(semaphore).unwrap();
-			raw.destroy_semaphore(semaphore, None);
 			assert!(value >= image.timeline().ready, "handed out before ready");
 
 			let Memory::OpaqueFd { memory_type } = contract.memory else {
@@ -741,7 +802,7 @@ mod tests {
 						.array_layers(1)
 						.samples(vk::SampleCountFlags::TYPE_1)
 						.tiling(vk::ImageTiling::OPTIMAL)
-						.usage(USAGE)
+						.usage(ash_contract::USAGE)
 						.sharing_mode(vk::SharingMode::EXCLUSIVE)
 						.initial_layout(vk::ImageLayout::UNDEFINED),
 					None,
@@ -835,10 +896,92 @@ mod tests {
 				pass.set_bind_group(0, &bind, &[]);
 				pass.dispatch_workgroups(contract.size.width.div_ceil(8), contract.size.height.div_ceil(8), 1);
 			}
-			queue.submit([encoder.finish()]);
+			let mut acquire = device.create_command_encoder(&Default::default());
+			ownership(
+				&mut acquire,
+				&raw,
+				ash_contract::ownership(vk_image, vk::QUEUE_FAMILY_EXTERNAL, family)
+					.dst_access_mask(vk::AccessFlags::SHADER_READ),
+				vk::PipelineStageFlags::TOP_OF_PIPE,
+				vk::PipelineStageFlags::COMPUTE_SHADER,
+			)
+			.unwrap();
+			// This test owns the queue. The wait is consumed by our next submit.
+			queue.as_hal::<wgpu::hal::api::Vulkan>().unwrap().add_wait_semaphore(
+				semaphore,
+				Some(image.timeline().ready),
+				vk::PipelineStageFlags::ALL_COMMANDS,
+			);
+			queue.submit([acquire.finish(), encoder.finish()]);
 			let size = Size::new(plain.width(), plain.height());
 			let mut readback = crate::render::readback::Readback::new(device, queue, size).unwrap();
-			readback.copy(&plain).unwrap().unwrap().wait().unwrap().into_data()
+			let pixels = readback.copy(&plain).unwrap().unwrap().wait().unwrap().into_data();
+			raw.destroy_semaphore(semaphore, None);
+			pixels
 		}
 	}
+}
+
+#[cfg(all(test, feature = "vulkan-video", feature = "vaapi"))]
+#[tokio::test]
+#[ignore = "requires AMD RADV with Vulkan Video encode; run just rs gpu"]
+async fn radv_exporter_prefers_vulkan_to_vaapi() {
+	use super::{Exporter, Route, texture};
+	use crate::encode::{Config, Encoder};
+	use moq_net::Timestamp;
+
+	let instance = wgpu::Instance::default();
+	let adapter = instance
+		.enumerate_adapters(wgpu::Backends::VULKAN)
+		.await
+		.into_iter()
+		.find(|adapter| adapter.get_info().vendor == 0x1002)
+		.expect("an AMD Vulkan adapter");
+	let (device, queue) = super::super::request_device(&adapter, &Default::default())
+		.await
+		.unwrap();
+	let size = Size::new(1920, 1080);
+	let config = Config::new(size.width, size.height, crate::FrameRate::new(60, 1).unwrap());
+	let (mut exporter, config, _) = Exporter::new(&device, &queue, &config).await.unwrap();
+	assert_eq!(exporter.route(), Route::Gpu);
+	let mut encoder = Encoder::new(&config).unwrap();
+	assert_eq!(encoder.name(), "vulkan");
+	let super::Slots::Vulkan(export) = &exporter.slots else {
+		unreachable!()
+	};
+	let pool = export.pool.clone();
+	export.settle().await;
+
+	let red = texture(&device, &queue, size, [190, 20, 40, 255]);
+	let mut timestamps = Vec::new();
+	for index in 0..8 {
+		let timestamp = Timestamp::from_micros(index * 16_667).unwrap();
+		// A copy dropped before it is handed over gives its slot straight back.
+		drop(exporter.copy(&red, timestamp).unwrap().unwrap());
+		let frame = exporter.copy(&red, timestamp).unwrap().unwrap().wait().unwrap();
+		assert!(matches!(frame.surface, Surface::Vulkan(_)));
+		encoder.encode(&frame).unwrap();
+		drop(frame);
+		while let Some(packet) = encoder.receive().unwrap() {
+			timestamps.push(packet.timestamp);
+		}
+		// Each packet comes out with its own frame, as the preset claims.
+		assert_eq!(timestamps.len(), index as usize + 1);
+		let super::Slots::Vulkan(export) = &exporter.slots else {
+			unreachable!()
+		};
+		export.settle().await;
+		let pool = pool.lock().unwrap();
+		assert_eq!((pool.allocated, pool.free.len()), (1, 1));
+	}
+	encoder.flush().unwrap();
+	while let Some(packet) = encoder.receive().unwrap() {
+		timestamps.push(packet.timestamp);
+	}
+	assert_eq!(
+		timestamps,
+		(0..8)
+			.map(|index| Timestamp::from_micros(index * 16_667).unwrap())
+			.collect::<Vec<_>>()
+	);
 }

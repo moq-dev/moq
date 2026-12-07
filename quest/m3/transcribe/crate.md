@@ -24,7 +24,7 @@ each word's detected language, so the crate needs no speech detection or
 text language identifier of its own. It is also about a third of the price
 per minute.
 
-Deepgram's endpointing drives the [format](/quest/m3/transcribe/format.md)'s
+Deepgram's endpointing drives the [format](/drafts/draft-lcurley-moq-hang.md)'s
 groups: speech onset (its `SpeechStarted` event, or the first result) opens
 an utterance's group, each `is_final` result is a segment's final frame after
 the interim frames that revised it, and its `UtteranceEnd` finishes the
@@ -81,7 +81,3 @@ source-language transcript (rejected: a new `transcript` role; `subtitle`
 throughout).
 
 Public API: a new crate. Wire: none beyond the format.
-
-## Required
-
-- [A structured transcript text format](/quest/m3/transcribe/format.md) - the rendition this publishes

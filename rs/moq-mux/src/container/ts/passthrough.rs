@@ -187,7 +187,7 @@ struct Written {
 }
 
 /// A passthrough that [finished](Passthrough::finish): its track has ended, and it can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it releases the track and removes it from the catalog's `mpegts` section.
 ///
@@ -205,12 +205,6 @@ impl<E: super::Catalog> Finished<E> {
 	/// The name of the track carrying the packets.
 	pub fn track(&self) -> &str {
 		self.passthrough.track()
-	}
-
-	/// Abort the track with `err`; see [`Passthrough::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.passthrough.abort(err);
 	}
 }
 
@@ -301,13 +295,13 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// A passthrough importer publishing one track on `broadcast`, listed in the catalog behind
 	/// `reserved`.
 	///
-	/// Fails with [`NoMpegtsSection`](crate::Error::NoMpegtsSection) when the catalog's extension
+	/// Fails with [`NoMpegtsSection`](crate::container::ts::Error::NoMpegtsSection) when the catalog's extension
 	/// carries no `mpegts` section to list the track in.
 	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> crate::Result<Self> {
 		let catalog = reserved.producer();
 		let mut snapshot = catalog.snapshot();
 		let Some(mpegts) = snapshot.ext.mpegts_mut() else {
-			return Err(crate::Error::NoMpegtsSection);
+			return Err(crate::Error::from(crate::container::ts::Error::NoMpegtsSection));
 		};
 		// A rate the catalog already records measured this multiplex; the meter confirms,
 		// replaces, or clears it.
@@ -391,13 +385,9 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// interval before it. The catalog keeps listing the track until the [`Finished`] passthrough
 	/// drops.
 	///
-	/// A finish that fails ends the track with an error, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
-		if let Err(err) = self.end() {
-			// The objects already written stay readable, then subscribers get an error.
-			let _ = self.media.end_with(Some(err.reason()));
-			return Err(err);
-		}
+		self.end()?;
 		Ok(Finished { passthrough: self })
 	}
 
@@ -410,16 +400,8 @@ impl<E: super::Catalog> Passthrough<E> {
 		self.close_object();
 		self.drain_queue()?;
 		self.reservation = None;
-		self.media.end_with(None)?;
+		self.media.finish_in_place()?;
 		Ok(())
-	}
-
-	/// Abort the track with `err` instead of finishing, so subscribers see the real cause rather
-	/// than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		let Self { media, section, .. } = self;
-		media.abort(err);
-		drop(section);
 	}
 
 	/// Publish every whole packet in the scratch buffer, once the packet size is settled.
@@ -474,7 +456,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				self.scratch.drain(..k);
 				self.sized = true;
 			}
-			Some((_, size)) => return Err(crate::Error::TsPacketSize(size)),
+			Some((_, size)) => return Err(crate::Error::from(crate::container::ts::Error::PacketSize(size))),
 			// No grid starts at any offset tried: leading junk.
 			None => {
 				self.scratch.drain(..checkable);
@@ -533,10 +515,10 @@ impl<E: super::Catalog> Passthrough<E> {
 		let waiting = open.as_ref().map_or(0, |open| open.payload.len() as u64)
 			+ queue.iter().map(|object| object.payload.len() as u64).sum::<u64>();
 		if waiting > GROUP_BYTES_MAX {
-			return Err(crate::Error::PcrGap {
+			return Err(crate::Error::from(crate::container::ts::Error::PcrGap {
 				pid: self.pcr_pid.unwrap_or_default(),
 				bytes: waiting,
-			});
+			}));
 		}
 		Ok(())
 	}

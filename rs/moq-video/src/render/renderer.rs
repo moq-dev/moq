@@ -1108,7 +1108,7 @@ mod tests {
 	/// asked for CPU frames and drawn through the upload path, and the two
 	/// pictures have to agree.
 	///
-	/// Through `decode::backend` rather than `moq_vaapi` directly, so what this
+	/// Through `decode::backend` rather than `kodecs_vaapi` directly, so what this
 	/// covers is the path `Output::Native` actually turns on rather than an
 	/// arrangement only the test knows how to build.
 	///
@@ -1391,8 +1391,7 @@ mod tests {
 	#[cfg(apple)]
 	fn pooled(size: Size, rgba: [u8; 4]) -> crate::Surface {
 		let uploaded = solid(size, rgba).surface.into_pixel_buffer().expect("a pixel buffer");
-		let planar =
-			crate::Surface::PixelBuffer(crate::frame::apple::PixelBuffer::new(uploaded, size.width, size.height));
+		let planar = crate::Surface::PixelBuffer(uploaded);
 		// The transfer session's pool is NV12 and IOSurface-backed, which is what
 		// makes the result importable; a plain upload is neither.
 		planar

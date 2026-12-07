@@ -33,6 +33,12 @@ Follow the 2026-12-02 replan decisions in
 - Include viewer toggles and priority mapping here (decided 2026-11-09: native
   viewer controls live in `moq play`, replacing `moq-dev/studio`'s prototype
   player).
+- Match per-orientation picture placements (landscape/portrait) to the video
+  rendition `moq play` picked: when no placement exists for that orientation, fall
+  back to drawing the main rendition (the composition's fallback
+  `catalog.json` video) alone while keeping unmuted source audio subscribed and
+  mixed (per [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)),
+  so portrait viewers still hear the composed sound.
 - Prove placement, animation, audio mixing, and timing against the epic's shared
   fixture.
 

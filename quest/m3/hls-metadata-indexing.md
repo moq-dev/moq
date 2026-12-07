@@ -31,8 +31,7 @@ ordered metadata reader.
   other timed, catalog-described renditions across the relay mesh.
 - Prerequisite in `moq-net` (Rust and JS): an ordered metadata reader, such
   as `meta::Subscriber::ordered()` yielding groups and gaps through the
-  same `track::Ordered` logic, beside `meta::Group::end()` from
-  [meta API ergonomics](/quest/m3/meta-api-ergonomics-and-deflate.md).
+  same `track::Ordered` logic, using `meta::Group::end()` for group ends.
   `WatchMedia` relies on the key-ordered cursor, and the metadata
   subscriber offers only arrival-order `poll_recv_group`
   (`rs/moq-net/src/model/meta.rs`), so a later group arriving first would
@@ -81,7 +80,3 @@ ordered metadata reader.
 
 Public API: an additive ordered metadata reader in `moq-net` and `js/net`, and the declared-skip item unless HLS archive VOD added it first.
 Wire: none beyond metadata subscriptions.
-
-## Required
-
-- [Meta API ergonomics](/quest/m3/meta-api-ergonomics-and-deflate.md) - `meta::Group::end()`

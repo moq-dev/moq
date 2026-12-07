@@ -29,6 +29,12 @@ Follow the 2026-12-02 replan decisions in
   split-screen, and multiview with plain `opacity`, `crop`, and eased
   `keyframes`), and handle audio-only compositions when `canvas`/`pictures` are
   absent.
+- Match per-orientation picture placements (landscape/portrait) to the video
+  rendition `@moq/watch` picked: when no placement exists for that orientation, fall
+  back to drawing the main rendition (the composition's fallback
+  `catalog.json` video) alone while keeping unmuted source audio subscribed and
+  mixed (per [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)),
+  so portrait viewers still hear the composed sound.
 - Prove placement, animation, audio mixing, and timing against the epic's shared
   fixture, matching `moq play` within its tolerance.
 

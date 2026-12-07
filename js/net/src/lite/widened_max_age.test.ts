@@ -12,7 +12,7 @@ import { withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 
@@ -31,7 +31,7 @@ async function received(reader: TrackSubscriber, count: number): Promise<bigint[
 // `a_widened_reader_gets_what_was_skipped`.
 for (const [version, alpn] of [
 	[Version.DRAFT_06, ALPN_06],
-	[Version.DRAFT_07, ALPN_07_WIP],
+	[Version.DRAFT_07, ALPN_07],
 ] as const) {
 	test(`a widened reader gets what was skipped on ${alpn}`, async () => {
 		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
@@ -51,7 +51,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		// Group 5 ends at 6s, a full 3s behind the 9s edge.
@@ -83,7 +83,7 @@ for (const [version, alpn] of [
 
 for (const [version, alpn] of [
 	[Version.DRAFT_06, ALPN_06],
-	[Version.DRAFT_07, ALPN_07_WIP],
+	[Version.DRAFT_07, ALPN_07],
 ] as const) {
 	const recovers = version === Version.DRAFT_07;
 	test(`a widened maxDelay ${recovers ? "recovers" : "keeps dropped"} the groups reported stale on ${alpn}`, async () => {
@@ -105,7 +105,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		const reader = remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
@@ -135,7 +135,7 @@ for (const [version, alpn] of [
 
 test("a widening recovers the stale groups for a bounded lite-07 reader", async () => {
 	using _clock = manual();
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publication = origin.route(Path.from("room"));
 	const broadcast = publication.broadcast;
@@ -150,7 +150,7 @@ test("a widening recovers the stale groups for a bounded lite-07 reader", async 
 
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
-		accept({ transport: pair.server, url, version: Version.DRAFT_07, publish: origin.consume() }),
+		accept({ transport: pair.server, url, versions: ["moq-lite-07"], publish: origin.consume() }),
 	]);
 	const remote = wireOf(client).consume(Path.from("room"));
 	// A live join reaching back to the oldest group, through group 4: a time start would be history,

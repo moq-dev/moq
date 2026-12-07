@@ -10,7 +10,7 @@ use object_store::ObjectStore;
 
 use super::Shared;
 use super::index::{self, Index, Start};
-use crate::layout::{End, Entry, Frame, Object};
+use crate::layout::{At, End, Entry, Frame, Object};
 use crate::{Error, Info, Result};
 
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
@@ -173,7 +173,7 @@ impl Live {
 		// The archive can't serve the group, though it may have had it.
 		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			requests.drop_groups(sequence..end);
+			requests.drop_groups(sequence..end)?;
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -255,33 +255,22 @@ impl Live {
 		Ok(())
 	}
 
-	/// End the feed with `err` when serving the archive failed, the open group included, so
-	/// readers see why rather than a dropped producer.
-	pub fn abort(self, err: moq_net::Error) {
-		// Held through the track's abort, which ends the open group with `err` too.
-		let group = self.open.and_then(|mut open| open.feed.take());
-		let _ = self.producer.abort(err);
-		drop(group);
-	}
-
-	/// End the feed as the archive recorded.
-	pub fn end(&mut self, end: End) -> Result<()> {
+	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
+	/// finishing, `None`, just past its newest stored group.
+	pub fn end(&mut self, end: Option<End>) -> Result<()> {
 		self.close(None)?;
-		match end {
-			End::Finish(at) => {
-				self.producer.finish_at(Position::new(at.group, at.frame))?;
-				// An empty group stores no object, so the replay declares it never produces what
-				// the archive holds nothing for up to the end, and the end settles over it.
-				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.reach.read().next().unwrap_or(0);
-				self.requests.skip_groups(from..fin);
-			}
-			End::Error(code) => {
-				// After the newest stored sequence, keeping the history an abort would refuse.
-				let err = moq_net::StreamError::from_code(code).into();
-				drop(self.producer.clone().fail(err)?);
-			}
-		}
+		let next = self.reach.read().next().unwrap_or(0);
+		let at = match end {
+			Some(End::Finish(at)) => at,
+			// A clean end, so every stored group stays readable: a dropped track leaves the
+			// broadcast until https://github.com/moq-dev/moq/issues/10609 keeps it.
+			None => At { group: next, frame: 0 },
+		};
+		self.producer.finish_at(Position::new(at.group, at.frame))?;
+		// An empty group stores no object, so the replay declares it never produces what the
+		// archive holds nothing for up to the end, and the end settles over it.
+		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
+		self.requests.skip_groups(next..fin);
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;
 		}
@@ -735,19 +724,28 @@ async fn serve_stored<S: ObjectStore>(
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		latest = Some(timestamp);
 	}
 	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
 		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
-		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		fill.refuse_groups(
+			key..key + 1,
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		);
 		return true;
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {

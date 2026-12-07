@@ -5,16 +5,20 @@
 //! the encoders import on the producer's device. A slot cycles
 //!
 //! ```text
-//! Idle -> Acquired (producer copies the render target and signals `ready`)
+//! Idle -> Acquired (producer copies the render target, releases the image to
+//!                   VK_QUEUE_FAMILY_EXTERNAL, and signals `ready`)
 //!      -> Queued (waiting for the stream thread)
 //!      -> InFlight (the encoders wait `ready`, read, and signal `complete`)
-//!      -> Idle once the GPU has finished
+//!      -> Idle once the GPU has finished, as [`Previous::Encoded`]
+//!      or, from Queued, Idle straight away as [`Previous::Skipped`] when no
+//!      encoder wants the picture
 //! ```
 //!
 //! Every producer call is non-blocking: a slot comes back through a completion
 //! the producer checks on its next acquire, and a producer with no idle slot
 //! drops that frame before anything encodes it. Only [`Source::close`] waits,
-//! so the producer can free its images afterwards.
+//! for the encoders; the producer then waits for its own last copy into each
+//! slot before freeing it.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -49,6 +53,50 @@ pub(crate) struct Inner {
 	dropped: AtomicU64,
 }
 
+/// How a slot's previous use ended, which says what the producer waits for
+/// before it writes the image again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Previous {
+	/// Never handed over: the image is still the producer's, in `UNDEFINED`.
+	Fresh,
+	/// The encoders read it and signalled `complete` once done.
+	Encoded {
+		/// The timeline value the encoders signalled.
+		complete: u64,
+	},
+	/// No encoder wanted it, so nothing waited on `ready` or will signal
+	/// anything after it.
+	Skipped {
+		/// The timeline value the producer's own copy signalled.
+		ready: u64,
+	},
+}
+
+impl Previous {
+	/// The timeline value to wait for before reacquiring the image from
+	/// `VK_QUEUE_FAMILY_EXTERNAL`, or `None` for a fresh slot, which the
+	/// producer still owns.
+	pub fn wait(self) -> Option<u64> {
+		match self {
+			Self::Fresh => None,
+			Self::Encoded { complete } => Some(complete),
+			Self::Skipped { ready } => Some(ready),
+		}
+	}
+}
+
+/// A slot handed to the producer for its next picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Acquired {
+	/// The slot's index, as imported.
+	pub index: usize,
+	/// How the slot's previous use ended.
+	pub previous: Previous,
+	/// The timeline value the copy's submission signals once the image is
+	/// released.
+	pub ready: u64,
+}
+
 struct Slots {
 	states: Vec<State>,
 	/// The last timeline value handed out per slot. Values only grow: a
@@ -60,12 +108,24 @@ struct Slots {
 enum State {
 	/// Not imported yet.
 	Empty,
-	Idle(Slot<()>),
-	/// With the stream generation at acquire time, so a switch away and back
-	/// before submit cannot relabel this picture as the resumed stream's.
-	Acquired(Slot<()>, Timeline, u64),
+	Idle {
+		slot: Slot<()>,
+		previous: Previous,
+	},
+	Acquired {
+		slot: Slot<()>,
+		/// Restored if the producer cancels, since it touched nothing.
+		previous: Previous,
+		timeline: Timeline,
+		/// The stream generation at acquire time, so a switch away and back
+		/// before submit cannot relabel this picture as the resumed stream's.
+		generation: u64,
+	},
 	Queued,
-	InFlight(Completion<()>),
+	InFlight {
+		completion: Completion<()>,
+		complete: u64,
+	},
 	/// The GPU failed after publishing, and the slot was released rather than
 	/// handed back for reuse.
 	Failed,
@@ -98,11 +158,21 @@ impl Source {
 		Ok(Self { inner })
 	}
 
-	/// Import slot `index`: a dedicated optimal-tiling image of the capture
-	/// size and format, allocated from the device's `memory_type`, in
-	/// `VK_IMAGE_LAYOUT_GENERAL` whenever the bridge owns it, and a timeline
-	/// semaphore starting at 0. The descriptors are consumed whatever happens.
-	pub fn import(
+	/// Import slot `index`'s image memory and timeline semaphore. The
+	/// descriptors are consumed whatever happens.
+	///
+	/// # Safety
+	///
+	/// `memory` is the opaque-fd export of the whole dedicated allocation bound
+	/// at offset 0 to a 2D image of the capture size and format, with one mip
+	/// level, array layer and sample, no create flags, exclusive sharing,
+	/// optimal tiling, and usage `TRANSFER_DST | SAMPLED | STORAGE`.
+	/// `allocation_size` and `memory_type` are that allocation's.
+	/// `timeline` is the opaque-fd export of a timeline semaphore starting at 0.
+	/// The producer keeps the image, memory and semaphore alive until
+	/// [`Source::close`] returns, and waits for its own submitted copies before
+	/// destroying them.
+	pub unsafe fn import(
 		&self,
 		index: usize,
 		memory: OwnedFd,
@@ -126,9 +196,14 @@ impl Source {
 			allocation_size,
 			format: self.inner.format,
 		};
-		let slot =
-			Slot::new(Handles { memory, timeline }, image, ()).with_context(|| format!("import slot {index}"))?;
-		slots.states[index] = State::Idle(slot);
+		// SAFETY: the caller upholds `Slot::new`'s contract, as this function's
+		// requires, and its teardown order stands in for the owner guard.
+		let slot = unsafe { Slot::new(Handles { memory, timeline }, image, ()) }
+			.with_context(|| format!("import slot {index}"))?;
+		slots.states[index] = State::Idle {
+			slot,
+			previous: Previous::Fresh,
+		};
 		Ok(())
 	}
 
@@ -138,14 +213,14 @@ impl Source {
 		self.inner.wanted.load(Ordering::Acquire)
 	}
 
-	/// Take an idle slot for the next picture: its index and the timeline value
-	/// the producer's queue submission must signal once the copy has landed.
+	/// Take an idle slot for the next picture.
 	///
 	/// `None` means every slot is still in use, and the producer drops this
 	/// picture: nothing has been encoded from it, so no reference chain breaks.
-	/// The producer must order each copy after the previous use of the same
-	/// image on its queue, as any reuse of a render target already is.
-	pub fn acquire(&self) -> Result<Option<(usize, u64)>> {
+	/// Unless the slot is [`Previous::Fresh`], the producer waits for
+	/// [`Previous::wait`] on the slot's timeline and reacquires the image from
+	/// `VK_QUEUE_FAMILY_EXTERNAL` before writing it; see [`Source::submit`].
+	pub fn acquire(&self) -> Result<Option<Acquired>> {
 		let mut guard = self.inner.slots.lock();
 		let slots = &mut *guard;
 		if slots.closed {
@@ -155,19 +230,28 @@ impl Source {
 		if slots.states.iter().all(|state| matches!(state, State::Failed)) {
 			bail!("every slot failed on the GPU");
 		}
-		let Some(index) = slots.states.iter().position(|state| matches!(state, State::Idle(_))) else {
+		let Some(index) = slots
+			.states
+			.iter()
+			.position(|state| matches!(state, State::Idle { .. }))
+		else {
 			self.inner.dropped.fetch_add(1, Ordering::Relaxed);
 			return Ok(None);
 		};
-		let State::Idle(slot) = std::mem::replace(&mut slots.states[index], State::Empty) else {
+		let State::Idle { slot, previous } = std::mem::replace(&mut slots.states[index], State::Empty) else {
 			unreachable!()
 		};
 		let ready = slots.values[index] + 1;
 		let timeline = Timeline::new(ready, ready + 1).expect("complete follows ready");
 		slots.values[index] = ready + 1;
 		let generation = self.inner.stream.generation();
-		slots.states[index] = State::Acquired(slot, timeline, generation);
-		Ok(Some((index, ready)))
+		slots.states[index] = State::Acquired {
+			slot,
+			previous,
+			timeline,
+			generation,
+		};
+		Ok(Some(Acquired { index, previous, ready }))
 	}
 
 	/// Hand an acquired slot to the encoder once the producer's queue
@@ -175,14 +259,29 @@ impl Source {
 	///
 	/// `frame` is CARLA's frame counter and `timestamp_us` the simulation time
 	/// the picture shows; both ride through to the worker with the packet.
-	pub fn submit(&self, index: usize, frame: u64, timestamp_us: u64) -> Result<()> {
+	///
+	/// # Safety
+	///
+	/// For the slot [`Source::acquire`] returned, the producer has queued, in
+	/// order on one queue: unless it was [`Previous::Fresh`], a wait for
+	/// [`Previous::wait`] on the slot's timeline and an acquire of the whole
+	/// color subresource from `VK_QUEUE_FAMILY_EXTERNAL` with both layouts
+	/// `GENERAL`; its writes; a transition to `GENERAL`; a release to
+	/// `VK_QUEUE_FAMILY_EXTERNAL` with both layouts `GENERAL`; and the `ready`
+	/// signal. It neither touches the image nor signals the timeline again
+	/// until `acquire` returns the slot.
+	pub unsafe fn submit(&self, index: usize, frame: u64, timestamp_us: u64) -> Result<()> {
 		let job = {
 			let mut slots = self.inner.slots.lock();
-			let Some(State::Acquired(..)) = slots.states.get(index) else {
+			let Some(State::Acquired { .. }) = slots.states.get(index) else {
 				bail!("slot {index} was not acquired");
 			};
-			let State::Acquired(slot, timeline, generation) =
-				std::mem::replace(&mut slots.states[index], State::Queued)
+			let State::Acquired {
+				slot,
+				timeline,
+				generation,
+				..
+			} = std::mem::replace(&mut slots.states[index], State::Queued)
 			else {
 				unreachable!()
 			};
@@ -202,16 +301,17 @@ impl Source {
 		Ok(())
 	}
 
-	/// Return an acquired slot the producer did not fill.
+	/// Return an acquired slot the producer queued no work for, so its
+	/// previous use still says what the next acquire waits for.
 	pub fn cancel(&self, index: usize) -> Result<()> {
 		let mut slots = self.inner.slots.lock();
-		let Some(State::Acquired(..)) = slots.states.get(index) else {
+		let Some(State::Acquired { .. }) = slots.states.get(index) else {
 			bail!("slot {index} was not acquired");
 		};
-		let State::Acquired(slot, ..) = std::mem::replace(&mut slots.states[index], State::Empty) else {
+		let State::Acquired { slot, previous, .. } = std::mem::replace(&mut slots.states[index], State::Empty) else {
 			unreachable!()
 		};
-		slots.states[index] = State::Idle(slot);
+		slots.states[index] = State::Idle { slot, previous };
 		Ok(())
 	}
 
@@ -226,8 +326,11 @@ impl Source {
 		self.inner.dropped.load(Ordering::Relaxed)
 	}
 
-	/// Stop capturing and release every import once the GPU is done with it. Returns only after that, so the producer may destroy its images and
-	/// semaphores next. The stream keeps encoding from any other camera.
+	/// Stop capturing and release every import once the encoders are done with
+	/// it. The producer's own last copy into a slot, such as one no encoder
+	/// took, may still be in flight: wait for each slot's last `ready` before
+	/// destroying its image and semaphore. The stream keeps encoding from any
+	/// other camera.
 	pub fn close(self) {
 		drop(self);
 	}
@@ -246,7 +349,7 @@ impl Drop for Source {
 		let states = std::mem::take(&mut slots.states);
 		drop(slots);
 		for state in states {
-			if let State::InFlight(completion) = state {
+			if let State::InFlight { completion, .. } = state {
 				// Resolves once the encoders have signalled completion. On a device
 				// error the slot is released instead; either way nothing on the GPU
 				// still references the image afterwards.
@@ -259,11 +362,16 @@ impl Drop for Source {
 /// Move every slot the GPU has finished with back to idle, without waiting.
 fn reap(states: &mut [State]) {
 	for state in states.iter_mut() {
-		let State::InFlight(completion) = state else {
+		let State::InFlight { completion, complete } = state else {
 			continue;
 		};
 		match completion.try_wait() {
-			Ok(Some(slot)) => *state = State::Idle(slot),
+			Ok(Some(slot)) => {
+				*state = State::Idle {
+					slot,
+					previous: Previous::Encoded { complete: *complete },
+				}
+			}
 			Ok(None) => {}
 			Err(err) => {
 				tracing::error!(%err, "capture slot lost");
@@ -295,16 +403,23 @@ impl Job {
 	/// frame, and every encoder's read of it, has finished on the GPU.
 	pub fn publish(mut self) -> Result<vulkan::Frame> {
 		let slot = self.slot.take().expect("job published twice");
-		let result = slot.publish(self.timeline);
+		// SAFETY: `Source::submit`'s caller released the image to
+		// VK_QUEUE_FAMILY_EXTERNAL in GENERAL before signalling `ready`, and
+		// leaves it alone until `acquire` hands the slot back as `Encoded`,
+		// which makes it wait for `complete` and reacquire first.
+		let result = unsafe { slot.publish(self.timeline) };
 		let mut slots = self.source.slots.lock();
 		let published = match result {
 			Ok((frame, completion)) => {
-				slots.states[self.index] = State::InFlight(completion);
+				slots.states[self.index] = State::InFlight {
+					completion,
+					complete: self.timeline.complete,
+				};
 				Ok(frame)
 			}
 			Err(err) => {
 				let (error, slot) = err.into_parts();
-				slots.states[self.index] = State::Idle(slot);
+				slots.states[self.index] = self.skipped(slot);
 				Err(anyhow::Error::from(error).context("publish the capture slot"))
 			}
 		};
@@ -314,12 +429,24 @@ impl Job {
 	}
 }
 
+impl Job {
+	/// An unpublished slot: no encoder waits on its `ready` signal, so the
+	/// producer reacquires it after that signal instead of a completion.
+	fn skipped(&self, slot: Slot<()>) -> State {
+		State::Idle {
+			slot,
+			previous: Previous::Skipped {
+				ready: self.timeline.ready,
+			},
+		}
+	}
+}
+
 impl Drop for Job {
 	fn drop(&mut self) {
-		// Never published, so the GPU holds nothing of the image.
 		if let Some(slot) = self.slot.take() {
 			let mut slots = self.source.slots.lock();
-			slots.states[self.index] = State::Idle(slot);
+			slots.states[self.index] = self.skipped(slot);
 			drop(slots);
 			self.source.settled.notify_all();
 		}
@@ -345,19 +472,52 @@ mod tests {
 		File::open("/dev/null").unwrap().into()
 	}
 
-	#[test]
-	fn a_picture_nobody_encodes_returns_its_slot() {
-		let stream = Stream::spawn("truck1/front".into(), Arc::new(Output::default())).unwrap();
-		let size = Size::new(64, 64);
-		let source = Source::new(stream.clone(), device(1), size, Format::Bgra8, 1).unwrap();
-		source.import(0, handle(), handle(), 64 * 64 * 4, 0).unwrap();
+	fn source(stream: &Arc<Stream>) -> Source {
+		let source = Source::new(stream.clone(), device(1), Size::new(64, 64), Format::Bgra8, 1).unwrap();
+		// SAFETY: nothing imports these stand-in descriptors on a GPU.
+		unsafe { source.import(0, handle(), handle(), 64 * 64 * 4, 0) }.unwrap();
+		source
+	}
 
-		let (index, _) = source.acquire().unwrap().expect("an idle slot");
-		source.submit(index, 1, 1).unwrap();
+	#[test]
+	fn a_picture_nobody_encodes_returns_its_slot_as_skipped() {
+		let stream = Stream::spawn("truck1/front".into(), Arc::new(Output::default())).unwrap();
+		let source = source(&stream);
+
+		let first = source.acquire().unwrap().expect("an idle slot");
+		assert_eq!(
+			first,
+			Acquired {
+				index: 0,
+				previous: Previous::Fresh,
+				ready: 1
+			}
+		);
+		// SAFETY: nothing imports these stand-in descriptors on a GPU.
+		unsafe { source.submit(first.index, 1, 1) }.unwrap();
 		// No session wants the picture. Publishing it would leave a frame no
 		// encoder reads, which never completes and loses the only slot.
 		stream.shutdown();
-		assert!(source.acquire().unwrap().is_some());
+		let second = source.acquire().unwrap().expect("the slot back");
+		assert_eq!(second.previous, Previous::Skipped { ready: 1 });
+		assert_eq!(second.previous.wait(), Some(1));
+		assert!(second.ready > 1, "timeline values only grow");
+	}
+
+	#[test]
+	fn a_cancelled_slot_keeps_its_previous_use() {
+		let stream = Stream::spawn("truck1/front".into(), Arc::new(Output::default())).unwrap();
+		let source = source(&stream);
+
+		let first = source.acquire().unwrap().expect("an idle slot");
+		// SAFETY: nothing imports these stand-in descriptors on a GPU.
+		unsafe { source.submit(first.index, 1, 1) }.unwrap();
+		stream.shutdown();
+		let second = source.acquire().unwrap().expect("the slot back");
+		source.cancel(second.index).unwrap();
+		let third = source.acquire().unwrap().expect("the slot back");
+		assert_eq!(third.previous, Previous::Skipped { ready: first.ready });
+		assert!(third.ready > second.ready, "a cancelled value is never reused");
 	}
 
 	#[test]

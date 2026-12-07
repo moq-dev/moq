@@ -56,7 +56,7 @@ Guidance:
 - Per the fork's 2026-11-30 decision, `kodecs-srt` holds srt-protocol's
   sans-io state machines, and srt-tokio's `tokio` driver moves into `moq-srt`
   as a private module pointed at it.
-- Follow the [kodecs](/quest/m2/kodecs/README.md) new-crate pattern:
+- Follow the [kodecs](https://github.com/moq-dev/moq/blob/326b407b560d8cbdfafae1b7416aadc0ddf24f41/quest/m2/kodecs/README.md) new-crate pattern (also summarized in kodecs's `.release-plz.toml` comment):
   `kodecs-srt` keeps its own version line from `0.1.0`, its kodecs PR lands
   first with `release = false` in kodecs's `.release-plz.toml`, and the
   maintainer publishes the first version by hand. The moq PR that switches
@@ -66,8 +66,7 @@ Guidance:
   the same case (for example `Unsecure` for key material the listener can't
   use, `Congestion` or `Filter` for an extension it doesn't support). Check
   each against libsrt rather than guessing.
-- If [SRT passphrase](/quest/m3/srt-passphrase.md) has landed, `moq-srt`
-  already keys at the caller's advertised size and refuses an encrypted
+- `moq-srt` (`server.rs`, `Pending::accept`) already keys at the caller's advertised size and refuses an encrypted
   caller that advertises a size but gets no passphrase (`Error::Encrypted`).
   Delete whichever of those guards the fork makes redundant.
 - Validation: a test per panic in `kodecs-srt`'s handshake tests; a `moq-srt`
@@ -88,4 +87,3 @@ none.
 ## Related
 
 - [SRT fork](/quest/m3/srt-fork.md) - trims the stack this forks
-- [SRT passphrase](/quest/m3/srt-passphrase.md) - its listener guards may become redundant here

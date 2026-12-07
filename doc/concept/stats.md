@@ -9,9 +9,9 @@ A relay publishes its traffic counters as ordinary MoQ broadcasts, so any
 subscriber can read them: a dashboard, a billing meter, an aggregator in
 another region. This page is the wire contract for those broadcasts, enough to
 read them in any language. [`moq-stats`](https://docs.rs/moq-stats) is the Rust
-producer and consumer, [`@moq/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
-the JavaScript consumer (node discovery, typed frames, and bucket runs followed
-through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
+producer and consumer, [`js/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
+an unpublished JavaScript consumer (node discovery, typed frames, and bucket runs
+followed through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
 section turns it on.
 
 ## Media reports
@@ -44,8 +44,12 @@ it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
 received, decoded, and played. Both reporters include uptime, PROBE RTT when
-available, and the send rate, sent bytes and loss counters their browser’s
-WebTransport implementation exposes. See the
+available, and any loss counters their browser’s WebTransport implementation
+exposes. No shipping browser exposes WebTransport sent bytes or loss counters
+today, so a browser publisher's `loss` and `headroom` grade
+[`unknown`](#health). A publisher's `rate` is its transport's send estimate,
+beside its sent bytes; a viewer's is the peer's PROBE estimate of what it
+receives. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -444,7 +448,7 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `announced_bytes` | The broadcast name's length, summed over each announce and unannounce. Not part of `bytes`. |
 | `broadcasts_started` / `broadcasts_ended` | On egress (`publisher`), a session's first subscription to the broadcast and its last one closing. Started minus ended is the viewer count. Ingress (`subscriber`) leaves both at zero: it does not count viewers. |
 | `subscriptions_started` / `subscriptions_ended` | Track subscriptions opened and closed. |
-| `fetches` | Group fetches requested, including ones that found nothing: a `FETCH`, or a `moq-lite-07-wip` subscription naming every group it reads, which counts in neither `subscriptions_started` nor the viewer count. Their payload counts in `bytes`, `frames`, and `groups`. |
+| `fetches` | Group fetches requested, including ones that found nothing: a `FETCH`, or a `moq-lite-07` subscription naming every group it reads, which counts in neither `subscriptions_started` nor the viewer count. Their payload counts in `bytes`, `frames`, and `groups`. |
 | `bytes` / `frames` / `groups` | Payload delivered. `bytes` includes datagram payloads. |
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |
@@ -456,7 +460,7 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 {
   "acme": {
     "requests": 3, "sessions_started": 12, "sessions_ended": 10,
-    "sent_bytes": 1048576, "received_bytes": 524288,
+    "sent_bytes": 1048576, "received_bytes": 524288, "transmitted_bytes": 1064960,
     "sessions_refused": { "refused": 0, "unavailable": 0, "request": 0, "forbidden": 0, "membership": 0, "expired": 0 },
     "sessions_failed": { "idle_timeout": 1, "transport": 0, "application": 0, "expired": 0 },
     "announces_peak": 40, "subscriptions_peak": 900,
@@ -481,6 +485,24 @@ to and received from those sessions and HTTP requests, the same bytes a
 bucket's `paths` count. A changed label moves later presence and bytes; bytes
 before the change remain under the old label. Older readers ignore these fields
 and newer readers default missing fields to zero.
+
+`sent_bytes` counts sent payload once the peer acknowledged it, so payload on a
+stream reset before its acknowledgment, as when a subscriber skips stale groups,
+switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
+payload once it first went out on the wire instead: what a reset discarded after
+it went out still counts, what was still queued in the transport does not, and a
+retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
+the `transmitted_bytes` delta is then transport overhead alone: framing,
+acknowledgments, control, and retransmits. Take deltas, never the absolute
+difference: a `presence.json` hold starts `wire_tx` from zero, while
+`transmitted_bytes` stays cumulative like `sent_bytes`. A transport that cannot
+see when bytes go out counts them as the stream takes them, and datagrams count
+in both as the transport takes them. Payload no wire counter covers, such as
+HTTP responses, counts only in `sent_bytes`, so it never reads as overhead. A
+relay that predates the field omits it, and a sum over such a relay, as when
+merging several, omits it too rather than report overhead from part of the
+sessions behind its `wire_tx`. Read a missing `transmitted_bytes` as unknown,
+not zero.
 
 The label is the grant's `label`, a path the auth server picks to attribute
 usage, independent of the root that scopes what the session may access. A grant

@@ -9,17 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Binding::subscribe` and `Binding::open` open a request on the bound broadcast and return the result with the broadcast that answered. Use them instead of `poll_broadcast` followed by `broadcast.track(name)`: on a path a cold on-demand claim answered through a session, they follow the claim onto the job that took the path over rather than failing `Unroutable` ([#10521](https://github.com/moq-dev/moq/issues/10521)). `subscribe` registers its track subscription at once, and `open` takes a closure on `&moq_net::broadcast::Consumer` returning a `kio::Task` for any other request (metadata, datagrams, fetches, or custom queries). Each returns an owned `kio::Pending` of a `binding::Open`, so dropping it releases the demand. `Binding` is now `Clone`.
+- `Binding::poll_closed` (and `Source::closed` with the `async` feature) waits until the bound broadcast ends, following it onto another identity that took its path over while the source holds it provisionally.
+- `Source::pinned` holds a given broadcast for good, for one requested by identity or handed out by a follower, and `Source::settle` holds the current one for good and returns it.
 - `sync::Consumer::poll_changed` (and `changed` with the `async` feature) waits until the playout schedule differs from a `sync::Schedule` read earlier with `Consumer::schedule`, and returns the new one. It resolves on a re-pinned reference, a moved delay, a lost anchor, or a producer reset onto a clock that schedules differently, and stays parked through anything that moves no due time. A presenter asleep on a picture's due time can wake and re-schedule instead of polling. `Schedule::due` and `Schedule::delay` read the snapshot it waits on.
 - MP4 and Matroska import fill a video rendition's `projection` and `stereo` from Spherical Video V2's `sv3d`/`st3d` boxes and Matroska's `Projection`/`StereoMode`, and Opus channel mapping family 2 (raw Opus, Matroska, and other OpusHead sources) imports with `layout: "ambisonic"`. What the catalog cannot describe is refused with `fmp4::Error::UnsupportedSpatial`, `mkv::Error::UnsupportedSpatial`, or `opus::Error::UnsupportedChannelCount`: a cubemap or mesh projection, a nonzero pose, uncentred or vertically cropped equirectangular bounds, a stereo packing other than mono, left-right, or top-bottom with the left eye first, and family 2 at zeroth order or with RFC 8486's non-diegetic stereo pair.
 - fMP4 carries surround Opus: a `dOps` channel mapping table (family 1, 2, or 255) imports into the OpusHead description, and an exported `dOps` writes the description's table back instead of refusing it with `opus::Error::UnsupportedMappingFamily`. Family 3, whose OpusHead carries a demixing matrix rather than a table, is still refused both ways.
+- fMP4 export of a headless Opus rendition (no description) with 3 to 8 channels and no `layout` writes a family 1 `dOps` in Vorbis channel order, as TS import assumes, instead of refusing it with `opus::Error::UnsupportedChannelCount`.
 - `container::mp4::Chapter` and a `chapters` argument to `container::mp4::Export::finish` and `container::mp4::repair` write chapters into a finished MP4, both as Nero's `chpl` box and as a QuickTime chapter text track that the first track references. A chapter is a `Timestamp` on the recorded broadcast's timeline and a title; one before the first sample or after the last is dropped, and more than 255 chapters or a title over 255 bytes is refused with `fmp4::Error::TooManyChapters` or `fmp4::Error::ChapterTitleTooLong`. The limits count the chapters written, not those dropped. A text track counts milliseconds, or a coarser unit for a chapter over 24 days. `finish(&[])` writes no chapters, while `repair(.., &[])` keeps the chapters a finished file already lists (it finishes one whose chapters or trailer are damaged without them), so only `repair(.., chapters)` replaces them.
 - `container::mp4::Export::stop` ends a recording before the broadcast does: `next` still returns the fragment each track was buffering, then `None`, so `finish` indexes it.
 - `container::fmp4::Muxer::picture_size` reads the picture size a group's keyframe declares in band, so a fetch-on-demand consumer can tell which side of an in-band resize a group falls on.
-- `container::Producer::fail` finishes a track with an error instead of aborting it: every group written stays readable, and a reader reaching the end gets the error instead of the end of stream.
 - `container::Consumer::arrival` reports when the frame the latest read returned landed in this node's cache, so a decoder downstream can tell network delay from its own.
 
 ### Changed
 
+- `Source::new` holds a broadcast for good once a track answers on it. Until then, a track failing on it, or the broadcast closing, requests the path again and moves the source onto the answer when another identity serves it, holding that one for good, otherwise reporting the track's own failure. A path hands off at most once, so a close never asks a claim for a job again. The catalog, `subscribe_track`, the container exports, JSON entries, and the `Binding` openers all hand off this way, so a reader resolving a cold on-demand path reads the claim's job. Nothing was read from the broadcast left behind, so no output splices two identities. `Binding::poll_broadcast` and `Source::resolve` hand out the broadcast held at the time without settling it. A snapshot JSON entry's `subscribe` now waits for its track to answer.
+- `codec::opus::Mapping::new` and `codec::opus::Config::parse` refuse channel mapping family 3 with `opus::Error::UnsupportedMappingFamily(3)` for every OpusHead source (raw Opus, Matroska, MSF, GStreamer caps), rather than reading its RFC 8486 demixing matrix as a channel table.
 - [**breaking**] `catalog::hang::Container` is now `catalog::hang::Wire`, and `import::Container` is now `import::Demuxer`, so `hang::catalog::Container` and the `container::Container` trait are the only types named `Container`.
 - [**breaking**] `container::Read::Gap::duration` and `container::Producer::reorder` take a `std::time::Duration` rather than a `Timestamp` used as a span, as do `codec::h264::Import::observe_reorder` and `codec::h265::Import::observe_reorder`. `container::Frame::duration` stays a `Timestamp`, since fMP4 writes it back at the track's own timescale and needs it exact.
 - `codec::legacy` is public, so `Error::Legacy` wraps a nameable `codec::legacy::Error`.
@@ -29,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A TS import's catalog goes out with the first media instead of waiting two seconds to measure `mpegts.muxRate`, which arrives as a catalog update once a PCR window measures it. An export with no `with_mux_rate` waits up to one window for it before it subscribes the tracks, so a padded export still starts padded; a variable-rate source costs it that one wait.
 - [**breaking**] Declare per-track archive durations from GOP hints or the first completed record.
 - [**breaking**] Update the re-exported `mp4_atom` to 0.17, whose `Trun.entries` is now `Trun.samples`: a run without per-sample fields decodes as a count, so a moof of field-less runs no longer materializes an entry per sample before import refuses it. Read entries with `trun.samples.iter()` and build them with `samples: entries.into()`. `TrunEntry::cts` widens to `i64` (a version 0 offset is unsigned), `EsDescriptor` gains its optional fields, and `Dref.urls` becomes typed `entries`. `Dops` gains `channel_mapping: Option<OpusChannelMapping>` (`None` for family 0).
+- Parses H.264 with kodecs-h264 0.3, now MIT OR Apache-2.0, and H.265 with kodecs-h265 0.2.
 
 ### Fixed
 
@@ -39,6 +45,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declaring a catalog rendition costs the same however many the catalog already holds: it is checked on its own rather than by cloning and serializing the whole catalog, which made N tracks cost N².
 - `container::Consumer` no longer plays a backlog that landed before its first read from the oldest group: until the first item, the start moves past each group whose first frame trails the newest content by more than the max delay plus the warmup, as `@moq/hang`'s consumer does, keeping the group covering the live edge less `Delay::min` and the warmup. A join starts at the same group in Rust and the browser. Once reading begins, only a blocking group is skipped, as before.
 - fMP4 import applies each track's edit list to its frame timestamps and drops the samples before the edit, such as AAC priming, along with the video samples decoding from a dropped sync sample, and a passthrough init no longer carries the `edts`. A consumer that offsets AAC priming itself must stop, or it shifts the track twice. An edit list it can't reduce to one shift (several media edits, or a rate other than 1) is refused with `Error::UnsupportedEditList`.
+
+## [0.10.25](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.24...moq-mux-v0.10.25) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-msf, moq-json, moq-binary, moq-loc
+
+## [0.10.24](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.23...moq-mux-v0.10.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.23](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.22...moq-mux-v0.10.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.22](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.21...moq-mux-v0.10.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.21](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.20...moq-mux-v0.10.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.20](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.19...moq-mux-v0.10.20) - 2026-11-03
+
+### Other
+
+- backport main's benchmark cases to release for the pre-cut pairing
+
+## [0.10.19](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.18...moq-mux-v0.10.19) - 2026-10-30
+
+### Fixed
+
+- *(mux)* preserve Opus timing in fMP4 exports (backport #7118)
+
+## [0.10.18](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.17...moq-mux-v0.10.18) - 2026-10-28
+
+### Fixed
+
+- *(mux)* backport malformed container import checks
+- *(moq-mux)* send the H.265 picture aspect, not the pixel aspect (backport #5574)
+
+### Fixed
+
+- Refuse malformed MKV hierarchy, incomplete elements, zero timestamp scales, duplicate or zero track numbers, and block timestamp overflow.
+- MKV audio/video tracks and FLV tags with unsupported codecs now fail the import instead of being silently dropped. Transcode or remove unsupported tracks before importing.
+- Preserve VP9 keyframe dimensions up to 65536 instead of wrapping them to zero.
+
+## [0.10.17](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.16...moq-mux-v0.10.17) - 2026-10-22
+
+### Other
+
+- backport main's benchmarks to release for before/after runs
+
+## [0.10.16](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.15...moq-mux-v0.10.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.15](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.14...moq-mux-v0.10.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.14](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.13...moq-mux-v0.10.14) - 2026-10-14
+
+### Fixed
+
+- *(mux)* an unset host clock publishes without a wall mapping ([#5448](https://github.com/moq-dev/moq/pull/5448))
+
+## [0.10.13](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.12...moq-mux-v0.10.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.12](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.11...moq-mux-v0.10.12) - 2026-10-11
+
+### Fixed
+
+- *(mux)* keep the last good parameter sets when refusing a TS access unit
+- *(mux)* refuse damaged TS units without ending ingest (backport #4733)
+
+### Other
+
+- Merge pull request #5124 from moq-dev/backport/ts-damaged-units
+- *(mux)* note the per-PES parameter set rollback, and drop 'refused whole'
 
 ## [0.10.11](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.10...moq-mux-v0.10.11) - 2026-10-05
 

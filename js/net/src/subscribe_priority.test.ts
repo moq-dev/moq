@@ -59,7 +59,7 @@ async function priority(track: TrackProducer, want: number): Promise<void> {
 	while (topPolicy(track.subscription.peek())?.priority !== want) await track.subscription.changed();
 }
 
-test.each([Lite.ALPN_07_WIP, ...Object.values(Ietf.ALPN)])(
+test.each([Lite.ALPN_07, ...Object.values(Ietf.ALPN)])(
 	"%s follows the aggregate priority upstream",
 	async (protocol) => {
 		const origin = new OriginProducer();

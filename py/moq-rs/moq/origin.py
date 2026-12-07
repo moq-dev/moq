@@ -38,7 +38,8 @@ each broadcast's exact path, so subscribers can enumerate broadcasts from routes
 
 AnnounceEvent = MoqAnnounceEvent
 """What :class:`AnnounceConsumer` yields: :data:`AnnounceEventPresent` or
-:data:`AnnounceEventAbsent`, each carrying an :data:`Announce` as ``announce``.
+:data:`AnnounceEventAbsent`, each carrying an :data:`Announce` as ``announce``, or
+:data:`AnnounceEventUnknown`.
 
 Another publisher identity taking a path over keeps it present; hold
 :meth:`OriginConsumer.follow` to see the broadcast change.
@@ -50,6 +51,9 @@ AnnounceEventPresent = MoqAnnounceEvent.PRESENT
 AnnounceEventAbsent = MoqAnnounceEvent.ABSENT
 """No route covers the path any more, whether its origin withdrew it or this side
 let go of it; carries its last route."""
+
+AnnounceEventUnknown = MoqAnnounceEvent.UNKNOWN
+"""An event this version cannot name yet: read past it."""
 
 
 class AnnounceConsumer(_Stream[MoqAnnounceEvent]):
@@ -122,14 +126,14 @@ class BroadcastRequest:
     def route(self, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
         """Answer with the path's own exact :class:`Route`, owning a new broadcast.
 
-        Unless ``identity`` names one, the route takes the identity its claim lends when it
-        first announces or :attr:`Route.identity` first reads it, so readers that resolved the
-        path through the claim continue on it; its end then moves the claim to a fresh
-        identity, so a job that restarts is a new stream. A claim that names its identity lends
-        none, and the route mints its own. Created visible, it announces now and answers the
-        waiting requesters; created ``hidden``, they wait until :meth:`Route.announce`, so the
-        job can fill its catalog first, and cancelling the route before then refuses them.
-        Ending the route withdraws only this path.
+        The route mints its own identity unless ``identity`` names one, so a job that restarts
+        is a new stream and the claim keeps its identity. A reader that resolved the path
+        through the claim meets the job's identity as a new stream. Created visible, it
+        announces now and releases the waiting requesters, which resolve the job; created
+        ``hidden``, they wait until :meth:`Route.announce`, so the job can fill its catalog
+        first, and cancelling the route before then refuses them. Ending the route withdraws
+        only this path. At the claim's own prefix the job may cost no more than the claim: a
+        pricier one raises ``Unroutable`` and refuses the requesters.
         """
         return Route(self._inner.route(MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 
@@ -166,21 +170,17 @@ class Route:
         return self._broadcast
 
     @property
-    def identity(self) -> Identity | None:
-        """The stream this route serves now.
-
-        A named identity never changes. A job's route takes its claim's current one when it
-        first announces or when this first reads it. Read first, the job announces under it,
-        and :meth:`announce` fails with ``Unroutable`` once the claim has moved past it, so a
-        signer built from it stays valid. Withdrawing and announcing keep it. Once cancelled,
-        it is the last one read or announced, or ``None`` for a hidden route that did neither."""
+    def identity(self) -> Identity:
+        """The stream this route serves, minted at creation unless one was named, and kept
+        across :meth:`withdraw`, :meth:`announce`, and cancellation."""
         return self._inner.identity()
 
     def announce(self) -> None:
         """Make the route visible, or keep it so.
 
         A route from :meth:`BroadcastRequest.route` also answers the requesters waiting on
-        its path. Raises ``moq.Error.Closed`` once its broadcast closed.
+        its path. Raises ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable``
+        when a job's route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.announce()
 
@@ -195,7 +195,8 @@ class Route:
         """Re-price the route in place: lower wins among routes covering the same prefix.
 
         A hidden route keeps the price for when it next announces. Raises
-        ``moq.Error.Closed`` once its broadcast closed.
+        ``moq.Error.Closed`` once its broadcast closed, and ``Unroutable`` when a job's
+        route would cost more than its visible claim at the claim's own prefix.
         """
         self._inner.set_cost(cost)
 
@@ -233,12 +234,15 @@ class Claim(_Stream[BroadcastRequest]):
     def identity(self) -> Identity:
         """The stream this claim serves now.
 
-        A named identity never changes. Unnamed, the claim moves to a fresh one each time a
-        job holding its current one ends. Withdrawing and announcing keep it."""
+        Minted at creation unless one was named, and kept whatever its jobs do."""
         return self._inner.identity()
 
     def announce(self) -> None:
-        """Make the claim visible, or keep it so."""
+        """Make the claim visible, or keep it so.
+
+        Raises ``Unroutable``, staying hidden, when it would cost less than a visible job's
+        route at its own prefix.
+        """
         self._inner.announce()
 
     def withdraw(self) -> None:
@@ -251,7 +255,8 @@ class Claim(_Stream[BroadcastRequest]):
     def set_cost(self, cost: int) -> None:
         """Re-price the claim in place: lower wins among routes covering the same prefix.
 
-        A hidden claim keeps the price for when it next announces.
+        A hidden claim keeps the price for when it next announces. Raises ``Unroutable``
+        when the claim would cost less than a visible job's route at its own prefix.
         """
         self._inner.set_cost(cost)
 
@@ -336,8 +341,14 @@ class OriginProducer:
     :class:`OriginConsumer`.
     """
 
-    def __init__(self, *, cache_capacity_bytes: int | None = None) -> None:
-        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes))
+    def __init__(self, *, cache_capacity_bytes: int | None = None, proxy: bool = False) -> None:
+        """Create an origin.
+
+        Set ``proxy`` to forward broadcasts between sessions, as a relay does: a
+        moq-lite-07 peer then also sees broadcasts this origin learned from its
+        other sessions, not only those published on it.
+        """
+        self._inner = MoqOriginProducer(MoqOriginConfig(cache_capacity_bytes=cache_capacity_bytes, proxy=proxy))
 
     @classmethod
     def _from_inner(cls, inner: MoqOriginProducer) -> OriginProducer:

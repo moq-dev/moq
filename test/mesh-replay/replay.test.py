@@ -418,9 +418,9 @@ class BuildTest(unittest.TestCase):
         # A newer session wins; the older one ending changes nothing.
         events.append({"event": "connect", "id": "bb", "peer": "a", "t": 2.0})
         with log.open("a") as f:
-            f.write("ten\n" + line("bb", "moq-lite-07-wip"))
+            f.write("ten\n" + line("bb", "moq-lite-07"))
         events.append({"event": "end", "id": "aa", "peer": "a", "t": 3.0})
-        self.assertEqual(versions(), {"a-b": "moq-lite-07-wip"})
+        self.assertEqual(versions(), {"a-b": "moq-lite-07"})
         events.append({"event": "end", "id": "bb", "peer": "a", "t": 4.0})
         self.assertEqual(versions(), {"a-b": "down"})
         # A restarted acceptor holds none of its last process's sessions.
@@ -436,27 +436,27 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(versions(), {"a-b": "down"})
         events.append({"event": "connect", "id": "dd", "peer": "a", "t": 7.0})
         with log.open("a") as f:
-            f.write(line("dd", "moq-lite-07-wip"))
-        self.assertEqual(versions(), {"a-b": "moq-lite-07-wip"})
+            f.write(line("dd", "moq-lite-07"))
+        self.assertEqual(versions(), {"a-b": "moq-lite-07"})
         negotiated.restart()
         self.assertEqual(versions(), {"a-b": "down"})
         # On the old build, the dialer dials its own link too.
         run.relays["c"].build = old
         self.assertEqual(versions(), {"a-b": "down", "c-b": "down"})
-        self.assertTrue(replay.is_lite07("moq-lite-07-wip") and replay.is_lite07("moq-lite-07"))
+        self.assertTrue(replay.is_lite07("moq-lite-07") and replay.is_lite07("moq-lite-07"))
         self.assertFalse(replay.is_lite07("moq-lite-06") or replay.is_lite07("down"))
 
     def test_the_report_lists_each_event_that_moved_a_link(self):
         events = [
             {"name": "start", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
             {"name": "kill b", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
-            {"name": "roll a to new", "versions": {"a-b": "moq-lite-07-wip"}},
+            {"name": "roll a to new", "versions": {"a-b": "moq-lite-07"}},
         ]
         self.assertEqual(
             replay.version_rows(events),
             [
                 "| start | moq-lite-06 2 | - |",
-                "| roll a to new | moq-lite-07-wip 1 | a-b: moq-lite-06 to moq-lite-07-wip; a-c: moq-lite-06 to - |",
+                "| roll a to new | moq-lite-07 1 | a-b: moq-lite-06 to moq-lite-07; a-c: moq-lite-06 to - |",
             ],
         )
         mesh = {"links": [{"build": None}, {"build": "old"}], "diameter": {"old": 1, "new": 2}}

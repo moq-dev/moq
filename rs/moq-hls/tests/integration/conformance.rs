@@ -90,7 +90,7 @@ async fn segments_match_their_manifests() {
 		if i == CHUNKS / 3 {
 			// What a publisher's estimator writes back: the rendition keeps its identity and its URLs.
 			// A published jitter only ever rises, so the edit raises it and never lowers it.
-			let mut catalog = catalog.modify(catalog.next_timestamp()).expect("catalog open");
+			let mut catalog = catalog.modify(None).expect("catalog open");
 			for config in catalog.video.renditions.values_mut() {
 				config.bitrate = Some(1_234_567);
 				config.jitter = config.jitter.max(Some(Duration::from_millis(40)));
@@ -469,6 +469,12 @@ impl Seen {
 				number += 1;
 			}
 		}
+
+		// An ended playlist stops on its last segment, with no gap after it.
+		assert!(
+			!body.contains("#EXT-X-ENDLIST") || listed.last().is_none_or(|(_, segment)| !segment.gap),
+			"{uri} ends on a gap:\n{body}"
+		);
 
 		let playlist = self.playlists.entry(uri.to_string()).or_default();
 		if let (Some((first, _)), Some((&last, _))) = (listed.first(), playlist.last_key_value()) {

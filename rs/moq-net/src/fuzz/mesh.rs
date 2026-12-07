@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::Path;
-use crate::route::NodeId;
+use crate::route::NodeName;
 use crate::route::node::{self, Msg, Output, Stream};
 use crate::route::relay::{Change, Edit, Hop, Offer, Port, Role};
 
@@ -61,7 +61,7 @@ struct Held {
 	route: crate::origin::RouteInfo,
 }
 
-type ServedKey = (NodeId, Path, crate::Identity);
+type ServedKey = (NodeName, Path, crate::Identity);
 
 /// One upstream session and what it serves into the origin.
 struct Upstream {
@@ -164,12 +164,12 @@ impl RouteMesh {
 	}
 
 	/// The forwarding node `r` behind the upstream neighbours.
-	fn relay(r: usize) -> NodeId {
+	fn relay(r: usize) -> NodeName {
 		route_id(1_000 + r as u64)
 	}
 
 	/// The upstream neighbour `i`.
-	fn upstream(i: usize) -> NodeId {
+	fn upstream(i: usize) -> NodeName {
 		route_id(100 + i as u64)
 	}
 

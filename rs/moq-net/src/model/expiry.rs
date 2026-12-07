@@ -52,25 +52,19 @@ pub(super) struct Wakes {
 #[derive(Default)]
 struct Parked {
 	/// Reads by deadline, in floored micros: never later than the exact deadline, so a
-	/// write that crosses one is never skipped.
-	deadlines: BTreeMap<u64, kio::WaiterList>,
-	/// The `deadlines` size that sweeps out the lists every reader has left. A read that
-	/// returns or is dropped leaves its deadline behind, and distinct budgets never share one.
-	deadlines_sweep: usize,
+	/// write that crosses one is never skipped. A read that returns or is dropped leaves its
+	/// deadline behind, and distinct budgets never share one, so it is swept.
+	deadlines: Swept<u64>,
 	/// Reads by their group's key, woken when a group lands above them.
 	landings: BTreeMap<u64, kio::WaiterList>,
 	/// `landings` for groups held from another copy, also woken by their own group
 	/// landing here. Kept apart because this track may never have held them, so falling
 	/// below its oldest group does not end them; their readers leaving does.
-	held: BTreeMap<u64, kio::WaiterList>,
-	/// The `held` size that sweeps out the lists every reader has left.
-	held_sweep: usize,
+	held: Swept<u64>,
 	/// Exact cache arrivals, independent of the live edge and neighbouring groups.
-	arrivals: BTreeMap<u64, kio::WaiterList>,
-	arrival_sweep: usize,
+	arrivals: Swept<u64>,
 	/// Reads by wall-clock deadline, released by the pool's driver.
-	wall: BTreeMap<crate::clock::Instant, kio::WaiterList>,
-	wall_sweep: usize,
+	wall: Swept<crate::clock::Instant>,
 	/// The earliest `wall` deadline the pool was asked to release, so arming a later one
 	/// skips the pool's lock.
 	wall_armed: Option<crate::clock::Instant>,
@@ -85,11 +79,40 @@ fn sweep_at(len: usize) -> usize {
 	(len * 2).max(HELD_SWEEP_MIN)
 }
 
-/// An index drained to `len` lists: bring its next sweep down to match, so what it can hold of
-/// departed readers follows what it holds now rather than its peak. Only ever down: a drain
-/// that raised it could keep pace with the departed keys and never sweep them.
-fn lower(sweep: usize, len: usize) -> usize {
-	sweep.min(sweep_at(len))
+/// An index of parked reads whose readers may leave without waking it, so it sweeps out
+/// the lists every reader has left once it doubles: parking N reads costs O(N), not O(N²).
+/// Swept on registration rather than on wake, which every insert or write takes.
+struct Swept<K> {
+	lists: BTreeMap<K, kio::WaiterList>,
+	/// The `lists` size that sweeps next.
+	sweep: usize,
+}
+
+impl<K> Default for Swept<K> {
+	fn default() -> Self {
+		Self {
+			lists: BTreeMap::new(),
+			sweep: 0,
+		}
+	}
+}
+
+impl<K: Ord> Swept<K> {
+	/// Park `waiter` under `key`, first sweeping the departed lists if the index doubled.
+	fn register(&mut self, key: K, waiter: &kio::Waiter) {
+		if self.lists.len() >= self.sweep {
+			self.lists.retain(|_, list| !list.is_empty());
+			self.sweep = sweep_at(self.lists.len());
+		}
+		self.lists.entry(key).or_default().register(waiter);
+	}
+
+	/// The index was drained: bring its next sweep down to match, so what it can hold of
+	/// departed readers follows what it holds now rather than its peak. Only ever down: a
+	/// drain that raised it could keep pace with the departed keys and never sweep them.
+	fn drained(&mut self) {
+		self.sweep = self.sweep.min(sweep_at(self.lists.len()));
+	}
 }
 
 impl Default for Wakes {
@@ -117,14 +140,14 @@ impl Wakes {
 		let mut woken = Vec::new();
 		{
 			let mut parked = self.parked.lock();
-			while let Some(entry) = parked.deadlines.first_entry()
+			while let Some(entry) = parked.deadlines.lists.first_entry()
 				&& *entry.key() <= at
 			{
 				woken.push(entry.remove());
 			}
-			let earliest = parked.deadlines.first_key_value().map_or(u64::MAX, |(at, _)| *at);
+			let earliest = parked.deadlines.lists.first_key_value().map_or(u64::MAX, |(at, _)| *at);
 			self.earliest.store(earliest, Ordering::Relaxed);
-			parked.deadlines_sweep = lower(parked.deadlines_sweep, parked.deadlines.len());
+			parked.deadlines.drained();
 		}
 		woken.iter_mut().for_each(kio::WaiterList::wake);
 	}
@@ -139,14 +162,10 @@ impl Wakes {
 		if deadline == u64::MAX {
 			return;
 		}
+		// A sweep may leave `earliest` below every deadline left, which only costs the next
+		// write the lock: `presented` recomputes it.
 		let mut parked = self.parked.lock();
-		if parked.deadlines.len() >= parked.deadlines_sweep {
-			parked.deadlines.retain(|_, list| !list.is_empty());
-			// `earliest` may now be below every deadline left, which only costs the next write
-			// the lock: `presented` recomputes it.
-			parked.deadlines_sweep = sweep_at(parked.deadlines.len());
-		}
-		parked.deadlines.entry(deadline).or_default().register(waiter);
+		parked.deadlines.register(deadline, waiter);
 		self.earliest.fetch_min(deadline, Ordering::Relaxed);
 	}
 
@@ -160,11 +179,7 @@ impl Wakes {
 	) -> Option<Option<crate::clock::Instant>> {
 		let mut parked = self.parked.lock();
 		// A swept deadline may stay armed with the pool, which then releases nothing.
-		if parked.wall.len() >= parked.wall_sweep {
-			parked.wall.retain(|_, list| !list.is_empty());
-			parked.wall_sweep = sweep_at(parked.wall.len());
-		}
-		parked.wall.entry(at).or_default().register(waiter);
+		parked.wall.register(at, waiter);
 		if parked.wall_armed.is_some_and(|armed| armed <= at) {
 			return None;
 		}
@@ -182,13 +197,13 @@ impl Wakes {
 		let mut woken = Vec::new();
 		let next = {
 			let mut parked = self.parked.lock();
-			while let Some(entry) = parked.wall.first_entry()
+			while let Some(entry) = parked.wall.lists.first_entry()
 				&& *entry.key() <= now
 			{
 				woken.push(entry.remove());
 			}
-			parked.wall_armed = parked.wall.first_key_value().map(|(at, _)| *at);
-			parked.wall_sweep = lower(parked.wall_sweep, parked.wall.len());
+			parked.wall_armed = parked.wall.lists.first_key_value().map(|(at, _)| *at);
+			parked.wall.drained();
 			parked.wall_armed
 		};
 		woken.iter_mut().for_each(kio::WaiterList::wake);
@@ -224,26 +239,13 @@ impl Wakes {
 	/// above it lands.
 	pub(super) fn watch_held(&self, key: u64, waiter: &kio::Waiter) {
 		let mut parked = self.parked.lock();
-		let parked = &mut *parked;
-		// Sweep only once the map has doubled, so each sweep is paid for by the keys
-		// added before it: a switch holding N groups costs O(N), not O(N²). Here rather
-		// than in `landed`, which every insert takes.
-		if parked.held.len() >= parked.held_sweep {
-			parked.held.retain(|_, list| !list.is_empty());
-			parked.held_sweep = sweep_at(parked.held.len());
-		}
-		parked.held.entry(key).or_default().register(waiter);
+		parked.held.register(key, waiter);
 		self.landing_waiters.store(true, Ordering::Relaxed);
 	}
 
 	/// Park until this exact group is cached, or a declared boundary excludes it.
 	pub(super) fn watch_arrival(&self, key: u64, waiter: &kio::Waiter) {
-		let mut parked = self.parked.lock();
-		if parked.arrivals.len() >= parked.arrival_sweep {
-			parked.arrivals.retain(|_, list| !list.is_empty());
-			parked.arrival_sweep = sweep_at(parked.arrivals.len());
-		}
-		parked.arrivals.entry(key).or_default().register(waiter);
+		self.parked.lock().arrivals.register(key, waiter);
 	}
 
 	/// Wake only cache arrivals whose outcome this insertion or boundary changes.
@@ -252,10 +254,10 @@ impl Wakes {
 		let mut woken = Vec::new();
 		{
 			let mut parked = self.parked.lock();
-			while let Some(at) = parked.arrivals.range(groups).next().map(|(at, _)| *at) {
-				woken.extend(parked.arrivals.remove(&at));
+			while let Some(at) = parked.arrivals.lists.range(groups).next().map(|(at, _)| *at) {
+				woken.extend(parked.arrivals.lists.remove(&at));
 			}
-			parked.arrival_sweep = lower(parked.arrival_sweep, parked.arrivals.len());
+			parked.arrivals.drained();
 		}
 		woken.iter_mut().for_each(kio::WaiterList::wake);
 	}
@@ -278,12 +280,12 @@ impl Wakes {
 			while let Some(at) = parked.landings.range(from..key).next().map(|(at, _)| *at) {
 				woken.extend(parked.landings.remove(&at));
 			}
-			while let Some(at) = parked.held.range(from..=key).next().map(|(at, _)| *at) {
-				woken.extend(parked.held.remove(&at));
+			while let Some(at) = parked.held.lists.range(from..=key).next().map(|(at, _)| *at) {
+				woken.extend(parked.held.lists.remove(&at));
 			}
-			parked.held_sweep = lower(parked.held_sweep, parked.held.len());
+			parked.held.drained();
 			self.landing_waiters.store(
-				!parked.landings.is_empty() || !parked.held.is_empty(),
+				!parked.landings.is_empty() || !parked.held.lists.is_empty(),
 				Ordering::Relaxed,
 			);
 		}
@@ -298,11 +300,15 @@ impl Wakes {
 			self.landing_waiters.store(false, Ordering::Relaxed);
 			std::mem::take(&mut *parked)
 		};
-		let lists = parked.deadlines.into_values().chain(parked.landings.into_values());
+		let lists = parked
+			.deadlines
+			.lists
+			.into_values()
+			.chain(parked.landings.into_values());
 		let lists = lists
-			.chain(parked.held.into_values())
-			.chain(parked.wall.into_values())
-			.chain(parked.arrivals.into_values());
+			.chain(parked.held.lists.into_values())
+			.chain(parked.wall.lists.into_values())
+			.chain(parked.arrivals.lists.into_values());
 		for mut list in lists {
 			list.wake();
 		}
@@ -319,7 +325,7 @@ impl Wakes {
 	/// How many media and wall-clock deadlines are indexed, live or not.
 	pub(super) fn deadlines_indexed(&self) -> (usize, usize) {
 		let parked = self.parked.lock();
-		(parked.deadlines.len(), parked.wall.len())
+		(parked.deadlines.lists.len(), parked.wall.lists.len())
 	}
 }
 
@@ -370,7 +376,7 @@ mod test {
 			reader = Some(waiter);
 		}
 		assert!(
-			wakes.parked.lock().held.len() <= HELD_SWEEP_MIN,
+			wakes.parked.lock().held.lists.len() <= HELD_SWEEP_MIN,
 			"the readers that left are swept"
 		);
 	}
@@ -411,8 +417,8 @@ mod test {
 		for i in 0..1_024u64 {
 			{
 				let parked = wakes.parked.lock();
-				media_sweeps += usize::from(parked.deadlines.len() >= parked.deadlines_sweep);
-				wall_sweeps += usize::from(parked.wall.len() >= parked.wall_sweep);
+				media_sweeps += usize::from(parked.deadlines.lists.len() >= parked.deadlines.sweep);
+				wall_sweeps += usize::from(parked.wall.lists.len() >= parked.wall.sweep);
 			}
 			let waiter = parked();
 			let budget = Duration::from_secs(1) + Duration::from_micros(i);

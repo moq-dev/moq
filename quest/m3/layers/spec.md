@@ -81,6 +81,8 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
   version, duration strings, out-of-range fields). Keep `hang::catalog` and
   `drafts/draft-lcurley-moq-hang.md` unchanged.
 
+Decided 2026-12-06 (maintainer, `/quest-import` of [moq-dev/moq#10930](https://github.com/moq-dev/moq/issues/10930)): ✅ support per-orientation picture placements (landscape/portrait) matched to the video rendition's aspect (rejected: keying placements by explicit rendition name or arbitrary aspect shape). Specify how a composition declares each orientation's canvas and picture placements, how a player selects the matching placement set for the rendition it picked, and that when a placement set for that orientation is absent, picture rendering falls back to the main rendition (the composition broadcast's optional fallback `catalog.json` video) alone while unmuted source audio remains subscribed and mixed.
+
 ## Waiting
 
 - Maintainer (action): delete the stale upstream branch `quest/m3/layers/spec`

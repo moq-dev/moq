@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+
 ### Fixed
 
 - The openh264 decoder outputs a Main or High H.264 picture as soon as it decodes when the SPS rules reordering out (picture order count type 2, or a VUI `max_num_reorder_frames` of 0). openh264 used to hold each such picture until the next access unit arrived, a frame interval of decode latency (50 ms at 20 fps) for streams from hardware encoders such as VA-API.
@@ -17,15 +21,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `capture::cameras()` lists a webcam once with the `pipewire` feature: the dedupe read `api.v4l2.path`, which a PipeWire registry global lacks, and now reads `object.path`.
 - A PipeWire camera that another client already runs opens and captures, sharing that client's mode, where it used to time out waiting for a format or a frame.
 - The `pipewire` feature builds next to GUI toolkits that use ashpd's `async-io` backend, such as GPUI. moq-video now uses that backend too, since ashpd refuses to build with both. The portal calls still work under tokio, because zbus runs the D-Bus connection on its own thread.
+- On Windows, resizing a GPU frame along one axis only, such as 1920x1080 to 640x1080, scales on the CPU. The Direct3D 11 video processor corrupted those on an NVIDIA RTX 500: a doubled first row, or a wrong picture when only the height changed.
 - Windows display and window capture (WGC) honors `capture::Config::width` and `height`, as ScreenCaptureKit does: it scales on the GPU while it converts to NV12, where it used to convert every frame at the full screen size and leave the scaling to the caller.
 - The Media Foundation encoder hands out each access unit as it is encoded: after a frame goes in, `encode` waits for that frame's output, unless the MFT already asks for more input. It used to collect only output already queued when the frame went in, so every frame came out a frame interval late (50 ms at 20 fps on an NVIDIA RTX 500). An MFT that asks for the next frame before handing this one out, because it holds a frame for the next one or takes several inputs ahead, hands it out with a later call, without the encode call waiting for it.
 
 ### Added
 
+- `encode::Config::qp` bounds the quantizer the rate control may pick on every encoder backend, through `encode::Qp { min, max }`. The floor (`min`) defaults to each backend's own and lets the rate control code finer when the cap allows; the ceiling (`max`) is unset by default, and a frame the cap cannot code that finely spends past the cap instead of blurring, except that openh264 both skips frames and runs somewhat over the cap (12% over it on noise at QP 34) and VideoToolbox may drop frames. openh264 refuses a ceiling below 12, the finest it codes, VA-API a ceiling of 0, and Media Foundation a bound the caller set outside the range its encoder advertises, all at open. A ceiling below a backend's floor lowers it, except where the backend cannot hold the ceiling. A ceiling keeps a still screen sharp across keyframes: at 640x360, QP 34 took VA-API's second keyframe of a still, detailed picture from 12 KB to 87 KB on an Intel Meteor Lake iGPU, and Media Foundation's from 11 KB at 13 dB PSNR to 89 KB at 29 dB on an NVIDIA RTX 500. openh264, VideoToolbox, Media Foundation, NVENC, VA-API, and V4L2 apply the bounds, and MediaCodec requests them (Android 12 and later). `Applied`'s controls name the bounds that took effect.
 - `capture::portal::Selection::restore_token` watches the portal restore token (`RestoreTokenConsumer::changed` reports the latest token, or `None` once cleared, coalescing changes in between), and `with_restore_token` seeds one, so a caller can persist a screen-cast grant across processes and skip the picker on a compositor that keeps grants. `RestoreToken` redacts itself in `Debug` output.
 - `encode::Config::resize` scales a frame at another size inside the encoder, so a `Sink` does it on its own thread rather than the caller's.
-- `encode::Config::qp_floor` sets the finest quantizer openh264's and VideoToolbox's rate control may pick. Unset keeps today's floors; a lower one lets the rate control code finer when the cap allows.
+- `encode::Config::frame_drops` decides whether rate control may drop a frame to hold the cap: `FrameDrops::Allowed` (the default) keeps each backend's behavior, and `FrameDrops::Never` codes every frame, letting the stream run over the cap while a scene needs more than the cap at the coarsest quantizer `Config::qp` allows. `Never` is a guarantee: openh264 turns its frame skipping off, VideoToolbox keeps its average bitrate and leaves off the data-rate limit it drops frames to hold (measured rather than documented, and it keeps any `Qp::max` ceiling, which an M5 Pro never dropped a frame under), V4L2 disables the driver's frame-skip mode, and VA-API and NVENC never drop. A backend that cannot confirm it refuses to open: Media Foundation and MediaCodec always, and V4L2 on a driver without a frame-skip control. `Backend::Auto` then falls past it (to openh264 on Android), `Backend::Hardware` fails when no hardware confirms, and a named backend fails with the reason. `encode::Applied::frame_drops` reports what the backend rules out, `Never` from VA-API and NVENC whatever was asked.
 - `decode::Consumer::arrival` reports when the access unit behind the latest picture read landed in the cache, the video counterpart of `moq_audio::decode::Consumer::arrival`. Pictures a decoder reorders or holds back keep their own access unit's arrival, so a player can tell network delay from decode delay.
+- `capture::desktop()` lists what a source picker shows, in one call on macOS, Windows, and X11: the displays, the windows, and the apps that own them. Each `Window` says whether it is `minimized` and carries its `placements`: its rectangle clipped to each display it shows on, in that display's pixels. Each `App` has an id that survives a restart: the bundle identifier on macOS, the application user model id or executable path on Windows, and the `WM_CLASS` class on X11.
+- `capture::icon(app, size)` returns an app's icon as straight-alpha RGBA scaled to fit `size`, or `None` when the app has none.
+- `capture::Watch::desktop` and `capture::Watch::cameras` follow those lists, returning the whole list at once and again on each change, with each item's id unchanged while it stays listed. They hear of changes from the system: window events, display changes, and device notifications on Windows, X11 events, `/dev` and the PipeWire registry for Linux cameras, and AVFoundation for macOS cameras. macOS windows follow `WindowEvents::Relist` (a listing every `RELIST`) or `WindowEvents::Accessibility` (Accessibility notifications, with that permission).
+- `Camera::kind` says what kind of camera it is (`CameraKind::BuiltIn`, `External`, `Phone`, or `Virtual`) where the system says, and `None` elsewhere: the device type and transport on macOS, the device container and bus on Windows, and the driver and USB removability on Linux, which a PipeWire node fronting a V4L2 device shares.
+- X11 display and window capture and macOS camera capture honor `Config::width` and `Config::height`, with a side left out following the source's aspect, and macOS cameras honor `Config::framerate`, so a picker opens small pictures at one frame per second. The README lists what that costs on each desktop.
+- The listing types derive `PartialEq` and `Eq`.
 
 ### Changed
 
@@ -41,6 +53,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] `encode::Config`, `decode::Config`, `resize::Config`, and `encode::Capture` pick hardware with one `device: Device` field, present on every platform and feature set, in place of the `cfg`-gated `vaapi` and `v4l2` paths. `Device::Render` also places NVENC and NVDEC on the NVIDIA GPU behind the node, where they used to open CUDA device 0, and a named node steers automatic backend selection to the backends that drive it.
 - [**breaking**] `capture::Config::cursor` is a `capture::Cursor` (`Drawn`, the default, or `Hidden`) instead of a bool, and `capture::Mode` is `#[non_exhaustive]`.
 - The Media Foundation encoder runs peak-constrained VBR with the bitrate as its peak where the hardware MFT lists that mode, and CBR at the bitrate otherwise, with a quantizer floor and a three-frame buffer where the MFT supports them, so a calm scene can spend less than the cap. `Applied::controls` reports which it got, and a rate change the MFT refuses is an error.
+- [**breaking**] `capture::displays()`, `capture::windows()`, and `capture::apps()` are one `capture::desktop()`, which lists all three as of one moment so every window's app and displays are listed beside it. Migrate by reading `desktop().await?.displays`, `.windows`, or `.apps`.
+- [**breaking**] `Window::app` is the owning app's `App::id` rather than its name; find the name in `Desktop::apps`. `App::source` returns `Option<Source>`, `None` where app capture is unsupported (everywhere but macOS), since apps now list on Windows and X11 too.
+- [**breaking**] `Display::width` and `Display::height` are the display's own pixels on macOS, where they were points, matching `Placement`.
+- [**breaking**] Display ids name a monitor for as long as it stays connected, where they were enumeration indices that a newly connected monitor could reshuffle: the display's UUID on macOS, where the id was `N` or `display:N`, the graphics adapter's device path and the connector's target id on Windows (holding while the monitor sleeps and across reboots, though a monitor moved to another port gets a new id), where it was `display:N`, and `x11:<RandR monitor name>` on X11, where it was `x11:N`. A saved selector in the old form fails with `Error::SourceUnavailable` rather than opening another display; list again (`moq devices`) and save the new id.
+- Windows lists minimized windows, and leaves out cloaked and untitled windows and the shell's desktop window. Windows display names are the monitor's name, such as "DELL U2720Q" or "Built-in Display", where they were the GDI device name.
+- On a Wayland session, `capture::desktop()`, `capture::icon`, and `Watch::desktop` return `Error::Unsupported`, even with XWayland running: the system picker owns displays and windows there. An explicit `x11:` id still captures an XWayland source.
+- Reads H.264 with kodecs-h264 0.3, now MIT OR Apache-2.0, and drives VA-API with kodecs-vaapi 0.3. The VA-API H.264 decoder refuses the slices of a sequence outside progressive 8-bit 4:2:0, or beyond its level's limits, and resumes at a sequence it decodes, and a malformed NAL unit fails its access unit instead of ending it early. The VA-API encoder's rate controller picks quantizers from 24 to 51 unless `Config::qp` moves them. The VA-API H.264 encoder refuses a frame outside the driver's size limits by name, and picks a higher level for a frame too wide or tall for the one its area fits.
+
+## [0.1.25](https://github.com/moq-dev/moq/compare/moq-video-v0.1.24...moq-video-v0.1.25) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-nvenc, moq-v4l
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-video-v0.1.23...moq-video-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-video-v0.1.22...moq-video-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-video-v0.1.21...moq-video-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-video-v0.1.20...moq-video-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-video-v0.1.19...moq-video-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-video-v0.1.18...moq-video-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-video-v0.1.17...moq-video-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-video-v0.1.16...moq-video-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-video-v0.1.15...moq-video-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-video-v0.1.14...moq-video-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-video-v0.1.13...moq-video-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-video-v0.1.12...moq-video-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-video-v0.1.11...moq-video-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-video-v0.1.10...moq-video-v0.1.11) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
 
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-video-v0.1.9...moq-video-v0.1.10) - 2026-10-05
 

@@ -341,6 +341,9 @@ pub enum Liveness {
 	Stale,
 }
 
+/// The framing before a message: a type and a size prefix, each a varint of at most 8 bytes.
+const PREFIXES: u64 = 16;
+
 /// The smallest connection receive window a transport that leases may offer: one 1 MiB
 /// storage segment.
 ///
@@ -349,8 +352,6 @@ pub enum Liveness {
 /// A frame returns its credit a segment at a time, so its size never matters here, and a
 /// legacy announcement set is capped to fit the same segment.
 pub const MIN_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let message = <crate::lite::AnnounceInit as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	let segment = crate::frame::SEGMENT as u64;
 	if message > segment { message } else { segment }
@@ -363,8 +364,6 @@ pub const MIN_RECEIVE_WINDOW: u64 = {
 /// its full window could bank it and spend it after a lower window or a bitrate cap
 /// arrives; the server opens the full window only once it admits the session.
 pub const SETUP_RECEIVE_WINDOW: u64 = {
-	// A type and a size prefix, each a varint of at most 8 bytes.
-	const PREFIXES: u64 = 16;
 	let setup = crate::setup::MAX_SETUP_SIZE as u64 + PREFIXES;
 	let auth = <crate::lite::Auth as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
 	setup + auth
@@ -900,6 +899,18 @@ pub mod poll {
 			Poll::Ready(Ok(()))
 		}
 
+		/// How many of the bytes below `offset` have yet to go out on the wire once.
+		///
+		/// Bytes still queued in the transport have not; a byte that went out stays so after a
+		/// reset or a stop, whether or not it ever arrives, and a retransmit sends nothing new.
+		/// It never waits: [`poll_acked`](Self::poll_acked) waits on what follows. The default,
+		/// for a transport that cannot see transmissions, is zero: the bytes it took are all it
+		/// knows. An offset minted by another stream may panic.
+		fn unsent(&self, offset: &Self::Offset) -> u64 {
+			let _ = offset;
+			0
+		}
+
 		/// Poll to write some of the buffer to the stream, returning how many bytes were
 		/// written. See [`poll_write_buf`](Self::poll_write_buf) for the partial-write
 		/// contract, which this shares.
@@ -1116,7 +1127,9 @@ pub mod poll {
 		///
 		/// A session that stops reading a stream, to pace it (see [`Session::receive_window`])
 		/// or until a control message says how to read it, watches this instead, so a reset
-		/// still ends the group it carries and an eviction stops the stream. It takes no bytes and grants no credit. The default never completes,
+		/// still ends the group it carries and an eviction stops the stream. A reliable reset
+		/// is observable immediately and leaves its prefix readable. It takes no bytes and
+		/// grants no credit. The default never completes,
 		/// which suits a transport reporting no receive window, since none of its streams pause.
 		fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
 			let _ = waiter;
@@ -1149,6 +1162,7 @@ pub mod poll {
 			}
 			let mut lease = ready!(self.poll_lease(waiter, 1))?;
 			if !lease.has_remaining() {
+				lease.release();
 				return Poll::Ready(Ok(None));
 			}
 			let chunk = lease.copy_to_bytes(lease.chunk().len().min(max));

@@ -13,13 +13,18 @@ import 'package:moq_ffi/moq_ffi.dart';
 /// Encodes PCM and publishes it as a track; construct it from the broadcast's `CatalogProducer`.
 typedef Producer = MoqAudioProducer;
 
-/// Encodes PCM without publishing it.
+/// Encodes PCM without publishing it; create one with `await Encoder.open(...)`, submit PCM with
+/// `encode`, and pop packets with `receive` until it returns null.
 typedef Encoder = MoqAudioEncoder;
 
 /// Subscribes to a catalog audio rendition and yields each [Read]; open one with `Consumer.subscribe`.
 typedef Consumer = MoqAudioConsumer;
 
-/// One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], or [ReadEnd].
+/// A catalog audio rendition and the PCM layout to decode it to, for `Consumer.subscribe`.
+typedef TrackConfig = MoqAudioTrackConfig;
+
+/// One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], [ReadEnd], or
+/// [ReadUnknown].
 typedef Read = MoqAudioRead;
 
 /// Decoded PCM.
@@ -30,6 +35,9 @@ typedef ReadGap = GapMoqAudioRead;
 
 /// The publisher stopped its encoder; frames starting before `end` are its remaining media.
 typedef ReadEnd = EndMoqAudioRead;
+
+/// A read kind this version cannot name yet, carrying no media: read past it.
+typedef ReadUnknown = UnknownMoqAudioRead;
 
 /// The PCM layout written to a [Producer].
 typedef EncoderInput = MoqAudioEncoderInput;
@@ -52,7 +60,8 @@ typedef EncoderFinish = MoqAudioEncoderFinished;
 /// The audio codec: `Codec.opus()` or `Codec.aac()`.
 typedef Codec = MoqAudioCodec;
 
-/// A raw PCM sample layout.
+/// A raw PCM sample layout, such as `SampleFormat.f32()`; compare a received one with `==` or by
+/// its WebCodecs `name()`.
 typedef SampleFormat = MoqAudioSampleFormat;
 
 /// Input, codec settings, and publication ownership for a producer.

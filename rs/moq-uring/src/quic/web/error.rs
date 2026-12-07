@@ -30,9 +30,13 @@ pub enum Error {
 	#[error("read error: {0}")]
 	Read(#[from] crate::quic::recv::Error),
 
-	/// A QUIC stream or datagram the session writes failed.
+	/// A QUIC stream the session writes failed.
 	#[error("write error: {0}")]
 	Write(#[from] crate::quic::send::Error),
+
+	/// A datagram the session sends failed.
+	#[error("datagram error: {0}")]
+	Datagram(#[from] crate::quic::datagram::Error),
 }
 
 /// Why the HTTP/3 SETTINGS or CONNECT exchange failed.
@@ -97,7 +101,8 @@ impl Error {
 		match self {
 			Self::Connection(err)
 			| Self::Read(crate::quic::recv::Error::Connection(err))
-			| Self::Write(crate::quic::send::Error::Connection(err)) => Some(err),
+			| Self::Write(crate::quic::send::Error::Connection(err))
+			| Self::Datagram(crate::quic::datagram::Error::Connection(err)) => Some(err),
 			_ => None,
 		}
 	}

@@ -6,12 +6,11 @@ import { Timestamp } from "../time.ts";
 import { Producer as Track } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import { Encoder } from "./encoder.ts";
-import { encodable } from "./group.ts";
 
 const payload = new TextEncoder().encode("one shared compression window ".repeat(100));
 
 test("synchronous writers store slices; plain readers share one charged inflated copy", async () => {
-	const track = new Track("compressed").accept({ compression: "deflate" });
+	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const first = group.mirror();
 	const second = group.mirror();
@@ -98,7 +97,7 @@ for (const readPlain of [false, true]) {
 }
 
 test("empty frames preserve the window", async () => {
-	const track = new Track("compressed").accept({ compression: "deflate" });
+	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({ payload, timestamp: Timestamp.unscaled(group.start) });
 	group.writeFrame({ payload: new Uint8Array(), timestamp: Timestamp.unscaled(group.start) });
@@ -112,7 +111,7 @@ test("empty frames preserve the window", async () => {
 });
 
 test("a cut compressed group preserves its committed frames before returning its error", async () => {
-	const track = new Track("compressed").accept({ compression: "deflate" });
+	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const reader = group.mirror();
 	group.writeFrame({ payload, timestamp: Timestamp.unscaled(group.start) });
@@ -125,12 +124,10 @@ test("a cut compressed group preserves its committed frames before returning its
 });
 
 test("a shared plain read cannot change a later synchronous write's admission", async () => {
-	const track = new Track("compressed").accept({ compression: "deflate" });
+	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const reader = group.mirror();
-	// The largest local frame whose worst-case slice fits the frame cap.
-	let size = 32 * 1024 * 1024;
-	while (!encodable(size)) size--;
+	const size = 32 * 1024 * 1024;
 	group.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) });
 	expect((await reader.readFrame())?.payload.length).toBe(size);
 	// The plain-byte budget is full, but another empty frame still fits, regardless of readers.
@@ -144,7 +141,7 @@ test("a shared plain read cannot change a later synchronous write's admission", 
 });
 
 test("refresh measures stored slices without inflating a compressed group", () => {
-	const track = new Track("compressed").accept({ compression: "deflate" });
+	const track = new Track("compressed", { compression: "deflate" });
 	const group = hooks.appendNext(track);
 	const payload = Uint8Array.from({ length: 1024 }, (_, index) => index % 251);
 	for (let index = 0; index < 3; index++) group.writeFrame({ payload, timestamp: Timestamp.unscaled(group.start) });

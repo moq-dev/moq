@@ -34,13 +34,8 @@ impl<'a> Streams<'a> {
 		Self { state, closed }
 	}
 
-	/// Open a single stream if possible, its sending half scheduled by `options`
-	///
-	/// Returns `None` if the streams in the given direction are currently exhausted.
-	///
-	/// # Panics
-	/// - when `options.group` was opened on another connection
-	pub fn open(&mut self, dir: Dir, options: send::Options<'_>) -> Option<StreamId> {
+	/// Open a stream if the peer's limit allows, as [`Self::poll_open`] does without waiting
+	pub(crate) fn open(&mut self, dir: Dir, options: send::Options<'_>) -> Option<StreamId> {
 		let group = options.group.map(|g| g.index(self.state.tag));
 		if self.closed {
 			return None;
@@ -71,11 +66,8 @@ impl<'a> Streams<'a> {
 		Some(id)
 	}
 
-	/// Accept a remotely initiated stream of a certain directionality, if possible
-	///
-	/// Returns `None` if there are no new incoming streams for this connection.
-	/// Has no impact on the data flow-control or stream concurrency limits.
-	pub fn accept(&mut self, dir: Dir) -> Option<StreamId> {
+	/// Accept a stream the peer opened, as [`Self::poll_accept`] does without waiting
+	pub(crate) fn accept(&mut self, dir: Dir) -> Option<StreamId> {
 		if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
 			return None;
 		}
@@ -92,10 +84,11 @@ impl<'a> Streams<'a> {
 		Some(StreamId::new(!self.state.side, dir, x))
 	}
 
-	/// [`Self::open`], or wait for the peer to allow another stream
+	/// Open a stream, its sending half scheduled by `options`, or wait for the peer to allow
+	/// another
 	///
 	/// Pending registers `waiter` until the peer raises the stream limit in `dir`. Fails once
-	/// the connection is lost.
+	/// the connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection
@@ -117,10 +110,12 @@ impl<'a> Streams<'a> {
 		}
 	}
 
-	/// [`Self::accept`], or wait for the peer to open a stream
+	/// Accept a stream the peer opened, or wait for it to open one
 	///
-	/// Pending registers `waiter` until the peer opens a stream in `dir`. Streams the peer opened
-	/// stay acceptable after the connection is lost, and only then does this fail.
+	/// Accepting has no impact on flow control or the stream concurrency limits. Pending
+	/// registers `waiter` until the peer opens a stream in `dir`. Streams the peer opened stay
+	/// acceptable after the connection is lost, and only then does this fail. Use
+	/// `&kio::Waiter::noop()` to poll without waiting.
 	pub fn poll_accept(&mut self, waiter: &kio::Waiter, dir: Dir) -> Poll<Result<StreamId, Error>> {
 		if let Some(id) = self.accept(dir) {
 			return Poll::Ready(Ok(id));
@@ -140,7 +135,7 @@ impl<'a> Streams<'a> {
 
 	/// The number of remotely initiated open streams of a certain directionality.
 	///
-	/// Includes remotely initiated streams, which have not been accepted via [`accept`](Self::accept).
+	/// Includes remotely initiated streams, which have not been accepted via [`poll_accept`](Self::poll_accept).
 	/// These streams count against the configured concurrency limit.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn remote_open_streams(&self, dir: Dir) -> u64 {
