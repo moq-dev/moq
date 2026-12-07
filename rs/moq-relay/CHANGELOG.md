@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.0...moq-relay-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: kio, moq-net, kuic, kuic-sock, qmux, moq-tokio, moq-auth, moq-stats, moq-uring
+
 ### Added
 
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
