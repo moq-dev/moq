@@ -117,13 +117,21 @@ enum Serving {
 	Ours,
 	/// Nothing: the identity handed out last went.
 	Gone,
-	/// The identity being exported, handed out again since: it came back after a gap.
-	Return(moq_net::broadcast::Consumer),
-	/// Another stream: a broadcast of another identity.
-	Other(moq_net::broadcast::Consumer),
+	/// A broadcast handed out since, which [`Follower::handed`] tells a return from another
+	/// stream by the identity the export reads when it is acted on: a replacement still being
+	/// acquired may give way to the identity it was to replace meanwhile.
+	Handed(moq_net::broadcast::Consumer),
 	/// A return or another stream that refused its catalog: nothing is followed until the
 	/// next change.
 	Refused,
+}
+
+/// A broadcast handed out since the export carried on into its identity ([`Serving::Handed`]).
+enum Handed<'a> {
+	/// The identity being exported, handed out again: it came back after a gap.
+	Return(&'a moq_net::broadcast::Consumer),
+	/// Another stream: a broadcast of another identity.
+	Other(&'a moq_net::broadcast::Consumer),
 }
 
 /// Subscribing to an identity's catalog, to carry the export on into it.
@@ -296,7 +304,7 @@ impl<T: Followed> Follower<T> {
 							// The publisher left during this poll, so a return already on hand is
 							// carried on into now: nothing else wakes the follower for it.
 							if switching.is_none()
-								&& matches!(self.serving, Serving::Return(_))
+								&& matches!(self.handed(), Some(Handed::Return(_)))
 								&& self.export.departed().is_some()
 							{
 								self.state = State::Running { awaiting, switching };
@@ -333,11 +341,13 @@ impl<T: Followed> Follower<T> {
 				}
 				State::Settling { end, deadline } => {
 					self.poll_identities(waiter)?;
-					let target = match &self.serving {
-						Serving::Return(target) => Some(target.clone()),
-						Serving::Other(target) if self.stitch => Some(target.clone()),
-						Serving::Other(_) => return Poll::Ready(Err(crate::Error::Replaced(self.path.to_string()))),
-						Serving::Ours | Serving::Gone | Serving::Refused => None,
+					let target = match self.handed() {
+						Some(Handed::Return(target)) => Some(target.clone()),
+						Some(Handed::Other(target)) if self.stitch => Some(target.clone()),
+						Some(Handed::Other(_)) => {
+							return Poll::Ready(Err(crate::Error::Replaced(self.path.to_string())));
+						}
+						None => None,
 					};
 					if let Some(target) = target {
 						self.state = State::Resuming {
@@ -413,9 +423,9 @@ impl<T: Followed> Follower<T> {
 		waiter: &kio::Waiter,
 		switching: &mut Option<Subscription<T::Ext>>,
 	) -> crate::Result<Option<Missing>> {
-		let (target, missing) = match &self.serving {
-			Serving::Other(target) if self.stitch => (target, None),
-			Serving::Return(target) => match self.export.departed() {
+		let (target, missing) = match self.handed() {
+			Some(Handed::Other(target)) if self.stitch => (target, None),
+			Some(Handed::Return(target)) => match self.export.departed() {
 				Some(err) => (target, Some(err.clone())),
 				None => return self.abandon(switching),
 			},
@@ -498,22 +508,17 @@ impl<T: Followed> Follower<T> {
 		while !self.closed {
 			match self.identities.poll_available(waiter) {
 				Poll::Ready(Ok(Some(broadcast))) => {
-					self.serving = match self.export.identity() {
-						// A broadcast not resolved through an origin has no identity to match,
-						// so only the broadcast being exported is its own.
-						None if broadcast.is_clone(&self.export.source().broadcast()) => Serving::Ours,
-						// Even the same broadcast handed out again is a return: the origin hands
-						// one out only for an announcement that brings it. While priming, only
-						// the broadcast the export resolved is the route it already reads: the
-						// identity reconnecting since is a return, which carries on once the
-						// stale route leaves.
-						Some(identity) if broadcast.info().identity.as_ref() == Some(identity) => {
-							match self.priming && broadcast.is_clone(&self.export.source().broadcast()) {
-								true => Serving::Ours,
-								false => Serving::Return(broadcast),
-							}
-						}
-						_ => Serving::Other(broadcast),
+					// A broadcast not resolved through an origin has no identity to match, so only
+					// the broadcast being exported is its own. Otherwise even the same broadcast
+					// handed out again is a return: the origin hands one out only for an announcement
+					// that brings it. While priming, only the broadcast the export resolved is the
+					// route it already reads: the identity reconnecting since is a return, which
+					// carries on once the stale route leaves.
+					let ours = broadcast.is_clone(&self.export.source().broadcast())
+						&& (self.export.identity().is_none() || self.priming && self.returns(&broadcast));
+					self.serving = match ours {
+						true => Serving::Ours,
+						false => Serving::Handed(broadcast),
 					};
 				}
 				Poll::Ready(Ok(None)) => self.serving = Serving::Gone,
@@ -524,6 +529,24 @@ impl<T: Followed> Follower<T> {
 			any = true;
 		}
 		Ok(any)
+	}
+
+	/// What the broadcast handed out last is to the identity the export reads now.
+	fn handed(&self) -> Option<Handed<'_>> {
+		let Serving::Handed(broadcast) = &self.serving else {
+			return None;
+		};
+		Some(match self.returns(broadcast) {
+			true => Handed::Return(broadcast),
+			false => Handed::Other(broadcast),
+		})
+	}
+
+	/// Whether `broadcast` is of the identity the export reads.
+	fn returns(&self, broadcast: &moq_net::broadcast::Consumer) -> bool {
+		self.export
+			.identity()
+			.is_some_and(|identity| broadcast.info().identity.as_ref() == Some(identity))
 	}
 
 	/// Begin subscribing to `target`'s catalog.

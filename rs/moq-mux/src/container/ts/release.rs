@@ -140,6 +140,14 @@ struct Going {
 	bill: moq_net::stats::Bill,
 }
 
+impl Drop for Going {
+	/// What went out is billed, whether the object finished or the release was dropped with it
+	/// part-way.
+	fn drop(&mut self) {
+		self.bill.deliver(self.spread.sent() as u64);
+	}
+}
+
 /// Another publisher identity a stitch carries the release into, acquired while the current one
 /// keeps playing.
 struct Pending {
@@ -431,6 +439,11 @@ impl Release {
 			}
 			break;
 		}
+		// A stall that left nothing buffered gave the shed above no deadline to judge: what the
+		// fill just read is judged now, and the fill reads on past what was shed.
+		if self.spread.is_none() && self.shed() {
+			self.fill(waiter)?;
+		}
 
 		if self.spread.is_none()
 			&& let Poll::Ready(ready) = self.jitter.poll_next(waiter)
@@ -463,7 +476,6 @@ impl Release {
 			let run = std::task::ready!(going.spread.poll_take(&mut self.timer, waiter, true));
 			self.discontinuity = going.restart;
 			if going.spread.done() {
-				going.bill.deliver(going.spread.sent() as u64);
 				self.spread = None;
 				self.timer = None;
 			}
@@ -490,22 +502,24 @@ impl Release {
 	/// It is behind by how long the jitter buffer's front has been overdue since a read last
 	/// found nothing due. Once the input has ended, the tail goes out late if it must: the end of
 	/// the stream is not a missed deadline. Under no delay every object is due as it arrives.
-	fn shed(&mut self) {
+	/// Returns whether it shed.
+	fn shed(&mut self) -> bool {
 		if self.delay.is_zero() || !matches!(self.feed, Feed::Reading) {
-			return;
+			return false;
 		}
 		let (Some(caught_up), Some(due)) = (self.caught_up, self.jitter.front_deadline()) else {
-			return;
+			return false;
 		};
 		let now = kio::clock::now();
 		let behind = now.saturating_duration_since(due.max(caught_up));
 		if behind <= self.delay / 2 {
-			return;
+			return false;
 		}
 		tracing::warn!(?behind, "MPEG-TS passthrough output fell behind its source, shedding");
 		self.jitter.shed(now);
 		// The next object read follows what was shed, so nothing spreads up to it.
 		self.lost = true;
+		true
 	}
 
 	/// Acquire the pending identity, if any, and stop reading the current one once the pending

@@ -818,7 +818,10 @@ impl<E: super::Catalog> Passthrough<E> {
 				video: pmt
 					.streams
 					.iter()
-					.filter(|es| psi::is_video_stream_type(es.stream_type))
+					// A temporal subset (HEVC's 0x25, VVC's 0x34) carries only pictures above the
+					// base layer's lowest sub-layer, so it has no random access point of its own:
+					// the base layer's cover it.
+					.filter(|es| psi::is_video_stream_type(es.stream_type) && !matches!(es.stream_type, 0x25 | 0x34))
 					.map(|es| es.pid.as_u16())
 					.collect(),
 			};
