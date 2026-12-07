@@ -2650,6 +2650,7 @@ async fn a_range_fetch_refuses_an_unreached_bounded_group() {
 				last,
 				start: 0,
 				end: Some(2),
+				require_group_end: false,
 			}));
 			let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
 			assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
@@ -2851,6 +2852,7 @@ async fn a_range_fetch_caches_the_groups_with_the_groups_between_dropped() {
 			last: 6,
 			start: 0,
 			end: None,
+			require_group_end: false,
 		}));
 		let res = kio::clock::timeout(
 			Duration::from_secs(1),
@@ -2977,6 +2979,64 @@ async fn an_end_of_track_on_a_fetch_stream_ends_the_track() {
 	}
 }
 
+#[kio::test]
+async fn a_draft23_whole_group_fetch_at_largest_object_needs_a_group_end() {
+	let version = Version::Draft23;
+	for marker in [None, Some(false), Some(true)] {
+		let mut objects = group_fetch_objects(KEY, 0, &[b"a", b"b"]);
+		if let Some(track) = marker {
+			objects.extend(group_end(track));
+		}
+		let mut run = GroupFetchRun::new(version, objects).await;
+		let dynamic = run.track.requests();
+		let track = run.track.consume();
+		let mut fetching = track.fetch_group(KEY, None);
+		assert!(futures::poll!(&mut fetching).is_pending());
+		let fill = dynamic.requested_fill().await.unwrap().unwrap();
+		let fetch = FetchRun::new(
+			run.subscriber.clone(),
+			Path::from_static("broadcast"),
+			"video".into(),
+			std::sync::Arc::new(fill),
+			KEY..KEY + 1,
+			Later::Known(None),
+			None,
+		);
+		let stream = Stream::open(&run.subscriber.session, version).await.unwrap();
+		let registered = GroupFetchEntry::new(&run.subscriber.state, RequestId(0), fetch.slot.clone());
+		let largest = ietf::Location { group: KEY, object: 1 };
+		let accepted = fetch.answered(
+			FetchRequest { stream, registered },
+			ietf::FetchOk {
+				end_of_track: false,
+				end_location: largest,
+				largest: Some(largest),
+				properties: Default::default(),
+			},
+			None,
+		);
+		assert!(matches!(accepted, FetchRunStep::Receive { .. }));
+		let res = run
+			.subscriber
+			.recv_group_fetch(&mut run.stream, fetch.slot.clone())
+			.await;
+		if marker.is_some() {
+			res.unwrap();
+			let mut group = fetching.await.unwrap();
+			for payload in [b"a", b"b"] {
+				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), payload);
+			}
+			assert!(group.read_frame().await.unwrap().is_none());
+		} else {
+			assert!(matches!(res, Err(Error::Stream(crate::StreamError::NotFound))));
+			assert!(
+				track.peek_group(KEY).is_none(),
+				"an incomplete group cannot be served from cache"
+			);
+		}
+	}
+}
+
 /// Past an End of Group the group takes no more objects, and a fetch stream cannot
 /// start with one. Drafts before 23 have no such indicator at all.
 #[kio::test]
@@ -3052,6 +3112,7 @@ async fn a_timed_fetch_from_a_later_frame_starts_its_copy_at_the_first_kept_id()
 		last: KEY,
 		start: 0,
 		end: None,
+		require_group_end: false,
 	}));
 	run.subscriber
 		.recv_group_fetch(&mut run.stream, slot)
@@ -3213,6 +3274,7 @@ impl GroupFetchRun {
 			last: KEY,
 			start: 0,
 			end,
+			require_group_end: false,
 		}));
 		(slot, fetch)
 	}

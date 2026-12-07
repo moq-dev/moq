@@ -4882,6 +4882,14 @@ fn fetch_range(version: Version, track: &'static str, start: Location, end: Loca
 	}
 }
 
+fn largest_fetch(filter: Filter) -> FetchType<'static> {
+	FetchType::Filtered {
+		namespace: crate::Path::from_static("room"),
+		track: "video".into(),
+		filter,
+	}
+}
+
 /// Run a FETCH, returning what the peer reads back.
 async fn run_fetch(
 	h: &Serve,
@@ -6300,6 +6308,263 @@ async fn a_draft22_fetch_relative_to_largest_object_resolves_against_it() {
 	}
 }
 
+#[kio::test]
+async fn an_implicit_largest_fetch_caps_the_open_group() {
+	for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+		for filter in [
+			Filter::Relative(1),
+			Filter::Absolute {
+				start: Location { group: 0, object: 0 },
+				end: None,
+			},
+			Filter::Unfiltered,
+		] {
+			// Track properties can survive a lite-07 hop. The properties and the wire
+			// used by the immediate upstream are independent.
+			for (received, upstream, forwarded_properties) in [
+				(false, false, false),
+				(true, false, false),
+				(true, false, true),
+				(true, true, false),
+			] {
+				let mut info = track::Info::timed();
+				if forwarded_properties {
+					info.properties = Some(std::sync::Arc::new(crate::model::object::TrackProperties {
+						version: Version::Draft22,
+						values: Vec::new(),
+					}));
+				}
+				assert_eq!(info.ietf().is_some(), forwarded_properties);
+				let h = serve_track(version, info);
+				if upstream {
+					h.track.received_moq_transport();
+				} else if received {
+					h.track.received();
+				}
+				let mut live = h.track.create_empty(0u64.into()).unwrap();
+				for payload in [b"0-0", b"0-1"] {
+					live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+						.unwrap();
+				}
+				settle().await;
+
+				let buf = run_fetch(&h, largest_fetch(filter), GroupOrder::Ascending, true).await;
+				if upstream {
+					assert_eq!(
+						fetch_refusal(buf, version),
+						request::NOT_SUPPORTED,
+						"{version}: {filter:?}"
+					);
+					continue;
+				}
+				let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+				let largest = Location { group: 0, object: 1 };
+				if names_its_end(version) {
+					assert_eq!(ok.end_location, largest, "{version}: {filter:?}");
+				} else {
+					assert_eq!(ok.largest, Some(largest), "{version}: {filter:?}");
+				}
+				assert!(!ok.end_of_track, "{version}: {filter:?}");
+				assert_eq!(tail, None, "{version}: {filter:?}");
+				assert_eq!(objects, pairs([0]), "{version}: {filter:?}");
+			}
+		}
+	}
+}
+
+#[kio::test]
+async fn a_draft23_live_fetch_uses_the_settled_largest_object() {
+	let version = Version::Draft23;
+	let h = serve(version);
+	let mut live = h.track.create_empty(0u64.into()).unwrap();
+	for payload in [b"0-0", b"0-1"] {
+		live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+			.unwrap();
+	}
+	let track = h.track.consume();
+	let whole = Location { group: 0, object: 0 };
+	let range = FetchRange {
+		start: whole,
+		end: whole,
+	};
+	let mut prepare = PrepareFetch::new(&track, range, Some(Filter::Relative(1)), false, 0, false);
+	let prepared = kio::wait(|waiter| prepare.poll(waiter, &track)).await.unwrap();
+
+	live.write_frame(Frame::new(live.key_time(), b"0-2".as_slice()))
+		.unwrap();
+	assert_eq!(fetch_largest(&track, false), Some(Location { group: 0, object: 2 }));
+
+	let session = h.publisher.session.clone();
+	let stream = Stream::open(&session, version).await.unwrap();
+	let mut fetch = FetchOpen {
+		publisher: h.publisher.clone(),
+		stream,
+		request_id: FETCH_ID,
+		priority: 0,
+		properties_wanted: true,
+		finished: false,
+		messages: super::super::request_stream::Messages::new(session.clone()),
+		state: FetchState::Done,
+	};
+	let gate = crate::auth::Gate::new(
+		h.publisher.auth.clone(),
+		crate::Path::from_static("room"),
+		crate::auth::Direction::Publish,
+	);
+	let ranking = Ranking {
+		queue: h.publisher.priority.clone(),
+		group: session.send_group(crate::priority::group(0, 0)),
+		request_id: FETCH_ID,
+		priority: kio::Producer::new(0).consume(),
+		publisher: 0,
+		order: Order::Descending,
+	};
+	fetch
+		.answer(Admitted::new(gate, None, None, ranking), track, prepared, false, false)
+		.unwrap();
+	let mut fetch = FetchServe::Open(fetch);
+	kio::wait(|waiter| fetch.poll(waiter)).await.unwrap();
+	let buf = bytes::Bytes::from(h.log.writes.lock().unwrap().clone());
+	let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+	assert_eq!(ok.largest, Some(Location { group: 0, object: 1 }));
+	assert_eq!(objects, pairs([0]));
+	assert_eq!(tail, None);
+}
+
+#[kio::test]
+async fn a_live_fetch_waits_for_the_reported_largest_object() {
+	let h = serve(Version::Draft23);
+	let mut live = h.track.create_empty(0u64.into()).unwrap();
+	h.track.report_object(0, 1);
+	let group = live.consume();
+	let track = h.track.consume();
+	let whole = Location { group: 0, object: 0 };
+	let range = FetchRange {
+		start: whole,
+		end: whole,
+	};
+	let waiter = kio::Waiter::noop();
+	assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+	live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+		.unwrap();
+	assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+	live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+		.unwrap();
+	assert!(matches!(
+		poll_settle(&waiter, &track, &range, &group, false, true),
+		Poll::Ready(Ok(FetchSettle::Capped(2)))
+	));
+}
+
+#[kio::test]
+async fn an_implicit_largest_fetch_respects_the_lite_report() {
+	let version = Version::Draft23;
+	let h = serve_track(version, track::Info::timed().with_timescale(crate::Timescale::MILLI));
+	h.track.received();
+	let mut group = h.track.create_empty(0u64.into()).unwrap();
+	// A timestamp ID can already exceed the reported ordinal while its frame is missing.
+	let timestamp = crate::Timestamp::from_millis(100).unwrap();
+	group.write_frame(Frame::new(timestamp, b"first".as_slice())).unwrap();
+	let track = h.track.consume();
+	let start = Location { group: 0, object: 0 };
+	let range = FetchRange { start, end: start };
+	let filter = Some(Filter::Relative(1));
+	let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+	h.track.report_largest(track::Position { group: 0, frame: 1 }, false);
+	let waiter = kio::Waiter::noop();
+	assert!(fetch.poll(&waiter, &track).is_pending());
+	group.write_frame(Frame::new(timestamp, b"second".as_slice())).unwrap();
+	assert!(matches!(
+		fetch.poll(&waiter, &track),
+		Poll::Ready(Ok(PreparedFetch {
+			settled: FetchSettle::Capped(102),
+			..
+		}))
+	));
+
+	h.track.report_largest(track::Position::group(1), false);
+	let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+	assert!(matches!(
+		fetch.poll(&waiter, &track),
+		Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+	));
+
+	group.finish().unwrap();
+	h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+	let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+	assert!(matches!(
+		fetch.poll(&waiter, &track),
+		Poll::Ready(Ok(PreparedFetch {
+			settled: FetchSettle::Finished(102),
+			..
+		}))
+	));
+}
+
+/// A newer group reported empty proves nothing about the groups before it: one still in
+/// flight upstream may hold the source's Largest Object.
+#[kio::test]
+async fn an_implicit_largest_fetch_needs_every_newer_group_proven_empty() {
+	let h = serve(Version::Draft23);
+	h.track.received();
+	let mut group = h.track.create_empty(0u64.into()).unwrap();
+	group
+		.write_frame(Frame::new(group.key_time(), b"0-0".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	// Group 3 arrives whole and empty before groups 1 and 2.
+	h.track.report_largest(track::Position::group(3), true);
+	h.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+	let track = h.track.consume();
+	let start = Location { group: 0, object: 0 };
+	let range = FetchRange { start, end: start };
+	let filter = Some(Filter::Relative(1));
+	let waiter = kio::Waiter::noop();
+	let refused = |track: &track::Consumer| {
+		let mut fetch = PrepareFetch::new(track, range, filter, false, 0, false);
+		matches!(
+			fetch.poll(&waiter, track),
+			Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+		)
+	};
+	assert!(refused(&track), "groups 1 and 2 are unknown");
+
+	h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+	assert!(refused(&track), "group 2 is unknown");
+
+	h.track.skip_groups(2..3);
+	let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+	assert!(matches!(
+		fetch.poll(&waiter, &track),
+		Poll::Ready(Ok(PreparedFetch {
+			settled: FetchSettle::Finished(1),
+			..
+		}))
+	));
+}
+
+#[kio::test]
+async fn a_joining_fetch_waits_until_its_saved_boundary() {
+	let h = serve(Version::Draft18);
+	let mut live = h.track.create_empty(0u64.into()).unwrap();
+	live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+		.unwrap();
+	let group = live.consume();
+	let track = h.track.consume();
+	let range = FetchRange {
+		start: Location { group: 0, object: 0 },
+		end: Location { group: 0, object: 2 },
+	};
+	let waiter = kio::Waiter::noop();
+	assert!(poll_settle(&waiter, &track, &range, &group, true, false).is_pending());
+	live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+		.unwrap();
+	assert!(matches!(
+		poll_settle(&waiter, &track, &range, &group, true, false),
+		Poll::Ready(Ok(FetchSettle::Bounded(2)))
+	));
+}
+
 /// Wider requests are refused before FETCH_OK, even if their end is past the track.
 #[kio::test]
 async fn a_standalone_fetch_spanning_several_groups_is_refused() {
@@ -6363,6 +6628,14 @@ async fn a_standalone_fetch_of_the_live_group_ends_below_its_edge() {
 		}
 		assert!(!ok.end_of_track, "{version}");
 		assert_eq!(objects, pairs([4]), "{version}");
+
+		if names_its_end(version) && Filter::is_draft20(version) {
+			let bound = Location { group: 4, object: 1 };
+			let buf = standalone_fetch(&h, whole, bound, GroupOrder::Ascending).await;
+			let (ok, objects) = fetch_answer(buf, version);
+			assert_eq!(ok.end_location, whole, "{version}: Object IDs end inclusively");
+			assert_eq!(objects, pairs([4])[..1], "{version}");
+		}
 	}
 }
 
@@ -6370,7 +6643,11 @@ async fn a_standalone_fetch_of_the_live_group_ends_below_its_edge() {
 /// its end, then answers.
 #[kio::test]
 async fn a_standalone_fetch_waits_for_an_older_group_to_finish() {
-	for version in FETCH_DRAFTS {
+	for (version, implicit_end) in FETCH_DRAFTS
+		.into_iter()
+		.map(|version| (version, false))
+		.chain([Version::Draft20, Version::Draft22, Version::Draft23].map(|version| (version, true)))
+	{
 		let mut h = serve(version);
 		publish_pairs(&mut h, 4, None);
 		let mut older = h.track.create_empty(group::Info { start: 4 }).unwrap();
@@ -6378,13 +6655,19 @@ async fn a_standalone_fetch_waits_for_an_older_group_to_finish() {
 			.write_frame(Frame::new(older.key_time(), b"4-0".to_vec()))
 			.unwrap();
 		let mut newer = h.track.create_empty(group::Info { start: 5 }).unwrap();
-		newer
-			.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
-			.unwrap();
+		if !implicit_end {
+			newer
+				.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
+				.unwrap();
+		}
 		settle().await;
 
 		let whole = Location { group: 4, object: 0 };
-		let fetch = standalone_fetch(&h, whole, whole, GroupOrder::Ascending);
+		let request = match implicit_end {
+			true => largest_fetch(Filter::Relative(1)),
+			false => fetch_range(version, "video", whole, whole),
+		};
+		let fetch = run_fetch(&h, request, GroupOrder::Ascending, true);
 		let finish = async {
 			settle().await;
 			older

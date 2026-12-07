@@ -313,7 +313,7 @@ pub(super) struct GroupState {
 
 	// The last frame index whose moq-timestamp Object ID was derived from frame 0, and that ID,
 	// so each join's Largest Object resumes the derivation instead of redoing it (see
-	// [`Consumer::last_timed_id`]). A frame's ID never changes once derived: frames are
+	// [`Consumer::last_object_edge`]). A frame's ID never changes once derived: frames are
 	// immutable and each ID depends only on those before it. A mutex so a read guard fills it.
 	#[cfg(feature = "async")]
 	timed_last: Mutex<Option<(usize, u64)>>,
@@ -4390,6 +4390,14 @@ impl std::ops::Deref for Consumer {
 	}
 }
 
+/// The last object's egress ID and frame position in a group.
+#[cfg(feature = "async")]
+pub(crate) struct ObjectEdge {
+	pub id: u64,
+	pub next_frame: u64,
+	pub estimated: bool,
+}
+
 impl Consumer {
 	/// The final frame count once the group has settled (finished or released), or `None`
 	/// while frames may still arrive.
@@ -4401,16 +4409,6 @@ impl Consumer {
 	/// Whether this copy settled at its transport back-cut at or before `index`.
 	pub(super) fn past_cut(&self, index: usize) -> bool {
 		self.cursor.state.read().past_cut(index)
-	}
-
-	/// The last object's ID, the terminal one included, as a relay preserves it for Largest.
-	#[cfg(feature = "async")]
-	pub(crate) fn last_object(&self) -> Option<u64> {
-		let state = self.cursor.state.read();
-		match state.wire() {
-			Some(wire) => wire.last,
-			None => (state.next_index as u64).checked_sub(1),
-		}
 	}
 
 	/// The last data object's ID, as [`Handle::last_data_object`]: never the terminal object.
@@ -4433,19 +4431,32 @@ impl Consumer {
 		self.cursor.state.read().timed_ids(self.start)?.nth(index)
 	}
 
-	/// The moq-timestamp Object ID of the last frame written. A copy that no longer holds
-	/// frame 0 answers the last timestamp's offset from the start, which the ID is never below.
+	/// The last object's egress ID and the next frame ordinal from the same snapshot.
+	/// Without frame 0, a timed copy can only provide a lower bound from the last timestamp.
 	#[cfg(feature = "async")]
-	pub(crate) fn last_timed_id(&self) -> Option<u64> {
+	pub(crate) fn last_object_edge(&self) -> Option<ObjectEdge> {
 		let state = self.cursor.state.read();
-		let last = state.next_index.checked_sub(1)?;
-		if let Some(id) = state.timed_id(self.start, last) {
-			return Some(id);
-		}
-		match state.timeline {
-			Timeline::Timed { latest, .. } => Some(latest.value().saturating_sub(self.start)),
-			Timeline::Empty | Timeline::Untimed => None,
-		}
+		let next_frame = state.next_index as u64;
+		let (id, estimated) = if let Some(wire) = state.wire() {
+			(wire.last?, false)
+		} else {
+			let last = state.next_index.checked_sub(1)?;
+			if self.timescale().is_none() {
+				(last as u64, false)
+			} else if let Some(id) = state.timed_id(self.start, last) {
+				(id, false)
+			} else {
+				let Timeline::Timed { latest, .. } = state.timeline else {
+					return None;
+				};
+				(latest.value().saturating_sub(self.start), true)
+			}
+		};
+		Some(ObjectEdge {
+			id,
+			next_frame,
+			estimated,
+		})
 	}
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
@@ -4465,6 +4476,16 @@ impl Consumer {
 	pub(crate) fn is_finished(&self) -> bool {
 		let state = self.cursor.state.read();
 		state.outcome.frames().is_some() && state.range_end.is_none()
+	}
+
+	/// Whether this copy holds a whole group that finished without objects.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_finished_empty(&self) -> bool {
+		let state = self.cursor.state.read();
+		matches!(state.outcome, Outcome::Finished(0, _))
+			&& state.offset == 0
+			&& state.range_end.is_none()
+			&& state.wire().is_none_or(|wire| wire.first_object && wire.last.is_none())
 	}
 
 	#[cfg(feature = "async")]

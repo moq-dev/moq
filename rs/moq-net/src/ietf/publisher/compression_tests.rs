@@ -195,7 +195,7 @@ fn a_headless_timed_copy_estimates_its_last_id() {
 				.unwrap();
 		}
 		let consumer = group.consume();
-		assert_eq!(group_last_id_exact(&consumer), !headless, "headless={headless}");
+		assert_eq!(consumer.last_object_edge().unwrap().estimated, headless);
 	}
 }
 

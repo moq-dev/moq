@@ -350,17 +350,25 @@ fn the_last_timed_id_matches_a_fresh_derivation() {
 		if step % 7 == 3 {
 			// Streamed: its ID counts from the moment its header opens it.
 			let mut frame = group.create_frame(frame::Info { size: 1, timestamp: at }).unwrap();
-			assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}: open frame");
+			assert_eq!(
+				consumer.last_object_edge().map(|object| object.id),
+				fresh(&written),
+				"step {step}: open frame"
+			);
 			frame.write(Bytes::from_static(b"x")).unwrap();
 			group = frame.finish().unwrap();
 		} else {
 			group.write_frame(Frame::new(at, Bytes::from_static(b"x"))).unwrap();
 		}
 		if !seed.is_multiple_of(3) {
-			assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}");
+			assert_eq!(
+				consumer.last_object_edge().map(|object| object.id),
+				fresh(&written),
+				"step {step}"
+			);
 		}
 	}
-	assert_eq!(consumer.last_timed_id(), fresh(&written));
+	assert_eq!(consumer.last_object_edge().map(|object| object.id), fresh(&written));
 	assert!(prior.unwrap() > written.len() as u64, "the sequence skipped ticks");
 }
 

@@ -5,7 +5,7 @@ import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmu
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
-import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/version.ts";
+import { ALPN, ALPN_05, ALPN_06, ALPN_07, ALPN_08_WIP, Version as Lite } from "../lite/version.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
@@ -84,9 +84,16 @@ test("WebTransport offers lite-07 first by default, falling back to lite-06", as
 	const { protocols, version } = await offered(ALPN_07);
 	expect(protocols?.slice(0, 2)).toEqual(["moq-lite-07", "moq-lite-06"]);
 	expect(version).toBe("moq-lite-07");
-	// The draft-23 port is partial, so it is offered only when named.
+	// lite-08 is in progress and the draft-23 port is partial, so each is offered only when named.
+	expect(protocols).not.toContain(ALPN_08_WIP);
 	expect(protocols).not.toContain(Ietf.ALPN.DRAFT_23);
 	expect(protocols).toContain(Ietf.ALPN.DRAFT_22);
+});
+
+test("a named lite-08-wip is offered first and negotiated", async () => {
+	const { protocols, version } = await offered(ALPN_08_WIP, { versions: ["moq-lite-08-wip", "moq-lite-07"] });
+	expect(protocols).toEqual([ALPN_08_WIP, ALPN_07]);
+	expect(version).toBe("moq-lite-08-wip");
 });
 
 test("a default offer negotiates lite-06 with an older server", async () => {
@@ -617,6 +624,20 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
+test("a default server answers lite-08-wip in the moql SETUP only when listed", async () => {
+	for (const versions of [undefined, ["moq-lite-08-wip"]]) {
+		const pinned = versions === undefined ? undefined : Lite.DRAFT_08;
+		const pair = createMockTransportPair("");
+		const accepting = accept({ url, transport: pair.server, versions });
+		accepting.catch(() => {});
+		const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
+		await new ClientSetup([Lite.DRAFT_08, Lite.DRAFT_07]).encode(stream.writer);
+		const answer = await ServerSetup.decode(stream.reader);
+		expect(answer.version).toBe(pinned ?? Lite.DRAFT_07);
+		pair.client.close();
+	}
+});
+
 test("a peer without an ALPN is refused when no named version negotiates in SETUP", async () => {
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
@@ -685,6 +706,7 @@ test("the WebSocket fallback offers the same versions", async () => {
 	const defaults = await websocketOffer({});
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_06))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
+	expect(defaults.some((protocol) => protocol.endsWith(ALPN_08_WIP))).toBe(false);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
 	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.

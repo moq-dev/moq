@@ -21,6 +21,11 @@ updates:
       nix:
         patterns:
           - "*"
+    ignore:
+      # Follows quest's nixpkgs pin and moves only through quest bumps, which
+      # keeps the mbx build cache shared with quest. A standalone bump can also
+      # outrun pinned packages (OBS 33 against the 32.2.2 the obs checks pin).
+      - dependency-name: "nixpkgs"
 
   # The smoke suite's own toolchain flake, kept apart so its PR can carry the
   # matching npm playwright pin (test/smoke/freshness.sh fails until it does)

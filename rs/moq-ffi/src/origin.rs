@@ -20,6 +20,11 @@ pub struct MoqOriginConfig {
 	/// sees only broadcasts published on this origin. Older versions forward both either way.
 	#[uniffi(default = false)]
 	pub proxy: bool,
+	/// Keep a standby for each track read through a peer, moving the track to the next-best
+	/// route to the same publisher once the route it reads falls behind by more than the
+	/// readers' max age. Off by default.
+	#[uniffi(default = false)]
+	pub standby: bool,
 }
 
 /// Scope for an announcement stream.
@@ -268,6 +273,7 @@ impl MoqOriginProducer {
 				.with_expiry(origin.pool.expiry());
 			origin.pool = moq_net::cache::Pool::new(cache);
 		}
+		origin.standby = config.standby;
 
 		Self { inner: spawn(origin) }
 	}

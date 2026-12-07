@@ -174,6 +174,7 @@ async fn a_finished_logical_track_does_not_warn() {
 			copy: None,
 			held: None,
 			wanted: true,
+			watch: None,
 		};
 		let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
 		io.end(Ok(()), None);

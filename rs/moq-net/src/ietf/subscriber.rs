@@ -527,6 +527,8 @@ struct RangeFetch {
 	start: u64,
 	/// The exclusive last Object ID of `last`, when FETCH_OK's End Location falls inside it.
 	end: Option<u64>,
+	/// Largest Object bounds this draft-23 answer to a whole-group request.
+	require_group_end: bool,
 }
 
 /// The groups one fetch stream writes into its fill, a group at a time.
@@ -4534,7 +4536,7 @@ impl SubscribeOnce {
 				(track, dynamic)
 			}
 		};
-		track.received();
+		track.received_moq_transport();
 		track.anchored();
 		track.starts_at_keys();
 		// Object IDs can start past zero or skip, while readers see frame ordinals, so only
@@ -6023,7 +6025,7 @@ impl LearnTrackStatus {
 		let track = request.idle().stage(accepted_info(&ok.properties, this.version));
 		// Marked received before any reader sees it, so none resolves an anchor this
 		// wire dropped.
-		track.received();
+		track.received_moq_transport();
 		track.anchored();
 		track.starts_at_keys();
 		if let Some(largest) = ok.largest {
@@ -7902,6 +7904,7 @@ impl FetchRun {
 				last: covered,
 				start,
 				end: bound,
+				require_group_end: ok.largest.is_some_and(|largest| largest.group == covered),
 			});
 		}
 
@@ -8210,6 +8213,11 @@ impl GroupFetchObjects {
 				}
 			};
 			self.payload = Some((key, id, payload));
+		}
+
+		// Largest Object may be in an open group. An end marker would have closed it already.
+		if writer.fetch.require_group_end && writer.key() == Some(writer.fetch.last) {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)));
 		}
 
 		// End Location is the range covered, not the last object sent, on every draft

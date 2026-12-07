@@ -51,7 +51,11 @@ fn assert_index_matches_scan(front: &Front) {
 
 /// A front querying `source` through `candidate` for the read track `video`.
 fn querying(candidate: Candidate, source: u64) -> Front {
-	let mut front = Front::new(LINGER);
+	query_on(Front::new(LINGER), candidate, source)
+}
+
+/// [`querying`] on `front`.
+fn query_on(mut front: Front, candidate: Candidate, source: u64) -> Front {
 	assert_actions(
 		front.step(Event::Selected {
 			best: Some(candidate),
@@ -92,7 +96,12 @@ fn querying(candidate: Candidate, source: u64) -> Front {
 
 /// A front serving `source` through `candidate`, with `video` spliced and read.
 fn serving(candidate: Candidate, source: u64) -> Front {
-	let mut front = querying(candidate, source);
+	serve_on(Front::new(LINGER), candidate, source)
+}
+
+/// [`serving`] on `front`.
+fn serve_on(front: Front, candidate: Candidate, source: u64) -> Front {
+	let mut front = query_on(front, candidate, source);
 	assert_actions(
 		front.step(Event::TrackInfo {
 			track: name("video"),
@@ -107,6 +116,441 @@ fn serving(candidate: Candidate, source: u64) -> Front {
 		}],
 	);
 	front
+}
+
+/// A front with standbys on, serving `video` from source 100 on route 1 and watching it
+/// from source 200 on the alternate route 2.
+fn standing_by() -> Front {
+	stand_by(serve_on(Front::new(LINGER).with_standby(true), remote(1), 100))
+}
+
+/// `front`, its `video` watching source 200 on the alternate route 2, which a standby
+/// watches while it is still asked.
+fn stand_by(mut front: Front) -> Front {
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2)],
+		}),
+		&[
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 2 },
+		],
+	);
+	assert_actions(
+		front.step(Event::AlternateResolved {
+			route: 2,
+			result: Ok(200),
+		}),
+		&[Action::Watch {
+			track: name("video"),
+			source: Some(200),
+			patience: 0,
+		}],
+	);
+	front
+}
+
+/// [`standing_by`], with `video` moved to the alternate after its standby found it lagging,
+/// and asking for a standby on the route it left.
+fn moved() -> Front {
+	let mut front = standing_by();
+	assert_actions(
+		front.step(Event::Lagged { track: name("video") }),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Query {
+				track: name("video"),
+				source: 200,
+			},
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 1 },
+		],
+	);
+	assert_actions(
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 200,
+			closing: false,
+			result: Ok(info()),
+			retry: None,
+		}),
+		&[Action::Splice {
+			track: name("video"),
+			source: 200,
+		}],
+	);
+	front
+}
+
+#[test]
+fn standbys_stay_off_by_default() {
+	let mut front = serving(remote(1), 100);
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2)],
+		}),
+		&[],
+	);
+}
+
+/// A lagging track moves alone to its standby's route, whose standby then watches the route
+/// it left, last among the others: it moves back only once its new route lags that one.
+#[test]
+fn a_moved_track_watches_the_route_it_left_last() {
+	let mut front = moved();
+	assert_eq!(front.serving(), Some(100), "the front still serves route 1");
+	assert_actions(
+		front.step(Event::AlternateResolved {
+			route: 1,
+			result: Ok(101),
+		}),
+		&[Action::Watch {
+			track: name("video"),
+			source: Some(101),
+			patience: 0,
+		}],
+	);
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2)],
+		}),
+		&[],
+	);
+	// A third route takes the standby ahead of the route the track left.
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2), remote(3)],
+		}),
+		&[
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 3 },
+			Action::Detach {
+				source: 101,
+				drain: false,
+			},
+		],
+	);
+}
+
+/// The alternate refusing the track returns it to the copy it left, and that alternate
+/// is not asked for it again.
+#[test]
+fn a_refused_move_returns_to_the_copy_it_left() {
+	let mut front = standing_by();
+	front.step(Event::Lagged { track: name("video") });
+	assert_actions(
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 200,
+			closing: false,
+			result: Err(Error::Stream(crate::StreamError::NotSupported)),
+			retry: None,
+		}),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Detach {
+				source: 200,
+				drain: false,
+			},
+		],
+	);
+	assert_eq!(front.tracks[&name("video")].state, TrackState::Spliced { source: 100 });
+	// Its route stays refused when the table moves, though its source was let go.
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2), remote(3)],
+		}),
+		&[
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 3 },
+		],
+	);
+}
+
+/// The alternate a track moved to closing returns it to the serving source.
+#[test]
+fn a_closed_alternate_returns_its_tracks_to_the_serving_source() {
+	let mut front = moved();
+	assert_actions(
+		front.step(Event::SourceClosed { source: 200 }),
+		&[
+			Action::Detach {
+				source: 200,
+				drain: false,
+			},
+			Action::Query {
+				track: name("video"),
+				source: 100,
+			},
+			Action::Unwatch { track: name("video") },
+		],
+	);
+}
+
+/// A standby that saw no progress moves to the next alternate, with doubled patience.
+#[test]
+fn a_quiet_standby_moves_to_the_next_alternate() {
+	let mut front = standing_by();
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2), remote(3)],
+		}),
+		&[],
+	);
+	assert_actions(
+		front.step(Event::Quiet { track: name("video") }),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 1,
+			},
+			Action::RequestAlternate { route: 3 },
+			Action::Detach {
+				source: 200,
+				drain: false,
+			},
+		],
+	);
+	assert_actions(
+		front.step(Event::AlternateResolved {
+			route: 3,
+			result: Ok(300),
+		}),
+		&[Action::Watch {
+			track: name("video"),
+			source: Some(300),
+			patience: 1,
+		}],
+	);
+	// Quiet again, with no other alternate standing: a fresh standby on the same route.
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(3)],
+		}),
+		&[],
+	);
+	assert_actions(
+		front.step(Event::Quiet { track: name("video") }),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Watch {
+				track: name("video"),
+				source: Some(300),
+				patience: 2,
+			},
+		],
+	);
+}
+
+/// A moved track keeps its alternate while nobody reads it, so a returning reader asks the
+/// route it moved to rather than the one that stalled.
+#[test]
+fn a_parked_detour_keeps_its_alternate() {
+	let mut front = moved();
+	let now = Instant::now();
+	assert_actions(
+		front.step(Event::Unwanted {
+			track: name("video"),
+			now,
+		}),
+		&[
+			Action::Park { track: name("video") },
+			Action::Unwatch { track: name("video") },
+			Action::Arm {
+				at: Some(now.saturating_add(LINGER)),
+			},
+		],
+	);
+	assert_actions(
+		front.step(Event::Wanted { track: name("video") }),
+		&[
+			Action::Query {
+				track: name("video"),
+				source: 200,
+			},
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 1 },
+			Action::Arm { at: None },
+		],
+	);
+}
+
+/// A track moving on from one alternate to another keeps the one it leaves until the next
+/// accepts, and returns to it, on its route, when the next refuses.
+#[test]
+fn a_refused_second_move_returns_to_the_alternate_it_left() {
+	let mut front = moved();
+	assert_actions(
+		front.step(Event::Alternates {
+			routes: vec![remote(2), remote(3)],
+		}),
+		&[
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 3 },
+		],
+	);
+	front.step(Event::AlternateResolved {
+		route: 3,
+		result: Ok(300),
+	});
+	front.step(Event::Lagged { track: name("video") });
+	assert_eq!(front.tracks[&name("video")].state, TrackState::Querying { source: 300 });
+	let refused = front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 300,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::NotSupported)),
+		retry: None,
+	});
+	assert!(
+		!refused
+			.iter()
+			.any(|action| matches!(action, Action::Detach { source: 200, .. })),
+		"{refused:?}"
+	);
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.state, TrackState::Spliced { source: 200 });
+	assert_eq!(track.detour, Some(2));
+}
+
+/// A move back whose alternate closes before answering leaves the track on the copy it was
+/// reading, on that copy's route.
+#[test]
+fn a_move_back_whose_alternate_closes_stays_on_its_route() {
+	let mut front = moved();
+	front.step(Event::AlternateResolved {
+		route: 1,
+		result: Ok(101),
+	});
+	front.step(Event::Lagged { track: name("video") });
+	assert_eq!(front.tracks[&name("video")].state, TrackState::Querying { source: 101 });
+	let closed = front.step(Event::SourceClosed { source: 101 });
+	assert!(
+		!closed
+			.iter()
+			.any(|action| matches!(action, Action::Detach { source: 200, .. })),
+		"{closed:?}"
+	);
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.state, TrackState::Spliced { source: 200 });
+	assert_eq!(track.detour, Some(2));
+}
+
+/// A content verdict from the alternate a track moved to ends the track, as from any copy.
+#[test]
+fn a_detour_ending_on_a_content_verdict_aborts_the_track() {
+	let mut front = moved();
+	let actions = front.step(Event::TrackEnded {
+		track: name("video"),
+		source: 200,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::NotSupported)),
+		delivered: true,
+	});
+	assert!(
+		actions.iter().any(|action| matches!(
+			action,
+			Action::Abort {
+				err: Error::Stream(crate::StreamError::NotSupported),
+				..
+			}
+		)),
+		"{actions:?}"
+	);
+}
+
+/// A track whose first query goes unanswered while its standby's route reports frames moves
+/// its query there, and the answer to the abandoned query is ignored.
+#[test]
+fn an_unanswered_query_moves_to_the_standby() {
+	let mut front = stand_by(query_on(Front::new(LINGER).with_standby(true), remote(1), 100));
+	assert_actions(
+		front.step(Event::Lagged { track: name("video") }),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Query {
+				track: name("video"),
+				source: 200,
+			},
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 0,
+			},
+			Action::RequestAlternate { route: 1 },
+		],
+	);
+	assert_actions(
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(info()),
+			retry: None,
+		}),
+		&[],
+	);
+	assert_actions(
+		front.step(Event::TrackInfo {
+			track: name("video"),
+			source: 200,
+			closing: false,
+			result: Ok(info()),
+			retry: None,
+		}),
+		&[Action::Splice {
+			track: name("video"),
+			source: 200,
+		}],
+	);
+}
+
+/// A standby whose route never answers reports quiet like any other, and moves to the next.
+#[test]
+fn an_unanswered_alternate_gives_way_to_the_next() {
+	let mut front = serve_on(Front::new(LINGER).with_standby(true), remote(1), 100);
+	front.step(Event::Alternates {
+		routes: vec![remote(2), remote(3)],
+	});
+	assert_actions(
+		front.step(Event::Quiet { track: name("video") }),
+		&[
+			Action::Unwatch { track: name("video") },
+			Action::Watch {
+				track: name("video"),
+				source: None,
+				patience: 1,
+			},
+			Action::RequestAlternate { route: 3 },
+		],
+	);
+	assert!(!front.asking_alternate(2), "the unanswered request is dropped");
 }
 
 #[test]
