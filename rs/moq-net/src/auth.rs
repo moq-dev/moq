@@ -927,8 +927,9 @@ struct SessionTokens {
 	/// The one background check the acceptor may be working on, charged until it answers or
 	/// lets go, so a peer rotating tokens never queues work at the acceptor.
 	slot: std::sync::Weak<BackgroundSlot>,
-	/// The newest token waiting for [`slot`](Self::slot) to free.
-	waiting: Option<Bytes>,
+	/// The newest token waiting for [`slot`](Self::slot) to free, with its place in the scope
+	/// taken as it arrived, so a token presented after it still replaces it.
+	waiting: Option<(Bytes, Scoped)>,
 }
 
 /// The [`Hold`] a background check keeps until the acceptor answers or lets go of it, which
@@ -948,11 +949,10 @@ impl Drop for BackgroundSlot {
 			attached,
 		};
 		let waiting = link.attached.session_tokens.lock().unwrap().waiting.take();
-		if let Some(token) = waiting {
-			link.verify_background(crate::setup::Token {
-				kind: crate::setup::Token::OUT_OF_BAND,
-				value: token.to_vec(),
-			});
+		if let Some((token, scoped)) = waiting
+			&& let Some(queue) = link.acceptor()
+		{
+			link.background(&queue, token, Some(scoped));
 		}
 	}
 }
@@ -1291,7 +1291,7 @@ impl Link {
 			match tokens.issues.get(&token).and_then(SessionToken::shared) {
 				Some((issue, lifetime)) => (issue, lifetime, false),
 				None => {
-					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, hold);
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, hold, None);
 					(issue, Some(lifetime), true)
 				}
 			}
@@ -1306,12 +1306,14 @@ impl Link {
 		}
 	}
 
-	/// Index a session token not yet verifying, held by `hold` until the acceptor answers.
+	/// Index a session token not yet verifying, held by `hold` until the acceptor answers, at
+	/// the place in the scope `scoped` reserved, or else after every token presented so far.
 	fn index_session_token(
 		&self,
 		tokens: &mut SessionTokens,
 		token: &Bytes,
 		hold: Option<Hold>,
+		scoped: Option<Scoped>,
 	) -> (kio::Shared<Issue>, std::sync::Arc<RequestLifetime>) {
 		if tokens.issues.len() >= 2 * tokens.survivors.max(1) {
 			tokens.issues.retain(|_, token| !token.stale());
@@ -1319,7 +1321,7 @@ impl Link {
 		}
 		let issue = kio::Shared::new(Issue {
 			hold,
-			scoped: Some(Scoped::new(self, true)),
+			scoped: Some(scoped.unwrap_or_else(|| Scoped::new(self, true))),
 			..Default::default()
 		});
 		let lifetime = std::sync::Arc::new(RequestLifetime {
@@ -1353,7 +1355,12 @@ impl Link {
 		let Some(queue) = self.acceptor() else {
 			return;
 		};
-		let token = Bytes::from(token.value);
+		self.background(&queue, Bytes::from(token.value), None);
+	}
+
+	/// [`verify_background`](Self::verify_background) for `token`, at the place in the scope
+	/// `reserved` holds when it waited for the slot.
+	fn background(&self, queue: &Pending, token: Bytes, reserved: Option<Scoped>) {
 		let (fresh, replaced) = {
 			let mut tokens = self.attached.session_tokens.lock().unwrap();
 			match tokens.issues.get(&token).and_then(SessionToken::shared) {
@@ -1370,8 +1377,11 @@ impl Link {
 					};
 					(None, tokens.background.replace(verdict))
 				}
-				None if tokens.slot.upgrade().is_some() => {
-					tokens.waiting = Some(token);
+				// Counted, not upgraded: a temporary owner could be the slot's last, and its drop
+				// takes this lock.
+				None if tokens.slot.strong_count() > 0 => {
+					let scoped = reserved.unwrap_or_else(|| Scoped::new(self, true));
+					tokens.waiting = Some((token, scoped));
 					(None, tokens.background.take())
 				}
 				None => {
@@ -1380,7 +1390,7 @@ impl Link {
 						attached: std::sync::Arc::downgrade(&self.attached),
 					});
 					tokens.slot = std::sync::Arc::downgrade(&slot);
-					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, Some(slot));
+					let (issue, lifetime) = self.index_session_token(&mut tokens, &token, Some(slot), reserved);
 					let verdict = RequestVerdict {
 						issue: Some(issue.clone()),
 						_lifetime: Some(lifetime),
@@ -4411,6 +4421,33 @@ mod request_token_tests {
 		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
 		let _third = third.accept(subscribe_only("room/third"));
 		assert!(handle.allows(Direction::Publish, "room/third"));
+	}
+
+	/// A token waiting behind a taken check keeps its place in presentation order, so a token
+	/// a request presented after it, granted first, is never replaced by it.
+	#[kio::test]
+	async fn a_waiting_token_keeps_its_presentation_order() {
+		let handle = Link::new(true);
+		handle.handle().authorize(&Grant::default());
+		let mut requests = handle.handle().requests();
+
+		handle.verify_background(token(b"first", 0));
+		let first = requests.next().await.unwrap();
+		handle.verify_background(token(b"older", 0));
+		let _newer = handle.verify_session(token(b"newer", 0), None);
+		let newer = requests.next().await.unwrap();
+		assert_eq!(newer.token().as_ref(), b"newer");
+		let _newer = newer.accept(subscribe_only("room/newer"));
+
+		first.reject(SessionError::Unauthorized, "late");
+		let older = requests.next().await.unwrap();
+		assert_eq!(older.token().as_ref(), b"older");
+		let _older = older.accept(subscribe_only("room/older"));
+		assert!(
+			handle.allows(Direction::Publish, "room/newer"),
+			"a token presented earlier replaced a newer one"
+		);
+		assert!(!handle.allows(Direction::Publish, "room/older"));
 	}
 
 	/// A late request carrying an answered token leaves the newer one verifying: the old
