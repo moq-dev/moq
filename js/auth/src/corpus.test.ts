@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import * as jose from "jose";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
-import { GrantSchema, GrantWireSchema } from "./contract.ts";
+import { GrantSchema } from "./contract.ts";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
 import { CappedWireSchema, PublishObjectWireSchema } from "./wire.ts";
@@ -97,7 +97,8 @@ describe("fields", () => {
 	const schemas: Record<string, { shape: Record<string, unknown> }> = {
 		scope: ScopeWireSchema,
 		claims: ClaimsWireSchema,
-		grant: GrantWireSchema,
+		// The wire object the grant's checks and transform start from.
+		grant: GrantSchema._zod.def.in,
 		publish: PublishObjectWireSchema,
 		access: CappedWireSchema,
 	};

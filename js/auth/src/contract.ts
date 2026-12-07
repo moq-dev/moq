@@ -235,11 +235,10 @@ export type Request = z.infer<typeof RequestSchema>;
 
 /**
  * The fields of a {@link Grant} as the wire spells them, before {@link GrantSchema} checks them.
- * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
- *
- * @internal
+ * `corpus.test.ts` checks its keys, read through {@link GrantSchema}'s input, against the corpus
+ * `fields` list Rust checks too. Not exported: `index.ts` re-exports this module with `*`.
  */
-export const GrantWireSchema = z.strictObject({
+const GrantWireSchema = z.strictObject({
 	/** What the session may publish, relative to the root; see {@link PublishSchema}. */
 	publish: z.optional(PublishSchema),
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
