@@ -1,4 +1,4 @@
-//! Outgoing streams and datagrams: their handles, scheduling, and errors.
+//! Outgoing streams: their handles, scheduling, and errors.
 
 use std::{
 	future::Future,
@@ -192,6 +192,11 @@ impl Stream {
 		self.half.acked_len()
 	}
 
+	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
+	}
+
 	/// Wait for the peer to acknowledge every byte before `offset`
 	///
 	/// Fails with the peer's stop code once it stopped the stream before acknowledging them, or the
@@ -263,6 +268,11 @@ impl Finished {
 	/// How many leading bytes the peer acknowledged. See [`Stream::acked_len()`].
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.half.acked_len()
+	}
+
+	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`. See [`Stream::poll_acked()`].
@@ -399,6 +409,12 @@ impl Half {
 	fn acked_len(&self) -> u64 {
 		let mut conn = self.stream.conn.state.lock();
 		conn.inner.send_stream(self.stream.id).acked_len()
+	}
+
+	/// How many leading bytes went out at least once.
+	fn sent_len(&self) -> u64 {
+		let mut conn = self.stream.conn.state.lock();
+		conn.inner.send_stream(self.stream.id).sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`.
@@ -627,7 +643,7 @@ impl Drop for GroupInner {
 	}
 }
 
-/// Errors from sending on a stream or as a datagram
+/// Errors from sending on a stream
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -636,12 +652,6 @@ pub enum Error {
 	/// Carries an application-defined error code.
 	#[error("sending stopped by peer: error {0}")]
 	Stopped(VarInt),
-	/// The datagram is larger than the connection can send
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer
-	#[error("datagrams unsupported")]
-	Unsupported,
 	/// The connection was lost
 	#[error("connection lost: {0}")]
 	Connection(#[from] ConnectionError),
@@ -651,8 +661,6 @@ impl From<Error> for io::Error {
 	fn from(x: Error) -> Self {
 		let kind = match x {
 			Error::Stopped(_) => io::ErrorKind::ConnectionReset,
-			Error::TooLarge => io::ErrorKind::InvalidInput,
-			Error::Unsupported => io::ErrorKind::Unsupported,
 			Error::Connection(_) => io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, x)

@@ -268,10 +268,6 @@ impl Session {
 	/// A window only grows at once: credit already granted cannot be taken back.
 	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), Error> {
 		crate::config::check_limits(&limits)?;
-		let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
-		if capped(limits.receive_rate) || capped(limits.send_rate) {
-			return Err(Error::InvalidConfig("qmux does not pace, so it takes no rate cap"));
-		}
 		// kuic wakes the driver for any MAX_DATA or MAX_STREAMS this owes the peer.
 		let mut state = self.inner.lock();
 		state.conn.set_limits(limits)?;
@@ -384,7 +380,9 @@ impl poll::Session for Session {
 			Err(datagram::Error::TooLarge) => return Err(Error::DatagramTooLarge),
 			// Closing: the close goes out, but nothing more may follow it.
 			Err(datagram::Error::ConnectionLost) => return Err(state.lost()),
-			Err(_) => return Err(Error::DatagramsUnsupported),
+			Err(datagram::Error::Unsupported) => return Err(Error::DatagramsUnsupported),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
 		Ok(())
 	}
@@ -610,6 +608,13 @@ impl poll::SendStream for SendStream {
 			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
 			Err(_) => Poll::Ready(Err(Error::StreamClosed)),
 		}
+	}
+
+	/// What has yet to go into a record. An assembled record reaches the link unless the
+	/// connection fails, so a reset no longer takes it back, even while its flush is pending.
+	fn unsent(&self, offset: &send::Offset) -> u64 {
+		let sent = self.inner.lock().conn.send_stream(self.id).sent_len();
+		u64::from(*offset).saturating_sub(sent)
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, mut buf: &[u8]) -> Poll<Result<usize, Error>> {

@@ -29,7 +29,7 @@ if [[ " $* " != *" --version "* ]]; then
     }
     trap 'stop 130' INT
     trap 'stop 143' TERM
-    for version in moq-lite-07-wip moq-lite-06; do
+    for version in moq-lite-07 moq-lite-06; do
         echo "── $version ──"
         "${BASH_SOURCE[0]}" "$@" --version "$version" &
         child=$!

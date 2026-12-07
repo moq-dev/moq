@@ -34,7 +34,8 @@ spike assumed no consumer; teleoperation uplinks are one):
   RTT, with fewer false alarms, whenever the ACK path added variance. Over
   `cellular-bursty` it was noisier than RTT, because per-packet delay sees the
   scheduler's grants. So the candidates group arrivals into bursts before
-  fitting a trend, as GoogCC does. Reproduce it with `just rs quic-sim`.
+  fitting a trend, as GoogCC does. `just rs quic-sim` reproduces the sim
+  cases; the `cellular-bursty` result came from the spike's real-socket run.
 - Bake-off: all three candidates in parallel, each a controller
   in `kongest` compiled only behind its `lab` test-support feature
   (for the delay bound, only its setter); a winner leaves the feature. The
@@ -72,8 +73,7 @@ spike assumed no consumer; teleoperation uplinks are one):
   `doc/lib/*` gain the new variant; no new page.
 - SCReAMv2 landed as `kongest::scream::Scream`
   ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)). kuic's
-  `tests::scream` measures it on the sim beside BBR3, and moq-tokio's
-  `scream` integration tests over the real presets. Its estimate is a window
+  `tests::scream` measures it on the sim beside BBR3. Its estimate is a window
   over the RTT rather than a delivery rate: under application-limited media,
   each keyframe's burst raises it past the path's capacity, which matters
   for re-enabling a rung. Its frame p95 on the sim rose under #7606's
@@ -124,6 +124,8 @@ Remaining work once the candidates finish:
   `near-zero` noise floor too, so a candidate's own report may stay on the
   sim replicas (✅ 2026-11-01, maintainer, on
   [moq-dev/moq#7544](https://github.com/moq-dev/moq/pull/7544)).
+  Start from the real-socket spikes `main` dropped, moq-tokio's
+  `tests/integration/{receive_ts,scream}.rs` at `cb98f74a00`.
 - Run every candidate under both sender models in one harness: a bulk
   upload, and an encoder that follows `bandwidth_estimate` (the model moq-cli
   and moq-ffi use, and the one GoogCC is built for). Decided 2026-11-01
@@ -176,7 +178,7 @@ the upstream encoder, so a GStreamer pipeline at a fixed bitrate still queues
 when capacity drops; [its own quest](/quest/m4/moqsink-feedback.md)
 owns that feedback. The bake-off and shipping `Realtime` do not wait on it.
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764):
 the candidates would publish unselectable with kongest's first
 release. Decided 2026-11-14 (maintainer, pick on
 [moq-dev/moq#8764](https://github.com/moq-dev/moq/pull/8764)): ✅ the cut ships

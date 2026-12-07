@@ -7,33 +7,22 @@
 //! acceptor holds one renewal unanswered while more pile up behind it; this bound is what
 //! stops that queue from growing without limit.
 //!
-//! The option is draft-22 (Option Type 0x08). Advertising it lets a conforming peer
-//! self-limit, so a peer that exceeds the advertised value broke a negotiated rule, which
-//! the draft answers with a session close (TOO_MANY_REQUEST_UPDATES). Drafts
-//! below 19 carry no such option, so a peer there agreed to no ceiling: the receiver keeps
-//! a generous local guard that ends only the one request rather than fault a peer at
-//! session scope for a limit it never saw.
+//! The option is draft-22 (Option Type 0x08); advertising it lets a conforming peer
+//! self-limit. Every draft holds a peer to the same bound, and exceeding it ends only that
+//! request: the draft's session close (TOO_MANY_REQUEST_UPDATES) would cost every other
+//! request on the session for one peer's flood.
 
 use std::{collections::VecDeque, task::Poll};
 
 use super::Version;
-use crate::{Error, auth};
+use crate::auth;
 
 /// MAX_REQUEST_UPDATES Setup Option (Option Type 0x08). Even, so the value is a bare varint.
 pub const OPTION: u64 = 0x08;
 
-/// The credit we advertise and enforce on drafts that define the option: the most
-/// unacknowledged REQUEST_UPDATEs we accept on one request stream, counting the one being
-/// verified. One constant drives both the advertisement and the enforcement so the value we
-/// promise and the value we hold a peer to cannot drift.
+/// The most unacknowledged REQUEST_UPDATEs we accept on one request stream, counting the one
+/// being verified, and the credit we advertise on drafts that define the option.
 pub const MAX_REQUEST_UPDATES: u64 = 16;
-
-/// Local resource guard on drafts without the option. Generous relative to the negotiated
-/// credit, since those drafts negotiate no limit and a conforming peer must never reach it, but
-/// still bounded: a control message carries up to a 16-bit length, so this caps the buffered
-/// bytes per request stream rather than letting a flood grow without end. Exceeding it ends the
-/// one request, never the session.
-pub const UNNEGOTIATED_GUARD: usize = 64;
 
 /// Whether this version defines MAX_REQUEST_UPDATES. Draft-22 section 9.1.7 added it; the
 /// drafts below carry no such Setup Option.
@@ -61,13 +50,8 @@ impl<T> Default for Renewal<T> {
 	}
 }
 
-/// An update past the bound on outstanding updates.
-pub(super) enum Overflow {
-	/// Past the MAX_REQUEST_UPDATES we advertised (draft 22): the session closes.
-	Session,
-	/// Past the local guard on a draft without the option: only the request ends.
-	Request,
-}
+/// An update past [`MAX_REQUEST_UPDATES`], which ends its request.
+pub(super) struct Overflow;
 
 impl<T> Renewal<T> {
 	/// Whether a verdict is pending, so a new update must wait behind it.
@@ -82,15 +66,10 @@ impl<T> Renewal<T> {
 	}
 
 	/// Queue `update` behind the pending verdict, counting it against the bound.
-	pub fn queue(&mut self, update: T, version: Version) -> Result<(), Overflow> {
+	pub fn queue(&mut self, update: T) -> Result<(), Overflow> {
 		// Outstanding counts the one being verified plus those already queued.
-		let outstanding = self.queued.len() as u64 + 1;
-		match supported(version) {
-			// We advertised the credit, so a peer with that many outstanding sending another
-			// broke the negotiated limit (draft-22 section 9.1.7).
-			true if outstanding >= MAX_REQUEST_UPDATES => return Err(Overflow::Session),
-			false if self.queued.len() >= UNNEGOTIATED_GUARD => return Err(Overflow::Request),
-			_ => {}
+		if self.queued.len() as u64 + 1 >= MAX_REQUEST_UPDATES {
+			return Err(Overflow);
 		}
 		self.queued.push_back(update);
 		Ok(())
@@ -123,16 +102,6 @@ pub(super) struct Verdict {
 	pub grant: Result<auth::Grant, auth::Refusal>,
 }
 
-/// Close `session` for a peer past the MAX_REQUEST_UPDATES we advertised, returning the error
-/// that ends the request.
-#[cfg(feature = "async")]
-pub(super) fn too_many(session: &mut crate::driver::Transport) -> Error {
-	use crate::transport::poll::Session as _;
-	let err = crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES;
-	session.close(super::error::to_session_code(&err), "too many request updates");
-	Error::Session(err)
-}
-
 /// Advertise our MAX_REQUEST_UPDATES credit, on versions that define the option.
 pub fn into_setup(params: &mut super::Parameters, version: Version) {
 	if supported(version) {
@@ -141,27 +110,4 @@ pub fn into_setup(params: &mut super::Parameters, version: Version) {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// The option rides SETUP only on the drafts that define it; an older peer sees nothing,
-	/// which is what keeps the bound a negotiated contract rather than a surprise.
-	#[test]
-	fn advertised_only_on_draft_22() {
-		let mut params = super::super::Parameters::default();
-		into_setup(&mut params, Version::Draft22);
-		assert_eq!(
-			params.get_varint(super::super::ParameterVarInt::MaxRequestUpdates),
-			Some(MAX_REQUEST_UPDATES)
-		);
-
-		let version = Version::Draft18;
-		let mut params = super::super::Parameters::default();
-		into_setup(&mut params, version);
-		assert_eq!(
-			params.get_varint(super::super::ParameterVarInt::MaxRequestUpdates),
-			None,
-			"{version} has no MAX_REQUEST_UPDATES option to advertise"
-		);
-	}
-}
+mod tests;

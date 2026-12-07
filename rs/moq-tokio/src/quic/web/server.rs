@@ -1,5 +1,14 @@
 use crate::quic::web::{ConnectRequest, ConnectResponse, Connecting, Error, HandshakeError, Session, Settings};
 
+/// How long [`Request::reject`] waits for the peer to acknowledge its response.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `H3_NO_ERROR`, for closing a connection that did what it came to do.
+const H3_NO_ERROR: u32 = 0x0100;
+
+/// `H3_GENERAL_PROTOCOL_ERROR`, for closing a connection whose rejection never went out.
+const H3_GENERAL_PROTOCOL_ERROR: u32 = 0x0101;
+
 /// A mostly complete WebTransport handshake, just awaiting the server's decision on whether to
 /// accept or reject the session based on the URL.
 pub struct Request {
@@ -42,13 +51,34 @@ impl Request {
 		Ok(Session::new(self.conn, self.settings, connect))
 	}
 
-	/// Reject the session with a 4xx or 5xx HTTP status code.
-	pub async fn reject(self, status: u16) -> Result<(), Error> {
-		let code = http::StatusCode::from_u16(status)
-			.ok()
-			.filter(|code| code.is_client_error() || code.is_server_error())
-			.ok_or(HandshakeError::Status(status))?;
-		self.connect.reject(code).await?;
+	/// Reject the session with a 4xx or 5xx response, which may carry headers such as
+	/// `Retry-After`.
+	///
+	/// Returns once the peer has the response, or after a grace period if it never
+	/// acknowledges it, and closes the connection. The HTTP/3 control streams stay open until
+	/// then: RFC 9114 makes closing one a connection error, which would hide the status.
+	pub async fn reject(self, response: impl Into<ConnectResponse>) -> Result<(), Error> {
+		let response = response.into();
+		if !response.status.is_client_error() && !response.status.is_server_error() {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		// The settings streams outlive the close, so they drop after the guard.
+		let Self {
+			conn,
+			settings: _settings,
+			connect,
+		} = self;
+		// Closes however this returns, including a caller cancelling it mid-grace.
+		let mut close = Close {
+			conn,
+			code: H3_GENERAL_PROTOCOL_ERROR,
+			_recv: None,
+		};
+		let (finished, recv) = connect.reject(response).await?;
+		close.code = H3_NO_ERROR;
+		close._recv = Some(recv);
+		// Either way the connection closes next; a peer that never acknowledges idles out.
+		let _ = kio::clock::timeout(CLOSE_GRACE, finished).await;
 		Ok(())
 	}
 
@@ -60,5 +90,20 @@ impl Request {
 	/// Returns the underlying QUIC connection.
 	pub fn connection(&self) -> &crate::quic::driver::connection::Connection {
 		&self.conn
+	}
+}
+
+/// Closes a rejected connection with `code` when dropped.
+struct Close {
+	conn: crate::quic::driver::connection::Connection,
+	code: u32,
+	/// The request stream, which drops only after the close so the peer sees no STOP_SENDING
+	/// ahead of it.
+	_recv: Option<crate::quic::driver::recv::Stream>,
+}
+
+impl Drop for Close {
+	fn drop(&mut self) {
+		self.conn.close(self.code.into(), "");
 	}
 }

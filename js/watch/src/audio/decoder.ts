@@ -1,7 +1,7 @@
+import * as Browser from "@moq/browser";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
@@ -449,12 +449,12 @@ export class Decoder {
 			// abandoned, so building against its name would throw. Gate on the race result, not
 			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
 			// on Chrome (Firefox/Safari report "suspended").
-			const loaded = await effect.race(
+			const loaded = await effect.race([
 				RenderWorklet(hosted.url).then(async (url) => {
 					await context.audioWorklet.addModule(url);
 					return true;
 				}),
-			);
+			]);
 			if (!loaded) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
@@ -556,7 +556,7 @@ export class Decoder {
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Util.Gesture.unlock(effect, context);
+		Browser.Gesture.unlock(effect, context);
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}
@@ -693,7 +693,9 @@ export class Decoder {
 		{ config, failure, path, key, ordered }: Attempt,
 	): void {
 		const preSkip =
-			config.codec === "opus" && config.description ? Util.Opus.preSkip(Util.Hex.toBytes(config.description)) : 0;
+			config.codec === "opus" && config.description
+				? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description))
+				: 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -713,7 +715,7 @@ export class Decoder {
 		const { consumer, read } = this.#consume(effect, sub, format, { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.
@@ -733,7 +735,7 @@ export class Decoder {
 
 			const description = decoderDescription(
 				config.codec,
-				config.description ? Util.Hex.toBytes(config.description) : undefined,
+				config.description ? Catalog.Hex.toBytes(config.description) : undefined,
 			);
 			const decoderConfig: AudioDecoderConfig = {
 				codec: config.codec,
@@ -746,7 +748,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -758,7 +760,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -790,8 +792,8 @@ export class Decoder {
 
 		const initSegment = base64ToBytes(config.container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const opusDescription = config.description ? Util.Hex.toBytes(config.description) : init.description;
-		const preSkip = config.codec === "opus" && opusDescription ? Util.Opus.preSkip(opusDescription) : 0;
+		const opusDescription = config.description ? Catalog.Hex.toBytes(config.description) : init.description;
+		const preSkip = config.codec === "opus" && opusDescription ? Catalog.Opus.preSkip(opusDescription) : 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -801,13 +803,13 @@ export class Decoder {
 		// The init segment never yields Opus's dOps, which is not the OpusHead WebCodecs takes.
 		const description = decoderDescription(
 			config.codec,
-			config.description ? Util.Hex.toBytes(config.description) : init.description,
+			config.description ? Catalog.Hex.toBytes(config.description) : init.description,
 		);
 
 		const { consumer, read } = this.#consume(effect, sub, new Cmaf.Format(init), { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.
@@ -837,7 +839,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -849,7 +851,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -879,10 +881,11 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		reads: FrameRead[],
 	): Promise<boolean> {
 		for (const read of reads) {
-			if (!(await this.#apply(effect, decoder, config, order, read))) return false;
+			if (!(await this.#apply(effect, decoder, config, order, ordered, read))) return false;
 			if (!order.admit(read)) continue;
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
@@ -900,13 +903,14 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		read: Container.Read,
 	): Promise<boolean> {
 		if (this.#terminal.ends(read) && decoder.state === "configured") {
 			await decoder.flush();
 			if (effect.abort.aborted) return false;
 		}
-		if (this.#onRead(read)) this.#reprime(decoder, config, order);
+		if (this.#onRead(read, ordered)) this.#reprime(decoder, config, order);
 		return true;
 	}
 
@@ -1060,7 +1064,7 @@ export class Decoder {
 		for (;;) {
 			const ring = this.#ring.peek();
 			if (ring) return ring;
-			await effect.race(Signal.race(this.#ring));
+			await effect.race([Signal.race(this.#ring)]);
 			if (effect.abort.aborted) return undefined;
 		}
 	}
@@ -1233,11 +1237,11 @@ export class Decoder {
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
 	// gap, or a later group after a declared end. The ring learns where a declared silence starts and
 	// that the next utterance follows it; the timeline and the shared clock carry on through both.
-	#onRead(read: Container.Read): boolean {
+	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
 		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
-		if (!this.#terminal.update(read)) return false;
+		if (!this.#terminal.update(read, ordered)) return false;
 		if (read.kind === "frame") {
 			this.#ring.peek()?.next();
 			this.#handover.declared(undefined);

@@ -19,7 +19,8 @@
 //! version migrations, a token, key scope, or [`Grant`] is written with each prefix as
 //! the subtree pattern releases before 0.22 read, `foo/**` or `**`, and reads one back
 //! as its prefix; any other wildcard there is refused.
-//! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`].
+//! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`]. A
+//! [`Grant`]'s publish role is a [`Publish`], which may also withhold hidden paths.
 //!
 //! The lease `poll_*` methods are always available. Enable the `async` feature for their
 //! generated async wrappers (`changed`, `closed`, and `revalidate_requested`) and

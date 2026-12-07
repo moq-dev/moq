@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.17.2"
+version = "0.22.0"
 edition = "2024"
 # sysinfo 0.39 (cache governor cgroup limits) needs 1.95, above the 1.91
 # workspace floor. moq-relay is lib+bin, so this applies to its library target
@@ -35,10 +35,9 @@ path = "src/main.rs"
 doc = false
 
 [features]
-# A programmatic relay fixture with generated TLS and ephemeral ports,
-# `cluster::Options::network`, which routes peer dials over in-memory links, the `sim`
-# network of named relays those links join, and `cluster::Options::sim`, which binds
-# them on a simulated QUIC host.
+# A programmatic relay fixture with generated TLS and ephemeral ports, the `sim`
+# network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
+# that routes peer dials over in-memory links or binds them on a simulated QUIC host.
 test-support = ["kio/sim", "moq-tokio/test-support"]
 jemalloc = ["moq-tokio/jemalloc"]
 
@@ -140,7 +139,7 @@ socket2 = { workspace = true, features = ["all"] }
 # `raise(SIGINT)` at ourselves, so the shutdown test exercises the real signal
 # path rather than the trigger behind it.
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [[bench]]
 name = "http_idle"

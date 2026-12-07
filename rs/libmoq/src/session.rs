@@ -47,16 +47,18 @@ impl Lifecycle {
 		Self {
 			connects: state.connects,
 			phase: match state.phase {
-				Phase::Connecting { failure: err } => Stage::Connecting { failure: failure(err) },
+				Phase::Connecting { failure: err, .. } => Stage::Connecting { failure: failure(err) },
 				Phase::Connected { version, .. } => Stage::Connected { version },
-				Phase::Disconnected { failure: err } => Stage::Disconnected { failure: failure(err) },
+				Phase::Disconnected { failure: err, .. } => Stage::Disconnected { failure: failure(err) },
 				Phase::Migrating {
 					version, failure: err, ..
 				} => Stage::Migrating {
 					version,
 					failure: failure(err),
 				},
-				Phase::Closed { failure: err } => Stage::Closed { failure: failure(err) },
+				Phase::Closed { failure: err, .. } => Stage::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => Stage::Disconnected { failure: None },
 			},
 		}
 	}
@@ -168,7 +170,8 @@ impl Connect {
 			.connect
 			.clone()
 			.init(self.config.quic.clone())
-			.map_err(|err| Error::InvalidConfig(err.to_string()))?;
+			.map_err(|err| Error::InvalidConfig(err.to_string()))?
+			.with_credentials(self.config.tokens.clone());
 		client = client.with_reconnect(!self.config.once);
 		if let Some(publish) = &self.publish {
 			client = client.with_publisher(&publish.producer);
@@ -453,7 +456,7 @@ impl Session {
 	) -> Result<(), Error> {
 		// The loop may have moved before we got here; the untouched initial state says nothing.
 		let mut state = monitor.state();
-		let initial = matches!(state.phase, Phase::Connecting { failure: None }) && state.connects == 0;
+		let initial = matches!(state.phase, Phase::Connecting { failure: None, .. }) && state.connects == 0;
 		let closed = |state: &moq_tokio::connection::Observation| matches!(state.phase, Phase::Closed { .. });
 		if !initial && !closed(&state) {
 			callback.call(&Lifecycle::observed(state.clone()));

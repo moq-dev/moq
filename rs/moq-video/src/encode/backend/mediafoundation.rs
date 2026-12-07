@@ -17,8 +17,10 @@
 //! [`Applied`]. An MFT that lists peak-constrained VBR runs it with the bitrate
 //! as both the mean and the leaky bucket's drain rate, so a busy scene is held
 //! to the cap; any other runs CBR at the cap. Either way a quantizer floor
-//! ([`MIN_QP`]), where the MFT supports one, is the quality: a calm scene the
-//! floor already codes cleanly spends less than the cap. Microsoft's own H.265
+//! ([`MIN_QP`] unless [`Config::qp`] sets another), where the MFT supports one,
+//! is the quality: a calm scene the floor already codes cleanly spends less
+//! than the cap. A ceiling, where [`Config::qp`] sets one and the MFT supports
+//! it, bounds how coarse a frame the cap squeezes can get. Microsoft's own H.265
 //! MFT, for one, runs CBR when asked for a mode it lacks, so what the MFT lists
 //! decides, not whether setting the mode succeeds.
 
@@ -33,12 +35,12 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
 	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-	CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer,
-	IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-	METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-	MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-	MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-	MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
+	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
+	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+	MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
 	MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
 	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -54,7 +56,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
 
-use super::super::encoder::{Applied, Codec, Config};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
@@ -71,9 +73,9 @@ const HNS_PER_SEC: i64 = 10_000_000;
 
 /// The quantizer floor, which is the quality: the coarsest quantizer that kept
 /// a 720p30 talking head at VMAF 95, the usual mark for transparent, on the
-/// Intel and AMD encoders measured through VA-API (`kodecs_vaapi`'s `MIN_QP`).
+/// Intel and AMD encoders measured through VA-API (`kodecs_vaapi`'s `DEFAULT_MIN_QP`).
 /// The same silicon sits behind their Media Foundation MFTs.
-const MIN_QP: u32 = 24;
+const MIN_QP: u8 = 24;
 
 /// The rate controller's buffer, in frames of the bitrate. A second of buffer
 /// lets a busy second after a still one run that much over the cap; three
@@ -118,9 +120,9 @@ pub(crate) struct MediaFoundation {
 
 /// Where the MFT stands.
 enum Phase {
-	/// Not configured yet: that happens on the first frame, since the
-	/// Direct3D11 device to bind (for zero-copy texture input) comes from the
-	/// frame itself.
+	/// Codec settings and output type set at open, to check the size: the rest
+	/// happens on the first frame, since the Direct3D11 device to bind (for
+	/// zero-copy texture input) comes from the frame itself.
 	Unstarted,
 	Streaming(Stream),
 	/// The MFT failed to start, drain, or restart, so it takes no more frames.
@@ -152,6 +154,12 @@ enum Output {
 
 impl MediaFoundation {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		if config.frame_drops == FrameDrops::Never {
+			return Err(super::refuse_frame_drops(
+				NAME,
+				"no codec property governs the MFT's frame skipping",
+			));
+		}
 		let format = OutputFormat::for_codec(config.codec);
 		let com = ComGuard::new()?;
 		let transform = enumerate_encoder(format.subtype)?;
@@ -170,17 +178,9 @@ impl MediaFoundation {
 		let codec_api = transform
 			.cast::<ICodecAPI>()
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
-		let rate = Rate::probe(&codec_api);
+		let rate = Rate::probe(&codec_api, config.qp)?;
 
-		tracing::info!(
-			encoder = NAME,
-			codec = format.label,
-			width = config.width,
-			height = config.height,
-			%rate,
-			"opened encoder"
-		);
-		Ok(Box::new(Self {
+		let encoder = Self {
 			transform,
 			events,
 			codec_api,
@@ -199,7 +199,26 @@ impl MediaFoundation {
 			ready: VecDeque::new(),
 			_manager: None,
 			_com: com,
-		}))
+		};
+		// Set the output type now so a size the MFT refuses (NVIDIA's refuses
+		// 144x144 and smaller) fails here, where `Backend::Auto` can still
+		// fall back, rather than at the first frame. `MFT_SET_TYPE_TEST_ONLY` is
+		// no substitute: NVIDIA's MFT passes the test and refuses the real call.
+		// The first frame sets both types again, after a texture binds its
+		// Direct3D11 device, which can change what the MFT takes. The codec
+		// settings go first: an MFT reads them when its output type is set.
+		encoder.configure_codec_api()?;
+		encoder.set_output_type()?;
+
+		tracing::info!(
+			encoder = NAME,
+			codec = format.label,
+			width = config.width,
+			height = config.height,
+			%rate,
+			"opened encoder"
+		);
+		Ok(Box::new(encoder))
 	}
 
 	/// One-time configuration, deferred to the first frame so a texture frame can
@@ -222,6 +241,8 @@ impl MediaFoundation {
 			self._manager = Some(manager);
 		}
 
+		// Again, since open: binding a device can reset an MFT's codec settings,
+		// and a bitrate set before the first frame waits for this.
 		self.configure_codec_api()?;
 		self.set_output_type()?;
 		self.set_input_type()?;
@@ -285,8 +306,11 @@ impl MediaFoundation {
 		};
 		self.require(&CODECAPI_AVEncCommonRateControlMode, mode.0 as u32, "rate control mode")?;
 		self.set_rate(self.bitrate, None)?;
-		if self.rate.floor {
-			self.require(&CODECAPI_AVEncVideoMinQP, MIN_QP, "quantizer floor")?;
+		if let Some(floor) = self.rate.floor {
+			self.require(&CODECAPI_AVEncVideoMinQP, u32::from(floor), "quantizer floor")?;
+		}
+		if let Ceiling::Set(ceiling) = self.rate.ceiling {
+			self.require(&CODECAPI_AVEncVideoMaxQP, u32::from(ceiling), "quantizer ceiling")?;
 		}
 		Ok(())
 	}
@@ -835,13 +859,6 @@ impl Backend for MediaFoundation {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = clamp_u32(bitrate);
 
-		// Before the first frame the MFT has no rate control mode yet, so the
-		// rate waits for `configure_codec_api` to set it with the rest.
-		if matches!(self.phase, Phase::Unstarted) {
-			self.bitrate = bitrate;
-			return Ok(());
-		}
-
 		// An MFT refusing a rate change means the control loop is talking to
 		// itself, and a peak left behind breaks the cap, so either is an error.
 		self.set_rate(bitrate, Some(self.bitrate))?;
@@ -861,8 +878,8 @@ impl Backend for MediaFoundation {
 	}
 
 	fn applied(&self) -> Applied {
-		// `set_codec` only logs a refused knob, and the MFT is configured lazily on
-		// the first frame, so nothing confirms low-latency mode took.
+		// `set_codec` only logs a refused knob, so nothing confirms low-latency
+		// mode took. Frame drops stay allowed: open refuses `FrameDrops::Never`.
 		Applied::unconfirmed(format!("AVLowLatencyMode requested, unconfirmed; {}", self.rate))
 	}
 }
@@ -872,11 +889,25 @@ impl Backend for MediaFoundation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rate {
 	mode: Mode,
-	/// Whether the MFT supports a quantizer floor, set at [`MIN_QP`].
-	floor: bool,
+	/// The quantizer floor, [`MIN_QP`] unless [`Config::qp`] sets another, or
+	/// `None` when the MFT supports none.
+	floor: Option<u8>,
 	/// Whether the MFT supports sizing the buffer, set at [`BUFFER_FRAMES`];
 	/// otherwise it keeps its own.
 	buffer: bool,
+	/// The quantizer ceiling [`Config::qp`] asked for.
+	ceiling: Ceiling,
+}
+
+/// The quantizer ceiling, settled at open against what the MFT supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ceiling {
+	/// None asked for, so the rate control goes as coarse as the cap needs.
+	Unset,
+	/// Set at this quantizer.
+	Set(u8),
+	/// Asked for, but the MFT supports none.
+	Unsupported,
 }
 
 /// One of the codec properties `set_rate` moves with the bitrate.
@@ -898,14 +929,83 @@ enum Mode {
 }
 
 impl Rate {
-	/// Read what the MFT advertises; nothing is set until the stream starts.
-	fn probe(codec_api: &ICodecAPI) -> Self {
+	/// Read what the MFT advertises, and settle the quantizer bounds `qp` asks
+	/// for against it; nothing is set until the stream starts.
+	///
+	/// Fails with [`Error::UnsupportedConfig`] when a bound other than the
+	/// default floor falls outside the range the MFT advertises for it, so [`Backend::Auto`](crate::encode::Backend::Auto)
+	/// can try another backend rather than end the stream on its first frame.
+	fn probe(codec_api: &ICodecAPI, qp: Qp) -> Result<Self, Error> {
 		let capped = rate_modes(codec_api).contains(&(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
-		Self {
-			mode: if capped { Mode::Capped } else { Mode::Constant },
-			floor: supports(codec_api, &CODECAPI_AVEncVideoMinQP),
-			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+		let ceiling = match qp.max {
+			None => Ceiling::Unset,
+			Some(_) if supports(codec_api, &CODECAPI_AVEncVideoMaxQP) => Ceiling::Set(qp.resolve(MIN_QP).1),
+			Some(_) => Ceiling::Unsupported,
+		};
+		// A ceiling the MFT cannot hold does not pull the floor down either: a
+		// lower floor alone spends more on calm scenes without sharpening anything.
+		let min = match ceiling {
+			Ceiling::Unsupported => qp.min.unwrap_or(MIN_QP),
+			Ceiling::Set(_) | Ceiling::Unset => qp.resolve(MIN_QP).0,
+		};
+		let floor = supports(codec_api, &CODECAPI_AVEncVideoMinQP).then_some(min);
+		// The default floor is left unchecked, as before `Config::qp`: an MFT may
+		// leave it out of the range it advertises yet accept it when set.
+		if let Some(floor) = floor
+			&& floor != MIN_QP
+		{
+			check_range(codec_api, &CODECAPI_AVEncVideoMinQP, floor, "floor")?;
 		}
+		if let Ceiling::Set(ceiling) = ceiling {
+			check_range(codec_api, &CODECAPI_AVEncVideoMaxQP, ceiling, "ceiling")?;
+		}
+		Ok(Self {
+			mode: if capped { Mode::Capped } else { Mode::Constant },
+			floor,
+			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+			ceiling,
+		})
+	}
+}
+
+/// Refuses a quantizer `bound` outside the range the MFT advertises for `api`.
+/// An MFT that advertises no range (the method is optional) takes any.
+fn check_range(codec_api: &ICodecAPI, api: &GUID, bound: u8, what: &str) -> Result<(), Error> {
+	match parameter_range(codec_api, api) {
+		Some(range) if !range.contains(&u32::from(bound)) => Err(Error::UnsupportedConfig(format!(
+			"a QP {what} of {bound}, outside the {}-{} the Media Foundation encoder accepts",
+			range.start(),
+			range.end()
+		))),
+		_ => Ok(()),
+	}
+}
+
+/// The range the MFT advertises for `api`, or `None` when it advertises none
+/// or not as integers.
+fn parameter_range(codec_api: &ICodecAPI, api: &GUID) -> Option<std::ops::RangeInclusive<u32>> {
+	let mut min = VARIANT::default();
+	let mut max = VARIANT::default();
+	let mut step = VARIANT::default();
+	let listed = unsafe { codec_api.GetParameterRange(api, &mut min, &mut max, &mut step) }.is_ok();
+	let range = match (listed, variant_value(&min), variant_value(&max)) {
+		(true, Some(min), Some(max)) => Some(min..=max),
+		_ => None,
+	};
+	// Clearing an integer frees nothing, so a failure leaks nothing either.
+	for value in [&mut min, &mut max, &mut step] {
+		let _ = unsafe { VariantClear(value) };
+	}
+	range
+}
+
+/// An integer VARIANT's value, or `None` for another type or a negative one.
+fn variant_value(value: &VARIANT) -> Option<u32> {
+	let inner = unsafe { &value.Anonymous.Anonymous };
+	match inner.vt {
+		VT_UI4 => Some(unsafe { inner.Anonymous.ulVal }),
+		VT_I4 => u32::try_from(unsafe { inner.Anonymous.lVal }).ok(),
+		_ => None,
 	}
 }
 
@@ -921,9 +1021,13 @@ impl std::fmt::Display for Rate {
 			Mode::Capped => f.write_str("peak-constrained VBR at the cap")?,
 			Mode::Constant => f.write_str("CBR at the cap")?,
 		}
-		match self.floor {
-			true => write!(f, ", QP floor {MIN_QP}")?,
-			false => f.write_str(", no QP floor")?,
+		match (self.floor, self.ceiling) {
+			(Some(floor), Ceiling::Set(ceiling)) => write!(f, ", QP {floor}-{ceiling}")?,
+			(Some(floor), Ceiling::Unset) => write!(f, ", QP {floor}-{}", Qp::LIMIT)?,
+			(Some(floor), Ceiling::Unsupported) => write!(f, ", QP {floor}-{}, no QP ceiling", Qp::LIMIT)?,
+			(None, Ceiling::Set(ceiling)) => write!(f, ", no QP floor, QP ceiling {ceiling}")?,
+			(None, Ceiling::Unset) => f.write_str(", no QP floor")?,
+			(None, Ceiling::Unsupported) => f.write_str(", no QP floor or ceiling")?,
 		}
 		match self.buffer {
 			true => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
@@ -948,12 +1052,7 @@ fn rate_modes(codec_api: &ICodecAPI) -> Vec<u32> {
 	let modes = entries
 		.iter_mut()
 		.filter_map(|value| {
-			let inner = unsafe { &value.Anonymous.Anonymous };
-			let mode = match inner.vt {
-				VT_UI4 => Some(unsafe { inner.Anonymous.ulVal }),
-				VT_I4 => u32::try_from(unsafe { inner.Anonymous.lVal }).ok(),
-				_ => None,
-			};
+			let mode = variant_value(value);
 			// Clearing an integer frees nothing, so a failure leaks nothing either.
 			let _ = unsafe { VariantClear(value) };
 			mode
@@ -1101,11 +1200,123 @@ mod tests {
 	use super::super::test_util::{Scene, spend};
 	use super::*;
 
-	/// What the first hardware MFT for `codec` advertises, or `None` without one.
-	fn advertised(codec: Codec) -> Option<Rate> {
+	/// How the first hardware MFT for `codec` settles `qp`, or `None` without
+	/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather
+	/// than skipping it.
+	fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+		let codec_api = transform.cast::<ICodecAPI>().ok()?;
+		Some(Rate::probe(&codec_api, qp).expect("the MFT refused the QP bounds"))
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to a few frames of
+	/// the cap, which an NVIDIA RTX 500's MFT meets with a quantizer so coarse
+	/// the picture blurs (11 KB at 13 dB PSNR, against 37 dB for the frames
+	/// before it). A ceiling keeps it sharp by spending past the cap instead:
+	/// QP 34 took it to 89 KB there, and an RTX 5060 Ti's from 34 KB to 95 KB.
+	/// Skips without a hardware MFT, or one without a ceiling.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		let at = |qp| Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			qp,
+			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+		};
+		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let ceiling = Qp::default().with_max(34);
+		let rate = advertised(Codec::H264, ceiling).expect("an MFT encoded, so one enumerates");
+		if rate.ceiling != Ceiling::Set(34) {
+			eprintln!("skipping: the MFT has no quantizer ceiling ({rate})");
+			return;
+		}
+		let (sharp, _) = still_keyframe(&at(ceiling)).unwrap();
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+		assert!(
+			sharp > 2 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
+	}
+
+	/// The floor still holds a calm scene under a generous cap when a ceiling
+	/// is set too. Skips without a hardware MFT, or one without a floor; on one
+	/// without a ceiling it checks the floor alone.
+	#[test]
+	fn the_qp_floor_holds_under_a_ceiling() {
+		for codec in [Codec::H264, Codec::H265] {
+			let Some(rate) = advertised(codec, Qp::default()) else {
+				eprintln!("skipping: no hardware {codec:?} MFT");
+				continue;
+			};
+			if rate.floor.is_none() {
+				eprintln!("skipping: the {codec:?} MFT has no quantizer floor ({rate})");
+				continue;
+			}
+			let at = |qp| Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(8_000_000)),
+				codec,
+				join: std::time::Duration::from_secs(10),
+				qp,
+				..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let floored = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None).unwrap();
+			let unfloored = spend(&at(Qp::default().with_min(10).with_max(40)), Scene::Calm, None).unwrap();
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
+			);
+		}
+	}
+
+	/// `Auto` encodes 64x48, falling back past an MFT that refuses it (NVIDIA's
+	/// does), which takes the MFT refusing it at open.
+	#[cfg(feature = "openh264")]
+	#[test]
+	fn auto_encodes_a_refused_size() {
+		let size = crate::Size::new(64, 48);
+		let config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
+		let mut encoded = encoder.encode_all(&frame).unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
+		let named = Config {
+			backend: crate::encode::Backend::Named(NAME.into()),
+			..config
+		};
+		if crate::encode::Encoder::new(&named).is_err() {
+			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
+		}
+	}
+
+	/// A cut before the first frame reaches the MFT, which `open` already
+	/// configured, and the first frame still encodes. Skips without a hardware
+	/// MFT.
+	#[test]
+	fn cut_before_the_first_frame() {
+		let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let halved = encoder.bitrate().scaled(0.5);
+		encoder.set_bitrate(halved).unwrap();
+		assert_eq!(encoder.bitrate(), halved);
+		let size = crate::Size::new(640, 360);
+		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
+		let mut encoded = encoder
+			.encode_all(&Frame::new(Timestamp::from_micros(0).unwrap(), surface))
+			.unwrap();
+		encoded.extend(encoder.flush_all().unwrap());
+		assert!(!encoded.is_empty());
 	}
 
 	/// Reports how many encode calls hand out their own frame's access unit,
@@ -1155,7 +1366,7 @@ mod tests {
 	#[test]
 	fn quality_under_a_cap() {
 		for codec in [Codec::H264, Codec::H265] {
-			let Some(rate) = advertised(codec) else {
+			let Some(rate) = advertised(codec, Qp::default()) else {
 				eprintln!("skipping: no hardware {codec:?} MFT");
 				continue;
 			};
@@ -1175,7 +1386,7 @@ mod tests {
 
 			let calm = spend(&at(8_000_000), Scene::Calm, None).unwrap();
 			eprintln!("{codec:?} calm under 8 Mbit/s: {calm:?}");
-			if rate.floor {
+			if rate.floor.is_some() {
 				assert!(
 					calm.mean < 8_000_000 / 3,
 					"{codec:?}: a calm scene filled the cap: {calm:?}"

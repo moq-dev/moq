@@ -11,23 +11,28 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, WeakShared};
-use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
+use hang::catalog::{AudioConfig, Clock, Reference, TextConfig, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
+mod text;
+
 use super::driver::Owner;
-use super::playlist::{Segment, Snapshot};
+use super::playlist::{Format, Segment, Snapshot};
 use super::{grid, mpd, renditions, segments};
 use crate::Result;
 
 /// Fallback advertised bitrates when the catalog doesn't carry one.
 const DEFAULT_VIDEO_BITRATE: u64 = 2_000_000;
 const DEFAULT_AUDIO_BITRATE: u64 = 128_000;
+/// A few short cues a second, so a DASH `bandwidth` (which every representation needs) stays honest.
+const DEFAULT_TEXT_BITRATE: u64 = 1_000;
 
 /// The fallback advertised bitrate for a rendition of this kind.
 fn default_bandwidth(kind: Kind) -> u64 {
 	match kind {
 		Kind::Video => DEFAULT_VIDEO_BITRATE,
 		Kind::Audio => DEFAULT_AUDIO_BITRATE,
+		Kind::Text => DEFAULT_TEXT_BITRATE,
 	}
 }
 
@@ -41,16 +46,18 @@ pub(crate) const MAX_SEGMENT_GROUPS: u64 = 1 << 16;
 /// DASH timelines are in milliseconds.
 const TIMESCALE: u32 = 1000;
 
-/// Whether a rendition carries video or audio.
+/// Whether a rendition carries video, audio, or text.
 ///
 /// Also the first URL path component of a rendition (`/{broadcast}/{kind}/{name}/...`),
-/// so video and audio renditions that share a name don't collide.
+/// so renditions of different kinds that share a name don't collide.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Kind {
 	/// A video rendition.
 	Video,
 	/// An audio rendition.
 	Audio,
+	/// A text rendition, served as WebVTT subtitles.
+	Text,
 }
 
 impl Kind {
@@ -59,15 +66,17 @@ impl Kind {
 		match value {
 			"video" => Some(Self::Video),
 			"audio" => Some(Self::Audio),
+			"text" => Some(Self::Text),
 			_ => None,
 		}
 	}
 
-	/// The URL path component for this kind (`"video"` / `"audio"`).
+	/// The URL path component for this kind (`"video"`, `"audio"`, or `"text"`).
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Kind::Video => "video",
 			Kind::Audio => "audio",
+			Kind::Text => "text",
 		}
 	}
 }
@@ -128,6 +137,7 @@ struct Run {
 enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
+	Text(TextConfig),
 }
 
 /// The broadcast serving this rendition's media. A sibling that ends ends the rendition: it is
@@ -142,19 +152,102 @@ struct Media {
 
 struct Handle {
 	binding: Arc<moq_mux::Binding>,
-	/// The query pinning the track instance. Even an info query creates publisher demand,
-	/// so a lazy rendition holds it only while serving media.
-	track: Option<moq_net::track::Resolving>,
+	/// The query pinning the track instance. Even an info query creates publisher demand, so a
+	/// lazy rendition holds it only while serving media.
+	capture: Capture,
+}
+
+/// A rendition's query on its track.
+#[allow(clippy::large_enum_variant, reason = "one per rendition, held in place")]
+enum Capture {
+	/// Nothing asked yet, a lazy rendition released it, or the lookup failed: the next read
+	/// looks the track up again.
+	Idle,
+	/// The query, through the binding, which follows a cold claim onto its job until it answers.
+	Capturing {
+		opening: moq_mux::binding::Open<Query>,
+		/// The last query that failed, kept since End refuses any later lookup so reads of the
+		/// track still see its failure.
+		failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
+	},
+	/// The query and the broadcast it answered on, pinning that track instance.
+	Ready {
+		broadcast: moq_net::broadcast::Consumer,
+		resolving: moq_net::track::Resolving,
+	},
+}
+
+/// Queries a track's info, answering with the query itself, which pins the instance.
+struct Query {
+	broadcast: moq_net::broadcast::Consumer,
+	resolving: Option<moq_net::track::Resolving>,
+	failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
+}
+
+impl kio::Task for Query {
+	type Output = moq_net::Result<moq_net::track::Resolving>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		let resolving = self.resolving.as_ref().expect("answers once");
+		let answer = ready!(resolving.poll_ok(waiter));
+		let resolving = self.resolving.take().expect("answers once");
+		Poll::Ready(match answer {
+			Ok(_) => Ok(resolving),
+			Err(err) => {
+				*self.failed.lock().expect("failed lock poisoned") = Some((self.broadcast.clone(), resolving));
+				Err(err)
+			}
+		})
+	}
 }
 
 impl Handle {
-	fn capture(&mut self, broadcast: &moq_net::broadcast::Consumer, name: &str) {
-		if self.track.is_none()
-			&& let Ok(track) = broadcast.track(name)
-		{
-			// The lookup is lazy: the query installs the identity, and reads pin to it through
-			// the query, since End may refuse any lookup made after this one.
-			self.track = Some(track.info().into_inner());
+	/// Query track `name` through the binding, until it answers or fails. The lookup is made on
+	/// the first poll: the query installs the identity, and reads pin to it through the query,
+	/// since End may refuse any lookup made after this one.
+	fn poll_capture(&mut self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
+		loop {
+			match &mut self.capture {
+				Capture::Idle => {
+					let failed = Arc::new(Mutex::new(None));
+					let slot = failed.clone();
+					let track = name.to_string();
+					let opening = self
+						.binding
+						.open(move |broadcast| {
+							// Clear any prior attempt's failure before looking up on a new pin, so
+							// a refused lookup on the replacement never reuses the old broadcast's
+							// failed query.
+							*slot.lock().expect("failed lock poisoned") = None;
+							let track = broadcast.track(&track)?;
+							Ok(Query {
+								broadcast: broadcast.clone(),
+								resolving: Some(track.info().into_inner()),
+								failed: slot.clone(),
+							})
+						})
+						.into_inner();
+					self.capture = Capture::Capturing { opening, failed };
+				}
+				Capture::Capturing { opening, failed } => {
+					let result = ready!(opening.poll_ok(waiter));
+					let failed = failed.lock().expect("failed lock poisoned").take();
+					self.capture = match result {
+						Ok((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+						// The binding settled on the broadcast the query failed on, so reads go
+						// through that query and see its failure, as any read of the track does.
+						Err(_) => match failed {
+							Some((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+							// The lookup itself was refused: the next read tries again.
+							None => {
+								self.capture = Capture::Idle;
+								return Poll::Ready(());
+							}
+						},
+					};
+				}
+				Capture::Ready { .. } => return Poll::Ready(()),
+			}
 		}
 	}
 }
@@ -169,10 +262,11 @@ impl Media {
 		let rel = reference.broadcast();
 		let mut handle = Handle {
 			binding: Arc::new(source.bind(rel)?),
-			track: None,
+			capture: Capture::Idle,
 		};
-		if !lazy && let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(&kio::Waiter::noop()) {
-			handle.capture(&broadcast, track);
+		if !lazy {
+			// Ask for the track now: an eager rendition pins it as soon as it answers.
+			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
 			lazy,
@@ -198,15 +292,23 @@ impl Media {
 	/// Register the bound broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter) {
-			if !self.lazy {
-				handle.capture(&broadcast, &self.track);
+		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
+			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
+		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
+		// query on a provisional binding still ends the rendition when its broadcast closes.
+		let closed = match &handle.capture {
+			Capture::Ready { broadcast, .. } => broadcast.poll_closed(waiter).is_ready(),
+			_ => {
+				matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)))
+					&& handle.binding.poll_closed(waiter).is_ready()
 			}
-			if self.sibling && broadcast.poll_closed(waiter).is_ready() {
-				// End and Restart both drain only the pinned identity. Looking its path up again
-				// could serve a replacement under the old track's rows.
-				window.end();
-			}
+		};
+		if self.sibling && closed {
+			// End and Restart both drain only the pinned identity. Looking its path up again
+			// could serve a replacement under the old track's rows.
+			window.end();
 		}
 		handle.binding.clone()
 	}
@@ -252,12 +354,15 @@ impl Media {
 		binding: &moq_mux::Binding,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<(moq_net::broadcast::Consumer, moq_net::track::Consumer)>> {
-		let Ok(broadcast) = std::task::ready!(binding.poll_broadcast(waiter)) else {
+		if std::task::ready!(binding.poll_broadcast(waiter)).is_err() {
 			return Poll::Ready(None);
-		};
+		}
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		handle.capture(&broadcast, &self.track);
-		Poll::Ready(handle.track.as_ref().map(|query| (broadcast, query.track())))
+		ready!(handle.poll_capture(&self.track, waiter));
+		Poll::Ready(match &handle.capture {
+			Capture::Ready { broadcast, resolving } => Some((broadcast.clone(), resolving.track())),
+			_ => None,
+		})
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
@@ -304,8 +409,26 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config.jitter = None;
 	config.delay = None;
 	config.label = None;
+	config.lang = None;
 	config.enabled = true;
 	config
+}
+
+/// The text counterpart of [`normalize_video`]: the publisher's lateness estimates change no cue.
+fn normalize_text(config: &TextConfig) -> TextConfig {
+	let mut config = config.clone();
+	config.jitter = None;
+	config.delay = None;
+	config
+}
+
+/// How far a text rendition's cues may reach the transport behind the rest of the broadcast: its
+/// catalog `delay` plus `jitter`.
+fn text_lag(config: &TextConfig) -> Duration {
+	config
+		.delay
+		.unwrap_or_default()
+		.saturating_add(config.jitter.unwrap_or_default())
 }
 
 /// `EXT-X-TARGETDURATION` for segments `length` long: twice that, in whole seconds rounded up, and
@@ -426,10 +549,15 @@ pub struct Rendition {
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
 	pub height: Option<u32>,
-	/// RFC 6381 codec string for the master playlist `CODECS` attribute.
+	/// RFC 6381 codec string for the master playlist `CODECS` attribute (`wvtt` for text, which
+	/// no `CODECS` lists).
 	pub codec: String,
 
 	config: Config,
+	/// How far a text rendition's cues may trail the rest of the broadcast: the catalog's `delay`
+	/// plus `jitter`, refreshed in place. A span with no cue is closed only once the media is that
+	/// far past it.
+	lag: RwLock<Duration>,
 	/// The container its media track carries, to decode a group's first frame.
 	container: Arc<moq_mux::catalog::hang::Wire>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
@@ -596,7 +724,7 @@ impl kio::Task for Idle {
 		if watcher.requests != 0 || rendition.live.finished() {
 			return Poll::Ready(());
 		}
-		rendition.media.handle.lock().expect("media lock poisoned").track.take();
+		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
 		watcher.media.take();
 		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
 		// it had open when the last player left.
@@ -635,6 +763,14 @@ impl Rendition {
 		normalize_audio(current) == normalize_audio(config)
 	}
 
+	/// The text counterpart of [`matches_video`](Self::matches_video).
+	pub(crate) fn matches_text(&self, config: &TextConfig) -> bool {
+		let Config::Text(current) = &self.config else {
+			return false;
+		};
+		normalize_text(current) == normalize_text(config)
+	}
+
 	/// Whether this rendition follows `previous` onto the same media track: the same track name in
 	/// the same broadcast, whose group sequences continue across the two.
 	fn continues(&self, previous: &Rendition) -> bool {
@@ -642,6 +778,7 @@ impl Rendition {
 		let source = |rendition: &Rendition| match &rendition.config {
 			Config::Video(config) => config.broadcast().cloned(),
 			Config::Audio(config) => config.broadcast().cloned(),
+			Config::Text(config) => config.broadcast().cloned(),
 		};
 		self.track() == previous.track() && source(self) == source(previous)
 	}
@@ -691,6 +828,31 @@ impl Rendition {
 		self.enabled.store(enabled, Ordering::Relaxed);
 	}
 
+	/// Take a text rendition's latest lateness estimates without resetting it (see [`lag`](Self::lag)).
+	pub(crate) fn refresh_text(&self, config: &TextConfig) {
+		*self.lag.write().expect("lag lock poisoned") = text_lag(config);
+	}
+
+	/// How far a text rendition's cues may trail the rest of the broadcast.
+	fn lag(&self) -> Duration {
+		*self.lag.read().expect("lag lock poisoned")
+	}
+
+	/// Whether a text rendition's catalog role is `caption`: it describes every sound, not only
+	/// the dialogue.
+	pub(crate) fn is_caption(&self) -> bool {
+		self.text_config()
+			.is_some_and(|config| config.role == hang::catalog::TextRole::Caption)
+	}
+
+	/// The text rendition's catalog config, or `None` for video and audio.
+	pub(crate) fn text_config(&self) -> Option<&TextConfig> {
+		match &self.config {
+			Config::Text(config) => Some(config),
+			_ => None,
+		}
+	}
+
 	/// Whether the catalog enables this rendition, so the master playlist and DASH manifest
 	/// list it. The media playlist serves either way.
 	pub(crate) fn is_enabled(&self) -> bool {
@@ -738,6 +900,7 @@ impl Rendition {
 			height: config.coded_height,
 			codec: config.codec.to_string(),
 			config: Config::Video(normalized),
+			lag: RwLock::default(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			interval,
@@ -783,6 +946,7 @@ impl Rendition {
 			height: None,
 			codec: config.codec.to_string(),
 			config: Config::Audio(normalized),
+			lag: RwLock::default(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			interval,
@@ -801,9 +965,68 @@ impl Rendition {
 		})
 	}
 
+	/// Build a text rendition serving its cues as WebVTT segments on a grid of `interval`, failing
+	/// like [`video`](Self::video), or when this build converts its format to no cues.
+	pub(crate) fn text(
+		name: String,
+		config: &TextConfig,
+		source: &moq_mux::Source,
+		interval: Duration,
+		clock: Option<Clock>,
+		fanout: renditions::Fanout,
+	) -> moq_mux::Result<Self> {
+		let track = config.track(&name);
+		// Refuses a format with no cues up front, so every fetch can decode.
+		moq_mux::container::text::Decoder::new(&config.format)?;
+		gridded(&config.container)?;
+		let container = Arc::new(moq_mux::catalog::hang::Wire::new(
+			&config.container,
+			moq_mux::container::Kind::Data,
+		)?);
+		let media = Media::bind(source, config, track, fanout.lazy)?;
+		let normalized = normalize_text(config);
+		Ok(Self {
+			tag: tag(track, interval, &normalized),
+			container,
+			name,
+			kind: Kind::Text,
+			bitrate: RwLock::new(None),
+			framerate: RwLock::new(None),
+			enabled: AtomicBool::new(true),
+			width: None,
+			height: None,
+			codec: "wvtt".to_string(),
+			config: Config::Text(normalized),
+			lag: RwLock::new(text_lag(config)),
+			target_duration: target_duration(grid::segment_length(interval)),
+			overruns: AtomicU64::new(0),
+			interval,
+			segment: grid::segment_length(interval),
+			clock,
+			live: Arc::new(segments::Producer::new(0)),
+			fanout,
+			watcher: Mutex::default(),
+			claim: kio::Producer::default(),
+			previous: Mutex::new(None),
+			media: Arc::new(media),
+			run: kio::Producer::default(),
+			building: Building::default(),
+			build: Mutex::new(None),
+			fetching: Mutex::default(),
+		})
+	}
+
+	/// The task following this rendition's track onto the grid.
+	fn watcher(self: &Arc<Self>) -> Owner {
+		match self.kind {
+			Kind::Text => self.fanout.spawn(text::Watch::new(self)),
+			Kind::Video | Kind::Audio => self.fanout.spawn(WatchMedia::new(self)),
+		}
+	}
+
 	/// Start following this rendition's media track onto the grid.
 	pub(crate) fn watch(self: &Arc<Self>) {
-		let watcher = self.fanout.spawn(WatchMedia::new(self));
+		let watcher = self.watcher();
 		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
 	}
 
@@ -821,7 +1044,7 @@ impl Rendition {
 		watcher.idle.take();
 		watcher.requests += 1;
 		if watcher.media.is_none() && !watcher.stopped {
-			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+			watcher.media = Some(self.watcher());
 		}
 		Demand(Some(self.clone()))
 	}
@@ -1168,6 +1391,12 @@ impl Rendition {
 		self.live.poll_listed(waiter)
 	}
 
+	/// The oldest and newest segments this identity lists, registering `waiter` to wake when that
+	/// changes.
+	pub(crate) fn poll_listed(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
+		self.live.poll_span(waiter)
+	}
+
 	/// End the window if the bound sibling ended, registering `waiter` to wake when it does, and
 	/// return the binding this rendition's media is fetched through now.
 	pub(crate) fn poll_media(&self, waiter: &kio::Waiter) -> Arc<moq_mux::Binding> {
@@ -1203,6 +1432,9 @@ impl Rendition {
 		if snapshot.segments.is_empty() && !snapshot.finished {
 			return Ok(None);
 		}
+		if self.kind == Kind::Text {
+			return Ok(Some(super::render_media(&snapshot, Format::WebVtt, query)));
+		}
 		// A predecessor's segment maps its own init, `""` while that is not built.
 		if snapshot.segments.iter().any(|s| s.map.as_deref() == Some("")) {
 			return Ok(None);
@@ -1217,7 +1449,11 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some(super::render_media(&snapshot, &init, query)))
+		Ok(Some(super::render_media(
+			&snapshot,
+			Format::Cmaf { init: &init },
+			query,
+		)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
@@ -1289,7 +1525,10 @@ impl Rendition {
 	/// Whether a track query pins this rendition's media identity.
 	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn pinned(&self) -> bool {
-		self.media.handle.lock().expect("media lock poisoned").track.is_some()
+		matches!(
+			self.media.handle.lock().expect("media lock poisoned").capture,
+			Capture::Capturing { .. } | Capture::Ready { .. }
+		)
 	}
 
 	/// Poll until the broadcast serving this rendition's media settles: `true` once it resolved,
@@ -1397,8 +1636,13 @@ impl Rendition {
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
-		let Some(init) = self.built_init(&run) else {
-			return Ok(None);
+		// A WebVTT segment stands alone, without an init.
+		let init = match self.kind {
+			Kind::Text => None,
+			Kind::Video | Kind::Audio => match self.built_init(&run) {
+				Some(init) => Some(init.hash.clone()),
+				None => return Ok(None),
+			},
 		};
 		let ended = window.ended;
 		let segments = window
@@ -1418,6 +1662,7 @@ impl Rendition {
 		let (framerate, sample_rate, channel_count) = match &self.config {
 			Config::Video(_) => (self.framerate(), None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
+			Config::Text(_) => (None, None, None),
 		};
 		Ok(Some(mpd::Representation {
 			name: self.name.clone(),
@@ -1433,7 +1678,9 @@ impl Rendition {
 			segments,
 			ended,
 			tag: self.tag.to_string(),
-			init: init.hash.clone(),
+			init,
+			lang: self.text_config().and_then(|config| config.lang.clone()),
+			caption: self.is_caption(),
 			generation: run.generation.clone(),
 		}))
 	}
@@ -1469,6 +1716,7 @@ impl Rendition {
 		Ok(match &self.config {
 			Config::Video(config) => Muxer::video(config)?,
 			Config::Audio(config) => Muxer::audio(config)?,
+			Config::Text(_) => return Err(moq_mux::Error::UnsupportedMode("text has no CMAF init".to_string()).into()),
 		})
 	}
 
@@ -1493,6 +1741,10 @@ impl Rendition {
 	/// media remains usable after its broadcast ends or is replaced; replacement media is never
 	/// read.
 	pub async fn init(&self, hash: &str) -> Result<Option<Bytes>> {
+		// A WebVTT segment stands alone.
+		if self.kind == Kind::Text {
+			return Ok(None);
+		}
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1519,6 +1771,9 @@ impl Rendition {
 	/// `run`'s init if it is already built, or can be without media: an out-of-band codec
 	/// builds its init straight from the catalog.
 	fn built_init(&self, run: &Run) -> Option<Arc<Init>> {
+		if self.kind == Kind::Text {
+			return None;
+		}
 		if let Some(init) = &run.init {
 			return Some(init.clone());
 		}
@@ -1544,6 +1799,9 @@ impl Rendition {
 	/// The build never holds the rendition itself, and ends when the rendition drops, so
 	/// one stuck on an open group cannot keep a torn-down export's state alive.
 	pub(crate) fn start_init(self: &Arc<Self>) {
+		if self.kind == Kind::Text {
+			return;
+		}
 		let Ok(binding) = self.authorize() else {
 			return;
 		};
@@ -1729,6 +1987,8 @@ enum Fetching {
 		/// Where the newest group read ends, as its GROUP_END says.
 		declared: Option<moq_net::Timestamp>,
 	},
+	/// Decoding a text row's cues.
+	Text(Box<text::Read>),
 	Done,
 }
 
@@ -1761,14 +2021,34 @@ impl Fetch {
 
 	/// The row's CMAF fragment, or `None` when it is a stop or its media is gone.
 	pub(crate) fn poll(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
-		let result = ready!(self.poll_fragment(rendition, waiter));
+		let result = match rendition.kind {
+			Kind::Text => ready!(self.poll_text(rendition, waiter)),
+			Kind::Video | Kind::Audio => ready!(self.poll_fragment(rendition, waiter)),
+		};
 		self.state = Fetching::Done;
 		Poll::Ready(result)
+	}
+
+	/// The text row's WebVTT segment.
+	fn poll_text(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
+		if !matches!(self.state, Fetching::Text(_)) {
+			self.state = Fetching::Text(Box::default());
+		}
+		let Fetching::Text(read) = &mut self.state else {
+			unreachable!("set above");
+		};
+		read.poll(rendition, &self.row, waiter)
 	}
 
 	/// The bytes a [`sizing`](Self::sizing) fetch's groups carry, without decoding them, or
 	/// `None` when it is a stop or its media is gone. Keeps no segment-wide accumulation.
 	pub(crate) fn poll_size(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<usize>>> {
+		// A text segment is a few cues: its size is that of the segment itself.
+		if rendition.kind == Kind::Text {
+			let result = ready!(self.poll_text(rendition, waiter)).map(|segment| segment.map(|segment| segment.len()));
+			self.state = Fetching::Done;
+			return Poll::Ready(result);
+		}
 		let result = ready!(self.poll_groups(rendition, waiter)).map(|read| {
 			let size = self.sizing.as_ref().expect("a sizing fetch");
 			(read && size.frames > 0).then_some(size.bytes)
@@ -1915,6 +2195,7 @@ impl Fetch {
 					);
 					return Poll::Ready(Ok(false));
 				}
+				Fetching::Text(_) => unreachable!("a text fetch reads no media groups"),
 				Fetching::Done => panic!("polled a finished segment fetch"),
 			}
 		}
@@ -1961,6 +2242,9 @@ impl Loading {
 			match self {
 				Self::Start => {
 					let binding = rendition.authorize()?;
+					if rendition.kind == Kind::Text {
+						return Poll::Ready(Ok(None));
+					}
 					// A transmuxed segment can cache the init while another bootstrap holds
 					// `building`, blocked on an unfinished group.
 					if let Some(init) = rendition.run().init {
@@ -2049,6 +2333,9 @@ impl Playlist {
 					ready!(rendition.poll_playable(waiter));
 					// A failed media track may never supply the keyframe an inline init waits for.
 					rendition.check()?;
+					if rendition.kind == Kind::Text {
+						return Poll::Ready(rendition.media_playlist(query));
+					}
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
@@ -2213,7 +2500,8 @@ fn poll_retired(claim: &kio::Consumer<Claim>, waiter: &kio::Waiter) -> Poll<()> 
 /// A segment is listed once a later one starts, which bounds its groups and its `EXTINF`, once its
 /// newest group's GROUP_END reaches the next line, or once the track ends. A later one starts with
 /// the group after it, as soon as a frame of that group passes the next line, so the newest group's
-/// frames are read as they arrive. A watcher joining mid-segment can't know the groups before its
+/// frames are read as they arrive. That group is taken only once the one before it ended or was
+/// given up, so a segment it completes has the content end its fragment reads. A watcher joining mid-segment can't know the groups before its
 /// first, so it lists nothing before the first segment it knows whole (see [`grid::Slot::Media`]):
 /// another edge lists that segment whole, and the same URL must name the same bytes everywhere.
 struct WatchMedia {
@@ -2362,12 +2650,14 @@ impl Follow {
 
 	/// Wait for the newest group to end, so its GROUP_END may complete its segment before its
 	/// successor starts; the segments that completes. A group that failed or declared no end leaves
-	/// its segment to its successor. The fragment's bytes take its end from the group itself when
-	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
+	/// its segment to its successor. Its successor is placed only after this, so the content end
+	/// listed is the one the fragment reads from the group when fetched (see [`Fetch`]): its
+	/// GROUP_END, else the successor's start. An untimed group has no end to wait for, so it is
+	/// left to its successor at once.
 	///
-	/// So does a segment holding an in-band resize: the catalog update declaring it may still
-	/// follow, and a retire hands over only groups no listed segment holds (see
-	/// [`Rendition::handover`]).
+	/// A segment holding an in-band resize is not completed early: the catalog update declaring
+	/// it may still follow, and a retire hands over only groups no listed segment holds (see
+	/// [`Rendition::handover`]). Its content still stops at the declared end.
 	fn poll_end(&mut self, waiter: &kio::Waiter) -> Poll<Vec<grid::Slot>> {
 		let Some((group, scale)) = &mut self.ending else {
 			return Poll::Ready(Vec::new());
@@ -2383,7 +2673,11 @@ impl Follow {
 			.is_some_and(|(resized, first)| resized >= first);
 		let slots = match (end, resizing) {
 			(Some(end), false) => self.grid.end(end),
-			_ => Vec::new(),
+			(Some(end), true) => {
+				self.grid.declare(end);
+				Vec::new()
+			}
+			(None, _) => Vec::new(),
 		};
 		Poll::Ready(slots)
 	}
@@ -2637,9 +2931,13 @@ impl WatchMedia {
 							return Poll::Ready(done);
 						}
 					}
-					// Its end may complete its segment before any later group starts.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
+					// It ends before its successor is taken, so a segment that successor completes
+					// knows whether a GROUP_END stops its content, as the fragment's last sample
+					// reads it. A fetch of that group waits for its end too, so listing waits no
+					// longer than serving would. Its end may complete its segment on its own. The
+					// successor waits in the subscription meanwhile, which skips it if given up on.
+					let slots = ready!(follow.poll_end(waiter));
+					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
 					{
 						return Poll::Ready(done);
@@ -2663,14 +2961,6 @@ impl WatchMedia {
 						return Poll::Ready(Ok(()));
 					}
 					let first = ready!(group.poll_read_frame(waiter))?;
-					// The group before it is placed by this group's start whether or not its own end
-					// arrived: one left open may never end. Its end only completes a segment early.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
 					};
@@ -2679,12 +2969,6 @@ impl WatchMedia {
 					}
 				}
 				Step::End(group, reach) => {
-					let slots = ready!(follow.poll_end(waiter));
-					if !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					// A declared end says where its content ends without decoding its frames, once
 					// the group is placed: one off the grid is placed by its last frame, as on an edge
 					// without GROUP_END, and its content still stops at the declared end.
@@ -2950,6 +3234,7 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,
 		content: content.map(super::span),
+		frames: None,
 	}
 }
 
@@ -2963,24 +3248,15 @@ struct GroupTrack {
 
 impl GroupTrack {
 	fn span(&self, first: u64, last: u64) -> Span {
-		let (range, keys) = if self.timed {
-			let range = moq_net::track::Range {
-				start: moq_net::track::Start::Time(first),
-				end: Some(last),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
-			};
-			(range, None)
-		} else {
-			// A legacy upstream may replay extra retained groups through the shared feed.
-			// The local reader takes only the requested sequence span.
-			// A live budget here would expire a group while the indexer waits out a gap after it.
-			(moq_net::track::Range::ALL, Some(first..=last))
-		};
+		// A scale-less track reads `Start::Time` as a bare group key, so one bounded range serves
+		// both kinds; it also filters what a legacy upstream replays through the shared feed. No
+		// live budget: it would expire a group while the indexer waits out a gap after it.
+		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
+			.with_end(last)
+			.with_order(moq_net::track::Order::Ascending);
 		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 		Span::Subscribing {
 			pending: self.track.subscribe(subscription).into_inner(),
-			keys,
 		}
 	}
 
@@ -3078,10 +3354,7 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing {
-		pending: moq_net::track::Subscribing,
-		keys: Option<std::ops::RangeInclusive<u64>>,
-	},
+	Subscribing { pending: moq_net::track::Subscribing },
 	Reading(moq_net::track::Ordered),
 }
 
@@ -3098,13 +3371,9 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
-		if let Self::Subscribing { pending, keys } = self {
+		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					let subscriber = match keys.take() {
-						Some(keys) => subscriber.with_range(keys),
-						None => subscriber,
-					};
 					*self = Self::Reading(subscriber.ordered());
 				}
 				Err(err) => return Poll::Ready(unservable(err)),
@@ -3431,6 +3700,21 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn changing_audio_language_preserves_media_identity() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = moq_mux::Source::new(produce_origin().consume(), broadcast.consume());
+		let renditions = renditions::Producer::spawned(Duration::from_secs(30));
+		let build = |config: &AudioConfig| {
+			Rendition::audio("audio".into(), config, &source, interval(), None, renditions.fanout()).unwrap()
+		};
+		let mut config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		let original = build(&config);
+		config.lang = Some("es-419".into());
+		assert!(original.matches_audio(&config));
+		assert_eq!(original.tag, build(&config).tag);
+	}
+
+	#[tokio::test]
 	async fn pending_reads_preserve_a_later_authorization_refusal() {
 		let origin = moq_tokio::origin::spawn();
 		let broadcast = origin
@@ -3460,6 +3744,7 @@ mod tests {
 			stop: false,
 			complete: true,
 			content: None,
+			frames: None,
 		};
 		let segment = rendition.fetch(&row);
 		tokio::pin!(segment);
@@ -3537,13 +3822,15 @@ mod tests {
 		let consumer = serve.broadcast.consume();
 		let mut handle = Handle {
 			binding: Arc::new(moq_mux::Binding::new(consumer.clone())),
-			track: None,
+			capture: Capture::Idle,
 		};
-		handle.capture(&consumer, "video");
+		assert!(handle.poll_capture("video", &kio::Waiter::noop()).is_ready());
 		assert!(serve.track.lock().unwrap().is_some(), "the query was served");
 		assert!(consumer.track("video").is_err(), "End refuses new lookups");
 
-		let query = handle.track.as_ref().expect("the queried track is kept");
+		let Capture::Ready { resolving: query, .. } = &handle.capture else {
+			panic!("the queried track is kept");
+		};
 		let mut fetch = query.track().fetch_group(0, None).into_inner();
 		let Poll::Ready(group) = kio::Task::poll(&mut fetch, &kio::Waiter::noop()) else {
 			panic!("the retained group is cached");
@@ -3599,7 +3886,7 @@ mod tests {
 	async fn a_dropped_gap_is_a_missing_row() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("video", None).expect("a new track");
-		track.requests().drop_groups(0..1);
+		track.requests().drop_groups(0..1).unwrap();
 		let source = GroupTrack {
 			broadcast: broadcast.consume(),
 			track: track.consume(),
@@ -3610,6 +3897,71 @@ mod tests {
 			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
 				.await;
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
+	}
+
+	// On a live timeline, a segment's span refuses a cached group once it is past the track's
+	// max age, as a `fetch_group` of it does, rather than serving media no live reader may get:
+	// whether it declared its end or only its successor past the span bounds it.
+	#[tokio::test(start_paused = true)]
+	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let info = moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(Duration::from_secs(1));
+		let track = broadcast.create_track("video", info).expect("a new track");
+		let at = |ms: u64| Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), Bytes::from_static(b"x"));
+		track.append_group(at(0)).unwrap().finish_at(1_000).unwrap();
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		track.append_group(at(5_000)).unwrap().finish_at(6_000).unwrap();
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: true,
+		};
+		let mut fetch = source.lookup(0);
+		let fetched =
+			std::future::poll_fn(|cx| fetch.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		let mut span = source.span(0, 0);
+		let spanned =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(
+			matches!(fetched, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			fetched.map(|got| got.map(|_| ()))
+		);
+		assert!(
+			matches!(spanned, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			spanned.map(|got| got.map(|_| ()))
+		);
+		// The fresh group is still served either way.
+		let mut fresh = source.span(5_000, 5_000);
+		let fresh = std::future::poll_fn(|cx| {
+			fresh.poll_group(&kio::Waiter::new(cx.waker().clone()), 5_000, &source.broadcast)
+		})
+		.await;
+		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
+
+		// A segment's last group without a GROUP_END, as a lite-06 publisher's, ages by its
+		// successor past the span's end: served within the max age, refused once past it.
+		track.append_group(at(7_000)).unwrap().finish().unwrap();
+		track.append_group(at(8_000)).unwrap().finish().unwrap();
+		let spanned = async || {
+			let mut span = source.span(7_000, 7_000);
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 7_000, &source.broadcast))
+				.await
+		};
+		let got = spanned().await;
+		assert!(matches!(got, Ok(Ok(_))), "{:?}", got.map(|got| got.map(|_| ())));
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let got = spanned().await;
+		assert!(
+			matches!(got, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			got.map(|got| got.map(|_| ()))
+		);
 	}
 
 	#[test]
@@ -3668,13 +4020,12 @@ mod tests {
 	}
 
 	fn sample(ms: u64, duration_ms: Option<u64>, payload: &'static [u8]) -> moq_mux::container::Frame {
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-			decode: None,
-			payload: Bytes::from_static(payload),
-			keyframe: ms == 0,
-			duration: duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()),
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			Bytes::from_static(payload),
+		)
+		.with_keyframe(ms == 0)
+		.with_duration(duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()))
 	}
 
 	fn millis(reach: (Option<moq_net::Timestamp>, Option<moq_net::Timestamp>)) -> (Option<u128>, Option<u128>) {

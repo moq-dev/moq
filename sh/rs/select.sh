@@ -31,23 +31,11 @@ select_packages() {
     local metadata
     metadata=$(cargo metadata --format-version 1 --no-deps)
 
-    # A seed is the first path segment under `rs/`, so only a crate whose
-    # manifest sits directly at `rs/<dir>/Cargo.toml` can be one. That drops
-    # the `*-fuzz` crates (at `rs/<crate>/fuzz`), which a diff to their crate would
-    # otherwise select as a dependent and compile libFuzzer for.
-    # The separator is normalized first so Windows paths split too.
-    metadata=$(jq '.packages |= map((.manifest_path |= gsub("\\\\"; "/")) | select((.manifest_path | split("/")) as $p | $p[-3] == "rs"))' <<<"$metadata")
-
-    # A changed path under `rs/` is a seed only because every crate directory
-    # there is named after its crate. Under-selecting checks nothing, so fall
-    # back to all.
-    local mismatched
-    mismatched=$(jq 'any(.packages[]; (.manifest_path | split("/")) as $p | $p[-3] == "rs" and $p[-2] != .name)' <<<"$metadata")
-    if [[ "$mismatched" == true ]]; then
-        echo "rs: a crate directory no longer matches its crate name; selecting everything." >&2
-        echo ALL
-        return
-    fi
+    # The `*-fuzz` crates (at `rs/<crate>/fuzz`) are never selected: a change
+    # there selects their crate instead, which would otherwise pull them in as a
+    # dependent and compile libFuzzer. The separator is normalized first so
+    # Windows paths split too.
+    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map((.manifest_path |= gsub("\\\\"; "/")) | select(.name | endswith("-fuzz") | not))' <<<"$metadata")
 
     local seeds targets readers edges selected
     # A crate's `benches/`, `tests/`, and `examples/` build only its own
@@ -64,16 +52,27 @@ select_packages() {
         def escape: gsub("(?<c>[.+?^$()\\[\\]{}|\\\\])"; "\\\(.c)");
         def regex: split("**/") | map(split("**") | map(split("*") | map(escape) | join("[^/]*")) | join(".*"))
             | "^\(join("(.*/)?"))(/.*)?$";
-        [inputs | capture("^rs/(?<crate>[^/ ]+) (?<glob>[^ ]*) (?<file>.*):[0-9]+$") | .regex = (.glob | regex)] as $reads
+        [inputs | capture("^(?<crate>rs/[^ ]+) (?<glob>[^ ]*) (?<file>.*):[0-9]+$") | .regex = (.glob | regex)] as $reads
         | def hit($paths): [$reads[] | select(.regex as $regex | any($paths[]; test($regex)))];
           def changed: (. + [hit(.)[].file] | unique) as $more | if $more == . then . else $more | changed end;
         ($list | split("\n") | map(select(. != "")) | unique | changed) as $paths
         | hit($paths)[]
-        | "\(.crate) \(if .file | test("^rs/[^/]+/(benches|tests|examples)/") then "target" else "library" end)"')
-    targets=$({
-        sed -nE 's#^rs/([^/]*)/(benches|tests|examples)/.*#\1#p' "$list"
-        sed -n 's/ target$//p' <<<"$readers"
-    } | sort -u)
+        | "\(.crate) \(.file)"')
+    # Each changed path, and each source reading one, belongs to the crate whose
+    # directory is its deepest prefix, so a nested crate such as kio-macros (at
+    # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
+    local owned
+    owned=$(jq -r --rawfile list "$list" --arg readers "$readers" '
+        (.workspace_root | sub("/?$"; "/")) as $root
+        | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml"))}]
+        | sort_by(-(.dir | length)) as $crates
+        | ($readers | split("\n") | map(select(. != "") | split(" ")
+            | select(.[0] + "/" as $dir | any($crates[]; .dir == $dir)) | .[1])) as $sources
+        | ($list | split("\n") | map(select(. != "")) + $sources)[]
+        | . as $path
+        | first($crates[] | select(.dir as $dir | $path | startswith($dir))) // empty
+        | "\(.name) \(if .dir as $dir | $path | ltrimstr($dir) | test("^(benches|tests|examples)/") then "target" else "library" end)"' <<<"$metadata")
+    targets=$(sed -n 's/ target$//p' <<<"$owned" | sort -u)
     # A target can also sit outside its crate, as moq-interop's clients
     # under test/interop/clients/rust/ do, so a change in the directory of a
     # target's root file, which holds that file's modules, seeds its crate.
@@ -81,10 +80,11 @@ select_packages() {
     # sh/dispatch.sh's `rs` scope must match those directories too; the
     # selector's tests check that.
     seeds=$({
-        sed -nE '\#^rs/[^/]*/(benches|tests|examples)/#d; s#^rs/([^/]*)/.*#\1#p' "$list"
-        sed -n 's/ library$//p' <<<"$readers"
+        sed -n 's/ library$//p' <<<"$owned"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # So is its proof that kuic's receive loop drops no decoded frame whole.
+        sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
         jq -r --rawfile list "$list" '
@@ -155,17 +155,25 @@ else
     seed_names=
 fi
 
-# Ids are `path+file://<dir>#<version>` for a directory named after its crate.
-names=$(tr ' ' '\n' <<<"$packages" | sed -n 's|.*/\([^/#]*\)#.*|\1|p' | sort -u | tr '\n' ' ')
-
-# True when the selection includes a crate matching the pattern.
-wants() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$names"
+# The crate names behind cargo package ids: `path+file://<dir>#<name>@<version>`,
+# or `path+file://<dir>#<version>` for a directory named after its crate.
+id_names() {
+    tr ' ' '\n' | sed -nE -e 's|.*#([^@#]+)@.*|\1|p' -e t -e 's|.*/([^/#]*)#.*|\1|p' | sort -u | tr '\n' ' '
 }
 
-# True when the diff directly seeded a crate matching the pattern (or selected ALL).
+names=$(id_names <<<"$packages")
+
+# True when the selection includes a crate whose whole name matches the
+# pattern. `grep -w` would not do: `-` ends a word, so `moq-net` would match
+# `moq-net-tests`.
+wants() {
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
+}
+
+# True when the diff directly seeded a crate whose whole name matches the
+# pattern (or selected ALL).
 seeded() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$seed_names"
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${seed_names// /$'\n'}"
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,
@@ -212,6 +220,19 @@ has_benches_or_examples() {
             .packages[];
             (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
             and any(.targets[]; .kind // [] | any(. == "bench" or . == "example"))
+        )'
+}
+
+# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# has a library target, else `false`. `cargo clippy --lib` fails on a selection
+# of bin-only crates, such as moq-cli, rather than skipping them.
+has_lib() {
+    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+        ($names | split(" ") | map(select(. != ""))) as $want
+        | any(
+            .packages[];
+            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
         )'
 }
 
@@ -298,6 +319,12 @@ case "$action" in
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
+        # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
+        # property that its dependencies can change too (a field gaining drop glue).
+        # Matched as a whole name, since `wants` takes `kuic-sock` for kuic.
+        if [[ "$fail" -eq 0 && "$action" == lint ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            just rs frame-drop || fail=1
+        fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).
@@ -336,6 +363,10 @@ case "$action" in
         fi
         if wants moq-cli; then features+=(moq-cli/play moq-cli/openh264); fi
         if wants moq-relay; then features+=(moq-relay/test-support); fi
+        # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
+        # still builds without it, yet most of its integration tests open with
+        # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
+        if wants moq-net; then features+=(moq-net/async); fi
         # Cargo skips a target whose `required-features` are off without a word,
         # and a crate alone in the selection (such as moq-boy, whose one target
         # is its binary) has no dependent to turn them on. Turn on every one
@@ -357,19 +388,22 @@ case "$action" in
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
         if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | select(.name | endswith("-fuzz") | not) | "--package \(.id)"' | tr '\n' ' ')
             fi
             platform=" $(
                 set -e
                 platform_crates | tr '\n' ' '
             ) "
             kept=()
+            # platform_crates names directories under rs/, so a nested crate such
+            # as kio-macros goes with its parent's.
             for id in $packages; do
-                name=${id%%#*}
-                [[ "$id" == --package || "$platform" != *" ${name##*/} "* ]] || kept+=(--package "$id")
+                dir=${id%%#*}
+                dir=${dir##*/rs/}
+                [[ "$id" == --package || "$platform" != *" ${dir%%/*} "* ]] || kept+=(--package "$id")
             done
             packages=${kept[*]-}
-            names=$(tr ' ' '\n' <<<"$packages" | sed -n 's|.*/\([^/#]*\)#.*|\1|p' | sort -u | tr '\n' ' ')
+            names=$(id_names <<<"$packages")
             echo "rs: cross-linting the crates that name a platform: ${names:-none}"
         fi
         # moq-gst links GStreamer via pkg-config, which neither the runners nor
@@ -394,9 +428,11 @@ case "$action" in
         # moq-cli anyway.
         features=()
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
-        # `--all-targets` skips a target whose required features are off, such
-        # as moq-boy's binary without `openh264`, so turn those on for the
-        # selected crates, as the test build does. moq-gst is never built here.
+        # Cargo skips a target whose required features are off, such as moq-boy's
+        # binary without `openh264`, so turn those on for the selected crates,
+        # as the test build does. They also compile the library code behind
+        # them, which cross-lint.sh must reach even when only a test or bench
+        # needs the feature. moq-gst is never built here.
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
@@ -407,6 +443,12 @@ case "$action" in
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
         if [[ "$action" == cross ]]; then
+            # cross-lint.sh adds the bin and example targets.
+            has_lib=$(
+                set -e
+                has_lib "$building"
+            )
+            if [[ "$has_lib" == true ]]; then flags+=(--lib); fi
             sh/rs/cross-lint.sh "${flags[@]}"
         else
             cargo check --locked "${flags[@]}" --all-targets

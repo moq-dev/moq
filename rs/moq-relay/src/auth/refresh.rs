@@ -253,8 +253,10 @@ impl Refresh {
 			}
 	}
 
-	/// The connection credential's grant. moq-net adds every grant issued to an AUTH token
-	/// itself, and keeps a request token's grant to that request alone.
+	/// The connection credential's grant. moq-net adds every grant issued to a session token
+	/// itself, an AUTH token or one a moq-transport read or discovery carried, so each renews
+	/// the session; a route token's grant on a PUBLISH_NAMESPACE or PUBLISH stays with the
+	/// requests naming it.
 	///
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
@@ -335,10 +337,10 @@ impl Refresh {
 		// The dialed query stays as dialed: the attached credential rides `token`,
 		// whatever bytes it holds.
 		let mut facts = source.request.clone();
-		facts.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: request.token().to_vec(),
-		});
+		facts.token = Some(moq_auth::Token::new(
+			moq_auth::Token::OUT_OF_BAND,
+			request.token().to_vec(),
+		));
 		if self.waiting.len() >= 2 * self.survivors.max(1) {
 			self.waiting.retain(|waiting| !waiting.withdrawn());
 			self.survivors = self.waiting.len();
@@ -608,7 +610,7 @@ mod tests {
 		let config = || {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
 			config.protocol = qmux::Protocol::Negotiate(
-				moq_net::Versions::from("moq-lite-07-wip".parse::<moq_net::Version>().unwrap())
+				moq_net::Versions::from("moq-lite-07".parse::<moq_net::Version>().unwrap())
 					.alpns()
 					.iter()
 					.map(|alpn| alpn.to_string())
@@ -635,7 +637,7 @@ mod tests {
 		let client = async {
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_publisher(origin.consume())
 				.connect(now, client)
 				.await
@@ -646,7 +648,7 @@ mod tests {
 		let server = async {
 			let origin = moq_tokio::origin::spawn();
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(lease.stats.clone())
 				.handshake(now, server)
@@ -775,7 +777,7 @@ mod tests {
 		let now = moq_net::clock::Instant::now();
 		let origin = moq_tokio::origin::spawn();
 		let client = moq_net::Client::new()
-			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+			.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 			.with_publisher(origin.consume());
 		let connecting = async {
 			let (session, driver) = client.connect(now, client_transport).await.unwrap();
@@ -783,7 +785,7 @@ mod tests {
 		};
 		let refusing = async {
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(stats.clone())
 				.handshake(now, server)
@@ -1275,7 +1277,7 @@ mod tests {
 					admission.grant(lease::Consumer::fixed(other));
 				} else if refusal == 2 {
 					let mut other = grant("b", 30);
-					other.subscribe = other.publish.clone();
+					other.subscribe = other.publish.access();
 					other.publish = Default::default();
 					admission.grant(lease::Consumer::fixed(other));
 				} else {
@@ -1424,7 +1426,7 @@ mod tests {
 		let (client, supervising) = sessions(lease).await;
 		assert!(matches!(
 			added(&client.auth(), "token").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
@@ -1435,12 +1437,11 @@ mod tests {
 	async fn certificate_sessions_refuse_tokens_as_unsupported_before_admission() {
 		let (auth, mut admissions) = super::super::Auth::embedded("test");
 		let mut request = auth.request(moq_auth::Transport::Quic, "/room");
-		request.tls = Some(moq_auth::Peer {
-			name: "edge".into(),
-			fingerprint: "ab".repeat(32),
-			chain: vec!["ab".repeat(32)],
-			expires: None,
-			issuer: "test".into(),
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "test".into();
+			peer
 		});
 		let (lease, ()) = tokio::join!(auth.admit(request), async {
 			admissions
@@ -1452,7 +1453,7 @@ mod tests {
 		let (client, supervising) = sessions(lease.unwrap()).await;
 		assert!(matches!(
 			added(&client.auth(), "replacement").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		assert!(admissions.next().now_or_never().is_none());
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));

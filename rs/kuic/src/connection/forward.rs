@@ -229,7 +229,7 @@ impl Connection {
 	}
 
 	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn force_key_update(&mut self) {
+	pub(crate) fn force_key_update(&mut self) -> bool {
 		route!(&mut self.inner, c => c.force_key_update())
 	}
 

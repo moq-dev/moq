@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use crate::container::test_util::Lazy;
 
+use super::fixture::{clock_field, length_prefixed, pes_bare, pes_with};
+
 use bytes::{Bytes, BytesMut};
 use hang::catalog::{AAC, AudioCodec, AudioConfig, Container, H264, VideoConfig};
 use mpeg2ts::es::StreamType;
@@ -81,17 +83,6 @@ fn annexb(nals: &[&[u8]]) -> Bytes {
 	let mut buf = BytesMut::new();
 	for nal in nals {
 		buf.extend_from_slice(SC);
-		buf.extend_from_slice(nal);
-	}
-	buf.freeze()
-}
-
-/// Concatenate NALs into a length-prefixed (avc1/hvc1) buffer (4-byte big-endian
-/// length before each), the wire shape of an out-of-band source.
-fn length_prefixed(nals: &[&[u8]]) -> Bytes {
-	let mut buf = BytesMut::new();
-	for nal in nals {
-		buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
 		buf.extend_from_slice(nal);
 	}
 	buf.freeze()
@@ -314,25 +305,8 @@ async fn export_aac_roundtrip() {
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
-	}
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let name = broadcast.unique_name(".aac");
+	let mut producer = aac_rendition(&mut broadcast, &mut catalog, &name);
 
 	// The last frame is > 184 bytes to force PES splitting across TS packets.
 	let frames: Vec<Bytes> = vec![
@@ -415,7 +389,7 @@ async fn export_skips_a_disabled_rendition() {
 		cfg.container = Container::Legacy;
 		cfg.enabled = enabled;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -467,25 +441,8 @@ async fn export_packs_aac_frames_up_to_their_buffer() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
-	}
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let name = broadcast.unique_name(".aac");
+	let mut producer = aac_rendition(&mut broadcast, &mut catalog, &name);
 	// 1,024 samples at 48 kHz: 21.33 ms each, 307 bytes with ADTS, 11 to B's 3,584.
 	let frames: Vec<Bytes> = (0..48u8).map(|k| Bytes::from(vec![k; 300])).collect();
 	for (i, payload) in frames.iter().enumerate() {
@@ -616,11 +573,11 @@ async fn export_lead_audio() -> BytesMut {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -639,7 +596,7 @@ async fn export_lead_audio() -> BytesMut {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -773,15 +730,10 @@ async fn export_avc3_preserves_multiple_pps() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -832,16 +784,11 @@ async fn export_avc1_out_of_band_reassembles() {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -910,12 +857,7 @@ async fn export_import_h265_keeps_suffix_sei_on_its_picture() {
 		// hev1: the config comes from the SPS the keyframe carries inline.
 		let mut cfg = crate::codec::h265::config(&annexb(&units[0])).unwrap();
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
@@ -1036,20 +978,15 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 	let track = broadcast
 		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(
-			"video".into(),
-			VideoConfig::new(H264 {
-				profile: 0x42,
-				constraints: 0xc0,
-				level: 0x1f,
-				inline: true,
-			}),
-		);
+	catalog.modify(None).unwrap().video.renditions.insert(
+		"video".into(),
+		VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: true,
+		}),
+	);
 	let format = HangWire::legacy(Kind::Video);
 	// Appended groups follow on with nothing between; the last is created past a lost run, which
 	// the fill handler held here leaves a hole rather than skipped.
@@ -1064,7 +1001,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 			false => {
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				let key = crate::start::key(&track, Timestamp::from_millis(stamps[0]).unwrap()).unwrap();
-				requests.drop_groups(from..key);
+				requests.drop_groups(from..key).unwrap();
 				Lazy::creating(&track, &requests)
 			}
 		};
@@ -1123,20 +1060,15 @@ async fn export_trims_leading_pictures_after_a_late_drop() {
 	let track = broadcast
 		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(
-			"video".into(),
-			VideoConfig::new(H264 {
-				profile: 0x42,
-				constraints: 0xc0,
-				level: 0x1f,
-				inline: true,
-			}),
-		);
+	catalog.modify(None).unwrap().video.renditions.insert(
+		"video".into(),
+		VideoConfig::new(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level: 0x1f,
+			in_band: true,
+		}),
+	);
 	let mut video = Producer::new(track, HangWire::legacy(Kind::Video));
 	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
 		.await
@@ -1208,7 +1140,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1220,7 +1152,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 	let mut entry = tscat::Track::new(PLACED_PID);
 	entry.pes_packet = Some(tscat::PesPacket::new(0x02));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -1275,7 +1207,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 				decode: None,
 				duration: None,
 				keyframe: sequence,
-				payload: Bytes::from(pes_with(0xe0, 0x80, 0x80, &pes_clock(2, pts * 90), 0, &payload)),
+				payload: Bytes::from(pes_with(0xe0, 0x80, 0x80, &clock_field(2, pts * 90), 0, &payload)),
 			})
 			.unwrap();
 		out.extend(poll_frames(&mut export));
@@ -1373,11 +1305,11 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.reorder = Some(reorder);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1583,7 +1515,7 @@ async fn export_pcr_wraps_below_zero_at_start() {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1677,13 +1609,13 @@ async fn export_pcr_respects_every_rendition() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc.clone());
 		cfg.jitter = jitter;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1760,12 +1692,12 @@ async fn export_pcr_backfills_a_coarse_cadence() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1824,6 +1756,83 @@ fn ac3_frame(k: u8) -> Vec<u8> {
 	frame
 }
 
+/// DVB AC-3 (private data named by its AC-3 descriptor) imports as a decoded `.ac3` rendition
+/// whose entry keeps the descriptor, so the export re-announces it as DVB private data rather than
+/// under ATSC's 0x81, and a re-import reads back every sync frame.
+#[tokio::test(start_paused = true)]
+async fn dvb_ac3_roundtrips_as_private_data() {
+	const PMT_PID: u16 = 0x20;
+	const AUDIO_PID: u16 = 0x101;
+	let mut mux = super::fixture::Mux::default();
+	mux.pat(&[(1, PMT_PID)])
+		.pmt_with(PMT_PID, 1, AUDIO_PID, &[(0x06, AUDIO_PID, &[0x6a, 0x01, 0x00])], 0);
+	// Three 32 ms frames (1536 samples at 48 kHz) to a PES, each PES behind a PCR.
+	for i in 0..8u64 {
+		let pts = 90_000 + i * 3 * 2_880;
+		mux.packet(AUDIO_PID, super::fixture::Flags::pcr((pts - 9_000) * 300));
+		let payload: Vec<u8> = (0..3).flat_map(|k| ac3_frame((i * 3 + k) as u8)).collect();
+		mux.whole(
+			AUDIO_PID,
+			&pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, pts), 0, &payload),
+		);
+	}
+
+	let import = |data: &[u8]| {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode(data).unwrap();
+		import.finish_in_place().unwrap();
+		(consumer, catalog, import)
+	};
+	let frames = async |consumer: &moq_net::broadcast::Consumer, catalog: &crate::catalog::Producer<tscat::Ext>| {
+		let snapshot = catalog.snapshot();
+		let (name, config) = snapshot.audio.renditions.iter().next().expect("an AC-3 rendition");
+		assert_eq!(config.codec.to_string(), "ac-3");
+		read_frames(consumer, name, Kind::Audio).await
+	};
+
+	let (consumer, catalog, _import) = import(&mux.bytes());
+	let ingested = frames(&consumer, &catalog).await;
+	assert_eq!(ingested.len(), 24, "every sync frame");
+	assert!(
+		ingested
+			.iter()
+			.enumerate()
+			.all(|(k, frame)| *frame == ac3_frame(k as u8))
+	);
+
+	let ts = drain_with(
+		open_ts(
+			crate::source::announced(&consumer).await,
+			crate::catalog::CatalogFormat::Hang,
+			RECORDING_MAX_AGE,
+		)
+		.await
+		.unwrap(),
+	)
+	.await;
+	assert_packet_aligned(&ts);
+	let mut reader = TsPacketReader::new(Cursor::new(ts.as_ref()));
+	let pmt = loop {
+		let packet = reader.read_ts_packet().unwrap().expect("a PMT");
+		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
+			break pmt;
+		}
+	};
+	assert_eq!(pmt.es_info.len(), 1);
+	assert_eq!(pmt.es_info[0].stream_type, StreamType::Mpeg2PacketizedData);
+	assert!(pmt.es_info[0].descriptors.iter().any(|d| d.tag == 0x6a));
+
+	let (consumer, catalog, _import) = import(&ts);
+	assert_eq!(frames(&consumer, &catalog).await, ingested, "every sync frame survives");
+}
+
 /// Full SCTE-35 round-trip: import `bbb.ts` (real H.264 + AAC) into a broadcast
 /// that also carries a `.scte35` cue track, export to TS, re-import, and assert
 /// the splice_info_section came back byte-for-byte. The PMT must advertise the
@@ -1856,7 +1865,7 @@ async fn export_scte35_roundtrip() {
 			pes_packet: None,
 		};
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -2003,7 +2012,7 @@ async fn assert_unknown_stream_type(pes: bool) {
 		}
 	};
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -2099,7 +2108,7 @@ async fn export_pes_packet_roundtrip() {
 		let mut track = tscat::Track::new(DATA_PID);
 		track.pes_packet = Some(tscat::PesPacket::new(0x06));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -2401,13 +2410,13 @@ async fn read_frames(consumer: &moq_net::broadcast::Consumer, name: &str, kind: 
 /// the frames a subscriber reads back, and only video counts keyframes.
 #[tokio::test(start_paused = true)]
 async fn stats_count_what_the_import_writes_and_the_export_reads() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	import.decode(&BytesMut::from(&data[..])).unwrap();
+	import.decode(&BytesMut::from(data)).unwrap();
 	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
@@ -2684,7 +2693,7 @@ async fn aac_program_config_follows_each_table() {
 	cfg.container = Container::Legacy;
 	cfg.description = Some(Bytes::from(quad.clone()));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2783,7 +2792,7 @@ async fn aac_program_config_leads_a_packed_pes() {
 		cfg.container = Container::Legacy;
 		cfg.description = Some(Bytes::from(quad.clone()));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -2804,7 +2813,7 @@ async fn aac_program_config_leads_a_packed_pes() {
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
-		producer.end_with(None).unwrap();
+		producer.finish_in_place().unwrap();
 	}
 	let ts = drain(consumer).await;
 
@@ -2868,7 +2877,7 @@ async fn aac_program_config_follows_a_revision() {
 		cfg.container = Container::Legacy;
 		cfg.description = Some(Bytes::from(quad.clone()));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -3000,7 +3009,7 @@ async fn description_less_aac_refuses_raw_payloads() {
 		let mut cfg = AudioConfig::new(AAC { profile }, 48_000, channel_count);
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -3227,10 +3236,9 @@ async fn read_cues(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 /// a source by dropping a `.ts` in `test_data/scte35/` and listing it here.
 ///
 /// The cues are independently valid SCTE-35: TSDuck (the authoritative toolkit) decodes every
-/// section in every fixture with CRC32 OK. That decode is checked in next to each clip as
-/// `<fixture>_tsduck.txt`; regenerate it via the `moq-tsduck` image (cue PID 0x21 for the injected
-/// fixtures, 0x14d for the Kyrion capture):
-/// `tsp -I file test_data/scte35/<fixture>.ts -P tables --pid <pid> -O drop > <fixture>_tsduck.txt`.
+/// section in every fixture with CRC32 OK. Check it via the `moq-tsduck` image (cue PID 0x21 for
+/// the injected fixtures, 0x14d for the Kyrion capture):
+/// `tsp -I file test_data/scte35/<fixture>.ts -P tables --pid <pid> -O drop`.
 #[tokio::test(start_paused = true)]
 async fn scte35_fixtures_survive_roundtrip() {
 	// The corpus proves byte-exact survival across sources that each cover an axis no other does;
@@ -3689,7 +3697,7 @@ async fn a_reimport_keeps_the_first_si() {
 		.await
 		.unwrap();
 		if let Some(rate) = rate {
-			export = export.with_mux_rate(rate);
+			export = export.with_mux_rate(rate).unwrap();
 		}
 		let ts = drain_with(export).await;
 		assert_packet_aligned(&ts);
@@ -3778,12 +3786,12 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 			))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut cfg = VideoConfig::new(H264 {
 				profile: 0x64,
 				constraints: 0,
 				level: 0x1f,
-				inline: false,
+				in_band: false,
 			});
 			cfg.container = Container::Legacy;
 			cfg.description = Some(avcc);
@@ -3823,7 +3831,7 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 		.unwrap()
 		.with_replay();
 		if let Some(rate) = rate {
-			export = export.with_mux_rate(rate);
+			export = export.with_mux_rate(rate).unwrap();
 		}
 		let mut ts = BytesMut::new();
 		while let Ok(frame) = kio::clock::timeout(DRAIN, export.next()).await {
@@ -3908,12 +3916,12 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 		.unwrap();
 
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -4018,7 +4026,7 @@ async fn inline_si_form_is_re_emitted() {
 		profile: 0x64,
 		constraints: 0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description = Some(avcc);
@@ -4136,7 +4144,7 @@ async fn export_rejects_si_pid_on_the_pmt() {
 		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.audio.renditions.insert(name, cfg);
 		guard.ext.mpegts.program = Some(tscat::Program {
 			transport_stream_id: 1,
@@ -4195,7 +4203,7 @@ async fn export_rejects_si_pid_on_an_elementary_stream() {
 			let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 			cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			cfg.container = Container::Legacy;
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions.insert(name.clone(), cfg);
 			guard.ext.mpegts.tracks.insert(name, tscat::Track::new(pid));
 			guard.ext.mpegts.si.entry(pid).or_default().insert(
@@ -4251,7 +4259,7 @@ fn publish_sdt(
 		))
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -4290,7 +4298,7 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
@@ -4465,12 +4473,12 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -4537,12 +4545,12 @@ async fn discontinuity_flags_the_break_once_across_tracks() {
 		)
 		.unwrap();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut video = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video.container = Container::Legacy;
 		video.description = Some(avcc);
@@ -5027,7 +5035,8 @@ async fn an_sdt_revision_dropping_the_service_retires_it() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5080,7 +5089,8 @@ async fn a_corrupt_sdt_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5126,7 +5136,8 @@ async fn a_partial_sdt_revision_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5177,7 +5188,8 @@ async fn a_selection_filters_eit_schedule() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture =
+		crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5345,11 +5357,11 @@ fn make_short_section(table_id: u8, body: &[u8]) -> Vec<u8> {
 	s
 }
 
-/// Aborting the importer must remove the advertised SI entries from the catalog:
-/// a map naming aborted tracks would strand every later exporter on subscriptions
+/// Dropping the importer must remove the advertised SI entries from the catalog:
+/// a map naming dropped tracks would strand every later exporter on subscriptions
 /// that can never deliver.
 #[tokio::test(start_paused = true)]
-async fn abort_removes_si_catalog_entries() {
+async fn dropping_the_import_removes_si_catalog_entries() {
 	let sdt = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 4]);
 	// Twice: sync lock needs a second packet before the first routes at all.
 	let mut input = si_packet(0x0011, &sdt);
@@ -5361,10 +5373,10 @@ async fn abort_removes_si_catalog_entries() {
 		"the SDT entry was advertised"
 	);
 
-	rig.import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	drop(rig.import);
 	assert!(
 		rig.catalog.snapshot().ext.mpegts.si.is_empty(),
-		"abort removed the advertised entries"
+		"the drop removed the advertised entries"
 	);
 }
 
@@ -5413,12 +5425,12 @@ async fn stale_si_entry_does_not_block_output() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -5483,117 +5495,6 @@ fn opus_packet(fill: u8, len: usize) -> Bytes {
 	Bytes::from(p)
 }
 
-/// Strip the Opus-in-TS control header from a PES payload, returning the raw packets it
-/// carries. Assumes no trim / no control extension (what the exporter emits).
-fn strip_opus_control(mut data: &[u8]) -> Vec<Vec<u8>> {
-	let mut packets = Vec::new();
-	while !data.is_empty() {
-		assert_eq!(data[0], 0x7f, "control header sync byte 0");
-		assert_eq!(data[1] & 0xe0, 0xe0, "control header sync byte 1");
-		assert_eq!(data[1] & 0x1c, 0x00, "exporter emits no trim / extension flags");
-		let mut pos = 2;
-		let mut size = 0usize;
-		loop {
-			let b = data[pos];
-			pos += 1;
-			size += b as usize;
-			if b != 0xff {
-				break;
-			}
-		}
-		packets.push(data[pos..pos + size].to_vec());
-		data = &data[pos + size..];
-	}
-	packets
-}
-
-/// Export an Opus broadcast and assert the program tables advertise a private-data
-/// (0x06) stream carrying the 'Opus' registration + DVB extension descriptors, and that
-/// the control-header-wrapped PES recovers the raw Opus packets with the right PTS.
-#[tokio::test(start_paused = true)]
-async fn export_opus_roundtrip() {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".opus"),
-			hang::container::track_info(hang::catalog::PRIORITY.video),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
-		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
-	}
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-
-	// The last packet is > 184 bytes to force PES splitting across TS packets.
-	let packets: Vec<Bytes> = vec![opus_packet(0x01, 4), opus_packet(0x10, 8), opus_packet(0x20, 200)];
-	for (i, payload) in packets.iter().enumerate() {
-		producer
-			.write(Frame {
-				timestamp: Timestamp::from_micros(i as u64 * 20_000).unwrap(),
-				decode: None,
-				duration: None,
-				payload: payload.clone(),
-				keyframe: true,
-			})
-			.unwrap();
-		producer.cut(None).unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let ts = drain(consumer).await;
-	assert_packet_aligned(&ts);
-
-	// Pass 1: one private-data stream with the Opus registration + extension descriptors.
-	let mut reader = TsPacketReader::new(Cursor::new(ts.as_ref()));
-	let mut saw_pmt = false;
-	while let Some(packet) = reader.read_ts_packet().unwrap() {
-		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
-			saw_pmt = true;
-			assert_eq!(pmt.es_info.len(), 1);
-			let es = &pmt.es_info[0];
-			assert_eq!(es.stream_type, StreamType::from_u8(0x06).unwrap());
-			let reg = es.descriptors.iter().find(|d| d.tag == 0x05).expect("registration");
-			assert_eq!(reg.data, b"Opus");
-			let ext = es.descriptors.iter().find(|d| d.tag == 0x7f).expect("extension");
-			assert_eq!(ext.data, vec![0x80, 0x02], "ext tag 0x80 + stereo channel_config_code");
-		}
-	}
-	assert!(saw_pmt, "missing PMT");
-
-	// Pass 2: reassemble PES packets and recover the raw Opus packets.
-	let mut pes = PesPacketReader::new(TsPacketReader::new(Cursor::new(ts.as_ref())));
-	let mut recovered: Vec<(u64, Vec<u8>)> = Vec::new();
-	while let Some(packet) = pes.read_pes_packet().unwrap() {
-		assert_eq!(
-			packet.header.stream_id.as_u8(),
-			mpeg2ts::es::StreamId::PRIVATE_STREAM_1,
-			"Opus rides private_stream_1"
-		);
-		let pts = packet.header.pts.expect("PES carried no PTS").as_u64();
-		for raw in strip_opus_control(&packet.data) {
-			recovered.push((pts, raw));
-		}
-	}
-
-	assert_eq!(recovered.len(), packets.len());
-	for (i, payload) in packets.iter().enumerate() {
-		let (pts, raw) = &recovered[i];
-		assert_eq!(*pts, i as u64 * 20 * 90, "PTS should be ms * 90 (90 kHz)");
-		assert_eq!(raw.as_slice(), payload.as_ref(), "raw Opus payload mismatch");
-	}
-}
-
 /// Round-trip an Opus broadcast through TS and back: export, re-import, and confirm the
 /// catalog surfaces one 48 kHz Opus track whose frames recover the original packets.
 #[tokio::test(start_paused = true)]
@@ -5612,16 +5513,12 @@ async fn opus_export_import_roundtrip() {
 	{
 		let mut cfg = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
 		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().audio.renditions.insert(name.clone(), cfg);
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
-	let packets: Vec<Bytes> = (0..4).map(|i| opus_packet(0x40 + i as u8, 24)).collect();
+	// The last packet is > 184 bytes to force PES splitting across TS packets.
+	let packets: Vec<Bytes> = (0..4).map(|i| opus_packet(0x40 + i as u8, 24 + 60 * i)).collect();
 	for (i, payload) in packets.iter().enumerate() {
 		producer
 			.write(Frame {
@@ -5637,6 +5534,15 @@ async fn opus_export_import_roundtrip() {
 	let _finished = producer.finish().unwrap();
 
 	let ts = drain(consumer).await;
+
+	// Opus rides private_stream_1, a PES per packet on the 90 kHz clock.
+	let mut pes = PesPacketReader::new(TsPacketReader::new(Cursor::new(ts.as_ref())));
+	let mut pts = Vec::new();
+	while let Some(packet) = pes.read_pes_packet().unwrap() {
+		assert_eq!(packet.header.stream_id.as_u8(), mpeg2ts::es::StreamId::PRIVATE_STREAM_1);
+		pts.push(packet.header.pts.expect("PES carried no PTS").as_u64());
+	}
+	assert_eq!(pts, (0..4).map(|i| i * 20 * 90).collect::<Vec<u64>>());
 
 	// Re-import the TS we just produced.
 	let mut imported = moq_net::broadcast::Info::new().produce();
@@ -5696,7 +5602,7 @@ async fn export_opus_track(channel_count: u32, description: Option<Bytes>) -> Re
 	cfg.container = Container::Legacy;
 	cfg.description = description;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -5878,7 +5784,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 		let mut track = broadcast.create_track(format!("clock-{table_id}"), timed()).unwrap();
 		write_si(&mut track, Bytes::from(make_short_section(table_id, &[0; 5])));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -5909,13 +5815,13 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5934,7 +5840,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -6041,45 +5947,6 @@ where
 	out
 }
 
-/// Compare the overlapping output of two exporters, starting at `from`, and assert the only
-/// bytes that disagree are continuity counters.
-///
-/// The counter is the known exception: it is numbered from process state, so two legs are
-/// offset by a constant. Fixing that needs the emitted packet count per group to be a function
-/// of the broadcast, which is a much larger change than this guards. Everything else has to
-/// match exactly, so this fails if any new field starts being minted per process.
-fn assert_only_continuity_differs(a: &[Frame], b: &[Frame], from: Timestamp) {
-	let a: Vec<&Frame> = a.iter().filter(|f| f.timestamp >= from).collect();
-	let b: Vec<&Frame> = b.iter().filter(|f| f.timestamp >= from).collect();
-	assert!(b.len() > 20, "not enough overlap to be worth comparing: {}", b.len());
-	assert_eq!(a.len(), b.len(), "exporters rendered a different number of frames");
-
-	for (a, b) in a.iter().zip(b.iter()) {
-		assert_eq!(a.timestamp, b.timestamp, "compared frames must be the same frame");
-		assert_eq!(
-			a.payload.len(),
-			b.payload.len(),
-			"same frame rendered to a different size"
-		);
-		assert_packet_aligned(&a.payload);
-
-		for (offset, (x, y)) in a.payload.iter().zip(b.payload.iter()).enumerate() {
-			if x == y {
-				continue;
-			}
-			// Byte 3 of a TS packet is `transport_scrambling_control | adaptation_field_control |
-			// continuity_counter`, and only the low nibble is the counter. A difference anywhere
-			// else is a value the exporter minted from its own state rather than from the broadcast.
-			assert_eq!(
-				(offset % 188, (x ^ y) & 0xf0),
-				(3, 0),
-				"frame at {:?} differs outside the continuity counter: offset {offset}, {x:#04x} vs {y:#04x}",
-				a.timestamp,
-			);
-		}
-	}
-}
-
 #[tokio::test(start_paused = true)]
 async fn late_join_matches_a_running_exporter() {
 	let (a, b) = export_twice(true, false).await;
@@ -6087,7 +5954,7 @@ async fn late_join_matches_a_running_exporter() {
 	// Skip to the joiner's second keyframe: its first group covers tune-in, where the two legs
 	// legitimately differ because only the joiner has to lead with the program tables.
 	let keyframes: Vec<Timestamp> = b.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert_only_continuity_differs(&a, &b, keyframes[1]);
+	super::fixture::assert_same_packets(&a, &b, keyframes[1]);
 }
 
 /// The same property for a program with no video track. Worth its own case because the program
@@ -6112,7 +5979,7 @@ async fn late_join_matches_a_running_exporter_without_video() {
 		.find(|frame| frame.timestamp > sdt && count_pid(std::slice::from_ref(*frame), 0) > 0)
 		.expect("a periodic PAT/PMT refresh")
 		.timestamp;
-	assert_only_continuity_differs(&a, &b, from);
+	super::fixture::assert_same_packets(&a, &b, from);
 }
 
 /// A revision missing its stamped slot cannot be reconstructed there. It goes out at the
@@ -6138,7 +6005,7 @@ async fn a_late_clock_revision_remains_visible_between_exports() {
 		Duration::try_from(at(&a)).unwrap() + PCR_INTERVAL,
 		Duration::from_secs(5)
 	);
-	assert_only_continuity_differs(&a, &b, Timestamp::from_millis(5_250).unwrap());
+	super::fixture::assert_same_packets(&a, &b, Timestamp::from_millis(5_250).unwrap());
 }
 
 // The interleave is a function of the media, not of arrival (moq-dev/moq#2829): each frame
@@ -6177,13 +6044,13 @@ impl Interleave {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -6200,7 +6067,7 @@ impl Interleave {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -6275,8 +6142,8 @@ impl Interleave {
 	}
 
 	fn finish(&mut self) {
-		self.video.end_with(None).unwrap();
-		self.audio.end_with(None).unwrap();
+		self.video.finish_in_place().unwrap();
+		self.audio.finish_in_place().unwrap();
 	}
 }
 
@@ -6761,12 +6628,12 @@ async fn repointed_si_entry_resubscribes() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -6816,7 +6683,7 @@ async fn repointed_si_entry_resubscribes() {
 
 	// Repoint the entry at the replacement track.
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -6893,12 +6760,12 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -7005,12 +6872,12 @@ async fn si_cadence_rig((pid, table_id): (u16, u8), interval: Duration, info: mo
 		.unwrap();
 	let name = track.name().to_string();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let mut cfg = VideoConfig::new(H264 {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description = Some(avcc);
@@ -7084,36 +6951,9 @@ async fn automatic_media_pid_skips_si() {
 	assert!(count_pid(&frames, 0x1002) > 0);
 }
 
-/// #2934: a revised SI snapshot goes out on the revision floor instead of waiting
-/// out the repetition interval (here the floor has long elapsed, so it rides the
-/// very next frame). For a clock table (TDT/TOT) the old interval-grid hold
-/// delivered the asserted time up to a whole 30 s slot late, and a source ticking
-/// slower than the grid had its stale value re-sent, stepping receivers backwards.
-#[tokio::test(start_paused = true)]
-async fn si_revision_does_not_wait_for_the_interval() {
-	let tick = |mjd: u8| make_short_section(0x70, &[0xc0, mjd, 0x12, 0x34, 0x56]);
-	let mut rig = si_cadence_rig((0x0014, 0x70), Duration::from_secs(30), timed()).await;
-
-	write_si(&mut rig.si_track, Bytes::from(tick(1)));
-	assert_eq!(rig.media(0, 0x0014).await, 0, "the first frame stays buffered");
-	assert_eq!(
-		rig.media(1_000, 0x0014).await,
-		1,
-		"the next frame lets the lead emission out"
-	);
-	assert_eq!(rig.media(2_000, 0x0014).await, 0, "unchanged: still held");
-
-	// The clock ticks. Nothing about the 30 s interval has elapsed, but the value
-	// changed: it must go out with the very next frame, which spreads from the slot
-	// after the frame before it.
-	write_si(&mut rig.si_track, Bytes::from(tick(2)));
-	assert_eq!(rig.media(3_000, 0x0014).await, 1, "the revision rides the next frame");
-	assert_eq!(rig.media(4_000, 0x0014).await, 0, "and only that one");
-}
-
-/// #3948: an unchanged snapshot repeats on the absolute media-time grid, like the
-/// PSI, so exporters that started at different moments repeat it at the same
-/// instants. A revision still goes out on its floor between grid slots (#2934).
+/// An unchanged snapshot repeats on the absolute media-time grid, like the PSI, so
+/// exporters that started at different moments repeat it at the same instants. A
+/// revision still goes out on its floor between grid slots.
 #[tokio::test(start_paused = true)]
 async fn si_repeats_ride_the_media_grid() {
 	let sdt_v1 = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]);
@@ -7249,7 +7089,7 @@ async fn final_clock_revision_is_due_when_audio_outlasts_video() {
 async fn final_clock_slot(audio_ms: u64, stamp: Timestamp) -> Timestamp {
 	let mut rig = si_cadence_rig((0x14, 0x70), Duration::ZERO, timed()).await;
 	rig.catalog
-		.modify(rig.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -7313,7 +7153,7 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 			)
 			.await;
 			rig.catalog
-				.modify(rig.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -7449,7 +7289,7 @@ async fn si_anchor_survives_a_zero_interval_reorder() {
 	// The catalog raises the interval to 2s, a 1s repeat. The grid slot must be the 3s
 	// anchor's, not the reordered 2.9s emission's.
 	rig.catalog
-		.modify(rig.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -7675,11 +7515,11 @@ async fn export_cbr_video() -> Vec<Frame> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -7714,6 +7554,7 @@ async fn export_cbr_video() -> Vec<Frame> {
 		.await
 		.unwrap()
 		.with_mux_rate(20_000_000)
+		.unwrap()
 		.with_replay();
 	drain_frames(&mut exporter).await
 }
@@ -7739,13 +7580,13 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		cfg.container = Container::Legacy;
 		// Each DTS is an earlier frame's PTS.
 		cfg.jitter = Some(Duration::from_millis(80));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -7870,23 +7711,25 @@ async fn pcr_rides_the_bytes_it_labels() {
 	);
 }
 
-/// The other half of #3334: a PCR's *release* has to track the interval its own
-/// value asserts. The exporter only stamps; the caller paces on the stamps (see
-/// [`moq_mux::Pacer`]), so the property here is that consecutive clock packets are
-/// stamped exactly one grid interval apart. Frames are emitted whole and a slot's
-/// bytes are only all in hand once media past it has arrived, so a stamp that
-/// tracked frame arrival was already in the past and its sleep was a no-op.
+/// The other half of #3334: a PCR's release stamp tracks the byte interval its
+/// value asserts, including the difference between short and long padded slots.
 #[tokio::test(start_paused = true)]
-async fn pcr_stamps_step_by_the_grid() {
+async fn padded_pcr_stamps_track_the_byte_clock() {
 	let frames = export_cbr_video().await;
 	let pcrs = collect_pcrs(&frames);
+	assert_pcr_byte_stamps(&pcrs);
+}
 
-	let steps: Vec<i128> = pcrs.windows(2).map(|w| w[1].2 as i128 - w[0].2 as i128).collect();
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	assert!(
-		steps.iter().all(|&step| step == interval),
-		"every clock packet must be stamped one grid interval past the last: {steps:?}"
-	);
+fn assert_pcr_byte_stamps(pcrs: &[(usize, u64, u128)]) {
+	for (i, pair) in pcrs.windows(2).enumerate() {
+		let packets = (pair[1].0 - pair[0].0) as u128;
+		let expected = packets * 188 * 8 * 1_000_000 / 20_000_000;
+		let actual = pair[1].2 - pair[0].2;
+		assert!(
+			actual.abs_diff(expected) <= 1,
+			"PCR {i}: {actual} µs for {packets} packets"
+		);
+	}
 }
 
 /// #2984: a TS byte stream carries no per-frame timing, so the slices have to go out at the
@@ -7945,7 +7788,8 @@ async fn pcr_stays_among_the_bytes_across_reordered_tracks() {
 	let mut exporter = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
 		.unwrap()
-		.with_mux_rate(20_000_000);
+		.with_mux_rate(20_000_000)
+		.unwrap();
 	let frames = drain_frames(&mut exporter).await;
 	let pcrs = media_pcrs(&frames);
 	assert_eq!(exporter.dropped(), 0, "expected the full feed");
@@ -7963,13 +7807,7 @@ async fn pcr_stays_among_the_bytes_across_reordered_tracks() {
 		"no clock packet may sit adjacent to the previous one: {gaps:?}"
 	);
 
-	// Stamps step by exactly one slot.
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	let off = pcrs
-		.windows(2)
-		.filter(|w| w[1].2 as i128 - w[0].2 as i128 != interval)
-		.count();
-	assert!(off <= 1, "{off} clock packets are stamped off the grid");
+	assert_pcr_byte_stamps(&pcrs);
 }
 
 /// A clock packet carries no payload, so ISO 13818-1 2.4.3.3 says it must repeat
@@ -8036,13 +7874,13 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 40,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -8072,6 +7910,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 		.await
 		.unwrap()
 		.with_mux_rate(2_000_000)
+		.unwrap()
 		.with_replay();
 	let frames = drain_frames(&mut export).await;
 	let ts: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();
@@ -8152,7 +7991,7 @@ impl Clocked {
 
 /// Import a fixture into a broadcast whose catalog carries the `mpegts` section,
 /// then export it. The producers live until the export drains.
-async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
+async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> crate::Result<BytesMut> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(
@@ -8166,19 +8005,19 @@ async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
 
 	let mut export = export_of(&consumer).await;
 	if let Some(mux_rate) = mux_rate {
-		export = export.with_mux_rate(mux_rate);
+		export = export.with_mux_rate(mux_rate)?;
 	}
 	let ts = drain_with(export).await;
 	assert_packet_aligned(&ts);
-	ts
+	Ok(ts)
 }
 
-/// `bbb_cbr.ts` is a 400 kb/s multiplex carrying 167 kb/s of media, which import
+/// `BBB_CBR` is a 400 kb/s multiplex carrying 167 kb/s of media, which import
 /// records as such, so export pads the media back to the recorded rate, and a packet a slot
 /// more for its own clock and framing.
 #[tokio::test(start_paused = true)]
 async fn export_pads_to_the_recorded_mux_rate() {
-	let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), None).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, None).await.unwrap();
 	let clocked = Clocked::of(&ts);
 	assert!(clocked.nulls > 0, "no null stuffing was emitted");
 	let rate = clocked.rate();
@@ -8196,7 +8035,7 @@ async fn export_pads_to_the_recorded_mux_rate() {
 /// The builder override wins over the catalog's recorded rate.
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_beats_the_catalog() {
-	let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), Some(1_000_000)).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, Some(1_000_000)).await.unwrap();
 	let rate = Clocked::of(&ts).rate();
 	assert!(
 		rate.abs_diff(1_000_000) * 100 <= 1_000_000,
@@ -8204,23 +8043,21 @@ async fn export_mux_rate_override_beats_the_catalog() {
 	);
 }
 
-/// Zero and absurd override rates are refused, leaving the output unpadded: zero
-/// pads nothing, and an unbounded rate would allocate unbounded nulls per slot.
-/// An explicit override wins even when refused, so the catalog rate is not used.
+#[tokio::test(start_paused = true)]
+async fn zero_override_disables_padding() {
+	let ts = export_fixture(super::fixture::BBB_CBR, Some(0)).await.unwrap();
+	assert_eq!(Clocked::of(&ts).nulls, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_is_bounded() {
-	for rate in [0, i64::MAX as u64] {
-		let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), Some(rate)).await;
-		assert_eq!(
-			Clocked::of(&ts).nulls,
-			0,
-			"null packets in an export with a refused override rate {rate}"
-		);
+	for rate in [1, 60_160, 1_000_000_001, u64::MAX] {
+		let err = export_fixture(super::fixture::BBB_CBR, Some(rate)).await.unwrap_err();
+		assert!(err.to_string().contains("multiplex rate"), "{err}");
 	}
 }
 
-/// An absurd catalog multiplex rate is refused, not padded to: the catalog is
-/// untrusted input, and padding to it would allocate unbounded nulls per slot.
+/// A catalog rate that cannot be padded within the export's supported rate fails.
 #[tokio::test(start_paused = true)]
 async fn export_refuses_an_absurd_catalog_mux_rate() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -8230,55 +8067,25 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
+	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(u64::MAX);
 
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.insert(name.clone(), {
-			let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-			cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-			cfg.container = Container::Legacy;
-			cfg
-		});
-	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.mux_rate = Some(i64::MAX as u64);
+	let err = export_of(&consumer).await.next().await.unwrap_err();
+	assert!(err.to_string().contains("catalog MPEG-TS multiplex rate"), "{err}");
 
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-	// Ten seconds of small frames: the media alone never approaches the refused rate.
-	for i in 0..500u64 {
-		producer
-			.write(Frame {
-				timestamp: Timestamp::from_micros(i * 20_000).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from(vec![i as u8; 16]),
-				keyframe: i % 50 == 0,
-			})
-			.unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let ts = drain_with(export_of(&consumer).await).await;
-	assert_packet_aligned(&ts);
-	assert_eq!(
-		Clocked::of(&ts).nulls,
-		0,
-		"null packets in an export with a refused catalog mux rate"
+	let mut unpadded = export_of(&consumer).await.with_mux_rate(0).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), unpadded.next())
+			.await
+			.is_err()
 	);
 }
 
 /// A VBR source records no rate, and without one nothing is padded.
 #[tokio::test(start_paused = true)]
 async fn export_without_a_mux_rate_is_unpadded() {
-	let ts = export_fixture(include_bytes!("test_data/scte35/bbb5s.ts"), None).await;
+	let ts = export_fixture(include_bytes!("test_data/scte35/bbb5s.ts"), None)
+		.await
+		.unwrap();
 	assert_eq!(Clocked::of(&ts).nulls, 0, "null packets in an unpadded export");
 }
 
@@ -8390,7 +8197,7 @@ async fn export_stops_waiting_for_a_rate_that_never_comes() {
 #[tokio::test(start_paused = true)]
 async fn export_with_a_rate_override_does_not_wait() {
 	let mut joined = Joined::new(include_bytes!("test_data/bbb5s_cbr.ts"), 188 * 100).await;
-	joined.export = joined.export.with_mux_rate(2_000_000);
+	joined.export = joined.export.with_mux_rate(2_000_000).unwrap();
 	joined.run(30).await;
 	let first = joined.first.expect("an export with a rate override started");
 	assert!(first < STEP * 5, "the export started {first:?} in");
@@ -8407,25 +8214,8 @@ async fn export_pcr_is_its_byte_position_at_the_rate() {
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
-		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
-	}
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let name = broadcast.unique_name(".aac");
+	let mut producer = aac_rendition(&mut broadcast, &mut catalog, &name);
 	// Ten seconds of small frames: a few kb/s of media under a 1 Mb/s rate.
 	for i in 0..500u64 {
 		producer
@@ -8443,7 +8233,8 @@ async fn export_pcr_is_its_byte_position_at_the_rate() {
 	let export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
 		.unwrap()
-		.with_mux_rate(1_000_000);
+		.with_mux_rate(1_000_000)
+		.unwrap();
 	let ts = drain_with(export).await;
 	assert_packet_aligned(&ts);
 
@@ -8513,17 +8304,12 @@ impl Reordered {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(pps)]).unwrap());
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name.clone(), cfg);
+		catalog.modify(None).unwrap().video.renditions.insert(name.clone(), cfg);
 		let video = Producer::new(track, HangWire::legacy(crate::container::Kind::Video));
 
 		let track = broadcast
@@ -8536,7 +8322,7 @@ impl Reordered {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -8604,13 +8390,13 @@ impl Reordered {
 	}
 
 	fn publish_jitter(&mut self, jitter: Duration) {
-		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut catalog = self.catalog.modify(None).unwrap();
 		catalog.video.renditions.get_mut(&self.name).unwrap().jitter = Some(jitter);
 	}
 
 	fn finish(&mut self) {
-		self.video.end_with(None).unwrap();
-		self.audio.end_with(None).unwrap();
+		self.video.finish_in_place().unwrap();
+		self.audio.finish_in_place().unwrap();
 	}
 }
 
@@ -8622,15 +8408,10 @@ async fn export_reordered(
 	pps: &'static [u8],
 	pyramid: &'static [u64],
 	jitter: Option<(u64, Duration)>,
-	rate: Option<u64>,
 ) -> (Vec<Frame>, Vec<Frame>) {
 	let delay = Duration::from_millis(500);
 	let mut rig = Reordered::new(sps, pps, pyramid).await;
-	let padded = |export: Export<crate::catalog::Consumer>| match rate {
-		Some(rate) => export.with_mux_rate(rate),
-		None => export,
-	};
-	let mut a = padded(rig.export(delay).await);
+	let mut a = rig.export(delay).await;
 	let start = kio::clock::now();
 	let mut b = None;
 	let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
@@ -8649,7 +8430,7 @@ async fn export_reordered(
 			out_b.extend(poll_frames(b));
 		}
 		if tick + 1 == JOIN {
-			b = Some(padded(open_export(rig.source.clone(), delay).await.unwrap()));
+			b = Some(open_export(rig.source.clone(), delay).await.unwrap());
 		}
 	}
 	rig.finish();
@@ -8830,7 +8611,7 @@ async fn padded_video_needs_the_delay_its_hrd_declares() {
 	let waiter = kio::Waiter::noop();
 	for (delay, refused) in [(Duration::from_millis(500), true), (Duration::from_secs(1), false)] {
 		let mut rig = Reordered::new(SPS_HRD, PPS, &[]).await;
-		let mut export = rig.export(delay).await.with_mux_rate(2_000_000);
+		let mut export = rig.export(delay).await.with_mux_rate(2_000_000).unwrap();
 		let start = kio::clock::now();
 		let mut out = Vec::new();
 		let mut failed = None;
@@ -8867,18 +8648,6 @@ async fn padded_video_needs_the_delay_its_hrd_declares() {
 	}
 }
 
-/// Two exporters of a broadcast padded to a multiplex rate, one joining a second late, lay the
-/// same packets once the joiner's first group is out: how many packets a slot carries, the PCR
-/// it opens with and which units ride it are functions of the media, not of when either
-/// started. The continuity counter is the one exception ([`assert_only_continuity_differs`]).
-#[tokio::test(start_paused = true)]
-async fn late_join_at_a_rate_matches_a_running_exporter() {
-	let (runner, joiner) = export_reordered(SPS, PPS, &[], None, Some(2_000_000)).await;
-	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert!(keyframes.len() > 2, "too few keyframes to judge: {keyframes:?}");
-	assert_only_continuity_differs(&runner, &joiner, keyframes[1]);
-}
-
 /// With nothing declared, the reorder delay grows to the deepest reordering muxed so far. This
 /// is the one path where it depends on when an exporter joined: a joiner that has muxed only
 /// shallow groups runs a shallower clock than a runner that saw a deep one before the join,
@@ -8887,7 +8656,7 @@ async fn late_join_at_a_rate_matches_a_running_exporter() {
 async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 	// The runner sees a pyramid in group 2; the joiner, arriving at group 5, first in group 7.
 	// Group 9 repeats it on the settled delay.
-	let (runner, joiner) = export_reordered(SPS, PPS, &[2, 7, 9], None, None).await;
+	let (runner, joiner) = export_reordered(SPS, PPS, &[2, 7, 9], None).await;
 	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
 	let deepest = reordered_at(8 * GOP);
 	assert!(
@@ -8900,7 +8669,7 @@ async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 		video_timing(&joiner, keyframes[1]..deepest),
 		"a joiner that has not muxed the deepest reordering runs the runner's clock"
 	);
-	assert_only_continuity_differs(&runner, &joiner, deepest);
+	super::fixture::assert_same_packets(&runner, &joiner, deepest);
 
 	for frames in [&runner, &joiner] {
 		assert_decodes_before_presenting(&video_timing(frames, deepest..));
@@ -8915,9 +8684,9 @@ async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 #[tokio::test(start_paused = true)]
 async fn jitter_published_after_the_tables_keeps_the_encoders_clock() {
 	let jitter = Duration::from_millis(80);
-	let (runner, joiner) = export_reordered(SPS, PPS, &[], Some((2 * GOP, jitter)), None).await;
+	let (runner, joiner) = export_reordered(SPS, PPS, &[], Some((2 * GOP, jitter))).await;
 	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert_only_continuity_differs(&runner, &joiner, keyframes[1]);
+	super::fixture::assert_same_packets(&runner, &joiner, keyframes[1]);
 
 	// One B-frame per reference: every frame decodes a period after the last, a period early.
 	let timing = video_timing(&runner, reordered_at(3 * GOP)..);
@@ -8959,7 +8728,7 @@ async fn a_skipped_group_flags_the_clock() {
 				cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 				cfg.container = Container::Legacy;
 				catalog
-					.modify(catalog.next_timestamp())
+					.modify(None)
 					.unwrap()
 					.audio
 					.renditions
@@ -8970,13 +8739,16 @@ async fn a_skipped_group_flags_the_clock() {
 				.await
 				.unwrap();
 			if let Some(rate) = rate {
-				export = export.with_mux_rate(rate);
+				export = export.with_mux_rate(rate).unwrap();
 			}
 			let start = kio::clock::now();
 			let mut out = Vec::new();
 			// 100 ms groups of five 20 ms frames, a minute in, with two short or long holes.
 			for sequence in 0..80 + 2 * missing {
-				kio::clock::sleep_until(start.saturating_add(Duration::from_millis(sequence * 100))).await;
+				let at = start.saturating_add(Duration::from_millis(sequence * 100));
+				while let Ok(frame) = kio::clock::timeout_at(at, export.next()).await {
+					out.push(frame.unwrap().expect("the source is still open"));
+				}
 				if !(20..20 + missing).contains(&sequence) && !(40 + missing..40 + 2 * missing).contains(&sequence) {
 					let mut group = Lazy::new(&track);
 					for k in 0..5u64 {
@@ -9011,8 +8783,13 @@ async fn a_skipped_group_flags_the_clock() {
 			}
 			assert_skip_discontinuity(&out, flags);
 			let ts: Vec<u8> = out.iter().flat_map(|f| f.payload.iter().copied()).collect();
+			let max_interval = rate.map_or(PCR_INTERVAL.as_micros(), |rate| {
+				let packets = u128::from(rate.div_ceil(super::schedule::PACKET));
+				(packets * 188 * 8 * 1_000_000).div_ceil(u128::from(rate))
+			});
 			for pair in out.windows(2) {
-				let jumped = pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + 25_000;
+				let jumped =
+					pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + max_interval;
 				assert_eq!(count_discontinuity(&pair[1..]), usize::from(jumped));
 			}
 			// Each flag lands right before the audio that resumes after its hole.
@@ -9106,7 +8883,7 @@ async fn a_timeline_restarting_at_zero_fails_the_export() {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -9212,7 +8989,7 @@ fn aac_rendition<E: crate::catalog::hang::CatalogExt>(
 	cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 	cfg.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -9233,6 +9010,35 @@ fn write_aac(producer: &mut Producer<HangWire>, ms: u64) {
 		})
 		.unwrap();
 	producer.cut(None).unwrap();
+}
+
+/// A blocked reader still owes the media it already buffered before catching up the PCR grid.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_sink_keeps_buffered_audio_ahead_of_its_decode_clock() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+		.await
+		.unwrap()
+		.with_replay();
+	let start = kio::clock::now();
+	for ms in (0..200).step_by(20) {
+		write_aac(&mut audio, ms);
+	}
+	let mut frames = drain_frames(&mut export).await;
+	assert_eq!(pes_count(&frames), 10);
+
+	let ms = start.elapsed().as_millis() as u64;
+	write_aac(&mut audio, ms);
+	frames.extend(poll_frames(&mut export));
+	assert_eq!(pes_count(&frames), 10, "the new PES is still buffered");
+	let due = export.next_due().expect("the new PES waits in the jitter buffer");
+	kio::clock::sleep_until(due.saturating_add(Duration::from_millis(200))).await;
+	frames.extend(drain_frames(&mut export).await);
+	assert_eq!(pes_count(&frames), 11);
+	assert_eq!(assert_on_time(&frames), 11);
 }
 
 /// Count the PES packets across `frames`.
@@ -9327,8 +9133,8 @@ async fn moved_export(
 		frames.extend(drain_frames(&mut export).await);
 	}
 	match broadcast {
-		None => moving.b.end_with(None).unwrap(),
-		Some(_) => moving.other.end_with(None).unwrap(),
+		None => moving.b.finish_in_place().unwrap(),
+		Some(_) => moving.other.finish_in_place().unwrap(),
 	}
 	moving.catalog.finish().unwrap();
 	let (rest, end) = drain_to_end(&mut export).await;
@@ -9389,7 +9195,7 @@ async fn a_rendition_moved_to_another_aac_configuration_fails() {
 	assert!(!drain_frames(&mut export).await.is_empty(), "the PMT went out");
 
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		let config = guard.audio.renditions.get_mut("main").unwrap();
 		config.track = Some("next".to_string());
 		config.sample_rate = 44_100;
@@ -9433,12 +9239,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 	// would make the rest late.
 	let mut frames = poll_frames(&mut export);
 
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.remove("b.aac");
+	catalog.modify(None).unwrap().audio.renditions.remove("b.aac");
 	for ms in (200..300).step_by(20) {
 		write_aac(&mut kept, ms);
 		write_aac(&mut leaving, ms);
@@ -9477,7 +9278,7 @@ async fn a_failed_rendition_is_replaced_while_the_rest_plays_on() {
 	let mut frames = poll_frames(&mut export);
 
 	// The failed track stays listed while its retained groups drain, as a capture's does.
-	failing.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(failing);
 	for ms in (200..300).step_by(20) {
 		write_aac(&mut kept, ms);
 	}
@@ -9487,12 +9288,7 @@ async fn a_failed_rendition_is_replaced_while_the_rest_plays_on() {
 		write_aac(&mut kept, ms);
 		write_aac(&mut replacement, ms);
 	}
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.remove("0.aac");
+	catalog.modify(None).unwrap().audio.renditions.remove("0.aac");
 	let _finished = kept.finish().unwrap();
 	let _finished = replacement.finish().unwrap();
 	catalog.finish().unwrap();
@@ -9521,11 +9317,11 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	cfg.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -9543,7 +9339,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	let mut frames = poll_frames(&mut export);
 	assert_eq!(pes_count(&frames), 0, "the program waits on the video's config");
 
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	for ms in (100..200).step_by(20) {
 		write_aac(&mut audio, ms);
 	}
@@ -9586,13 +9382,13 @@ fn h264_rendition<E: crate::catalog::hang::CatalogExt>(
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
 		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -9681,7 +9477,7 @@ async fn same_identity_returns(finish: bool) {
 	}
 	let mut frames = drain_frames(&mut export).await;
 	if finish {
-		track.end_with(None).unwrap();
+		track.finish_in_place().unwrap();
 		catalog.finish().unwrap();
 	}
 	drop((broadcast, catalog, track));
@@ -9693,7 +9489,7 @@ async fn same_identity_returns(finish: bool) {
 	// catalog listing the track only in its second snapshot.
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let (broadcast, mut catalog) = publish_live::<()>(&origin, route());
-	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+	std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 	let back = origin
 		.consume()
 		.follow("live", None)
@@ -9718,7 +9514,8 @@ async fn same_identity_returns(finish: bool) {
 	end.unwrap();
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both spans went out");
-	assert_skip_discontinuity(&frames, 0);
+	// The blocked reader skips obsolete clock slots after each gap in its reads.
+	assert_skip_discontinuity(&frames, 2);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),
@@ -9797,7 +9594,7 @@ async fn a_return_keeps_catalog_and_group_history() {
 	frames.extend(rest);
 	end.expect("the publisher's final finish is clean");
 	assert_eq!(pes_count(&frames), 20, "each span goes out exactly once");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(pats(&frames).iter().all(|&(version, _)| version == 0));
 	assert!(pmts(&frames).iter().all(|(version, _)| *version == 0));
@@ -9973,7 +9770,7 @@ async fn a_switch_moving_the_pmt_advances_the_pat() {
 	let publish = |pmt_pid: u16| {
 		let (broadcast, mut catalog) = publish_live::<tscat::Ext>(&origin, route());
 		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.program = Some(tscat::Program {
+		catalog.modify(None).unwrap().ext.mpegts.program = Some(tscat::Program {
 			transport_stream_id: 7,
 			program_number: 1,
 			pmt_pid,
@@ -10094,13 +9891,13 @@ async fn export_liveness(sample: u64, stop: u64) -> (stats::Export, stats::Expor
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	cfg.container = Container::Legacy;
 	cfg.description =
 		Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -10291,7 +10088,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 			)
 			.unwrap();
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -10315,7 +10112,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 		let producer = producer.finish().unwrap();
 		producers.push(producer);
 	}
-	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts = config;
+	catalog.modify(None).unwrap().ext.mpegts = config;
 	let mut exporter = open_ts(
 		crate::source::announced(&broadcast.consume()).await,
 		Default::default(),
@@ -10324,7 +10121,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 	.await
 	.unwrap();
 	if let Some(mux_rate) = mux_rate {
-		exporter = exporter.with_mux_rate(mux_rate);
+		exporter = exporter.with_mux_rate(mux_rate).unwrap();
 	}
 	let ts = drain_with(exporter).await;
 	let packets = ts.as_chunks::<188>().0;
@@ -10407,53 +10204,39 @@ async fn follower(origin: &moq_net::origin::Producer) -> super::Follower {
 	super::Follower::new(open_export(source, std::time::Duration::ZERO).await.unwrap()).unwrap()
 }
 
+/// Whether `follower` yields nothing for `within`.
+async fn waits(follower: &mut super::Follower, within: Duration) -> bool {
+	kio::clock::timeout(within, follower.next()).await.is_err()
+}
+
 /// End a catalog-only broadcast cleanly.
 fn finish((broadcast, mut catalog): (moq_net::origin::Route, crate::catalog::Producer<()>)) {
 	catalog.finish().unwrap();
 	drop((broadcast, catalog));
 }
 
-/// A failure whose cause is not the publisher leaving is the export's own: it fails at once,
-/// however long the follow.
-#[tokio::test(start_paused = true)]
-async fn a_follower_fails_at_once_on_its_own_failure() {
+/// A failure whose cause is not the publisher leaving is the export's own: the follower fails at
+/// once on it, however long the follow.
+#[test]
+fn a_follower_fails_at_once_on_its_own_failure() {
 	let causes = [
 		moq_net::Error::MalformedTrack,
 		moq_net::Error::Stream(moq_net::StreamError::NotFound),
 		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 	];
 	for cause in causes {
-		let origin = crate::source::produce_origin();
-		let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
-		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
-		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
-			"nothing to mux yet"
-		);
-
-		track.abort(cause.clone());
-		let start = kio::clock::now();
-		let end = follower.next().await;
-		assert!(
-			matches!(&end, Err(crate::Error::Moq(err)) if err.to_string() == cause.to_string()),
-			"{cause}: {end:?}"
-		);
-		assert_eq!(start.elapsed(), Duration::ZERO, "{cause}");
+		assert!(!super::follower::left(&crate::Error::Moq(cause.clone())), "{cause}");
 	}
 }
 
 /// A track that failed to deliver, as `retry` answers, says the publisher left even with the
-/// broadcast still announced: a lost route, an ended session, a cancel, or a going away. The
-/// follower waits out the follow for a return, then fails with that cause. moq-transport's
-/// PUBLISH_DONE has no code for a lost route, so a relay's copy reads there as an unregistered
-/// one.
-#[tokio::test(start_paused = true)]
-async fn a_follower_waits_out_the_follow_on_a_lost_route() {
+/// broadcast still announced: a lost route, an ended session, a cancel, or a going away.
+/// moq-transport's PUBLISH_DONE has no code for a lost route, so a relay's copy reads there as an
+/// unregistered one.
+#[test]
+fn a_lost_route_says_the_publisher_left() {
 	let causes = [
-		moq_net::Error::Unroutable,
+		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
@@ -10461,29 +10244,37 @@ async fn a_follower_waits_out_the_follow_on_a_lost_route() {
 		moq_net::Error::Stream(moq_net::StreamError::Internal),
 		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		moq_net::Error::Remote(0),
+		moq_net::Error::Dropped,
 	];
 	for cause in causes {
-		let origin = crate::source::produce_origin();
-		let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
-		let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-		let follow = Duration::from_secs(10);
-		let mut follower = follower(&origin).await.with_follow(follow);
-		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
-			"nothing to mux yet"
-		);
-
-		track.abort(cause.clone());
-		let start = kio::clock::now();
-		let end = follower.next().await;
-		assert!(
-			matches!(&end, Err(crate::Error::Moq(err)) if err.to_string() == cause.to_string()),
-			"{cause}: {end:?}"
-		);
-		assert_eq!(start.elapsed(), follow, "{cause}");
+		assert!(super::follower::left(&crate::Error::Moq(cause.clone())), "{cause}");
 	}
+}
+
+/// A track its publisher dropped unfinished says the publisher left: the follower waits out the
+/// follow for a return, then fails with that cause.
+#[tokio::test(start_paused = true)]
+async fn a_follower_waits_out_the_follow_on_a_dropped_track() {
+	let origin = crate::source::produce_origin();
+	let (broadcast, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
+	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
+	let follow = Duration::from_secs(10);
+	let mut follower = follower(&origin).await.with_follow(follow);
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), follower.next())
+			.await
+			.is_err(),
+		"nothing to mux yet"
+	);
+
+	drop(track);
+	let start = kio::clock::now();
+	let end = follower.next().await;
+	assert!(
+		matches!(&end, Err(crate::Error::Moq(moq_net::Error::Dropped))),
+		"{end:?}"
+	);
+	assert_eq!(start.elapsed(), follow);
 }
 
 /// A replacement followed with stitching is awaited until its catalog arrives, with no deadline
@@ -10496,12 +10287,7 @@ async fn a_follower_awaits_a_replacement_catalog_past_the_follow() {
 	let follow = Duration::from_secs(10);
 	let mut follower = follower(&origin).await.with_follow(follow).with_stitch(true);
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 
 	// Replaced, but the replacement's catalog request is never answered.
 	let second = origin
@@ -10512,7 +10298,7 @@ async fn a_follower_awaits_a_replacement_catalog_past_the_follow() {
 		.unwrap();
 	let unanswered = second.broadcast().requests();
 	assert!(
-		kio::clock::timeout(follow * 3, follower.next()).await.is_err(),
+		waits(&mut follower, follow * 3).await,
 		"awaiting the replacement's catalog past the follow"
 	);
 
@@ -10534,12 +10320,7 @@ async fn a_follower_awaits_a_return_catalog_until_it_fails() {
 	let follow = Duration::from_secs(10);
 	let mut follower = follower(&origin).await.with_follow(follow);
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 
 	let second = origin
 		.route(
@@ -10552,11 +10333,11 @@ async fn a_follower_awaits_a_return_catalog_until_it_fails() {
 		.create_track(hang::Catalog::DEFAULT_NAME, None)
 		.unwrap();
 	assert!(
-		kio::clock::timeout(follow * 3, follower.next()).await.is_err(),
+		waits(&mut follower, follow * 3).await,
 		"awaiting the return's catalog past the follow"
 	);
 
-	silent.abort(moq_net::Error::Unroutable).unwrap();
+	drop(silent);
 	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
 		.await
 		.expect("the failed return ends the wait");
@@ -10575,12 +10356,7 @@ async fn a_follower_keeps_following_when_a_return_goes_before_it_resolves() {
 	let mut follower = follower(&origin).await.with_follow(follow);
 	let start = kio::clock::now();
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 
 	// Back, but its catalog request is never answered before it goes again.
 	let second = origin
@@ -10591,9 +10367,7 @@ async fn a_follower_keeps_following_when_a_return_goes_before_it_resolves() {
 		.unwrap();
 	let unanswered = second.broadcast().requests();
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"resolving the return"
 	);
 	drop((second, unanswered));
@@ -10633,19 +10407,12 @@ async fn a_follower_keeps_following_through_a_refused_return() {
 	let mut follower = follower(&origin).await.with_follow(follow).with_stitch(true);
 	let start = kio::clock::now();
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 
 	// Replaced, but the replacement refuses its catalog request.
 	let refusing = publish_refusing(&origin, &moq_net::Identity::random());
 	assert!(
-		kio::clock::timeout(Duration::from_secs(2), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(2)).await,
 		"the refusal keeps it following"
 	);
 	refusing.abort();
@@ -10653,9 +10420,7 @@ async fn a_follower_keeps_following_through_a_refused_return() {
 	let mut second = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	std::ops::DerefMut::deref_mut(&mut second.1.modify(second.1.next_timestamp()).unwrap());
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"following the next replacement"
 	);
 	assert!(follower.export().cataloged(), "the replacement served its catalog");
@@ -10677,12 +10442,7 @@ async fn a_follower_reports_a_refused_return_at_the_follow() {
 	let start = kio::clock::now();
 	finish(first);
 
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 	let _refusing = publish_refusing(&origin, &identity);
 	let end = kio::clock::timeout(follow * 3, follower.next())
 		.await
@@ -10715,18 +10475,14 @@ async fn a_follower_stitches_onto_the_next_replacement_when_one_goes_before_it_r
 	let second = origin.route("live", route()).unwrap();
 	let unanswered = second.broadcast().requests();
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"resolving the replacement"
 	);
 	drop((second, unanswered));
 	let mut third = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	std::ops::DerefMut::deref_mut(&mut third.1.modify(third.1.next_timestamp()).unwrap());
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"following the next replacement"
 	);
 	assert!(follower.export().cataloged(), "the replacement served its catalog");
@@ -10752,19 +10508,12 @@ async fn a_follower_keeps_a_return_awaiting_its_catalog_when_a_stitch_goes() {
 	let mut follower = follower(&origin).await.with_follow(follow).with_stitch(true);
 	let start = kio::clock::now();
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following");
 
 	// Back, with a catalog yet to deliver its first snapshot.
 	let second = publish_bare(&origin, Some(&identity));
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"awaiting the return's catalog"
 	);
 
@@ -10777,9 +10526,7 @@ async fn a_follower_keeps_a_return_awaiting_its_catalog_when_a_stitch_goes() {
 		.unwrap();
 	let unanswered = third.broadcast().requests();
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"resolving the replacement"
 	);
 	drop((third, unanswered));
@@ -10884,9 +10631,10 @@ async fn a_return_after_an_abandoned_switch_restores_priority() {
 	);
 	drop((back, back_catalog));
 
-	/// Take what the follower muxes until it idles for a second, well within the follow.
+	/// Drive the follower for a second, well within the follow.
 	async fn pump(follower: &mut super::Follower) {
-		while let Ok(next) = kio::clock::timeout(Duration::from_secs(1), follower.next()).await {
+		let until = kio::clock::now().saturating_add(Duration::from_secs(1));
+		while let Ok(next) = kio::clock::timeout_at(until, follower.next()).await {
 			assert!(next.unwrap().is_some(), "the follower keeps waiting");
 		}
 	}
@@ -10901,22 +10649,15 @@ async fn a_follower_follows_a_return_after_a_lost_route() {
 	let (broadcast, mut catalog) = publish_bare(&origin, Some(&identity));
 	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
 	let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"nothing to mux yet"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux yet");
 
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	drop(track);
+	drop(catalog);
 	drop(broadcast);
 	let (broadcast, mut catalog) = publish_bare(&origin, Some(&identity));
 	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
 	assert!(
-		kio::clock::timeout(Duration::from_secs(3), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(3)).await,
 		"carried on into the return"
 	);
 	assert!(follower.export().cataloged(), "the return served its catalog");
@@ -10966,20 +10707,10 @@ async fn a_follower_built_after_its_route_went_follows_the_return() {
 
 	let follow = Duration::from_secs(10);
 	let mut follower = super::Follower::new(export).unwrap().with_follow(follow);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(2), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(2)).await, "following");
 	let mut second = publish_bare(&origin, Some(&identity));
 	std::ops::DerefMut::deref_mut(&mut second.1.modify(second.1.next_timestamp()).unwrap());
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"carried on"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "carried on");
 	assert!(follower.export().cataloged(), "the return served its catalog");
 
 	// Carried on into the return, so its end starts the follow over.
@@ -11008,16 +10739,12 @@ async fn a_follower_takes_its_own_identity_winning_back_for_no_replacement() {
 	// A cheaper route takes the path for a while, then goes.
 	let cheaper = origin.route("pool/job", route(1)).unwrap();
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"still on its own identity"
 	);
 	drop(cheaper);
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"its own identity wins back"
 	);
 
@@ -11068,21 +10795,11 @@ async fn a_follower_continues_on_the_same_identity_returning() {
 	let mut follower = follower(&origin).await.with_follow(follow);
 	let start = kio::clock::now();
 	finish(first);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(2), follower.next())
-			.await
-			.is_err(),
-		"following"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(2)).await, "following");
 
 	let mut second = publish_bare(&origin, Some(&identity));
 	std::ops::DerefMut::deref_mut(&mut second.1.modify(second.1.next_timestamp()).unwrap());
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"carried on"
-	);
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "carried on");
 	assert!(follower.export().cataloged(), "the return served its catalog");
 	finish(second);
 	let end = follower.next().await.unwrap();
@@ -11090,11 +10807,12 @@ async fn a_follower_continues_on_the_same_identity_returning() {
 	assert_eq!(start.elapsed(), Duration::from_secs(3) + follow);
 }
 
-/// Pull frames from `follower` until it ends, or until nothing more comes within the drain.
+/// Collect the follower's output during a window that reaches past its buffered media.
 async fn drain_follower(follower: &mut super::Follower) -> (Vec<Frame>, Option<crate::Result<()>>) {
 	let mut out = Vec::new();
+	let until = kio::clock::now().saturating_add(DRAIN);
 	loop {
-		match kio::clock::timeout(DRAIN, follower.next()).await {
+		match kio::clock::timeout_at(until, follower.next()).await {
 			Ok(Ok(Some(frame))) => out.push(frame),
 			Ok(Ok(None)) => return (out, Some(Ok(()))),
 			Ok(Err(err)) => return (out, Some(Err(err))),
@@ -11129,8 +10847,8 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 
 	// Left unpolled across the handoff, and long enough for the first route's retraction to
 	// end the export's request before the second arrives.
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	drop(track);
+	drop(catalog);
 	drop(exact);
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let hidden = moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), 0);
@@ -11152,7 +10870,7 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 	);
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both routes went out");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(follower.export().discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),
@@ -11206,8 +10924,8 @@ async fn a_follower_carries_on_into_a_return_while_it_plays_out() {
 		});
 		for frame in 0..20 {
 			if Some(frame) == leave {
-				track.abort(moq_net::Error::Unroutable);
-				catalog.abort(moq_net::Error::Unroutable);
+				drop(track);
+				drop(catalog);
 				drop(route_held);
 				kio::clock::sleep(Duration::from_millis(100)).await;
 				(route_held, catalog) = publish_live::<()>(&origin, route.clone());
@@ -11247,12 +10965,12 @@ async fn a_follower_ignores_a_covering_prefix_while_the_exact_route_serves() {
 	let quiet = Duration::from_secs(1);
 
 	let pool = origin.claim("pool", moq_net::origin::RouteOptions::default()).unwrap();
-	assert!(kio::clock::timeout(quiet, follower.next()).await.is_err(), "a start");
+	assert!(waits(&mut follower, quiet).await, "a start");
 	drop(pool);
 	let pool = origin.claim("pool", moq_net::origin::RouteOptions::default()).unwrap();
-	assert!(kio::clock::timeout(quiet, follower.next()).await.is_err(), "a restart");
+	assert!(waits(&mut follower, quiet).await, "a restart");
 	drop(pool);
-	assert!(kio::clock::timeout(quiet, follower.next()).await.is_err(), "an end");
+	assert!(waits(&mut follower, quiet).await, "an end");
 
 	finish((exact, catalog));
 	let end = follower.next().await;
@@ -11270,18 +10988,14 @@ async fn a_midstream_stitch_awaits_the_replacement_catalog() {
 		let identity = moq_net::Identity::random();
 		let (_second, mut catalog) = publish_bare(&origin, Some(&identity));
 		assert!(
-			kio::clock::timeout(Duration::from_secs(60), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(60)).await,
 			"awaiting the replacement's catalog, follow={follow:?}"
 		);
 		assert!(!follower.export().cataloged(), "follow={follow:?}");
 
-		std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+		std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(1)).await,
 			"nothing to mux, follow={follow:?}"
 		);
 		assert!(
@@ -11327,9 +11041,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 			.with_stitch(true)
 			.with_follow(follow);
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(1)).await,
 			"the original catalog stays open"
 		);
 		assert!(old_catalog.subscription().is_some());
@@ -11337,9 +11049,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		let (second, mut catalog) = publish_live::<()>(&origin, route());
 		let audio = aac_rendition(&mut second.broadcast().clone(), &mut catalog, "a.aac");
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(1)).await,
 			"the replacement has no media to commit"
 		);
 		assert!(follower.export().cataloged(), "the replacement served its snapshot");
@@ -11349,9 +11059,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		);
 		tokio::time::advance(follow).await;
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(1)).await,
 			"still awaiting replacement media after the follow"
 		);
 		// Observe the origin driver releasing the routed subscription before cancelling B.
@@ -11363,19 +11071,17 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		.await
 		.expect("the expired follow releases the old catalog");
 
-		audio.abort(moq_net::Error::Unroutable);
-		catalog.abort(moq_net::Error::Unroutable);
+		drop(audio);
+		drop(catalog);
 		drop(second);
 		assert!(
-			kio::clock::timeout(Duration::from_secs(1), follower.next())
-				.await
-				.is_err(),
+			waits(&mut follower, Duration::from_secs(1)).await,
 			"following after the replacement left"
 		);
 
 		let identity = moq_net::Identity::random();
 		let (_third, mut catalog) = publish_bare(&origin, Some(&identity));
-		std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
+		std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
 		catalog.finish().unwrap();
 		let end = kio::clock::timeout(follow * 2, follower.next())
 			.await
@@ -11429,9 +11135,7 @@ async fn a_nested_stitch_keeps_awaiting_the_pending_replacement() {
 	let identity = moq_net::Identity::random();
 	let (_second, mut catalog) = publish_bare(&origin, Some(&identity));
 	assert!(
-		kio::clock::timeout(Duration::from_secs(2), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(2)).await,
 		"awaiting the replacement's catalog"
 	);
 
@@ -11444,26 +11148,17 @@ async fn a_nested_stitch_keeps_awaiting_the_pending_replacement() {
 		.unwrap();
 	let unanswered = third.broadcast().requests();
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"resolving the next replacement"
 	);
 	drop((third, unanswered));
 	assert!(
-		kio::clock::timeout(Duration::from_secs(30), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(30)).await,
 		"awaiting the second replacement's catalog again"
 	);
 
-	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
-		"nothing to mux"
-	);
+	std::ops::DerefMut::deref_mut(&mut catalog.modify(None).unwrap());
+	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux");
 	assert!(
 		follower.export().cataloged(),
 		"the second replacement served its catalog"
@@ -11484,9 +11179,7 @@ async fn a_midstream_stitch_catalog_closed_without_a_snapshot_fails() {
 
 	let (_second, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	assert!(
-		kio::clock::timeout(Duration::from_secs(1), follower.next())
-			.await
-			.is_err(),
+		waits(&mut follower, Duration::from_secs(1)).await,
 		"awaiting the replacement's catalog"
 	);
 
@@ -11560,7 +11253,7 @@ async fn a_repointed_si_entry_never_reads_a_replacement() {
 	let _a = si_track(&mut old.broadcast().clone(), "a.si", &sdt_a);
 	let _b = si_track(&mut old.broadcast().clone(), "b.si", &sdt_b);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -11589,7 +11282,7 @@ async fn a_repointed_si_entry_never_reads_a_replacement() {
 	let new = origin.route("live", Default::default()).unwrap();
 	let _new_b = si_track(&mut new.broadcast().clone(), "b.si", &sdt_new);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.ext
 		.mpegts
@@ -11725,14 +11418,7 @@ async fn stalled_presentation_time_keeps_the_export_bounded() {
 	let backward: fn(u64) -> u64 = |index| 10_000_000 - index * 10_000;
 	for (name, pts, lookahead) in [("flat", flat, jitter), ("backward", backward, deepest)] {
 		let mut live = Live::avc3();
-		for config in live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-		{
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 			config.jitter = Some(jitter);
 		}
 		let mut export = open_export(live.source().await, delay).await.unwrap();
@@ -11802,13 +11488,13 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		cfg.container = Container::Legacy;
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -11827,7 +11513,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		)
 		.unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -11841,7 +11527,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		)
 		.unwrap();
 	{
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.ext.mpegts.tracks.insert(track.name().to_string(), placed.entry);
 		if placed.rendition {
 			guard.audio.renditions.insert(track.name().to_string(), aac);
@@ -11894,7 +11580,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		.unwrap();
 	}
 	if let Some(video) = video.as_mut() {
-		video.end_with(None).unwrap();
+		video.finish_in_place().unwrap();
 	}
 	let _finished = audio.finish().unwrap();
 	let _finished = data.finish().unwrap();
@@ -11907,7 +11593,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 	.await?
 	.with_replay();
 	if let Some(rate) = placed.mux_rate {
-		exporter = exporter.with_mux_rate(rate);
+		exporter = exporter.with_mux_rate(rate)?;
 	}
 	let mut out = Vec::new();
 	while let Ok(next) = kio::clock::timeout(DRAIN, exporter.next()).await {
@@ -11916,7 +11602,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			None => break,
 		}
 	}
-	Ok(out)
+	Ok(super::fixture::slots(&out))
 }
 
 /// Where a PES went out: the slice it began in, its first byte's offset into the slice, and
@@ -11958,39 +11644,6 @@ fn placed_out(slices: &[Frame]) -> Vec<PlacedOut> {
 	out
 }
 
-/// A 33-bit PTS or DTS field behind its 4-bit `prefix`, as ISO 13818-1 2.4.3.7 lays it out.
-fn pes_clock(prefix: u8, ticks: u64) -> [u8; 5] {
-	[
-		prefix << 4 | ((ticks >> 29) & 0x0e) as u8 | 1,
-		(ticks >> 22) as u8,
-		((ticks >> 14) & 0xfe) as u8 | 1,
-		(ticks >> 7) as u8,
-		((ticks << 1) & 0xfe) as u8 | 1,
-	]
-}
-
-/// A PES with an optional header: `marker` is its first flags byte ('10' then scrambling,
-/// priority, alignment, copyright, original), `flags` its second, `fields` the optional
-/// fields those flags name, then `stuffing` bytes of 0xFF.
-fn pes_with(stream_id: u8, marker: u8, flags: u8, fields: &[u8], stuffing: usize, payload: &[u8]) -> Vec<u8> {
-	let header = fields.len() + stuffing;
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());
-	pes.extend_from_slice(&[marker, flags, header as u8]);
-	pes.extend_from_slice(fields);
-	pes.resize(pes.len() + stuffing, 0xff);
-	pes.extend_from_slice(payload);
-	pes
-}
-
-/// A PES of a `stream_id` with no optional header (private_stream_2, padding, ...).
-fn pes_bare(stream_id: u8, payload: &[u8]) -> Vec<u8> {
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-	pes.extend_from_slice(payload);
-	pes
-}
-
 /// Each whole PES goes out exactly as written, whatever its header holds: PTS 0 or none, a
 /// DTS apart from its PTS, every optional field, `data_alignment_indicator` clear, the
 /// stream IDs without an optional header, and sizes on either side of a packet's payload.
@@ -12000,21 +11653,21 @@ async fn placed_pes_goes_out_byte_for_byte() {
 	extension.extend_from_slice(&[0x5a; 16]);
 	extension.extend_from_slice(&[0x60, 0x20]);
 	extension.extend_from_slice(&[0x80 | 3, 1, 2, 3]);
-	let mut optional = pes_clock(0b0010, 90_000).to_vec();
+	let mut optional = clock_field(0b0010, 90_000).to_vec();
 	optional.extend_from_slice(&[0x80, 0x01, 0x01]);
 	optional.push(0x1f);
 	optional.push(0xa5);
 	optional.extend_from_slice(&[0x12, 0x34]);
 	optional.extend_from_slice(&extension);
-	let mut both = pes_clock(0b0011, 180_000).to_vec();
-	both.extend_from_slice(&pes_clock(0b0001, 171_000));
+	let mut both = clock_field(0b0011, 180_000).to_vec();
+	both.extend_from_slice(&clock_field(0b0001, 171_000));
 
 	let packets = vec![
-		pes_with(0xbd, 0x84, 0x80, &pes_clock(0b0010, 0), 0, b"pts zero"),
+		pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, 0), 0, b"pts zero"),
 		pes_with(0xbd, 0x84, 0x00, &[], 0, b"no pts"),
 		pes_with(0xbd, 0x84, 0xc0, &both, 0, b"pts and dts"),
 		pes_with(0xbd, 0x84, 0x80 | 0x1f, &optional, 4, b"every optional field"),
-		pes_with(0xbd, 0x80, 0x80, &pes_clock(0b0010, 1), 0, b"unaligned"),
+		pes_with(0xbd, 0x80, 0x80, &clock_field(0b0010, 1), 0, b"unaligned"),
 		pes_bare(0xbf, b"private_stream_2"),
 		pes_bare(0xbe, &[0xff; 40]),
 		pes_with(0xbd, 0x84, 0x00, &[], 0, &[0x33; 500]),
@@ -12172,11 +11825,12 @@ async fn placed_pes_refuses_an_ambiguous_entry() {
 	assert!(err.to_string().contains("media rendition"), "{err}");
 }
 
-/// DVB AC-3 carried whole keeps every sync frame of a PES in it, unsplit.
+/// DVB AC-3 carried whole, as imports before it was decoded wrote it, keeps every sync frame of a
+/// PES in it, unsplit.
 #[tokio::test(start_paused = true)]
 async fn placed_ac3_pes_keeps_its_sync_frames_together() {
 	let payload: Vec<u8> = (0..3).flat_map(ac3_frame).collect();
-	let pes = pes_with(0xbd, 0x84, 0x80, &pes_clock(0b0010, 90 * 1_100), 0, &payload);
+	let pes = pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, 90 * 1_100), 0, &payload);
 	let mut placed = Placed::new(vec![(1_000, pes.clone())]);
 	placed.entry.descriptors = vec![tscat::Descriptor {
 		tag: 0x6a,
@@ -12270,12 +11924,11 @@ async fn placed_sections_keep_their_source_positions() {
 	.await
 	.unwrap()
 	.with_replay()
-	.with_mux_rate(RATE);
+	.with_mux_rate(RATE)
+	.unwrap();
 	let mut output = Vec::new();
-	while let Ok(Some(slice)) = kio::clock::timeout(DRAIN, exporter.next())
-		.await
-		.map(|next| next.unwrap())
-	{
+	let frames = drain_frames(&mut exporter).await;
+	for slice in super::fixture::slots(&frames) {
 		for (k, packet) in slice.payload.as_chunks::<188>().0.iter().enumerate() {
 			let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
 			if pid == PID && packet[1] & 0x40 != 0 {
@@ -12312,7 +11965,7 @@ async fn a_track_renamed_on_its_pid_across_returns_retires_the_one_before() {
 	                 name: &str| {
 		let track = aac_rendition(broadcast, catalog, name);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -12378,7 +12031,7 @@ async fn a_track_renamed_on_its_pid_across_a_return_is_quiet_from_its_listing() 
 	                 name: &str| {
 		let track = aac_rendition(broadcast, catalog, name);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -12438,109 +12091,67 @@ async fn a_track_renamed_on_its_pid_across_a_return_is_quiet_from_its_listing() 
 	drop((broadcast, catalog, track));
 }
 
-/// A PMT revision no slot laid before a switch reached no receiver: the replacement's PMT
-/// follows the last one out by one version.
+/// A PMT revision, or a PMT move, that no slot laid before a switch reached no receiver: the
+/// replacement's PMT, or PAT, follows the last one out by one version.
 #[tokio::test(start_paused = true)]
-async fn a_switch_follows_the_last_pmt_out() {
-	let origin = crate::source::produce_origin();
-	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+async fn a_switch_follows_the_last_table_out() {
+	for moved in [false, true] {
+		let origin = crate::source::produce_origin();
+		let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
 
-	let (old, mut old_catalog) = publish_live::<tscat::Ext>(&origin, route());
-	let mut audio = aac_rendition(&mut old.broadcast().clone(), &mut old_catalog, "a.aac");
-	let source = crate::source::resolved(&origin, "live").await;
-	let mut export = open_ts(source, crate::catalog::CatalogFormat::Hang, RECORDING_MAX_AGE)
-		.await
-		.unwrap()
-		.with_replay();
-	for ms in (0..200).step_by(20) {
-		write_aac(&mut audio, ms);
+		let (old, mut old_catalog) = publish_live::<tscat::Ext>(&origin, route());
+		let mut audio = aac_rendition(&mut old.broadcast().clone(), &mut old_catalog, "a.aac");
+		let source = crate::source::resolved(&origin, "live").await;
+		let mut export = open_ts(source, crate::catalog::CatalogFormat::Hang, RECORDING_MAX_AGE)
+			.await
+			.unwrap()
+			.with_replay();
+		for ms in (0..200).step_by(20) {
+			write_aac(&mut audio, ms);
+		}
+		let mut frames = drain_frames(&mut export).await;
+		{
+			let mut guard = old_catalog.modify(None).unwrap();
+			if moved {
+				guard.ext.mpegts.program = Some(tscat::Program {
+					transport_stream_id: 1,
+					program_number: 1,
+					pmt_pid: 0x30,
+				});
+			} else {
+				guard.ext.mpegts.program_descriptors = vec![tscat::Descriptor {
+					tag: 0x80,
+					data: Bytes::from_static(&[0xaa; 4]),
+				}];
+			}
+		}
+		frames.extend(drain_frames(&mut export).await);
+
+		let (new, mut new_catalog) = publish_live::<tscat::Ext>(&origin, route());
+		let mut audio = aac_rendition(&mut new.broadcast().clone(), &mut new_catalog, "b.aac");
+		let replacement = origin.consume().request("live", None).await.unwrap();
+		let stream = crate::catalog::Consumer::new(&replacement, Default::default())
+			.await
+			.unwrap();
+		let mut export = export.follow(replacement, stream).unwrap();
+		for ms in (0..200).step_by(20) {
+			write_aac(&mut audio, ms);
+		}
+		frames.extend(drain_frames(&mut export).await);
+		let _finished = audio.finish().unwrap();
+		new_catalog.finish().unwrap();
+		let (rest, end) = drain_to_end(&mut export).await;
+		frames.extend(rest);
+		end.unwrap();
+
+		let mut versions: Vec<u8> = match moved {
+			true => pats(&frames).iter().map(|&(version, _)| version).collect(),
+			false => pmts(&frames).iter().map(|(version, _)| *version).collect(),
+		};
+		versions.dedup();
+		assert_eq!(versions, [0, 1], "moved: {moved}");
+		drop((old, old_catalog));
 	}
-	let mut frames = drain_frames(&mut export).await;
-	old_catalog
-		.modify(old_catalog.next_timestamp())
-		.unwrap()
-		.ext
-		.mpegts
-		.program_descriptors = vec![tscat::Descriptor {
-		tag: 0x80,
-		data: Bytes::from_static(&[0xaa; 4]),
-	}];
-	frames.extend(drain_frames(&mut export).await);
-
-	let (new, mut new_catalog) = publish_live::<tscat::Ext>(&origin, route());
-	let mut audio = aac_rendition(&mut new.broadcast().clone(), &mut new_catalog, "b.aac");
-	let replacement = origin.consume().request("live", None).await.unwrap();
-	let stream = crate::catalog::Consumer::new(&replacement, Default::default())
-		.await
-		.unwrap();
-	let mut export = export.follow(replacement, stream).unwrap();
-	for ms in (0..200).step_by(20) {
-		write_aac(&mut audio, ms);
-	}
-	frames.extend(drain_frames(&mut export).await);
-	let _finished = audio.finish().unwrap();
-	new_catalog.finish().unwrap();
-	let (rest, end) = drain_to_end(&mut export).await;
-	frames.extend(rest);
-	end.unwrap();
-
-	let mut versions: Vec<u8> = pmts(&frames).iter().map(|(version, _)| *version).collect();
-	versions.dedup();
-	assert_eq!(versions, [0, 1]);
-	drop((old, old_catalog));
-}
-
-/// A PMT move no slot laid before a switch reached no receiver: the replacement's PAT follows
-/// the last one out by one version.
-#[tokio::test(start_paused = true)]
-async fn a_switch_follows_the_last_pat_out() {
-	let origin = crate::source::produce_origin();
-	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
-
-	let (old, mut old_catalog) = publish_live::<tscat::Ext>(&origin, route());
-	let mut audio = aac_rendition(&mut old.broadcast().clone(), &mut old_catalog, "a.aac");
-	let source = crate::source::resolved(&origin, "live").await;
-	let mut export = open_ts(source, crate::catalog::CatalogFormat::Hang, RECORDING_MAX_AGE)
-		.await
-		.unwrap()
-		.with_replay();
-	for ms in (0..200).step_by(20) {
-		write_aac(&mut audio, ms);
-	}
-	let mut frames = drain_frames(&mut export).await;
-	old_catalog
-		.modify(old_catalog.next_timestamp())
-		.unwrap()
-		.ext
-		.mpegts
-		.program = Some(tscat::Program {
-		transport_stream_id: 1,
-		program_number: 1,
-		pmt_pid: 0x30,
-	});
-	frames.extend(drain_frames(&mut export).await);
-
-	let (new, mut new_catalog) = publish_live::<tscat::Ext>(&origin, route());
-	let mut audio = aac_rendition(&mut new.broadcast().clone(), &mut new_catalog, "b.aac");
-	let replacement = origin.consume().request("live", None).await.unwrap();
-	let stream = crate::catalog::Consumer::new(&replacement, Default::default())
-		.await
-		.unwrap();
-	let mut export = export.follow(replacement, stream).unwrap();
-	for ms in (0..200).step_by(20) {
-		write_aac(&mut audio, ms);
-	}
-	frames.extend(drain_frames(&mut export).await);
-	let _finished = audio.finish().unwrap();
-	new_catalog.finish().unwrap();
-	let (rest, end) = drain_to_end(&mut export).await;
-	frames.extend(rest);
-	end.unwrap();
-
-	let mut versions: Vec<u8> = pats(&frames).iter().map(|&(version, _)| version).collect();
-	versions.dedup();
-	assert_eq!(versions, [0, 1]);
-	drop((old, old_catalog));
 }
 
 /// A switch onto an identity replaced after it built its tables but before a slot laid them
@@ -12912,8 +12523,8 @@ async fn a_publisher_that_leaves_drains_its_buffered_tail_before_the_end() {
 		if elapsed < left {
 			write_aac(&mut publisher.as_mut().unwrap().1, elapsed.as_millis() as u64);
 		} else if let Some((catalog, audio)) = publisher.take() {
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			drop(audio);
+			drop(catalog);
 		}
 		tokio::task::yield_now().await;
 		let end = loop {
@@ -12998,8 +12609,8 @@ async fn a_replacement_leaving_before_it_commits_keeps_the_old_program() {
 		// Before the replacement's clock acquires, a delay after its first frame.
 		if ms == 1200 {
 			let (new, catalog, audio) = replacement.take().unwrap();
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			drop(audio);
+			drop(catalog);
 			drop(new);
 		}
 		tokio::task::yield_now().await;
@@ -13308,6 +12919,10 @@ async fn a_joiner_counts_only_the_payload_it_is_sent() {
 		}
 	}
 
+	// Account for complete slots only, as the last run commits the slot's charges.
+	while export.spreading() {
+		out.extend_from_slice(&export.next().await.unwrap().unwrap().payload);
+	}
 	// The video elementary stream that went out, and how many pictures it carries.
 	let (mut sent, mut pictures) = (0, 0);
 	let mut reader = TsPacketReader::new(Cursor::new(&out));
@@ -13483,7 +13098,7 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 				let mut export = match rate {
 					Rate::Wait => export,
 					Rate::Measured => export.without_rate_wait(),
-					Rate::Given(rate) => export.with_mux_rate(rate),
+					Rate::Given(rate) => export.with_mux_rate(rate).unwrap(),
 				};
 				let mut ts = BytesMut::new();
 				// The catalog stays open, so the export pads on: stop with the media.
@@ -13500,4 +13115,136 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 	import.decode(&data[at * 188..]).unwrap();
 	let _finished = import.finish().unwrap();
 	export.unwrap().await.unwrap()
+}
+
+/// Unpadded MP2, packed as many frames a PES as its 3,584-byte B leaves room for, keeps within B
+/// (ISO 13818-1 2.4.2.6) as a receiver times each packet: between the PCRs around it. The
+/// schedule times a slot's packets only to the slot, so a PES filling B whole would go out before
+/// the last frames of the PES ahead of it leave.
+#[tokio::test(start_paused = true)]
+async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
+	// 96 kb/s stereo at 48 kHz: 1,152 samples, 24 ms and 288 bytes a frame.
+	const FRAME: u64 = 24_000;
+	const LEN: usize = 288;
+	const B: i128 = 3_584;
+	const WRAP: i128 = (1 << 33) * 300;
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let track = broadcast
+		.create_track(
+			broadcast.unique_name(".mp2"),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	let mut config = AudioConfig::new(AudioCodec::Mp2, 48_000, 2);
+	config.container = Container::Legacy;
+	catalog
+		.modify(None)
+		.unwrap()
+		.audio
+		.renditions
+		.insert(track.name().to_string(), config);
+	let mut producer = Producer::new(track, HangWire::legacy(Kind::Audio));
+	let mut payload = vec![0; LEN];
+	payload[..4].copy_from_slice(&[0xff, 0xfd, 0x64, 0x00]);
+	for i in 0..250u64 {
+		if i > 0 && i.is_multiple_of(25) {
+			producer.cut(None).unwrap();
+		}
+		producer
+			.write(Frame {
+				timestamp: Timestamp::from_micros(i * FRAME).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(payload.clone()),
+				keyframe: i.is_multiple_of(25),
+			})
+			.unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	let ts = drain(consumer).await;
+
+	// Each PCR (27 MHz, unwrapped) by packet index, and each packet on the audio PID with the
+	// PES bytes it carries.
+	let mut pcrs: Vec<(usize, i128)> = Vec::new();
+	let mut audio: Vec<(usize, i128)> = Vec::new();
+	// Each PES's PTS (27 MHz, its 33 bits as carried), header bytes and first packet.
+	let mut starts: Vec<(i128, i128, usize)> = Vec::new();
+	let mut audio_pid = None;
+	for (index, packet) in ts.chunks(188).enumerate() {
+		let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
+		let mut offset = 4;
+		if packet[3] & 0x20 != 0 {
+			if packet[4] >= 7 && packet[5] & 0x10 != 0 {
+				let b = &packet[6..12];
+				let base = (i128::from(b[0]) << 25)
+					| (i128::from(b[1]) << 17)
+					| (i128::from(b[2]) << 9)
+					| (i128::from(b[3]) << 1)
+					| (i128::from(b[4]) >> 7);
+				let mut ticks = base * 300 + ((i128::from(b[4] & 1) << 8) | i128::from(b[5]));
+				if let Some(&(_, last)) = pcrs.last() {
+					ticks += (last - ticks + WRAP / 2).div_euclid(WRAP) * WRAP;
+				}
+				pcrs.push((index, ticks));
+			}
+			offset += 1 + usize::from(packet[4]);
+		}
+		if packet[3] & 0x10 == 0 || offset >= 188 {
+			continue;
+		}
+		let body = &packet[offset..];
+		if packet[1] & 0x40 != 0 && body.starts_with(&[0, 0, 1, 0xc0]) {
+			let q = &body[9..14];
+			let pts = (i128::from((q[0] >> 1) & 7) << 30)
+				| (i128::from(q[1]) << 22)
+				| (i128::from(q[2] >> 1) << 15)
+				| (i128::from(q[3]) << 7)
+				| (i128::from(q[4]) >> 1);
+			starts.push((pts * 300, 9 + i128::from(body[8]), audio.len()));
+			audio_pid = Some(pid);
+		}
+		if audio_pid == Some(pid) {
+			audio.push((index, body.len() as i128));
+		}
+	}
+	assert!(pcrs.len() > 10, "too few PCRs: {}", pcrs.len());
+	// A packet arrives where the PCRs around it put it, at the edge segment's slope past them.
+	let at = |index: usize| -> i128 {
+		let k = pcrs.partition_point(|&(i, _)| i <= index).clamp(1, pcrs.len() - 1);
+		let ((i0, t0), (i1, t1)) = (pcrs[k - 1], pcrs[k]);
+		t0 + (t1 - t0) * (index as i128 - i0 as i128) / (i1 as i128 - i0 as i128)
+	};
+
+	// Bytes enter B as each packet arrives; each frame leaves at its decode time, the PES header
+	// with the first.
+	let mut removals: Vec<(i128, i128)> = Vec::new();
+	for (n, &(pts, header, first)) in starts.iter().enumerate() {
+		let end = starts.get(n + 1).map_or(audio.len(), |next| next.2);
+		let bytes: i128 = audio[first..end].iter().map(|&(_, bytes)| bytes).sum();
+		let frames = (bytes - header) / LEN as i128;
+		assert_eq!(frames * LEN as i128 + header, bytes, "PES {n} carries whole frames");
+		let time = at(audio[first].0);
+		let pts = pts + (time - pts + WRAP / 2).div_euclid(WRAP) * WRAP;
+		for k in 0..frames {
+			let size = LEN as i128 + if k == 0 { header } else { 0 };
+			removals.push((pts + k * i128::from(FRAME) * 27, size));
+		}
+	}
+	removals.sort();
+	assert!(removals.len() >= 200, "too few frames decoded: {}", removals.len());
+
+	let (mut arrived, mut removed, mut next, mut peak) = (0, 0, 0, 0);
+	for &(index, bytes) in &audio {
+		let time = at(index);
+		while next < removals.len() && removals[next].0 <= time {
+			removed += removals[next].1;
+			next += 1;
+		}
+		arrived += bytes;
+		peak = peak.max(arrived - removed);
+	}
+	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
 }

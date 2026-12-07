@@ -26,13 +26,11 @@ Recommended:
   header-protection cost, and per-handshake TLS cost times the join burst's
   rate, measured separately. `endpoint_tls/handshake` counts a real TLS
   handshake and `endpoint_tls/one_rtt` real packet protection inside a
-  connection; the isolated AEAD and header-protection benches are planned in
-  [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md)
-  (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).
+  connection; `kuic`'s `crypto` bench times AEAD and header protection alone
+  per suite (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)).
 - It never gates a merge; a regression past the series' noise files work the
   way the other nightly benchmarks do.
 
 ## Required
 
 - [A simulated viewer costs as little as its real session does](/quest/m4/scale-sim/viewer-cost.md) - the viewer ceiling this runs at
-- [QUIC fuzz and bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md) - the isolated AEAD and header-protection benches the per-packet cipher cost comes from

@@ -29,7 +29,7 @@ _quiesce = []
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
 # provider, so its token secrets run on rind. Off by default.
-fuzz = ["dep:arbitrary", "sim"]
+fuzz = ["dep:arbitrary", "sim", "_quiesce"]
 
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"], optional = true }
@@ -48,7 +48,8 @@ rand = { workspace = true }
 # The Retry integrity tag, which rustls offers no other provider's AES-128 for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
-# 0.23.47 has `read_hs_in_space`, which checks a handshake message stays in one space.
+# 0.23.47 added `read_hs_in_space`, which keeps each handshake message in one packet number
+# space; 0.23.33 added the per-path packet key methods RFC 10069 multipath seals with.
 rustls = { version = "0.23.47", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
@@ -84,7 +85,8 @@ path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
 # The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
-# `endpoint_tls` group, which runs the process's rustls provider.
+# `endpoint_tls` group, which runs the process's rustls provider, and the `crypto` and `dos`
+# benches, which run rind's.
 [[bench]]
 name = "streams"
 harness = false
@@ -112,6 +114,26 @@ required-features = ["fuzz"]
 
 [[bench]]
 name = "sent_packets"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "crypto"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "frames"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "mux"
+harness = false
+required-features = ["fuzz"]
+
+[[bench]]
+name = "dos"
 harness = false
 required-features = ["fuzz"]
 

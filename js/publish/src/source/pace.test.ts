@@ -41,16 +41,18 @@ class Converted {
 }
 
 // Records where each pass starts and every sample it decodes. Like mediabunny, a start position
-// begins at the sample covering it. A zero duration makes a track with no samples.
-function fakeSink(duration = DURATION) {
+// begins at the sample covering it. A zero duration makes a track with no samples. Timestamps
+// begin at `origin` seconds, as an MPEG-TS PTS does wherever the recording started.
+function fakeSink(duration = DURATION, origin = 0) {
 	const starts: (number | undefined)[] = [];
 	const decoded: FakeSample[] = [];
 	const sink: Sink<FakeSample> = {
 		async *samples(start?: number) {
 			starts.push(start);
-			const first = Math.floor(Math.round((start ?? 0) * 1_000_000) / SPACING);
+			const offset = Math.round(origin * 1_000_000);
+			const first = Math.floor((Math.round((start ?? origin) * 1_000_000) - offset) / SPACING);
 			for (let i = first; i * SPACING < duration * 1_000_000; i++) {
-				const sample = new FakeSample(i * SPACING);
+				const sample = new FakeSample(offset + i * SPACING);
 				decoded.push(sample);
 				yield sample;
 			}
@@ -59,13 +61,14 @@ function fakeSink(duration = DURATION) {
 	return { sink, starts, decoded };
 }
 
-function setup(opts?: { samples?: number; convert?: (sample: FakeSample) => Converted }) {
+function setup(opts?: { samples?: number; origin?: number; convert?: (sample: FakeSample) => Converted }) {
 	const clock = new Manual();
 	const installed = clock.install();
 	// Start away from zero so an unanchored timestamp can't pass by accident.
 	clock.jump(Duration.secs(1));
 
-	const { sink, starts, decoded } = fakeSink(opts?.samples ?? DURATION);
+	const origin = opts?.origin ?? 0;
+	const { sink, starts, decoded } = fakeSink(opts?.samples ?? DURATION, origin);
 	// The anchor in microseconds, as restamped samples read.
 	const zero = 1_000_000;
 	const abort = new AbortController();
@@ -74,7 +77,7 @@ function setup(opts?: { samples?: number; convert?: (sample: FakeSample) => Conv
 	const convert = opts?.convert ?? ((sample: FakeSample) => new Converted(sample));
 	const reader = pace(
 		sink,
-		new Timeline(now(), DURATION),
+		new Timeline(now(), { start: origin, end: origin + DURATION }),
 		(sample) => {
 			const value = convert(sample);
 			converted.push(value);
@@ -115,6 +118,34 @@ test("a reader returning after a long gap seeks to the present on the shared tim
 		await close();
 	}
 	expect(decoded.every((sample) => sample.closed)).toBe(true);
+});
+
+test("a file stamped late in its recording starts now and loops after its own duration", async () => {
+	const { clock, zero, read, close } = setup({ origin: 120 });
+	try {
+		expect(await read()).toBe(zero);
+		expect(clock.now()).toEqual(Instant.ZERO.saturatingAdd(Duration.micros(zero)));
+
+		// Read the rest of the first pass, then the second pass starts one file duration in.
+		for (let i = 1; i < DURATION * 10; i++) await read();
+		expect(await read()).toBe(zero + DURATION * 1_000_000);
+		expect(clock.now()).toEqual(Instant.ZERO.saturatingAdd(Duration.micros(zero + DURATION * 1_000_000)));
+	} finally {
+		await close();
+	}
+});
+
+test("a reader returning after a long gap seeks within a file stamped late in its recording", async () => {
+	const { clock, zero, read, starts, close } = setup({ origin: 120 });
+	try {
+		expect(await read()).toBe(zero);
+		clock.jump(Duration.millis(61_550));
+
+		expect(await read()).toBe(zero + 61_500_000);
+		expect(starts).toEqual([undefined, 121.55]);
+	} finally {
+		await close();
+	}
 });
 
 test("a briefly slow reader drains every sample without seeking", async () => {

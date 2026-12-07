@@ -699,7 +699,7 @@ impl Model {
 		let mut filled = false;
 		for identity in 0..IDENTITIES {
 			for slot in 0..SLOTS {
-				while let Some(Poll::Ready(Ok(fill))) = self.identities[identity].routes[slot]
+				while let Some(Poll::Ready(Ok(Some(fill)))) = self.identities[identity].routes[slot]
 					.as_ref()
 					.map(|copy| copy.fills.poll_requested_fill(&kio::Waiter::noop()))
 				{
@@ -845,6 +845,10 @@ impl Model {
 							index,
 							format!("group {key} out of order after {:?}", reader.handed),
 						));
+					}
+					// A gap is a group the reader will not return.
+					if matches!(reader.cursor, Some(Cursor::Ordered(_))) && reader.dropped.contains(&key) {
+						return Err(fail(index, format!("group {key} handed out after its gap")));
 					}
 					// Only an arrival cursor says where its range resolved.
 					let resolved = match reader.cursor.as_mut().unwrap() {
@@ -1107,6 +1111,8 @@ impl Model {
 			.collect();
 		if reader.spec.ordered {
 			owed.retain(|group| before.is_none_or(|before| *group > before));
+			// What it returned as a gap it never returns, even once a later route carries it.
+			owed.retain(|group| !reader.dropped.contains(group));
 		}
 		match reader.end {
 			Some(Ok(())) => owed.retain(|group| reader.carried.contains(group)),
@@ -1233,6 +1239,30 @@ fn regressions() {
 		drops,
 	};
 	let cases = [
+		// An ordered read that returned group 0 as a gap, once its only route gave it up,
+		// never returns it, though a route that comes up later carries it.
+		Case {
+			ops: vec![
+				Op::Join {
+					reader: 0,
+					spec: spec(true, Budget::Hour, None, false),
+				},
+				Op::GiveUp {
+					identity: 0,
+					slot: 0,
+					group: 0,
+				},
+				Op::Up { identity: 0, slot: 1 },
+				Op::Write {
+					identity: 0,
+					slot: 1,
+					group: None,
+					frames: 1,
+				},
+				Op::Down { identity: 0, slot: 0 },
+			],
+			finish: false,
+		},
 		// Draining the replaced copies once the track finishes leaves the serving copy's
 		// budget alone, so a short-budget read ends after its route flaps back.
 		Case {

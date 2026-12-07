@@ -2,7 +2,7 @@
 
 use crate::Activity;
 
-/// One decoder output, a packet's worth for libopus, PCM, and symphonia:
+/// One decoder output, a packet's worth:
 /// interleaved `f32` samples at the codec's own rate and layout, plus what the
 /// codec was doing when it produced them.
 ///

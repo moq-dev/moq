@@ -1327,9 +1327,13 @@ impl<R: Route> Conn<R> {
 		self.app_limited =
 			rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
 		if self.app_limited {
-			self.path.congestion.on_app_limited(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_app_limited(self.path.in_flight.bytes, &mut self.path.delivery);
 		} else if probe_filled {
-			self.path.congestion.on_probe_filled(self.path.in_flight.bytes);
+			self.path
+				.congestion
+				.on_probe_filled(self.path.in_flight.bytes, &mut self.path.delivery);
 		}
 
 		if cwnd_blocked {
@@ -1809,18 +1813,20 @@ impl<R: Route> Conn<R> {
 	/// Update traffic keys spontaneously
 	///
 	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
-	pub(crate) fn force_key_update(&mut self) {
+	/// Returns whether the update started.
+	pub(crate) fn force_key_update(&mut self) -> bool {
 		if !self.state.is_established() {
 			debug!("ignoring forced key update in illegal state");
-			return;
+			return false;
 		}
 		if self.prev_crypto.is_some() {
 			// We already just updated, or are currently updating, the keys. Concurrent key updates
 			// are illegal.
 			debug!("ignoring redundant forced key update");
-			return;
+			return false;
 		}
 		self.update_keys(None, false);
+		true
 	}
 
 	pub fn handshake_data(&self) -> Option<crypto::HandshakeData> {
@@ -2116,13 +2122,10 @@ impl<R: Route> Conn<R> {
 		self.detect_lost_packets(now, space, true);
 
 		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
-		self.path.congestion.on_ack(congestion::Ack {
-			now,
-			packets: &acked,
-			in_flight: self.path.in_flight.bytes,
-			app_limited: self.app_limited,
-			rtt: self.path.rtt.get(),
-		});
+		let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
+		event.app_limited = self.app_limited;
+		self.path.delivery.on_ack(&event);
+		self.path.congestion.on_ack(event, &mut self.path.delivery);
 		self.acked = acked;
 
 		if self.peer_completed_address_validation() {
@@ -2227,10 +2230,9 @@ impl<R: Route> Conn<R> {
 			Ok(true) if self.path.challenge.is_some() => {}
 			Ok(true) => {
 				self.stats.path.congestion_events += 1;
-				self.path.congestion.on_ce(congestion::Ce {
-					now,
-					sent: self.spaces[space].largest_acked_packet_sent,
-				});
+				self.path
+					.congestion
+					.on_ce(congestion::Ce::new(now, self.spaces[space].largest_acked_packet_sent));
 			}
 		}
 	}
@@ -2248,11 +2250,10 @@ impl<R: Route> Conn<R> {
 		let acked = info
 			.congestion
 			.filter(|_| self.path.challenge.is_none() && info.path_generation == self.path.generation())
-			.map(|packet| congestion::Acked {
-				sent: info.time_sent,
-				bytes: info.size,
-				packet,
-				received,
+			.map(|packet| {
+				let mut acked = congestion::Acked::new(info.time_sent, info.size, packet);
+				acked.received = received;
+				acked
 			});
 
 		// Update state for confirmed delivery of frames
@@ -2505,11 +2506,7 @@ impl<R: Route> Conn<R> {
 					.congestion
 					.filter(|_| self.path.challenge.is_none() && info.path_generation == generation);
 				if let Some(state) = state {
-					lost.push(congestion::Lost {
-						sent: info.time_sent,
-						bytes: info.size,
-						packet: state,
-					});
+					lost.push(congestion::Lost::new(info.time_sent, info.size, state));
 				}
 				self.qlog
 					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.orig_rem_cid);
@@ -2556,12 +2553,10 @@ impl<R: Route> Conn<R> {
 			// Don't apply congestion penalty for lost ack-only packets
 			if !lost.is_empty() {
 				self.stats.path.congestion_events += 1;
-				self.path.congestion.on_loss(congestion::Loss {
-					now,
-					packets: &lost,
-					in_flight: self.path.in_flight.bytes,
-					persistent: in_persistent_congestion,
-				});
+				let mut event = congestion::Loss::new(now, &lost, self.path.in_flight.bytes);
+				event.persistent = in_persistent_congestion;
+				self.path.delivery.on_loss(&event);
+				self.path.congestion.on_loss(event, &self.path.delivery);
 			}
 		}
 
@@ -3447,13 +3442,11 @@ impl<R: Route> Conn<R> {
 				if let Some(info) = space.sent_packets.remove(0)
 					&& let Some(acked) = self.on_packet_acked(info, None)
 				{
-					self.path.congestion.on_ack(congestion::Ack {
-						now,
-						packets: &[acked],
-						in_flight: self.path.in_flight.bytes,
-						app_limited: self.app_limited,
-						rtt: self.path.rtt.get(),
-					});
+					let acked = [acked];
+					let mut event = congestion::Ack::new(now, &acked, self.path.in_flight.bytes, self.path.rtt.get());
+					event.app_limited = self.app_limited;
+					self.path.delivery.on_ack(&event);
+					self.path.congestion.on_ack(event, &mut self.path.delivery);
 				};
 
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
@@ -3981,18 +3974,17 @@ impl<R: Route> Conn<R> {
 					trace!("handshake confirmed");
 				}
 				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet
-				Frame::PathAck(_)
-				| Frame::PathAbandon(_)
+				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
+				// matching it (see `Frame`).
+				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
+				Frame::PathAbandon(_)
 				| Frame::PathStatus(_)
 				| Frame::MaxPathId(_)
 				| Frame::PathsBlocked(_)
 				| Frame::PathCidsBlocked { .. }
 				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
 				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-					err.frame = Some(frame.ty());
-					return Err(err);
+					return Err(multipath_frame(frame.ty()));
 				}
 			}
 		}
@@ -4142,6 +4134,10 @@ impl<R: Route> Conn<R> {
 	}
 
 	pub fn local_address_changed(&mut self) {
+		// A closed connection migrates nowhere, and past Drained it must emit no endpoint event.
+		if self.state.is_closed() {
+			return;
+		}
 		self.update_rem_cid();
 		self.ping();
 		// The PING and any RETIRE_CONNECTION_ID are due now.
@@ -5309,6 +5305,17 @@ fn min_packet_space(space: SpaceId) -> usize {
 	}
 }
 
+/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
+///
+/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
+#[cold]
+#[inline(never)]
+fn multipath_frame(ty: frame::FrameType) -> TransportError {
+	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+	err.frame = Some(ty);
+	err
+}
+
 /// Largest amount of space that could be occupied by a Handshake packet's header
 ///
 /// Excludes packet-type-specific fields such as packet number or Initial token
@@ -5470,7 +5477,7 @@ mod tests {
 			assert_eq!(packet.header_data.len(), 40 + token_len);
 			keys.packet
 				.remote
-				.decrypt(0, &packet.header_data, &mut packet.payload)
+				.decrypt(crate::path::Id::ZERO, 0, &packet.header_data, &mut packet.payload)
 				.unwrap();
 			let mut frames = frame::Iter::new(packet.payload.freeze(), false)
 				.unwrap()

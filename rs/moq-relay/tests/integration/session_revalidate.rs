@@ -236,7 +236,7 @@ impl Fixture {
 			response.json().await.expect("list body")
 		} else {
 			let _ = response.text().await;
-			List { sessions: Vec::new() }
+			List::default()
 		};
 		(status, list)
 	}
@@ -317,7 +317,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 	);
 	let id = list.sessions[0].id.clone();
 
-	script.on_revalidate(Answer::Status(403));
+	script.on_revalidate(Answer::Status(401));
 	let (status, nudged) = fixture.revalidate(&format!("?id={id}")).await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 	assert_eq!(nudged.ids.as_slice(), std::slice::from_ref(&id));

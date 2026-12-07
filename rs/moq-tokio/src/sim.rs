@@ -17,7 +17,7 @@ use url::Url;
 
 /// Where a [`Client`](crate::Client) dials instead of the network.
 ///
-/// Set it as [`client::Config::network`](crate::client::Config::network); clones send into
+/// Set it as [`client::Sim::Network`](crate::client::Sim::Network); clones send into
 /// the same [`Dials`].
 #[derive(Clone, Debug)]
 pub struct Network {

@@ -41,9 +41,10 @@ use moq_net::Timestamp;
 /// than listing a segment per group.
 pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 
-/// The rules placing groups into segments, bumped whenever a group may land in another segment
-/// than before, so a segment URL never names different groups on edges running different rules.
-pub(crate) const RULES: u32 = 2;
+/// The rules placing groups into segments and muxing them, bumped whenever a group may land in
+/// another segment or a segment's bytes may differ from before, so a segment URL never names
+/// different media on edges running different rules.
+pub(crate) const RULES: u32 = 3;
 
 /// How far past a line, as a fraction of the segment length, a group may start and still start that
 /// line's segment: a sixteenth, at least a frame at 24 fps on the shortest segment.
@@ -120,6 +121,17 @@ impl Groups {
 	}
 }
 
+impl FromIterator<u64> for Groups {
+	/// The groups starting at each of `starts`, oldest first.
+	fn from_iter<I: IntoIterator<Item = u64>>(starts: I) -> Self {
+		let mut groups = Self::default();
+		for start in starts {
+			groups.push(start);
+		}
+		groups
+	}
+}
+
 /// One segment the grid completed, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {
@@ -140,8 +152,9 @@ pub(crate) enum Slot {
 		start: Timestamp,
 		/// Where its `EXTINF` ends: the next segment's start.
 		end: Timestamp,
-		/// Where its last group's content ends, the next group's first frame or its own end, when
-		/// known: a fallback for timing its last sample.
+		/// Where its last group's content ends, when known: its GROUP_END, else a marker's or the
+		/// next group's first frame, the end its fragment times its last sample by. It matches the
+		/// fragment only when the caller declared that group's end before feeding its successor.
 		content: Option<Timestamp>,
 		/// Whether every group of its slot is known: the grid placed a group in an earlier slot
 		/// first, or its first group starts at or before its line, so no earlier group shares it.
@@ -347,12 +360,8 @@ impl Grid {
 	/// as on an edge whose GROUP_END arrives after the successor. Returns the segments it completes.
 	pub fn end(&mut self, at: Timestamp) -> Vec<Slot> {
 		let mut out = Vec::new();
-		if let Some(pending) = self.pending.as_mut() {
-			pending.stop = Some(at);
+		if !self.declare(at) {
 			return out;
-		}
-		if let Some(open) = self.open.as_mut() {
-			open.stop = Some(at);
 		}
 		let reached =
 			(self.open.as_ref()).is_some_and(|open| super::nanos(at) >= super::nanos(self.line(open.segment + 1)));
@@ -366,6 +375,19 @@ impl Grid {
 		out
 	}
 
+	/// The newest group ends at `at`, as its GROUP_END says: its content stops there, without
+	/// completing any segment early. Returns whether that group is placed.
+	pub fn declare(&mut self, at: Timestamp) -> bool {
+		if let Some(pending) = self.pending.as_mut() {
+			pending.stop = Some(at);
+			return false;
+		}
+		if let Some(open) = self.open.as_mut() {
+			open.stop = Some(at);
+		}
+		true
+	}
+
 	/// Whether the newest group waits for its end to be placed, which [`reach`](Self::reach) may
 	/// settle early.
 	pub fn pending(&self) -> bool {
@@ -373,7 +395,8 @@ impl Grid {
 	}
 
 	/// A discontinuity marker at `at` stopped the content: the newest group ends there rather than
-	/// where the next group starts. Returns the segments it completes.
+	/// where the next group starts, unless its GROUP_END said first, as the fragment reads it.
+	/// Returns the segments it completes.
 	pub fn stop(&mut self, at: Timestamp) -> Vec<Slot> {
 		let mut out = Vec::new();
 		if let Some(pending) = self.pending.take() {
@@ -381,7 +404,7 @@ impl Grid {
 			self.place(pending, segment, &mut out);
 		}
 		if let Some(open) = self.open.as_mut() {
-			open.stop = Some(at);
+			open.stop.get_or_insert(at);
 		}
 		out
 	}
@@ -1050,6 +1073,13 @@ mod test {
 		grid.group(1, ms(1000), ms(1000));
 		assert!(content(grid.stop(ms(1500))).is_empty(), "the slot is still open");
 		assert_eq!(content(grid.group(2, ms(8000), ms(8000))), [Some(1500)]);
+
+		// A GROUP_END before the marker stops the content first, as the fragment reads it.
+		let mut grid = Grid::new(Duration::from_secs(2), 256);
+		grid.group(0, ms(0), ms(0));
+		grid.end(ms(1200));
+		grid.stop(ms(1500));
+		assert_eq!(content(grid.group(1, ms(8000), ms(8000))), [Some(1200)]);
 
 		// The track ending after a marker ends at the marker.
 		let mut grid = Grid::new(Duration::from_secs(2), 256);

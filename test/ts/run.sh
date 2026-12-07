@@ -25,12 +25,11 @@
 #   ./run.sh --full                # the same with two audio PIDs, filling its multiplex with no nulls
 #   ./run.sh --fragment-pes        # split generated clear PES headers across packets
 #   ./run.sh --clockless sections # sections, pes, or audio-scte35 without video
-#   ./run.sh --klv                 # add KLV and DVB AC-3, carried as whole PES, and grade them
+#   ./run.sh --klv                 # add KLV, carried as whole PES, beside DVB AC-3, and grade them
 #   ./run.sh --mpeg2               # MPEG-2 video, carried as whole PES, graded by decoding it
 #   ./run.sh --revision            # revise the PMT mid-stream, adding then dropping a KLV stream
 #   ./run.sh --delay 2s            # pass the exporter's --delay
 #   ./run.sh --rate 7000000        # bufferbloat: 7 Mb/s to the subscriber behind a deep queue (moq-shaper)
-#   ./run.sh --loss 10             # drop 10% of the relay's datagrams to the subscriber (moq-shaper)
 #   ./run.sh --passthrough         # carry the multiplex whole (`import/export ts --passthrough`)
 #   ./run.sh --passthrough --mpts  # the same with two programs whose recovery points rarely line up
 #   ./run.sh --mpts --program 2 --join 5 # import each program as its own broadcast, export one 5 s in
@@ -74,7 +73,7 @@ RERUN="$(harness_env TSC_DURATION TSC_BITRATE TSC_PORT TSC_PROFILE TSC_SEED MOQ_
 
 # Seamless session replacement needs the publisher's identity on the wire. Keep this
 # opt-in local to the validation rig; replacement without one is tested as refusal.
-VERSION=moq-lite-07-wip
+VERSION=moq-lite-07
 
 SOURCE=""       # real capture to publish instead of a generated clip
 ANALYZE_ONLY="" # existing TS to analyze without a round-trip
@@ -95,10 +94,9 @@ LEAK=""         # publish video with no HRD at its level's leak, as a full-rate 
 FULL=""         # the same with audio, in a multiplex the source fills with no nulls
 FRAGMENT_PES="" # use following null slots for fragmented PES headers
 CLOCKLESS=""    # generated programs clocked by audio or a dedicated PCR-only PID
-KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every PES
+KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
 MPEG2=""        # publish MPEG-2 video, which the importer carries whole, and decode the capture
 REVISION=""     # revise the PMT twice mid-stream, and grade the export's revisions
-LOSS=""         # percent of relay -> subscriber datagrams dropped at random by moq-shaper
 RATE=""         # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
 QUEUE=""        # how long a datagram may wait for RATE before the path tail-drops it
 PASSTHROUGH=""  # carry the multiplex whole and grade the capture packet by packet against the source
@@ -214,10 +212,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --delay)
             EXPORT=(--delay "$2")
-            shift 2
-            ;;
-        --loss)
-            LOSS="$2"
             shift 2
             ;;
         --rate)
@@ -350,27 +344,16 @@ if [[ -n "$CLOCKLESS" ]]; then
         exit 1
         ;;
     esac
-    if [[ -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$MPEG2$RATE$LOSS" ]]; then
+    if [[ -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$MPEG2$RATE" ]]; then
         echo "error: --clockless generates and grades an unimpaired program without video" >&2
         exit 1
     fi
 fi
 
-# An impaired path to the subscriber, 25 ms each way through moq-shaper, so it needs no
-# privileges and leaves the host's network alone. `--rate` congests it the way real paths
-# fail and is what judges the export; `--loss` drops datagrams at random (moq-dev/moq#4613),
-# which real paths do not, so it only proves QUIC retransmission keeps the output whole.
-SHAPED="$LOSS$RATE"
-if [[ -n "$LOSS" && -n "$RATE$LIVE" ]]; then
-    echo "error: --loss cannot be combined with --rate or --live; use --rate without random loss for quality grading" >&2
-    exit 1
-fi
-if [[ -n "$SHAPED" && -n "$ANALYZE_ONLY$PAIR" ]]; then
-    echo "error: --loss and --rate impair the round-trip's one subscriber and cannot be combined with --analyze-only or --pair" >&2
-    exit 1
-fi
-if [[ -n "$LOSS" ]] && { ! [[ "$LOSS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$LOSS" 'BEGIN { exit !(p > 0 && p < 100) }'; }; then
-    echo "error: --loss takes a percentage above 0 and below 100 (got '$LOSS')" >&2
+# `--rate` congests the subscriber's path, 25 ms each way through moq-shaper, so it needs no
+# privileges and leaves the host's network alone.
+if [[ -n "$RATE" && -n "$ANALYZE_ONLY$PAIR" ]]; then
+    echo "error: --rate impairs the round-trip's one subscriber and cannot be combined with --analyze-only or --pair" >&2
     exit 1
 fi
 if [[ -n "$RATE" ]] && ! [[ "$RATE" =~ ^[1-9][0-9]*$ ]]; then
@@ -394,13 +377,18 @@ if [[ -n "$PASSTHROUGH" && -n "$ANALYZE_ONLY$PAIR$LIVE" ]]; then
     echo "error: --passthrough cannot be combined with --analyze-only, --pair, or --live" >&2
     exit 1
 fi
+# Unrecognized flags go to compliance.py, which a passthrough run never calls.
+if [[ -n "$PASSTHROUGH" && ${#PASSTHRU[@]} -gt 0 ]]; then
+    echo "error: --passthrough does not take: ${PASSTHRU[*]}" >&2
+    exit 1
+fi
 if [[ -n "$MPTS" && (-z "$PASSTHROUGH$PROGRAM" || -n "$SOURCE$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES") ]]; then
     echo "error: --mpts generates its own clip and needs --passthrough, which carries the multiplex whole, or --program" >&2
     exit 1
 fi
 # Its grader allows no loss from the join on, so nothing may shed: an unimpaired path only.
-if [[ -n "$PROGRAM" && (-z "$MPTS" || -n "$PASSTHROUGH$ANALYZE_ONLY$PAIR$LIVE$SHAPED") ]]; then
-    echo "error: --program exports one program of --mpts, and cannot be combined with --passthrough, --analyze-only, --pair, --live, --loss, or --rate" >&2
+if [[ -n "$PROGRAM" && (-z "$MPTS" || -n "$PASSTHROUGH$ANALYZE_ONLY$PAIR$LIVE$RATE") ]]; then
+    echo "error: --program exports one program of --mpts, and cannot be combined with --passthrough, --analyze-only, --pair, --live, or --rate" >&2
     exit 1
 fi
 if [[ -n "$PROGRAM_JOIN" && -z "$PROGRAM" ]]; then
@@ -419,8 +407,8 @@ fi
 # The killed import's gap is the measurement, so nothing else may cost packets: one program,
 # whose groups passthrough.py can place, on an unimpaired path.
 if [[ -n "$RESTART" ]]; then
-    if [[ -z "$PASSTHROUGH" || -n "$MPTS$SHAPED" ]]; then
-        echo "error: --restart grades one program's passthrough gap and needs --passthrough, without --mpts, --loss or --rate" >&2
+    if [[ -z "$PASSTHROUGH" || -n "$MPTS$RATE" ]]; then
+        echo "error: --restart grades one program's passthrough gap and needs --passthrough, without --mpts or --rate" >&2
         exit 1
     fi
     # The restarted import needs two groups of the source left to set its bound.
@@ -512,7 +500,7 @@ TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE/Carg
 echo "### building moq-relay + moq-cli ($PROFILE)"
 flag=()
 [[ "$PROFILE" == "release" ]] && flag=(--release)
-[[ -n "$SHAPED" ]] && flag+=(-p moq-shaper)
+[[ -n "$RATE" ]] && flag+=(-p moq-shaper)
 (cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay -p moq-cli)
 RELAY="$TARGET_BASE/$PROFILE/moq-relay"
 MOQ="$TARGET_BASE/$PROFILE/moq"
@@ -540,14 +528,14 @@ elif [[ -n "$HRD$HEADROOM" ]]; then
     echo "### generating ~${DURATION}s 1080p clip filling a 9 Mbit CPB${HEADROOM:+, with four audio PIDs,} with ffmpeg"
     # A contribution encoder's shape: CBR video whose HRD declares the whole buffer, kept
     # near full by noise, so the source sends pictures most of a second ahead of their
-    # decode time and the export has to as well (moq-dev/moq#4645).
+    # decode time and the export has to as well.
     INPUTS=(-f lavfi -i "testsrc2=size=1920x1080:rate=25,noise=alls=12:allf=t")
     AUDIO=(-an)
     if [[ -n "$HEADROOM" ]]; then
         # A broadcast feed's audio beside it: three MPEG-1 Layer II PIDs and an AC-3 one, in a
         # multiplex faster than the video's Rx (10.8 Mb/s). Only then can video packets arrive
         # faster than its transport buffer drains, so each slot has to interleave them with
-        # the audio and the nulls (moq-dev/moq#5142). At 640 kb/s the AC-3 frame nearly fills
+        # the audio and the nulls. At 640 kb/s the AC-3 frame nearly fills
         # ATSC's 2,592-byte buffer, so the next frame needs its exact decode-time release.
         AUDIO=(-map 0:v)
         for k in 1 2 3 4; do
@@ -586,7 +574,7 @@ elif [[ -n "$LEAK" ]]; then
     echo "### generating ~${DURATION}s 1080p clip with no HRD at its level's 24 Mb/s leak with ffmpeg"
     # A full-rate feed's shape: with no HRD, level 4.0's leak from MB into EB (Rbx, 24 Mb/s)
     # is the video's only limit, and a target above the VBV's 24 Mb/s ceiling holds the
-    # video at it, so the export has to admit the leak's whole rate (moq-dev/moq#5362).
+    # video at it, so the export has to admit the leak's whole rate.
     ffmpeg -y -hide_banner -loglevel error \
         -f lavfi -i "testsrc2=size=1920x1080:rate=25,noise=alls=24:allf=t" \
         -t "$DURATION" -an \
@@ -598,14 +586,13 @@ elif [[ -n "$FULL" ]]; then
     # A full-rate contribution feed's shape: the --leak video beside an MP2 and a DVB AC-3
     # PID, with its PCR in the video's adaptation field and several audio frames a PES, and
     # no null packets, so the export has no room to spend more packets than the source on
-    # clocks or audio framing (moq-dev/moq#5362). ffmpeg pads any multiplex rate it is
+    # clocks or audio framing. ffmpeg pads any multiplex rate it is
     # given, so mux with room to spare, drop the nulls, and stamp the clock at the rate the
     # rest fill. The PTS and DTS stay: moving them with each PCR would move B pictures
     # against their group's keyframe. The video absorbs the time the nulls leave
     # (drop_nulls.py), since it goes out far enough ahead of its DTS for its packets to
     # arrive a little earlier or later: muxed at most 0.5 s ahead, it arrives up to about
-    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement, which the
-    # export keeps for the AC-3 it carries whole.
+    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement.
     PADDED_TS="$HARNESS_RUN/padded.ts"
     PADDED_RATE=27000000
     ffmpeg -y -hide_banner -loglevel error \
@@ -639,10 +626,10 @@ elif [[ -n "$CLOCKLESS" ]]; then
     python3 "$DIR/clockless.py" generate "$CLOCKLESS" "$SRC_TS" --duration "$DURATION" --bitrate "$BITRATE" "${AUDIO_ARGS[@]}"
 elif [[ -n "$KLV" ]]; then
     echo "### generating ~${DURATION}s clip with DVB AC-3 and KLV"
-    # The importer decodes neither DVB AC-3 (system_b's private data with an AC-3 descriptor)
-    # nor KLV, so it carries each PES whole. FFmpeg's default PES size puts several AC-3 sync
-    # frames in each, whose PTS times only the first: the export has to remove each from the
-    # T-STD buffer at its own decode time. klv.py then fills null slots with KLV.
+    # The importer carries KLV whole and decodes DVB AC-3 (system_b's private data with an
+    # AC-3 descriptor) into its sync frames, which the export packs anew and announces as DVB
+    # again. FFmpeg's default PES size puts several AC-3 sync frames in each, whose PTS times
+    # only the first. klv.py then fills null slots with KLV.
     ffmpeg -y -hide_banner -loglevel error \
         -f lavfi -i "testsrc=size=1280x720:rate=25" \
         -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
@@ -730,24 +717,19 @@ if ! harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"; then
 fi
 harness_endpoint relay "$URL"
 
-# Subscribers dial the relay directly, or the shaper in front of it under --loss or --rate.
+# Subscribers dial the relay directly, or the shaper in front of it under --rate.
 # The shaper carries only UDP, so the certificate's fingerprint comes from the relay itself.
 SUB_CONNECT=(--connect "$URL")
-if [[ -n "$SHAPED" ]]; then
+if [[ -n "$RATE" ]]; then
     harness_port shaper
     SHAPER_PORT="$HARNESS_PORT"
     SEED="${TSC_SEED:-1}"
-    PATH_NAME="ts${LOSS:+-loss-$LOSS}${RATE:+-rate-$RATE}"
-    PATH_DESC="${LOSS:+${LOSS}% loss, }${RATE:+${RATE} b/s behind a ${QUEUE} queue, }25 ms each way"
+    PATH_NAME="ts-rate-$RATE"
+    PATH_DESC="${RATE} b/s behind a ${QUEUE} queue, 25 ms each way"
     {
         printf 'name = "%s"\nseed = %s\n\n[up]\ndelay = "25ms"\n\n[down]\ndelay = "25ms"\n' "$PATH_NAME" "$SEED"
-        if [[ -n "$LOSS" ]]; then
-            awk -v p="$LOSS" 'BEGIN { printf "loss = %s\n", p / 100 }'
-        fi
         # One datagram of burst, so the bucket paces a flight instead of letting it through whole.
-        if [[ -n "$RATE" ]]; then
-            printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
-        fi
+        printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
     } >"$HARNESS_RUN/shaper.toml"
     echo "### starting moq-shaper on 127.0.0.1:${SHAPER_PORT}: ${PATH_DESC} to the subscriber, seed $SEED"
     harness_spawn shaper "$HARNESS_RUN/shaper.log" "$SHAPER" --listen "127.0.0.1:$SHAPER_PORT" \
@@ -933,19 +915,18 @@ fi
 # profile never acted, which would turn the impaired run into an unimpaired pass.
 # shellcheck disable=SC2329  # invoked once the subscriber is done, below
 stop_shaper() {
-    [[ -n "$SHAPED" ]] || return 0
+    [[ -n "$RATE" ]] || return 0
     kill -TERM -- -"$SHAPER_PID" 2>/dev/null || true
     ts_wait "$SHAPER_PID" shaper || {
         sed 's/^/  shaper: /' "$HARNESS_RUN/shaper.log" >&2 || true
         return 1
     }
-    # The shaper accepts a silent profile while silence is still likely, and never requires a
-    # rate limit to act; a lossy run needs loss, and a congested one a rate limit that held
+    # The shaper never requires a rate limit to act, so a congested run needs one that held
     # datagrams back. A loss-based sender (MOQ_QUIC_CONGESTION_CONTROL=cubic) grows until it
     # loses, and the queue's tail drop is the only loss here, so its run must overflow too.
     local counter overflow=""
-    [[ -n "$RATE" && "${MOQ_QUIC_CONGESTION_CONTROL:-}" == cubic ]] && overflow=overflowed
-    for counter in ${LOSS:+lost} ${RATE:+throttled} $overflow; do
+    [[ "${MOQ_QUIC_CONGESTION_CONTROL:-}" == cubic ]] && overflow=overflowed
+    for counter in throttled $overflow; do
         if ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["down"][sys.argv[2]] == 0)' \
             "$HARNESS_RUN/shaper.json" "$counter"; then
             echo "error: moq-shaper ${counter} none of the relay's datagrams on a path of ${PATH_DESC}" >&2
@@ -1075,7 +1056,7 @@ echo "### captured $(wc -c <"$SUB_TS" | tr -d ' ') bytes -> analyzing"
 # ── passthrough: the source is the oracle ───────────────────────────────────
 # Every captured packet must be the source's at its exact position from the first one on, and
 # compliance.py must grade the capture as it grades that interval of the source, whatever the
-# source's own verdict. QUIC retransmits what --loss drops, so a gap fails here as it does under
+# source's own verdict. A gap fails here as it does under
 # holes.py; passthrough.py says whether packets went missing or were rewritten. A path narrower
 # than the multiplex (--rate) has to shed, so there gaps are reported rather than failed, but
 # the capture must still end on the source's last packet.

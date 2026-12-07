@@ -85,6 +85,10 @@ std::vector<uint64_t> g_video_timestamps;
 // PCM buffers the audio decode path handed to OBS.
 std::atomic<int> g_output_audio{0};
 std::atomic<uint64_t> g_last_audio_timestamp{0};
+// Where the audio handed to OBS so far ends, and whether a buffer ever started more than a
+// sample before it, overlapping audio OBS already holds.
+std::atomic<uint64_t> g_audio_end{0};
+std::atomic<bool> g_audio_rewound{false};
 
 // The last buffer OBS was handed, copied out: its shape, the first sample of each
 // plane, and the loudest sample in it.
@@ -263,6 +267,10 @@ void obs_source_output_audio(obs_source_t *, const struct obs_source_audio *audi
 		g_last_audio = out;
 	}
 	g_last_audio_timestamp = audio->timestamp;
+	const uint64_t sample = 1'000'000'000 / audio->samples_per_sec;
+	if (audio->timestamp + sample < g_audio_end)
+		g_audio_rewound = true;
+	g_audio_end = audio->timestamp + uint64_t(audio->frames) * 1'000'000'000 / audio->samples_per_sec;
 	g_output_audio++;
 }
 
@@ -519,6 +527,8 @@ void reset(std::string url, std::string broadcast = "obs/test")
 		g_video_timestamps.clear();
 	}
 	g_last_audio_timestamp = 0;
+	g_audio_end = 0;
+	g_audio_rewound = false;
 	{
 		std::lock_guard<std::mutex> lock(g_audio_mutex);
 		g_last_audio = AudioOut{};
@@ -858,6 +868,11 @@ int main()
 			auto inject = [&](moq::MediaRead read) {
 				moq_source_on_frame(ctx, conn, held, std::optional<moq::MediaRead>{std::move(read)});
 			};
+			// A read kind this build cannot name is read past, keeping the decoder's references.
+			inject(moq::MediaRead{moq::MediaRead::kUnknown{}});
+			CHECK(held->video_decoder->got_keyframe);
+			CHECK(state->held.size() == pending);
+			CHECK(g_output_frames == frames);
 			if (gap) {
 				inject(moq::MediaRead{
 					moq::MediaRead::kGap{Micros(123456), std::chrono::microseconds(78901)}});
@@ -1099,6 +1114,290 @@ int main()
 				       : "pcm with no obs layout refused");
 	}
 
+	// A replacement audio rendition's live join reaches back over audio the one it replaces
+	// already handed OBS, so it resumes where that ended instead of rewinding, whether its live
+	// edge leads the old one's or trails it.
+	for (int64_t lead_us : {20'000, -100'000}) {
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// The replacement holds the old rendition's timeline from half a second back, one
+		// timed group a frame, and keeps pace with it.
+		uint64_t timestamp_us = g_audio_end / 1000 - 500'000;
+		auto write = [&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+		};
+		while (int64_t(timestamp_us) < int64_t(g_audio_end / 1000) + lead_us)
+			write();
+		auto *ctx = static_cast<moq_source *>(source);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+			CHECK(ctx->connection->pending_audio != nullptr);
+		}
+		CHECK(publisher.WriteUntil([&] {
+			write();
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		destroySource(source);
+		// Read once the worker is done, since the sink sets it after publishing the buffer.
+		CHECK(!g_audio_rewound);
+		report(lead_us > 0 ? "replacement audio resumes where the old ended"
+				   : "trailing replacement audio takes over where the old ended");
+	}
+
+	// A replacement that decoded only audio the old rendition already output, then failed,
+	// leaves the old one playing.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// A live edge for the join to wait on, wholly behind what OBS already holds.
+		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
+		     timestamp_us += 20'000)
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+		auto *ctx = static_cast<moq_source *>(source);
+		std::shared_ptr<Track> old;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			old = ctx->connection->audio;
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		// The replacement decodes the trailing frames, all of them audio OBS already holds.
+		std::shared_ptr<Track> pending;
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			pending = ctx->connection->pending_audio;
+			return pending && pending->decoding;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			CHECK(conn->audio == old);
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, pending, misaligned, audio));
+			CHECK(conn->audio == old);
+			CHECK(!conn->pending_audio);
+		}
+		const int output = g_output_audio;
+		CHECK(publisher.WriteUntil([&] { return g_output_audio >= output + 3; }));
+		destroySource(source);
+	}
+	report("failed replacement audio leaves the old playing");
+
+	// A replacement that decoded only audio the old rendition already output, then stalled while
+	// still subscribed, leaves the old one playing once the old reads on past both playout delays
+	// and the replacement's warmup without it decoding again.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		// No catalog update, such as the new track's or a bitrate re-rank, drops the replacement.
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
+		     timestamp_us += 20'000)
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+		std::shared_ptr<Track> old;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			old = ctx->connection->audio;
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto pending = ctx->connection->pending_audio;
+			return pending && pending->decoding;
+		}));
+		// The replacement gets nothing more while the old rendition runs on. The old one holds
+		// its output meanwhile, so the end of what OBS holds jumps by the wait once it hands back:
+		// the two playout delays a cold estimate starts at, far under the 20 s any join reaches.
+		const int output = g_output_audio;
+		const uint64_t held = g_audio_end;
+		CHECK(publisher.WriteUntil([&] { return g_output_audio >= output + 3; }));
+		CHECK(g_audio_end - held < 2'000'000'000);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->audio == old);
+			CHECK(!ctx->connection->pending_audio);
+		}
+		destroySource(source);
+	}
+	report("stalled replacement audio leaves the old playing");
+
+	// A replacement whose old rendition failed before the replacement decoded still resumes
+	// where the old one's output ended.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		uint64_t timestamp_us = 0;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			timestamp_us = conn->audio_end->at / 1000 - 300'000;
+			moq_source_subscribe_audio(ctx, conn, snapshot);
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, misaligned, audio));
+			CHECK(!conn->audio);
+		}
+		CHECK(WaitFor([&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		destroySource(source);
+		CHECK(!g_audio_rewound);
+	}
+	report("replacement audio resumes where a failed old one ended");
+
+	// A rendition served by a sibling broadcast plays whole after the sibling's publisher restarts
+	// while the catalog stays online: OBS cannot see that publisher, so the restarted one's fresh
+	// audio, stamped behind what OBS already holds, is never trimmed as a replay.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", false);
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
+		auto snapshot = CatalogSnapshot(publisher);
+		auto rendition = snapshot.audio.begin()->second;
+		rendition.codec = "pcm";
+		rendition.track = "pcm";
+		rendition.broadcast = "./sibling";
+		rendition.description.reset();
+		rendition.bitrate.reset();
+		rendition.sample_rate = 48000;
+		rendition.channel_count = 6;
+		snapshot.audio.clear();
+		snapshot.audio.emplace("pcm", rendition);
+		moq::TrackInfo timed{};
+		timed.timescale = 1'000'000;
+		auto sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
+		auto pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "pcm track");
+		uint64_t timestamp_us = g_audio_end / 1000;
+		auto write = [&] {
+			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
+			       "write pcm");
+			timestamp_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		};
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		CHECK(WaitFor([&] {
+			write();
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
+		const int output = g_output_audio;
+		CHECK(WaitFor([&] {
+			write();
+			return g_output_audio >= output + 3;
+		}));
+		// The sibling's publisher restarts on its own timeline, half a second behind what OBS holds.
+		g_audio_rewound = false;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			obs_source_audio audio = {};
+			moq::expected<std::optional<moq::AudioRead>> misaligned(
+				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
+			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, misaligned, audio));
+			CHECK(!conn->audio);
+		}
+		pcm.reset();
+		sibling.reset();
+		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
+		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
+		timestamp_us = g_audio_end / 1000 - 500'000;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
+		}
+		// Its audio plays from its first frame, behind the end of what OBS held.
+		CHECK(WaitFor([&] {
+			write();
+			return g_audio_rewound.load();
+		}));
+		destroySource(source);
+	}
+	report("restarted sibling rendition plays its audio whole");
+
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{
 		TestRelay relay;
@@ -1234,8 +1533,9 @@ int main()
 	report("renditions rank like hang");
 
 	// A disabled rendition is never chosen while an enabled one is available, and an
-	// undecodable top rendition (a codec nothing decodes, a layout moq-audio does not decode
-	// it in, or a channel count OBS has no layout for) falls through to the next playable one.
+	// undecodable top rendition (a codec nothing decodes, a profile or layout this platform's
+	// moq-audio does not decode, or a channel count OBS has no layout for) falls through to
+	// the next playable one.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1271,38 +1571,44 @@ int main()
 		disabled_audio.enabled = false;
 		disabled_audio.bitrate = 10000000;
 		catalog.audio.emplace("a", disabled_audio);
+		// FLAC: off Apple platforms nothing decodes it, and AudioToolbox refuses it without the
+		// STREAMINFO description this rendition lacks.
 		auto flac_audio = audio;
 		flac_audio.codec = "flac";
 		flac_audio.bitrate = 6000000;
 		catalog.audio.emplace("flac", flac_audio);
-		// HE-AAC: moq-ffi takes any AAC, but moq-audio decodes only AAC-LC.
+#if !defined(__APPLE__)
+		// HE-AAC by name with no AudioSpecificConfig: AudioToolbox synthesizes one on Apple
+		// platforms, and elsewhere no decoder opens it.
 		auto he_aac_audio = audio;
 		he_aac_audio.codec = "mp4a.40.5";
 		he_aac_audio.description.reset();
 		he_aac_audio.bitrate = 5500000;
 		catalog.audio.emplace("he-aac", he_aac_audio);
+#endif
 		// A recognized codec with a malformed description is also a setup refusal.
 		auto malformed_audio = audio;
 		malformed_audio.description = std::vector<uint8_t>{};
 		malformed_audio.bitrate = 5600000;
 		catalog.audio.emplace("malformed", malformed_audio);
-		// AAC-LC by name, but its description declares SBR, which moq-audio refuses.
-		auto sbr_audio = audio;
-		sbr_audio.codec = "mp4a.40.2";
-		sbr_audio.description = std::vector<uint8_t>{0x12, 0x10, 0x56, 0xe5, 0x98};
-		sbr_audio.bitrate = 5400000;
-		catalog.audio.emplace("sbr", sbr_audio);
+		// AAC-LC by name, but its description declares AAC Main, which moq-audio refuses.
+		auto main_aac_audio = audio;
+		main_aac_audio.codec = "mp4a.40.2";
+		main_aac_audio.description = std::vector<uint8_t>{0x09, 0x90};
+		main_aac_audio.bitrate = 5400000;
+		catalog.audio.emplace("main-aac", main_aac_audio);
 		// Two bytes can still be malformed: this ASC promises a missing explicit sample rate.
 		auto truncated_aac_audio = audio;
 		truncated_aac_audio.codec = "mp4a.40.2";
 		truncated_aac_audio.description = std::vector<uint8_t>{0x17, 0x90};
 		truncated_aac_audio.bitrate = 5450000;
 		catalog.audio.emplace("truncated-aac", truncated_aac_audio);
-		// 5.1 AAC-LC: OBS has the layout, but moq-audio decodes AAC only in mono or stereo.
+		// Seven-channel AAC-LC: OBS places it on 7.1, but with no description and no
+		// channelConfiguration for seven channels, no decoder opens it.
 		auto surround_aac_audio = audio;
 		surround_aac_audio.codec = "mp4a.40.2";
 		surround_aac_audio.description.reset();
-		surround_aac_audio.channel_count = 6;
+		surround_aac_audio.channel_count = 7;
 		surround_aac_audio.bitrate = 5200000;
 		catalog.audio.emplace("surround-aac", surround_aac_audio);
 		auto unplaceable_audio = audio;
@@ -1439,8 +1745,8 @@ int main()
 		report(failure == 2 ? "failed video candidate preserves playback" : "video waits for decoded output");
 	}
 
-	// An audio replacement whose packets moq-audio refuses is dropped, and the current
-	// audio keeps playing.
+	// An audio replacement whose packets moq-audio refuses never takes over, and one that
+	// fails is dropped; the current audio keeps playing through both.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1466,26 +1772,44 @@ int main()
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			const auto &pending = ctx->connection->pending_audio;
-			if (!pending || !pending->audio_consumer)
+			if (!pending)
 				return false;
 			candidate = pending;
 			std::lock_guard<std::mutex> failure_lock(g_candidate_mutex);
 			g_candidate = {candidate, false};
 			return true;
 		}));
-		// Each cut opens a group, so each retry starts later than the last.
+		// moq-audio drops each refused packet and reads on, so the candidate neither fails
+		// nor decodes. Each cut opens a group, so each packet starts later than the last.
 		uint64_t bad_us = 1'000'000'000;
+		const int before = g_output_audio;
 		CHECK(publisher.WriteUntil([&] {
 			TestOk(replacement->write_frame(moq::Frame{BAD_OPUS, Micros(bad_us)}), "replacement frame");
 			TestOk(replacement->cut(), "replacement audio cut");
 			bad_us += 20'000;
-			std::lock_guard<std::mutex> lock(g_candidate_mutex);
-			return g_candidate.failed && candidate.expired();
+			return g_output_audio >= before + 3;
 		}));
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(!g_candidate.failed);
+		}
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto playing = active.lock();
 			CHECK(playing && ctx->connection->audio == playing);
+			auto pending = candidate.lock();
+			CHECK(pending && ctx->connection->pending_audio == pending && !pending->decoding);
+			// A candidate failure, which no publisher input reaches once refused packets are dropped.
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"candidate failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, pending, failed, out));
+			CHECK(!ctx->connection->pending_audio);
+			CHECK(ctx->connection->audio == playing);
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(g_candidate.failed);
 		}
 		const int audio = g_output_audio;
 		CHECK(publisher.WriteUntil([&] { return g_output_audio >= audio + 3; }));
@@ -1494,8 +1818,9 @@ int main()
 	}
 	report("failed audio candidate preserves playback");
 
-	// A packet moq-audio refuses on the active audio track stops only that track; the
-	// pending replacement still takes over without another catalog update.
+	// A packet moq-audio refuses on the active audio track is dropped, and the track plays
+	// on. A failure of the active track stops only that track; the pending replacement still
+	// takes over without another catalog update.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1516,18 +1841,38 @@ int main()
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			pending = ctx->connection->pending_audio;
-			return pending && pending->audio_consumer;
+			return pending != nullptr;
 		}));
+		std::shared_ptr<Track> active;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			active = ctx->connection->audio;
+		}
+		CHECK(active != nullptr);
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
+		// The track plays on past the dropped packet, from frames after it.
+		const int before = g_output_audio;
+		uint64_t active_us = 900'020'000;
 		CHECK(WaitFor([&] {
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			return !ctx->connection->audio;
+			TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(active_us)}),
+			       "active frame");
+			TestOk(publisher.audio->cut(), "active audio cut");
+			active_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return g_output_audio >= before + 3;
 		}));
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->audio == active);
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"track failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, active, failed, out));
+			CHECK(!ctx->connection->audio);
 			CHECK(ctx->connection->pending_audio == pending);
 		}
+		active.reset();
 		pending.reset();
 		uint64_t timestamp_us = 1'000'000'000;
 		CHECK(WaitFor([&] {
@@ -1651,10 +1996,12 @@ int main()
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, true);
-		void *source = createSource();
+		// Before createSource, since the catalog may blank before it returns.
 		const int blanks = g_blank_calls;
+		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
-		CHECK(g_blank_calls > blanks);
+		// One blank for dialing, at least one for the missing video.
+		CHECK(g_blank_calls >= blanks + 2);
 		CHECK(g_output_frames == 0);
 		destroySource(source);
 	}
@@ -1817,9 +2164,17 @@ int main()
 	// A connect that fails blanks the source and leaves nothing pending.
 	{
 		reset(BAD_URL);
-		void *source = createSource();
 		const int blanks = g_blank_calls;
-		CHECK(WaitFor([&] { return g_blank_calls > blanks; }));
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		// The failure may land before createSource returns, so wait on its effect: it
+		// drops the connection and blanks under the same lock.
+		CHECK(WaitFor([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return !ctx->connection;
+		}));
+		// One blank for dialing, one for the failure.
+		CHECK(g_blank_calls == blanks + 2);
 		destroySource(source);
 	}
 	report("connect failure");

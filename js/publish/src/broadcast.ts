@@ -15,9 +15,6 @@ import { makeRendition } from "./rendition-internal.ts";
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
 const VIDEO_REFRESH = { ratio: 2 };
 
-// The stats track, named in the catalog's `stats` section while stats are on. Matches moq-cli's.
-const STATS_TRACK = "stats.json";
-
 /**
  * Signals the broadcast reads. Whoever owns the backing Signal (the element, or another component
  * whose output is wired in, e.g. a Video.Capture's `display`) does the writing.
@@ -406,7 +403,7 @@ export class Broadcast {
 		const writer = report();
 
 		this.catalog.mutate((catalog) => {
-			catalog.stats = { track: STATS_TRACK };
+			catalog.stats = { track: Stats.TRACK };
 		});
 		effect.cleanup(() =>
 			this.catalog.mutate((catalog) => {
@@ -433,7 +430,10 @@ export class Broadcast {
 			const stats = rendition.stats.peek();
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
-		return { transport: Report.transport(this.#started, this.in.probe.peek(), this.in.sample.peek()), renditions };
+		return {
+			transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	// The names outside a publication's own that a replacement must avoid: every registered ID, and
@@ -500,7 +500,7 @@ export class Broadcast {
 		// Created on first use and kept with the broadcast, like a rendition's track.
 		let stats: Report.Writer<Stats.Snapshot, Stats.SnapshotInput> | undefined;
 		const report = () => {
-			stats ??= new Report.Writer(broadcast, STATS_TRACK, Stats.SnapshotSchema);
+			stats ??= new Report.Writer(broadcast, Stats.TRACK, Stats.SnapshotSchema);
 			return stats;
 		};
 		effect.cleanup(() => stats?.finish());
@@ -560,8 +560,8 @@ export class Broadcast {
 				// A replacement registration is a new producer, so the last one's failure no longer holds.
 				if (entry.owner && entry.owner !== rendition) entry.slot.error.set(undefined);
 				const cause = inner.get(entry.slot.error);
-				// Including an idle track, which no producer holds to abort.
-				if (entry.track && cause) entry.track.abort(cause);
+				// Including an idle track, which no producer holds to close.
+				if (entry.track && cause) entry.track.close();
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
 					// cleanly on its last identity, so its subscribers follow the catalog.
@@ -592,7 +592,7 @@ export class Broadcast {
 				inner.run((gate) => {
 					const closed = gate.get(served.closed);
 					if (closed !== undefined) {
-						// A producer aborting its track directly fails the rendition the same way.
+						// A producer closing its track unfinished fails the rendition the same way.
 						if (closed && !entry.slot.error.peek()) entry.slot.error.set(closed);
 						handle.track.set(undefined);
 						return;

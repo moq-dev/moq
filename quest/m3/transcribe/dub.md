@@ -81,7 +81,7 @@ Guidance:
   two clips on one track.
 - **Catalog & on-demand lifecycle:** advertise each dubbed rendition in the
   derivative catalog's `audio` section with its BCP-47 `lang`
-  ([audio-lang](/quest/m3/audio-lang.md)) and a clear label distinguishing
+  and a clear label distinguishing
   dubbed audio from the source's original audio. Start the TTS session (and
   the upstream translation it reads) only while the dubbed rendition has a
   subscriber, stop once the last subscriber leaves, and count active TTS
@@ -97,10 +97,9 @@ Guidance:
   so any later time-stretching decision is grounded in data.
 
 Public API: additive dubbing config on `moq_transcribe::Config` and dubbed
-audio renditions in the derivative catalog. Wire: none beyond
-[audio-lang](/quest/m3/audio-lang.md).
+audio renditions in the derivative catalog. Wire: existing audio rendition
+`lang`.
 
 ## Required
 
 - [Translate a transcript into chosen languages](/quest/m3/transcribe/translate.md) - the append-only translated clause deltas this voices
-- [Audio renditions carry a language](/quest/m3/audio-lang.md) - BCP-47 `lang` on dubbed `AudioConfig` renditions so players select languages

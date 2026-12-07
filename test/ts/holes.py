@@ -13,7 +13,9 @@ presentation, not a frame apart, which leaves a decode step at every group with 
 lost prefix or tail leaves no step behind, so each source stream must also be in the capture, on
 its PID, ending where the source's does: the export keeps the source's timestamps. It may start
 later, by up to JOIN: the subscriber joins at the relay's latest group once the catalog is out,
-which skips the first second or two of a generated clip on a clean path. The compliance checks
+which skips the first second or two of a generated clip on a clean path. The export starts every
+stream on the first video keyframe it keeps, dropping what comes before, so audio may also start
+on its first frame from where the capture's video starts. The compliance checks
 grade only the access units that arrived, so a capture missing most of its video still passes
 them.
 
@@ -106,13 +108,39 @@ def shed(pts: list[int], sync: list[bool], kept: list[int]) -> Shed:
 Span = tuple[Fraction, Fraction, Fraction]
 
 
-def cuts(source: Span, capture: Span, frame: Fraction, join: Fraction = JOIN) -> list[str]:
-    """How a capture's (first PTS, last PTS, last DTS), in seconds, falls short of its source's."""
+def latest_starts(source: dict[str, "Stream"], captured: dict[str, Fraction], join: Fraction) -> dict[str, Fraction]:
+    """The latest each stream's capture may start, in seconds, by PID: `join` past its source's
+    start, or for audio, its first frame from where the capture's video starts, if later. The
+    export starts every stream on the first video keyframe it keeps, so audio joins with the video;
+    the video counts no later than its own join. `captured` maps PIDs to the capture's first PTS."""
+    videos = [
+        min(captured[pid], src.span[0] + join)
+        for pid, src in source.items()
+        if src.info.get("codec_type") == "video" and pid in captured
+    ]
+    latest = {}
+    for pid, src in source.items():
+        latest[pid] = src.span[0] + join
+        if videos and src.info.get("codec_type") == "audio":
+            base = Fraction(src.info["time_base"])
+            joined = min((t * base for t in src.pts if t * base >= min(videos)), default=latest[pid])
+            latest[pid] = max(latest[pid], joined)
+    return latest
+
+
+def late(source: Span, capture: Span, latest: Fraction) -> list[str]:
+    """Whether a capture starts past `latest`, the join its source allows."""
+    if capture[0] <= latest:
+        return []
+    return [f"starts {float(capture[0] - source[0]):.3f}s after its source, past its join at {float(latest):.3f}s"]
+
+
+def cuts(source: Span, capture: Span, frame: Fraction, latest: Fraction | None = None) -> list[str]:
+    """How a capture's (first PTS, last PTS, last DTS), in seconds, falls short of its source's,
+    starting by `latest` (by default JOIN after the source)."""
     # Both ends: losing trailing B pictures leaves the last PTS, and losing the last P picture the last DTS.
-    late, short = capture[0] - source[0], max(source[1] - capture[1], source[2] - capture[2])
-    found = []
-    if late > join:
-        found.append(f"starts {float(late):.3f}s after its source, past the {float(join)}s join")
+    short = max(source[1] - capture[1], source[2] - capture[2])
+    found = late(source, capture, source[0] + JOIN if latest is None else latest)
     if 2 * short > frame:
         found.append(f"ends {float(short):.3f}s before its source")
     return found
@@ -298,6 +326,7 @@ def main() -> None:
     early = starts(source, capture, args.join) if args.program is not None else {}
     if not source:
         sys.exit(f"error: {args.source} has no audio or video stream")
+    latest = latest_starts(source, {pid: got.span[0] for pid, got in capture.items()}, join)
 
     print("### media holes (capture timestamps against the source" + (", whole groups shed" if args.shed else "") + ")")
     for pid, src in sorted(source.items()):
@@ -331,14 +360,12 @@ def main() -> None:
                 )
             if graded.tail:
                 reasons.append(f"lost {graded.tail} frames of the source's last group")
-            late = got.span[0] - src.span[0]
-            if late > join:
-                reasons.append(f"starts {float(late):.3f}s after its source, past the {float(join)}s join")
+            reasons += late(src.span, got.span, latest[pid])
             summary = f"{graded.missing} frames ({float(graded.missing * frame * base):.1f} s) shed"
         else:
             found = holes(sorted(got.pts), frame)
             reasons = [f"at {float(at * base):.3f}s: {float(gap * base) * 1000:.0f} ms step" for at, gap in found[:5]]
-            reasons += cuts(src.span, got.span, frame * base, join)
+            reasons += cuts(src.span, got.span, frame * base, latest[pid])
             missing = sum(gap - frame for _, gap in found) * base
             summary = f"{len(found)} holes, {float(missing) * 1000:.0f} ms missing"
         reasons += early.get(pid, [])
