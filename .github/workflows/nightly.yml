@@ -187,6 +187,12 @@ jobs:
             artifact-path: target/bench/nightly/rust-extra
             benchmark: true
             paired: true
+          - name: Rust standalone benchmarks
+            recipe: gh nightly rust-standalone
+            artifact: bench-rust-standalone
+            artifact-path: target/bench/nightly/rust-standalone
+            benchmark: true
+            paired: true
           - name: io_uring benchmarks
             recipe: gh nightly rust-uring
             artifact: bench-rust-uring

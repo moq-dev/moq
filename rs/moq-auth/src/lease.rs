@@ -28,6 +28,8 @@ pub enum Reason {
 	Expired,
 	/// The auth server refused the session on a re-check.
 	Refused,
+	/// A re-check found the credential valid but no longer reaching the session's path.
+	Forbidden,
 	/// The auth server answered a grant the relay cannot honor.
 	Invalid,
 	/// The grant no longer covers the session's original scope.
@@ -45,6 +47,7 @@ impl Reason {
 			Self::Dropped => "dropped",
 			Self::Expired => "expired",
 			Self::Refused => "refused",
+			Self::Forbidden => "forbidden",
 			Self::Invalid => "invalid",
 			Self::Narrowed => "narrowed",
 			Self::Shutdown => "shutdown",
@@ -65,6 +68,7 @@ impl From<&str> for Reason {
 			"dropped" => Self::Dropped,
 			"expired" => Self::Expired,
 			"refused" => Self::Refused,
+			"forbidden" => Self::Forbidden,
 			"invalid" => Self::Invalid,
 			"narrowed" => Self::Narrowed,
 			"shutdown" => Self::Shutdown,
@@ -689,6 +693,7 @@ mod tests {
 			(Reason::Dropped, "\"dropped\""),
 			(Reason::Expired, "\"expired\""),
 			(Reason::Refused, "\"refused\""),
+			(Reason::Forbidden, "\"forbidden\""),
 			(Reason::Invalid, "\"invalid\""),
 			(Reason::Narrowed, "\"narrowed\""),
 			(Reason::Shutdown, "\"shutdown\""),
