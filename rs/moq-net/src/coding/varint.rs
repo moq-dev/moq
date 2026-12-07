@@ -323,8 +323,8 @@ mod proofs {
 	}
 
 	/// Every byte string up to the longest encoding either needs more input, and says so
-	/// only when the length its first byte names is past the end, or decodes that prefix to a
-	/// value that re-encodes no longer than it was read. Non-minimal encodings are legal, so
+	/// only when the length its first byte names is past the end, or decodes that prefix to its
+	/// big-endian payload, a value that re-encodes no longer than it was read. Non-minimal encodings are legal, so
 	/// the re-encoding is not always the same bytes.
 	#[kani::proof]
 	#[kani::unwind(10)]
@@ -343,6 +343,15 @@ mod proofs {
 			Ok((value, rest)) => {
 				let named = named.unwrap();
 				assert_eq!(rest.len(), len - named);
+				// The value is the big-endian payload of the consumed bytes past the length tag, which
+				// the encoder cannot check for the 7-byte form it never writes.
+				let first = buf[0];
+				let head = match form {
+					Form::Quic => first & 0x3f,
+					Form::LeadingOnes => first & (0xffu16 >> named) as u8,
+				};
+				let payload = buf[1..named].iter().fold(head as u64, |acc, &byte| (acc << 8) | byte as u64);
+				assert_eq!(value, payload);
 				// The encoder skips the 7-byte form, so only that one re-encodes longer.
 				let wire = size(value, form).unwrap();
 				assert!(wire <= named || (named, wire) == (7, 8));
