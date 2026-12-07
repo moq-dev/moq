@@ -3675,6 +3675,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "smallvec",
+ "tempfile",
  "test-env",
  "tokio",
  "workspace-hack",
@@ -4301,6 +4302,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-test",
+ "windows",
+ "windows-core",
  "workspace-hack",
 ]
 

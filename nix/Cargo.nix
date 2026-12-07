@@ -15982,6 +15982,11 @@ rec {
             features = [ "derive" ];
           }
           {
+            name = "serde_json";
+            packageId = "serde_json";
+            optional = true;
+          }
+          {
             name = "serde_with";
             packageId = "serde_with";
             optional = true;
@@ -15990,6 +15995,11 @@ rec {
             name = "smallvec";
             packageId = "smallvec";
             features = [ "union" ];
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+            optional = true;
           }
           {
             name = "tokio";
@@ -16020,10 +16030,6 @@ rec {
               "sim"
               "serde"
             ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
           }
           {
             name = "test-env";
@@ -16057,6 +16063,9 @@ rec {
           "sim" = [
             "async"
             "dep:futures"
+            "dep:serde"
+            "dep:serde_json"
+            "dep:tempfile"
           ];
         };
         resolvedDefaultFeatures = [
@@ -18373,6 +18382,30 @@ rec {
             name = "tracing";
             packageId = "tracing";
           }
+          {
+            name = "windows";
+            packageId = "windows";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [
+              "Win32_Foundation"
+              "Win32_Media_Audio"
+              "Win32_Security"
+              "Win32_Storage_Packaging_Appx"
+              "Win32_System_Com"
+              "Win32_System_Com_StructuredStorage"
+              "Win32_System_Diagnostics_ToolHelp"
+              "Win32_System_Performance"
+              "Win32_System_Threading"
+              "Win32_System_Variant"
+            ];
+          }
+          {
+            name = "windows-core";
+            packageId = "windows-core";
+            optional = true;
+            target = { target, features }: ("windows" == target."os" or null);
+          }
         ];
         devDependencies = [
           {
@@ -18434,6 +18467,8 @@ rec {
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
+            "dep:windows"
+            "dep:windows-core"
           ];
           "pipewire" = [ "cpal?/pipewire" ];
           "playback" = [
@@ -19448,7 +19483,10 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "runtime" ];
+            features = [
+              "manual"
+              "runtime"
+            ];
           }
           {
             name = "moq-e2ee";
@@ -20575,6 +20613,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "manual"
               "model"
               "runtime"
               "sim"
@@ -56825,6 +56864,9 @@ rec {
           "Win32_Media_Multimedia"
           "Win32_Security"
           "Win32_Security_Authorization"
+          "Win32_Storage"
+          "Win32_Storage_Packaging"
+          "Win32_Storage_Packaging_Appx"
           "Win32_System"
           "Win32_System_Com"
           "Win32_System_Com_StructuredStorage"
@@ -60181,6 +60223,7 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
+              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"
@@ -61699,6 +61742,7 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
+              "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
               "Win32_System_Diagnostics_ToolHelp"

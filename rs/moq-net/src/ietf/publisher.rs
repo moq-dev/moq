@@ -177,9 +177,16 @@ struct PreparedFetch {
 	/// The track's info, which FETCH_OK describes and whose units stamp the objects.
 	info: track::Info,
 	group: group::Consumer,
-	/// One past the finished group's last object, or `None` while the group is live and the
-	/// range ends at or below its edge.
-	end: Option<u64>,
+	settled: FetchSettle,
+}
+
+enum FetchSettle {
+	/// One past the finished group's last object.
+	Finished(u64),
+	/// The requested exclusive end, already within the live group's held objects.
+	Bounded(u64),
+	/// One past the Largest Object this answer snapshots from the live group.
+	Capped(u64),
 }
 
 /// Resolves a one-group FETCH and learns where its group ends before FETCH_OK promises it,
@@ -251,16 +258,16 @@ impl PrepareFetch {
 		// Parked past every frame, so the group's paced ingest runs on while this waits for
 		// its end rather than stalling on a reader that takes nothing.
 		let mut past: group::Consumer = found.1.clone().with_range(u64::MAX..);
-		let end = wait!(Settle => {
+		let settled = wait!(Settle => {
 			let _ = past.poll_next_frame(waiter);
-			poll_settle(waiter, track, range, &found.1, self.joined)
+			poll_settle(waiter, track, range, &found.1, self.joined, self.largest_filter.is_some())
 		})?;
 		let (info, group) = found;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
 			info,
 			group,
-			end,
+			settled,
 		}))
 	}
 
@@ -268,6 +275,7 @@ impl PrepareFetch {
 	fn judge(&mut self, track: &track::Consumer) -> Result<FetchRange, (Error, String)> {
 		let range = &mut self.range;
 		let largest = fetch_largest(track, self.joined);
+		let reported = self.largest_filter.and_then(|_| track.reported_frame());
 		if let Some(filter) = self.largest_filter {
 			let Some(largest) = largest else {
 				return Err((
@@ -275,6 +283,17 @@ impl PrepareFetch {
 					"FETCH relative to Largest Object needs a known publisher edge".into(),
 				));
 			};
+			// A newer reported group can change Largest Object unless every group from it down
+			// to the held one is proven to hold no objects.
+			if reported.is_some_and(|reported| {
+				reported.group > largest.group
+					&& (reported.frame != 0 || !proven_empty(track, largest.group, reported.group))
+			}) {
+				return Err((
+					Error::Stream(StreamError::NotSupported),
+					"FETCH relative to Largest Object needs the upstream group".into(),
+				));
+			}
 			range.start = match filter {
 				Filter::Unfiltered => Location { group: 0, object: 0 },
 				Filter::NextObject => Location {
@@ -314,14 +333,20 @@ impl PrepareFetch {
 				// A copy that can't prove its last moq-timestamp ID holds only a lower bound on it,
 				// so a start past that bound in its group may name a published object it can't
 				// serve by ID, or bound by an end it can trust.
-				let estimated = range.start.group == largest.group
+				let uncertain = range.start.group == largest.group
 					&& track
 						.peek_group(largest.group)
-						.is_some_and(|group| !group_last_id_exact(&group));
-				if estimated {
+						.and_then(|group| group.last_object_edge())
+						.is_some_and(|edge| {
+							edge.estimated
+								|| reported.is_some_and(|reported| {
+									reported.group == largest.group && edge.next_frame <= reported.frame
+								})
+						});
+				if uncertain {
 					return Err((
 						Error::Stream(StreamError::NotSupported),
-						"start past an estimated Largest Object".into(),
+						"start past a Largest Object this copy cannot prove".into(),
 					));
 				}
 				let held = range
@@ -353,6 +378,25 @@ fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
 	}
 }
 
+/// Whether every group in `after + 1..=upto` is proven to hold no objects: a whole group this
+/// copy holds that finished empty, or a key the publisher declared it never produced. A key
+/// this copy knows nothing about, such as one still in flight upstream, is not proof.
+/// Declared skip runs are jumped whole, so a peer-chosen gap costs one step per run or group.
+fn proven_empty(track: &track::Consumer, after: u64, upto: u64) -> bool {
+	let mut key = upto;
+	while key > after {
+		let skipped = key.checked_add(1).map_or(0, |next| track.skipped_below(next));
+		if skipped > 0 {
+			key = key.saturating_sub(skipped);
+		} else if track.peek_group(key).is_some_and(|group| group.is_finished_empty()) {
+			key -= 1;
+		} else {
+			return false;
+		}
+	}
+	true
+}
+
 /// A refusal's error with its reason phrase.
 fn with_reason(err: Error) -> (Error, String) {
 	let reason = err.to_string();
@@ -375,18 +419,17 @@ impl Ahead {
 	}
 }
 
-/// Learn where a FETCH's group ends before FETCH_OK promises it: one past its last object
-/// once it finished, or `None` once a range bounded inside it ends at or below its live
-/// edge. A range reaching past the edge of the track's newest group, which is live, is
-/// refused; an older group still arriving, such as a relay's fill, is waited on to finish.
-/// Each change to the group wakes it, so a bounded range is answered once the edge passes it.
+/// Settle the bounds FETCH_OK can promise without waiting for an open live group to end.
+/// An older group still arriving can finish, and an implicit Largest Object request on
+/// an origin or moq-lite copy can end at the live edge.
 fn poll_settle(
 	waiter: &kio::Waiter,
 	track: &track::Consumer,
 	range: &FetchRange,
 	group: &group::Consumer,
 	joined: bool,
-) -> Poll<Result<Option<u64>, (Error, String)>> {
+	largest_filter: bool,
+) -> Poll<Result<FetchSettle, (Error, String)>> {
 	let key = range.start.group;
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
@@ -395,27 +438,50 @@ fn poll_settle(
 				Some(end) => end.id,
 				None => group_last_id(group).map_or(0, |last| last.saturating_add(1)),
 			};
-			return Poll::Ready(Ok(Some(end)));
+			return Poll::Ready(Ok(FetchSettle::Finished(end)));
 		}
 		Poll::Ready(Err(err)) => return Poll::Ready(Err(with_reason(err))),
 		Poll::Pending => {}
 	}
-	let edge = group_last_id(group).map_or(0, |last| last.saturating_add(1));
-	if range.until(key).is_some_and(|until| until <= edge) {
-		return Poll::Ready(Ok(None));
+	let object = group.last_object_edge();
+	let local_edge = object.as_ref().map_or(0, |object| object.id.saturating_add(1));
+	if let Some(until) = range.until(key).filter(|until| *until <= local_edge) {
+		return Poll::Ready(Ok(FetchSettle::Bounded(until)));
 	}
 	// A joining FETCH ends where its subscription starts, at the saved Largest Object, so
 	// its prefix is still arriving rather than live.
-	if joined {
+	if joined || !track.is_live() {
 		return Poll::Pending;
 	}
-	if track.is_live() && track.latest_key().is_none_or(|latest| key >= latest) {
-		return Poll::Ready(Err((
-			Error::Stream(StreamError::NotSupported),
-			"FETCH of a live group must end below its live edge".into(),
-		)));
+	let live = live_edge(track);
+	let reported = largest_filter.then(|| track.reported_frame()).flatten();
+	if live
+		.latest
+		.max(reported.map(|reported| reported.group))
+		.is_some_and(|latest| key < latest)
+	{
+		return Poll::Pending;
 	}
-	Poll::Pending
+	if largest_filter && !track.is_moq_transport_upstream() {
+		let Some(object) = object else {
+			return Poll::Pending;
+		};
+		// moq-lite reports frame ordinals, which may be lower than their timestamp Object IDs.
+		if live
+			.largest
+			.is_some_and(|largest| largest.group == key && largest.object >= local_edge)
+			|| reported.is_some_and(|reported| reported.group == key && object.next_frame <= reported.frame)
+		{
+			return Poll::Pending;
+		}
+		if local_edge > range.skip(key) && !object.estimated {
+			return Poll::Ready(Ok(FetchSettle::Capped(local_edge)));
+		}
+	}
+	Poll::Ready(Err((
+		Error::Stream(StreamError::NotSupported),
+		"FETCH of a live group must end below its live edge".into(),
+	)))
 }
 
 struct FetchObjectInfo<'a> {
@@ -5129,7 +5195,7 @@ impl FetchOpen {
 			range,
 			info,
 			group,
-			end,
+			settled,
 		} = prepared;
 		let key = range.start.group;
 		let (skip, until) = (range.skip(key), range.until(key));
@@ -5138,15 +5204,15 @@ impl FetchOpen {
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
 		let draft20 = Filter::is_draft20(version);
+		// One past the last object the answer carries, with the bound from settlement.
+		let (end, until, stop) = match settled {
+			FetchSettle::Finished(end) => (Some(end), until, until.map_or(end, |until| until.min(end))),
+			FetchSettle::Bounded(until) | FetchSettle::Capped(until) => (None, Some(until), until),
+		};
+		let stop = stop.max(skip);
 		// Only a finished track's final object ends it, never a live track's Largest Object.
 		let complete = end.is_some_and(|end| until.is_none_or(|until| until >= end));
 		let end_of_track = !joined && complete && track.final_key() == key.checked_add(1);
-		// One past the last object the answer carries; settling bounds a live group's range.
-		let stop = match (end, until) {
-			(Some(end), until) => until.map_or(end, |until| until.min(end)),
-			(None, until) => until.expect("a live group's range is bounded"),
-		}
-		.max(skip);
 
 		let end_location = if joined {
 			// The subscription starts at the saved Largest Object, so the prefix of that
@@ -5182,9 +5248,15 @@ impl FetchOpen {
 		// Draft-23 (section 3.2) names the Largest Object when the requested range reaches it,
 		// and the answer then ends there. A one-group range reaches it only in the group that
 		// holds it, read past it.
-		let largest = fetch_largest(&track, joined)
-			.filter(|_| ietf::FetchOk::id(version) != ietf::FetchOk::ID)
-			.filter(|largest| largest.group == key && until.is_none_or(|until| largest.object < until));
+		let largest = match settled {
+			_ if ietf::FetchOk::id(version) == ietf::FetchOk::ID => None,
+			FetchSettle::Capped(edge) => Some(Location {
+				group: key,
+				object: edge - 1,
+			}),
+			_ => fetch_largest(&track, joined)
+				.filter(|largest| largest.group == key && until.is_none_or(|until| largest.object < until)),
+		};
 
 		// Capped only where the range ends inside the group: a finished group read to its end
 		// has nothing missing.
@@ -14798,6 +14870,14 @@ mod serve_tests {
 		}
 	}
 
+	fn largest_fetch(filter: Filter) -> FetchType<'static> {
+		FetchType::Filtered {
+			namespace: crate::Path::from_static("room"),
+			track: "video".into(),
+			filter,
+		}
+	}
+
 	/// Run a FETCH, returning what the peer reads back.
 	async fn run_fetch(
 		h: &Serve,
@@ -16220,6 +16300,263 @@ mod serve_tests {
 		}
 	}
 
+	#[kio::test]
+	async fn an_implicit_largest_fetch_caps_the_open_group() {
+		for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+			for filter in [
+				Filter::Relative(1),
+				Filter::Absolute {
+					start: Location { group: 0, object: 0 },
+					end: None,
+				},
+				Filter::Unfiltered,
+			] {
+				// Track properties can survive a lite-07 hop. The properties and the wire
+				// used by the immediate upstream are independent.
+				for (received, upstream, forwarded_properties) in [
+					(false, false, false),
+					(true, false, false),
+					(true, false, true),
+					(true, true, false),
+				] {
+					let mut info = track::Info::timed();
+					if forwarded_properties {
+						info.properties = Some(std::sync::Arc::new(crate::model::object::TrackProperties {
+							version: Version::Draft22,
+							values: Vec::new(),
+						}));
+					}
+					assert_eq!(info.ietf().is_some(), forwarded_properties);
+					let h = serve_track(version, info);
+					if upstream {
+						h.track.received_moq_transport();
+					} else if received {
+						h.track.received();
+					}
+					let mut live = h.track.create_empty(0u64.into()).unwrap();
+					for payload in [b"0-0", b"0-1"] {
+						live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+							.unwrap();
+					}
+					settle().await;
+
+					let buf = run_fetch(&h, largest_fetch(filter), GroupOrder::Ascending, true).await;
+					if upstream {
+						assert_eq!(
+							fetch_refusal(buf, version),
+							request::NOT_SUPPORTED,
+							"{version}: {filter:?}"
+						);
+						continue;
+					}
+					let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+					let largest = Location { group: 0, object: 1 };
+					if names_its_end(version) {
+						assert_eq!(ok.end_location, largest, "{version}: {filter:?}");
+					} else {
+						assert_eq!(ok.largest, Some(largest), "{version}: {filter:?}");
+					}
+					assert!(!ok.end_of_track, "{version}: {filter:?}");
+					assert_eq!(tail, None, "{version}: {filter:?}");
+					assert_eq!(objects, pairs([0]), "{version}: {filter:?}");
+				}
+			}
+		}
+	}
+
+	#[kio::test]
+	async fn a_draft23_live_fetch_uses_the_settled_largest_object() {
+		let version = Version::Draft23;
+		let h = serve(version);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		for payload in [b"0-0", b"0-1"] {
+			live.write_frame(Frame::new(live.key_time(), payload.as_slice()))
+				.unwrap();
+		}
+		let track = h.track.consume();
+		let whole = Location { group: 0, object: 0 };
+		let range = FetchRange {
+			start: whole,
+			end: whole,
+		};
+		let mut prepare = PrepareFetch::new(&track, range, Some(Filter::Relative(1)), false, 0, false);
+		let prepared = kio::wait(|waiter| prepare.poll(waiter, &track)).await.unwrap();
+
+		live.write_frame(Frame::new(live.key_time(), b"0-2".as_slice()))
+			.unwrap();
+		assert_eq!(fetch_largest(&track, false), Some(Location { group: 0, object: 2 }));
+
+		let session = h.publisher.session.clone();
+		let stream = Stream::open(&session, version).await.unwrap();
+		let mut fetch = FetchOpen {
+			publisher: h.publisher.clone(),
+			stream,
+			request_id: FETCH_ID,
+			priority: 0,
+			properties_wanted: true,
+			finished: false,
+			messages: super::super::request_stream::Messages::new(session.clone()),
+			state: FetchState::Done,
+		};
+		let gate = crate::auth::Gate::new(
+			h.publisher.auth.clone(),
+			crate::Path::from_static("room"),
+			crate::auth::Direction::Publish,
+		);
+		let ranking = Ranking {
+			queue: h.publisher.priority.clone(),
+			group: session.send_group(crate::priority::group(0, 0)),
+			request_id: FETCH_ID,
+			priority: kio::Producer::new(0).consume(),
+			publisher: 0,
+			order: Order::Descending,
+		};
+		fetch
+			.answer(Admitted::new(gate, None, None, ranking), track, prepared, false, false)
+			.unwrap();
+		let mut fetch = FetchServe::Open(fetch);
+		kio::wait(|waiter| fetch.poll(waiter)).await.unwrap();
+		let buf = bytes::Bytes::from(h.log.writes.lock().unwrap().clone());
+		let (ok, objects, tail) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+		assert_eq!(ok.largest, Some(Location { group: 0, object: 1 }));
+		assert_eq!(objects, pairs([0]));
+		assert_eq!(tail, None);
+	}
+
+	#[kio::test]
+	async fn a_live_fetch_waits_for_the_reported_largest_object() {
+		let h = serve(Version::Draft23);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		h.track.report_object(0, 1);
+		let group = live.consume();
+		let track = h.track.consume();
+		let whole = Location { group: 0, object: 0 };
+		let range = FetchRange {
+			start: whole,
+			end: whole,
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		assert!(poll_settle(&waiter, &track, &range, &group, false, true).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+			.unwrap();
+		assert!(matches!(
+			poll_settle(&waiter, &track, &range, &group, false, true),
+			Poll::Ready(Ok(FetchSettle::Capped(2)))
+		));
+	}
+
+	#[kio::test]
+	async fn an_implicit_largest_fetch_respects_the_lite_report() {
+		let version = Version::Draft23;
+		let h = serve_track(version, track::Info::timed().with_timescale(crate::Timescale::MILLI));
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		// A timestamp ID can already exceed the reported ordinal while its frame is missing.
+		let timestamp = crate::Timestamp::from_millis(100).unwrap();
+		group.write_frame(Frame::new(timestamp, b"first".as_slice())).unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		h.track.report_largest(track::Position { group: 0, frame: 1 }, false);
+		let waiter = kio::Waiter::noop();
+		assert!(fetch.poll(&waiter, &track).is_pending());
+		group.write_frame(Frame::new(timestamp, b"second".as_slice())).unwrap();
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Capped(102),
+				..
+			}))
+		));
+
+		h.track.report_largest(track::Position::group(1), false);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+		));
+
+		group.finish().unwrap();
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(102),
+				..
+			}))
+		));
+	}
+
+	/// A newer group reported empty proves nothing about the groups before it: one still in
+	/// flight upstream may hold the source's Largest Object.
+	#[kio::test]
+	async fn an_implicit_largest_fetch_needs_every_newer_group_proven_empty() {
+		let h = serve(Version::Draft23);
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		// Group 3 arrives whole and empty before groups 1 and 2.
+		h.track.report_largest(track::Position::group(3), true);
+		h.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let waiter = kio::Waiter::noop();
+		let refused = |track: &track::Consumer| {
+			let mut fetch = PrepareFetch::new(track, range, filter, false, 0, false);
+			matches!(
+				fetch.poll(&waiter, track),
+				Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+			)
+		};
+		assert!(refused(&track), "groups 1 and 2 are unknown");
+
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		assert!(refused(&track), "group 2 is unknown");
+
+		h.track.skip_groups(2..3);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(1),
+				..
+			}))
+		));
+	}
+
+	#[kio::test]
+	async fn a_joining_fetch_waits_until_its_saved_boundary() {
+		let h = serve(Version::Draft18);
+		let mut live = h.track.create_empty(0u64.into()).unwrap();
+		live.write_frame(Frame::new(live.key_time(), b"0-0".as_slice()))
+			.unwrap();
+		let group = live.consume();
+		let track = h.track.consume();
+		let range = FetchRange {
+			start: Location { group: 0, object: 0 },
+			end: Location { group: 0, object: 2 },
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(poll_settle(&waiter, &track, &range, &group, true, false).is_pending());
+		live.write_frame(Frame::new(live.key_time(), b"0-1".as_slice()))
+			.unwrap();
+		assert!(matches!(
+			poll_settle(&waiter, &track, &range, &group, true, false),
+			Poll::Ready(Ok(FetchSettle::Bounded(2)))
+		));
+	}
+
 	/// Wider requests are refused before FETCH_OK, even if their end is past the track.
 	#[kio::test]
 	async fn a_standalone_fetch_spanning_several_groups_is_refused() {
@@ -16283,6 +16620,14 @@ mod serve_tests {
 			}
 			assert!(!ok.end_of_track, "{version}");
 			assert_eq!(objects, pairs([4]), "{version}");
+
+			if names_its_end(version) && Filter::is_draft20(version) {
+				let bound = Location { group: 4, object: 1 };
+				let buf = standalone_fetch(&h, whole, bound, GroupOrder::Ascending).await;
+				let (ok, objects) = fetch_answer(buf, version);
+				assert_eq!(ok.end_location, whole, "{version}: Object IDs end inclusively");
+				assert_eq!(objects, pairs([4])[..1], "{version}");
+			}
 		}
 	}
 
@@ -16290,7 +16635,11 @@ mod serve_tests {
 	/// its end, then answers.
 	#[kio::test]
 	async fn a_standalone_fetch_waits_for_an_older_group_to_finish() {
-		for version in FETCH_DRAFTS {
+		for (version, implicit_end) in FETCH_DRAFTS
+			.into_iter()
+			.map(|version| (version, false))
+			.chain([Version::Draft20, Version::Draft22, Version::Draft23].map(|version| (version, true)))
+		{
 			let mut h = serve(version);
 			publish_pairs(&mut h, 4, None);
 			let mut older = h.track.create_empty(group::Info { start: 4 }).unwrap();
@@ -16298,13 +16647,19 @@ mod serve_tests {
 				.write_frame(Frame::new(older.key_time(), b"4-0".to_vec()))
 				.unwrap();
 			let mut newer = h.track.create_empty(group::Info { start: 5 }).unwrap();
-			newer
-				.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
-				.unwrap();
+			if !implicit_end {
+				newer
+					.write_frame(Frame::new(newer.key_time(), b"5-0".to_vec()))
+					.unwrap();
+			}
 			settle().await;
 
 			let whole = Location { group: 4, object: 0 };
-			let fetch = standalone_fetch(&h, whole, whole, GroupOrder::Ascending);
+			let request = match implicit_end {
+				true => largest_fetch(Filter::Relative(1)),
+				false => fetch_range(version, "video", whole, whole),
+			};
+			let fetch = run_fetch(&h, request, GroupOrder::Ascending, true);
 			let finish = async {
 				settle().await;
 				older
@@ -22145,22 +22500,7 @@ fn misses_head(group: &group::Consumer, skip: u64) -> bool {
 /// The Object ID of the group's last object on egress: the relayed one, a moq-timestamp ID
 /// on a timed track, or the last ordinal.
 fn group_last_id(group: &group::Consumer) -> Option<u64> {
-	if group.wire().is_some() {
-		group.last_object()
-	} else if group.timescale().is_some() {
-		group.last_timed_id()
-	} else {
-		group.last_frame()
-	}
-}
-
-/// Whether [`group_last_id`] is the group's exact last Object ID on egress rather than the
-/// lower bound a timed copy without frame 0 answers.
-fn group_last_id_exact(group: &group::Consumer) -> bool {
-	if group.wire().is_some() || group.timescale().is_none() {
-		return true;
-	}
-	group.last_frame().is_none_or(|last| group.timed_id(last).is_some())
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// The moq-timestamp Object ID a track ending before frame `frame` of `group` ends at: one
@@ -23413,7 +23753,7 @@ mod compression_tests {
 					.unwrap();
 			}
 			let consumer = group.consume();
-			assert_eq!(group_last_id_exact(&consumer), !headless, "headless={headless}");
+			assert_eq!(consumer.last_object_edge().unwrap().estimated, headless);
 		}
 	}
 

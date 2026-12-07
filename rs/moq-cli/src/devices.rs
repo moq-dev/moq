@@ -2,7 +2,7 @@
 //!
 //! Each section prints the identifier `moq import capture` expects in the first
 //! column, so the output can be read and pasted straight into `--camera`,
-//! `--display`, `--window`, `--app`, or `--microphone`.
+//! `--display`, `--window`, `--app`, `--microphone`, or `--app-audio`.
 
 use std::fmt::Write;
 
@@ -82,6 +82,17 @@ pub async fn run() -> anyhow::Result<()> {
 				// The default is what `--microphone` picks when omitted, so mark it.
 				let marker = if device.default { "*" } else { " " };
 				writeln!(out, "  {marker} {}  {}", device.id, device.name).unwrap();
+			}
+		},
+	);
+
+	section(
+		&mut out,
+		"Audio applications",
+		moq_audio::capture::apps().await,
+		|out, apps| {
+			for app in apps {
+				writeln!(out, "  {}  {}", app.id, app.name).unwrap();
 			}
 		},
 	);

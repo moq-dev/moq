@@ -29,7 +29,8 @@ export interface AcceptProps {
 
 	/**
 	 * The versions to accept, spelled like `ConnectProps.versions`; default: every supported
-	 * version. A session negotiating any other is refused.
+	 * version, except that a `moql` SETUP selects the work-in-progress `moq-lite-08-wip` only when
+	 * listed. A session negotiating any other is refused.
 	 */
 	versions?: readonly string[];
 
@@ -146,6 +147,8 @@ async function acceptInner(
 	}
 	if (protocol === Ietf.ALPN.DRAFT_18) {
 		return acceptAlpn(transport, url, Ietf.Version.DRAFT_18, wiring);
+	} else if (protocol === Lite.ALPN_08_WIP) {
+		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_08, ...wiring });
 	} else if (protocol === Lite.ALPN_07) {
 		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_07, ...wiring });
 	} else if (protocol === Lite.ALPN_06) {
@@ -213,15 +216,18 @@ async function acceptNegotiated(
 	return new Lite.Connection({ url, quic: transport, version: selected, session: stream, ...wiring });
 }
 
+// Work-in-progress lite-08 is answered only when listed, as moq-net's default versions leave it out.
+const OPT_IN: ReadonlySet<number> = new Set([Lite.Version.DRAFT_08]);
+
 /**
  * The moq-lite version a server answers a `moql` SETUP with: the client's first that `accepted`
- * holds (default: any negotiable). Mirrors `setup::Client::select` in moq-net.
+ * holds (default: any negotiable but opt-in). Mirrors `setup::Client::select` in moq-net.
  *
  * @internal
  */
 export function select(client: Lite.ClientSetup, accepted?: readonly number[]): Lite.Version {
 	const selected = client.versions.find((v) =>
-		accepted === undefined ? Lite.isNegotiated(v) : accepted.includes(v),
+		accepted === undefined ? Lite.isNegotiated(v) && !OPT_IN.has(v) : accepted.includes(v),
 	);
 	if (selected === undefined || !Lite.isNegotiated(selected)) {
 		throw new Error(

@@ -15,4 +15,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - edits the same wire-time table scheduler
-- [The TS export releases its multiplex on its PCR](/quest/m3/ts-export-pace.md) - edits the same `export.rs`/`schedule.rs` slot loop
