@@ -65,7 +65,8 @@ playback = ["dep:cpal", "dep:tokio"]
 #
 # `pipewire` with `capture` also captures system and per-application audio on
 # Linux, which cpal does not expose. It links libpipewire-0.3 there, like
-# cpal's own PipeWire host.
+# cpal's own PipeWire host, even without `capture` or `playback`: Cargo cannot
+# make a dependency need two features.
 pipewire = ["cpal?/pipewire", "dep:pipewire", "dep:libc"]
 pulseaudio = ["cpal?/pulseaudio"]
 

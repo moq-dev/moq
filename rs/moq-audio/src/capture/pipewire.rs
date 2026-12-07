@@ -85,10 +85,11 @@ impl Capture {
 				)));
 			}
 		};
-		let layout = Layout {
-			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
-			channels,
-		};
+		let sample_rate = sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE);
+		if sample_rate == 0 {
+			return Err(Error::Unsupported("PipeWire audio capture at 0 Hz".into()));
+		}
+		let layout = Layout { sample_rate, channels };
 		let source = match &target {
 			Target::System => Source::System,
 			Target::App(id) => {

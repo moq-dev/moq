@@ -22,9 +22,11 @@ pub(super) enum Owner {
 impl Owner {
 	/// Read the owner from a client's properties, or `None` when they don't say.
 	///
-	/// A PulseAudio client reaches PipeWire through `pipewire-pulse`, so its
-	/// `pipewire.sec.pid` is that server's, and only `application.process.id`,
-	/// which the client reports itself, names it.
+	/// A native client is named by `pipewire.sec.pid`, which the server reads
+	/// from the socket, since the pid a client reports itself may come from
+	/// another pid namespace. A PulseAudio client reaches PipeWire through
+	/// `pipewire-pulse`, so its `pipewire.sec.pid` is that server's, and only
+	/// `application.process.id`, which the client reports itself, names it.
 	pub(super) fn from_props<'a>(prop: impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
 		if let Some(app) = prop("pipewire.access.portal.app_id") {
 			let instance = prop("pipewire.access.portal.instance_id")?;
@@ -37,10 +39,9 @@ impl Owner {
 		if prop("pipewire.access") == Some("flatpak") {
 			return None;
 		}
-		let pid = match prop("application.process.id") {
-			Some(pid) => pid,
-			None if prop("client.api") != Some("pipewire-pulse") => prop("pipewire.sec.pid")?,
-			None => return None,
+		let pid = match prop("client.api") {
+			Some("pipewire-pulse") => prop("application.process.id")?,
+			_ => prop("pipewire.sec.pid")?,
 		};
 		pid.parse().ok().filter(|&pid| pid > 0).map(Self::Process)
 	}
@@ -334,12 +335,13 @@ mod tests {
 	}
 
 	#[test]
-	fn a_native_client_falls_back_to_its_socket_peer() {
+	fn a_native_client_is_its_socket_peer_not_the_pid_it_reports() {
 		assert_eq!(
-			Owner::from_props(props(&[("pipewire.sec.pid", "300")])),
+			Owner::from_props(props(&[("pipewire.sec.pid", "300"), ("application.process.id", "7")])),
 			Some(Owner::Process(300))
 		);
-		assert_eq!(Owner::from_props(props(&[("application.process.id", "0")])), None);
+		assert_eq!(Owner::from_props(props(&[("application.process.id", "300")])), None);
+		assert_eq!(Owner::from_props(props(&[("pipewire.sec.pid", "0")])), None);
 	}
 
 	#[test]

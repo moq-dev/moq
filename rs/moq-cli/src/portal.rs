@@ -113,18 +113,23 @@ fn store(path: &Path, token: Option<&RestoreToken>) -> std::io::Result<()> {
 			result => result,
 		};
 	};
+	use std::io::Write;
+	use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
 	let dir = path.parent().unwrap_or(Path::new("."));
-	std::fs::create_dir_all(dir)?;
+	std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
 	// Written whole beside the file, then renamed over it, so a reader never sees
-	// half a token. Only the user may read it, like any credential.
+	// half a token. Only the user may read it, like any credential, so the
+	// temporary file is always a new one we created, never one left in its place.
 	let temporary = path.with_extension(format!("token.{}", std::process::id()));
+	match std::fs::remove_file(&temporary) {
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+		result => result?,
+	}
 	{
-		use std::io::Write;
-		use std::os::unix::fs::OpenOptionsExt;
 		let mut file = std::fs::OpenOptions::new()
 			.write(true)
-			.create(true)
-			.truncate(true)
+			.create_new(true)
 			.mode(0o600)
 			.open(&temporary)?;
 		file.write_all(token.as_str().as_bytes())?;

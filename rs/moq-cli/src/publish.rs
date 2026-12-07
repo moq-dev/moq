@@ -73,14 +73,17 @@ pub struct CaptureArgs {
 
 	/// Capture a whole display, by the id `moq devices` reports. Bare
 	/// `--display` captures the main display, or on Wayland opens the system
-	/// portal picker (requires the `pipewire` feature). Wayland accepts only
-	/// the XWayland `x11:` ids it lists.
+	/// portal picker (requires the `pipewire` feature), which a source picked
+	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
+	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
 	/// Capture a single window, by the id `moq devices` reports on macOS,
 	/// Windows, or X11. Bare `--window` opens the Linux system portal picker
-	/// (requires the `pipewire` feature); no window id is needed.
+	/// (requires the `pipewire` feature); no window id is needed. A window
+	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
+	/// is deleted.
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
