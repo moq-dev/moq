@@ -489,6 +489,15 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 					),
 				},
 			}),
+		// Point the `audio` rendition at a fresh track while the old one keeps publishing.
+		move: () => {
+			defined(
+				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
+			);
+			catalog.set({
+				audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, track: "audio-2" }) } },
+			});
+		},
 		// Publish the next audio on a fresh track, under `id` and with `patch` applied to the config.
 		successor: (id = "audio-2", patch: Record<string, unknown> = {}) => {
 			producer.removeTrack("audio");
@@ -1257,6 +1266,51 @@ describe("Decoder across a rendition's absence", () => {
 			playback.successor();
 			await waitFor(playback.codecs, (value) => value === 3);
 			for (const read of held) expect(audioInputs).not.toContain(read.frame.timestamp.asMicros());
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A rendition removed and then restored on another track, while the reader it kept still reads the
+	// old one, switches to the new track rather than staying on the old reader.
+	it("switches to the new track a removed rendition is restored on", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			playback.remove();
+			await waitFor(playback.track, (value) => value === undefined);
+			playback.move();
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(playback.track()).toBe("audio");
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A predecessor's declared end still on the ring keeps no part of an abandoned successor playing:
+	// the successor's head admission held is dropped and its reader ends, so the next turn opens.
+	it("ends a successor abandoned while admission holds its head after a predecessor's declared end", async () => {
+		const playback = await play(Duration.millis(2000), true);
+		try {
+			// Joined during a declared pause: the old track's end arrives without any of its audio.
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			await waitFor(
+				() => playback.rings()[0]?.end ?? worklets[0]?.end,
+				(value) => value !== undefined,
+			);
+			playback.successor("audio");
+			await waitFor(playback.subscriptions, (value) => value === 2);
+			const first = frame();
+			const second = frame();
+			second.group = 1n;
+			playback.push(first);
+			await playback.caughtUp();
+			playback.push(second);
+			await playback.caughtUp();
+			playback.abandon();
+			playback.successor();
+			await waitFor(playback.codecs, (value) => value === 3);
 		} finally {
 			playback.close();
 		}

@@ -173,6 +173,8 @@ type Phase =
 	| {
 			kind: "running";
 			key: Key;
+			// The catalog fields the reader opened with, which a restore must still match to keep it.
+			identity: string;
 			catalog: Moq.Broadcast.Consumer["closed"] | undefined;
 			buffered: boolean;
 			close: () => void;
@@ -716,8 +718,9 @@ export class Decoder {
 				if (!phase.retiring) this.#phase.set({ ...phase, retiring: true });
 				return;
 			}
-			// Restored, so the reader it kept carries on, or stays at the end its track reached.
-			if (kept && phase.retiring && outgoing === "offered" && track === phase.key.id) {
+			// Restored on the same track, so the reader it kept carries on, or stays at the end its track
+			// reached rather than replay it. One restored on another track switches to it, as a remap does.
+			if (kept && phase.retiring && outgoing === "offered" && track === phase.key.id && phase.identity === key) {
 				this.#phase.set({ ...phase, retiring: false });
 				return;
 			}
@@ -857,6 +860,7 @@ export class Decoder {
 		this.#phase.set({
 			kind: "running",
 			key: rendition,
+			identity: key,
 			catalog,
 			buffered,
 			close,
@@ -927,9 +931,10 @@ export class Decoder {
 			const play = async (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
 				if (await this.#play(effect, decoder, decoderConfig, order, ordered, reads, lost)) return true;
-				// The track ended unfinished while admission held a frame, which cuts what it queued.
-				if (!effect.abort.aborted && lost.aborted && this.#discardUnfinished()) {
-					this.#track.reset();
+				// The track ended unfinished while admission held a frame, which is dropped unplayed like the
+				// head the loop holds at an unfinished end.
+				if (!effect.abort.aborted && lost.aborted) {
+					if (this.#discardUnfinished()) this.#track.reset();
 					drained.set(true);
 				}
 				return false;
@@ -1033,9 +1038,10 @@ export class Decoder {
 			const play = async (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
 				if (await this.#play(effect, decoder, decoderConfig, order, ordered, reads, lost)) return true;
-				// The track ended unfinished while admission held a frame, which cuts what it queued.
-				if (!effect.abort.aborted && lost.aborted && this.#discardUnfinished()) {
-					this.#track.reset();
+				// The track ended unfinished while admission held a frame, which is dropped unplayed like the
+				// head the loop holds at an unfinished end.
+				if (!effect.abort.aborted && lost.aborted) {
+					if (this.#discardUnfinished()) this.#track.reset();
 					drained.set(true);
 				}
 				return false;
@@ -1132,8 +1138,7 @@ export class Decoder {
 	}
 
 	// Decode one frame once backpressure admits it, behind any pre-roll a gap left, reporting whether
-	// to keep going: not once the track ended unfinished, which cuts what it queued, unless the ring
-	// holds audio the publisher declared an end for.
+	// to keep going: not once the track ended unfinished, after which nothing more of it plays.
 	async #decode(
 		effect: Effect,
 		decoder: AudioDecoder,
@@ -1149,12 +1154,7 @@ export class Decoder {
 		// playback whose whole target fits the floor.
 		const timestamp = frame.timestamp.asMicros();
 		await ring.wait(timestamp, AbortSignal.any([effect.abort, lost]));
-		if (effect.abort.aborted) return false;
-		if (lost.aborted) {
-			if (!ring.ending) return false;
-			await ring.wait(timestamp, effect.abort);
-			if (effect.abort.aborted) return false;
-		}
+		if (effect.abort.aborted || lost.aborted) return false;
 
 		// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
 		// of the loop. Stop instead: the error callback already reported the real failure.
