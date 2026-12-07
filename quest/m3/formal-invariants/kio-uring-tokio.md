@@ -12,7 +12,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 - ✅ Pillar 3 (`kio` + `moq-uring` + `moq-tokio`) runs in `m4` using Verus and `kio::model` (code-level proofs only, no new TLA+ models).
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, liveness (lost-wakeup freedom and park/unpark) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, liveness (lost-wakeup freedom and park/unpark) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Scope of implicit invariants to extract and check:
 1. **`rs/kio` primitives outside `log.rs`** (`channel.rs`, `queue.rs`, `watch.rs`, `waiter.rs`, `shared.rs`, `task.rs`, `lock.rs`, `producer.rs`, `consumer.rs`, `clock/sim.rs`):
@@ -29,10 +29,6 @@ Guidance:
 - For any `unsafe` block whose invariant is simpler to eliminate by switching to safe Rust at equal measured performance, prefer removing the `unsafe` block (or file a follow-up if non-trivial).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks lost-wakeup freedom and park/unpark liveness without TLC
 
 ## Related
 

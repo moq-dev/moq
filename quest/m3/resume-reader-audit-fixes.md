@@ -29,4 +29,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove moq-net resume, failover, and recovery invariants with kio::model and retire their TLA+ specs](/quest/m3/formal-invariants/moq-net-resume-failover.md) - replaces the failover and resume TLA+ models with `kio::model` checks (including source-closure-before-copy-failure)
+- [Prove moq-net resume, failover, and recovery invariants with kla and retire their TLA+ specs](/quest/m3/formal-invariants/moq-net-resume-failover.md) - replaces the failover and resume TLA+ models with `kla` checks (including source-closure-before-copy-failure)
