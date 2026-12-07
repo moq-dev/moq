@@ -351,8 +351,10 @@ struct RtpSender {
 	packetizer: moq_mux::container::ts::rtp::Packetizer,
 	queue: std::collections::VecDeque<moq_mux::container::ts::rtp::Datagram>,
 	unsent: Unsent,
-	/// The packetizer's withheld packets and anchorings, as last logged.
-	reported: (u64, u64),
+	/// The packetizer's withheld packets, anchorings and steps back at the last report.
+	reported: (u64, u64, u64),
+	/// The last report found packets withheld since the one before, and no anchoring.
+	withholding: bool,
 }
 
 impl RtpSender {
@@ -372,7 +374,8 @@ impl RtpSender {
 			packetizer,
 			queue: Default::default(),
 			unsent: Unsent::default(),
-			reported: (0, 0),
+			reported: (0, 0, 0),
+			withholding: false,
 		})
 	}
 
@@ -415,18 +418,37 @@ impl RtpSender {
 		}
 	}
 
-	/// Log the datagrams lost to the socket, and the packets withheld and anchorings, since
-	/// the last report.
+	/// Log the datagrams lost to the socket, and the packets withheld, anchorings and steps back,
+	/// since the last report, taken every [`Log::INTERVAL`](moq_mux::container::ts::stats::Log::INTERVAL).
+	/// Packets withheld across a whole interval with no anchoring warn: losses that persist, or a
+	/// rate off by whole packets each PCR interval, which numbering would split.
 	fn report(&mut self) {
 		self.unsent.report();
-		let counts = (self.packetizer.withheld(), self.packetizer.anchors());
-		if counts != self.reported {
-			self.reported = counts;
-			tracing::info!(
-				withheld = counts.0,
-				anchors = counts.1,
-				"TS passthrough RTP placed on the PCR"
+		let (withheld, anchors, steps_back) = (
+			self.packetizer.withheld(),
+			self.packetizer.anchors(),
+			self.packetizer.steps_back(),
+		);
+		let (last_withheld, last_anchors, last_steps_back) =
+			std::mem::replace(&mut self.reported, (withheld, anchors, steps_back));
+		if steps_back != last_steps_back {
+			tracing::warn!(
+				steps_back,
+				anchors,
+				"TS passthrough RTP: the PCR stepped back, so the sequence numbers and timestamps jumped back, alike on every leg"
 			);
+		}
+		let withholding = withheld != last_withheld && anchors == last_anchors;
+		// Withholding at the last report too: none of this interval anchored.
+		let stalled = std::mem::replace(&mut self.withholding, withholding) && withholding;
+		if stalled {
+			tracing::warn!(
+				withheld,
+				anchors,
+				"TS passthrough RTP withheld packets for a whole interval without anchoring on the PCR"
+			);
+		} else if (withheld, anchors) != (last_withheld, last_anchors) {
+			tracing::info!(withheld, anchors, "TS passthrough RTP placed on the PCR");
 		}
 	}
 }

@@ -18,6 +18,7 @@ Concrete defects to fix (each with a regression test):
    - Keep the old track playing while `--stitch` acquires the replacement (warm handoff like `Export::followed`), and require a group start on the new identity rather than emitting mid-group packets because `self.released` stayed `true`.
    - Refuse data-only or MPEG-2-only demuxed broadcasts (non-empty `mpegts.tracks` or `text.renditions`) instead of hanging silently.
    - Expose `Release::discontinuity(&self) -> u64` for downstream pacers such as `moq-srt`.
+   - Regression-test that `export ts --passthrough --rtp` survives the warm stitch and `jitter.shed()` with both legs sending identical datagrams; any future packetizer loss signal comes from `Release::discontinuity()`.
 5. **`Follower::new` priming race** (`rs/moq-mux/src/container/ts/follower.rs`): check `broadcast.is_clone(&self.export.source().broadcast())` in the `Some(identity)` arm so a publisher that reconnected while `catalog().await` ran is treated as `Serving::Return(broadcast)` rather than discarded as `Serving::Ours`.
 
 Public API: additive `ts::Release::discontinuity(&self) -> u64`. Wire: none.

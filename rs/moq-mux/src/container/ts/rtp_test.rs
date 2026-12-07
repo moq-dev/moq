@@ -37,8 +37,10 @@ struct Cbr {
 	phase: u128,
 	/// How far off its place PCR `n` is, in ticks.
 	jitter: fn(u64) -> i64,
-	/// The packet the clock jumps at, and by how many ticks, flagged as a discontinuity.
+	/// The packet the clock jumps at, and by how many ticks, flagged as a discontinuity unless
+	/// [`unflagged`](Self::unflagged).
 	jump: Option<(u64, i128)>,
+	unflagged: bool,
 	/// A PCR packet flagged corrupt, its PCR half a packet off.
 	corrupt: Option<u64>,
 	/// A PCR packet whose adaptation field runs a byte past the packet, its PCR half a packet off.
@@ -54,6 +56,7 @@ impl Cbr {
 			phase: PACKET / 3,
 			jitter: |_| 0,
 			jump: None,
+			unflagged: false,
 			corrupt: None,
 			malformed: None,
 		}
@@ -66,9 +69,16 @@ impl Cbr {
 		(exact as i128 + i128::from((self.jitter)(i / self.every)) + jump) as u128
 	}
 
-	/// When a leg whose clock is `skew` ahead reads packet `i`.
+	/// When a leg whose clock is `skew` ahead reads packet `i`: the wall clock runs on through
+	/// the source's clock breaks.
 	fn wall(&self, i: u64, skew: Duration) -> Wall {
-		Wall::UNIX_EPOCH + Duration::from_nanos((self.ticks(i) * 1_000 / 27) as u64) + skew
+		let ticks = (self.start * u128::from(self.rate) + u128::from(i) * PACKET) / u128::from(self.rate);
+		Wall::UNIX_EPOCH + Duration::from_nanos((ticks * 1_000 / 27) as u64) + skew
+	}
+
+	/// Packet `i`'s time from packet 0 at the rate.
+	fn time(&self, i: u64) -> Duration {
+		Duration::from_nanos((u128::from(i) * 1_504 * 1_000_000_000 / u128::from(self.rate)) as u64)
 	}
 
 	fn packet(&self, i: u64) -> [u8; 188] {
@@ -84,7 +94,7 @@ impl Cbr {
 			let pcr = ((self.ticks(i) + off) % u128::from(WRAP)) as u64;
 			let (base, ext) = (pcr / 300, pcr % 300);
 			let flags = match self.jump {
-				Some((at, _)) if at == i => 0x90,
+				Some((at, _)) if at == i && !self.unflagged => 0x90,
 				_ => 0x10,
 			};
 			let tei = if corrupt { 0x80 } else { 0 };
@@ -111,7 +121,13 @@ struct Leg {
 	cbr: Cbr,
 	packetizer: Packetizer,
 	skew: Duration,
+	/// When the release wrote packet 0, less [`late`](Self::late).
+	origin: Instant,
+	/// How late the release writes each run after its first packet's time.
+	late: Duration,
 	sent: BTreeMap<u16, Datagram>,
+	/// Every payload sent, in order, sequence numbers a step back repeats included.
+	log: Vec<Bytes>,
 }
 
 impl Leg {
@@ -120,26 +136,47 @@ impl Leg {
 			cbr,
 			packetizer: Packetizer::new(rate, SSRC).unwrap(),
 			skew,
+			origin: Instant::now(),
+			late: Duration::ZERO,
 			sent: BTreeMap::new(),
+			log: Vec::new(),
 		}
 	}
 
+	/// Push each run as the release writes it, at its first packet's time.
 	fn read(&mut self, packets: Range<u64>, run: usize) -> crate::Result<()> {
-		let at = Instant::now();
 		let packets: Vec<u64> = packets.collect();
 		for run in packets.chunks(run) {
 			let bytes: Vec<u8> = run.iter().flat_map(|&i| self.cbr.packet(i)).collect();
+			let at = self.origin.saturating_add(self.late + self.cbr.time(run[0]));
 			self.packetizer
 				.push(&bytes, PCR_PID, at, self.cbr.wall(run[0], self.skew))?;
 			while let Some(datagram) = self.packetizer.pop() {
 				let sequence = u16::from_be_bytes([datagram.payload[2], datagram.payload[3]]);
+				self.log.push(datagram.payload.clone());
+				let again = self.sent.insert(sequence, datagram).is_some();
 				assert!(
-					self.sent.insert(sequence, datagram).is_none(),
+					!again || self.packetizer.steps_back() > 0,
 					"sequence {sequence} sent twice"
 				);
 			}
 		}
 		Ok(())
+	}
+
+	/// The sequence numbers of the datagrams sent whose first stamped packet lies in `packets`.
+	fn keys(&self, packets: Range<u64>) -> Vec<u16> {
+		self.sent
+			.iter()
+			.filter(|(_, datagram)| {
+				stamps(&datagram.payload)
+					.iter()
+					.flatten()
+					.next()
+					.is_some_and(|i| packets.contains(i))
+			})
+			.map(|(sequence, _)| *sequence)
+			.collect()
 	}
 
 	fn payloads(&self) -> BTreeMap<u16, Bytes> {
@@ -212,8 +249,13 @@ async fn each_datagram_carries_seven_packets_at_their_place() {
 		}
 		last = Some((*sequence, timestamp));
 	}
-	// Everything from the first PCR to the last, which confirms what came before it.
-	assert_eq!(leg.sent.len(), 19_500 / 7, "{}", leg.sent.len());
+	// Every datagram from HOLD before the anchoring, on the eighth PCR at packet 3,500, to the
+	// last PCR, which confirms what came before it.
+	let (first, last) = (*leg.sent.keys().next().unwrap(), *leg.sent.keys().last().unwrap());
+	assert_eq!(usize::from(last - first) + 1, leg.sent.len(), "a gap");
+	assert!((16_000 / 7..19_500 / 7).contains(&leg.sent.len()), "{}", leg.sent.len());
+	let end = stamps(&leg.sent[&last].payload).into_iter().flatten().max().unwrap();
+	assert!((19_493..19_500).contains(&end), "{end}");
 	assert_eq!(leg.packetizer.anchors(), 1);
 }
 
@@ -338,8 +380,9 @@ async fn a_loss_on_one_leg_is_withheld_and_the_rest_matches() {
 		);
 	}
 	let missing = a.sent.keys().filter(|sequence| !b.sent.contains_key(sequence)).count();
-	// The datagrams from the PCR before the loss to the next: those that anchor again are sent.
-	assert!((70..=73).contains(&missing), "{missing} withheld");
+	// From the PCR before the loss to HOLD short of the eighth after it, which anchors again:
+	// eight intervals of 500 packets, less HOLD's 2,161.
+	assert!((255..=270).contains(&missing), "{missing} withheld");
 	assert!(b.packetizer.withheld() > 0);
 	assert_eq!(b.packetizer.anchors(), 2);
 }
@@ -358,16 +401,74 @@ async fn a_flagged_clock_break_re_anchors_alike() {
 	assert_agree(&a, &b, 3_000);
 }
 
-/// A clock break that sets the PCR back would number the stream behind what was sent, reusing
-/// its sequence numbers and timestamps, which a 2022-7 receiver drops as late: the export fails
-/// so that the legs restart under another SSRC.
+/// A clock break that sets the PCR back, as a splice does by seconds or a looped playout by
+/// minutes, flagged or not, re-anchors every leg alike: the sequence numbers and timestamps
+/// jump back by the same amount on each, so the pair still merges.
 #[kio::test]
-async fn a_clock_stepping_back_fails() {
+async fn a_clock_stepping_back_re_anchors_alike() {
+	for (by, unflagged) in [
+		(-2 * HZ as i128, false),
+		(-300 * HZ as i128, false),
+		(-2 * HZ as i128, true),
+	] {
+		let mut cbr = Cbr::new(26_000_000);
+		cbr.jump = Some((20_000, by));
+		cbr.unflagged = unflagged;
+		let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
+		a.read(0..50_000, 61).unwrap();
+		let mut b = Leg::new(cbr, cbr.rate, Duration::from_millis(300));
+		b.read(10_000..50_000, 7 * 19).unwrap();
+		for leg in [&a, &b] {
+			assert_eq!((leg.packetizer.steps_back(), leg.packetizer.anchors()), (1, 2), "{by}");
+		}
+		// Every datagram after the break, in order, byte for byte.
+		let after = |leg: &Leg| -> Vec<Bytes> {
+			let at = leg
+				.log
+				.iter()
+				.position(|payload| stamps(payload).iter().flatten().any(|i| *i >= 20_000))
+				.unwrap();
+			leg.log[at..].to_vec()
+		};
+		let (a_after, b_after) = (after(&a), after(&b));
+		// The legs withhold the backlog their anchorings waited on as their reads fall, then
+		// send alike.
+		let start = a_after.iter().position(|payload| *payload == b_after[0]).unwrap_or(0);
+		let from = b_after.iter().position(|payload| *payload == a_after[0]).unwrap_or(0);
+		let (a_after, b_after) = (&a_after[start..], &b_after[from..]);
+		assert!(a_after.len() > 3_000, "{by}: {}", a_after.len());
+		assert_eq!(a_after.len(), b_after.len(), "{by}");
+		assert!(a_after == b_after, "{by}: the legs differ after the step back");
+		// The sequence numbers stepped back.
+		let sequence = |payload: &Bytes| u16::from_be_bytes([payload[2], payload[3]]);
+		let back = a.log.len() - after(&a).len();
+		let (before, past) = (sequence(&a.log[back - 1]), sequence(&a.log[back]));
+		assert!(before.wrapping_sub(past) < 32_768, "{by}: {before} then {past}");
+	}
+}
+
+/// A step back counts against the datagrams sent: one behind only datagrams an anchoring
+/// withheld reuses none of their numbers, so it is no step back, while the same step behind
+/// datagrams sent is one.
+#[kio::test]
+async fn a_step_back_counts_only_against_datagrams_sent() {
 	let mut cbr = Cbr::new(26_000_000);
-	cbr.jump = Some((20_000, -2 * HZ as i128));
-	let mut leg = Leg::new(cbr, cbr.rate, Duration::ZERO);
-	let err = leg.read(0..50_000, 61).unwrap_err();
-	assert!(err.to_string().contains("stepped back"), "{err}");
+	// Back about 3,070 packets: behind the datagrams the anchoring at packet 3,500 confirmed,
+	// even past the backlog the anchoring after the break withholds.
+	cbr.jump = Some((4_000, -4_800_000));
+	for (stall, steps_back) in [(Duration::from_secs(1), 0), (Duration::ZERO, 1)] {
+		let mut leg = Leg::new(cbr, cbr.rate, Duration::ZERO);
+		leg.read(0..3_500, 61).unwrap();
+		// The release stalls before the PCR that anchors, so all it confirms is past due.
+		leg.late = stall;
+		leg.read(3_500..20_000, 61).unwrap();
+		assert_eq!(leg.packetizer.steps_back(), steps_back, "{stall:?}");
+		assert_eq!(leg.packetizer.anchors(), 2);
+		assert!(leg.sent.len() > 1_500, "{}", leg.sent.len());
+		if steps_back == 0 {
+			assert!(leg.packetizer.withheld() >= 3_500, "{}", leg.packetizer.withheld());
+		}
+	}
 }
 
 /// A clock break inside a run sends what the PCRs before it confirmed, as a leg whose run ends
@@ -378,10 +479,19 @@ async fn a_clock_break_inside_a_run_sends_what_was_confirmed() {
 	cbr.jump = Some((20_000, 12_345_678));
 	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
 	a.read(0..50_000, 61).unwrap();
+	// Three PCR intervals a run, the break inside the one from 19,500.
 	let mut b = Leg::new(cbr, cbr.rate, Duration::ZERO);
-	b.read(0..50_000, 3_000).unwrap();
-	assert_agree(&a, &b, 3_000);
-	assert_eq!(a.sent.keys().collect::<Vec<_>>(), b.sent.keys().collect::<Vec<_>>());
+	b.read(0..50_000, 1_500).unwrap();
+	for (sequence, datagram) in &b.sent {
+		assert!(
+			a.sent
+				.get(sequence)
+				.is_none_or(|partner| partner.payload == datagram.payload)
+		);
+	}
+	assert_eq!(a.keys(10_000..20_000), b.keys(10_000..20_000));
+	assert!(b.keys(19_000..19_500).len() >= 70);
+	assert_eq!(a.keys(30_000..50_000), b.keys(30_000..50_000));
 }
 
 /// A PCR in a packet the demodulator flagged corrupt is not read: half a packet off, it would
@@ -431,22 +541,6 @@ async fn a_rate_failure_sends_what_was_confirmed() {
 	assert!(std::iter::from_fn(|| packetizer.pop()).count() >= 490);
 }
 
-/// Datagrams withheld past their send time are not sent, so a clock that later steps back
-/// over their numbers reuses none.
-#[kio::test]
-async fn a_step_back_over_withheld_datagrams_reuses_nothing() {
-	let mut cbr = Cbr::new(26_000_000);
-	// Back about 1,024 packets, behind the 500 the anchoring confirmed and withheld.
-	cbr.jump = Some((4_000, -1_600_000));
-	let mut leg = Leg::new(cbr, cbr.rate, Duration::ZERO);
-	leg.read(0..3_500, 61).unwrap();
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	leg.read(3_500..20_000, 61).unwrap();
-	assert!(leg.packetizer.withheld() >= 3_500, "{}", leg.packetizer.withheld());
-	assert_eq!(leg.packetizer.anchors(), 2);
-	assert!(leg.sent.len() > 1_500, "{}", leg.sent.len());
-}
-
 /// A multiplex 4 ppm off the rate given fails once its PCRs drift a quarter packet off their
 /// places, or sooner, across a packet boundary, where they could not anchor again; 0.01 % off
 /// while anchoring; and 0.4 % off, every PCR packets off the last, once eight in a row have
@@ -487,24 +581,64 @@ async fn losses_while_anchoring_are_not_a_rate_off() {
 	assert_eq!(b.packetizer.anchors(), 1);
 }
 
-/// A leg losing a different number of packets in each of twelve PCR intervals in a row, as
-/// congestion does, moves every PCR off the last by whole packets, not by the drift a wrong rate
-/// shows: it anchors again once the losses stop.
+/// A leg losing packets in each of twelve PCR intervals in a row, as congestion does, moves
+/// every PCR off the last by whole packets, not by the drift a wrong rate shows: it anchors again
+/// once the losses stop. So it does when it loses the same number each time, as one lost UDP
+/// datagram of seven packets an interval upstream would, though each PCR then moves by the same
+/// deviation over the same span as a wrong rate would move it.
 #[kio::test]
 async fn a_loss_burst_while_anchoring_is_not_a_rate_off() {
 	let cbr = Cbr::new(26_000_000);
 	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
 	a.read(0..40_000, 61).unwrap();
-	let mut b = Leg::new(cbr, cbr.rate, Duration::ZERO);
-	let mut from = 0;
-	for (interval, lost) in [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8].into_iter().enumerate() {
-		let at = 10_000 + interval as u64 * 500 + 250;
-		b.read(from..at, 61).unwrap();
-		from = at + lost;
+	for losses in [[3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8], [7; 12], [1; 12]] {
+		let mut b = Leg::new(cbr, cbr.rate, Duration::ZERO);
+		let mut from = 0;
+		for (interval, lost) in losses.into_iter().enumerate() {
+			let at = 10_000 + interval as u64 * 500 + 250;
+			b.read(from..at, 61).unwrap();
+			from = at + lost;
+		}
+		b.read(from..40_000, 61).unwrap();
+		assert_agree(&a, &b, 2_000);
+		assert_eq!(b.packetizer.anchors(), 2, "{losses:?}");
 	}
-	b.read(from..40_000, 61).unwrap();
-	assert_agree(&a, &b, 2_000);
-	assert_eq!(b.packetizer.anchors(), 2);
+}
+
+/// PCRs exactly ISO 13818-1's longest interval, 100 ms, apart: each run is released at its own
+/// PCR's time, every other one 5 ms late, as a timer can fire. The run carrying the next PCR
+/// then confirms a datagram 105 ms after its release, within [`HOLD`](super::rtp::HOLD), so
+/// once anchored the export withholds nothing.
+#[kio::test]
+async fn datagrams_a_late_100_ms_pcr_confirms_are_sent() {
+	// 1,730 packets of 1,504 bits in 100 ms.
+	let mut cbr = Cbr::new(26_019_200);
+	cbr.every = 1_730;
+	let mut packetizer = Packetizer::new(cbr.rate, SSRC).unwrap();
+	let start = Instant::now();
+	let mut anchored = None;
+	let mut sent = 0;
+	for run in 0..40u64 {
+		let late = if run % 2 == 1 {
+			Duration::from_millis(5)
+		} else {
+			Duration::ZERO
+		};
+		let at = start.saturating_add(Duration::from_millis(100 * run) + late);
+		let packets = run * 1_730..(run + 1) * 1_730;
+		let bytes: Vec<u8> = packets.clone().flat_map(|i| cbr.packet(i)).collect();
+		packetizer
+			.push(&bytes, PCR_PID, at, cbr.wall(packets.start, Duration::ZERO))
+			.unwrap();
+		sent += std::iter::from_fn(|| packetizer.pop()).count();
+		if packetizer.anchors() == 1 {
+			anchored.get_or_insert(packetizer.withheld());
+		}
+	}
+	assert_eq!(packetizer.anchors(), 1);
+	assert_eq!(Some(packetizer.withheld()), anchored, "withheld once anchored");
+	// Every packet from the anchoring's backlog within HOLD to the last PCR.
+	assert!(sent > 30 * 1_730 / 7, "{sent}");
 }
 
 /// A datagram is due [`HOLD`](super::rtp::HOLD) after the release of its last packet, so it keeps
@@ -554,5 +688,9 @@ async fn a_datagram_past_its_send_time_is_withheld() {
 		}
 	}
 	assert!(count > 800);
-	assert!(packetizer.withheld() > 1_500, "{}", packetizer.withheld());
+	// The anchoring on the eighth PCR, at packet 3,500, withholds the packets released more than
+	// HOLD before it.
+	let backlog = (Duration::from_micros(3_500 * 58) - super::rtp::HOLD).as_micros() as u64 / 58;
+	let withheld = packetizer.withheld();
+	assert!(withheld.abs_diff(backlog) < 7, "{withheld} withheld, not {backlog}");
 }
