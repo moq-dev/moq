@@ -109,6 +109,16 @@ impl TryFrom<&crate::catalog::VideoHint> for Wire {
 	}
 }
 
+/// Whether a text rendition's frames can be read, logging the ones dropped: [`supported`], save
+/// CMAF, whose init declares a text handler the fMP4 wire refuses.
+pub(crate) fn supported_text(rendition: &str, container: &hang::catalog::Container) -> bool {
+	if matches!(container, hang::catalog::Container::Cmaf { .. }) {
+		tracing::warn!(rendition, "ignoring a text rendition in a CMAF container");
+		return false;
+	}
+	supported(rendition, container)
+}
+
 /// Whether a rendition's frames can be parsed by this build, logging the ones dropped.
 ///
 /// The hang spec requires a consumer to ignore a rendition whose container `kind` it does not

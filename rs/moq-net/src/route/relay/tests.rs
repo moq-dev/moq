@@ -15,6 +15,8 @@ fn port(role: Role) -> Port {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role,
 	}
 }

@@ -20,20 +20,15 @@ pub async fn run() -> anyhow::Result<()> {
 		moq_video::capture::cameras().await,
 		|out, cameras| {
 			for camera in cameras {
-				match camera.kind.map(kind) {
-					Some(kind) => writeln!(out, "  {}  {} ({kind})", camera.id, camera.name).unwrap(),
-					None => writeln!(out, "  {}  {}", camera.id, camera.name).unwrap(),
-				}
+				writeln!(out, "  {}  {}", camera.id, camera.name).unwrap();
 			}
 		},
 	);
 
-	// One listing, so every window's app and displays are among those printed.
-	let desktop = moq_video::capture::desktop().await;
 	section(
 		&mut out,
 		"Displays",
-		desktop.as_ref().map(|desktop| desktop.displays.as_slice()),
+		moq_video::capture::displays().await,
 		|out, displays| {
 			for display in displays {
 				writeln!(
@@ -49,26 +44,28 @@ pub async fn run() -> anyhow::Result<()> {
 	section(
 		&mut out,
 		"Windows",
-		desktop.as_ref().map(|desktop| desktop.windows.as_slice()),
+		moq_video::capture::windows().await,
 		|out, windows| {
-			let apps = &desktop.as_ref().expect("windows were listed").apps;
 			for window in windows {
-				writeln!(out, "  {}  {}", window.id, describe(window, apps)).unwrap();
+				let title = if window.title.is_empty() {
+					"(untitled)"
+				} else {
+					&window.title
+				};
+				writeln!(
+					out,
+					"  {}  {} - {} ({}x{})",
+					window.id, window.app, title, window.width, window.height
+				)
+				.unwrap();
 			}
 		},
 	);
 
-	// Only apps `--app` can capture: elsewhere an app id would be refused.
 	section(
 		&mut out,
 		"Applications",
-		desktop.as_ref().map_err(ToString::to_string).and_then(|desktop| {
-			let apps: Vec<_> = desktop.apps.iter().filter(|app| app.source().is_some()).collect();
-			match apps.is_empty() && !desktop.apps.is_empty() {
-				true => Err("app capture is not supported on this platform; capture a window instead".to_string()),
-				false => Ok(apps),
-			}
-		}),
+		moq_video::capture::apps().await,
 		|out, apps| {
 			for app in apps {
 				writeln!(out, "  {}  {}", app.id, app.name).unwrap();
@@ -104,48 +101,18 @@ pub async fn run() -> anyhow::Result<()> {
 	Ok(())
 }
 
-/// What kind of camera, in words.
-fn kind(kind: moq_video::capture::CameraKind) -> &'static str {
-	use moq_video::capture::CameraKind;
-	match kind {
-		CameraKind::BuiltIn => "built in",
-		CameraKind::External => "external",
-		CameraKind::Phone => "phone",
-		CameraKind::Virtual => "virtual",
-		_ => "other",
-	}
-}
-
-/// A window as `moq devices` and completions show it: its app's name, title,
-/// size, and whether it is minimized.
-pub fn describe(window: &moq_video::capture::Window, apps: &[moq_video::capture::App]) -> String {
-	let app = apps
-		.iter()
-		.find(|app| app.id == window.app)
-		.map_or(window.app.as_str(), |app| app.name.as_str());
-	let title = match window.title.is_empty() {
-		true => "(untitled)",
-		false => &window.title,
-	};
-	let minimized = match window.minimized {
-		true => ", minimized",
-		false => "",
-	};
-	format!("{app} - {title} ({}x{}{minimized})", window.width, window.height)
-}
-
 /// Render one section: its items, the reason it's empty, or why this platform
 /// can't list it.
 fn section<T, E: std::fmt::Display>(
 	out: &mut String,
 	title: &str,
-	result: Result<impl AsRef<[T]>, E>,
+	result: Result<Vec<T>, E>,
 	render: impl FnOnce(&mut String, &[T]),
 ) {
 	writeln!(out, "{title}:").unwrap();
 	match result {
-		Ok(items) if items.as_ref().is_empty() => writeln!(out, "  (none)").unwrap(),
-		Ok(items) => render(out, items.as_ref()),
+		Ok(items) if items.is_empty() => writeln!(out, "  (none)").unwrap(),
+		Ok(items) => render(out, &items),
 		Err(err) => writeln!(out, "  ({err})").unwrap(),
 	}
 	writeln!(out).unwrap();
@@ -164,9 +131,10 @@ mod tests {
 		runtime.block_on(async {
 			moq_audio::capture::devices().await.expect("list WASAPI inputs");
 			moq_video::capture::cameras().await.expect("list cameras after WASAPI");
-			moq_video::capture::desktop()
+			moq_video::capture::displays()
 				.await
-				.expect("list the desktop after WASAPI");
+				.expect("list displays after WASAPI");
+			moq_video::capture::windows().await.expect("list windows after WASAPI");
 		});
 	}
 }

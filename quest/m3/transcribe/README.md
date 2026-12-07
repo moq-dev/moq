@@ -72,7 +72,7 @@ Decided 2026-11-23 (maintainer, `/quest-run`):
   groups are now addressed by their start time and a source's audio groups
   are often one packet each. [The format](/drafts/draft-lcurley-moq-hang.md)
   says how a late joiner gets the open utterance, and
-  [the crate](/quest/m3/transcribe/crate.md) how a fetch answers a past span.
+  [the crate](/rs/moq-transcribe/README.md) how a fetch answers a past span.
 - ✅ `role: "caption"` for the source-language transcript (rejected: a new
   `transcript` role).
 - ✅ Exporters write every text format: WebVTT, SRT, and CEA-608/708 where the
