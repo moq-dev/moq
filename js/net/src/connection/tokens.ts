@@ -1,34 +1,20 @@
 import { type Getter, Signal } from "@moq/signals";
-import { type Handle, Unsupported } from "../auth.ts";
+import { type Grant, type Handle, Unsupported } from "../auth.ts";
 import { ending, type Pending } from "../auth_session.ts";
 import { error } from "../error.ts";
 import { wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
 
-/**
- * What one dial presents, decided from its URL, the offered versions, and the tokens: the URL
- * to dial, and `via` what its connection credential rides, which no AUTH stream also carries.
- *
- * @internal
- */
-export type Presentation = { url: URL } & Via;
-
-type Via =
-	/** No token yet. */
-	| { via: "none"; connection?: undefined }
-	/** The URL's own `jwt`, a per-peer credential, so every token rides AUTH. */
-	| { via: "peer"; connection: string }
-	/**
-	 * The URL's `auth` parameter, even before any token: the relay takes no token of its own, so
-	 * the first token's replacements wait for the next dial instead of riding AUTH.
-	 */
-	| { via: "auth"; connection?: string }
-	/** SETUP, and the URL's `jwt` too when an offered version has no SETUP token. */
-	| { via: "setup"; setup: string };
-
-/** The credential `presented` gives the connection, from the URL or SETUP. */
-function connectionOf(presented: Presentation): string | undefined {
-	return presented.via === "setup" ? presented.setup : presented.connection;
+/** What one dial presents, decided from its URL, the offered versions, and the tokens. @internal */
+export interface Presentation {
+	/** The URL to dial, carrying the connection credential when an offered version has no SETUP token. */
+	url: URL;
+	/** The token SETUP carries, unless the URL brought its own credential. */
+	setup?: string;
+	/** The credential the connection presents, from the URL or SETUP. Never also presented on AUTH. */
+	connection?: string;
+	/** Whether the URL carries it for a relay that takes no token of its own, so its replacements wait for the next dial instead of riding AUTH. */
+	carried?: boolean;
 }
 
 /** Where a dial carries its connection credential. @internal */
@@ -51,16 +37,15 @@ export interface Carrier {
  */
 export function credential(url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
 	const jwt = url.searchParams.get("jwt");
-	if (jwt) return { via: "peer", url, connection: jwt };
+	if (jwt) return { url, connection: jwt };
 	const first = tokens[0];
 	if (carrier.urlAuth) {
 		// Even with no token yet, so one that arrives later waits for the next dial.
-		return first === undefined
-			? { via: "auth", url }
-			: { via: "auth", url: withAuth(url, first), connection: first };
+		const carried = { url, carried: true };
+		return first === undefined ? carried : { ...carried, url: withAuth(url, first), connection: first };
 	}
-	if (first === undefined) return { via: "none", url };
-	return { via: "setup", url: carrier.setupToken ? url : withJwt(url, first), setup: first };
+	if (first === undefined) return { url };
+	return { url: carrier.setupToken ? url : withJwt(url, first), setup: first, connection: first };
 }
 
 /**
@@ -100,13 +85,32 @@ function withAuth(url: URL, credential: string): URL {
  * @internal
  */
 export function extra(credential: Presentation, tokens: readonly string[]): string[] {
-	const connection = connectionOf(credential);
-	const reserved = credential.via === "auth" ? tokens[0] : undefined;
-	return [...new Set(tokens)].filter((token) => token !== connection && token !== reserved);
+	const reserved = credential.carried ? tokens[0] : undefined;
+	return [...new Set(tokens)].filter((token) => token !== credential.connection && token !== reserved);
+}
+
+/**
+ * Where the peer stands on one configured token, from `Connection.watch`. Mirrors the Rust
+ * `moq_net::auth::TokenStatus`.
+ */
+export interface TokenStatus {
+	/**
+	 * The peer's latest verdict: undefined while it has none, such as before the first dial,
+	 * `null` once granted, in band or as the connection credential a dial carried, and an error
+	 * once it ends: the refusal or revocation, `Unsupported` when the session cannot carry it in
+	 * band, the close of a session that never answered the connection credential it carried, the
+	 * peer refusing a dial before any session (a typed `Unauthorized` close) for the connection
+	 * credential that dial carried, or the handle's end for a token held in band. Any other dial
+	 * that fails before it yields a session answers nothing here: `answered()` reports it.
+	 */
+	readonly verdict: Error | null | undefined;
+	/** Its own grant on the live session: undefined until the peer grants it in band, while no session is live, and once it ends. */
+	readonly grant: Grant | undefined;
 }
 
 interface Entry {
 	auth?: Pending;
+	pending: boolean;
 	/** Withdrawn by us, so its rejected answer is no refusal. */
 	withdrawn: boolean;
 	/** The peer's first verdict: `null` once granted, its refusal, or undefined while unanswered. */
@@ -129,7 +133,7 @@ export class Held {
 	#handle: Handle;
 	#credential: Presentation;
 	#entries = new Map<string, Entry>();
-	#retiring: Entry[] = [];
+	#retiring: [string, Entry][] = [];
 	#changed = new Signal(0);
 
 	constructor(handle: Handle, credential: Presentation) {
@@ -144,7 +148,7 @@ export class Held {
 
 	/** The credential the latest dial presented as the connection's, which no AUTH stream carries. */
 	get connection(): string | undefined {
-		return connectionOf(this.#credential);
+		return this.#credential.connection;
 	}
 
 	/** Whether `token` rides its own AUTH stream. */
@@ -158,6 +162,17 @@ export class Held {
 	 */
 	verdict(token: string): Error | null | undefined {
 		return this.#entries.get(token)?.answer;
+	}
+
+	/** Where the peer stands on `token` while it rides its own AUTH stream, or while it retires there with `retiring`. */
+	status(token: string, retiring = false): TokenStatus | undefined {
+		const entry = retiring
+			? this.#retiring.find(([replaced]) => replaced === token)?.[1]
+			: this.#entries.get(token);
+		if (!entry) return undefined;
+		const grant = entry.auth?.grant.peek();
+		// Granted in band by some session, whatever an earlier one first answered.
+		return { verdict: entry.end ?? (grant || entry.auth?.inband ? null : entry.answer), grant };
 	}
 
 	/** Why the peer ended the first of `tokens` that is held, for good. */
@@ -186,15 +201,16 @@ export class Held {
 			// Only a granted token keeps the grant wide; one refused or still unanswered, such as
 			// one retrying while its backend fails, is withdrawn at once so repeated updates never
 			// pile up retrying streams.
-			if (entry.auth?.held) this.#retiring.push(entry);
+			if (entry.auth?.held) this.#retiring.push([token, entry]);
 			else this.#withdraw(entry);
 		}
 		this.#entries = next;
+		this.#changed.update((n) => n + 1);
 		this.#settle();
 	}
 
 	#present(token: string): Entry {
-		const entry: Entry = { withdrawn: false };
+		const entry: Entry = { pending: true, withdrawn: false };
 		const refused = (err: unknown) => {
 			if (entry.withdrawn) return;
 			if (err instanceof Unsupported) console.debug("the peer takes no tokens in band");
@@ -208,6 +224,7 @@ export class Held {
 			refused(err);
 			entry.answer = error(err);
 			entry.end = entry.answer;
+			entry.pending = false;
 			return entry;
 		}
 		entry.auth = auth;
@@ -222,6 +239,7 @@ export class Held {
 				},
 			)
 			.finally(() => {
+				entry.pending = false;
 				this.#changed.update((n) => n + 1);
 				this.#settle();
 			});
@@ -240,9 +258,10 @@ export class Held {
 	}
 
 	#settle() {
-		if ([...this.#entries.values()].some((entry) => entry.answer === undefined)) return;
-		for (const entry of this.#retiring) this.#withdraw(entry);
+		if (this.#retiring.length === 0 || [...this.#entries.values()].some((entry) => entry.pending)) return;
+		for (const [, entry] of this.#retiring) this.#withdraw(entry);
 		this.#retiring = [];
+		this.#changed.update((n) => n + 1);
 	}
 }
 
@@ -270,11 +289,9 @@ export function heldOf(connection: Session): Held | undefined {
 
 /** The latest dial's session, whose own answer to the connection credential counts. */
 interface Connected {
-	/** The connection credential its dial presented. */
-	dialed?: string;
 	credential: Getter<Error | null | undefined>;
-	/** Stops watching {@link credential}. */
-	unwatch: () => void;
+	/** The connection credential's own grant on that session. */
+	grant: Getter<Grant | undefined>;
 	/** Why the session closed, once it did. */
 	closed?: Error;
 }
@@ -298,7 +315,11 @@ export class Verdict {
 	#fresh: string[];
 	// The first verdict on the latest set: null once granted.
 	#latched?: { outcome: Error | null };
+	// The connection credential the latest dial presented, once it connected or the peer refused it.
+	#dialed?: string;
 	#connected?: Connected;
+	// The peer's refusal of the latest dial before any session, which answers its connection credential.
+	#refused?: Error;
 	#held?: Held;
 	// Why the loop ended, which answers a set no session will.
 	#closed?: Error;
@@ -308,6 +329,8 @@ export class Verdict {
 	// Bumped whenever an input changes, so a waiting answer looks again.
 	#epoch = new Signal(0);
 	#stops: (() => void)[] = [];
+	// Stops watching the latest session's credential.
+	#unwatch?: () => void;
 
 	constructor(source: Getter<readonly string[]>, handle: Handle) {
 		this.#source = source;
@@ -339,7 +362,19 @@ export class Verdict {
 		this.#sync();
 		this.#record();
 		this.#gaveUp = undefined;
-		this.#disconnect();
+		this.#dialed = undefined;
+		this.#connected = undefined;
+		this.#refused = undefined;
+		this.#release();
+		this.#notify();
+	}
+
+	/** The peer refused the latest dial with `err` before any session, which answers the connection credential `connection` it carried. */
+	refused(connection: string, err: Error): void {
+		this.#sync();
+		this.#record();
+		this.#dialed = connection;
+		this.#refused = err;
 		this.#notify();
 	}
 
@@ -347,17 +382,15 @@ export class Verdict {
 	connected(session: Session): void {
 		this.#sync();
 		this.#record();
-		this.#disconnect();
+		this.#release();
 		const held = heldOf(session);
 		if (held && held !== this.#held) this.#stops.push(held.changed.subscribe(() => this.#notify()));
 		this.#held = held;
-		const credential = wireOf(session).auth.credential;
-		const connected: Connected = {
-			dialed: held?.connection,
-			credential,
-			unwatch: credential.subscribe(() => this.#notify()),
-		};
+		this.#dialed = held?.connection;
+		const auth = wireOf(session).auth;
+		const connected: Connected = { credential: auth.credential, grant: auth.credentialGrant };
 		this.#connected = connected;
+		this.#unwatch = connected.credential.subscribe(() => this.#notify());
 		void session.closed.then((end) => {
 			// The close is the answer of a session still unanswered: the loop redials with the same credential.
 			connected.closed = end ?? new Error("the session closed before the peer accepted its credential");
@@ -372,6 +405,27 @@ export class Verdict {
 		this.#notify();
 	}
 
+	/** Bumps whenever a token's verdict may have changed, for {@link status} readers. */
+	get epoch(): Getter<number> {
+		return this.#epoch;
+	}
+
+	/**
+	 * Where the peer stands on `token`: held on its own AUTH stream (a retiring one included while
+	 * its grant is held), or the connection credential the latest dial carried. Anything else
+	 * reads as unanswered with no grant.
+	 */
+	status(token: string): TokenStatus {
+		const held = this.#held?.status(token);
+		if (held) return held;
+		// The bound session's SETUP verdict on the token it carried outranks a predecessor's AUTH
+		// stream still retiring it.
+		if (this.#dialed !== undefined && token === this.#dialed) {
+			return { verdict: this.#credential(), grant: this.#connected?.grant.peek() };
+		}
+		return this.#held?.status(token, true) ?? { verdict: undefined, grant: undefined };
+	}
+
 	/** The tokens the source holds may have changed, such as a set the effect has yet to see. */
 	refresh(): void {
 		this.#notify();
@@ -382,7 +436,7 @@ export class Verdict {
 		this.#sync();
 		this.#record();
 		this.#closed ??= err;
-		this.#connected?.unwatch();
+		this.#release();
 		for (const stop of this.#stops.splice(0)) stop();
 		this.#notify();
 	}
@@ -401,10 +455,9 @@ export class Verdict {
 		this.#latched = undefined;
 	}
 
-	/** Forget the latest session: a new dial answers the connection credential from here. */
-	#disconnect(): void {
-		this.#connected?.unwatch();
-		this.#connected = undefined;
+	#release(): void {
+		this.#unwatch?.();
+		this.#unwatch = undefined;
 	}
 
 	#notify(): void {
@@ -415,14 +468,14 @@ export class Verdict {
 
 	/** The connection credential the latest dial presented, when the tokens still name it. */
 	#named(): string | undefined {
-		const connection = this.#connected?.dialed;
+		const connection = this.#dialed;
 		return connection !== undefined && this.#tokens.includes(connection) ? connection : undefined;
 	}
 
 	/** The peer's verdict on the connection credential: `null` once accepted, undefined while it has none or no session is live. */
 	#credential(): Error | null | undefined {
 		const connected = this.#connected;
-		if (!connected) return undefined;
+		if (!connected) return this.#refused;
 		// A session closed before the peer answered is cut off: its close is the answer.
 		const own = connected.credential.peek();
 		return own !== undefined ? own : connected.closed;

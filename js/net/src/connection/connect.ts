@@ -4,7 +4,17 @@ import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
 import type { Viewers } from "../bandwidth.ts";
-import { ConnectTimeout, error, fromClose, ProtocolViolation, sessionCause } from "../error.ts";
+import {
+	ConnectTimeout,
+	error,
+	fromClose,
+	ProtocolViolation,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamError,
+	sessionCause,
+} from "../error.ts";
 import type { Cost } from "../hop.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
@@ -509,7 +519,7 @@ async function connectInner(
 		publish: props.publish,
 		handle: props.auth,
 		client: true,
-		token: presented.via === "setup" ? new TextEncoder().encode(presented.setup) : undefined,
+		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		...link(props),
@@ -518,7 +528,7 @@ async function connectInner(
 	if (props.transport) {
 		const transport = props.transport;
 		void abort.then(() => transport.close());
-		return [await connectTransport(url, transport, wiring(dial), offered.setup), dial];
+		return [await connectTransport(url, transport, wiring(dial), offered.setup).catch(refusing(dial)), dial];
 	}
 
 	const websocketUrl = fallbackDial?.url ?? url;
@@ -549,7 +559,9 @@ async function connectInner(
 	}
 	// The remaining setup is identical whether the transport was raced or supplied.
 	const won = websocket && fallbackDial ? fallbackDial : dial;
-	const connection = await connectTransport(url, session as WebTransport, wiring(won), offered.setup);
+	const connection = await connectTransport(url, session as WebTransport, wiring(won), offered.setup).catch(
+		refusing(won),
+	);
 	if (websocket && raced) {
 		const forget = () => websocketWon.delete(server);
 		void connection.closed.then(forget, forget);
@@ -612,6 +624,33 @@ async function dialRace(
 	closeLosers(contenders, session);
 
 	return session;
+}
+
+// The connection credential a dial carried, by the error its peer refused it with.
+const refusals = new WeakMap<Error, string>();
+
+/**
+ * The connection credential the peer refused with `err` before any session, such as with a
+ * typed `Unauthorized` close of SETUP. Undefined for any other failure.
+ *
+ * @internal
+ */
+export function refusedCredential(err: unknown): string | undefined {
+	return err instanceof Error ? refusals.get(err) : undefined;
+}
+
+/**
+ * Rethrow a dial's failure, first noting the connection credential `presented` carried when the
+ * failure is the peer refusing it as `Unauthorized`. Mirrors the Rust `moq_tokio::Error::connect_error`.
+ */
+function refusing(presented: Presentation): (err: unknown) => never {
+	return (err) => {
+		const refused =
+			(err instanceof SessionError && err.code === SessionCode.Unauthorized) ||
+			(err instanceof StreamError && err.code === StreamCode.Unauthorized);
+		if (refused && presented.connection !== undefined) refusals.set(err, presented.connection);
+		throw err;
+	};
 }
 
 async function connectTransport(

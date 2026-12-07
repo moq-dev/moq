@@ -951,6 +951,21 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 	}
 
+	/// Report that the peer refused the dial asked for with `err` before any session, such as
+	/// with HTTP 401, and why as `refusal`. The connection credential that dial carried takes
+	/// `refusal` as its verdict, and the walk settles as for [`Verdict::Settled`].
+	///
+	/// Ignored unless a dial is in flight, as after [`Action::Abandon`].
+	pub fn refused(&mut self, now: Instant, err: E, refusal: Error) {
+		if !matches!(self.phase, Phase::Dialing(_)) {
+			return;
+		}
+		if let Some(tokens) = &self.tokens {
+			tokens.refused(refusal);
+		}
+		self.fail(now, err, Verdict::Settled);
+	}
+
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.
