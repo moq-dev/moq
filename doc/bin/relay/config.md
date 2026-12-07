@@ -375,9 +375,13 @@ duration = "30s"                     # Set the cache idle window and cap every t
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
-when set), checked every five seconds, and shrinks the cache toward it as
-publishers write. It is a target, not a hard bound: a burst of writes between
-checks can overshoot it, and the newest group of every live track is kept
+when set). It checks again each time the cache grows by a quarter of the headroom
+(between 1 MiB and 64 MiB) and, on Linux with memory pressure stall information
+(PSI, unprivileged since kernel 6.5), whenever memory pressure stalls the relay's
+cgroup or the host; elsewhere it also checks every five seconds. A shrink evicts
+the stalest cached groups at once, even while publishers are idle. It is a
+target, not a hard bound: memory taken outside the cache between checks can
+overshoot it, and the newest group of every live track is kept
 whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
 the cache at an absolute size. `headroom = "none"` removes the governor, so the
 cache grows without bound unless `capacity` is set: only run that where every

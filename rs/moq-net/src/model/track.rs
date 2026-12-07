@@ -86,6 +86,17 @@ const EVICT_SLACK: usize = 64;
 /// groups, small enough that a write never scans a long queue.
 const EVICT_SCAN: usize = 4;
 
+/// What a debt payment may shed once no stale whole group is left to evict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payment {
+	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
+	/// records, so a writing track never grows without bound.
+	Write,
+	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
+	/// a judgment, which only a write's growth justifies.
+	Shrink,
+}
+
 /// One pass over the eviction order at a fixed cache time.
 #[derive(Clone, Copy)]
 pub(super) struct ExpiryScan {
@@ -4546,12 +4557,30 @@ impl TrackState {
 				// Cap each payment at twice what was written so one write never dumps
 				// a deep backlog at once; the remainder carries to the next write.
 				let cap = written.saturating_mul(2);
-				self.pay_debt(pool, cap);
+				self.pay_debt(pool, cap, Payment::Write);
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
 			None => self.debt = 0,
 		}
+	}
+
+	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
+	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
+	/// never records, frames being read, or the live edge. Returns what it freed.
+	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
+		let pool = self.cache.pool().clone();
+		self.debt = self.debt.max(share).min(pool.reclaimable());
+		let mut paid = 0u64;
+		// One payment examines a handful of groups, so keep paying while each frees something.
+		while self.debt > 0 && paid < share {
+			let freed = self.pay_debt(&pool, share - paid, Payment::Shrink);
+			if freed == 0 {
+				break;
+			}
+			paid = paid.saturating_add(freed);
+		}
+		paid
 	}
 
 	/// Whether this track's oldest evictable group was accessed at or before the
@@ -4582,7 +4611,10 @@ impl TrackState {
 	/// is larger than the remaining debt it is left in place and the debt carries
 	/// over, so a small write never evicts a huge group (once the debt does cover
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
-	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64) -> u64 {
+	///
+	/// A [`Payment::Shrink`] stops after the whole groups: with no write to pay for, nothing
+	/// justifies costing a reader its records or the frames it is reading.
+	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
 		let mut paid = 0u64;
 		let mut scanned = 0usize;
@@ -4633,7 +4665,8 @@ impl TrackState {
 			// The full footprint including overhead, so even empty groups repay
 			// their share of the budget when evicted.
 			let size = slot.cache_size();
-			if size > self.debt {
+			// A shrink has no later write to carry the rest to, so its last victim may overshoot.
+			if size > self.debt && payment == Payment::Write {
 				self.evict.push_front((key, stamp));
 				return paid;
 			}
@@ -4646,6 +4679,9 @@ impl TrackState {
 			let freed = size.saturating_sub(self.lost_bill.size().saturating_sub(billed));
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(size);
+		}
+		if payment == Payment::Shrink {
+			return paid;
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -32683,6 +32719,71 @@ mod test {
 		assert!(subscriber.assert_group().start > 0, "evicted group is not delivered");
 	}
 
+	/// A shrink below what idle tracks cache evicts their stalest groups at once, across
+	/// tracks and with no write behind it, keeping every live edge.
+	#[test]
+	fn a_shrink_evicts_idle_groups_without_a_write() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..8 {
+			finished_group(&mut a, 10_000);
+			finished_group(&mut b, 10_000);
+		}
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		assert!(pool.used() >= 16 * group, "everything cached: {}", pool.used());
+
+		// Room for the two live edges and two more groups: neither track writes again.
+		pool.resize(4 * group);
+		assert!(
+			pool.used() <= 4 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the target: {}",
+			pool.used()
+		);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives");
+			assert!(consumer.peek_group(0).is_none(), "the stalest group went first");
+		}
+
+		// A target below the live edges evicts everything else and keeps them.
+		pool.resize(0);
+		for producer in [&a, &b] {
+			let consumer = producer.consume();
+			assert!(consumer.peek_group(7).is_some(), "the live edge survives a zero target");
+			assert!(
+				(0..7).all(|key| consumer.peek_group(key).is_none()),
+				"nothing else stays"
+			);
+		}
+	}
+
+	/// A shrink evicts the stalest groups first: one written since outlives them.
+	#[test]
+	fn a_shrink_evicts_the_stalest_groups_first() {
+		let (mut producer, pool) = pooled_producer(u64::MAX / 2);
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+		pool.step(Duration::from_secs(1));
+		finished_group(&mut producer, 10_000);
+		finished_group(&mut producer, 10_000);
+
+		// Room for the live edge and one more group: the stale two go, the fresh one stays.
+		pool.resize(2 * (10_000 + cache::ENTRY_OVERHEAD) + cache::ENTRY_OVERHEAD);
+		let consumer = producer.consume();
+		assert!(consumer.peek_group(0).is_none(), "the stale group went");
+		assert!(consumer.peek_group(1).is_none(), "the stale group went");
+		assert!(consumer.peek_group(2).is_some(), "the group written since stays");
+		assert!(consumer.peek_group(3).is_some(), "the live edge stays");
+	}
+
 	/// A plain reader inflating a finished compressed track pays the debt its inflated copies
 	/// add, though no writer is left to: the pool returns to its capacity.
 	#[test]
@@ -37268,12 +37369,12 @@ mod test {
 			fill.next_run().is_some_and(|run| run.contains(&9)),
 			"the fill awaits group 9"
 		);
-		// Group 9 lands from elsewhere, held for the fill, and a debt evicts it with no room to
-		// hold it again.
+		// Group 9 lands from elsewhere, held for the fill, and a shrink evicts it at once with
+		// no room to hold it again.
 		write_sized(producer.create_empty(group::Info { start: 9 }).map(Some), 9, 100_000);
 		assert!(producer.state.read().fill_holds.holds(9), "held as it lands");
 		pool.resize(pool.pinned() + 1_000);
-		producer.evict_for_debt(9);
+		assert!(!producer.state.read().lookup.contains_key(&9), "the shrink evicted group 9");
 		assert!(
 			fill.unfit().iter().eq(std::iter::once(&(9..10))),
 			"group 9 does not fit"
@@ -39466,9 +39567,14 @@ mod test {
 				..Default::default()
 			}])
 		};
+		// Tracks opened in an inert pool, so the shrink below is paid on hand-out: a shrink
+		// evicts at once from a track opened under a capacity, before the hand-out this
+		// exercises.
 		// Plain subscriber under pool debt.
 		{
-			let (producer, pool) = pooled_producer(1 << 20);
+			let pool = cache::Pool::unbounded();
+			let producer = track_producer_pooled("test", pool.clone());
+			pool.resize(1 << 20);
 			producer.received();
 			let mut sub = producer.subscribe(from_zero());
 			// Mark as drop-reporting (as TrackRun does before receiving groups).
@@ -39499,7 +39605,7 @@ mod test {
 		}
 		// Front (resume) subscriber under pool debt.
 		{
-			let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 20));
+			let pool = crate::cache::Pool::unbounded();
 			let broadcast = Arc::new(broadcast::Info {
 				pool: pool.clone(),
 				..Default::default()
@@ -39511,6 +39617,7 @@ mod test {
 			let source = Producer::new(broadcast, "sparse", crate::track::Info::timed());
 			source.received();
 			routes.serve(source.consume());
+			pool.resize(1 << 20);
 
 			let mut sub = match logical.consume().subscribe(from_zero()).poll_ok(&kio::Waiter::noop()) {
 				Poll::Ready(Ok(sub)) => sub,
