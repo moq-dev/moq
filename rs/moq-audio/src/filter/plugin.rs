@@ -1,0 +1,483 @@
+//! Third-party CLAP and VST3 plugins, hosted out of process.
+//!
+//! Each [`Plugin`] in a chain runs in its own host process, started from
+//! [`Host`], so a plugin that crashes or hangs takes down only its filter. The
+//! audio path never waits on that process: each block goes to the host as it
+//! arrives and the chain emits audio a fixed delay later, taking the host's
+//! answer if it has come back and the unfiltered block if it has not. A plugin
+//! that keeps missing is stopped and shows as
+//! [`Status::Failed`](super::Status::Failed).
+//!
+//! Loading a plugin runs its code with this process's privileges: only load
+//! files the user chose, never a path a peer sent.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{Filter, Reporter, Stage, Status};
+use crate::Error;
+
+mod protocol;
+use protocol::{Request, Response, Standard};
+
+#[cfg(feature = "plugin-host")]
+mod host;
+#[cfg(feature = "plugin-host")]
+pub use host::serve;
+
+/// The delay a plugin adds at least: what its host has to answer each block in.
+const LATENCY: Duration = Duration::from_millis(20);
+
+/// Time a block's answer gets on top of the block's own length, when a source
+/// delivers blocks too long for [`LATENCY`].
+const BUDGET: Duration = Duration::from_millis(10);
+
+/// Blocks in flight to a host before more pass through unfiltered.
+const QUEUE: usize = 8;
+
+/// How much one missed block counts against a plugin, against one answered
+/// block that counts back. A plugin fails once the misses reach [`FAILURE`],
+/// so five misses in a row fail it, as does missing more than one block in
+/// eleven for long.
+const MISS: u32 = 10;
+const FAILURE: u32 = 50;
+
+/// A block's request number and the host's samples for it.
+type Answer = (u64, Vec<f32>);
+
+/// A CLAP or VST3 plugin to load into a chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Plugin {
+	/// The plugin file or bundle, ending in `.clap` or `.vst3`.
+	pub path: PathBuf,
+	/// Which plugin in that file: a CLAP plugin id, or a VST3 class id as 32
+	/// hex digits. `None` takes the first effect in the file.
+	pub id: Option<String>,
+	/// The program that hosts it.
+	pub host: Host,
+}
+
+impl Plugin {
+	/// The first plugin in `path`, hosted by the default [`Host`].
+	pub fn new(path: impl Into<PathBuf>) -> Self {
+		Self {
+			path: path.into(),
+			id: None,
+			host: Host::default(),
+		}
+	}
+
+	fn standard(&self) -> Result<Standard, Error> {
+		match self.path.extension().and_then(|extension| extension.to_str()) {
+			Some(extension) if extension.eq_ignore_ascii_case("clap") => Ok(Standard::Clap),
+			Some(extension) if extension.eq_ignore_ascii_case("vst3") => Ok(Standard::Vst3),
+			_ => Err(Error::Unsupported(format!(
+				"{} is neither a .clap nor a .vst3 plugin",
+				self.path.display()
+			))),
+		}
+	}
+
+	pub(super) fn build(&self, sample_rate: u32, channels: usize, reporter: Reporter) -> PluginStage {
+		let delay = frames(LATENCY, sample_rate);
+		let mut pending = VecDeque::new();
+		pending.push_back(Chunk {
+			seq: None,
+			dry: vec![0.0; delay * channels],
+			wet: None,
+			used: Some(false),
+			offset: 0,
+		});
+		let link = Arc::new(Link {
+			reporter: Mutex::new(reporter),
+			child: Mutex::new(None),
+			status: Mutex::new(Status::Loading),
+			retired: AtomicBool::new(false),
+		});
+		let (requests, responses) = match self.start(sample_rate, channels, &link) {
+			Ok(io) => (Some(io.0), Some(io.1)),
+			Err(error) => {
+				link.fail(error);
+				(None, None)
+			}
+		};
+		PluginStage {
+			settings: self.clone(),
+			sample_rate,
+			channels,
+			delay,
+			budget: frames(BUDGET, sample_rate),
+			pending,
+			seq: 0,
+			requests,
+			responses,
+			misses: 0,
+			link,
+		}
+	}
+
+	/// Spawn the host and the two threads that talk to it.
+	fn start(
+		&self,
+		sample_rate: u32,
+		channels: usize,
+		link: &Arc<Link>,
+	) -> Result<(SyncSender<Request>, Receiver<Answer>), Error> {
+		let standard = self.standard()?;
+		let mut child = Command::new(&self.host.program)
+			.args(&self.host.args)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			// The host reports failures over the protocol; a plugin's own logging is noise here.
+			.stderr(Stdio::null())
+			.spawn()
+			.map_err(|error| Error::Plugin(format!("starting {}: {error}", self.host.program.display())))?;
+		let stdin = child.stdin.take().expect("piped");
+		let stdout = child.stdout.take().expect("piped");
+		*link.child.lock().expect("not poisoned") = Some(child);
+
+		let open = Request::Open {
+			standard,
+			path: self.path.clone(),
+			id: self.id.clone(),
+			sample_rate,
+			channels: channels as u32,
+			max_frames: protocol::MAX_FRAMES,
+		};
+		let (requests, queued) = std::sync::mpsc::sync_channel(QUEUE);
+		let (answered, responses) = std::sync::mpsc::sync_channel(QUEUE);
+		let writer = link.clone();
+		std::thread::Builder::new()
+			.name("moq-audio-plugin-writer".into())
+			.spawn(move || writer.write(stdin, open, queued))
+			.map_err(|error| Error::Plugin(format!("starting the plugin writer: {error}")))?;
+		let reader = link.clone();
+		std::thread::Builder::new()
+			.name("moq-audio-plugin-reader".into())
+			.spawn(move || reader.read(stdout, answered))
+			.map_err(|error| Error::Plugin(format!("starting the plugin reader: {error}")))?;
+		Ok((requests, responses))
+	}
+}
+
+/// The program a [`Plugin`] runs in.
+///
+/// The default is the `moq-audio-plugin-host` binary, built with the
+/// `plugin-host` feature, beside the running executable. An application that
+/// ships a single executable can point this at itself, with arguments that
+/// make its `main` call [`serve`] (with the `plugin-host` feature) first thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Host {
+	/// The executable.
+	pub program: PathBuf,
+	/// Its arguments.
+	pub args: Vec<OsString>,
+}
+
+impl Host {
+	/// Run `program` with no arguments.
+	pub fn new(program: impl Into<PathBuf>) -> Self {
+		Self {
+			program: program.into(),
+			args: Vec::new(),
+		}
+	}
+}
+
+impl Default for Host {
+	fn default() -> Self {
+		let name = format!("moq-audio-plugin-host{}", std::env::consts::EXE_SUFFIX);
+		// Without a known executable path, the bare name fails to start with a clear error.
+		let program = std::env::current_exe()
+			.ok()
+			.and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+			.unwrap_or_else(|| PathBuf::from(name));
+		Self::new(program)
+	}
+}
+
+fn frames(time: Duration, sample_rate: u32) -> usize {
+	(time.as_secs_f64() * f64::from(sample_rate)).ceil() as usize
+}
+
+/// What the stage and its host threads share.
+struct Link {
+	reporter: Mutex<Reporter>,
+	/// The host process, until it has been reaped.
+	child: Mutex<Option<Child>>,
+	/// The plugin's latest status, which the chain reads back on a rebuild.
+	status: Mutex<Status>,
+	/// The stage is gone, so nothing more is reported.
+	retired: AtomicBool,
+}
+
+impl Link {
+	fn report(&self, status: Status) {
+		let mut current = self.status.lock().expect("not poisoned");
+		// A failure is final for this host, as is the stage going away: the host
+		// exiting after that is expected, not news.
+		if matches!(*current, Status::Failed(_)) || self.retired.load(Ordering::Acquire) {
+			return;
+		}
+		*current = status.clone();
+		self.reporter.lock().expect("not poisoned").set(status);
+	}
+
+	/// Stop the host for good and report why.
+	fn fail(&self, error: Error) {
+		self.report(Status::Failed(error.to_string()));
+		self.kill();
+	}
+
+	fn kill(&self) {
+		if let Some(child) = self.child.lock().expect("not poisoned").as_mut() {
+			// Already exited is fine: the reader reaps it.
+			let _ = child.kill();
+		}
+	}
+
+	/// Feed the host its open request and then blocks, until either side goes away.
+	fn write(&self, stdin: ChildStdin, open: Request, queued: Receiver<Request>) {
+		let mut stdin = BufWriter::new(stdin);
+		let mut send = |request: &Request| request.write(&mut stdin).and_then(|()| stdin.flush());
+		if let Err(error) = send(&open) {
+			self.fail(Error::Plugin(format!("sending the plugin its format: {error}")));
+			return;
+		}
+		// Ends when the stage drops its sender, which closes stdin and lets the host exit.
+		for request in queued {
+			if let Err(error) = send(&request) {
+				self.fail(Error::Plugin(format!("sending the plugin audio: {error}")));
+				return;
+			}
+		}
+	}
+
+	/// Collect the host's answers until it exits, then reap it.
+	fn read(&self, stdout: ChildStdout, answered: SyncSender<Answer>) {
+		let mut stdout = BufReader::new(stdout);
+		let failure = loop {
+			match Response::read(&mut stdout) {
+				Ok(Some(Response::Opened { .. })) => self.report(Status::Running),
+				Ok(Some(Response::Processed { seq, samples })) => {
+					// A full queue means the stage stopped draining, which only a dropped stage does.
+					if answered.send((seq, samples)).is_err() {
+						break None;
+					}
+				}
+				Ok(Some(Response::Failed { message })) => break Some(Error::Plugin(message)),
+				Ok(None) => break Some(Error::Plugin("the plugin host exited".into())),
+				Err(error) => break Some(Error::Plugin(format!("reading from the plugin host: {error}"))),
+			}
+		};
+		if let Some(error) = failure {
+			self.fail(error);
+		}
+		let child = self.child.lock().expect("not poisoned").take();
+		if let Some(mut child) = child {
+			let _ = child.kill();
+			// Reaps the process so it does not linger as a zombie.
+			let _ = child.wait();
+		}
+	}
+}
+
+/// One block sent to the host, waiting to go out.
+struct Chunk {
+	/// The block's request number, or `None` for one never sent.
+	seq: Option<u64>,
+	dry: Vec<f32>,
+	wet: Option<Vec<f32>>,
+	/// Whether the block goes out filtered, decided when it starts going out.
+	used: Option<bool>,
+	/// Samples of it already gone out.
+	offset: usize,
+}
+
+/// A plugin in a running chain.
+pub(super) struct PluginStage {
+	settings: Plugin,
+	sample_rate: u32,
+	channels: usize,
+	/// Frames between a block arriving and going out.
+	delay: usize,
+	/// Frames a block's answer gets beyond its own length.
+	budget: usize,
+	pending: VecDeque<Chunk>,
+	seq: u64,
+	/// `None` once the host failed.
+	requests: Option<SyncSender<Request>>,
+	responses: Option<Receiver<Answer>>,
+	/// The leaky miss count, see [`MISS`].
+	misses: u32,
+	link: Arc<Link>,
+}
+
+impl PluginStage {
+	/// Stop talking to a failed host.
+	fn stop(&mut self) {
+		self.requests = None;
+		self.responses = None;
+		self.link.kill();
+	}
+
+	/// Take every answer that has come back.
+	fn collect(&mut self) {
+		let Some(responses) = self.responses.take() else { return };
+		loop {
+			match responses.try_recv() {
+				Ok((seq, samples)) => {
+					let Some(chunk) = self.pending.iter_mut().find(|chunk| chunk.seq == Some(seq)) else {
+						// Too late: that block already went out unfiltered.
+						continue;
+					};
+					let wrong = if samples.len() != chunk.dry.len() {
+						Some(format!(
+							"the plugin answered {} samples for a block of {}",
+							samples.len(),
+							chunk.dry.len()
+						))
+					} else if samples.iter().any(|sample| !sample.is_finite()) {
+						// One NaN would poison every filter and encoder after this one.
+						Some("the plugin produced samples that are not finite numbers".to_string())
+					} else {
+						None
+					};
+					if let Some(error) = wrong {
+						self.link.fail(Error::Plugin(error));
+						self.stop();
+						return;
+					}
+					chunk.wet = Some(samples);
+				}
+				Err(TryRecvError::Empty) => break,
+				Err(TryRecvError::Disconnected) => {
+					self.stop();
+					return;
+				}
+			}
+		}
+		self.responses = Some(responses);
+	}
+
+	/// Score one block that went out, filtered or not.
+	fn score(&mut self, filtered: bool) {
+		if filtered {
+			self.misses = self.misses.saturating_sub(1);
+			return;
+		}
+		self.misses += MISS;
+		if self.misses >= FAILURE {
+			let error = Error::Plugin(format!(
+				"the plugin kept missing its {} ms deadline",
+				(self.delay * 1000).div_ceil(self.sample_rate as usize)
+			));
+			self.link.fail(error);
+			self.stop();
+		}
+	}
+}
+
+impl Stage for PluginStage {
+	fn process(&mut self, block: &mut Vec<f32>) {
+		let frames = block.len() / self.channels;
+		// A source whose blocks outgrow the delay could never be answered in
+		// time, so the delay grows to fit, emitting less this once.
+		let emit = if frames + self.budget > self.delay {
+			let grow = frames + self.budget - self.delay;
+			self.delay += grow;
+			frames - grow.min(frames)
+		} else {
+			frames
+		};
+
+		let running = *self.link.status.lock().expect("not poisoned") == Status::Running;
+		let mut seq = None;
+		if running && let Some(requests) = &self.requests {
+			let request = Request::Process {
+				seq: self.seq,
+				samples: block.clone(),
+			};
+			match requests.try_send(request) {
+				Ok(()) => seq = Some(self.seq),
+				// The host is behind: this block goes out unfiltered and counts as a miss.
+				Err(TrySendError::Full(_)) => self.score(false),
+				Err(TrySendError::Disconnected(_)) => self.stop(),
+			}
+			self.seq += 1;
+		}
+		self.pending.push_back(Chunk {
+			seq,
+			dry: std::mem::take(block),
+			wet: None,
+			used: None,
+			offset: 0,
+		});
+		self.collect();
+
+		let mut want = emit * self.channels;
+		block.reserve(want);
+		while want > 0 {
+			let Some(chunk) = self.pending.front_mut() else { break };
+			if chunk.used.is_none() {
+				// Decided once per block, so a late answer never splices into the middle of one.
+				let used = chunk.wet.is_some();
+				chunk.used = Some(used);
+				if chunk.seq.is_some() {
+					self.score(used);
+				}
+			}
+			let Some(chunk) = self.pending.front_mut() else { break };
+			let source = match (chunk.used, &chunk.wet) {
+				(Some(true), Some(wet)) => wet,
+				_ => &chunk.dry,
+			};
+			let take = want.min(source.len() - chunk.offset);
+			block.extend_from_slice(&source[chunk.offset..chunk.offset + take]);
+			chunk.offset += take;
+			want -= take;
+			if chunk.offset == source.len() {
+				self.pending.pop_front();
+			}
+		}
+	}
+
+	fn latency(&self) -> usize {
+		self.delay
+	}
+
+	fn update(&mut self, filter: &Filter, reporter: &Reporter) -> bool {
+		let Filter::Plugin(plugin) = filter else { return false };
+		if *plugin != self.settings {
+			return false;
+		}
+		// The same plugin keeps its host; it reports into the new list from now on.
+		*self.link.reporter.lock().expect("not poisoned") = reporter.clone();
+		true
+	}
+
+	fn status(&self) -> Status {
+		self.link.status.lock().expect("not poisoned").clone()
+	}
+}
+
+impl Drop for PluginStage {
+	fn drop(&mut self) {
+		self.link.retired.store(true, Ordering::Release);
+		self.requests = None;
+		// A hung plugin never reads to the end of its input, so do not wait for it.
+		self.link.kill();
+	}
+}
+
+#[cfg(all(test, feature = "plugin-host"))]
+mod tests;

@@ -15,6 +15,8 @@
 //! A microphone that can hear the speaker takes an
 //! `aec::Control` through `Config::aec`, which runs
 //! in that same callback so the buffers leaving here are already clean.
+//! [`Config::filters`] then runs its [`filter::Chain`](crate::filter::Chain) on
+//! each buffer before it fans out.
 
 use std::task::Poll;
 use std::time::Duration;
@@ -104,6 +106,14 @@ pub struct Config {
 	/// Requires the `playback` feature.
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub aec: Option<crate::aec::Control>,
+
+	/// The filters this source runs before its samples fan out, so every
+	/// consumer reads the filtered sound. Empty by default; change it at any
+	/// time through [`filter::Chain::set`](crate::filter::Chain::set).
+	///
+	/// One running source per chain: another [`Producer::open`] with the same
+	/// chain fails with [`Error::Busy`] until this one is dropped.
+	pub filters: crate::filter::Chain,
 }
 
 /// One buffer read from a capture source.
@@ -312,21 +322,27 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 pub struct Producer {
 	stream: Stream,
 	shared: fanout::Producer,
+	filters: crate::filter::Runner,
 }
 
 impl Producer {
 	/// Open the selected device once and fix the layout for all consumers.
 	pub async fn open(config: Config) -> Result<Self, Error> {
 		let stream = open(&config).await?;
-		Self::from_stream(stream, config.source)
+		Self::from_stream(stream, config.source, &config.filters)
 	}
 
-	fn from_stream(stream: Stream, source: Source) -> Result<Self, Error> {
+	fn from_stream(stream: Stream, source: Source, filters: &crate::filter::Chain) -> Result<Self, Error> {
 		let layout = stream.layout();
 		let mut input = crate::encode::Input::new(layout.sample_rate, device_layout(layout.channels)?);
 		input.format = crate::Format::F32;
+		let filters = filters.attach(&input)?;
 		let shared = fanout::Producer::new(input, source, stream.device().cloned());
-		Ok(Self { stream, shared })
+		Ok(Self {
+			stream,
+			shared,
+			filters,
+		})
 	}
 
 	/// Start an independent reader at the next captured buffer.
@@ -352,9 +368,16 @@ impl Producer {
 					}
 					// Return the callback pool allocation before publishing. A retained reader
 					// can own an Arc indefinitely without starving the realtime buffer pool.
+					let captured = samples.captured.unwrap_or_else(Instant::now);
+					let filtered = self.filters.process(&samples.data, captured);
+					gap |= filtered.restarted;
+					if filtered.data.is_empty() {
+						// A filter's delay grew by the whole buffer; the gap waits for the next one.
+						continue;
+					}
 					let buffer = Buffer {
-						data: samples.data.as_slice().into(),
-						captured: samples.captured.unwrap_or_else(Instant::now),
+						data: filtered.data.into(),
+						captured: filtered.captured,
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
@@ -920,6 +943,7 @@ pub(crate) fn test_source_with(sample_rate: u32, channels: u32) -> (Producer, ki
 			samples: samples.clone(),
 		},
 		Source::default(),
+		&crate::filter::Chain::default(),
 	)
 	.unwrap();
 	(producer, samples)

@@ -1,0 +1,235 @@
+//! A chain against the real `moq-audio-plugin-host` binary and the `test_plugins` example.
+//!
+//! Real time: the host is another process, so each test paces its blocks like
+//! a capture callback would.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::super::{Chain, Filter, Status};
+use super::{Host, Plugin, Standard};
+use crate::Layout;
+use crate::encode::Input;
+use moq_net::clock::Instant;
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 480;
+const CHANNELS: usize = 2;
+/// How long a host gets to load before a test gives up.
+const LOAD: Duration = Duration::from_secs(10);
+
+/// The host binary, which cargo builds beside the test binaries' `deps` directory.
+fn host() -> Host {
+	let exe = std::env::current_exe().expect("the test binary's path");
+	let dir = exe.parent().and_then(Path::parent).expect("a target directory");
+	let program = dir.join(format!("moq-audio-plugin-host{}", std::env::consts::EXE_SUFFIX));
+	assert!(
+		program.exists(),
+		"{} is missing: build it with `cargo build -p moq-audio --features plugin-host --bins`",
+		program.display()
+	);
+	Host::new(program)
+}
+
+/// The test plugin library under the extension `standard` loads it by.
+fn library(standard: Standard) -> PathBuf {
+	let library = super::host::test_plugins();
+	let extension = match standard {
+		Standard::Clap => "clap",
+		Standard::Vst3 => "vst3",
+	};
+	let path = library.with_file_name(format!("test_plugins.{extension}"));
+	if !path.exists() {
+		// Concurrent tests may race to make the same link; any of them winning is fine.
+		#[cfg(unix)]
+		let linked = std::os::unix::fs::symlink(&library, &path);
+		#[cfg(not(unix))]
+		let linked = std::fs::hard_link(&library, &path);
+		if let Err(error) = linked
+			&& !path.exists()
+		{
+			panic!("linking {}: {error}", path.display());
+		}
+	}
+	path
+}
+
+fn plugin(standard: Standard, id: Option<&str>) -> Plugin {
+	let mut plugin = Plugin::new(library(standard));
+	plugin.id = id.map(str::to_owned);
+	plugin.host = host();
+	plugin
+}
+
+fn chain(plugin: Plugin) -> Chain {
+	let chain = Chain::default();
+	chain.set(vec![Filter::Plugin(plugin)]).unwrap();
+	chain
+}
+
+/// Wait until the plugin's status satisfies `done`, failing the test after [`LOAD`].
+async fn status(chain: &mut Chain, done: impl Fn(&Status) -> bool) -> Status {
+	let wait = async {
+		let mut current = chain.status();
+		while !done(&current[0]) {
+			current = chain.changed().await;
+		}
+		current.swap_remove(0)
+	};
+	kio::clock::timeout(LOAD, wait)
+		.await
+		.unwrap_or_else(|_| panic!("the plugin never got there: {:?}", chain.status()))
+}
+
+/// A block whose samples count up from `start`, so every block differs.
+fn block(start: usize) -> Vec<f32> {
+	(0..BLOCK * CHANNELS)
+		.map(|index| ((start + index) % 1000) as f32 / 1000.0)
+		.collect()
+}
+
+/// Feed `count` blocks at the capture's own pace, and return what came out.
+///
+/// A chain that waited on a hung host would never get through these.
+async fn feed(runner: &mut crate::filter::Runner, count: usize) -> (Vec<f32>, Vec<f32>) {
+	let mut input = Vec::new();
+	let mut output = Vec::new();
+	for index in 0..count {
+		let block = block(index * BLOCK * CHANNELS);
+		output.extend_from_slice(runner.process(&block, Instant::now()).data);
+		input.extend(block);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+	}
+	(input, output)
+}
+
+/// Split the output into the blocks that went in, delayed by `delay` frames,
+/// and say which came out filtered (halved) and which unfiltered.
+fn classify(input: &[f32], output: &[f32], delay: usize) -> Vec<bool> {
+	let delay = delay * CHANNELS;
+	assert!(output[..delay].iter().all(|sample| *sample == 0.0));
+	output[delay..]
+		.chunks(BLOCK * CHANNELS)
+		.zip(input.chunks(BLOCK * CHANNELS))
+		.map(|(out, dry)| {
+			let halved = out.iter().zip(dry).all(|(out, dry)| *out == dry * 0.5);
+			let unfiltered = out.iter().zip(dry).all(|(out, dry)| out == dry);
+			assert!(halved || unfiltered, "a block was spliced from both");
+			halved && !unfiltered
+		})
+		.collect()
+}
+
+async fn halves(standard: Standard, id: &str) {
+	let mut chain = chain(plugin(standard, Some(id)));
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+	let (input, output) = feed(&mut runner, 100).await;
+	let filtered = classify(&input, &output, 960);
+	// Every block is either filtered or passed whole; a loaded host answers nearly all.
+	let hits = filtered.iter().filter(|hit| **hit).count();
+	assert!(
+		hits * 10 >= filtered.len() * 9,
+		"only {hits} of {} blocks filtered",
+		filtered.len()
+	);
+	assert_eq!(chain.status(), vec![Status::Running]);
+}
+
+#[tokio::test]
+async fn a_clap_plugin_filters_the_source() {
+	kio::clock::host_time();
+	halves(Standard::Clap, "dev.moq.test.half").await;
+}
+
+#[tokio::test]
+async fn a_vst3_plugin_filters_the_source() {
+	kio::clock::host_time();
+	halves(Standard::Vst3, "6D6F714148616C6650726F6300000001").await;
+}
+
+#[tokio::test]
+async fn a_hung_plugin_is_bypassed_and_reported() {
+	kio::clock::host_time();
+	let mut chain = chain(plugin(Standard::Clap, Some("dev.moq.test.hang")));
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+	let (input, output) = feed(&mut runner, 20).await;
+	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
+	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
+	assert!(
+		matches!(&failed, Status::Failed(message) if message.contains("deadline")),
+		"{failed:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_crashed_plugin_is_bypassed_and_reported() {
+	kio::clock::host_time();
+	let mut chain = chain(plugin(Standard::Clap, Some("dev.moq.test.crash")));
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+	let (input, output) = feed(&mut runner, 20).await;
+	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
+	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
+	assert!(
+		matches!(&failed, Status::Failed(message) if message.contains("exited")),
+		"{failed:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_plugin_that_cannot_load_is_reported() {
+	kio::clock::host_time();
+	let mut chain = chain(plugin(Standard::Clap, Some("dev.moq.test.missing")));
+	let _runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
+	assert!(
+		matches!(&failed, Status::Failed(message) if message.contains("dev.moq.test.half")),
+		"the failure lists what the file offers: {failed:?}"
+	);
+
+	// No host at all fails at once, without a process to wait for.
+	let mut missing = plugin(Standard::Clap, None);
+	missing.host = Host::new("/nonexistent/moq-audio-plugin-host");
+	let chain = self::chain(missing);
+	let _runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert!(matches!(&chain.status()[0], Status::Failed(message) if message.contains("starting")));
+
+	// Neither standard's extension.
+	let mut unknown = plugin(Standard::Clap, None);
+	unknown.path = unknown.path.with_extension("so");
+	let chain = self::chain(unknown);
+	let _runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	let Status::Failed(message) = &chain.status()[0] else {
+		panic!("an unknown extension loads nothing");
+	};
+	assert!(message.contains("neither a .clap nor a .vst3"), "{message}");
+}
+
+#[tokio::test]
+async fn the_same_plugin_keeps_its_host_across_settings() {
+	kio::clock::host_time();
+	let half = plugin(Standard::Clap, Some("dev.moq.test.half"));
+	let mut chain = chain(half.clone());
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+	// Adding a filter after it keeps the running host, which reports into the new list.
+	chain
+		.set(vec![Filter::Plugin(half), Filter::Gate(crate::filter::Gate::default())])
+		.unwrap();
+	runner.process(&block(0), Instant::now());
+	assert_eq!(chain.status(), vec![Status::Running, Status::Running]);
+}

@@ -1207,6 +1207,25 @@ rec {
           "std"
         ];
       };
+      "anymap3" = rec {
+        crateName = "anymap3";
+        version = "1.1.0";
+        edition = "2021";
+        sha256 = "1ya900mqwway69i1m32zc9sr0hgj3pb0ykdyrj4maryjv33gnpgv";
+        authors = [
+          "Olivier 'reivilibre' (fork maintainer) <contact@librepush.net>"
+          "Chris Morgan (original author) <rust@chrismorgan.info>"
+        ];
+        features = {
+          "anymore" = [ "dep:anymore" ];
+          "default" = [ "std" ];
+          "hashbrown" = [ "dep:hashbrown" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "std"
+        ];
+      };
       "approx" = rec {
         crateName = "approx";
         version = "0.5.1";
@@ -4929,6 +4948,185 @@ rec {
           "zeroize" = [ "dep:zeroize" ];
         };
       };
+      "clack-common" = rec {
+        crateName = "clack-common";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "0h161s3229r4d49nlj4l2z3zbczqcnkn97p4pj9784a6izbhba8c";
+        libName = "clack_common";
+        authors = [
+          "Adrien Prokopowicz <prokopylmc@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "clap-sys";
+            packageId = "clap-sys";
+          }
+        ];
+
+      };
+      "clack-extensions" = rec {
+        crateName = "clack-extensions";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "1p9p970jd4y986lvvx0l4n8d9b80f83smqld3s9nasnpxfvl6gbk";
+        libName = "clack_extensions";
+        authors = [
+          "Adrien Prokopowicz <prokopylmc@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "clack-common";
+            packageId = "clack-common";
+          }
+          {
+            name = "clack-host";
+            packageId = "clack-host";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "clack-plugin";
+            packageId = "clack-plugin";
+            optional = true;
+          }
+          {
+            name = "clap-sys";
+            packageId = "clap-sys";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "clack-host";
+            packageId = "clack-host";
+            usesDefaultFeatures = false;
+            features = [ "clack-plugin" ];
+          }
+        ];
+        features = {
+          "all-extensions" = [
+            "ambisonic"
+            "audio-ports"
+            "audio-ports-activation"
+            "audio-ports-config"
+            "clap-wrapper"
+            "configurable-audio-ports"
+            "context-menu"
+            "event-registry"
+            "gui"
+            "latency"
+            "log"
+            "note-name"
+            "note-ports"
+            "params"
+            "param-indication"
+            "posix-fd"
+            "preset-discovery"
+            "remote-controls"
+            "render"
+            "state"
+            "state-context"
+            "surround"
+            "tail"
+            "thread-check"
+            "thread-pool"
+            "timer"
+            "track-info"
+            "voice-info"
+          ];
+          "ambisonic" = [ "audio-ports" ];
+          "audio-ports-config" = [ "audio-ports" ];
+          "clack-host" = [ "dep:clack-host" ];
+          "clack-plugin" = [ "dep:clack-plugin" ];
+          "configurable-audio-ports" = [ "audio-ports" ];
+          "raw-window-handle_05" = [ "dep:raw-window-handle_05" ];
+          "raw-window-handle_06" = [ "dep:raw-window-handle_06" ];
+          "state-context" = [ "state" ];
+          "surround" = [ "audio-ports" ];
+          "track-info" = [ "audio-ports" ];
+        };
+        resolvedDefaultFeatures = [
+          "audio-ports"
+          "clack-host"
+          "clack-plugin"
+        ];
+      };
+      "clack-host" = rec {
+        crateName = "clack-host";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "022kx85v97syksrcq0r7kir78l47bq9fm025vj17six6hkvh0fhh";
+        libName = "clack_host";
+        authors = [
+          "Adrien Prokopowicz <prokopylmc@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "clack-common";
+            packageId = "clack-common";
+          }
+          {
+            name = "clap-sys";
+            packageId = "clap-sys";
+          }
+          {
+            name = "libloading";
+            packageId = "libloading 0.8.9";
+            optional = true;
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            optional = true;
+            target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "NSBundle"
+              "NSURL"
+            ];
+          }
+        ];
+        features = {
+          "clack-plugin" = [ "dep:clack-plugin" ];
+          "default" = [ "libloading" ];
+          "libloading" = [
+            "dep:libloading"
+            "dep:objc2-foundation"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "libloading"
+        ];
+      };
+      "clack-plugin" = rec {
+        crateName = "clack-plugin";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "0kxrv6hspk2hiapgbqd80v48qfgcwqc2dc99hcpv91flj7nm8sfk";
+        libName = "clack_plugin";
+        authors = [
+          "Adrien Prokopowicz <prokopylmc@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "clack-common";
+            packageId = "clack-common";
+          }
+          {
+            name = "clap-sys";
+            packageId = "clap-sys";
+          }
+        ];
+
+      };
       "clang-sys" = rec {
         crateName = "clang-sys";
         version = "1.9.1";
@@ -5081,6 +5279,18 @@ rec {
           "suggestions"
           "usage"
         ];
+      };
+      "clap-sys" = rec {
+        crateName = "clap-sys";
+        version = "0.5.0";
+        edition = "2021";
+        sha256 = "0m11sag3c0ycfl89srnr5n7k4zdpjszbgh3bzfbzvxh757dvnsm7";
+        libName = "clap_sys";
+        authors = [
+          "Micah Johnston <micah@photophore.systems>"
+          "Robbert van der Helm <mail@robbertvanderhelm.nl"
+        ];
+
       };
       "clap_builder" = rec {
         crateName = "clap_builder";
@@ -5605,6 +5815,17 @@ rec {
         ];
         features = {
         };
+      };
+      "com-scrape-types" = rec {
+        crateName = "com-scrape-types";
+        version = "0.1.1";
+        edition = "2021";
+        sha256 = "1l1slxb9mypf59wmqmyzczcgnmbjf414174i41m77z5qfnwq7qaw";
+        libName = "com_scrape_types";
+        authors = [
+          "Micah Johnston <micahrjohnston@gmail.com>"
+        ];
+
       };
       "combine" = rec {
         crateName = "combine";
@@ -8743,6 +8964,46 @@ rec {
         ];
 
       };
+      "easyfft" = rec {
+        crateName = "easyfft";
+        version = "0.4.2";
+        edition = "2024";
+        sha256 = "0pxp43ghikknx8c4yvfh6za22k9nf3nf6fvk3mpkp2mdybp3jzkn";
+        authors = [
+          "Walter Smuts <smuts.walter@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "array-init";
+            packageId = "array-init";
+          }
+          {
+            name = "generic_singleton";
+            packageId = "generic_singleton";
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+            features = [ "serde" ];
+          }
+          {
+            name = "realfft";
+            packageId = "realfft";
+          }
+          {
+            name = "rustfft";
+            packageId = "rustfft";
+          }
+        ];
+        features = {
+          "default" = [ "fallible" ];
+          "serde" = [ "dep:serde" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "fallible"
+        ];
+      };
       "ebml-iterable" = rec {
         crateName = "ebml-iterable";
         version = "0.7.1";
@@ -10172,6 +10433,26 @@ rec {
           "zeroize" = [ "dep:zeroize" ];
         };
         resolvedDefaultFeatures = [ "more_lengths" ];
+      };
+      "generic_singleton" = rec {
+        crateName = "generic_singleton";
+        version = "0.5.3";
+        edition = "2024";
+        sha256 = "05mblr5c84afdn7v4qi6xbq207bxjv501qp2cg7mg3lpiqy94vmb";
+        authors = [
+          "Walter Smuts <smuts.walter@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "anymap3";
+            packageId = "anymap3";
+          }
+          {
+            name = "parking_lot";
+            packageId = "parking_lot";
+          }
+        ];
+
       };
       "gethostname" = rec {
         crateName = "gethostname";
@@ -18256,6 +18537,13 @@ rec {
         crateName = "moq-audio";
         version = "0.22.0";
         edition = "2024";
+        crateBin = [
+          {
+            name = "moq-audio-plugin-host";
+            path = "src/bin/plugin_host.rs";
+            requiredFeatures = [ "plugin-host" ];
+          }
+        ];
         src = lib.cleanSourceWith {
           filter = sourceFilter;
           src = ../rs/moq-audio;
@@ -18274,6 +18562,20 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "clack-extensions";
+            packageId = "clack-extensions";
+            optional = true;
+            features = [
+              "audio-ports"
+              "clack-host"
+            ];
+          }
+          {
+            name = "clack-host";
+            packageId = "clack-host";
+            optional = true;
           }
           {
             name = "cpal";
@@ -18303,6 +18605,11 @@ rec {
             packageId = "kodecs-opus";
           }
           {
+            name = "libloading";
+            packageId = "libloading 0.9.1";
+            optional = true;
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -18310,6 +18617,11 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+          }
+          {
+            name = "nnnoiseless";
+            packageId = "nnnoiseless";
+            usesDefaultFeatures = false;
           }
           {
             name = "objc2";
@@ -18414,6 +18726,11 @@ rec {
             packageId = "tracing";
           }
           {
+            name = "vst3";
+            packageId = "vst3";
+            optional = true;
+          }
+          {
             name = "windows";
             packageId = "windows";
             target = { target, features }: ("windows" == target."os" or null);
@@ -18436,6 +18753,18 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
+          }
+          {
+            name = "clack-extensions";
+            packageId = "clack-extensions";
+            features = [
+              "audio-ports"
+              "clack-plugin"
+            ];
+          }
+          {
+            name = "clack-plugin";
+            packageId = "clack-plugin";
           }
           {
             name = "kio";
@@ -18476,6 +18805,10 @@ rec {
             packageId = "tracing-test";
           }
           {
+            name = "vst3";
+            packageId = "vst3";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -18507,6 +18840,12 @@ rec {
             "dep:cpal"
             "dep:tokio"
           ];
+          "plugin-host" = [
+            "dep:clack-host"
+            "dep:clack-extensions"
+            "dep:libloading"
+            "dep:vst3"
+          ];
           "pulseaudio" = [ "cpal?/pulseaudio" ];
         };
         resolvedDefaultFeatures = [
@@ -18514,6 +18853,7 @@ rec {
           "default"
           "pipewire"
           "playback"
+          "plugin-host"
           "pulseaudio"
         ];
       };
@@ -23764,6 +24104,60 @@ rec {
           "uio"
         ];
       };
+      "nnnoiseless" = rec {
+        crateName = "nnnoiseless";
+        version = "0.5.2";
+        edition = "2018";
+        crateBin = [ ];
+        sha256 = "036sz2qjjsfp3gldzw9mig8nck88fnp7vvfwgxm01877s5j5jpc0";
+        authors = [
+          "Joe Neeman <joeneeman@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "easyfft";
+            packageId = "easyfft";
+          }
+          {
+            name = "once_cell";
+            packageId = "once_cell";
+          }
+        ];
+        features = {
+          "anyhow" = [ "dep:anyhow" ];
+          "bin" = [
+            "anyhow"
+            "clap"
+            "dasp_interpolate"
+            "dasp_ring_buffer"
+            "hound"
+          ];
+          "capi" = [ "libc" ];
+          "clap" = [ "dep:clap" ];
+          "dasp" = [ "dep:dasp" ];
+          "dasp_interpolate" = [ "dep:dasp_interpolate" ];
+          "dasp_ring_buffer" = [ "dep:dasp_ring_buffer" ];
+          "default" = [
+            "bin"
+            "dasp"
+          ];
+          "glob" = [ "dep:glob" ];
+          "hdf5" = [ "dep:hdf5" ];
+          "hound" = [ "dep:hound" ];
+          "libc" = [ "dep:libc" ];
+          "ndarray" = [ "dep:ndarray" ];
+          "rand" = [ "dep:rand" ];
+          "train" = [
+            "anyhow"
+            "clap"
+            "glob"
+            "hdf5"
+            "hound"
+            "ndarray"
+            "rand"
+          ];
+        };
+      };
       "no_std_io2" = rec {
         crateName = "no_std_io2";
         version = "0.9.4";
@@ -24252,6 +24646,12 @@ rec {
             usesDefaultFeatures = false;
             features = [ "i128" ];
           }
+          {
+            name = "serde";
+            packageId = "serde";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "bytecheck" = [ "dep:bytecheck" ];
@@ -24265,6 +24665,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "default"
+          "serde"
           "std"
         ];
       };
@@ -41476,6 +41877,24 @@ rec {
           "default"
         ];
       };
+      "primal-check" = rec {
+        crateName = "primal-check";
+        version = "0.3.4";
+        edition = "2018";
+        sha256 = "025xnak4rhkwa4h970bjb3cvp2k853wviyr84n8gjfhy65dqj3fw";
+        libName = "primal_check";
+        authors = [
+          "Huon Wilson <dbau.pp@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "num-integer";
+            packageId = "num-integer";
+          }
+        ];
+        features = {
+        };
+      };
       "proc-macro-crate" = rec {
         crateName = "proc-macro-crate";
         version = "3.5.0";
@@ -42934,6 +43353,30 @@ rec {
           "zeroize" = [ "dep:zeroize" ];
         };
         resolvedDefaultFeatures = [ "pem" ];
+      };
+      "realfft" = rec {
+        crateName = "realfft";
+        version = "3.5.1";
+        edition = "2018";
+        sha256 = "0z9sf3y8ax2p7i7y7ak7mdhqj0r11rvp53dymwx4fsq0yb69b22k";
+        authors = [
+          "HEnquist <henrik.enquist@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "rustfft";
+            packageId = "rustfft";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "avx" = [ "rustfft/avx" ];
+          "default" = [ "rustfft/default" ];
+          "neon" = [ "rustfft/neon" ];
+          "sse" = [ "rustfft/sse" ];
+          "wasm_simd" = [ "rustfft/wasm_simd" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
       };
       "redox_syscall 0.4.1" = rec {
         crateName = "redox_syscall";
@@ -45301,6 +45744,55 @@ rec {
           }
         ];
 
+      };
+      "rustfft" = rec {
+        crateName = "rustfft";
+        version = "6.4.1";
+        edition = "2021";
+        sha256 = "12fvi8naf08vc0c1lg3hfikcl4d6vcvh0s48iiwl27z9jfc5znr1";
+        authors = [
+          "Allen Welkie <allen.welkie at gmail>"
+          "Elliott Mahler <join.together at gmail>"
+        ];
+        dependencies = [
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-integer";
+            packageId = "num-integer";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "primal-check";
+            packageId = "primal-check";
+          }
+          {
+            name = "strength_reduce";
+            packageId = "strength_reduce";
+          }
+          {
+            name = "transpose";
+            packageId = "transpose";
+          }
+        ];
+        features = {
+          "default" = [
+            "avx"
+            "sse"
+            "neon"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "avx"
+          "default"
+          "neon"
+          "sse"
+        ];
       };
       "rusticata-macros" = rec {
         crateName = "rusticata-macros";
@@ -49921,6 +50413,16 @@ rec {
         ];
 
       };
+      "strength_reduce" = rec {
+        crateName = "strength_reduce";
+        version = "0.2.4";
+        edition = "2015";
+        sha256 = "10jdq9dijjdkb20wg1dmwg447rnj37jbq0mwvbadvqi2gys5x2gy";
+        authors = [
+          "Elliott Mahler <join.together@gmail.com>"
+        ];
+
+      };
       "strict-num" = rec {
         crateName = "strict-num";
         version = "0.1.1";
@@ -53752,6 +54254,27 @@ rec {
         ];
 
       };
+      "transpose" = rec {
+        crateName = "transpose";
+        version = "0.2.3";
+        edition = "2015";
+        sha256 = "0zp74v7jrjg4jr654dncdj6hqvacicsywyhc62jawgxwhvnimmhs";
+        authors = [
+          "Elliott Mahler <join.together@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "num-integer";
+            packageId = "num-integer";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "strength_reduce";
+            packageId = "strength_reduce";
+          }
+        ];
+
+      };
       "try-lock" = rec {
         crateName = "try-lock";
         version = "0.2.5";
@@ -54593,6 +55116,22 @@ rec {
           "detect"
           "std"
         ];
+      };
+      "vst3" = rec {
+        crateName = "vst3";
+        version = "0.3.0";
+        edition = "2021";
+        sha256 = "1gxnsdqrvvnll4fvgjbj6p36v7iihgr4r659qpcdwa7hlvkky7p3";
+        authors = [
+          "Micah Johnston <micahrjohnston@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "com-scrape-types";
+            packageId = "com-scrape-types";
+          }
+        ];
+
       };
       "vt100" = rec {
         crateName = "vt100";
@@ -61552,6 +62091,20 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "clack-extensions";
+            packageId = "clack-extensions";
+            usesDefaultFeatures = false;
+            features = [
+              "audio-ports"
+              "clack-host"
+              "clack-plugin"
+            ];
+          }
+          {
+            name = "clack-host";
+            packageId = "clack-host";
+          }
+          {
             name = "clap";
             packageId = "clap";
             features = [
@@ -62096,6 +62649,7 @@ rec {
           {
             name = "num-complex";
             packageId = "num-complex";
+            features = [ "serde" ];
           }
           {
             name = "num-integer";
@@ -63103,6 +63657,20 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "clack-extensions";
+            packageId = "clack-extensions";
+            usesDefaultFeatures = false;
+            features = [
+              "audio-ports"
+              "clack-host"
+              "clack-plugin"
+            ];
+          }
+          {
+            name = "clack-host";
+            packageId = "clack-host";
+          }
+          {
             name = "clap";
             packageId = "clap";
             features = [
@@ -63661,6 +64229,7 @@ rec {
           {
             name = "num-complex";
             packageId = "num-complex";
+            features = [ "serde" ];
           }
           {
             name = "num-integer";

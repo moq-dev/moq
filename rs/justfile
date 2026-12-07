@@ -187,10 +187,10 @@ macos-test:
         -E 'test(/^render::renderer::tests::(the_metal_import_matches_the_cpu_path|imports_survive_decoder_pool_recycling)$/)'
     finish
 
-# Compile and lint the capture and playback features, which the default check skips.
+# Compile and lint the capture, playback, and plugin host features, which the default check skips.
 [positional-arguments]
 capture *args:
-    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@" -- -D warnings
+    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@" -- -D warnings
 
 # moq-net without its `async` feature: the lib, its tests, and (under CI_STRICT, as for `lint`) its docs.
 no-async:
@@ -207,11 +207,14 @@ media-defaults:
     bash sh/local.sh cargo clippy --locked -p moq-audio -p moq-video --tests -- -D warnings
 
 # The capture and playback tests drive synthetic devices, so they need no hardware.
+# The plugin host's tests load the `test_plugins` example library, which nextest
+# never builds, so it is built first.
 
-# Test the capture and playback features, which the default test pass skips.
+# Test the capture, playback, and plugin host features, which the default test pass skips.
 [positional-arguments]
 capture-test *args:
-    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@"
+    bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
+    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@"
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
 # first), and reload the module under a camera watch (passwordless sudo);

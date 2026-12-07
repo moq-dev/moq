@@ -1,6 +1,6 @@
 ---
 title: moq-audio
-description: Native audio capture, codecs, playback, and echo cancellation
+description: Native audio capture, filters, codecs, playback, and echo cancellation
 ---
 
 # moq-audio
@@ -19,6 +19,7 @@ capture or playback is enabled.
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
+| `filter` | Per-source chains of noise suppression (RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
 | `bus` | Routes sources into several mixes, each with its own meter and mix-minus, advanced on the caller's clock |
 
@@ -26,6 +27,17 @@ Open one `capture::Producer`, give a consumer to each bus channel or encoder,
 and run the producer alongside them. They share samples and capture timestamps;
 a slow reader loses only its own expired audio. Dropping the producer releases
 the device, and a device failure ends every reader with the same error.
+
+A capture's `filter::Chain` runs before its readers split off, so the bus and
+the source's own track both carry the filtered sound; gain and mute stay in the
+bus strip. Change the chain while capture runs: a filter that keeps its place
+keeps its state, so dragging a threshold resets nothing. Ducking turns music
+down while another chain's output (the microphone's) is active. Each plugin
+runs in its own `moq-audio-plugin-host` process (the `plugin-host` feature), and
+the capture never waits on it: a block the plugin answers late passes through
+unfiltered, and a plugin that crashes, hangs, or keeps missing is bypassed and
+reported as failed. Noise suppression and the limiter delay the source by 20 ms
+and 5 ms, and a plugin by at least 20 ms; the capture timestamps account for it.
 
 The bus owns no clock: whoever owns the audio clock, such as a program
 clock on `kio::clock` or a device callback, advances its one driver by the
@@ -73,6 +85,7 @@ cargo add moq-audio --features playback
 cargo add moq-audio --features capture,playback  # Built-in devices; Linux: cpal links libasound
 cargo add moq-audio                               # PCM echo processing needs no device feature
 cargo add moq-audio --features capture,pipewire
+cargo add moq-audio --features plugin-host        # Builds moq-audio-plugin-host to ship beside the app
 ```
 
 `pipewire` and `pulseaudio` only take effect alongside `capture` or `playback`, and only on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform.
