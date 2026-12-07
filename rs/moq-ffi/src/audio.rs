@@ -711,6 +711,8 @@ impl MoqAudioProducer {
 struct ConsumerInner {
 	consumer: moq_audio::decode::Consumer,
 	delay: Arc<AtomicU64>,
+	/// Whether the last read dropped a packet, so a run of them warns once.
+	dropping: bool,
 }
 
 impl ConsumerInner {
@@ -721,8 +723,17 @@ impl ConsumerInner {
 			match read {
 				// One packet the codec rejected is that packet's problem: the decoder stays
 				// usable, so drop it rather than ending the caller's stream, as libmoq does.
-				Err(moq_audio::Error::Decode(err)) => tracing::warn!(%err, "dropping an audio frame"),
-				read => return Ok(read?.map(MoqAudioRead::new)),
+				Err(moq_audio::Error::Decode(err)) => {
+					if std::mem::replace(&mut self.dropping, true) {
+						tracing::debug!(%err, "dropping an audio frame");
+					} else {
+						tracing::warn!(%err, "dropping an audio frame");
+					}
+				}
+				read => {
+					self.dropping = false;
+					return Ok(read?.map(MoqAudioRead::new));
+				}
 			}
 		}
 	}
@@ -856,6 +867,7 @@ impl MoqAudioConsumer {
 			task: Task::new(ConsumerInner {
 				consumer,
 				delay: delay.clone(),
+				dropping: false,
 			})
 			.supervised(broadcast.driver.clone()),
 			delay,

@@ -352,6 +352,8 @@ impl Audio {
 		mut consumer: moq_audio::decode::Consumer,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		// Whether the last read dropped a packet, so a run of them warns once.
+		let mut dropping = false;
 		loop {
 			// `biased` so a pending close always wins over a ready read.
 			let read = tokio::select! {
@@ -368,13 +370,18 @@ impl Audio {
 					// decoder stays usable, so drop it and keep the subscription rather
 					// than ending the caller's stream over a single bad frame.
 					Err(moq_audio::Error::Decode(err)) => {
-						tracing::warn!(%err, "dropping an audio frame");
+						if std::mem::replace(&mut dropping, true) {
+							tracing::debug!(%err, "dropping an audio frame");
+						} else {
+							tracing::warn!(%err, "dropping an audio frame");
+						}
 						continue;
 					}
 					Err(err) => return Err(err.into()),
 				},
 			};
 
+			dropping = false;
 			// Hold the lock only to buffer the read; release it before the callback.
 			let read_id = State::lock().audio.reads.insert((read, consumer.delay()))?;
 			callback.call(Ok(read_id));
