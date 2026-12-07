@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A stalled route yields to its standby](/quest/m3/route-health/failover.md) - carries the test workaround for `#10337`
+- [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) - carries the test workaround for `#10337`
 - [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/m3/resume-owed-gap-fixes.md) - sibling `resume.rs` backfill fixes
 
 ## Closes
