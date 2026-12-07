@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `web::Https::resolver` serves the HTTPS listener's certificates from a rustls `ResolvesServerCert` in place of `cert` and `key`, and `web::Https::handshake_alpn` lists ALPNs, such as ACME's `acme-tls/1`, that the listener offers after `h2` and `http/1.1` and closes once the handshake completes. Both are programmatic only and refused without an HTTPS listener.
+- `web::Https::resolver` answers the HTTPS listener's handshakes first from a rustls `ResolvesServerCert`, falling back to `cert` and `key` when it returns `None`; a resolver alone is enough. It is programmatic only and refused without an HTTPS listener.
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
 - QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 

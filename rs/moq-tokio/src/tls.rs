@@ -127,13 +127,10 @@ pub enum Error {
 	#[error("must provide both cert and key")]
 	CertKeyCountMismatch,
 
-	/// The server has no certificate to serve: no cert/key pair and no hostnames to generate one for.
+	/// The server has no certificate to serve: no cert/key pair, no hostnames to
+	/// generate one for, no in-memory identity, and no resolver.
 	#[error("must provide at least one cert/key pair or generate entry")]
 	NoCertSource,
-
-	/// An external resolver was combined with another certificate source, which it would hide.
-	#[error("a certificate resolver cannot be combined with cert, key, generate, or identity")]
-	ConflictingResolver,
 
 	/// A certificate file and key file were paired but the key isn't the certificate's.
 	#[error("private key {} doesn't match certificate {}", key.display(), cert.display())]
@@ -1271,13 +1268,13 @@ pub struct Listen {
 	#[serde(skip)]
 	pub identity: Option<Identity>,
 
-	/// Serve the certificates this resolver picks, in place of `cert`, `key`,
-	/// `generate` and `identity`, which it can't be combined with.
+	/// Consult this resolver first on every handshake; when it returns `None`, the
+	/// certificates from `cert`/`key`, `generate` and `identity` answer by SNI as usual.
 	///
-	/// For an embedder that obtains its certificates itself, such as from an ACME
-	/// CA. Client authentication still follows [`root`](Self::root). The resolver's
-	/// certificates have no reported fingerprints. Not settable from the CLI or a
-	/// config file.
+	/// For an embedder that obtains some or all of its certificates itself, such as
+	/// from an ACME CA. A resolver alone is enough to serve. Client authentication
+	/// still follows [`root`](Self::root), and fingerprints cover only the loaded
+	/// certificates, never the resolver's. Not settable from the CLI or a config file.
 	#[usage(skip)]
 	#[serde(skip)]
 	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
@@ -1372,9 +1369,6 @@ impl Listen {
 	/// File-backed certificates reload on the caller's Tokio runtime, else the fallback,
 	/// which must outlive every listener using the result.
 	pub fn load(&self) -> Result<Serve> {
-		if let Some(resolver) = &self.resolver {
-			return Serve::resolver(resolver.clone(), self);
-		}
 		self.refuse_deprecated()?;
 		let provider = crypto::provider();
 		let certs = Arc::new(ServeCerts::new(provider.clone()));
@@ -1383,7 +1377,7 @@ impl Listen {
 		let reload = Reload::spawn(certs.clone(), self.clone())?;
 		Ok(Serve(Arc::new(Serving {
 			certs,
-			resolver: None,
+			resolver: self.resolver.clone(),
 			verifier,
 			roots,
 			_reload: reload,
@@ -1443,15 +1437,6 @@ impl Listen {
 			}
 		}
 		found
-	}
-
-	/// Disable cached client authentication when client authorization can change,
-	/// as reloaded client roots do. Without the `watch` feature nothing reloads.
-	pub(crate) fn disable_resumption(&self, tls: &mut rustls::ServerConfig) {
-		if cfg!(feature = "watch") && !self.root.is_empty() {
-			tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-			tls.send_tls13_tickets = 0;
-		}
 	}
 
 	/// Refuse a section parsed from released spellings, naming what replaced each.
@@ -1531,35 +1516,15 @@ impl Listen {
 
 	/// Build a [`rustls::ServerConfig`] for a plain-TLS (non-QUIC) server, e.g. an
 	/// RTMPS or HTTPS listener fronting the QUIC endpoint, reusing the same
-	/// certificate handling the QUIC listeners use: on-disk `cert`/`key` pairs,
-	/// `generate` self-signed certs, and optional mTLS `root` client CAs.
+	/// certificate handling the QUIC listeners use: the [`resolver`](Self::resolver)
+	/// first, then on-disk `cert`/`key` pairs, `generate` self-signed certs, and the
+	/// in-memory `identity`, with optional mTLS `root` client CAs.
 	///
 	/// `alpn` sets the advertised ALPN protocols (e.g.
 	/// `vec![b"h2".to_vec(), b"http/1.1".to_vec()]`); pass an empty list for a
 	/// protocol like RTMPS that doesn't use ALPN.
 	pub fn server_config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
-		if let Some(resolver) = &self.resolver {
-			return Serve::resolver(resolver.clone(), self)?.config(alpn);
-		}
-		self.refuse_deprecated()?;
-		let provider = crypto::provider();
-
-		let certs = ServeCerts::new(provider.clone());
-		certs.load_certs(self)?;
-		let certs = Arc::new(certs);
-
-		// TCP can negotiate TLS 1.2 as well as 1.3, unlike QUIC which is 1.3-only.
-		let builder =
-			rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
-
-		let mut tls = match self.client_auth(provider)?.verifier {
-			Some(verifier) => builder.with_client_cert_verifier(verifier).with_cert_resolver(certs),
-			None => builder.with_no_client_auth().with_cert_resolver(certs),
-		};
-
-		tls.alpn_protocols = alpn;
-		self.disable_resumption(&mut tls);
-		Ok(Arc::new(tls))
+		self.load()?.config(alpn)
 	}
 }
 
@@ -1615,37 +1580,18 @@ impl ClientRoots {
 impl rustls::server::ResolvesServerCert for Serving {
 	fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
 		// Keeping this owner in the TLS config also keeps its reload watcher alive.
-		match &self.resolver {
-			Some(resolver) => resolver.resolve(hello),
-			None => self.certs.resolve(hello),
+		// Read the name first: the resolver consumes the hello.
+		let server_name = hello.server_name().map(str::to_owned);
+		if let Some(resolver) = &self.resolver
+			&& let Some(certified) = resolver.resolve(hello)
+		{
+			return Some(certified);
 		}
+		Some(self.certs.select(server_name.as_deref())?.rustls.clone())
 	}
 }
 
 impl Serve {
-	/// Serve this resolver's current certificate with the listen policy's client authentication.
-	///
-	/// Certificate sources in `policy` are refused. Client roots retain their
-	/// usual verification and reload behavior. External certificates have no reported fingerprints.
-	pub fn resolver(resolver: Arc<dyn rustls::server::ResolvesServerCert>, policy: &Listen) -> Result<Self> {
-		policy.refuse_deprecated()?;
-		let in_memory = policy.identity.is_some();
-		if !policy.cert.is_empty() || !policy.key.is_empty() || !policy.generate.is_empty() || in_memory {
-			return Err(Error::ConflictingResolver);
-		}
-		let provider = crypto::provider();
-		let certs = Arc::new(ServeCerts::new(provider.clone()));
-		let ClientAuth { verifier, roots } = policy.client_auth(provider)?;
-		let reload = Reload::spawn(certs.clone(), policy.clone())?;
-		Ok(Self(Arc::new(Serving {
-			certs,
-			resolver: Some(resolver),
-			verifier,
-			roots,
-			_reload: reload,
-		})))
-	}
-
 	/// The current certificate fingerprints, from the resolver every listener uses.
 	pub fn certificates(&self) -> Certificates {
 		Certificates::new(self.0.certs.info.clone())
@@ -2687,7 +2633,12 @@ mod tests {
 
 		let identity = Identity::generate(["localhost"]).unwrap();
 		let resolver = Arc::new(Counting(identity.certified().rustls.clone(), Default::default()));
-		let serve = Serve::resolver(resolver.clone(), &Listen::default()).unwrap();
+		let serve = Listen {
+			resolver: Some(resolver.clone()),
+			..Default::default()
+		}
+		.load()
+		.unwrap();
 		assert!(serve.certificates().fingerprints().is_empty());
 		let client = Arc::new(
 			Connect {
@@ -2719,13 +2670,12 @@ mod tests {
 				Some(self.0.clone())
 			}
 		}
-		let serve = Serve::resolver(
-			Arc::new(Fixed(Arc::new(key))),
-			&Listen {
-				root: vec![root],
-				..Default::default()
-			},
-		)
+		let serve = Listen {
+			resolver: Some(Arc::new(Fixed(Arc::new(key)))),
+			root: vec![root],
+			..Default::default()
+		}
+		.load()
 		.unwrap();
 		let client = |cert, key| {
 			Arc::new(
@@ -2743,30 +2693,69 @@ mod tests {
 		assert!(handshake_kinds(client(other_cert, other_key), tls).is_err());
 	}
 
-	/// A resolver would hide any other source, so combining them is refused.
-	#[test]
-	fn external_resolver_refuses_other_sources() {
-		let identity = Identity::generate(["localhost"]).unwrap();
+	/// A resolver answers the names it manages, and the loaded certificates answer
+	/// the rest by SNI; fingerprints cover only the loaded ones.
+	#[tokio::test]
+	async fn resolver_falls_through_to_loaded_certificates() {
 		#[derive(Debug)]
-		struct Fixed(Arc<rustls::sign::CertifiedKey>);
-		impl rustls::server::ResolvesServerCert for Fixed {
-			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-				Some(self.0.clone())
+		struct Managed(Arc<rustls::sign::CertifiedKey>);
+		impl rustls::server::ResolvesServerCert for Managed {
+			fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				(hello.server_name() == Some("managed.test")).then(|| self.0.clone())
 			}
 		}
-		let config = Listen {
-			generate: vec!["localhost".into()],
+
+		let managed = Identity::generate(["managed.test"]).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+			Arc::new(Managed(managed.certified().rustls.clone()));
+		let fallback = Identity::generate(["localhost"]).unwrap();
+		let listen = Listen {
+			resolver: Some(resolver.clone()),
+			identity: Some(fallback.clone()),
 			..Default::default()
 		};
-		let resolver = Arc::new(Fixed(identity.certified().rustls.clone()));
-		assert!(matches!(
-			Serve::resolver(resolver, &config),
-			Err(Error::ConflictingResolver)
-		));
+		let serve = listen.load().unwrap();
+		assert_eq!(
+			serve.certificates().fingerprints(),
+			vec![fallback.fingerprint().to_owned()]
+		);
+		let client = Arc::new(
+			Connect {
+				insecure: Some(true),
+				..Default::default()
+			}
+			.build()
+			.unwrap(),
+		);
+		let served = |server: Arc<rustls::ServerConfig>, name: &str| {
+			let (client, _) = handshake(client.clone(), server, name).unwrap();
+			client.peer_certificates().unwrap()[0].clone()
+		};
+		for server in [
+			serve.config(Vec::new()).unwrap(),
+			listen.server_config(Vec::new()).unwrap(),
+		] {
+			assert_eq!(&served(server.clone(), "managed.test"), managed.certified().leaf());
+			assert_eq!(&served(server, "localhost"), fallback.certified().leaf());
+		}
+
+		// A generated certificate falls through the same way.
+		let generated = Listen {
+			resolver: Some(resolver),
+			generate: vec!["localhost".into()],
+			..Default::default()
+		}
+		.load()
+		.unwrap();
+		let leaf = served(generated.config(Vec::new()).unwrap(), "localhost");
+		assert_eq!(
+			PeerIdentity::from_chain(vec![leaf]).fingerprint(),
+			generated.certificates().fingerprints().first().cloned()
+		);
 	}
 
-	/// A resolver set on the listen config serves every listener built from it, the
-	/// QUIC identity and the plain-TLS config alike, and still refuses other sources.
+	/// A resolver alone serves every listener built from the listen config, the QUIC
+	/// identity and the plain-TLS config alike.
 	#[tokio::test]
 	async fn listen_resolver_serves_load_and_server_config() {
 		let identity = Identity::generate(["localhost"]).unwrap();
@@ -2774,7 +2763,7 @@ mod tests {
 			identity.certified().rustls.clone(),
 		));
 		let listen = Listen {
-			resolver: Some(resolver.clone()),
+			resolver: Some(resolver),
 			..Default::default()
 		};
 		assert!(listen.configured());
@@ -2790,17 +2779,6 @@ mod tests {
 		assert!(serve.certificates().fingerprints().is_empty());
 		handshake_kinds(client.clone(), serve.config(Vec::new()).unwrap()).unwrap();
 		handshake_kinds(client, listen.server_config(Vec::new()).unwrap()).unwrap();
-
-		let both = Listen {
-			resolver: Some(resolver),
-			generate: vec!["localhost".into()],
-			..Default::default()
-		};
-		assert!(matches!(both.load(), Err(Error::ConflictingResolver)));
-		assert!(matches!(
-			both.server_config(Vec::new()),
-			Err(Error::ConflictingResolver)
-		));
 	}
 
 	/// The fingerprint a listener reads off an accepted session is the one the
@@ -3088,7 +3066,17 @@ mod tests {
 		client: Arc<rustls::ClientConfig>,
 		server: Arc<rustls::ServerConfig>,
 	) -> std::result::Result<(rustls::HandshakeKind, rustls::HandshakeKind), rustls::Error> {
-		let name = ServerName::try_from("localhost").unwrap();
+		let (client, server) = handshake(client, server, "localhost")?;
+		Ok((client.handshake_kind().unwrap(), server.handshake_kind().unwrap()))
+	}
+
+	/// Drive a handshake in memory with `name` as the SNI, returning both settled ends.
+	fn handshake(
+		client: Arc<rustls::ClientConfig>,
+		server: Arc<rustls::ServerConfig>,
+		name: &str,
+	) -> std::result::Result<(rustls::ClientConnection, rustls::ServerConnection), rustls::Error> {
+		let name = ServerName::try_from(name.to_owned()).unwrap();
 		let mut client = rustls::ClientConnection::new(client, name).unwrap();
 		let mut server = rustls::ServerConnection::new(server).unwrap();
 
@@ -3108,7 +3096,7 @@ mod tests {
 			}
 
 			if !client.is_handshaking() && !server.is_handshaking() && !client.wants_write() && !server.wants_write() {
-				return Ok((client.handshake_kind().unwrap(), server.handshake_kind().unwrap()));
+				return Ok((client, server));
 			}
 		}
 
@@ -3298,11 +3286,9 @@ mod tests {
 			.with_client_cert_verifier(verifier)
 			.with_single_cert(vec![server_cert], server_key)
 			.unwrap();
-		Listen {
-			root: paths,
-			..Default::default()
-		}
-		.disable_resumption(&mut reloadable);
+		// What `Serve::config` does for any listener with client roots.
+		reloadable.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+		reloadable.send_tls13_tickets = 0;
 
 		let control = Arc::new(control);
 		assert_eq!(
@@ -3441,10 +3427,11 @@ impl ServeCerts {
 		if config.cert.len() != config.key.len() {
 			return Err(Error::CertKeyCountMismatch);
 		}
-		// An in-memory identity is a certificate source like the other two, so a
-		// listener configured with only that one still has something to serve.
-		let in_memory = config.identity.is_some();
-		if config.cert.is_empty() && config.generate.is_empty() && !in_memory {
+		// An in-memory identity and a resolver are certificate sources like the other
+		// two, so a listener configured with only one of them still has something to
+		// serve. With only a resolver, the loaded set is empty.
+		let programmatic = config.identity.is_some() || config.resolver.is_some();
+		if config.cert.is_empty() && config.generate.is_empty() && !programmatic {
 			return Err(Error::NoCertSource);
 		}
 

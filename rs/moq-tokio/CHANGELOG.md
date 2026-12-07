@@ -15,9 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::link`, the session's `server::Link`.
 
-- `tls::Listen::resolver` serves the certificates a rustls `ResolvesServerCert` picks, in place of the certificate files, `generate`, or `identity`, for an embedder that obtains its certificates itself, such as from an ACME CA. Client authentication still follows `root`.
+- `tls::Listen::resolver` is consulted first on every handshake, and when it returns `None` the certificates from `cert`/`key`, `generate`, and `identity` answer by SNI as usual, so an embedder that obtains some certificates itself, such as from an ACME CA, keeps a file or generated fallback. A resolver alone is enough; fingerprints cover only the loaded certificates.
 
 - `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
+
+### Changed
+
+- [**breaking**] Removed `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
+- `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's.
 
 ### Deprecated
 
