@@ -314,12 +314,12 @@ fn vtt(header: &str, mut data: &[u8], start: Timestamp, end: Timestamp) -> crate
 				};
 				text::append(
 					&mut output,
-					Cue {
+					&Cue {
 						start,
 						end,
-						body: &payload,
-						id: id.as_deref().unwrap_or_default(),
-						settings: settings.as_deref().unwrap_or_default(),
+						text: payload,
+						id: id.unwrap_or_default(),
+						settings: settings.unwrap_or_default(),
 					},
 				)
 				.map_err(Error::InvalidSubtitle)?;

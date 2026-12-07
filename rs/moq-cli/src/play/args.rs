@@ -152,6 +152,10 @@ impl Args {
 
 		self.select.validate()?;
 		anyhow::ensure!(
+			self.select.text_name.is_none(),
+			"playback shows no text; remove --text-name"
+		);
+		anyhow::ensure!(
 			self.metrics.is_none() || self.select.video == Some(Mode::Off),
 			"--metrics needs audio-only playback: pass --video off"
 		);
