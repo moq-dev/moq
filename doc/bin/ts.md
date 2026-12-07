@@ -120,9 +120,8 @@ audio, else a PCR-only PID), and PAT/PMT, every 100 ms while media flows and at
 each keyframe, with each SI table at half its DVB maximum, so the gaps an analyser
 measures stay inside TR 101 290's limits. Padded, a copy adds no packets while
 the same tables are still in the receiver's 1,536-byte system buffer, so frequent
-keyframes cost nothing extra, and PAT and PMT of more than two packets together
-repeat only on the 500 ms and keyframe cadence, since a revision must wait for a
-repeat still in that buffer. It pads to the source's constant mux rate when the
+keyframes cost nothing extra; a PMT spanning several packets repeats too, as fast
+as that buffer takes it. It pads to the source's constant mux rate when the
 catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
