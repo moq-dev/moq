@@ -350,7 +350,9 @@ mod proofs {
 					Form::Quic => first & 0x3f,
 					Form::LeadingOnes => first & (0xffu16 >> named) as u8,
 				};
-				let payload = buf[1..named].iter().fold(head as u64, |acc, &byte| (acc << 8) | byte as u64);
+				let payload = buf[1..named]
+					.iter()
+					.fold(head as u64, |acc, &byte| (acc << 8) | byte as u64);
 				assert_eq!(value, payload);
 				// The encoder skips the 7-byte form, so only that one re-encodes longer.
 				let wire = size(value, form).unwrap();
