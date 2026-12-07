@@ -1711,7 +1711,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-
 	/// Copy the measured multiplex rate into the `mpegts` section, publishing the
 	/// catalog. Called only when the measurement changed, so a steady source republishes
 	/// only when a window sets a new high, ever more rarely.

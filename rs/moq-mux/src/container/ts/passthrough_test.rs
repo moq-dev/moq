@@ -608,7 +608,10 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 		let before = groups[jump - 1].last().unwrap().micros;
 		let after = groups[jump][0].micros;
 		assert!((11_959_000..11_960_000).contains(&before), "{before}");
-		assert!((before..before + 50_000).contains(&after), "the jump is spliced: {after}");
+		assert!(
+			(before..before + 50_000).contains(&after),
+			"the jump is spliced: {after}"
+		);
 		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
 		assert_eq!(imported.section().random_access, random_access);

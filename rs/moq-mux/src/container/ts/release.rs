@@ -450,7 +450,9 @@ impl Release {
 					),
 				),
 			};
-			let Held { frame, restart, bill, .. } = ready.item;
+			let Held {
+				frame, restart, bill, ..
+			} = ready.item;
 			self.spread = Some(Going {
 				spread: Spread::new(frame, start, next),
 				restart,
@@ -823,7 +825,13 @@ impl Release {
 impl Track {
 	/// Read the track `target` names through `source`: from `resume`, from the oldest group the
 	/// delay reaches when replaying, or else from the live edge.
-	fn subscribe(source: &crate::Source, target: Target, delay: Duration, resume: Option<Resume>, replay: bool) -> Self {
+	fn subscribe(
+		source: &crate::Source,
+		target: Target,
+		delay: Duration,
+		resume: Option<Resume>,
+		replay: bool,
+	) -> Self {
 		let Target { path, name, .. } = target;
 		let source = ExportSource::for_mpeg2ts(source, &name, path.clone(), export::subscribed(delay));
 		let source = export::skipping(source, delay);

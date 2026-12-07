@@ -2112,9 +2112,10 @@ pub(crate) mod tests {
 
 	/// Test media deadlines without spending a budget on host scheduling and socket I/O.
 	#[tokio::test(start_paused = true)]
-	async fn ts_passthrough_paces_both_catalogs_and_ages_history_through_a_relay() {
+	async fn ts_passthrough_paces_both_catalogs_and_keeps_history_across_a_jump_through_a_relay() {
 		// Two continuous captures put a catalog window after the first group. The third
-		// starts with a flagged jump, still within the recorder's Max Age.
+		// starts with a flagged jump of twenty seconds, which the import splices rather than
+		// carries, so the groups before it stay within a late reader's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
 		let version = "moq-lite-07".parse().unwrap();
@@ -2195,8 +2196,8 @@ pub(crate) mod tests {
 				"{format:?}: a late read keeps every group from the jump on"
 			);
 			assert!(
-				late[0].0 >= whole[jump - 2].0,
-				"{format:?}: the jump ages out the earlier groups"
+				late.iter().any(|(start, _)| *start == whole[jump - 1].0),
+				"{format:?}: the jump ages out none of the groups before it"
 			);
 		}
 	}

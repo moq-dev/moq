@@ -529,7 +529,10 @@ impl<E: super::Catalog> Passthrough<E> {
 		// Once the first object opens, every packet lands in one, so what waits on a PCR runs
 		// from the oldest waiting object's first byte to here. Counting objects too bounds what
 		// each costs beyond its bytes.
-		let oldest = queue.front().map(|object| object.at).or(open.as_ref().map(|open| open.at));
+		let oldest = queue
+			.front()
+			.map(|object| object.at)
+			.or(open.as_ref().map(|open| open.at));
 		let waiting = oldest.map_or(0, |oldest| self.offset - oldest);
 		if waiting > GROUP_BYTES_MAX || queue.len() >= GROUP_OBJECTS_MAX {
 			return Err(crate::Error::from(crate::container::ts::Error::PcrGap {
@@ -921,7 +924,8 @@ mod test {
 
 	fn open() -> (Passthrough, crate::catalog::Producer<super::super::Ext>) {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let config = crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
+		let config =
+			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
 		let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
 		(Passthrough::new(broadcast, catalog.reserve()).unwrap(), catalog)
 	}
@@ -951,7 +955,9 @@ mod test {
 			mux.packet(0x100, ACCESS);
 		}
 		let (mut passthrough, _catalog) = open();
-		let err = passthrough.decode(&mux.bytes()).expect_err("an untimed flood was accepted");
+		let err = passthrough
+			.decode(&mux.bytes())
+			.expect_err("an untimed flood was accepted");
 		assert!(
 			matches!(
 				err,
@@ -1009,11 +1015,16 @@ mod test {
 	#[test]
 	fn a_rate_recorded_by_another_lane_is_kept() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let config = crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
+		let config =
+			crate::catalog::Config::default().with_catalog(hang::catalog::Catalog::<super::super::Ext>::default());
 		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
-		catalog.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None).unwrap();
+		catalog
+			.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(400_000), None)
+			.unwrap();
 		let mut passthrough = Passthrough::new(broadcast, catalog.reserve()).unwrap();
-		catalog.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(500_000), None).unwrap();
+		catalog
+			.mutate(|catalog| catalog.ext.mpegts.mux_rate = Some(500_000), None)
+			.unwrap();
 
 		let mut mux = Mux::default();
 		program(&mut mux, 0x100);
