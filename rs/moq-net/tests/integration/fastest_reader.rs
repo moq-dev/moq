@@ -359,9 +359,19 @@ async fn a_slow_reader_falls_off_without_slowing_the_fast_one() {
 		}
 		group.finish().unwrap();
 
-		let fell = kio::clock::timeout(TIMEOUT, slow.read_frame())
-			.await
-			.expect("read timeout");
+		// A relay whose wire refills part of a group keeps its warm head, which the slow reader
+		// reads before falling off where that head ends.
+		let mut warm = 0;
+		let fell = loop {
+			match kio::clock::timeout(TIMEOUT, slow.read_frame())
+				.await
+				.expect("read timeout")
+			{
+				Ok(Some(_)) => warm += 1,
+				fell => break fell,
+			}
+		};
+		assert!(warm < 3, "{version}: the slow reader read {warm} frames from the warm head");
 		assert!(
 			matches!(fell, Err(moq_net::Error::Stream(moq_net::StreamError::Evicted))),
 			"{version}: the slow reader got {fell:?}"

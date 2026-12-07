@@ -1917,8 +1917,11 @@ const EDGE: u64 = 1 << 63;
 const FINAL: u64 = 1 << 62;
 /// The flag bit in a [`Footprint`]'s counts: set while a fill holds its group for a reader.
 const HELD: u64 = 1 << 61;
+/// The flag bit in a [`Footprint`]'s content: set for a copy whose shed frames a flight
+/// brings back, so even its finished live edge is evictable by tier rather than pinned.
+const REFLY: u64 = 1 << 60;
 /// The byte count under a [`Footprint`]'s flags.
-const BYTES: u64 = !(EDGE | FINAL | HELD);
+const BYTES: u64 = !(EDGE | FINAL | HELD | REFLY);
 
 /// Which of the [`Pool`]'s counters a byte counts in, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1931,10 +1934,10 @@ enum Class {
 	Free,
 }
 
-/// Which counter content counted under `flags` falls in: a whole live edge's is pinned, and
-/// any other held group's held.
+/// Which counter content counted under `flags` falls in: a whole live edge's is pinned, unless
+/// a flight refills what it sheds, and any other held group's held.
 fn content_class(flags: u64) -> Class {
-	if flags & (EDGE | FINAL) == EDGE | FINAL {
+	if flags & (EDGE | FINAL | REFLY) == EDGE | FINAL {
 		Class::Pinned
 	} else if flags & HELD != 0 {
 		Class::Held
@@ -2017,6 +2020,11 @@ impl Footprint {
 	/// The group finished, so its content no longer grows.
 	fn finish(&self, track: &Track) {
 		self.flag_content(track, FINAL, true);
+	}
+
+	/// A flight refills what this copy sheds, so its content is never pinned.
+	fn refly(&self, track: &Track) {
+		self.flag_content(track, REFLY, true);
 	}
 
 	fn promote(&self, track: &Track) {
@@ -2400,6 +2408,15 @@ impl Charge {
 			self.footprint.finish(track);
 		}
 		self.whole |= whole;
+	}
+
+	/// A flight refills what this copy sheds, as its track's handlers do for a plain group: its
+	/// content is evictable by tier even once it is a whole live edge, never pinned. Set as the
+	/// copy is created; a track gaining such a handler later leaves its older copies pinned.
+	pub(super) fn refly(&self) {
+		if let Some(track) = &self.track {
+			self.footprint.refly(track);
+		}
 	}
 
 	/// Whether this copy finished the whole group.

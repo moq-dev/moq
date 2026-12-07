@@ -92,8 +92,9 @@ enum Payment {
 	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
 	/// records, so a writing track never grows without bound.
 	Write,
-	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
-	/// a judgment, which only a write's growth justifies.
+	/// A pool shrink's: what every reader of the live edge took, then nothing past whole
+	/// groups. Records cost a reader a wait, a fill, or a judgment, which only a write's growth
+	/// justifies.
 	Shrink,
 }
 
@@ -4650,7 +4651,9 @@ impl TrackState {
 			Payment::Write => EVICT_SCAN,
 			Payment::Shrink => self.evict.len(),
 		};
-		let mut paid = 0u64;
+		// Tier 3 first: what every reader of a reflyable live edge took, which costs nobody
+		// anything a flight would not bring back, goes before any cold group.
+		let mut paid = self.shed_edge_read(cap);
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
 		// Whether every cold group was offered, so a debt left at the end is one the track
@@ -4734,8 +4737,10 @@ impl TrackState {
 		}
 		// No cold group left to pay with: shed the front of the groups that could not go
 		// whole, the ones being read and then the live edge, so neither grows without bound.
-		// A finished live edge is pinned instead: it no longer grows, and a new reader starts
-		// from it.
+		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
+		// (Tier 2), never what that reader has yet to take (Tier 0), keeping its warm head. Any
+		// other sheds its front, except a finished live edge, which is pinned: it no longer
+		// grows, and a new reader starts from it.
 		let latest = self
 			.latest_group
 			.filter(|latest| self.protects(*latest) && !self.fill_held(*latest));
@@ -4749,13 +4754,25 @@ impl TrackState {
 			};
 			for group in slot.copies() {
 				let budget = cap - paid.min(cap);
-				let freed = match Some(key) == latest {
-					true => group.shed_growing(self.debt, budget),
-					false => group.shed(self.debt, budget),
+				let freed = match group.reflies() {
+					true => {
+						let read = group.shed_read(self.debt, budget);
+						let debt = self.debt - read.min(self.debt);
+						read.saturating_add(group.shed_lag(debt, budget - read.min(budget)))
+					}
+					false => match Some(key) == latest {
+						true => group.shed_growing(self.debt, budget),
+						false => group.shed(self.debt, budget),
+					},
 				};
 				self.debt -= freed.min(self.debt);
 				paid = paid.saturating_add(freed);
 			}
+		}
+		// Then the live edge's warm head, when a live join would ask for a fresh group anyway
+		// (Tier 1b): its joiners lose a frame-0 start a refresh soon replaces.
+		if self.joins_refresh() {
+			paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
 		}
 		// Then the flights, which readers ride for the same reason, cached group or not.
 		for flight in self.flights.values().flatten() {
@@ -4768,12 +4785,79 @@ impl TrackState {
 				paid = paid.saturating_add(freed);
 			}
 		}
+		// Then any warm head left (Tier 1a): its joiners board a flight from frame 0.
+		paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
 		// Last, the readers' records: nothing cheaper is left, so each reader folds what it
 		// settled for good, and one that cannot ends rather than forgo a promise.
 		if swept && self.debt > 0 && paid < cap {
 			self.cache.owe_readers(&mut self.debt);
 		}
 		paid
+	}
+
+	/// Shed what every reader of each reflyable copy of the live edge took (Tier 3) toward the
+	/// debt, freeing at most about `cap`; returns what it freed.
+	fn shed_edge_read(&mut self, cap: u64) -> u64 {
+		let Some(slot) = self
+			.latest_group
+			.filter(|latest| self.debt > 0 && self.protects(*latest) && !self.fill_held(*latest))
+			.and_then(|latest| self.lookup.get(&latest))
+		else {
+			return 0;
+		};
+		let mut paid = 0u64;
+		for group in slot.copies() {
+			if self.debt == 0 || paid >= cap {
+				break;
+			}
+			let freed = group.shed_read(self.debt, cap - paid);
+			self.debt -= freed.min(self.debt);
+			paid = paid.saturating_add(freed);
+		}
+		paid
+	}
+
+	/// Drop the warm heads of the live edge's copies (Tier 1) while debt is owed, freeing at
+	/// most about `cap`; returns what it freed.
+	fn drop_edge_warm(&mut self, cap: u64) -> u64 {
+		let Some(slot) = self
+			.latest_group
+			.filter(|latest| self.debt > 0 && self.protects(*latest) && !self.fill_held(*latest))
+			.and_then(|latest| self.lookup.get(&latest))
+		else {
+			return 0;
+		};
+		let mut paid = 0u64;
+		for group in slot.copies() {
+			if self.debt == 0 || paid >= cap {
+				break;
+			}
+			let freed = group.drop_warm();
+			self.debt -= freed.min(self.debt);
+			paid = paid.saturating_add(freed);
+		}
+		paid
+	}
+
+	/// Whether a live join now would ask for a fresh group, as [`Ask::Join`] judges it: the
+	/// track refreshes, its newest group is past the ratio if one is set, and is at least the
+	/// interval old if one is set. Its warm head then goes before one a joiner has no refresh
+	/// to replace.
+	fn joins_refresh(&self) -> bool {
+		let Some(refresh) = self.info.as_ref().map(|info| info.refresh).filter(Refresh::enabled) else {
+			return false;
+		};
+		let Some(slot) = self.latest_group.and_then(|latest| self.lookup.get(&latest)) else {
+			return false;
+		};
+		if refresh.ratio.is_some_and(|ratio| !slot.serving().over_refresh(ratio)) {
+			return false;
+		}
+		refresh.interval.is_none_or(|interval| {
+			slot.arrived
+				.checked_add(interval)
+				.is_some_and(|due| self.cache.pool().now_wall() >= due)
+		})
 	}
 
 	/// Shed the frames each copy's fastest reader took of the live edge its session queued at

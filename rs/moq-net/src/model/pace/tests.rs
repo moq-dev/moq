@@ -373,7 +373,8 @@ fn a_local_writer_waits_for_a_reader_and_room() {
 	assert!(flag.woken(), "a reader arriving wakes the writer");
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
 
-	for _ in 0..17 {
+	// Three frames run past a local writer's 2 MiB window, and two read leave it room.
+	for _ in 0..3 {
 		group
 			.write_frame(Frame::new(
 				crate::Timestamp::unscaled(group.start),
@@ -384,6 +385,7 @@ fn a_local_writer_waits_for_a_reader_and_room() {
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "past the window");
 	read(&mut reader);
 	assert!(flag.woken(), "the reader's read wakes the writer");
+	read(&mut reader);
 	assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
 
 	drop(reader);
@@ -412,27 +414,23 @@ fn a_local_writer_waits_for_room_for_its_frame() {
 		))
 		.unwrap();
 	read(&mut reader);
-	for _ in 0..8 {
-		group
-			.write_frame(Frame::new(
-				crate::Timestamp::unscaled(group.start),
-				Bytes::from(vec![0u8; MB]),
-			))
-			.unwrap();
-	}
+	group
+		.write_frame(Frame::new(
+			crate::Timestamp::unscaled(group.start),
+			Bytes::from(vec![0u8; MB / 2]),
+		))
+		.unwrap();
 	assert_eq!(
-		group.poll_ready(&waiter, &info(MB)),
+		group.poll_ready(&waiter, &info(MB / 4)),
 		Poll::Ready(()),
 		"a small frame fits"
 	);
 	assert_eq!(
-		group.poll_ready(&waiter, &info(8 * MB)),
+		group.poll_ready(&waiter, &info(2 * MB)),
 		Poll::Pending,
 		"a frame larger than the room left waits"
 	);
-	for _ in 0..8 {
-		read(&mut reader);
-	}
+	read(&mut reader);
 	assert_eq!(
 		group.poll_ready(&waiter, &info(20 * MB)),
 		Poll::Ready(()),
