@@ -216,6 +216,10 @@ impl Recording {
 
 	/// Start recording a new identity of a rendition, or queue it behind the one recording.
 	fn add(&mut self, rendition: Arc<Rendition>) -> anyhow::Result<Option<Read>> {
+		// The recording is CMAF with an init per identity; WebVTT subtitles are not recorded.
+		if rendition.kind == Kind::Text {
+			return Ok(None);
+		}
 		let key = (rendition.kind, rendition.name.clone());
 		// Subscribe now: the cursor starts at the oldest row retained when it is created.
 		let cursor = rendition.segments();
@@ -362,9 +366,10 @@ impl Recording {
 					bandwidth: variant.bandwidth,
 					codec: variant.codec.clone(),
 				}),
+				Kind::Text => {}
 			}
 		}
-		master::render(&video, &audio)
+		master::render(&video, &audio, &[])
 	}
 
 	/// End every playlist with `EXT-X-ENDLIST`: the broadcast finished and every cursor drained.

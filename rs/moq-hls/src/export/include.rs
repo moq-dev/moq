@@ -208,6 +208,9 @@ impl Producer {
 						bandwidth: rendition.bandwidth(),
 						codec: rendition.codec.clone(),
 					}),
+					// An include's subtitles are not offered: its catalog may differ in language
+					// and role conventions, and nothing asks for them yet.
+					Kind::Text => {}
 				}
 			}
 		}

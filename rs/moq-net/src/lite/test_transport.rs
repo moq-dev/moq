@@ -11,7 +11,7 @@
 use std::{
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		atomic::{AtomicUsize, Ordering},
 	},
 	task::Poll,
 };
@@ -86,8 +86,6 @@ pub struct Log {
 	groups: Arc<Mutex<Vec<(usize, i64)>>>,
 	joins: Arc<Mutex<Vec<(usize, usize)>>>,
 	orders: Arc<Mutex<Vec<(usize, i64)>>>,
-	/// Set by [`Self::fail_writes`].
-	writes_fail: Arc<AtomicBool>,
 	/// Set by [`Self::stop_sends`].
 	stop_sends: Arc<Mutex<Option<u32>>>,
 	/// How many leading bytes of each send stream the peer acknowledged, or `None` when the
@@ -133,12 +131,6 @@ impl Log {
 	/// Acknowledge the first `bytes` of every send stream.
 	pub fn ack(&self, bytes: u64) {
 		*self.acked.lock() = Some(bytes);
-	}
-
-	/// Fail every later write on every send stream, as a peer that stopped reading
-	/// them (STOP_SENDING) would.
-	pub fn fail_writes(&self) {
-		self.writes_fail.store(true, Ordering::Relaxed);
 	}
 
 	/// Stop every send stream from now on (STOP_SENDING) with `code`, as a peer that read
@@ -367,12 +359,6 @@ impl poll::SendStream for SinkSend {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		if self.log.writes_fail.load(Ordering::Relaxed) {
-			return Poll::Ready(Err(SinkError {
-				stream: Some(0),
-				..Default::default()
-			}));
-		}
 		if self.prefix == 0
 			&& let Some(gate) = &self.gate
 		{

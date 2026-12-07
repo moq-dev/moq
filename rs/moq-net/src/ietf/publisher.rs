@@ -23,7 +23,7 @@ use crate::{
 	track::{Order, Subscription},
 };
 
-use super::{Message, Version, cluster, error::request, peer, request_update};
+use super::{Message, Version, cluster, error::request, peer};
 
 /// The REQUEST_ERROR refusing a SUBSCRIBE with `err`. Its Retry Interval is `retry` when an
 /// upstream refusal asked for one, and derived from `err` otherwise.
@@ -857,12 +857,6 @@ struct Namespaces {
 	permit: crate::auth::Permit,
 	/// The dispatcher-owned gate for a solicited namespace request.
 	gate: Option<crate::auth::Gate>,
-	/// The update whose request token the acceptor is still verifying. It is answered once
-	/// the verdict lands, while the loop keeps advertising and withdrawing meanwhile.
-	verifying: Option<Verifying>,
-	/// An abandoned verification's credit, kept until the acceptor lets go of it, so a drain
-	/// the request's guard cancels is finished by the next.
-	abandoned: Option<kio::Producer<()>>,
 	/// The auth epoch last applied to `permit`.
 	epoch: u64,
 	/// Whether this discovery cursor includes hidden namespaces.
@@ -881,8 +875,6 @@ impl Namespaces {
 			woken: Default::default(),
 			permit: Default::default(),
 			gate: None,
-			verifying: None,
-			abandoned: None,
 			epoch: 0,
 			hidden: false,
 		}
@@ -901,28 +893,14 @@ impl Namespaces {
 	}
 }
 
-/// A namespace update waiting on the acceptor's verdict for its request token.
-struct Verifying {
-	verdict: crate::auth::RequestVerdict,
-	/// Held by the verification, so the request keeps its stream credit until it ends.
-	credit: kio::Producer<()>,
-	/// The prefix the update moves to once admitted.
-	prefix: Option<crate::Path>,
-}
-
 /// How a subscription's serve loop ended, short of the peer cancelling it.
 #[derive(Debug)]
 enum Served {
 	/// The track and any fill finished, or serving ended with this error.
 	Track(Result<(), Error>),
-	/// An update could not be applied, its parameters unsupported or its renewal refused
-	/// (draft-18 section 10.9.1). The update was already answered, and PUBLISH_DONE says
-	/// UPDATE_FAILED.
+	/// An update could not be applied, its parameters unsupported (draft-18 section 10.9.1).
+	/// The update was already answered, and PUBLISH_DONE says UPDATE_FAILED.
 	UpdateFailed(Error),
-	/// A renewal was refused, ending the request's grant. Unlike [`Self::UpdateFailed`] the
-	/// update is not answered yet: its REQUEST_ERROR is written once serving stops, outside
-	/// the grant's guard, which the ended grant would otherwise trip first.
-	RenewalRefused(crate::auth::Refusal),
 	/// FORWARD=0 paused the subscription, which stays established. True when an update set
 	/// it and is not answered yet, false when a SUBSCRIBE started paused.
 	Paused(bool),
@@ -937,18 +915,6 @@ enum UpdateRead {
 	/// Reading failed, such as on a malformed message or a Request ID we never granted. A
 	/// protocol violation already closed the session.
 	Failed(Error),
-}
-
-/// Why an update naming an AUTHORIZATION TOKEN is refused on a request the session admitted.
-const TOKEN_ON_SESSION_REQUEST: &str = "AUTHORIZATION TOKEN on a request admitted without one";
-
-/// A subscription's update state, which survives its pauses.
-#[derive(Default)]
-struct SubscriptionUpdates {
-	/// The grant the subscription's own request token earned, if one admitted it, which its
-	/// renewals replace in place. A request admitted without one never names one later.
-	grant: Option<crate::auth::RequestGrant>,
-	renewal: request_update::Renewal<super::request_stream::Update>,
 }
 
 /// How an admitted subscription came out of serving.
@@ -982,7 +948,7 @@ impl Served {
 				(ietf::PublishDoneStatus::MalformedTrack, "malformed track")
 			}
 			Self::Track(Err(_)) => (ietf::PublishDoneStatus::InternalError, "internal error"),
-			Self::UpdateFailed(_) | Self::RenewalRefused(_) => (ietf::PublishDoneStatus::UpdateFailed, "update failed"),
+			Self::UpdateFailed(_) => (ietf::PublishDoneStatus::UpdateFailed, "update failed"),
 			// Pausing ends no subscription, so nothing reports it.
 			Self::Paused(_) => (ietf::PublishDoneStatus::InternalError, "paused"),
 		}
@@ -991,13 +957,10 @@ impl Served {
 
 /// What woke an announce-forwarding loop.
 enum NamespaceEvent {
-	Denied(crate::auth::Refusal),
 	/// The session or stream ended, with the result to surface.
 	Closed(Result<(), Error>),
 	/// A requester changes the namespace prefix.
 	Request(super::request_stream::NamespaceUpdate),
-	/// The acceptor answered the token of the update being verified.
-	Verified(std::result::Result<crate::auth::Grant, crate::auth::Refusal>),
 	/// An origin-level route (un)announce: whether it is active and whether it
 	/// restarts, `None` once the announce stream ends.
 	Update(Option<(crate::announce::Announce, bool, bool)>),
@@ -1126,9 +1089,6 @@ enum Joined<G> {
 		cache: track::Consumer,
 		/// The subscription's namespace, which the fetch is held to the grant on.
 		namespace: crate::Path,
-		/// The grant the subscription's own request token earned, if one authorized it. The
-		/// fetch is held to it too, past the subscription's end, and the limit bounds neither.
-		grant: Option<crate::auth::RequestGrant>,
 		/// The subscription's ranking, which the fetch joins.
 		ranking: Ranking<G>,
 	},
@@ -1165,7 +1125,6 @@ impl<G> Join<G> {
 /// credit and subscription slot meanwhile.
 struct Retain {
 	_join: Join<GroupOf<Transport>>,
-	grant: Option<crate::auth::RequestGrant>,
 	gate: crate::auth::Gate,
 	_slot: crate::auth::Hold,
 }
@@ -1173,11 +1132,6 @@ struct Retain {
 impl Retain {
 	/// Ready once what authorized the subscription no longer covers it.
 	fn poll_lapsed(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		if let Some(grant) = &self.grant
-			&& grant.poll_ended(waiter).is_ready()
-		{
-			return Poll::Ready(());
-		}
 		self.gate.poll_denied(waiter)
 	}
 }
@@ -1218,17 +1172,13 @@ struct SubscribeRequest {
 	gate: crate::auth::Gate,
 	/// Registered at dispatch, before either request task can be polled.
 	join: Option<Join<GroupOf<Transport>>>,
-	/// Held for the life of the subscription, and by every token verification the
-	/// application takes for it, initial or renewal, even past a cancel. The request keeps
-	/// its stream, and so its stream credit or request window slot, until all of them let
-	/// go, so a peer cancelling and resubscribing cannot leave more verifications in flight
-	/// than its credit admits.
+	/// Held for the life of the subscription, and by the verification of a token it waits
+	/// on, even past a cancel. The request keeps its stream, and so its stream credit or
+	/// request window slot, until both let go, so a peer cancelling and resubscribing cannot
+	/// leave more verifications in flight than its credit admits.
 	credit: kio::Producer<()>,
 	request_finished: bool,
 	messages: super::request_stream::Messages,
-	/// The grant the request's own token earned, if one admitted it.
-	grant: Option<crate::auth::RequestGrant>,
-	updates: SubscriptionUpdates,
 	/// The group stream count once SUBSCRIBE_OK is buffered, which decides how a request
 	/// whose authority ends is told.
 	acked: Option<Arc<AtomicU64>>,
@@ -1259,8 +1209,8 @@ enum SubscribeState {
 	Start,
 	/// Refused: delivering the REQUEST_ERROR already buffered.
 	Refuse(super::request_stream::Deliver),
-	/// Verifying the request's AUTHORIZATION TOKEN, holding the subscription's slot with the
-	/// credit.
+	/// Verifying the request's AUTHORIZATION TOKEN, a session token whose grant joins the
+	/// scope, holding the subscription's slot with the credit.
 	Verify {
 		verdict: crate::auth::RequestVerdict,
 		slot: crate::auth::Hold,
@@ -1271,12 +1221,6 @@ enum SubscribeState {
 	Serve {
 		serving: Box<Serving>,
 		slot: crate::auth::Hold,
-	},
-	/// A refused renewal ended the request: flushing its REQUEST_ERROR before PUBLISH_DONE.
-	RenewalRefused {
-		error: Error,
-		streams: u64,
-		kept: Option<Kept>,
 	},
 	/// Over, or between two steps.
 	Done,
@@ -1338,24 +1282,15 @@ impl SubscribeRequest {
 					else {
 						unreachable!("matched above");
 					};
+					drop(verdict);
 					let Some(verified) = verified else {
-						drop((verdict, slot));
+						drop(slot);
 						continue;
 					};
-					let admitted = crate::auth::RequestGrant::new(
-						&self.publisher.runtime,
-						verdict,
-						verified,
-						self.msg.track_namespace.clone(),
-						crate::auth::RequestKind::Subscribe,
-						Some(slot.clone()),
-					);
-					Next::Step(match admitted {
-						Ok(grant) => {
-							self.gate.name();
-							self.grant = Some(grant);
-							self.admitted(slot)
-						}
+					// A grant joined the scope, which now judges the request as it would a
+					// tokenless one.
+					Next::Step(match self.gate.admit(verified) {
+						Ok(()) => self.admitted(slot),
 						Err(refusal) => self.refuse(&refusal.error, &refusal.reason, None)?,
 					})
 				}
@@ -1376,19 +1311,6 @@ impl SubscribeRequest {
 					drop(serving);
 					self.served(subscribed, slot)?
 				}
-				SubscribeState::RenewalRefused { .. } => {
-					let flushed = ready!(self.stream.writer.poll_flush(waiter));
-					let SubscribeState::RenewalRefused { error, streams, kept } =
-						std::mem::replace(state, SubscribeState::Done)
-					else {
-						unreachable!("matched above");
-					};
-					let served = match flushed {
-						Ok(()) => Served::UpdateFailed(error),
-						Err(err) => Served::Track(Err(err)),
-					};
-					Next::PublishDone(Finished { served, streams, kept })
-				}
 				SubscribeState::Done => panic!("polled after it resolved"),
 			};
 			match next {
@@ -1401,10 +1323,9 @@ impl SubscribeRequest {
 	/// End the subscription with PUBLISH_DONE, which takes the request's stream.
 	fn publish_done(self, finished: Finished) -> SubscribeServe {
 		let Finished { served, streams, kept } = finished;
-		let (grant, gate) = (self.grant, self.gate);
+		let gate = self.gate;
 		let retain = kept.map(|(join, slot)| Retain {
 			_join: join,
-			grant,
 			gate,
 			_slot: slot,
 		});
@@ -1431,11 +1352,12 @@ impl SubscribeRequest {
 
 		// Serve only what our grant lets us publish, and stop once it no
 		// longer does. Checked before resolving, so a denied request never reaches the
-		// origin. Our own authorization of the peer (the limit) admits a request without a
-		// token; an AUTHORIZATION TOKEN on the request goes to the application to verify for
-		// this request alone (MoQ request-token), even where the limit covers it. What the
-		// peer granted us bounds what we send either way, and never stands in for our
-		// authorization of it.
+		// origin. Our own authorization of the peer (the scope) admits a request without a
+		// token. An AUTHORIZATION TOKEN on the request goes to the application to verify, and
+		// its grant joins the scope for every request (MoQ request-token as a session
+		// credential); it only adds to the scope, so a request the scope already covers goes on
+		// while it verifies. What the peer granted us bounds what we send either way, and never
+		// stands in for our authorization of it.
 		let gate = &self.gate;
 		let token = match &msg.authorization_token {
 			Some(token)
@@ -1466,16 +1388,12 @@ impl SubscribeRequest {
 			return Ok(SubscribeState::Refuse(super::request_stream::Deliver::new()));
 		}
 		let slot: crate::auth::Hold = Arc::new((publisher.subscriptions.hold(), self.credit.consume()));
-		// A token-authorized subscription is held to its own grant, which ends it when the
-		// grant lapses, is revoked, or stops covering it. Every subscription is gated so it
-		// ends once what the peer granted us stops covering it, and a limit-authorized one
-		// once the limit does too.
-		Ok(match token {
-			Some(token) => SubscribeState::Verify {
-				verdict: gate.verify(token, Some(slot.clone())),
-				slot,
-			},
-			None => self.admitted(slot),
+		// Every subscription is gated so it ends once what the peer granted us stops covering
+		// it, or the scope does.
+		Ok(match token.and_then(|token| gate.present(token, Some(slot.clone()))) {
+			Some(verdict) => SubscribeState::Verify { verdict, slot },
+			None if gate.allows() => self.admitted(slot),
+			None => self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None)?,
 		})
 	}
 
@@ -1486,10 +1404,6 @@ impl SubscribeRequest {
 
 	/// Serve the admitted request, which holds `slot` while it does.
 	fn admitted(&mut self, slot: crate::auth::Hold) -> SubscribeState {
-		self.updates = SubscriptionUpdates {
-			grant: self.grant.clone(),
-			renewal: Default::default(),
-		};
 		SubscribeState::Serve {
 			serving: Box::new(Serving::new(&self.publisher, &self.msg)),
 			slot,
@@ -1504,17 +1418,9 @@ impl SubscribeRequest {
 		Ok(SubscribeState::Refuse(deliver))
 	}
 
-	/// Ready once the subscription's authority ends: its request token's grant, or the gate
-	/// on what the peer granted us and on the limit.
+	/// Ready once the subscription's authority ends: the gate on what the peer granted us and
+	/// on the scope.
 	fn poll_ended(&mut self, waiter: &kio::Waiter) -> Poll<crate::auth::Refusal> {
-		if let Some(grant) = &self.grant
-			&& let Poll::Ready(refusal) = grant.poll_ended(waiter)
-		{
-			// PUBLISH_DONE carries a fixed reason per status, so only the code reaches
-			// the peer once SUBSCRIBE_OK went out.
-			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, err = %refusal.error, reason = %refusal.reason, "request token grant ended");
-			return Poll::Ready(refusal);
-		}
 		if self.gate.poll_denied(waiter).is_ready() {
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, "subscription no longer authorized");
 			return Poll::Ready(Error::Stream(StreamError::Unauthorized).into());
@@ -1529,8 +1435,6 @@ impl SubscribeRequest {
 		subscribed: std::result::Result<Result<Subscribed, Error>, crate::auth::Refusal>,
 		slot: crate::auth::Hold,
 	) -> Result<Next, Error> {
-		// No update follows the subscription's end, so its pending renewals no longer matter.
-		drop(std::mem::take(&mut self.updates));
 		// A track that ended cleanly keeps what a joining FETCH needs (see [`Retain`]); any
 		// other end drops the join, refusing a joining FETCH that has not answered yet.
 		let kept = match (&subscribed, self.join.take()) {
@@ -1542,29 +1446,12 @@ impl SubscribeRequest {
 			_ => {
 				// The subscription's demand is gone; only its credit may still wait on a
 				// verification.
-				drop((self.grant.take(), slot));
+				drop(slot);
 				None
 			}
 		};
 
 		Ok(match subscribed {
-			Ok(Ok(Subscribed::Served(Served::RenewalRefused(refusal), streams))) => {
-				match self
-					.publisher
-					.buffer_subscribe_error(&mut self.stream.writer, &refusal.error, &refusal.reason)
-				{
-					Ok(()) => Next::Step(SubscribeState::RenewalRefused {
-						error: refusal.error,
-						streams,
-						kept,
-					}),
-					Err(err) => Next::PublishDone(Finished {
-						served: Served::Track(Err(err)),
-						streams,
-						kept,
-					}),
-				}
-			}
 			Ok(Ok(Subscribed::Served(served, streams))) => Next::PublishDone(Finished { served, streams, kept }),
 			Ok(Ok(Subscribed::Refused(reason, err, retry))) => Next::Step(self.refuse(&err, &reason, retry)?),
 			// Nobody is left to answer.
@@ -1604,7 +1491,6 @@ impl SubscribeRequest {
 				},
 				cache: cache.clone(),
 				namespace: self.msg.track_namespace.clone(),
-				grant: self.grant.clone(),
 				ranking: ranking.clone(),
 			},
 			(Filter::NextObject, None) => Joined::Empty,
@@ -1903,7 +1789,6 @@ impl Serving {
 						serve,
 						&mut request.request_finished,
 						&mut request.messages,
-						&mut request.updates,
 					));
 					self.step = ServingStep::Done;
 					if let Some(subscribed) = self.forwarded(request, served)? {
@@ -1922,7 +1807,6 @@ impl Serving {
 						&mut request.request_finished,
 						&mut request.messages,
 						&mut request.msg,
-						&mut request.updates,
 					));
 					if let Err(served) = resumed {
 						let served = served.unwrap_or(Served::Track(Ok(())));
@@ -2192,14 +2076,9 @@ impl SubscribeTrack {
 /// finish, the request ends, or an update pauses it. `None` once the subscriber cancels or
 /// the session closes.
 ///
-/// After SUBSCRIBE_OK the peer may send a REQUEST_UPDATE refreshing the request's token. A
-/// token-bearing update's verify is raced against serving (never a bare wait), so media keeps
-/// flowing while the acceptor is slow; the caller's guard still ends the request when the old
-/// grant does. While a verdict is pending the loop keeps reading so a cancellation still ends
-/// the request, stashing every further update, token or not, to handle once the verdict
-/// resolves: answers carry no Request ID, so they must go out in the order the updates
-/// arrived. The stash is a FIFO bounded by MAX_REQUEST_UPDATES (counting the one being
-/// verified).
+/// After SUBSCRIBE_OK the peer may send a REQUEST_UPDATE carrying a fresh session token. It
+/// verifies in the background while the update is answered at once: a token only adds to the
+/// scope, and the caller's guard ends the request once the scope no longer covers it.
 struct RunSubscription {
 	/// The fill the SUBSCRIBE asked for, until it finishes.
 	fill: Option<Fill>,
@@ -2208,10 +2087,6 @@ struct RunSubscription {
 	fills_done: bool,
 	/// An update asking for a fill, held until the fills and the group being opened finish.
 	waiting: Option<super::request_stream::Update>,
-	/// The Largest Location the REQUEST_OK for a renewal being verified reports.
-	renewal_largest: Option<Location>,
-	/// The last update applied pauses the subscription once its renewal is accepted.
-	pausing: bool,
 	/// Each turn may apply a REQUEST_UPDATE, so a peer streaming them must not hold the
 	/// session's other tasks.
 	budget: kio::coop::Budget,
@@ -2221,10 +2096,11 @@ struct RunSubscription {
 enum RunState {
 	/// Starting a turn.
 	Next,
-	/// Waiting for what the turn resolves to, with the update a verdict held back, if any.
-	Turn(Option<super::request_stream::Update>),
-	/// Flushing an update's answer, then starting its fill, or ending as given.
-	Answer(std::result::Result<Option<SubscriptionFill>, Served>),
+	/// Waiting for what the turn resolves to.
+	Turn,
+	/// Flushing an update's answer, then starting its fill, or ending as given. Boxed: it
+	/// dwarfs the other states.
+	Answer(Box<std::result::Result<Option<SubscriptionFill>, Served>>),
 }
 
 impl RunSubscription {
@@ -2234,17 +2110,11 @@ impl RunSubscription {
 			fills: crate::util::TaskSet::owned(),
 			fills_done: true,
 			waiting: None,
-			renewal_largest: None,
-			pausing: false,
 			budget: kio::coop::Budget::new(32),
 			state: RunState::Next,
 		}
 	}
 
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "the request state it shares with the serve that owns it"
-	)]
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -2253,7 +2123,6 @@ impl RunSubscription {
 		serve: &mut TrackServe,
 		finished: &mut bool,
 		messages: &mut super::request_stream::Messages,
-		updates: &mut SubscriptionUpdates,
 	) -> Poll<Option<Served>> {
 		// What one turn of the loop resolved to.
 		enum Turn {
@@ -2263,28 +2132,21 @@ impl RunSubscription {
 			Cancelled,
 			// A REQUEST_UPDATE, already decoded.
 			Update(super::request_stream::Update),
-			// A pending renewal's verdict resolved, for the update with this request id.
-			Renewal(request_update::Verdict),
 		}
 
-		let SubscriptionUpdates { grant, renewal } = updates;
 		loop {
 			match &mut self.state {
 				RunState::Next => {
 					ready!(self.budget.poll_yield(waiter));
-					let queued = self.waiting.is_none().then(|| renewal.next()).flatten();
-					self.state = RunState::Turn(queued);
+					self.state = RunState::Turn;
 				}
-				RunState::Turn(queued) => {
+				RunState::Turn => {
 					let turn = 'turn: {
 						if publisher.session.poll_closed(waiter).is_ready() {
 							break 'turn Turn::Cancelled;
 						}
 						if stream.writer.poll_closed(waiter).is_ready() {
 							break 'turn Turn::Cancelled;
-						}
-						if let Poll::Ready(renewed) = renewal.poll(waiter) {
-							break 'turn Turn::Renewal(renewed);
 						}
 						if let Some(fill) = &mut self.fill
 							&& fill.poll(waiter, publisher).is_ready()
@@ -2299,9 +2161,6 @@ impl RunSubscription {
 							&& serve.opening.is_none()
 							&& let Some(update) = self.waiting.take()
 						{
-							break 'turn Turn::Update(update);
-						}
-						if let Some(update) = queued.take() {
 							break 'turn Turn::Update(update);
 						}
 						if self.waiting.is_none() {
@@ -2333,36 +2192,6 @@ impl RunSubscription {
 					match turn {
 						Turn::Served(res) => return Poll::Ready(Some(Served::Track(res))),
 						Turn::Cancelled => return Poll::Ready(None),
-						Turn::Renewal(request_update::Verdict { verdict, grant: res }) => {
-							// Only a token-authorized request starts a renewal.
-							let rg = grant.as_ref().expect("a renewal without a request grant");
-							// On accept the old grant is dropped (ending the old token) and the
-							// deadline re-armed at the new expiry.
-							let Err(refusal) = rg.renew(verdict, res) else {
-								if self.pausing {
-									return Poll::Ready(Some(Served::Paused(true)));
-								}
-								let largest = self.renewal_largest.take();
-								if let Err(err) = Publisher::buffer_request_ok(&mut stream.writer, largest) {
-									return Poll::Ready(Some(Served::Track(Err(err))));
-								}
-								self.state = RunState::Answer(Ok(None));
-								continue;
-							};
-							// Per draft-18 section 10.9.1, a refused or uncovered renewal ends only
-							// this subscription: REQUEST_ERROR, then PUBLISH_DONE UPDATE_FAILED. The
-							// session stays up and the old grant does not survive, so a FETCH joined
-							// to it stops at once rather than finishing under it.
-							rg.end(refusal.clone());
-							return Poll::Ready(Some(Served::RenewalRefused(refusal)));
-						}
-						// An update behind a pending verdict waits its turn, so its answer follows
-						// the verdict's.
-						Turn::Update(update) if renewal.pending() => {
-							if renewal.queue(update).is_err() {
-								return Poll::Ready(Some(Served::Track(Err(Error::ProtocolViolation))));
-							}
-						}
 						Turn::Update(update)
 							if update.fill.is_some()
 								&& (self.fill.is_some()
@@ -2372,21 +2201,14 @@ impl RunSubscription {
 							self.waiting = Some(update);
 						}
 						Turn::Update(update) => {
-							self.pausing = update.forward == Some(false);
-							let applied = match publisher.apply_subscription_update(
-								&mut stream.writer,
-								serve,
-								grant,
-								renewal,
-								update,
-							) {
+							let applied = match publisher.apply_subscription_update(&mut stream.writer, serve, update) {
 								Ok(applied) => applied,
 								Err(err) => return Poll::Ready(Some(Served::Track(Err(err)))),
 							};
 							match (applied.answered, applied.then) {
-								(true, then) => self.state = RunState::Answer(then),
+								(true, then) => self.state = RunState::Answer(Box::new(then)),
 								(false, Err(served)) => return Poll::Ready(Some(served)),
-								(false, Ok(fill)) => self.start_fill(publisher, renewal, fill),
+								(false, Ok(fill)) => self.start_fill(publisher, fill),
 							}
 						}
 					}
@@ -2399,9 +2221,9 @@ impl RunSubscription {
 					if let Err(err) = flushed {
 						return Poll::Ready(Some(Served::Track(Err(err))));
 					}
-					match then {
+					match *then {
 						Err(served) => return Poll::Ready(Some(served)),
-						Ok(fill) => self.start_fill(publisher, renewal, fill),
+						Ok(fill) => self.start_fill(publisher, fill),
 					}
 				}
 			}
@@ -2409,18 +2231,10 @@ impl RunSubscription {
 	}
 
 	/// Start the fill an update asked for, if any, alongside the others.
-	fn start_fill(
-		&mut self,
-		publisher: &Publisher,
-		renewal: &request_update::Renewal<super::request_stream::Update>,
-		fill: Option<SubscriptionFill>,
-	) {
+	fn start_fill(&mut self, publisher: &Publisher, fill: Option<SubscriptionFill>) {
 		let Some(fill) = fill else {
 			return;
 		};
-		if renewal.pending() {
-			self.renewal_largest = fill.largest;
-		}
 		let publisher = publisher.clone();
 		let mut fill = Fill {
 			run: RunFill::new(fill.fill, fill.track, fill.request_id),
@@ -2439,8 +2253,6 @@ impl RunSubscription {
 /// A paused subscription holds nothing upstream. Its priority, max age and authority can
 /// change while it waits; serving parameters are applied on resume.
 struct WaitResume {
-	/// The last update applied resumes the subscription once its renewal is accepted.
-	resuming: bool,
 	/// Each update is answered, so a peer streaming them must not hold the session's other
 	/// tasks.
 	budget: kio::coop::Budget,
@@ -2450,8 +2262,8 @@ struct WaitResume {
 enum PausedState {
 	/// Starting a turn.
 	Next,
-	/// Waiting for what the turn resolves to, with the update a verdict held back, if any.
-	Turn(Option<super::request_stream::Update>),
+	/// Waiting for the next update.
+	Turn,
 	/// Flushing an update's answer, then waiting on, or ending as given.
 	Answer(Option<Served>),
 }
@@ -2459,16 +2271,11 @@ enum PausedState {
 impl WaitResume {
 	fn new() -> Self {
 		Self {
-			resuming: false,
 			budget: kio::coop::Budget::new(32),
 			state: PausedState::Next,
 		}
 	}
 
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "the request state it shares with the serve that owns it"
-	)]
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -2477,20 +2284,13 @@ impl WaitResume {
 		finished: &mut bool,
 		messages: &mut super::request_stream::Messages,
 		msg: &mut ietf::Subscribe<'_>,
-		updates: &mut SubscriptionUpdates,
 	) -> Poll<std::result::Result<(), Option<Served>>> {
-		enum Turn {
-			Read(UpdateRead),
-			Renewal(request_update::Verdict),
-		}
-
 		let failed = |err| Poll::Ready(Err(Some(Served::Track(Err(err)))));
-		let SubscriptionUpdates { grant, renewal } = updates;
 		loop {
-			let queued = match &mut self.state {
+			match &mut self.state {
 				PausedState::Next => {
 					ready!(self.budget.poll_yield(waiter));
-					self.state = PausedState::Turn(renewal.next());
+					self.state = PausedState::Turn;
 					continue;
 				}
 				PausedState::Answer(_) => {
@@ -2506,67 +2306,29 @@ impl WaitResume {
 					}
 					continue;
 				}
-				PausedState::Turn(queued) => queued,
-			};
-			let turn = 'turn: {
+				PausedState::Turn => {}
+			}
+			let read = 'read: {
 				if publisher.session.poll_closed(waiter).is_ready() {
-					break 'turn Turn::Read(UpdateRead::Cancelled);
+					break 'read UpdateRead::Cancelled;
 				}
 				if stream.writer.poll_closed(waiter).is_ready() {
-					break 'turn Turn::Read(UpdateRead::Cancelled);
+					break 'read UpdateRead::Cancelled;
 				}
-				if let Poll::Ready(verdict) = renewal.poll(waiter) {
-					break 'turn Turn::Renewal(verdict);
-				}
-				if let Some(update) = queued.take() {
-					break 'turn Turn::Read(UpdateRead::Update(update));
-				}
-				Turn::Read(ready!(publisher.poll_update(stream, finished, messages, waiter)))
+				ready!(publisher.poll_update(stream, finished, messages, waiter))
 			};
 			self.state = PausedState::Next;
 
-			let read = match turn {
-				Turn::Read(read) => read,
-				Turn::Renewal(request_update::Verdict { verdict, grant: res }) => {
-					let rg = grant.as_ref().expect("a renewal without a request grant");
-					if let Err(refusal) = rg.renew(verdict, res) {
-						// As while serving: the grant ends, and its REQUEST_ERROR goes out once
-						// the guard is gone.
-						rg.end(refusal.clone());
-						return Poll::Ready(Err(Some(Served::RenewalRefused(refusal))));
-					}
-					if self.resuming {
-						return Poll::Ready(Ok(()));
-					}
-					if let Err(err) = Publisher::buffer_request_ok(&mut stream.writer, None) {
-						return failed(err);
-					}
-					self.state = PausedState::Answer(None);
-					continue;
-				}
-			};
 			let update = match read {
 				UpdateRead::Update(update) => update,
 				UpdateRead::Cancelled => return Poll::Ready(Err(None)),
 				UpdateRead::Failed(err) => return failed(err),
 			};
-			if renewal.pending() {
-				if renewal.queue(update).is_err() {
-					return failed(Error::ProtocolViolation);
-				}
-				continue;
-			}
 			let paused = "REQUEST_UPDATE parameters not supported while paused";
 			let refused = match update.refused {
 				Some(err) => Some((err, paused)),
 				None if update.filter.is_some() || update.fill.is_some() || update.new_group.is_some() => {
 					Some((Error::Stream(StreamError::NotSupported), paused))
-				}
-				None if update.authorization_token.is_some()
-					&& grant.is_none()
-					&& publisher.auth.token_decides(crate::auth::Direction::Publish) =>
-				{
-					Some((Error::Stream(StreamError::NotSupported), TOKEN_ON_SESSION_REQUEST))
 				}
 				None => None,
 			};
@@ -2580,17 +2342,11 @@ impl WaitResume {
 			if let Some(priority) = update.priority {
 				msg.subscriber_priority = priority;
 			}
-			self.resuming = update.forward == Some(true);
-			if let (Some(token), Some(rg)) = (
-				update
-					.authorization_token
-					.filter(|_| publisher.auth.token_decides(crate::auth::Direction::Publish)),
-				grant.as_ref(),
-			) {
-				renewal.verify(rg.verify_renewal(&publisher.auth, token.0));
-				continue;
+			// A session token only adds to the scope, so the update is answered without its verdict.
+			if let Some(token) = update.authorization_token {
+				publisher.auth.verify_background(token.0);
 			}
-			if self.resuming {
+			if update.forward == Some(true) {
 				return Poll::Ready(Ok(()));
 			}
 			if let Err(err) = Publisher::buffer_request_ok(&mut stream.writer, None) {
@@ -2650,7 +2406,6 @@ impl WritePublishDone {
 		let res = match served {
 			Served::Track(res) => res,
 			Served::UpdateFailed(err) => Err(err),
-			Served::RenewalRefused(refusal) => Err(refusal.error),
 			Served::Paused(_) => Ok(()),
 		};
 		let done = ietf::PublishDone {
@@ -3264,8 +3019,6 @@ impl Publisher {
 				credit: Default::default(),
 				request_finished: false,
 				messages,
-				grant: None,
-				updates: Default::default(),
 				acked: None,
 				track_ended: false,
 			},
@@ -3369,10 +3122,9 @@ impl Publisher {
 		serve: &mut TrackServe,
 		finished: &mut bool,
 		messages: &mut super::request_stream::Messages,
-		updates: &mut SubscriptionUpdates,
 	) -> Option<Served> {
 		let mut run = RunSubscription::new(None);
-		kio::wait(|waiter| run.poll(waiter, self, stream, serve, finished, messages, updates)).await
+		kio::wait(|waiter| run.poll(waiter, self, stream, serve, finished, messages)).await
 	}
 
 	/// Read the requester's next REQUEST_UPDATE on its request stream, admitting its
@@ -3416,23 +3168,19 @@ impl Publisher {
 		Poll::Pending
 	}
 
-	/// Apply one REQUEST_UPDATE on an in-flight subscription, with no verdict pending: refuse
-	/// unsupported parameters, apply the serving parameters, then verify its token or buffer
-	/// its answer at once. Each answer restores the peer's MAX_REQUEST_UPDATES credit.
+	/// Apply one REQUEST_UPDATE on an in-flight subscription: refuse unsupported parameters,
+	/// apply the serving parameters, verify its token in the background, and buffer its answer.
+	/// Each answer restores the peer's MAX_REQUEST_UPDATES credit.
 	///
 	/// An error, or an [`Applied`] that goes on with a [`Served`], is how the request ends.
 	fn apply_subscription_update(
 		&self,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		serve: &mut TrackServe,
-		request_grant: &Option<crate::auth::RequestGrant>,
-		renewal: &mut request_update::Renewal<super::request_stream::Update>,
 		update: super::request_stream::Update,
 	) -> Result<Applied, Error> {
-		// A token renews a token-authorized request. Where tokens decide, one arriving on a
-		// request admitted without one is refused rather than taken unread, so every token this
-		// side admits is verified: a request is admitted by the session or by a token, and that
-		// never changes.
+		// A token is a session token whatever admitted the request: where tokens decide, it is
+		// verified and its grant joins the scope, renewing every request at once.
 		let refused = match update.refused.clone() {
 			Some(Error::Decode(err)) => Some((super::token::reason(&err), Error::Decode(err))),
 			Some(Error::GoingAway) => Some(("going away", Error::GoingAway)),
@@ -3443,12 +3191,6 @@ impl Publisher {
 				"REQUEST_UPDATE parameters not supported",
 				Error::Stream(StreamError::NotSupported),
 			)),
-			None if update.authorization_token.is_some()
-				&& request_grant.is_none()
-				&& self.auth.token_decides(crate::auth::Direction::Publish) =>
-			{
-				Some((TOKEN_ON_SESSION_REQUEST, Error::Stream(StreamError::NotSupported)))
-			}
 			// The draft forbids it on a track that did not advertise DYNAMIC_GROUPS.
 			None if update.new_group.is_some() && !serve.dynamic => Some((
 				"NEW_GROUP_REQUEST on a track without DYNAMIC_GROUPS",
@@ -3481,17 +3223,9 @@ impl Publisher {
 		if let Some(value) = update.new_group {
 			serve.request_new_group(value);
 		}
-		if let (Some(token), Some(grant)) = (
-			update
-				.authorization_token
-				.filter(|_| self.auth.token_decides(crate::auth::Direction::Publish)),
-			request_grant,
-		) {
-			renewal.verify(grant.verify_renewal(&self.auth, token.0));
-			return Ok(Applied {
-				answered: false,
-				then: Ok(fill),
-			});
+		// A session token only adds to the scope, so the update is answered without its verdict.
+		if let Some(token) = update.authorization_token {
+			self.auth.verify_background(token.0);
 		}
 		// The caller stops forwarding, then answers.
 		if update.forward == Some(false) {
@@ -4336,20 +4070,6 @@ impl Publisher {
 		initial.into_values().collect()
 	}
 
-	/// Drop an unanswered verification, ready once the acceptor lets go of the request's
-	/// stream credit. Pending, it leaves the credit in `ns` for the next call.
-	fn poll_abandon_verification(&self, ns: &mut Namespaces, waiter: &kio::Waiter) -> Poll<()> {
-		if let Some(Verifying { verdict, credit, .. }) = ns.verifying.take() {
-			drop(verdict);
-			ns.abandoned = Some(credit);
-		}
-		if let Some(credit) = &ns.abandoned {
-			ready!(self.poll_released(waiter, credit));
-			ns.abandoned = None;
-		}
-		Poll::Ready(())
-	}
-
 	/// Answer an admitted namespace update: move to the prefix it names, if that is new,
 	/// then acknowledge it, buffered for the loop to flush. Returns whether the prefix moved.
 	fn rescope(
@@ -4437,33 +4157,6 @@ struct Terminal {
 	sent: AtomicBool,
 }
 
-/// Whether the request token that admitted a FETCH lapsed, so its request stream resets with
-/// EXPIRED_AUTH_TOKEN, telling the requester to renew its token rather than give up. A revoked
-/// or narrowed grant leaves it unset, as does every other end, and so does an error that only
-/// says a token expired elsewhere, such as an upstream's.
-#[derive(Default)]
-struct Lapse(AtomicBool);
-
-impl Lapse {
-	/// Record the lapse.
-	fn set(&self) {
-		self.0.store(true, Ordering::Relaxed);
-	}
-
-	fn lapsed(&self) -> bool {
-		self.0.load(Ordering::Relaxed)
-	}
-
-	/// Cancel a request whose answer is already out, with EXPIRED_AUTH_TOKEN once its token
-	/// lapsed, as no [`StreamError`](crate::StreamError) says, and otherwise as `err` does.
-	fn abort<S: crate::transport::poll::SendStream>(&self, writer: Writer<S, Version>, err: &Error) {
-		match self.lapsed() {
-			true => writer.reset(super::error::EXPIRED_AUTH_TOKEN),
-			false => writer.abort(err),
-		}
-	}
-}
-
 struct SubscriptionFill {
 	fill: FillServe,
 	largest: Option<Location>,
@@ -4530,7 +4223,9 @@ impl Resolve {
 	}
 }
 
-/// Verify an incoming request token while keeping its stream credit until verification ends.
+/// Admit a request for what we publish that may carry a session token, keeping its stream
+/// credit while a token it waits on verifies. One the scope already covers goes on at once (see
+/// [`crate::auth::Gate::present`]).
 struct Admit {
 	session: Transport,
 	fin_cancels: bool,
@@ -4540,7 +4235,7 @@ struct Admit {
 }
 
 enum AdmitState {
-	/// No token to verify, or its verdict admitted.
+	/// No token to wait on, or its verdict admitted.
 	Admitted,
 	Verifying(crate::auth::RequestVerdict),
 	/// Withdrawn while verifying: the stream is owed until the acceptor lets go of it.
@@ -4555,11 +4250,9 @@ impl Admit {
 		fin_cancels: bool,
 	) -> Self {
 		let credit = kio::Producer::<()>::default();
-		let state = match token.filter(|_| gate.token_decides()) {
-			Some(token) => {
-				let hold: crate::auth::Hold = Arc::new(credit.consume());
-				AdmitState::Verifying(gate.verify(token.0, Some(hold)))
-			}
+		let hold: crate::auth::Hold = Arc::new(credit.consume());
+		let state = match token.and_then(|token| gate.present(token.0, Some(hold))) {
+			Some(verdict) => AdmitState::Verifying(verdict),
 			None => AdmitState::Admitted,
 		};
 		Self {
@@ -4587,10 +4280,8 @@ impl Admit {
 				self.state = AdmitState::Releasing;
 			} else {
 				let answer = ready!(verdict.poll_grant(waiter));
-				let AdmitState::Verifying(verdict) = std::mem::replace(&mut self.state, AdmitState::Admitted) else {
-					unreachable!("verifying");
-				};
-				gate.admit(&publisher.runtime, (verdict, answer))?;
+				self.state = AdmitState::Admitted;
+				gate.admit(answer)?;
 			}
 		}
 		match self.state {
@@ -4663,13 +4354,7 @@ impl FetchPreparing {
 }
 
 /// What a joining FETCH inherits from the subscription it names.
-type JoinedFetch = (
-	Location,
-	track::Consumer,
-	crate::Path,
-	Ranking<GroupOf<Transport>>,
-	Option<crate::auth::RequestGrant>,
-);
+type JoinedFetch = (Location, track::Consumer, crate::Path, Ranking<GroupOf<Transport>>);
 
 /// A joining FETCH's subscription, or the refusal to answer the FETCH with.
 type JoinAnswer = Result<JoinedFetch, JoinRefusal>;
@@ -4744,8 +4429,7 @@ impl Joining {
 				cache,
 				namespace,
 				ranking,
-				grant,
-			})) => return Poll::Ready(Ok(Ok((end, cache, namespace, ranking, grant)))),
+			})) => return Poll::Ready(Ok(Ok((end, cache, namespace, ranking)))),
 			Ok(None) => match publisher.version {
 				Version::Draft18 => JoinRefusal::InvalidJoiningRequestId,
 				_ => JoinRefusal::Error(Error::Stream(StreamError::NotFound), "no such subscription"),
@@ -4773,47 +4457,20 @@ struct FetchRequest {
 ///
 /// A joining one is refused if its subscription ends before FETCH_OK. After that the head is
 /// already held and the requester can still cancel, so it finishes on its own authority: the
-/// gate, and the token grant if one authorized the subscription, which ends it on the token's
-/// expiry, revocation, or a refused renewal.
+/// gate.
 struct Admitted {
 	gate: crate::auth::Gate,
-	/// A standalone FETCH's own token, which its gate holds, or a joining one's subscription's.
-	token: Option<crate::auth::RequestGrant>,
-	/// Set once that token lapses, so the FETCH's request stream says so.
-	lapse: Lapse,
 	/// The subscription a joining FETCH is refused without, until FETCH_OK.
 	subscription: Option<RequestId>,
 	ranking: Ranking<GroupOf<Transport>>,
 }
 
 impl Admitted {
-	fn new(
-		gate: crate::auth::Gate,
-		token: Option<crate::auth::RequestGrant>,
-		subscription: Option<RequestId>,
-		ranking: Ranking<GroupOf<Transport>>,
-	) -> Self {
-		let token = token.or_else(|| gate.token_guard());
+	fn new(gate: crate::auth::Gate, subscription: Option<RequestId>, ranking: Ranking<GroupOf<Transport>>) -> Self {
 		Self {
 			gate,
-			token,
-			lapse: Lapse::default(),
 			subscription,
 			ranking,
-		}
-	}
-
-	/// Ready with why the token's grant ended, ahead of the gate it also closes, so a lapse
-	/// is refused as one.
-	fn poll_token_ended(&self, waiter: &kio::Waiter) -> Poll<crate::auth::Refusal> {
-		match &self.token {
-			Some(grant) => grant.poll_ended(waiter).map(|refusal| {
-				if super::error::token_expired(&refusal.error) {
-					self.lapse.set();
-				}
-				refusal
-			}),
-			None => Poll::Pending,
 		}
 	}
 
@@ -4971,8 +4628,8 @@ impl FetchServe {
 			*self = match std::mem::replace(self, FetchServe::Done) {
 				FetchServe::Open(mut open) => match open.poll(waiter) {
 					Poll::Ready(Ok(FetchEnd::Done)) => return Poll::Ready(Ok(())),
-					Poll::Ready(Ok(FetchEnd::Abort(admitted, err))) => {
-						admitted.lapse.abort(open.stream.writer, &err);
+					Poll::Ready(Ok(FetchEnd::Abort(_admitted, err))) => {
+						open.stream.writer.abort(&err);
 						return Poll::Ready(Err(err));
 					}
 					Poll::Ready(Ok(FetchEnd::Answered(admitted, track))) => match Answered::new(open.stream) {
@@ -5366,7 +5023,7 @@ impl FetchOpen {
 						end: request.end,
 					};
 					self.state = FetchState::Setup {
-						admitted: Admitted::new(gate, None, None, ranking),
+						admitted: Admitted::new(gate, None, ranking),
 						track,
 						range,
 						largest_filter: request.largest_filter,
@@ -5388,7 +5045,7 @@ impl FetchOpen {
 					else {
 						unreachable!("joining");
 					};
-					let (end, cache, namespace, ranking, grant) = match joined {
+					let (end, cache, namespace, ranking) = match joined {
 						Ok(joined) => joined,
 						Err(JoinRefusal::Error(err, reason)) => {
 							self.reject(&err, reason)?;
@@ -5404,12 +5061,8 @@ impl FetchOpen {
 						}
 					};
 					// The cache outlives the subscription, so the fetch holds its own gate rather than
-					// trusting the cache. One the subscription's request token authorized is held to
-					// the peer's grant alone, as the subscription is.
-					let mut gate = crate::auth::Gate::new(auth, namespace, crate::auth::Direction::Publish);
-					if grant.is_some() {
-						gate.name();
-					}
+					// trusting the cache.
+					let gate = crate::auth::Gate::new(auth, namespace, crate::auth::Direction::Publish);
 					let start = match fetch_type {
 						FetchType::RelativeJoining { group_offset: 0, .. } => end.group,
 						FetchType::RelativeJoining { .. } => {
@@ -5433,7 +5086,7 @@ impl FetchOpen {
 						end,
 					};
 					self.state = FetchState::Setup {
-						admitted: Admitted::new(gate, grant, Some(id), ranking),
+						admitted: Admitted::new(gate, Some(id), ranking),
 						track: cache,
 						range,
 						largest_filter: None,
@@ -5473,9 +5126,6 @@ impl FetchOpen {
 						return Poll::Ready(Ok(FetchEnd::Done));
 					}
 					let prepared = 'prepared: {
-						if let Poll::Ready(refusal) = admitted.poll_token_ended(waiter) {
-							break 'prepared Err((refusal.error, refusal.reason));
-						}
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
@@ -5501,9 +5151,6 @@ impl FetchOpen {
 				}
 				FetchState::Answer { admitted, ok, .. } => {
 					let res = 'ok: {
-						if let Poll::Ready(refusal) = admitted.poll_token_ended(waiter) {
-							break 'ok Err(refusal.error);
-						}
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
@@ -5553,9 +5200,6 @@ impl FetchOpen {
 						return Poll::Ready(Ok(FetchEnd::Done));
 					}
 					let res = 'respond: {
-						if let Poll::Ready(refusal) = admitted.poll_token_ended(waiter) {
-							break 'respond Err(refusal.error);
-						}
 						if admitted.gate.poll_denied(waiter).is_ready() {
 							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
@@ -6006,7 +5650,6 @@ struct ForwardNamespaces {
 	budget: kio::coop::Budget,
 	/// Whether this turn already yielded to the budget and armed the retry.
 	yielded: bool,
-	session: Transport,
 	/// What the last event left to do.
 	work: VecDeque<NamespaceWork>,
 	/// The advertisement waiting on its stream, which holds up the work behind it.
@@ -6049,7 +5692,6 @@ impl ForwardNamespaces {
 			answer_by: crate::clock::Deadline::new(&publisher.runtime),
 			budget: kio::coop::Budget::new(32),
 			yielded: false,
-			session: publisher.session.clone(),
 			work: VecDeque::new(),
 			opening: None,
 			state: ForwardState::Start,
@@ -6081,7 +5723,6 @@ impl ForwardNamespaces {
 					}
 				}
 				ForwardState::Drain => {
-					ready!(publisher.poll_abandon_verification(ns, waiter));
 					if ns.target.stream().is_none() {
 						return Poll::Ready(Ok(()));
 					}
@@ -6190,16 +5831,10 @@ impl ForwardNamespaces {
 			updates,
 			epoch,
 			gate,
-			verifying,
 			..
 		} = ns;
 		if publisher.withdrawal.poll(waiter).is_ready() {
 			return Poll::Ready(NamespaceEvent::Update(None));
-		}
-		if let Some(gate) = gate
-			&& let Poll::Ready(refusal) = gate.poll_token_ended(waiter)
-		{
-			return Poll::Ready(NamespaceEvent::Denied(refusal));
 		}
 		// A grant change applies before the next update, so a namespace it no longer covers is
 		// withdrawn rather than re-sent.
@@ -6212,31 +5847,8 @@ impl ForwardNamespaces {
 		if let Poll::Ready(permit) = permit {
 			return Poll::Ready(NamespaceEvent::Regrant(permit));
 		}
-		match verifying {
-			// Nothing more is read until the token's verdict, so the updates behind it wait in
-			// the stream, under its flow control, and are answered in order.
-			Some(verifying) => {
-				if let Some(stream) = target.stream()
-					&& publisher
-						.poll_withdrawn(
-							&mut self.session,
-							stream,
-							super::request_stream::fin_cancels(publisher.version),
-							waiter,
-						)
-						.is_ready()
-				{
-					return Poll::Ready(NamespaceEvent::Closed(Ok(())));
-				}
-				if let Poll::Ready(answer) = verifying.verdict.poll_grant(waiter) {
-					return Poll::Ready(NamespaceEvent::Verified(answer));
-				}
-			}
-			None => {
-				if let Poll::Ready(event) = target.poll_event(&mut self.finished, publisher.version, waiter) {
-					return Poll::Ready(event);
-				}
-			}
+		if let Poll::Ready(event) = target.poll_event(&mut self.finished, publisher.version, waiter) {
+			return Poll::Ready(event);
 		}
 		// Advertisements and updates flush and read on their own streams, so none holds up the
 		// withdrawals behind it.
@@ -6282,10 +5894,6 @@ impl ForwardNamespaces {
 	) -> Result<Option<Result<(), Error>>, Error> {
 		let version = publisher.version;
 		match event {
-			// Ended as the request's guard would have, had it seen the token end first: the
-			// stream is established, so no REQUEST_ERROR may follow its REQUEST_OK.
-			NamespaceEvent::Denied(refusal) => return Err(refusal.error),
-
 			// Only a solicited loop has a stream to close, and its request task closes the
 			// session over a protocol violation.
 			NamespaceEvent::Closed(res) => return Ok(Some(res)),
@@ -6319,57 +5927,12 @@ impl ForwardNamespaces {
 					self.state = ForwardState::Finish { finished: false };
 					return Ok(None);
 				}
-				let gate = ns.gate.as_ref().expect("update has a gate");
-				match update.authorization_token.filter(|_| gate.token_decides()) {
-					// A request the session admitted is never moved to a token's authority.
-					Some(_) if gate.token_guard().is_none() => {
-						let stream = ns.target.stream().expect("update has a stream");
-						super::request_stream::buffer_error(
-							&mut stream.writer,
-							request::Kind::SubscribeNamespace,
-							&Error::Stream(StreamError::NotSupported),
-							TOKEN_ON_SESSION_REQUEST,
-							version,
-						)?;
-						self.state = ForwardState::Finish { finished: false };
-					}
-					// A renewal, answered once the acceptor decides; the loop runs on meanwhile.
-					Some(token) => {
-						let credit = kio::Producer::<()>::default();
-						let hold: crate::auth::Hold = Arc::new(credit.consume());
-						ns.verifying = Some(Verifying {
-							verdict: gate.verify(token.0, Some(hold)),
-							credit,
-							prefix: update.prefix,
-						});
-					}
-					None => {
-						if publisher.rescope(ns, &mut self.prefix, &mut self.announced, update.prefix)? {
-							self.retry_at = None;
-							self.retry_delay = RETRY_BASE;
-						}
-					}
+				// A session token only adds to the scope, which filters discovery, so the update is
+				// answered without its verdict.
+				if let Some(token) = update.authorization_token {
+					ns.gate.as_ref().expect("update has a gate").renew(token.0);
 				}
-			}
-			NamespaceEvent::Verified(answer) => {
-				let Verifying {
-					verdict, prefix: next, ..
-				} = ns.verifying.take().expect("a token is verifying");
-				let gate = ns.gate.as_mut().expect("update has a gate");
-				if let Err(refusal) = gate.admit(&publisher.runtime, (verdict, answer)) {
-					let stream = ns.target.stream().expect("update has a stream");
-					super::request_stream::buffer_error(
-						&mut stream.writer,
-						request::Kind::SubscribeNamespace,
-						&refusal.error,
-						&refusal.reason,
-						version,
-					)?;
-					self.state = ForwardState::Finish { finished: false };
-					return Ok(None);
-				}
-				ns.epoch = 0;
-				if publisher.rescope(ns, &mut self.prefix, &mut self.announced, next)? {
+				if publisher.rescope(ns, &mut self.prefix, &mut self.announced, update.prefix)? {
 					self.retry_at = None;
 					self.retry_delay = RETRY_BASE;
 				}
@@ -6420,11 +5983,9 @@ impl ForwardNamespaces {
 /// Forward origin (un)announces to the peer until the loop ends.
 ///
 /// Shared by both announce paths: they differ in where the advertisements go ([`Target`]) and
-/// where the origin is rooted (`prefix`, empty when nothing asked for a subset). The token
-/// that admitted the request, if one did, guards the loop.
+/// where the origin is rooted (`prefix`, empty when nothing asked for a subset).
 struct NamespaceLoop {
 	ns: Namespaces,
-	token: Option<crate::auth::RequestGrant>,
 	/// `None` once the loop ended.
 	forward: Option<ForwardNamespaces>,
 	/// How the loop ended, until any verification lets go of the request.
@@ -6440,7 +6001,6 @@ impl NamespaceLoop {
 		initial: Vec<crate::announce::Announce>,
 	) -> Self {
 		Self {
-			token: ns.gate.as_ref().and_then(|gate| gate.token_guard()),
 			ns,
 			forward: Some(ForwardNamespaces::new(publisher, announced, prefix, initial)),
 			ended: None,
@@ -6449,21 +6009,10 @@ impl NamespaceLoop {
 
 	fn poll(&mut self, waiter: &kio::Waiter, publisher: &Publisher) -> Poll<Result<(), Error>> {
 		if let Some(forward) = &mut self.forward {
-			let ended = match &self.token {
-				Some(token) => token.poll_ended(waiter).map(|refusal| Err(refusal.error)),
-				None => Poll::Pending,
-			};
-			let res = match ended {
-				Poll::Ready(res) => res,
-				Poll::Pending => ready!(forward.poll(waiter, publisher, &mut self.ns)),
-			};
+			let res = ready!(forward.poll(waiter, publisher, &mut self.ns));
 			self.forward = None;
 			self.ended = Some(res);
 		}
-		// Every exit, a failed write's or an ended token's included, keeps the request's
-		// stream, and so its credit, until the acceptor lets go of a token it is still
-		// verifying.
-		ready!(publisher.poll_abandon_verification(&mut self.ns, waiter));
 		Poll::Ready(self.ended.take().expect("polled after it finished"))
 	}
 }
@@ -6544,7 +6093,7 @@ struct NamespaceOpen {
 	prefix: crate::Path,
 	/// Whether the requester asked for hidden namespaces too.
 	wants_hidden: bool,
-	/// The request's gate, filtering discovery by its token.
+	/// The request's gate, filtering discovery by the scope.
 	gate: crate::auth::Gate,
 	state: NamespaceServeState,
 }
@@ -6559,7 +6108,6 @@ struct Acknowledged {
 
 enum NamespaceServeState {
 	Start(Option<super::token::RequestToken>),
-	Admit(Admit),
 	/// The extension changes what an advertisement carries, so nothing can be sent until the
 	/// peer's SETUP says whether it speaks it. The same SETUP says whether the OK counts what
 	/// it sends first (MoQ Active Count).
@@ -6591,7 +6139,7 @@ impl NamespaceServe {
 			stream,
 			prefix: msg.namespace,
 			wants_hidden: msg.hidden,
-			gate: gate.discovery(),
+			gate,
 			state: NamespaceServeState::Start(msg.authorization_token),
 		})
 	}
@@ -6673,25 +6221,10 @@ impl NamespaceOpen {
 						self.state = NamespaceServeState::Reject(super::request_stream::Deliver::new());
 						continue;
 					}
-					let fin_cancels = super::request_stream::fin_cancels(self.publisher.version);
-					let admit = Admit::new(&self.publisher, gate, token.take(), fin_cancels);
-					self.state = NamespaceServeState::Admit(admit);
-				}
-				NamespaceServeState::Admit(admit) => {
-					match ready!(admit.poll(waiter, &self.publisher, stream, gate)) {
-						Ok(true) => {}
-						Ok(false) => return Poll::Ready(Ok(None)),
-						Err(refusal) => {
-							super::request_stream::buffer_error(
-								&mut stream.writer,
-								request::Kind::SubscribeNamespace,
-								&refusal.error,
-								&refusal.reason,
-								self.publisher.version,
-							)?;
-							self.state = NamespaceServeState::Reject(super::request_stream::Deliver::new());
-							continue;
-						}
+					// Discovery is filtered by the scope rather than refused, so it goes on whatever
+					// its token's verdict, and a grant widens what it shows.
+					if let Some(token) = token.take() {
+						gate.renew(token.0);
 					}
 					tracing::debug!(prefix = %crate::path::Rooted(self.publisher.origin.root(), &self.prefix), "subscribe_namespace stream");
 					self.state = NamespaceServeState::Setup;
@@ -6747,9 +6280,6 @@ impl NamespaceOpen {
 					}
 				}
 				NamespaceServeState::Ok { ok, .. } => {
-					if let Poll::Ready(refusal) = gate.poll_token_ended(waiter) {
-						return Poll::Ready(Err(refusal.error));
-					}
 					if let Some(ok) = ok.take() {
 						stream.writer.buffer_message(ietf::RequestOk::ID, &ok)?;
 					}
