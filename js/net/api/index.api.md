@@ -503,10 +503,29 @@ export namespace Meta {
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
+	export type Item = {
+		end: bigint;
+		error: Error;
+		group?: never;
+		kind: "gap";
+		landed?: Clock.Instant;
+		start: bigint;
+	} | {
+		group: Meta.Group;
+		kind: "group";
+	};
+	export class Ordered {
+		close(abort?: Error): void;
+		finished(): Promise<Track.Position>;
+		info(): Promise<Track.Info>;
+		nextItem(): Promise<Meta.Item | undefined>;
+		update(options: Track.Subscription): void;
+	}
 	export class Subscriber {
 		close(abort?: Error): void;
 		finished(): Promise<Track.Position>;
 		info(): Promise<Track.Info>;
+		ordered(): Meta.Ordered;
 		recvGroup(): Promise<Meta.Group | undefined>;
 		update(options: Track.Subscription): void;
 	}

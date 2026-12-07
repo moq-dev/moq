@@ -1478,14 +1478,20 @@ fn history() -> moq_net::track::Subscription {
 #[tokio::test]
 async fn cancelled_track_consumer_releases_its_demand() {
 	let broadcast = moq_net::broadcast::Info::default().produce();
-	let track = broadcast.create_track("status", Some(moq_net::track::Info::default())).unwrap();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
 	let _other = track.subscribe(None);
 	let alone = track.subscription();
 
 	let consumer = MoqTrackConsumer::new(track.subscribe(history()), crate::ffi::Background::default());
 	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
 	consumer.cancel();
-	assert_eq!(track.subscription(), alone, "released at cancel, not when the handle drops");
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
 	assert!(matches!(
 		consumer.update(moq_subscription_defaults()),
 		Err(MoqError::Cancelled)
@@ -1498,18 +1504,27 @@ async fn cancelled_track_consumer_releases_its_demand() {
 #[tokio::test]
 async fn cancelled_meta_consumer_releases_its_demand() {
 	let broadcast = moq_net::broadcast::Info::default().produce();
-	let track = broadcast.create_track("status", Some(moq_net::track::Info::default())).unwrap();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
 	let _other = track.subscribe(None);
 	let alone = track.subscription();
 
-	let meta = kio::clock::timeout(TIMEOUT, broadcast.consume().meta("status").unwrap().subscribe(history()))
-		.await
-		.unwrap()
-		.unwrap();
+	let meta = kio::clock::timeout(
+		TIMEOUT,
+		broadcast.consume().meta("status").unwrap().subscribe(history()),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	let consumer = MoqMetaConsumer::new(meta, crate::ffi::Background::default());
 	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
 	consumer.cancel();
-	assert_eq!(track.subscription(), alone, "released at cancel, not when the handle drops");
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
 	assert!(matches!(
 		consumer.update(moq_subscription_defaults()),
 		Err(MoqError::Cancelled)

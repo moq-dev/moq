@@ -710,7 +710,9 @@ impl MoqTrackConsumer {
 
 	/// The preferences control, or [`MoqError::Cancelled`] once the subscription is released.
 	pub(crate) fn control(&self) -> Result<moq_net::track::Control, MoqError> {
-		self.reads.peek(|inner| inner.control.clone()).ok_or(MoqError::Cancelled)
+		self.reads
+			.peek(|inner| inner.control.clone())
+			.ok_or(MoqError::Cancelled)
 	}
 }
 
@@ -803,7 +805,10 @@ impl MoqTrackConsumer {
 	/// [`MoqError::Cancelled`] after [`Self::cancel`].
 	pub async fn refresh(&self) -> Result<(), MoqError> {
 		// The request owns no preferences, so it holds none of the track's demand past a cancel.
-		let refreshing = self.reads.peek(|inner| inner.control.refresh()).ok_or(MoqError::Cancelled)?;
+		let refreshing = self
+			.reads
+			.peek(|inner| inner.control.refresh())
+			.ok_or(MoqError::Cancelled)?;
 		crate::ffi::run(refreshing).await
 	}
 

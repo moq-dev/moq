@@ -21,7 +21,7 @@ test("an ordered metadata read returns gaps and header-only groups in key order"
 	const group = defined((await reader.nextItem())?.group);
 	expect(group.start).toBe(1n);
 	const header = defined(await group.nextHeader());
-	expect([header.size, header.timestamp.value]).toEqual([10, 1n]);
+	expect([header.size, header.timestamp.value]).toEqual([10, 1]);
 	expect(await group.nextHeader()).toBeUndefined();
 
 	reader.close();
