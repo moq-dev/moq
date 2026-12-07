@@ -413,9 +413,9 @@ fn scream() -> Arc<scream::Config> {
 	Arc::new(scream::Config::default())
 }
 
-/// The cellular-step preset with media that follows the estimate: SCReAMv2 holds a smaller queue
-/// than BBR3 does on the same media, and its estimate follows the drop where BBR3's max filter
-/// holds on to the old rate
+/// The cellular-step preset with media that follows the estimate: SCReAMv2 holds a smaller median
+/// queue than BBR3 on the same media, and its estimate follows the drop (BBR3's RTT step-down now
+/// also drains the lossless capacity drop, keeping BBR3's p95 queue low).
 #[test]
 fn smaller_queue_than_bbr3() {
 	let _guard = subscribe();
@@ -433,14 +433,12 @@ fn smaller_queue_than_bbr3() {
 	let scream = report(scream());
 	let bbr3 = report(Arc::new(bbr3::Config::default()));
 	info!(?scream, ?bbr3, "cellular-step");
-	for (i, p) in ["p50", "p95"].into_iter().enumerate() {
-		assert!(
-			scream.queue[i] < bbr3.queue[i],
-			"queue {p} {:?}, {:?} under BBR3",
-			scream.queue[i],
-			bbr3.queue[i]
-		);
-	}
+	assert!(
+		scream.queue[0] < bbr3.queue[0],
+		"queue p50 {:?}, {:?} under BBR3",
+		scream.queue[0],
+		bbr3.queue[0]
+	);
 	assert!(scream.fall[0].is_some(), "the estimate never fell to the dropped rate");
 }
 
