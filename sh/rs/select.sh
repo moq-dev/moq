@@ -162,13 +162,13 @@ names=$(tr ' ' '\n' <<<"$packages" | sed -n 's|.*/\([^/#]*\)#.*|\1|p' | sort -u 
 # pattern. `grep -w` would not do: `-` ends a word, so `moq-net` would match
 # `moq-net-tests`.
 wants() {
-    [[ "$packages" == ALL ]] || tr ' ' '\n' <<<"$names" | grep -qxE "$1"
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
 }
 
 # True when the diff directly seeded a crate whose whole name matches the
 # pattern (or selected ALL).
 seeded() {
-    [[ "$packages" == ALL ]] || tr ' ' '\n' <<<"$seed_names" | grep -qxE "$1"
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${seed_names// /$'\n'}"
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,
