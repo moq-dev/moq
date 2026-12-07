@@ -9483,9 +9483,9 @@ pub(super) mod test {
 		}
 	}
 
-	/// A picture whose timing fails to parse drops the clock's parser context. The pictures
-	/// after it carry no parameter sets of their own, so the clock must take the splitter's
-	/// retained ones, or POC timing stays lost until the next inline sets.
+	/// Pictures whose timing fails to parse, two in a row under one retained parameter-set
+	/// snapshot, cost neither the clock its parser context nor the pictures after them, which
+	/// carry no parameter sets of their own, their POC timing.
 	#[tokio::test(start_paused = true)]
 	async fn video_poc_clock_recovers_parameter_sets_after_a_failed_picture() {
 		use crate::container::ts::fixture;
@@ -9533,10 +9533,10 @@ pub(super) mod test {
 			};
 			mux.pmt_with(0x1000, 1, VIDEO, &[(kind as u8, VIDEO, descriptor)], 0);
 			for (n, (pts, data)) in pictures.iter().enumerate() {
-				// Picture 1 cannot be timed by POC; picture 2 re-anchors the clock by PTS, and
-				// the rest are timed by POC alone.
-				let pts = (n <= 2).then_some(*pts);
-				let payload = if n == 1 {
+				// Pictures 1 and 2 cannot be timed by POC; picture 3 re-anchors the clock by PTS,
+				// and the rest are timed by POC alone.
+				let pts = (n <= 3).then_some(*pts);
+				let payload = if matches!(n, 1 | 2) {
 					undefined_pps(data, header, at)
 				} else {
 					data.to_vec()

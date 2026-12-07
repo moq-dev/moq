@@ -307,6 +307,8 @@ impl Assembly {
 			let nal = self.tail.copy_to_bytes(end - start);
 			let consumed = end;
 			self.searched = 0;
+			// Validates the NAL header, which the classifiers below read.
+			let (_, slice) = self.codec.boundary(&nal)?;
 			match self.codec.partition(&nal) {
 				Some(Partition::A) => self.has_partition_a = true,
 				// One whose partition A was lost belongs to no picture this AU holds.
@@ -321,7 +323,6 @@ impl Assembly {
 				}
 				_ => {}
 			}
-			let (_, slice) = self.codec.boundary(&nal)?;
 			self.has_slice |= slice;
 			let (end, sequence) = self.codec.end(&nal);
 			self.ending = sequence;
@@ -702,6 +703,19 @@ mod tests {
 				(4_000_000, annexb(&[&aud, &a, &b, &c])),
 			]
 		);
+	}
+
+	/// Back-to-back start codes frame an empty NAL, which is refused rather than classified.
+	#[test]
+	fn an_empty_nal_is_refused() {
+		for codec in [Codec::Avc, Codec::Hevc] {
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(codec);
+			assembly
+				.push(pending(&staging, &[0, 0, 1, 0, 0, 1, 0x41, 0x80], Some(90_000)))
+				.unwrap();
+			assert!(assembly.next(true).is_err());
+		}
 	}
 
 	/// Data partitions B and C open with slice_id, whose 0 sets the bit first_mb_in_slice 0
