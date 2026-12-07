@@ -27,6 +27,7 @@ harness_browser_tests := '''
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
     ./source-selection.browser.ts
+    ./sync-wall.browser.ts
     ./transcript.browser.ts
     ./ui-dom.browser.ts
     ./tone.test.ts

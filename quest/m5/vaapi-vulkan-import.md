@@ -7,7 +7,7 @@ DMA-BUF with a DRM format modifier, from a producer that synchronizes
 explicitly through a timeline, encodes through VA-API on Intel (iHD) without a
 CPU round trip. An ignored hardware test proves it on an Arrow Lake iGPU, and
 `Kind::Auto` picks VA-API for a surface on an Intel device, through the same
-seam as [Vulkan encode](/quest/m3/vulkan-encode.md): `encode::Config::input`
+seam as the Vulkan Video encoder: `encode::Config::input`
 and a VA-API candidate with `vulkan: true` in
 `rs/moq-video/src/encode/backend/mod.rs`.
 
@@ -80,6 +80,5 @@ Public API: none; the surface landed in #4975. Wire: none.
 
 ## Related
 
-- [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - the AMD half of the same proof
 - [GPU capacity and health](/quest/m4/gpu-health.md) - reports per device, keyed by `device_uuid`
 - [Video hardware validation](/quest/m5/video-hardware.md) - VA-API so far ran only on Meteor Lake

@@ -4,14 +4,17 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC decodes in
-//! software and encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
+//! stereo AAC-LC decodes in software; on Windows, Media Foundation also decodes
+//! HE-AAC signaled in the config and multichannel AAC-LC. AAC encodes only
+//! through a platform encoder.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   or macOS system audio via ScreenCaptureKit. `capture::Source` picks between
-//!   them and `capture::devices` lists the inputs and hands back the ids it
-//!   takes. Open `capture::Producer` once, give each bus or encoder a consumer,
+//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
+//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   between them, and `capture::devices` and `capture::apps` list the inputs
+//!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
 //!   they don't exist in a default build.
 //! - [`encode`] encodes PCM and publishes it through `moq_mux::container`,

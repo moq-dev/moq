@@ -5,8 +5,10 @@
 `nixos2` (RTX 2070, Intel UHD 630) and the maintainer's desktop (Intel Arrow
 Lake, AMD RX 9070) each host a self-hosted moq-dev/moq runner. Each runner is
 labeled by its GPUs and has the device nodes and driver libraries the
-encoders need. `nixos` (RTX 3070 Ti) gets the same through [GPU
-CI](/quest/m3/gpu-ci.md).
+encoders need. `nixos` (RTX 3070 Ti) gets its GPU for the merge queue through
+[GPU CI](/quest/m3/gpu-ci.md)'s `public-nvidia` class, which admits only
+allowlisted queue workflows, so its nightly row follows the Waiting decision
+below.
 
 This is host setup outside this repository. Check it with
 `gh api repos/moq-dev/moq/actions/runners`, which should list each runner
