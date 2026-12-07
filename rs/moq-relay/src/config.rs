@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::{auth, cache, cluster, internal, stats, web};
 
@@ -317,6 +318,9 @@ impl Config {
 		file: Option<moq_tokio::cli::FileSource<'_>>,
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
+		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
+		// TLS settings an embedder sets programmatically are carried across it.
+		let programmatic = Programmatic::of(self);
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
@@ -328,6 +332,7 @@ impl Config {
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
+		programmatic.restore(self);
 		self.origins = Some(resolved);
 		Ok(())
 	}
@@ -339,6 +344,34 @@ impl Config {
 			.as_ref()
 			.and_then(|resolved| resolved.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
+	}
+}
+
+/// The TLS settings only an embedder can set, which no file or flag spells.
+struct Programmatic {
+	identity: Option<moq_tokio::tls::Identity>,
+	require: bool,
+	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+}
+
+impl Programmatic {
+	fn of(config: &Config) -> Self {
+		let tls = &config.listen.tls;
+		Self {
+			identity: tls.identity.clone(),
+			require: tls.require,
+			resolver: tls.resolver.clone(),
+			https_resolver: config.web.https.resolver.clone(),
+		}
+	}
+
+	fn restore(self, config: &mut Config) {
+		let tls = &mut config.listen.tls;
+		tls.identity = self.identity;
+		tls.require = self.require;
+		tls.resolver = self.resolver;
+		config.web.https.resolver = self.https_resolver;
 	}
 }
 
@@ -1422,6 +1455,43 @@ max_streams = 64
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(9));
 		assert_eq!(config.source("cluster.max_hops"), Some("--cluster-max-hops"));
+	}
+
+	/// Merging a file keeps the TLS settings an embedder set programmatically, which
+	/// the file's TOML round trip would otherwise reset.
+	#[test]
+	fn merging_a_file_keeps_programmatic_tls() {
+		if !test_env::Env::without(&["MOQ_CLUSTER_MAX_HOPS"]).isolate() {
+			return;
+		}
+		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
+		let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
+		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
+		let mut config = parsed.config;
+		config.listen.tls.identity = Some(identity.clone());
+		config.listen.tls.require = true;
+		config.listen.tls.resolver = Some(resolver.clone());
+		config.web.https.resolver = Some(resolver.clone());
+
+		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
+		let source = moq_tokio::cli::FileSource {
+			path: std::path::Path::new("relay.toml"),
+			value: &file,
+		};
+		config
+			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
+			.unwrap();
+		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
+		let tls = &config.listen.tls;
+		assert_eq!(
+			tls.identity.as_ref().map(|identity| identity.fingerprint()),
+			Some(identity.fingerprint())
+		);
+		assert!(tls.require);
+		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let https = config.web.https.resolver.as_ref();
+		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 	}
 
 	/// One source a merged setting is read from, and what it must end up as.

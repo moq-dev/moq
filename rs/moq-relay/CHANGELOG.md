@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The io_uring runtime refuses a shared TLS policy next to any `listen.tls` setting, including `require` and `resolver`, instead of silently ignoring them.
+- `Config::merge` with a config file keeps `listen.tls.identity`, `listen.tls.require`, `listen.tls.resolver`, and `web.https.resolver`, which the file's TOML round trip used to reset.
 
 ## [0.17.19](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.18...moq-relay-v0.17.19) - 2026-12-02
 
