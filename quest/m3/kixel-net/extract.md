@@ -15,7 +15,7 @@ Steps:
 - Move `Path`/`Prefix`/`Prefixes`, `Identity`, `NodeId`, `transport` (poll traits and `memory` transport), `auth` (grants/permits), `goaway`, `probe`, `clock`, and `route/` (`mod.rs`, `relay.rs`, `node.rs`, `prefix.rs`, `reader.rs`, tests, and route benches/verification hooks) from `rs/moq-net` into `rs/kixel-net`.
 - Keep `kixel-net` strictly media-agnostic: no broadcasts, tracks, groups, frames, caches, or IETF MoQ types. Keep `route::Item` generic so `moq-net` and future services attach their own claim attributes.
 - Update `rs/moq-net`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-relay`, and workspace dependents to import or re-export the shared primitives from `kixel-net`. Verify `moq-lite-07` wire behavior and all existing route, fuzz, and interop tests pass unchanged.
-- Regenerate `nix/Cargo.nix` and `workspace-hack` as needed (`just fix`), and run `just check`.
+- Regenerate `rs/Cargo.nix` and `workspace-hack` as needed (`just fix`), and run `just check`.
 
 Public API: introduces public crate `kixel-net`; `moq-net` re-exports moved types (`Path`, `Identity`, `Prefixes`, `transport`, `auth`, `goaway`) with breaking path/trait-origin adjustments where needed for `0.23`. Wire: none (`moq-lite-07` stays byte-for-byte identical).
 

@@ -16,7 +16,7 @@ PRs into `release` land through its merge queue as merge commits, so a cut keeps
 - Use conventional-commit subjects (`feat(watch): ...`, `fix: ...`, `chore: ...`, `docs: ...`)
 - Never commit binaries or build artifacts (`.a`, `.so`, `.dylib`, `.dll`, wheels).
 - Keep other binary files, such as images and fixtures, under 500 KiB; list an unavoidable exception in `sh/large-files.allow` with a reason.
-- `nix/Cargo.nix`, the Nix packages' per-crate build plan, is generated from the manifests and `Cargo.lock`: `just fix` (or `just rs cargo-nix`) regenerates it, and `just check` fails while it is stale. It needs Nix, and the merge queue's fixer regenerates the workspace-hack but never pushes under `nix/`, so regenerate the plan before landing.
+- `rs/Cargo.nix`, the Nix packages' per-crate build plan, is generated from the manifests and `Cargo.lock`: `just fix` (or `just rs cargo-nix`) regenerates it, and `just check` fails while it is stale. It needs Nix. It lives outside `nix/` because the merge queue's fixer never pushes edits under `nix/`, so keep generated files out of it.
 
 # PRs
 

@@ -14,7 +14,7 @@ Implementation guidance:
 
 - Extend `sh/rs/arch.py` + `sh/rs/arch.test.py` to scan every workspace member `Cargo.toml` (excluding `workspace-hack` and `*-fuzz`, plus narrow documented exceptions such as `uniffi-bindgen`'s git-patched `uniffi` and path-only internal dev-dependencies for publishing) and fail whenever a dependency present in root `[workspace.dependencies]` omits `workspace = true`.
 - Migrate the existing drifting entries (currently 34 across `kio`, `moq-tokio`, `kuic`, `kuic-sock`, `moq-relay`, `moq-uring`, `moq-webrtc`), keeping feature sets and `default-features` semantics identical.
-- Run `just rs cargo-nix`, `cargo hakari generate`, and `just check` to keep `nix/Cargo.nix` and `Cargo.lock` clean.
+- Run `just rs cargo-nix`, `cargo hakari generate`, and `just check` to keep `rs/Cargo.nix` and `Cargo.lock` clean.
 
 Public API: none. Wire: none.
 

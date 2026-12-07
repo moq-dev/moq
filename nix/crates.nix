@@ -1,8 +1,8 @@
-# One Nix derivation per crate, from crate2nix's generated ./Cargo.nix on
+# One Nix derivation per crate, from crate2nix's generated ../rs/Cargo.nix on
 # nixpkgs' buildRustCrate. A change rebuilds only the crates whose source,
 # features, or dependencies moved, and nix.moq.dev serves the rest.
 #
-# ./Cargo.nix is generated from Cargo.lock and the manifests; `just rs
+# ../rs/Cargo.nix is generated from Cargo.lock and the manifests; `just rs
 # cargo-nix` regenerates it, and `just check` fails while it is stale.
 {
   pkgs,
@@ -56,7 +56,7 @@ let
     (import ./target-features.nix).${rustTarget}
       or (throw "nix/target-features.nix lists no baseline features for ${rustTarget}; add `rustc --print cfg --target ${rustTarget}`'s");
 
-  generated = import ./Cargo.nix { inherit pkgs targetFeatures; };
+  generated = import ../rs/Cargo.nix { inherit pkgs targetFeatures; };
 
   # crate2nix leaves out the manifest's metadata, which buildRustCrate exports
   # as CARGO_PKG_*: moq-gst's plugin description reads it, and GStreamer
@@ -213,7 +213,7 @@ in
     }:
     let
       drv =
-        (import ./Cargo.nix {
+        (import ../rs/Cargo.nix {
           inherit pkgs targetFeatures;
           buildRustCrateForPkgs = _: profile { inherit root rustflags rootAttrs; };
         }).workspaceMembers.${root}.build.override

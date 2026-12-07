@@ -15,7 +15,7 @@ Root `Cargo.toml:146` currently pins `kodecs-vaapi = "0.3.0"`. Upgrading to `0.4
 - `rs/moq-video/src/frame/vaapi.rs`: `Display` is a cheap-clone handle without `Arc` in its signatures.
 - `rs/moq-video/src/decode/backend/vaapi.rs`: handle `DecodeExportedError::Decode` as a codec error even before the first exported picture (instead of flipping to `Export::Downloading` on a corrupt first access unit), call `flush()` after a failed `flush_exported` to download queued pictures instead of returning `Ok(())` with them still queued, and remove the obsolete "Losing the pictures of the call that found out" doc comment.
 
-Verify `kodecs-vaapi 0.4` is published on crates.io (`cargo info kodecs-vaapi`), regenerate `nix/Cargo.nix`, and run VA-API tests on a Linux host with VA-API if available.
+Verify `kodecs-vaapi 0.4` is published on crates.io (`cargo info kodecs-vaapi`), regenerate `rs/Cargo.nix`, and run VA-API tests on a Linux host with VA-API if available.
 
 Public API: none (`kodecs-vaapi` is internal to `moq-video`). Wire: none.
 

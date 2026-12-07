@@ -83,7 +83,7 @@ re-enqueues. Enable it only once the ruleset has the merge queue: on a base with
 runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
-gets the regenerated `nix/Cargo.nix` commit
+gets the regenerated `rs/Cargo.nix` commit
 ([moq-dev/moq#8684](https://github.com/moq-dev/moq/pull/8684)) and passes
 the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins

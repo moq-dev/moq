@@ -22,6 +22,8 @@
 /.tmp/
 # The old name, so a worktree's leftover scratch is never committed by accident.
 /.scratch/
+# sh/rs/cargo-nix.sh --check's scratch plan, beside the real one.
+/rs/.Cargo-check.*.nix
 
 # IDE
 .idea

@@ -13,7 +13,7 @@ Follow-up of [the kodecs epic](https://github.com/moq-dev/moq/blob/326b407b560d8
 Currently `Cargo.toml` pins `kodecs-nvenc = "0.1.0"` and `rs/moq-video/src/decode/backend/nvdec.rs` compares 6 cuvid calls against `cudarc::driver::sys::CUresult::CUDA_SUCCESS` (plus 3 ignored cleanup return values).
 
 Steps:
-- Bump `kodecs-nvenc` in `Cargo.toml` (and regenerate `nix/Cargo.nix` / `workspace-hack`).
+- Bump `kodecs-nvenc` in `Cargo.toml` (and regenerate `rs/Cargo.nix` / `workspace-hack`).
 - Update all cuvid status checks in `rs/moq-video/src/decode/backend/nvdec.rs` to check integer status codes cleanly without `CUresult` enum UB.
 
 Public API: none. Wire: none.
