@@ -1613,6 +1613,7 @@ impl Handle {
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
+			audience: None,
 		}
 	}
 }
@@ -1748,6 +1749,10 @@ pub struct Session {
 	/// holding a context would repeat that recursive Send proof; [`SendCell`]
 	/// checks it once here.
 	inner: Option<SendCell<Arc<SessionInner>>>,
+	/// The connection whose subscriptions the egress handles count for, which its bandwidth
+	/// allocator tells apart from other readers (see [`crate::track::Audience`]). Rides along here because this context
+	/// already reaches every handle a session reads through, counted or not.
+	audience: Option<crate::track::Audience>,
 }
 
 /// Which peak a [`Session::hold`] raises.
@@ -1824,6 +1829,13 @@ struct Viewer {
 }
 
 impl Session {
+	/// This context with the subscriptions read through it counted in `audience`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
+		self.audience = audience;
+		self
+	}
+
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn control(&self, class: Message, bytes: usize, received: bool) {
 		let Some(inner) = &self.inner else { return };
@@ -2001,7 +2013,11 @@ impl Session {
 
 	fn scope(&self, path: impl Into<Path>, side: Side) -> Scope {
 		let Some(inner) = &self.inner else {
-			return Scope::default();
+			// Uncounted, but still the session's: its audience rides along.
+			return Scope {
+				session: self.clone(),
+				..Scope::default()
+			};
 		};
 		let path = path.into();
 		let resolved = inner.resolve(&path);
@@ -2450,6 +2466,11 @@ impl Scope {
 	/// the registry is disabled or excludes its path, so [`Meter::is_tracked`] decides.
 	pub(crate) fn is_tagged(&self) -> bool {
 		self.session.inner.is_some() && self.resolved.is_some()
+	}
+
+	/// The connection the subscriptions made through this scope count for, if a session's.
+	pub(crate) fn audience(&self) -> Option<crate::track::Audience> {
+		self.session.audience
 	}
 
 	/// The counters for the session's current tier. Skips the registry unless the

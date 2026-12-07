@@ -35,10 +35,11 @@ pub(crate) use super::subscription::{budget, max_of};
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 mod demand;
+pub(crate) use demand::Audience;
 pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
-use demand::SubscriptionsLock;
+use demand::{Seat, SubscriptionsLock};
 
 /// Move the process-wide join tick, as another track's answer to a live join does.
 #[cfg(all(test, feature = "async"))]
@@ -7802,6 +7803,7 @@ impl Producer {
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			stats_sub: Some(stats::Subscription::default()),
+			_seat: None,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -8987,6 +8989,23 @@ impl Demand {
 		}
 	}
 
+	/// [`Self::poll_state`] counting only the subscriptions `audience`'s connection holds, or
+	/// every consumer without one.
+	pub(super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> DemandState {
+		let state = self.poll_state(waiter);
+		match (state, audience) {
+			// A connection's subscription is a consumer, so an idle track has none of them.
+			(DemandState::Active, Some(audience)) => {
+				let subscriptions = self.state.read().subscriptions.clone();
+				match subscriptions.lock().poll_seated(audience, waiter) {
+					true => DemandState::Active,
+					false => DemandState::Idle,
+				}
+			}
+			_ => state,
+		}
+	}
+
 	/// The recorded abort reason, or [`Error::Dropped`] if the track closed without one.
 	fn abort_reason(&self) -> Error {
 		self.state.read().outcome.aborted().cloned().unwrap_or(Error::Dropped)
@@ -9347,6 +9366,7 @@ impl Consumer {
 			broadcast: self.broadcast.clone(),
 			state,
 			subscription,
+			audience: self.stats.audience(),
 			stats: self.stats.clone(),
 			admits: None,
 		})
@@ -10186,6 +10206,8 @@ pub struct Subscribing {
 	state: kio::Consumer<TrackState>,
 	subscription: Preferences,
 	stats: stats::Scope,
+	/// The connection the subscriber serves, if a session's: see [`Self::seat`].
+	audience: Option<Audience>,
 	/// What this subscription counts before it has a cursor: see [`Self::reading`] and
 	/// [`Self::stand_in`]. Boxed: callers keep this in their own states.
 	admits: Option<Box<Placeholder>>,
@@ -10218,6 +10240,12 @@ impl Subscribing {
 	pub(super) fn stand_in(&mut self, front: Front) {
 		let cache = self.state.read().cache.clone();
 		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// Count the subscriber in `audience`, the connection a logical track's reader serves, so
+	/// a copy it reads knows that connection reads it too.
+	pub(super) fn seat(&mut self, audience: Option<Audience>) {
+		self.audience = audience;
 	}
 
 	/// The relay front whose reader this subscription counts for, if one's.
@@ -10274,7 +10302,7 @@ impl Subscribing {
 		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
-				Box::new(resume.subscribe(self.subscription.clone())),
+				Box::new(resume.subscribe(self.subscription.clone(), self.audience)),
 				Logical {
 					state: self.state.clone(),
 					record: Record::default(),
@@ -10287,6 +10315,7 @@ impl Subscribing {
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
+		let seat = (self.audience).map(|audience| Seat::new(self.state.read().subscriptions.clone(), audience));
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
@@ -10294,6 +10323,7 @@ impl Subscribing {
 			inner,
 			stats: self.stats.clone(),
 			stats_sub,
+			_seat: seat,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -10663,6 +10693,8 @@ pub struct Subscriber {
 	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
 	// while the subscriber is a fetch, which counted in `fetches` instead.
 	stats_sub: Option<stats::Subscription>,
+	/// Counts this subscription for the connection it serves, if a session's handle made it.
+	_seat: Option<Seat>,
 	largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
