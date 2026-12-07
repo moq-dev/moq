@@ -250,7 +250,7 @@ impl<O: Output> Playout<O> {
 		let mut consumer = Reading::new(consumer, report.clone());
 		let role = presentation.track(moq_mux::container::Kind::Audio);
 		// What the receiver read and the player has yet to place.
-		let received = kio::Shared::new(VecDeque::<Received>::new());
+		let received = kio::Shared::new(Backlog::default());
 		let max_delay = consumer.max_delay();
 		let estimate = consumer.options().estimate;
 		// The furthest this track's Latest join reaches back: its playout delay, which an estimate
@@ -405,11 +405,14 @@ impl<O: Output> Playout<O> {
 				}
 				// Stop reading while play is held with more than the age budget queued,
 				// so the subscription evicts the excess instead of this queue growing
-				// without bound.
-				// A history subscription may hold back without limit.
+				// without bound. A history subscription may have no age budget, and its
+				// media arrives all at once, so the queue's audio is bounded too: the
+				// rest stays encoded until play takes some.
 				let budget = max_delay.saturating_add(seen);
-				let stale =
-					|queue: &VecDeque<Received>| queue.front().is_some_and(|front| front.queued.elapsed() > budget);
+				let stale = |queue: &Backlog| {
+					queue.audio >= moq_mux::container::DELAY_MAX
+						|| queue.items.front().is_some_and(|front| front.queued.elapsed() > budget)
+				};
 				if stale(&received.read()) {
 					let changed = kio::wait(|waiter| {
 						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
@@ -524,7 +527,13 @@ impl<O: Output> Playout<O> {
 					}
 				};
 				let ended = item.is_none();
-				received.lock().push_back(Received {
+				received.lock().push(Received {
+					audio: match &item {
+						Some(Item::Frame(frame, _)) => {
+							Duration::from_secs_f64((frame.data.len() / stride) as f64 / sample_rate as f64)
+						}
+						_ => Duration::ZERO,
+					},
 					item,
 					delay: consumer.delay(),
 					queued: consumer.arrival().unwrap_or_else(Instant::now),
@@ -547,14 +556,16 @@ impl<O: Output> Playout<O> {
 			let mut wrote: Option<(moq_net::Timestamp, Duration)> = None;
 			let mut folding = kio::clock::interval(REPORT_INTERVAL);
 			loop {
-				let Received { item, delay, queued } = loop {
+				let Received {
+					item, delay, queued, ..
+				} = loop {
 					let seen = schedule.delay();
 					let next = kio::wait(|waiter| {
-						if let Poll::Ready(mut queue) = received.poll(waiter, |queue| match queue.is_empty() {
+						if let Poll::Ready(mut queue) = received.poll(waiter, |queue| match queue.items.is_empty() {
 							true => Poll::Pending,
 							false => Poll::Ready(()),
 						}) {
-							return Poll::Ready(Next::Received(queue.pop_front().expect("not empty")));
+							return Poll::Ready(Next::Received(queue.pop().expect("not empty")));
 						}
 						// A speaker running dry while nothing arrives reaches the feedback as it reports,
 						// on a period no other wake restarts.
@@ -901,9 +912,32 @@ enum Item {
 	End,
 }
 
+/// What the receiver read and the player has yet to take.
+#[derive(Default)]
+struct Backlog {
+	items: VecDeque<Received>,
+	/// The audio the items hold.
+	audio: Duration,
+}
+
+impl Backlog {
+	fn push(&mut self, received: Received) {
+		self.audio += received.audio;
+		self.items.push_back(received);
+	}
+
+	fn pop(&mut self) -> Option<Received> {
+		let received = self.items.pop_front()?;
+		self.audio -= received.audio;
+		Some(received)
+	}
+}
+
 /// One read the receiver queued for the player: `None` once the track ended.
 struct Received {
 	item: Option<Item>,
+	/// How much audio the item holds.
+	audio: Duration,
 	/// The playout delay the consumer held as of the read.
 	delay: Duration,
 	/// When the read's media arrived.
