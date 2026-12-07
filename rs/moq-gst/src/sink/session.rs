@@ -17,12 +17,7 @@ use moq_tokio::connection::{Monitor, Observation, Phase};
 
 use super::MoqSink as Element;
 
-pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-	tokio::runtime::Builder::new_multi_thread()
-		.enable_all()
-		.build()
-		.expect("spawn tokio runtime")
-});
+pub(crate) use crate::RUNTIME;
 
 pub(crate) static CAT: LazyLock<gst::DebugCategory> =
 	LazyLock::new(|| gst::DebugCategory::new("moq-sink", gst::DebugColorFlags::empty(), Some("MoQ Sink Element")));

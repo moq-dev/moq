@@ -461,8 +461,8 @@ impl Encoder {
 		let expected = self.frame_size * self.codec_channels() as usize;
 		if pcm.len() != expected {
 			return Err(Error::Misaligned {
-				got: std::mem::size_of_val(pcm),
-				expected: expected * std::mem::size_of::<f32>(),
+				got: pcm.len(),
+				expected,
 			});
 		}
 		self.backend.encode(pcm)?;
@@ -507,11 +507,11 @@ impl Encoder {
 		let frame_samples = self.frame_size * channels;
 		if pcm.len() > frame_samples || !pcm.len().is_multiple_of(channels) {
 			return Err(Error::Misaligned {
-				got: std::mem::size_of_val(pcm),
+				got: pcm.len(),
 				expected: if pcm.len() > frame_samples {
-					frame_samples * std::mem::size_of::<f32>()
+					frame_samples
 				} else {
-					pcm.len().next_multiple_of(channels) * std::mem::size_of::<f32>()
+					pcm.len().next_multiple_of(channels)
 				},
 			});
 		}
@@ -708,7 +708,11 @@ mod tests {
 	#[test]
 	fn opus_rejects_misaligned_input() {
 		let mut enc = Encoder::new(&Config::default()).unwrap();
-		assert!(matches!(enc.encode(&[0.0f32; 100]), Err(Error::Misaligned { .. })));
+		// In samples, as `Format::from_interleaved_f32` reports it: one stereo 20 ms frame.
+		assert!(matches!(
+			enc.encode(&[0.0f32; 100]),
+			Err(Error::Misaligned { got: 100, expected: 1920 })
+		));
 	}
 
 	#[test]

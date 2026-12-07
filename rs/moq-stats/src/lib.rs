@@ -258,7 +258,7 @@ pub fn parse_bucket_track(name: &str) -> Option<(Path, Epoch)> {
 
 /// The name of `bucket`'s run that `broadcast` lists now, or a name it does not
 /// list, whose subscription fails like any unlisted track's.
-#[cfg(test)]
+#[cfg(feature = "async")]
 pub(crate) async fn listed_bucket_track(broadcast: &moq_net::broadcast::Consumer, bucket: &Path) -> String {
 	use moq_net::broadcast::{Kind, Listed, TracksEvent};
 	let mut listed = None;

@@ -225,6 +225,22 @@ void main() {
     },
   );
 
+  test('server close frees the native handle once', () async {
+    final server = await Server.listen(
+      options: const ListenOptions(
+        bind: '127.0.0.1:0',
+        tlsGenerate: ['localhost'],
+      ),
+    );
+    final requests = server.requests().toList();
+    server.close();
+    // The pending accept ends cleanly, and a second close is a no-op.
+    expect(await requests, isEmpty);
+    server.close();
+    expect(server.requests, throwsStateError);
+    expect(server.certFingerprints, throwsStateError);
+  });
+
   test('idle request cancellation keeps the native server listening', () async {
     final server = await Server.listen(
       options: const ListenOptions(

@@ -78,6 +78,20 @@ pub struct Config {
 	pub roots: bool,
 }
 
+/// Prints every setting but the origin handle, which carries no `Debug` of its own.
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Config")
+			.field("prefix", &self.prefix)
+			.field("node", &self.node)
+			.field("interval", &self.interval)
+			.field("depth", &self.depth)
+			.field("linger", &self.linger)
+			.field("roots", &self.roots)
+			.finish_non_exhaustive()
+	}
+}
+
 impl Config {
 	/// A config publishing on `origin` with default settings: `.stats` prefix, 1s
 	/// interval, and no node suffix.

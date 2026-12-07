@@ -227,7 +227,7 @@ pub struct Jwk {
 	pub algorithm: Algorithm,
 
 	/// The permitted operations, defaulting to sign and verify when `key_ops` is absent
-	/// (optional per RFC 7517 section 4.3).
+	/// (optional per RFC 7517 section 4.3). [`import`](Self::import) refuses an empty set.
 	#[serde(rename = "key_ops", default = "sign_verify")]
 	pub operations: HashSet<KeyOperation>,
 
@@ -281,6 +281,11 @@ impl Jwk {
 	/// `validate` methods elsewhere in this crate check without converting.
 	pub fn import(self) -> crate::Result<Key> {
 		crate::crypto::init();
+
+		// An explicit `key_ops: []` permits nothing, so it is refused as `@moq/auth` refuses it.
+		if self.operations.is_empty() {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
 
 		if let Some(scope) = &self.scope {
 			scope.validate()?;
@@ -866,6 +871,20 @@ mod tests {
 			panic!("Expected OCT key");
 		};
 		assert_eq!(secret.len(), 32);
+	}
+
+	/// A key that permits no operation loads in neither library.
+	#[test]
+	fn test_key_empty_key_ops_is_refused() {
+		let json = r#"{"kty":"oct","alg":"HS256","key_ops":[],"k":"Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68"}"#;
+		assert!(Key::from_str(json).is_err());
+
+		let mut jwk = Jwk::new(Algorithm::HS256, KeyMaterial::OCT { secret: vec![0; 32] });
+		jwk.operations.clear();
+		assert!(matches!(
+			jwk.import(),
+			Err(crate::Error::Key(KeyError::VerifyUnsupported))
+		));
 	}
 
 	#[test]

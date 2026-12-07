@@ -47,11 +47,11 @@ impl Consumer {
 		})
 	}
 
-	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
-	/// listed.
-	#[cfg(test)]
-	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
+	/// Subscribe to bucket `bucket`'s current run, found through the broadcast's track
+	/// listing; see [`Self::totals`]. The first read fails with
+	/// [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is listed.
+	#[cfg(feature = "async")]
+	pub async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
 		Ok(BucketConsumer {
 			inner: self.subscribe(&crate::listed_bucket_track(&self.broadcast, &bucket.into()).await)?,
 		})
@@ -121,19 +121,17 @@ impl PrefixConsumer {
 }
 
 /// A typed reader over one bucket's track; see [`TotalsConsumer`].
-#[cfg(test)]
-pub(crate) struct BucketConsumer {
+pub struct BucketConsumer {
 	inner: Reader<crate::BucketFrame>,
 }
 
-#[cfg(test)]
 impl BucketConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away
 	/// or the bucket lingered out of the listing). Fails with
 	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
 		self.inner.poll_latest(waiter)
 	}
 }

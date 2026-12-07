@@ -1336,14 +1336,13 @@ impl Strip {
 	///
 	/// # Errors
 	///
-	/// If `pan` is off center while this source has a channel open on a bus
-	/// that is not stereo, which cannot pan.
-	///
-	/// # Panics
-	///
-	/// If `pan` is outside `-1.0..=1.0`.
+	/// [`Error::Unsupported`] if `pan` is outside `-1.0..=1.0` (including NaN), or
+	/// off center while this source has a channel open on a bus that is not
+	/// stereo, which cannot pan.
 	pub fn set_pan(&self, pan: f32) -> Result<(), Error> {
-		assert!((-1.0..=1.0).contains(&pan), "invalid pan {pan}");
+		if !(-1.0..=1.0).contains(&pan) {
+			return Err(Error::Unsupported(format!("pan {pan} is outside -1.0..=1.0")));
+		}
 		self.shared
 			.pan
 			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |packed| {
@@ -2004,6 +2003,17 @@ mod tests {
 				assert!((frame[1] - right).abs() < 1e-4, "{pan}: {frame:?}");
 			}
 		}
+	}
+
+	/// A pan outside the range is refused rather than panicking, and leaves the source where it was.
+	#[test]
+	fn pan_out_of_range_is_refused() {
+		let strip = Strip::default();
+		strip.set_pan(0.5).unwrap();
+		for pan in [-1.5, 1.01, f32::NAN, f32::INFINITY] {
+			assert!(matches!(strip.set_pan(pan), Err(Error::Unsupported(_))), "{pan}");
+		}
+		assert_eq!(strip.pan(), 0.5);
 	}
 
 	/// A pan move ramps the position across one block, so a mono source sweeps

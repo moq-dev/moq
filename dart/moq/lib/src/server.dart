@@ -64,14 +64,17 @@ final class ListenOptions {
 /// Build one with [Server.listen]. Routes created on the
 /// [ListenOptions.publish] origin are served to incoming sessions, and
 /// [requests] streams each incoming [Request] for the caller to accept or
-/// reject. [close] stops accepting new sessions, closes every connection, and
-/// releases the listening socket before it returns.
+/// reject. [close] stops accepting new sessions, closes every connection,
+/// releases the listening socket, and frees the native handle before it
+/// returns.
 final class Server {
-  /// The underlying server handle.
+  /// The underlying server handle, freed by [close].
   final MoqServer server;
 
   /// The bound local address, e.g. `127.0.0.1:4443`. Resolved by [listen].
   final String localAddr;
+
+  bool _closed = false;
 
   Server._(this.server, this.localAddr);
 
@@ -121,7 +124,12 @@ final class Server {
   ///
   /// Useful for pinning a generated self-signed certificate in a browser via
   /// WebTransport's `serverCertificateHashes`.
-  List<String> certFingerprints() => server.certFingerprints();
+  ///
+  /// Throws [StateError] after [close].
+  List<String> certFingerprints() {
+    _check();
+    return server.certFingerprints();
+  }
 
   /// Stream of incoming sessions.
   ///
@@ -130,22 +138,40 @@ final class Server {
   /// `rejectUnauthorized()`; the returned session must be held to keep
   /// the connection alive. The stream ends when the server stops accepting.
   /// Cancelling releases only its pending accept; the server keeps listening.
-  Stream<Request> requests() => _Requests(server).cast<Request>();
+  /// Throws [StateError] after [close]; a stream listened to after [close]
+  /// errors with one.
+  Stream<Request> requests() {
+    _check();
+    return _Requests(this).cast<Request>();
+  }
 
   /// Stop accepting new sessions, close every connection, and release the
   /// listening socket before returning so the address can be bound again
-  /// immediately.
+  /// immediately, then free the native handle. Calling it again does nothing.
   void close() {
-    server.cancel();
+    if (_closed) return;
+    _closed = true;
+    try {
+      server.cancel();
+    } finally {
+      server.dispose();
+    }
+  }
+
+  void _check() {
+    if (_closed) throw StateError('the server is closed');
   }
 }
 
 final class _Requests extends NativeStream<Request?> {
-  final MoqServer server;
+  final Server server;
   _Requests(this.server);
 
   @override
-  UniffiRustFuture<Request?> read() => server.accept();
+  UniffiRustFuture<Request?> read() {
+    server._check();
+    return server.server.accept();
+  }
 
   @override
   bool finished(Request? value) => value == null;

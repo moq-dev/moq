@@ -10,15 +10,10 @@ use gst::subclass::prelude::*;
 use moq_mux::catalog::Stream as _;
 use tokio::sync::{oneshot, watch};
 
+use crate::RUNTIME;
+
 static CAT: LazyLock<gst::DebugCategory> =
 	LazyLock::new(|| gst::DebugCategory::new("moq-src", gst::DebugColorFlags::empty(), Some("MoQ Source Element")));
-
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-	tokio::runtime::Builder::new_multi_thread()
-		.enable_all()
-		.build()
-		.expect("spawn tokio runtime")
-});
 
 /// Process-wide pad id counters, one per pad kind. Kept global (not per-session) so a pad
 /// created by a restarted element can't collide with one still being torn down by the
