@@ -1,4 +1,5 @@
-//! Cancellation, duplex traffic, and unreliable traffic sharing the simulation's connection.
+//! Cancellation, duplex traffic, unreliable traffic, migration, and 1-RTT key updates sharing the
+//! simulation's connection.
 
 use std::task::Poll;
 
@@ -20,14 +21,17 @@ pub(super) struct Spec {
 	/// Both sides initiate these streams; the other direction always finishes normally.
 	streams: Vec<(End, usize, usize)>,
 	migrate: bool,
+	/// Each side forces 1-RTT key updates while the transfers run.
+	key_updates: bool,
 }
 
 pub(super) fn spec() -> impl Strategy<Value = Spec> {
 	(
 		proptest::collection::vec((0u8..4, 2usize..=32_768, 1usize..=32_768), 1..=6),
 		any::<bool>(),
+		any::<bool>(),
 	)
-		.prop_map(|(streams, migrate)| Spec {
+		.prop_map(|(streams, migrate, key_updates)| Spec {
 			streams: streams
 				.into_iter()
 				.map(|(end, len, cut)| {
@@ -36,6 +40,7 @@ pub(super) fn spec() -> impl Strategy<Value = Spec> {
 				})
 				.collect(),
 			migrate,
+			key_updates,
 		})
 }
 
@@ -83,8 +88,7 @@ impl Transfer {
 			match stream.try_write(&mut payload(key, self.written..target)) {
 				Poll::Ready(Ok(written)) => self.written += written,
 				Poll::Pending => return Ok(()),
-				Poll::Ready(Err(send::Error::Stopped)) if matches!(self.end, End::Stop) => {
-					let code = stream.stopped().unwrap().expect("stopped with a code");
+				Poll::Ready(Err(send::Error::Stopped(code))) if matches!(self.end, End::Stop) => {
 					prop_assert_eq!(code, CODE);
 					stream.reset(code).unwrap();
 					self.sent = true;
@@ -110,12 +114,12 @@ impl Transfer {
 	fn receive(&mut self, conn: &mut Connection, id: StreamId, key: usize) -> TestCaseResult {
 		if self.received {
 			if matches!(self.end, End::Stop) {
-				prop_assert!(matches!(conn.recv_stream(id).read(), Err(recv::Error::Closed)));
+				prop_assert!(matches!(conn.recv_stream(id).lease(1), Err(recv::Error::Closed)));
 			}
 			return Ok(());
 		}
 		let mut stream = conn.recv_stream(id);
-		let mut chunks = stream.read().unwrap();
+		let mut chunks = stream.test_reader();
 		let mut reset = false;
 		loop {
 			// Stop inside a chunk too, so a fully buffered stream cannot skip the stop path.
@@ -125,9 +129,9 @@ impl Transfer {
 			};
 			match chunks.try_next(max) {
 				Poll::Ready(Ok(Some(chunk))) => {
-					let end = self.read + chunk.bytes.len();
+					let end = self.read + chunk.len();
 					prop_assert!(end <= self.len);
-					prop_assert_eq!(chunk.bytes.as_ref(), payload(key, self.read..end));
+					prop_assert_eq!(chunk.as_ref(), payload(key, self.read..end));
 					self.read = end;
 					if matches!(self.end, End::Stop) && self.read == self.cut {
 						break;
@@ -140,16 +144,18 @@ impl Transfer {
 					break;
 				}
 				Poll::Pending => break,
-				Poll::Ready(Err(recv::Error::Reset)) => {
+				Poll::Ready(Err(recv::Error::Reset(code))) => {
+					prop_assert_eq!(code, CODE);
 					reset = true;
 					break;
 				}
 				Poll::Ready(Err(error)) => return Err(TestCaseError::fail(format!("{id} read: {error}"))),
 			}
 		}
-		chunks.finalize();
+
 		if reset {
-			prop_assert_eq!(stream.received_reset(), Ok(Some(CODE)));
+			// The read that reached the reset freed the stream.
+			prop_assert_eq!(stream.received_reset(), Err(recv::Error::Closed));
 			prop_assert!(matches!(self.end, End::Reset | End::ReliableReset));
 			prop_assert!(self.read <= self.cut);
 			if matches!(self.end, End::ReliableReset) {
@@ -179,6 +185,9 @@ pub(super) struct Run {
 	datagrams_sent: [usize; 2],
 	datagrams_received: [BTreeSet<usize>; 2],
 	migrate: bool,
+	key_updates: bool,
+	/// The key updates each side started.
+	updated: [usize; 2],
 	steps: usize,
 }
 
@@ -201,6 +210,8 @@ impl Run {
 			datagrams_sent: [0; 2],
 			datagrams_received: Default::default(),
 			migrate: spec.migrate,
+			key_updates: spec.key_updates,
+			updated: [0; 2],
 			steps: 0,
 		}
 	}
@@ -220,6 +231,12 @@ impl Run {
 				port,
 			);
 			pair.client_conn_mut(self.handles[0]).ping();
+		}
+		// The sides take turns, the client first. One refuses while the last update is unconfirmed,
+		// which loss and reordering stretch out.
+		if self.key_updates && self.steps.is_multiple_of(3) && self.steps <= 12 {
+			let side = (self.steps / 3 + 1) % 2;
+			self.updated[side] += usize::from(conn(pair, self.handles, side).force_key_update());
 		}
 		for (index, duplex) in self.streams.iter_mut().enumerate() {
 			if duplex.id.is_none() {
@@ -275,6 +292,11 @@ impl Run {
 			}
 		}
 		Ok(())
+	}
+
+	/// The forced key updates each side started; a routine one in flight refuses them
+	pub(super) fn key_updates(&self) -> [usize; 2] {
+		self.updated
 	}
 
 	pub(super) fn done(&self) -> bool {
@@ -345,9 +367,53 @@ fn cancellation_and_migration_with_one_stream_credit() {
 					.map(|end| (end, 16_384, 8_192))
 					.collect(),
 				migrate,
+				key_updates: false,
 			}),
 		};
 		let outcome = run(&case).unwrap();
 		assert_eq!(outcome, run(&case).unwrap());
 	}
+}
+
+/// Key updates on both sides while the transfers run over a path that reorders and queues deep
+/// into a buffer until it drops, so packets of both key phases arrive late and out of order.
+#[test]
+fn key_updates_under_reordering_and_bufferbloat() {
+	let mut link = Link::default();
+	// 40 ms of queue at 1 MB/s, twice the one-way latency
+	link.bottleneck = Some(Bottleneck::new(1_000_000, 40_000, false));
+	link.reorder = 0.05;
+	link.reorder_delay = Duration::from_millis(15);
+	let case = Case {
+		seed: 3,
+		latency: Duration::from_millis(20),
+		to_server: link.clone(),
+		to_client: link,
+		limits: Limits {
+			stream_window: 65_536,
+			window: 262_144,
+			max_streams: 4,
+		},
+		read_interval: Duration::from_millis(2),
+		streams: vec![
+			super::Spec {
+				from_client: true,
+				len: 262_144,
+				priority: 0,
+			},
+			super::Spec {
+				from_client: false,
+				len: 262_144,
+				priority: 0,
+			},
+		],
+		extra: Some(Spec {
+			streams: vec![(End::Finish, 32_768, 16_384), (End::ReliableReset, 32_768, 16_384)],
+			migrate: false,
+			key_updates: true,
+		}),
+	};
+	let outcome = run(&case).unwrap();
+	assert_eq!(outcome.key_updates, [1, 1]);
+	assert_eq!(outcome, run(&case).unwrap());
 }

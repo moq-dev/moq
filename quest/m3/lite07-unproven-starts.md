@@ -21,7 +21,7 @@ reviewer)`, and adds one regression test per bug.
 
 These are non-breaking fixes in shipped lite-07-wip code, so they sit in m3
 with the other lite-07 subscriber fixes, not under
-[lite-07 finalization](/quest/m2/lite07-finalize.md).
+[lite-07 finalization](https://github.com/moq-dev/moq/pull/10595).
 
 1. **A reset before `GROUP_END` leaves inner starts unaccounted for.**
    `settle_reset` pushes `cut` only when `GROUP_END` was already buffered
@@ -41,7 +41,7 @@ with the other lite-07 subscriber fixes, not under
    final size is known with no gaps (`rs/kuic/src/connection/streams/recv.rs:51`),
    so `try_drain_end` (`rs/moq-net/src/lite/subscriber.rs:1738`) has nothing to
    read and the proven tail, which has no grace, waits forever in
-   `poll_finishing` (`subscriber.rs:16081`). Fix: when an evicted stream had
+   `poll_finishing` (`subscriber.rs:7222`). Fix: when an evicted stream had
    its FIN, treat its inner starts as unproven in `moq-net` and re-ask them
    (fill or `SUBSCRIBE_UPDATE`), or never evict a stream whose remaining bytes
    reach a known FIN; pick by which keeps receive credit bounded.
@@ -49,8 +49,8 @@ with the other lite-07 subscriber fixes, not under
 3. **A bounded Position range inside a known span can hang.** `miss::holes`
    (`rs/moq-net/src/model/track/miss.rs:2245`) suppresses keys inside a cached
    whole group's span, but a lite-07 Position range never includes that group
-   (`rs/moq-net/src/lite/publisher.rs:5462`), so its `GROUP_END` is never sent,
-   `told_covered` (`publisher.rs:7257`, coverage check at `:7304`) never holds,
+   (`rs/moq-net/src/lite/publisher.rs:4201`), so its `GROUP_END` is never sent,
+   `told_covered` (`publisher.rs:5622`) never holds,
    and `SUBSCRIBE_START` and the one-shot FIN wait until eviction or track end.
    Fix: queue SKIP for the requested keys inside a proven span whose group
    falls outside the reader's ranges. Re-check the path after

@@ -11,23 +11,22 @@
 # `--query` prints the selection before CI installs its toolchain and caches.
 # A local check skips a `memo` module's phase that last passed in this worktree
 # on the same inputs; CHECK_RERUN=1 runs it anyway. CI never skips one.
-# `ci-platform` exists only as a query for the native platform workflows.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
 # dev shell exports names such as `name` and `phases` that this script reuses.
 inherited=$(export -p)
 
-usage="usage: sh/dispatch.sh check|fix|ci [BASE|--all] [--query], or ci-platform BASE|--all --query"
+usage="usage: sh/dispatch.sh check|fix|ci [BASE|--all] [--query]"
 action=${1:?$usage}
 base=${2:-}
 query=${3:-}
-if [[ $# -gt 3 || (-n "$query" && "$query" != --query) || ("$action" == ci-platform && -z "$query") ]]; then
+if [[ $# -gt 3 || (-n "$query" && "$query" != --query) ]]; then
     echo "$usage" >&2
     exit 2
 fi
 case "$action" in
-    check | fix | ci | ci-platform) ;;
+    check | fix | ci) ;;
     *)
         echo "$usage" >&2
         exit 2
@@ -132,7 +131,7 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # which sh/rs/reads.sh lists and select.test.py holds this scope to, come
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
-module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01-wip\.json$)' \
+module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc' compiles='check fix' fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails here rather than in the nightly native lanes. A local check narrows it
@@ -184,6 +183,10 @@ module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowr
 # its own install lock so it can run beside js.
 module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|test/lib/|test/justfile$)' \
     tools='bun uv'
+# The video-quality pop metric and grade, on rows built by hand: the scoring itself
+# needs the corpus and minutes of CPU, so it runs nightly.
+module video_quality '^test/video-quality/' \
+    tools='python3'
 module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check fix
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
@@ -225,8 +228,9 @@ carla_bridge_scope() {
 }
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
-# flake.nix).
-module swift '^(\.cargo/config\.toml$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
+# flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
+# queue then checks a formatter bump.
+module swift '^(\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
 module go '^(\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
     tools='cargo go uniffi-bindgen-go' compiles=check fix
@@ -261,10 +265,6 @@ module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
 # and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
 module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
     tools='clang-format cmake gersemi jq' fix
-# ts.yml's crate filters against the closure test/ts/run.sh builds, which
-# moves only with a manifest, the lockfile, or the harness's packages.
-module ts_paths '^(rs/.*Cargo\.toml$|Cargo\.(toml|lock)$|test/ts/run\.sh$|\.github/workflows/release-gate\.yml$|sh/gh/ts-paths\.py$)' \
-    tools='cargo python3'
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
@@ -278,6 +278,13 @@ module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
+# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
+# diff, so it runs those rather than the Rust build.
+module deny '^deny\.toml$' \
+    tools='cargo cargo-deny'
+# No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
+module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.py$' \
+    tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
@@ -294,31 +301,6 @@ module justfile '' \
 # without racing on libmoq_ffi.so.
 module dart '^(\.cargo/config\.toml$|dart/|sh/dart/|rs/moq-ffi/|doc/lib/dart/|doc/lib/samples\.sh$)' \
     tools='cargo dart uniffi_bindgen_dart' compiles=check lane=ffi_testing fix
-
-# Report each native suite from the same impact map, before any toolchain is
-# installed. Rust dependencies can break external consumers too, so include
-# them in each build.
-if [[ "$action" == ci-platform ]]; then
-    needed=false
-    shared=$all
-    if grep -qE '^(\.cargo/|\.github/|[^/]+/justfile$|justfile$)' "$changed"; then
-        shared=1
-    fi
-    for module in rs swift c cpp obs_compile moq_sh; do
-        enabled=false
-        pattern=${scope[$module]}
-        case "$module" in
-            swift | c | cpp | obs_compile) pattern+="|${scope[rs]}" ;;
-        esac
-        if [[ -n "$shared" ]] || grep -qE "$pattern" "$changed"; then
-            enabled=true
-            needed=true
-        fi
-        echo "$module=$enabled"
-    done
-    echo "needed=$needed"
-    exit
-fi
 
 # CI and the local check share one selection and one lint/test dispatch.
 verb=$action
@@ -465,6 +447,7 @@ step() {
         check:quest) run bash sh/quest.sh check ;;
         check:tooling) run just gh test ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
+        check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)
@@ -497,7 +480,6 @@ step() {
                 return "$status"
             }
             ;;
-        check:ts_paths) run python3 sh/gh/ts-paths.py ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome) run just biome ;;
         check:markdown)
@@ -508,6 +490,8 @@ step() {
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
+        check:deny) run just rs bans ;;
+        check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
             run python3 sh/coverage-tables.py js/room/verify/README.md

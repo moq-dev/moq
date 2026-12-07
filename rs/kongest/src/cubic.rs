@@ -1,7 +1,7 @@
 use std::cmp;
 use std::sync::Arc;
 
-use super::{Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Factory, Init, Loss, Packet, Sent};
+use super::{Ack, BASE_DATAGRAM_SIZE, Ce, Controller, Delivery, Factory, Init, Loss, Packet, Sent};
 use crate::pacer::{Pacer, Rate};
 use crate::{Duration, Instant};
 
@@ -237,19 +237,18 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
-    fn on_sent(&mut self, sent: Sent) -> Packet {
+    fn on_sent(&mut self, sent: Sent, _packet: &mut Packet) {
         self.pacer.on_transmit(sent.bytes);
-        Packet::default()
     }
 
-    fn on_ack(&mut self, ack: Ack<'_>) {
+    fn on_ack(&mut self, ack: Ack<'_>, _delivery: &mut Delivery) {
         self.rtt = ack.rtt;
         for acked in ack.packets {
             self.on_acked(ack.now, acked.sent, acked.bytes.into(), ack.app_limited);
         }
     }
 
-    fn on_loss(&mut self, loss: Loss<'_>) {
+    fn on_loss(&mut self, loss: Loss<'_>, _delivery: &Delivery) {
         if let Some(newest) = loss.packets.last() {
             self.on_congestion(loss.now, newest.sent, loss.persistent, false);
         }

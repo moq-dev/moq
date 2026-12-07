@@ -60,7 +60,7 @@ keep a path that lands on the wrong one; an IPv6-only second link gets its
 path through the preferred address. Report the gap.
 
 This is the first quest whose binaries can negotiate multipath, so it owns
-the relay half of [the epic's baseline](/quest/m3/quic-multipath/README.md),
+the relay half of [the kuic-perf procedure](/quest/m3/kuic-perf/README.md) (step 4),
 in two runs that answer different questions. The regression check is a
 workload of one-path connections alone on both sides,
 `just bench-relay <merge-base> quic`, within noise: a mixed run would hide

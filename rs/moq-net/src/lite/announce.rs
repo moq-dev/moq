@@ -7,7 +7,7 @@ use crate::{
 	route::{
 		self,
 		node::{Attr, Claim},
-		relay::{Hop as RouteHop, NodeId, Offer},
+		relay::{Hop as RouteHop, NodeName, Offer},
 	},
 };
 
@@ -113,9 +113,9 @@ pub enum AnnounceBroadcast {
 	RouteEnd { id: u64 },
 	/// DEAD (lite-07+): the session `hop` names closed, at the node `far` at its other
 	/// end, which ends every route the sender offered through it.
-	Dead { hop: RouteHop, far: NodeId },
+	Dead { hop: RouteHop, far: NodeName },
 	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks below every available one.
-	Drain { node: NodeId },
+	Drain { node: NodeName },
 	/// ANNOUNCE_FLOOR (lite-07+): closes the batch of claim messages since the last
 	/// one, which change the claims of the node the route with this id leads to, and
 	/// are complete as of that node's `revision`.
@@ -132,7 +132,7 @@ const UNAVAILABLE: u8 = 0x1;
 const CLAIM_MARKED: u8 = 0x4;
 
 /// Encode a Node ID: its relay and Marked. No node names itself 0.
-pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeId) -> Result<(), EncodeError> {
+pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeName) -> Result<(), EncodeError> {
 	if node.relay == 0 {
 		return Err(EncodeError::InvalidState);
 	}
@@ -142,17 +142,17 @@ pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeId) -> Result<(), Encod
 }
 
 /// Decode a Node ID. A relay of 0, or a Marked other than 0 or 1, fails the stream.
-pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeId, DecodeError> {
+pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	let relay = match r.varint()? {
 		0 => return Err(DecodeError::InvalidValue),
 		relay => relay,
 	};
 	let marked = r.bool()?;
-	Ok(NodeId { relay, marked })
+	Ok(NodeName { relay, marked })
 }
 
 /// Decode the Node ID of a node that holds sessions, which is never a marked one.
-fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeId, DecodeError> {
+fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	match decode_node(r)? {
 		node if node.marked => Err(DecodeError::InvalidValue),
 		node => Ok(node),
@@ -948,64 +948,4 @@ impl<'a> Message<'a> for AnnounceOk {
 }
 
 #[cfg(all(test, feature = "async"))]
-mod chain_tests {
-	use super::*;
-
-	/// A claim's chain names at most 31 relays: one more would be the Relay of a node that
-	/// does not take the claim, so the codec refuses it in both directions.
-	#[test]
-	fn a_claim_chain_at_the_hop_limit_is_refused() {
-		let form = Version::Lite07.into();
-		let claim = |relays: u64| Claim {
-			item: route::node::Attr { epoch: 0, above: 0 },
-			cost: 0,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			chain: (1..=relays).collect(),
-			marked: false,
-		};
-		let encode = |relays: u64| {
-			let mut buf = Vec::new();
-			encode_claim(&mut Encoder::new(&mut buf, form), &claim(relays)).map(|()| buf)
-		};
-		let longest = route::MAX_HOPS as u64 - 1;
-
-		let buf = encode(longest).expect("the longest chain");
-		let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).expect("the longest chain");
-		assert_eq!(decoded.chain.len() as u64, longest);
-		assert!(encode(longest + 1).is_err());
-
-		// One relay more, as only a peer outside the rule sends: every field is one byte.
-		let mut buf = vec![0, 0, 0, 0, route::MAX_HOPS as u8];
-		buf.extend(1..=route::MAX_HOPS as u8);
-		let refused = decode_claim(&mut Decoder::new(&buf, form), 0);
-		assert!(matches!(refused, Err(DecodeError::TooMany)), "{refused:?}");
-	}
-
-	/// A cost above the draft's ceiling, which lite-07's varint can still carry, reads as
-	/// the ceiling, so this node never forwards it raw.
-	#[test]
-	fn a_claim_cost_saturates_at_the_ceiling() {
-		let form = Version::Lite07.into();
-		for (sent, read) in [
-			(route::MAX_COST, route::MAX_COST),
-			(route::MAX_COST + 1, route::MAX_COST),
-			(u64::MAX, route::MAX_COST),
-		] {
-			let claim = Claim {
-				item: route::node::Attr { epoch: 0, above: 0 },
-				cost: sent,
-				priority: i8::MAX,
-				draining: false,
-				unavailable: false,
-				chain: Vec::new(),
-				marked: false,
-			};
-			let mut buf = Vec::new();
-			encode_claim(&mut Encoder::new(&mut buf, form), &claim).unwrap();
-			let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).unwrap();
-			assert_eq!(decoded.cost, read, "{sent}");
-		}
-	}
-}
+mod chain_tests;

@@ -39,7 +39,7 @@ const GRACE: Duration = Duration::from_secs(1);
 const VERSIONS: &[&str] = &[
 	"moq-lite-03",
 	"moq-lite-05",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 ];
@@ -236,7 +236,7 @@ async fn a_group_after_the_end_is_delivered() {
 /// stream reset keeps its header, so no group goes missing unnamed.
 #[kio::test]
 async fn a_lost_group_ends_the_track_after_the_grace() {
-	for version in VERSIONS.iter().filter(|version| **version != "moq-lite-07-wip") {
+	for version in VERSIONS.iter().filter(|version| **version != "moq-lite-07") {
 		let outcome = round(version, Late::Lost, 1, Some(Duration::ZERO)).await;
 		assert!(
 			outcome.err.is_none() && outcome.frames.is_empty(),
@@ -257,7 +257,7 @@ async fn a_lost_group_ends_the_track_after_the_grace() {
 /// end, so nothing there says a group is owed.
 #[kio::test]
 async fn a_session_death_before_the_tail_aborts_the_track() {
-	for version in ["moq-lite-05", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-07"] {
 		let outcome = round(version, Late::Killed, 1, None).await;
 		assert!(
 			outcome.frames.is_empty(),
@@ -276,7 +276,7 @@ async fn a_session_death_before_the_tail_aborts_the_track() {
 /// and lite-07 proves them in the next group's header.
 #[kio::test]
 async fn skipped_groups_end_without_the_grace() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let outcome = round(version, Late::Delivered, 3, Some(Duration::ZERO)).await;
 		assert!(outcome.err.is_none(), "{version}: {:?}", outcome.err);
 		assert_eq!(outcome.frames, [PAYLOAD], "{version}");
@@ -291,7 +291,7 @@ async fn skipped_groups_end_without_the_grace() {
 /// An empty track leaves no tail to wait for.
 #[kio::test]
 async fn lite07_empty_track_ends_without_the_grace() {
-	let outcome = round("moq-lite-07-wip", Late::Delivered, 0, Some(Duration::ZERO)).await;
+	let outcome = round("moq-lite-07", Late::Delivered, 0, Some(Duration::ZERO)).await;
 	assert!(outcome.err.is_none());
 	assert!(outcome.frames.is_empty());
 	assert!(outcome.elapsed < GRACE / 10, "ended after {:?}", outcome.elapsed);
@@ -319,7 +319,7 @@ async fn draft18_a_join_reaching_a_finished_track_keeps_its_head() {
 		let mut sub = remote
 			.track("video")
 			.unwrap()
-			.subscribe(moq_net::track::Subscription::default().with_ranges([support::keys(0..)]))
+			.subscribe(moq_net::track::Subscription::default())
 			.await
 			.expect("subscribe");
 		let mut frames = Vec::new();

@@ -112,7 +112,7 @@ fn timed() -> track::Info {
 
 /// The lite draft production negotiates, the next one (opt-in), and the newest
 /// IETF draft.
-const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22"];
+const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-22"];
 
 /// Frames per group, so per-frame and per-group costs both appear.
 const FRAMES: usize = 4;
@@ -230,7 +230,7 @@ impl Shape {
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
 		// A lite-05/06 copy is live-only: it refuses a fetch by key.
 		let fetch = !self.fetch || version != "moq-lite-06";
-		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -461,7 +461,7 @@ const ROUTE_LINGER: Duration = Duration::from_millis(32 * 25);
 /// Drop what a cell built on `rt`, if Criterion's filter ran it, and assert every task its
 /// sessions and origins spawned ends with it: a task that outlives its handles leaks for
 /// as long as a relay runs. The origins may first wait out [`ROUTE_LINGER`], on a paused
-/// clock so the wait costs nothing.
+/// clock so the wait costs nothing, or by moving a manual clock the runtime has installed.
 fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 	let Some(built) = built else {
 		return;
@@ -480,7 +480,12 @@ fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 			}
 		};
 		settle().await;
-		tokio::time::sleep(ROUTE_LINGER).await;
+		match kio::clock::Installed::current() {
+			Some(clock) => {
+				clock.advance(ROUTE_LINGER).expect("the linger fits the clock");
+			}
+			None => tokio::time::sleep(ROUTE_LINGER).await,
+		}
 		settle().await;
 	});
 	assert_eq!(rt.metrics().num_alive_tasks(), 0, "tasks outlived the cell's handles");
@@ -568,11 +573,7 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
@@ -804,7 +805,7 @@ impl<B: Backend> Cluster<B> {
 		options.transport.stream_buffer = self.window;
 		// Draft 22 keeps its SETUP stream open beside the groups, and moq-lite-07 the
 		// relay's Announce Stream: neither may take the one grant the groups share.
-		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07-wip";
+		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07";
 		options.transport.max_concurrent_uni_streams = self.credit.map(|credit| credit + usize::from(persistent));
 		options.client_discovers_all = self.discovers_all;
 		// Hidden included, as the dash's `.stats/` scope sees its subtree.
@@ -1059,7 +1060,7 @@ impl<B: Backend> Room<B> {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
-				"moq-lite-07-wip" => 2,
+				"moq-lite-07" => 2,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
@@ -1343,6 +1344,12 @@ fn delivery<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator
 	for version in VERSIONS {
 		for shape in shapes.iter().filter(|shape| shape.runs_on(version)) {
 			let rt = runtime();
+			// A datagram track ages what it holds on the clock it captured, here every track
+			// in the room: frozen, so a slow round measures its cost rather than losing the
+			// datagrams it held past their age. `retire` moves it past the route linger.
+			if shape.datagrams {
+				kio::clock::Manual::new().install(rt.handle());
+			}
 			// Built on first call: Criterion only calls a routine its filter
 			// selects, and calls it again for every sample.
 			let mut room = None;
@@ -2058,7 +2065,7 @@ pub(crate) fn fanout_threads<B: Backend>(c: &mut Criterion) {
 	// Groups delivered per round: one to each viewer.
 	group.throughput(Throughput::Elements(shape.viewers as u64));
 	for workers in [1, 16] {
-		for version in ["moq-lite-06", "moq-lite-07-wip"] {
+		for version in ["moq-lite-06", "moq-lite-07"] {
 			let rt = threaded(workers);
 			let mut room = None;
 			group.bench_function(format!("{version}/workers={workers}"), |b| {

@@ -176,11 +176,12 @@ impl SystemAudio {
 	/// the future to stop reading.
 	pub(super) async fn read(&mut self) -> Option<Samples> {
 		if let Some(data) = self.pending.take() {
-			return Some(Samples::plain(data, false));
+			return Some(Samples::plain(data, false, 0));
 		}
 
 		let buffer = self.rx.recv().await?;
-		Some(Samples::plain(buffer.samples, self.rx.gap()))
+		let dropped = self.rx.gap();
+		Some(Samples::plain(buffer.samples, dropped.is_some(), dropped.unwrap_or(0)))
 	}
 }
 
@@ -354,7 +355,8 @@ define_class!(
 				&& let Ok(tx) = self.ivars().tx.try_lock()
 				&& let Some(tx) = tx.as_ref()
 			{
-				tx.push(buffer);
+				let len = buffer.samples.len() as u64;
+				tx.push(buffer, len);
 			}
 		}
 	}

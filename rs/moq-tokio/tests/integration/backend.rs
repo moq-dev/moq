@@ -643,7 +643,7 @@ async fn quic_client_close_drains_finished_track() {
 	let mut server_config = moq_tokio::listen::Config::default();
 	server_config.bind = Some("127.0.0.1:0".parse().unwrap());
 	server_config.tls.generate = vec!["localhost".into()];
-	server_config.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	server_config.version = vec!["moq-lite-07".parse().unwrap()];
 	let server = server_config.init(quic.clone()).expect("failed to init server");
 	let mut server = server.listen().await.expect("failed to listen");
 	let url: url::Url = format!("moqt://localhost:{}", server.local_addr().unwrap().port())
@@ -671,12 +671,12 @@ async fn quic_client_close_drains_finished_track() {
 
 			let mut config = moq_tokio::connect::Config::default();
 			config.tls.insecure = Some(true);
-			config.version = vec!["moq-lite-07-wip".parse().unwrap()];
-			config.tokens = vec!["connection".parse().unwrap(), "publish".parse().unwrap()];
+			config.version = vec!["moq-lite-07".parse().unwrap()];
 			config.bind = Some("127.0.0.1:0".parse().unwrap());
 			let client = config
 				.init(quic)
 				.expect("failed to init client")
+				.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()])
 				.with_publisher(origin.consume());
 			let (client, connection) = connect_once(client, url).await.expect("client connect failed");
 

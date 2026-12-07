@@ -14,7 +14,7 @@ just test stream-credit
 ```
 
 ```bash
-just test stream-credit --version moq-lite-07-wip --engine chromium --timeout 120
+just test stream-credit --version moq-lite-07 --engine chromium --timeout 120
 ```
 
 Each run covers lite-07 and lite-06 in Chromium and Firefox, about 15 seconds

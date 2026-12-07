@@ -8,7 +8,10 @@ hosted runner limits, and every job spends its minutes on the work its diff
 selected rather than on setup, cold caches, or repeated builds. Concurrent local agents share
 expensive-command capacity, and retained tests earn their cost through useful
 regression signal. Valuable checks stay gated or move to an appropriate queue
-or nightly run; measured low-value redundancy may be retired.
+or nightly run; measured low-value redundancy may be retired. The epic also
+owns [moq's release checks](/quest/m3/ci/release-checks.md) and
+[scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md), which left m0
+on 2026-12-03 and gate no release from here.
 
 ## Plan
 
@@ -52,8 +55,8 @@ Decisions (maintainer, 2026-10-13):
 - Decided 2026-10-19: the merge queue is trusted like `main`, since a queued
   PR is about to land. Rust cache writers are the jobs on `main` and in its
   queue, and no separate warm rebuilds what landed. Since
-  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on the
-  self-hosted `moq-queue` runner with mbx's local store, so the cache writers are
+  [#6040](https://github.com/moq-dev/moq/pull/6040) the queue runs on a
+  self-hosted runner with mbx's local store, so the cache writers are
   the hosted scheduled jobs on `main`: Nightly and the workflows it calls,
   CodSpeed, Interop and TS.
 - Self-hosted CI is dropped: hosted runners plus the R2 caches replace the
@@ -70,7 +73,13 @@ Decisions (maintainer, 2026-10-13):
   CI host should run mostly sandboxed through kernel primitives (namespaces,
   cgroups and slices, seccomp), which the container already uses, so a VM is
   not needed for isolation. The `nix/runner` VM module is not the deployment
-  target.
+  target. Superseded 2026-12-06: the queue runs on the generic `public` pool.
+- Decided 2026-12-06 (maintainer), superseding the per-repository queue runner:
+  no per-repository runners. Every job runs on a generic runner class whose
+  org-level group admits allowlisted workflows, so the queue build runs on the
+  `public` pool, which admits this repository's `queue-build.yml` at
+  `refs/heads/main`
+  ([#10813](https://github.com/moq-dev/moq/issues/10813)).
 
 Decided 2026-10-26 (maintainer), from 414 queue merges over 2026-10-23 to
 10-26: the queue's latency is serial waiting (98%), not GitHub's overhead
@@ -141,7 +150,7 @@ device features, and on Linux the relay's io_uring runtime) plus fmt, doc,
 shear, and sort. It drops the isolated feature
 shapes (`rs_shapes`, cargo-hack), the net, QUIC, tokio, and media feature
 contracts, and the wasm32 and io_uring clippy passes; `just rs features` keeps
-the feature matrix in the Features workflow (nightly and release PRs). On a host land batch the Rust lane had taken about 1,340 s, 691 s
+the feature matrix in the Features workflow (nightly). On a host land batch the Rust lane had taken about 1,340 s, 691 s
 of it `rs_shapes` and 238 s `tokio-features`.
 
 Decided 2026-10-31 (maintainer), on the gate's remaining lint compiles: "Remove
@@ -185,7 +194,7 @@ as `cache.yml` is no merge gate, may stay there (runner rule, 2026-11-26); a
 move to self-hosted runners happens only if measured to pay off. The generated
 file, and the release profile restated in `nix/crates.nix`, are accepted for
 that caching. Measured 2026-11-14 by the
-[feature review](/quest/m3/release/feature-review.md): the Cache job's Runtime
+[feature review](https://github.com/moq-dev/moq/pull/8764): the Cache job's Runtime
 step took a median 13.1 min over 32 crane builds and 11.9 min over 21 crate2nix
 builds, a 9% hosted wall-time saving that carries the item; per-PR cost is small (`just rs cargo-nix --check`
 takes about 3 s, and `nix/Cargo.nix` changed in 2 of the next 57 commits).

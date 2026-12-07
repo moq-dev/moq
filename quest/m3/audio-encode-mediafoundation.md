@@ -16,7 +16,7 @@ behind the encode seam on Windows.
 - The catalog ASC is synthesized at construction per the encode seam; the
   output type's `MF_MT_USER_DATA` must match it, asserted in tests.
 - Round-trip regression through the Media Foundation decoder; verification on
-  a Windows host, since the per-PR CI compiles only.
+  a Windows host, since CI only compiles it, nightly.
 
 This backend implements the zero-or-more packet return and `flush` that
 moq-audio's encoder took in m2 before the cut
@@ -30,8 +30,3 @@ wait on it through the
 [AAC pin quest](https://github.com/moq-dev/studio/blob/main/quest/m0/pin-aac-encode.md)
 for RTMP ingests that require AAC, and m3 is where work a named consumer
 waits on belongs.
-
-## Required
-
-- [Media Foundation decode](/quest/m3/audio-decode-mediafoundation.md) - the round-trip regression decodes through it
-

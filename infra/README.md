@@ -155,20 +155,27 @@ regenerates the repository metadata, signs it, and uploads the diff.
 
 ## The landing gate
 
-PRs land through GitHub's merge queue, one at a time with squash merges. Each
+PRs land through GitHub's merge queue, one at a time, squashed on `main` and
+as merge commits on `release`. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
-self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
-their local caches and `/dev/kvm`), without secrets and read-only
-(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Once
-kixel-ai/dotfiles registers them in moq-dev's `moq-queue` runner group, which
-admits only moq-dev/moq, and only `queue-build.yml` and `nightly.yml` at
-`refs/heads/main`, no other workflow, a fork's included, reaches them. The main
-ruleset requires the `Merge queue / CI` context, the build's own (which
+self-hosted `public` runners (labels `self-hosted` and `public`, with their
+local caches, `perf`, and `/dev/kvm`), without secrets beyond the read-only job
+token (a `release` group's API diff lists release assets with it), and read-only
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). The
+`public` runner group admits only allowlisted workflows (kixel-ai/dotfiles
+`nixos/modules/ci-public-workflows.nix`), this repository's `queue-build.yml`
+at `refs/heads/main` among them, so no workflow outside that list, a fork's
+included, reaches them. The `main` and `release`
+rulesets require the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
-(or the administrator bypass) lands on `main`. kixel-ai/quest's queue watcher,
-`quest land watch`, runs on the maintainer's NixOS host (kixel-ai/dotfiles,
-`nixos/modules/quest-land.nix`) with moq-bot's key: it comments on each PR the queue drops, runs the Codex
-fixer, and re-enqueues the result.
+(or the administrator bypass) lands on either branch. A `release` group runs
+`just gate` and `just api-diff` (with `--deny`, except on a cut outside the
+`additive` phase) instead of
+`just ci "$BASE"`.
+kixel-ai/quest's queue watcher, `quest land watch`, runs on the maintainer's
+NixOS host (kixel-ai/dotfiles, `nixos/modules/quest-land.nix`) with moq-bot's
+key, one daemon per base: it comments on each PR the queue drops, runs the
+Codex fixer, and re-enqueues the result.
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landing.
 
 ## Bootstrapping the Rust build cache
@@ -177,8 +184,7 @@ See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landin
 in Backblaze B2 (`us-east-005`), namespaced per runner OS and architecture.
 Hosted jobs on `main` write what they compile. The merge queue's self-hosted
 build uses its persistent local store and has no B2 credentials.
-Pull request jobs only read (main PRs run Check only while ready), and
-fork pull requests, which get no secrets, build cold.
+Other hosted jobs, such as Nightly's Gate, only read.
 
 The write key is what enforces that: it lives in a GitHub Environment that
 only those refs can deploy to, and each writer job names that Environment only
@@ -233,7 +239,7 @@ All of this runs once and is done.
      -f name=main -f type=branch
    ```
 
-   The merge queue's `gh-readonly-queue/main/*` builds get no policy: they run
+   The merge queue's `gh-readonly-queue/{main,release}/*` builds get no policy: they run
    on the self-hosted runner and never deploy `cache-write`.
 
 4. **Store the keys under the same two names at both levels.** An Environment
@@ -564,14 +570,14 @@ release in flight between steps 3 and 5.
 
 ## Bootstrapping the video corpus
 
-The nightly video-quality job, which [the harness
-quest](../quest/m4/video-quality/harness.md) adds, reads its clips from two
-buckets.
+The nightly video-quality job ([`test/video-quality`](../test/video-quality/README.md))
+reads its clips from two buckets.
 `corpus-moq-dev` holds open clips and is public at `corpus.moq.dev`.
 `corpus-private-moq-dev` holds clips that cannot be redistributed. It has no
 custom domain and its r2.dev URL is off, since R2's public access exposes a
 whole bucket. The harness's manifest records each object's sha256, so a
-replaced clip fails the run. Uploading clips is a maintainer action.
+replaced clip fails the run. Uploading clips is a maintainer action; the
+harness README's "Adding an open clip" has the commands.
 
 The private bucket's read key lives in the `corpus` Environment, deployable
 from `main` only. A dispatched run uses the workflow file from the branch it

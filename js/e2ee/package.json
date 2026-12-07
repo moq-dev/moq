@@ -20,10 +20,10 @@
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
-		"@moq/net": "workspace:^",
-		"uuid": "^14.0.3"
+		"@moq/net": "workspace:^"
 	},
 	"devDependencies": {
+		"@moq/clock": "workspace:^",
 		"@types/bun": "^1.4.5",
 		"typescript": "7.0.2"
 	}

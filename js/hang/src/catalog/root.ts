@@ -21,6 +21,16 @@ import { VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
 
+/** The track carrying a whole MPEG-2 transport stream as raw 188-byte packets. */
+export const PassthroughTrackSchema = z.looseObject({
+	track: z.string(),
+	randomAccess: z._default(z.boolean(), false),
+	pcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
+});
+
+/** A Hang MPEG-TS passthrough track and its pacing PID. */
+export type PassthroughTrack = z.infer<typeof PassthroughTrackSchema>;
+
 // Thrown rather than reported as an issue, so it surfaces as itself and before any section, which
 // the newer draft may have reshaped.
 const RootVersionSchema = VersionSchema.check(
@@ -45,8 +55,8 @@ const RootVersionSchema = VersionSchema.check(
  * built via `z.extend(RootSchema, { ... })`. An application names its own sections with a
  * namespaced key (`com.example.telemetry`): every section defined here must have its shape when
  * present, or parsing refuses the whole catalog, the same as Rust. The `mpegts` section
- * (draft-lcurley-moq-mpegts), including a transport stream carried whole, is such an extension:
- * nothing in JS reads it yet.
+ * (draft-lcurley-moq-mpegts) is an extension with a typed passthrough entry. Other MPEG-TS
+ * metadata passes through unchanged.
  *
  * The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
  * that is 3, and parsing throws {@link UnsupportedVersion} when it is above {@link VERSION}. Each
@@ -67,6 +77,7 @@ export const RootSchema = z.looseObject({
 	json: z.optional(JsonSchema),
 	binary: z.optional(BinarySchema),
 	include: z.optional(renditions(IncludeSchema, "include")),
+	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
 });
 
 /** The root catalog object: the media sections, `sync`, the data track sections, plus any app extensions. */

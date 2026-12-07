@@ -20,13 +20,13 @@ use std::{
 };
 
 use crate::route::relay::{
-	self, Best, Claim, Here, Hop, NodeId, Offer, Port, Role, claim_order, floor_of, order, precedence,
+	self, Best, Claim, Here, Hop, NodeName, Offer, Port, Role, claim_order, floor_of, order, precedence,
 };
 
 use super::*;
 
 /// The node receiving every route here: relay 0.
-const ME: NodeId = NodeId {
+const ME: NodeName = NodeName {
 	relay: 0,
 	marked: false,
 };
@@ -62,17 +62,17 @@ impl Rng {
 const PRIORITIES: [i8; 5] = [i8::MIN, -1, 0, 5, i8::MAX];
 
 /// How the proof names a Node ID (`Named.agda`).
-fn named(node: NodeId) -> u64 {
+fn named(node: NodeName) -> u64 {
 	1_000 * u64::from(node.marked) + node.relay
 }
 
-fn marked(node: NodeId) -> NodeId {
-	NodeId { marked: true, ..node }
+fn marked(node: NodeName) -> NodeName {
+	NodeName { marked: true, ..node }
 }
 
 /// A node: one of relays 1 to `relays`.
-fn node(rng: &mut Rng, relays: u64) -> NodeId {
-	NodeId::new(1 + rng.below(relays))
+fn node(rng: &mut Rng, relays: u64) -> NodeName {
+	NodeName::new(1 + rng.below(relays))
 }
 
 /// How far a priority sits below the highest.
@@ -85,6 +85,8 @@ fn port(rng: &mut Rng, role: Role) -> Port {
 		cost: 1 + rng.below(4),
 		priority: rng.pick(&PRIORITIES),
 		upstream: rng.one_in(3),
+		local: false,
+		view_local: false,
 		role,
 	}
 }
@@ -105,7 +107,7 @@ enum Holds {
 #[derive(Clone, Debug)]
 struct Held {
 	/// The neighbour.
-	node: NodeId,
+	node: NodeName,
 	/// Its session to its next hop.
 	session: u64,
 	holds: Holds,
@@ -160,8 +162,8 @@ struct Link {
 #[derive(Clone, Debug, Default)]
 struct State {
 	closed: BTreeMap<(Id, Id), u64>,
-	dead: BTreeMap<Hop, NodeId>,
-	draining: BTreeSet<NodeId>,
+	dead: BTreeMap<Hop, NodeName>,
+	draining: BTreeSet<NodeName>,
 }
 
 impl State {
@@ -176,7 +178,7 @@ impl State {
 
 /// A path to a node other than `neighbour`, as `neighbour` would hold it: through each
 /// relay once, and now and then through the receiver, or a marked identity first.
-fn learned(rng: &mut Rng, neighbour: NodeId) -> Offer {
+fn learned(rng: &mut Rng, neighbour: NodeName) -> Offer {
 	// Now and then long enough to reach the hop limit, with nothing on it that anything
 	// else refuses.
 	let (relays, len, looped) = match rng.one_in(20) {
@@ -216,7 +218,7 @@ fn learned(rng: &mut Rng, neighbour: NodeId) -> Offer {
 	}
 }
 
-fn held(rng: &mut Rng, neighbour: NodeId) -> Held {
+fn held(rng: &mut Rng, neighbour: NodeName) -> Held {
 	let holds = match rng.below(8) {
 		0 | 1 => Holds::Own,
 		2 => Holds::Marked,
@@ -230,7 +232,7 @@ fn held(rng: &mut Rng, neighbour: NodeId) -> Held {
 	}
 }
 
-fn link(rng: &mut Rng, neighbour: NodeId) -> Link {
+fn link(rng: &mut Rng, neighbour: NodeName) -> Link {
 	Link {
 		port: port(rng, Role::Routing(neighbour)),
 		draining: rng.one_in(4),
@@ -269,7 +271,7 @@ fn at_me(offer: Offer, session: u64) -> Offer {
 }
 
 /// The candidate the router picks, with no next hop in use.
-fn pick(candidates: &[(NodeId, u64, Option<Offer>)]) -> Option<Offer> {
+fn pick(candidates: &[(NodeName, u64, Option<Offer>)]) -> Option<Offer> {
 	(candidates.iter())
 		.filter_map(|(node, session, offer)| {
 			let best = Best {
@@ -350,7 +352,7 @@ fn candidates_order_totally() {
 		let (Some(one), Some(two)) = (one, two) else {
 			continue;
 		};
-		let key = |node: NodeId, offer: &Offer| {
+		let key = |node: NodeName, offer: &Offer| {
 			order(
 				&Best {
 					via: named(node) as Node,
@@ -442,6 +444,8 @@ fn route_vectors() -> String {
 			cost: 0,
 			priority: i8::MAX,
 			upstream: true,
+			local: false,
+			view_local: false,
 			role: Role::Endpoint,
 		};
 		let own = claimed.then(|| Offer::own(ME, marked(ME), false)).flatten();
@@ -492,7 +496,7 @@ fn route_vectors() -> String {
 					match &mut two.0.holds {
 						Holds::Learned(best) if rng.one_in(2) && best.path.len() < MAX_HOPS - 3 => {
 							let hop = Hop {
-								node: NodeId::new(100 + rng.below(100)),
+								node: NodeName::new(100 + rng.below(100)),
 								session: 1,
 							};
 							best.path = best.path.iter().copied().chain([hop]).collect();
@@ -558,13 +562,13 @@ enum Kind {
 	/// The node's own, taken from a giver it keys so.
 	Own { giver: u64 },
 	/// Another node's of its routing domain, over its route there.
-	Over { origin: NodeId },
+	Over { origin: NodeName },
 }
 
 /// A claim as a node holds it.
 #[derive(Clone, Debug)]
 struct Holding {
-	holder: NodeId,
+	holder: NodeName,
 	/// As it stands at the holder.
 	claim: Claim<Run>,
 	kind: Kind,
@@ -585,11 +589,11 @@ impl Holding {
 	}
 
 	/// Its claimant, and the holder's key for its giver.
-	fn extra(&self) -> (NodeId, u64) {
+	fn extra(&self) -> (NodeName, u64) {
 		match self.kind {
-			Kind::Published => (NodeId::new(0), 0),
+			Kind::Published => (NodeName::new(0), 0),
 			Kind::Own { giver } => (
-				NodeId {
+				NodeName {
 					marked: self.claim.marked,
 					..self.holder
 				},
@@ -640,7 +644,7 @@ fn claim(rng: &mut Rng, chain: Vec<Id>) -> Claim<Run> {
 }
 
 /// A relay's own claim, its chain ending with it.
-fn own(rng: &mut Rng, holder: NodeId) -> Holding {
+fn own(rng: &mut Rng, holder: NodeName) -> Holding {
 	let len = chain_len(rng) - 1;
 	let mut chain = chain(rng, len);
 	chain.retain(|relay| *relay != holder.relay);
@@ -657,7 +661,7 @@ fn own(rng: &mut Rng, holder: NodeId) -> Holding {
 /// What the publisher announces.
 fn published(rng: &mut Rng) -> Holding {
 	Holding {
-		holder: NodeId::new(PUBLISHER),
+		holder: NodeName::new(PUBLISHER),
 		claim: Claim {
 			item: Run {
 				epoch: rng.below(3),
@@ -675,13 +679,13 @@ fn published(rng: &mut Rng) -> Holding {
 }
 
 /// A relay of up to `relays`.
-fn relay(rng: &mut Rng, relays: u64) -> NodeId {
-	NodeId::new(2 + rng.below(relays))
+fn relay(rng: &mut Rng, relays: u64) -> NodeName {
+	NodeName::new(2 + rng.below(relays))
 }
 
 /// A route a node holds to another of its routing domain: its rank and mark are all a
 /// claim reads of it.
-fn domain_route(rng: &mut Rng, to: NodeId) -> Offer {
+fn domain_route(rng: &mut Rng, to: NodeName) -> Offer {
 	Offer {
 		path: [Hop { node: to, session: 0 }].into(),
 		draining: rng.one_in(4),
@@ -727,7 +731,7 @@ enum Step {
 
 #[derive(Clone, Debug)]
 struct Taken {
-	to: NodeId,
+	to: NodeName,
 	step: Step,
 	top: (u64, Reverse<u64>),
 }
@@ -805,7 +809,7 @@ impl Taken {
 
 /// A step into `to`: across a grant from a relay holding a claim of its own or of its
 /// domain, from the publisher, or within `to`'s domain.
-fn taken(rng: &mut Rng, to: NodeId) -> Taken {
+fn taken(rng: &mut Rng, to: NodeName) -> Taken {
 	let step = match rng.below(5) {
 		0 => Step::Adopt {
 			from: published(rng),
@@ -982,7 +986,7 @@ fn claim_step(taken: &Taken) -> String {
 
 /// The same claim as `from` holds it, held by `other` instead, which neither `to` nor
 /// any relay on its chain is. False where it cannot be.
-fn moved(from: &mut Holding, to: NodeId, other: NodeId) -> bool {
+fn moved(from: &mut Holding, to: NodeName, other: NodeName) -> bool {
 	let chain = &mut from.claim.chain;
 	let named = match from.kind {
 		Kind::Published => return false,

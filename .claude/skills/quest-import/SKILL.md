@@ -1,6 +1,6 @@
 ---
 name: quest-import
-description: Use when triaging or importing open GitHub issues into the quest tree. Not for planning work that has no GitHub issue.
+description: Use when triaging open GitHub issues into quests (maintainers only). Not for planning work with no issue (/quest-plan).
 ---
 
 Run `quest skill import` and follow its output.

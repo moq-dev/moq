@@ -2,7 +2,7 @@ import type * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { type Getter, Signal } from "@moq/signals";
-import type { Kind, Rendition } from "./rendition";
+import type { Kind, Rendition } from "./rendition.ts";
 
 /**
  * @internal What a rendition's producer keeps for one catalog ID in one network broadcast. A new
@@ -163,16 +163,15 @@ export class Publication {
 }
 
 /**
- * The fields a consumer can't change without reinitializing its decoder (or demuxer, for
- * `container`), so changing any of them takes a new track name. Mirrors hang's
- * `VideoConfig::same_identity` and `AudioConfig::same_identity`.
+ * The fields that require a new track name because they configure the decoder, demuxer, or cue
+ * parser. Mirrors the `same_identity` methods in Rust hang.
  */
 export type Identity = Record<string, unknown>;
 
 const IDENTITY: Record<Kind, readonly string[]> = {
 	video: ["codec", "description", "container", "displayAspectWidth", "displayAspectHeight", "interlaced"],
 	audio: ["codec", "description", "container", "sampleRate", "numberOfChannels"],
-	text: ["container"],
+	text: ["format", "container", "channel"],
 };
 
 /**

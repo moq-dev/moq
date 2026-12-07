@@ -37,7 +37,8 @@ for arg; do
     fi
     case "$arg" in
         -arch) skip=1 ;;
-        -mmacosx-version-min=* | --target=*) ;;
+        # Zig requires LLD for LTO, and cross-lint does not link these objects.
+        -flto | -mmacosx-version-min=* | --target=*) ;;
         *) args+=("$arg") ;;
     esac
 done

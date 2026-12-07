@@ -10,7 +10,7 @@ Rust fix is a one-to-one diff in JS and one fixture table checks both.
 
 ## Plan
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md).
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764).
 The lifecycle is kept three times: `Reconnect` (`rs/moq-net/src/reconnect.rs`),
 moq-tokio's `Lifecycle::Live { migrating, predecessor }`
 (`rs/moq-tokio/src/connection.rs`), and about ten private fields in
@@ -24,8 +24,8 @@ design problem. moq-tokio's `Retired` then `Offline` double write briefly
 publishes an aborted session.
 
 It makes `Reconnect` and `moq-tokio` the single state-machine shape that
-[moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
-checks directly via `kio::model` (superseding the deleted `reconnect-trace-validation.md`
+[moq-net-reconnect-warm](/quest/m3/formal-invariants/moq-net-reconnect-warm.md)
+checks directly via `kla` (superseding the deleted `reconnect-trace-validation.md`
 on 2026-11-28).
 
 Decided 2026-11-14 (maintainer, pick on [moq-dev/moq#8764](https://github.com/moq-dev/moq/pull/8764)): ✅ (a) port the policy object to JS and snapshot it in moq-tokio (rejected: (b) wait for rs2ts; (c) JS traces only).

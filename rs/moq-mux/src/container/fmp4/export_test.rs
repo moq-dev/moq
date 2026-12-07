@@ -23,14 +23,14 @@ fn timed() -> moq_net::track::Info {
 /// live edge: completeness has to be asked for, exactly as a real recorder does.
 const RECORDING_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Avc3-shape source (catalog `Container::Legacy`, `H264 { inline: true }`,
+/// Avc3-shape source (catalog `Container::Legacy`, `H264 { in_band: true }`,
 /// `description: None`) → fMP4 export writes an avc3 init from the catalog codec
 /// string and leaves the parameter sets in the sample.
 #[tokio::test(start_paused = true)]
 async fn avc3_source_to_cmaf_export_roundtrip() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -103,7 +103,7 @@ async fn legacy_aac_source_to_cmaf_export_synthesizes_esds() {
 
 	let mut live = Live::audio(config);
 	live.track.write(raw_frame(0, &[0x01, 0x02, 0x03, 0x04], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -157,12 +157,7 @@ async fn vp8_source_to_cmaf_export_synthesizes_vp08() {
 	let mut live = Live::new(".vp8", |catalog, name| {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	// Geometry-less startup frames must not park the source before the keyframe.
 	live.track.write(raw_frame(0, &[0x31, 0x00, 0x00], true)).unwrap();
@@ -173,7 +168,7 @@ async fn vp8_source_to_cmaf_export_synthesizes_vp08() {
 			true,
 		))
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -216,12 +211,7 @@ async fn dimensionless_video_waits_for_catalog_geometry() {
 	let mut live = Live::new(".vp8", |catalog, name| {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let name = live.track.name().to_string();
 	// A VP8 interframe carries no geometry. Mark it as the group boundary only
@@ -236,7 +226,7 @@ async fn dimensionless_video_waits_for_catalog_geometry() {
 	);
 
 	{
-		let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+		let mut catalog = live.catalog.modify(None).unwrap();
 		let config = catalog.video.renditions.get_mut(&name).unwrap();
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -271,16 +261,11 @@ async fn dimensionless_video_rejects_a_malformed_description() {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.description = Some(bytes::Bytes::from_static(&[1]));
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
@@ -312,15 +297,10 @@ async fn vp9_source_to_cmaf_export_synthesizes_vp09() {
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x82, 0x49, 0x83, 0x42], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -368,8 +348,8 @@ async fn av1_source_to_cmaf_export_synthesizes_av01() {
 		let mut config = VideoConfig::new(AV1 {
 			profile: 0,
 			level: 8,
-			tier: 'M',
-			bitdepth: 10,
+			tier: hang::catalog::Tier::Main,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -382,15 +362,10 @@ async fn av1_source_to_cmaf_export_synthesizes_av01() {
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x12, 0x00, 0x0a, 0x0b], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -573,7 +548,7 @@ async fn next_chunk_reports_segment_metadata() {
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(33_000, false)).unwrap();
 	live.track.write(video_frame(66_000, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	// Sub-GOP cap so GOP 0 splits into two parts (the trailing part non-independent).
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
@@ -680,14 +655,7 @@ async fn zero_fragment_duration_trusts_a_long_gap_only_without_reordering() {
 		.unwrap();
 	for (reorder, expected) in [(None, cadence), (Some(0), std::time::Duration::from_millis(50))] {
 		let mut live = Live::avc3();
-		for config in live
-			.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.values_mut()
-		{
+		for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
 			config.reorder = reorder;
 		}
 		live.track.write(video_frame(0, true)).unwrap();
@@ -709,21 +677,16 @@ async fn ntsc_tail_uses_a_representable_catalog_cadence() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30_000.0 / 1001.0);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter)
@@ -744,15 +707,10 @@ async fn unusable_framerate_uses_the_standard_fallback_rate() {
 		config.coded_height = Some(240);
 		config.framerate = Some(0.0005);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x82, 0x00], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter)
@@ -989,6 +947,51 @@ fn synthesize_opus_trak_refuses_mapping_family_three() {
 	));
 }
 
+/// Without a description, surround writes the family 1 Vorbis mapping the TS importer
+/// assumes, since family 0 covers only mono and stereo. Past family 1's 8 channels, or a
+/// declared layout such as ambisonics, is refused rather than mapped to speakers.
+#[test]
+fn synthesize_opus_trak_without_a_head_maps_surround_in_vorbis_order() {
+	use hang::catalog::{AudioCodec, AudioConfig};
+
+	for channels in 1..=8u8 {
+		let config = AudioConfig::new(AudioCodec::Opus, 48_000, channels as u32);
+		let trak = super::synthesize_audio_trak(1, 48_000, &config).expect("synthesize Opus trak");
+		let opus = match &trak.mdia.minf.stbl.stsd.codecs[0] {
+			mp4_atom::Codec::Opus(opus) => opus,
+			other => panic!("expected Opus sample entry, got {other:?}"),
+		};
+		assert_eq!(opus.dops.output_channel_count, channels);
+		let expected = (channels > 2).then(|| {
+			let mapping = crate::codec::opus::Mapping::vorbis(channels).unwrap();
+			mp4_atom::OpusChannelMapping {
+				family: 1,
+				stream_count: mapping.streams(),
+				coupled_count: mapping.coupled(),
+				channel_mapping: mapping.table().to_vec(),
+			}
+		});
+		assert_eq!(opus.dops.channel_mapping, expected, "{channels} channels");
+	}
+
+	let ambisonic = |channels| {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, channels);
+		config.layout = Some(hang::catalog::AudioLayout::Ambisonic);
+		config
+	};
+	for (channels, config) in [
+		(9, AudioConfig::new(AudioCodec::Opus, 48_000, 9)),
+		(256, AudioConfig::new(AudioCodec::Opus, 48_000, 256)),
+		(4, ambisonic(4)),
+	] {
+		let err = super::synthesize_audio_trak(1, 48_000, &config).unwrap_err();
+		assert!(
+			matches!(err, super::Error::Opus(crate::codec::opus::Error::UnsupportedChannelCount(c)) if c == channels),
+			"{config:?}"
+		);
+	}
+}
+
 /// A legacy FLAC rendition (no init segment) synthesizes a `fLaC` sample entry
 /// whose `dfLa` STREAMINFO is rebuilt from the catalog description.
 #[test]
@@ -1101,12 +1104,7 @@ fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Wire>) {
 	let audio = live.add_track(".opus", |catalog, name| {
 		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	(live, audio)
 }
@@ -1124,7 +1122,7 @@ async fn export_av(group: u64) -> (Vec<(u32, usize)>, (u32, u32)) {
 			.write(raw_frame(i * 20_000, &[0x08, 0xaa, 0xbb, 0xcc], i % group == 0))
 			.unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
@@ -1186,7 +1184,7 @@ async fn video_that_ends_first_writes_its_tail_in_order() {
 	for i in 0..6u64 {
 		live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	// The audio runs on for another half second in 100 ms groups, always ready.
 	for i in 0..30u64 {
 		audio
@@ -1414,7 +1412,7 @@ fn video_codec(init: &Bytes) -> mp4_atom::Codec {
 fn wait_for_sps(live: &mut Live) {
 	use hang::catalog::VideoCodec;
 
-	let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+	let mut catalog = live.catalog.modify(None).unwrap();
 	let config = catalog.video.renditions.values_mut().next().expect("video");
 	let VideoCodec::H264(h264) = &mut config.codec else {
 		panic!("expected H.264");
@@ -1472,6 +1470,22 @@ fn samples_per_track(fragments: &[crate::container::fmp4::Fragment]) -> std::col
 	samples
 }
 
+/// [`Export::stats`](crate::container::fmp4::Export::stats) counts each track's samples as the
+/// fragments handed out carry them.
+fn assert_stats_match<S: crate::catalog::Stream>(
+	exporter: &crate::container::fmp4::Export<S>,
+	fragments: &[crate::container::fmp4::Fragment],
+) -> crate::container::fmp4::stats::Export {
+	let stats = exporter.stats();
+	let counted: std::collections::BTreeMap<u32, usize> = stats
+		.tracks
+		.iter()
+		.map(|(id, track)| (*id, track.samples as usize))
+		.collect();
+	assert_eq!(counted, samples_per_track(fragments), "{stats:?}");
+	stats
+}
+
 /// The first error the exporter returns, skipping any chunks before it.
 async fn error_now(exporter: &mut crate::container::fmp4::Export<crate::catalog::Consumer>) -> crate::Error {
 	loop {
@@ -1525,6 +1539,8 @@ async fn audio_before_the_first_keyframe_is_kept() {
 		100,
 		"every closed audio group is written"
 	);
+	// The audio cut while the init waited counts once it is handed out, not before.
+	assert_stats_match(&exporter, &fragments);
 }
 
 /// A rendition that leaves the catalog after the init and returns with the same sample
@@ -1547,7 +1563,7 @@ async fn returning_rendition_keeps_its_track_id() {
 	// The camera turns off, then back on a second later.
 	let config = live
 		.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1555,12 +1571,7 @@ async fn returning_rendition_keeps_its_track_id() {
 		.unwrap();
 	fragments.extend(drain_now(&mut exporter).await);
 	live.track.write(video_frame(1_000_000, true)).unwrap();
-	live.catalog
-		.modify(live.catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(name, config);
+	live.catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	fragments.extend(drain_now(&mut exporter).await);
 	live.track.write(video_frame(1_033_000, false)).unwrap();
 	live.track.write(video_frame(1_066_000, true)).unwrap();
@@ -1586,12 +1597,7 @@ fn add_opus(live: &mut Live) -> (crate::container::Producer<crate::catalog::hang
 	let audio = live.add_track(".opus", |catalog, name| {
 		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	let name = audio.name().to_string();
 	(audio, name)
@@ -1634,7 +1640,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			replacement = Some(add_opus(&mut live).0);
 			fragments.extend(drain_now(&mut exporter).await);
 		}
-		audio.abort(moq_net::Error::Transport("audio device lost".into()));
+		drop(audio);
 		live.track.write(video_frame(100_000, true)).unwrap();
 		// Unless the publisher retires the failed rendition in the snapshot that lists its
 		// replacement, before the export reads the failure.
@@ -1643,12 +1649,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		}
 		let mut replacement = replacement.unwrap_or_else(|| add_opus(&mut live).0);
 		if retired_unread {
-			live.catalog
-				.modify(live.catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.remove(&failed);
+			live.catalog.modify(None).unwrap().audio.renditions.remove(&failed);
 		}
 		// A replacement is new content, read from its live edge, as a moved rendition is.
 		fragments.extend(drain_now(&mut exporter).await);
@@ -1656,13 +1657,9 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		fragments.extend(drain_now(&mut exporter).await);
 		write_audio(&mut replacement, 1_100_000, 1);
 		live.track.write(video_frame(1_100_000, true)).unwrap();
-		live.catalog
-			.modify(live.catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.remove(&failed);
+		live.catalog.modify(None).unwrap().audio.renditions.remove(&failed);
 		live.track.write(video_frame(1_200_000, true)).unwrap();
+		let replacement_name = replacement.name().to_string();
 		let _finished = replacement.finish().unwrap();
 		fragments.extend(drain_now(&mut exporter).await);
 
@@ -1674,6 +1671,8 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		);
 		assert!(samples[&ids.0] >= 3, "the video played on: {samples:?}");
 		assert_eq!(samples.len(), 2, "no track beyond the init's: {samples:?}");
+		let stats = assert_stats_match(&exporter, &fragments);
+		assert_eq!(stats.tracks[&ids.1].rendition, replacement_name, "{stats:?}");
 	}
 }
 
@@ -1699,7 +1698,7 @@ async fn a_continued_track_wakes_the_export() {
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = Box::pin(exporter.next_chunk());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
-	live.track.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(live.track);
 	// The failure wakes the export, whose next poll continues the track on the replacement.
 	assert!(woken.take(), "the failure woke the export");
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -1754,13 +1753,13 @@ async fn a_track_failing_before_its_config_leaves_the_init_to_the_rest() {
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
 	let early = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
 	assert!(early.is_err(), "the init waits on the video's config: {early:?}");
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	write_audio(&mut audio, 100_000, 5);
 
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mut fragments = drain_now(&mut exporter).await;
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1786,16 +1785,16 @@ async fn a_track_failing_before_its_config_leaves_the_init_to_the_rest() {
 	);
 }
 
-/// With nothing else reading, a failed track still fails the export.
+/// With nothing else reading, a track dropped unfinished still fails the export.
 #[tokio::test(start_paused = true)]
-async fn the_last_failed_track_fails_the_export() {
+async fn the_last_dropped_track_fails_the_export() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter).await.init().expect("init");
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	let err = error_now(&mut exporter).await;
-	assert!(err.to_string().contains("camera lost"), "{err:?}");
+	assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err:?}");
 }
 
 /// Catalog hints that don't reach the sample entry may churn; a change that does fails
@@ -1811,7 +1810,7 @@ async fn a_changed_sample_entry_fails() {
 	drain_now(&mut exporter).await;
 
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1821,7 +1820,7 @@ async fn a_changed_sample_entry_fails() {
 	drain_now(&mut exporter).await;
 
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1847,7 +1846,7 @@ fn opus_head(channels: u32, pre_skip: u16) -> Bytes {
 /// Set the catalog description of the audio rendition `name`.
 fn describe_audio(live: &mut Live, name: &str, description: Bytes) {
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1942,7 +1941,7 @@ async fn a_settled_opus_head_survives_a_return() {
 
 	let mut config = live
 		.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1952,7 +1951,7 @@ async fn a_settled_opus_head_survives_a_return() {
 	write_audio(&mut audio, 1_000_000, 5);
 	config.description = None;
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1980,7 +1979,7 @@ async fn an_opus_head_fails(channels: u32, head: Bytes) {
 	chunk_now(&mut exporter).await.init().expect("init");
 	drain_now(&mut exporter).await;
 
-	let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+	let mut catalog = live.catalog.modify(None).unwrap();
 	let config = catalog.audio.renditions.get_mut(&name).unwrap();
 	config.channel_count = channels;
 	config.description = Some(head);
@@ -2016,7 +2015,7 @@ async fn aac_bitrate_churn_keeps_the_track() {
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2046,18 +2045,13 @@ async fn a_changed_catalog_description_fails() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config.description = Some(avcc(PPS));
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let name = live.track.name().to_string();
 	live.track
@@ -2067,7 +2061,7 @@ async fn a_changed_catalog_description_fails() {
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -2089,7 +2083,7 @@ async fn a_new_parameter_set_stays_in_band() {
 	let sps2: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde, 0xad, 0xbe, 0xee];
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(annexb_frame(33_000, &[sps2, PPS, IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2143,7 +2137,7 @@ async fn split_parameter_sets_case(
 	live.track.write(frame(0, &leading, true)).unwrap();
 	live.track.write(frame(0, &[idr], idr_opens_group)).unwrap();
 	live.track.write(frame(33_000, &[delta], false)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2198,19 +2192,14 @@ async fn split_h265_parameter_sets_keep_the_sync_point() {
 				profile_space: 0,
 				profile_idc: 1,
 				profile_compatibility_flags: [0x60, 0, 0, 0],
-				tier_flag: false,
+				tier: hang::catalog::Tier::Main,
 				level_idc: 93,
 				constraint_flags: [0x90, 0, 0, 0, 0, 0],
 			});
 			config.coded_width = Some(320);
 			config.coded_height = Some(240);
 			config.container = Container::Legacy;
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		})
 	};
 	split_parameter_sets_keep_the_sync_point(live, AUD, &[VPS, SPS, PPS], IDR, DELTA).await;
@@ -2226,7 +2215,7 @@ async fn an_in_band_keyframe_without_parameter_sets_fails() {
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	live.track.write(annexb_frame(0, &[IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let err = error_now(&mut exporter).await;
 	assert!(
 		matches!(
@@ -2249,7 +2238,7 @@ async fn an_incompatible_return_fails() {
 
 	let mut config = live
 		.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2258,7 +2247,7 @@ async fn an_incompatible_return_fails() {
 	drain_now(&mut exporter).await;
 	config.sample_rate = 24_000;
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2285,7 +2274,7 @@ async fn a_return_resumes_after_its_last_group() {
 
 	let config = live
 		.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2293,7 +2282,7 @@ async fn a_return_resumes_after_its_last_group() {
 		.unwrap();
 	drain_now(&mut exporter).await;
 	live.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2430,17 +2419,12 @@ async fn hevc_main10_is_described_from_its_sps() {
 			profile_space: 0,
 			profile_idc: 2,
 			profile_compatibility_flags: [0x20, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 0x1e,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let pending = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
@@ -2504,7 +2488,7 @@ async fn cmaf_source_exports_at_the_frame_timestamp() {
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let track = broadcast.create_track("video", timed()).unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -2588,7 +2572,7 @@ async fn a_bare_keyframe_is_prefixed_with_cached_parameter_sets() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(annexb_frame(33_000, &[IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2617,7 +2601,7 @@ async fn a_returning_rendition_may_restart_its_sps() {
 
 	let config = live
 		.catalog
-		.modify(live.catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -2626,12 +2610,7 @@ async fn a_returning_rendition_may_restart_its_sps() {
 	drain_now(&mut exporter).await;
 	let sps2: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde, 0xad, 0xbe, 0xee];
 	live.track.write(annexb_frame(1_000_000, &[sps2, PPS, IDR])).unwrap();
-	live.catalog
-		.modify(live.catalog.next_timestamp())
-		.unwrap()
-		.video
-		.renditions
-		.insert(name, config);
+	live.catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	drain_now(&mut exporter).await;
 	// The next keyframe flushes the restarted one.
 	live.track.write(video_frame(1_033_000, true)).unwrap();
@@ -2655,7 +2634,7 @@ async fn a_changed_catalog_profile_fails() {
 
 	{
 		use hang::catalog::VideoCodec;
-		let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+		let mut catalog = live.catalog.modify(None).unwrap();
 		let config = catalog.video.renditions.get_mut(&name).unwrap();
 		let VideoCodec::H264(h264) = &mut config.codec else {
 			panic!("expected H.264");
@@ -2682,19 +2661,14 @@ async fn avc3_with_a_record_exports_as_avc3() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
 		config.container = Container::Legacy;
 		config.description = Some(description);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	live.track
 		.write(crate::container::Frame {
@@ -2705,7 +2679,7 @@ async fn avc3_with_a_record_exports_as_avc3() {
 			duration: None,
 		})
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2727,7 +2701,7 @@ async fn high10_waits_for_its_sps() {
 	assert!(pending.is_err(), "an init before the SPS: {pending:?}");
 
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc1(avc1) = video_codec(&init) else {
 		panic!("expected an avc1 sample entry");
@@ -2744,7 +2718,7 @@ async fn high_profile_inits_from_the_catalog() {
 	let mut live = Live::avc3();
 	{
 		use hang::catalog::VideoCodec;
-		let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+		let mut catalog = live.catalog.modify(None).unwrap();
 		let config = catalog.video.renditions.values_mut().next().unwrap();
 		let VideoCodec::H264(h264) = &mut config.codec else {
 			panic!("expected H.264");
@@ -2777,16 +2751,11 @@ async fn annexb_without_dimensions_waits_for_the_sps() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.framerate = Some(30.0);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let pending = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
@@ -2795,7 +2764,7 @@ async fn annexb_without_dimensions_waits_for_the_sps() {
 	let sps = crate::codec::h264::fixtures::SPS_IPB;
 	let pps = crate::codec::h264::fixtures::PPS;
 	live.track.write(annexb_frame(0, &[sps, pps, IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc1(avc1) = video_codec(&init) else {
 		panic!("expected an avc1 sample entry built from the SPS");
@@ -2816,19 +2785,14 @@ async fn hevc_main_inits_from_the_catalog() {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
 		config.container = Container::Legacy;
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter).await.init().expect("init before any frame");
@@ -2845,7 +2809,7 @@ async fn hevc_main_inits_from_the_catalog() {
 
 /// Set whether the catalog enables rendition `name`, video or audio.
 fn set_enabled(live: &mut Live, name: &str, enabled: bool) {
-	let mut catalog = live.catalog.modify(live.catalog.next_timestamp()).unwrap();
+	let mut catalog = live.catalog.modify(None).unwrap();
 	if let Some(config) = catalog.video.renditions.get_mut(name) {
 		config.enabled = enabled;
 	} else {
@@ -3151,4 +3115,417 @@ async fn reordered_video_cut_inside_a_gop_keeps_decode_times_increasing() {
 		}
 		assert_eq!(ffprobe_warnings(file), "", "{cap:?}");
 	}
+}
+
+/// A recorder may fall a long way behind without losing anything, yet starts at the live edge:
+/// [`Delay::min`](crate::container::Delay::min) places the start and
+/// [`Delay::max`](crate::container::Delay::max) only bounds the skips. Leaving the min unstated
+/// starts as far back as the max reaches.
+#[tokio::test(start_paused = true)]
+async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
+	for (min, expected) in [(Some(std::time::Duration::ZERO), 3), (None, 30)] {
+		let mut live = Live::avc3();
+		for i in 0..30u64 {
+			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
+		}
+		live.track.end().unwrap();
+
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(
+				crate::container::Delay::default()
+					.with_min(min)
+					.with_max(RECORDING_MAX_DELAY),
+			);
+		chunk_now(&mut exporter).await.init().expect("init");
+		assert!(exporter.stats().tracks.is_empty(), "the init writes no samples");
+		let fragments = drain_now(&mut exporter).await;
+		let samples: usize = samples_per_track(&fragments).values().sum();
+		assert_eq!(samples, expected, "min {min:?}");
+		assert_stats_match(&exporter, &fragments);
+	}
+}
+
+/// A Legacy text rendition in `format` beside `live`'s video, tagged English.
+fn add_text(
+	live: &mut Live,
+	format: hang::catalog::TextFormat,
+) -> crate::container::Producer<crate::catalog::hang::Wire> {
+	live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(format);
+		config.container = hang::catalog::Container::Legacy;
+		config.lang = Some("en".into());
+		config.label = Some("English".into());
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	})
+}
+
+/// A text frame opening its own group at `ms`.
+fn text_frame(ms: u64, payload: &[u8]) -> crate::container::Frame {
+	crate::container::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), payload.to_vec()).with_keyframe(true)
+}
+
+/// The only `trak` with `handler` in an init segment.
+fn handler_trak(init: &Bytes, handler: &[u8; 4]) -> mp4_atom::Trak {
+	let mut cursor = Cursor::new(init.as_ref());
+	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).expect("decode init") {
+		if let mp4_atom::Any::Moov(moov) = atom {
+			let mut traks = moov
+				.trak
+				.into_iter()
+				.filter(|trak| trak.mdia.hdlr.handler == handler.into());
+			let trak = traks.next().expect("a trak with the handler");
+			assert!(traks.next().is_none(), "one trak with the handler");
+			return trak;
+		}
+	}
+	panic!("no moov in the init");
+}
+
+/// Every sample track `id` carries across `fragments`: its decode time, duration, and bytes.
+fn track_samples(fragments: &[crate::container::fmp4::Fragment], id: u32) -> Vec<(u64, u32, Bytes)> {
+	let mut samples = Vec::new();
+	for fragment in fragments {
+		let mut cursor = Cursor::new(fragment.data.as_ref());
+		let mut moof = None;
+		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).expect("decode fragment") {
+			match atom {
+				mp4_atom::Any::Moof(atom) => moof = Some(atom),
+				mp4_atom::Any::Mdat(mdat) => {
+					let moof: mp4_atom::Moof = moof.take().expect("a moof before its mdat");
+					let [traf] = moof.traf.as_slice() else {
+						panic!("one traf per fragment");
+					};
+					if traf.tfhd.track_id != id {
+						continue;
+					}
+					let mut decode = traf.tfdt.as_ref().expect("a tfdt").base_media_decode_time;
+					let mut data = Bytes::from(mdat.data);
+					for entry in traf.trun.iter().flat_map(|trun| trun.samples.iter()) {
+						let duration = entry.duration.expect("a sample duration");
+						let bytes = data.split_to(entry.size.expect("a sample size") as usize);
+						samples.push((decode, duration, bytes));
+						decode += u64::from(duration);
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	samples
+}
+
+/// An ISOBMFF box of `kind` around `body`.
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+	[&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+}
+
+/// A `wvtt` sample showing one cue with `text`.
+fn vttc(text: &str) -> Bytes {
+	boxed(b"vttc", &boxed(b"payl", text.as_bytes())).into()
+}
+
+/// Each cue a broadcast's only text rendition carries, read back as `(start ms, end ms, text)`.
+async fn imported_cues(file: &[u8]) -> Vec<(u128, u128, String)> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(file).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let mut renditions = snapshot.text.renditions.iter();
+	let (name, config) = renditions.next().expect("a text rendition");
+	assert!(renditions.next().is_none(), "one text rendition");
+	assert_eq!(config.format, hang::catalog::TextFormat::Vtt);
+	assert_eq!(config.lang.as_deref(), Some("eng"));
+	assert_eq!(config.label.as_deref(), Some("English"));
+	let track = consumer
+		.track(name)
+		.unwrap()
+		.subscribe(crate::container::test_util::within(RECORDING_MAX_DELAY))
+		.await
+		.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut decoder = crate::container::text::Decoder::new(&hang::catalog::TextFormat::Vtt).unwrap();
+	let mut cues = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		for cue in decoder.decode(&frame).unwrap() {
+			cues.push((cue.start.as_millis().unwrap(), cue.end.as_millis().unwrap(), cue.text));
+		}
+	}
+	cues
+}
+
+/// A `utf8` rendition beside video becomes a `wvtt` track: its cues tile the timeline as samples,
+/// with an empty one where none shows, and an fMP4 import reads the same cues back.
+#[tokio::test(start_paused = true)]
+async fn text_renditions_are_written_as_wvtt() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	for i in 0..5u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	text.write(text_frame(1000, b"hello")).unwrap();
+	text.write(text_frame(2000, b"a < b")).unwrap();
+	// An empty cue clears the caption.
+	text.write(text_frame(2500, b"")).unwrap();
+	text.write(text_frame(3000, b"last")).unwrap();
+	// A cue lasts until the next, so the last one needs a clearing frame to end.
+	text.write(text_frame(3500, b"")).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = text.finish().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let trak = handler_trak(&init, b"text");
+	assert_eq!(trak.mdia.mdhd.timescale, 1000);
+	assert_eq!(trak.mdia.mdhd.language, "eng");
+	assert_eq!(trak.mdia.hdlr.name, "English");
+	assert!(trak.mdia.minf.nmhd.is_some(), "a WebVTT track has a null media header");
+	let [mp4_atom::Codec::Wvtt(wvtt)] = trak.mdia.minf.stbl.stsd.codecs.as_slice() else {
+		panic!("a wvtt sample entry: {:?}", trak.mdia.minf.stbl.stsd);
+	};
+	assert_eq!(wvtt.config.config, "WEBVTT");
+	assert_eq!(wvtt.plaintext.data_reference_index, 1);
+	let video = handler_trak(&init, b"vide");
+	assert!(video.tkhd.track_id < trak.tkhd.track_id, "video is declared first");
+
+	let fragments = drain_now(&mut exporter).await;
+	assert_each_track_ascends(&init, &fragments);
+	assert_ascending_sequence_numbers(&fragments);
+	assert_stats_match(&exporter, &fragments);
+	assert_eq!(
+		track_samples(&fragments, trak.tkhd.track_id),
+		[
+			(1000, 1000, vttc("hello")),
+			(2000, 500, vttc("a &lt; b")),
+			(2500, 500, boxed(b"vtte", b"").into()),
+			(3000, 500, vttc("last")),
+		]
+	);
+	assert_eq!(track_samples(&fragments, video.tkhd.track_id).len(), 5);
+
+	let mut file = init.to_vec();
+	for fragment in &fragments {
+		file.extend_from_slice(&fragment.data);
+	}
+	assert_eq!(
+		imported_cues(&file).await,
+		[
+			(1000, 2000, "hello".to_string()),
+			(2000, 2500, "a &lt; b".to_string()),
+			(3000, 3500, "last".to_string()),
+		]
+	);
+}
+
+/// A text track is described from its catalog entry, so the init does not wait for its first
+/// cue, and a cue it cannot settle yet holds back none of the video.
+#[tokio::test(start_paused = true)]
+async fn sparse_text_holds_back_nothing() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Transcript);
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	live.track.write(video_frame(0, true)).unwrap();
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+
+	// A final segment the transcriber may still precede with another: nothing settles it.
+	let revision = |id: u64, start: f64, end: f64, text: &str| {
+		format!(r#"{{"id":{id},"final":true,"start":{start},"end":{end},"text":"{text}"}}"#).into_bytes()
+	};
+	text.write(text_frame(500, &revision(0, 0.5, 2.0, "hello"))).unwrap();
+	for i in 1..4u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(samples_per_track(&fragments).get(&id), None);
+	assert_eq!(fragments.len(), 3, "every closed video group is written");
+
+	// A later frame settles the cue and the gap before the next, which waits on a later frame
+	// in turn.
+	text.write(text_frame(2500, &revision(1, 2.5, 3.0, "next"))).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(
+		track_samples(&fragments, id),
+		[(500, 1500, vttc("hello")), (2000, 500, boxed(b"vtte", b"").into())]
+	);
+}
+
+/// A text rendition sharing its name with a media one, as English audio and English captions both
+/// named `en` may, still gets its own `wvtt` track: tracks are keyed by medium and name.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
+	let mut live = Live::avc3();
+	let video = live.track.name().to_string();
+	let mut text = live.add_track(".captions", |catalog, track| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.track = Some(track);
+		config.container = hang::catalog::Container::Legacy;
+		catalog
+			.modify(None)
+			.unwrap()
+			.text
+			.renditions
+			.insert(video.clone(), config);
+	});
+	for i in 0..3u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	text.write(text_frame(500, b"hello")).unwrap();
+	text.write(text_frame(1500, b"")).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = text.finish().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let text = handler_trak(&init, b"text").tkhd.track_id;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, text), [(500, 1000, vttc("hello"))]);
+	assert_eq!(track_samples(&fragments, video).len(), 3);
+}
+
+/// A frame the text format refuses fails the text track alone, and the video plays on.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_text_frame_fails_only_its_track() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	text.write(text_frame(0, b"\xff")).unwrap();
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// A text frame whose Legacy timestamp prefix is cut short fails the text track alone, like a
+/// frame its format refuses, and the video plays on.
+#[tokio::test(start_paused = true)]
+async fn a_truncated_text_frame_fails_only_its_track() {
+	let mut live = Live::avc3();
+	// A raw producer writes no prefix, so the Legacy reader takes `0xff` as an 8-byte varint.
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	text.write(text_frame(0, b"\xff")).unwrap();
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// A caption failing after the video ended still lets the last fragment out: captions never cost
+/// the media.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_the_last_fragment() {
+	let mut live = Live::avc3();
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	text.write(text_frame(2500, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+}
+
+/// A caption track that fails once the video has drained and the catalog has ended still writes
+/// the cue it accepted but hadn't settled before the export ends.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_its_held_cue() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	// The cue outlasts the latest text frame, so it is still held when the next frame fails.
+	text.write(text_frame(2500, b"WEBVTT\n\n00:00:02.500 --> 00:00:04.000\nlast\n"))
+		.unwrap();
+	text.write(text_frame(3000, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let end = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
+	assert!(matches!(end, Ok(Ok(None))), "the export ends: {end:?}");
+
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+	let captions = handler_trak(&init, b"text").tkhd.track_id;
+	assert_eq!(
+		track_samples(&fragments, captions),
+		[(2500, 1500, vttc("last"))],
+		"the held cue is written"
+	);
+}
+
+/// A `vtt` rendition in a CMAF container, whose init the fMP4 wire refuses, is left out instead of
+/// failing the catalog update and with it the video.
+#[tokio::test(start_paused = true)]
+async fn a_cmaf_text_rendition_is_ignored() {
+	let mut live = Live::avc3();
+	let _text = live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		config.container = hang::catalog::Container::Cmaf {
+			init: Bytes::from_static(b"not an init"),
+		};
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// The init is out, so a text rendition that joins later has no track; it is ignored rather than
+/// failing the export.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_joining_after_the_init_is_ignored() {
+	let mut live = Live::avc3();
+	live.track.write(video_frame(0, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	chunk_now(&mut exporter).await.init().expect("init");
+
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	text.write(text_frame(500, b"late")).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(samples_per_track(&fragments).len(), 1, "only the video is written");
 }

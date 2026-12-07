@@ -8,10 +8,10 @@ import { type Effect, Signal } from "@moq/signals";
  * takes an exclusive device, and the reopen that follows can itself fail. Transient open failures
  * and ended tracks spend budget; other open failures are terminal immediately.
  *
- * Every outcome reruns the owning effect, including running out of budget. That rerun is what clears
- * `out.source` and stops the stream, via the cleanup the previous run registered, so no caller has to
- * remember to. The same rerun is when {@link spent} holds the last error; the caller assigns it to
- * `out.error`. A backoff rerun leaves it empty, so a retry stays quiet. Screen capture cannot use
+ * Every outcome reruns the owning effect, including running out of budget. That rerun is what leaves
+ * `live` and stops the stream, via the cleanup the previous run registered, so no caller has to
+ * remember to. The same rerun is when {@link spent} holds the last error; the caller reports it as
+ * `ended`. A backoff rerun leaves it empty, so a retry stays `prompting`. Screen capture cannot use
  * this: `getDisplayMedia` needs a user gesture to reopen.
  */
 export class Retry {

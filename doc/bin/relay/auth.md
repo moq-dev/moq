@@ -33,6 +33,11 @@ path arrives verbatim. The grant answers with `publish` and
 `subscribe` prefix lists, each optionally [capped](#bitrate-caps), and optionally a `root` alias, read-only `mounts`,
 `expires`, a `revalidate` cadence, a stats `tier` and `label`, and a `link` (`peer` or
 `upstream`) to mark another relay and an [upstream link](/bin/relay/cluster#upstream-links).
+The `publish` object may also name `exclude_hidden`, prefixes beneath which the session publishes
+no hidden (`.`-led) path, even through a covering `path`, as in
+`{"path": ["**"], "exclude_hidden": ["robot/d/**"]}`. The exclusion holds on the relay the session
+reaches, so whoever does serve such a path publishes it exactly, a route more specific than any
+prefix covering it. A relay before 0.22 refuses it, so send it only to one whose request names a `relay`.
 A `tier` is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, such as `region/sjc`,
 because it becomes a metrics label: a grant naming any other tier is an auth server error, and a refusal naming one reads as unattributed.
 The fields are documented on `moq_auth::Request` and `moq_auth::Grant`
@@ -85,13 +90,13 @@ or `MalformedAuthToken` for those reasons, which stops the client's reconnect
 loop, and an unreachable auth server closes it with application code 502.
 
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
-same `root` and `mounts` resizes the live session in place, narrower or wider,
+same `root`, `mounts`, and publish `exclude_hidden` resizes the live session in place, narrower or wider,
 so a moderation decision lands on the session it targets and can be lifted the
 same way: what falls outside a narrower grant resets with `Unauthorized`, the
 broadcasts the session published outside it abort, and everything else keeps
 flowing. A wider grant brings those paths back within the admitted root and
 SETUP role. A one-shot HTTP `/fetch` ends on a narrower grant instead. A
-changed `root`, `mounts`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
+changed `root`, `mounts`, publish `exclude_hidden`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
 credential's grant, which closes the session unless an
 [in-band](#in-band-renewal) credential still holds it. A changed `tier` or
 `label` keeps the session and moves its later stats. Any other failure retries with backoff and the session lives
@@ -153,8 +158,8 @@ sign a token, hand it to the client. Install the [moq CLI](/setup/install)
 and use its `moq auth` subcommand.
 
 ```bash
-# Asymmetric: the relay only needs public.jwk.
-moq auth generate --algorithm ES256 --out private.jwk --public public.jwk
+# Asymmetric: the relay only needs public.jwk. ES384 rather than ES256 or EdDSA, which rely on 256-bit curves.
+moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
 
 # Let the bearer publish under rooms/123/alice and subscribe to anything in rooms/123.
 # The token expires in an hour unless --ttl, --expires, or --unbounded says otherwise.
@@ -169,13 +174,13 @@ moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set /et
 
 A native client passes it as `--connect-token <token>` (or `MOQ_CONNECT_TOKEN`)
 and dials `https://relay.example.com/rooms/123`. The first token is the
-connection credential, sent in SETUP: moq-lite-07-wip's Token parameter, or
+connection credential, sent in SETUP: moq-lite-07's Token parameter, or
 moq-transport's `AUTHORIZATION TOKEN` option with Token Type 0. While the client
 also offers a version that cannot carry it (moq-lite before 07), it sends the
 same value as `?jwt=`, which `moq auth serve` admits since they match; two
 different values are refused. A URL token can land in server and proxy access
 logs, so to keep it out, offer only versions that carry it in SETUP, such as
-`--connect-version moq-lite-07-wip`; a relay that predates SETUP tokens then
+`--connect-version moq-lite-07`; a relay that predates SETUP tokens then
 cannot receive it. Each further token is presented
 [in band](#in-band-renewal) and widens the session's grant. A URL that already
 carries a `?jwt=`, such as a cluster peer's, keeps it as the connection
@@ -187,7 +192,7 @@ key can itself be **scoped** at generation (`--root`, `--publish`,
 
 ### In-band renewal
 
-On moq-lite-07-wip a client can present another JWT without reconnecting.
+On moq-lite-07 a client can present another JWT without reconnecting.
 Present its replacement before the current grant expires and keep the returned
 token handle alive.
 The auth handle a reconnecting connection owns (native `Connection::auth()`,
@@ -196,7 +201,9 @@ A native client can instead replace its configured tokens through its
 connection's tokens (`Connection::tokens()`, `session.tokens()` in the
 bindings): the next dial presents them, a live session presents them in band and
 withdraws each old one once its replacement is answered, `answered()` reports
-the relay's verdict, and once a session has connected, a refusal that closes
+the relay's verdict, `watch(&token)` (JavaScript `connection.watch(token)`, not
+yet in the bindings) follows one token's own verdict and grant past it, such as a
+later revocation, and once a session has connected, a refusal that closes
 it is retried with backoff like any other failure, within the retry window,
 presenting whatever tokens are current.
 Older versions refuse in-band tokens.
@@ -221,18 +228,36 @@ credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
 cannot verify a presented token; both refuse it as unsupported. On moq-transport,
-each distinct `AUTHORIZATION TOKEN` is verified once while any open request on
-that session names it. Its grant admits only requests naming that token,
-independently of the session's scope. Discovery reveals only paths it grants;
-a `PUBLISH_NAMESPACE` grant must cover the whole namespace: a grant of `room/a`
-does not admit announcing `room`. The last naming request ending releases the lease at the auth server;
-a later request verifies the token again. Expiry or revocation ends every
-request naming it. Expiry says so, so the client knows to renew the token: a
-request not yet answered is refused with `EXPIRED_AUTH_TOKEN`, and an answered
-one resets with it. A subscription resets its open group streams, a `FETCH`
-its data and request streams, and a `PUBLISH_NAMESPACE` cancels its request
-stream both ways. A subscription still reports `PUBLISH_DONE` as `UNAUTHORIZED`.
-A revoked token ends them without it. A joining `FETCH` still follows its subscription. A session verifies at most
+a request's `AUTHORIZATION TOKEN` is a session credential. Each distinct token on a
+`SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, or `SUBSCRIBE_NAMESPACE`, or on a
+`REQUEST_UPDATE` for one, is verified once per session, and its grant joins the
+session's grant like an in-band token's, outliving the request that carried it:
+a later request under it is admitted with or without a token, and a newer token
+renews every request at once, paused ones included. A token only adds to what
+the session allows: a request the session already covers is served at once while
+its token verifies, and a refused token, or one a relay that verifies no tokens
+turns away, refuses only a request nothing else covers. The session keeps the
+newest such token's grant: once a newer one is granted, the one before leaves the
+session and its lease at the auth server ends. The grant leaves the session when it
+expires, is refused at revalidation, or the session ends, and requests nothing else
+covers then end as unauthorized. A route's token on a `PUBLISH_NAMESPACE` or `PUBLISH` still admits
+only the requests naming it, independently of the session's grant: a
+`PUBLISH_NAMESPACE` grant must cover the whole namespace (a grant of `room/a`
+does not admit announcing `room`), the last naming request ending releases the
+lease at the auth server, and a later request verifies the token again. Its
+expiry ends every request naming it and says so, so the client knows to renew
+it: a request not yet answered is refused with `EXPIRED_AUTH_TOKEN`, and a
+`PUBLISH_NAMESPACE` already answered cancels its request stream both ways with
+it. A revoked route token ends them without it. A native client dialing over
+moq-transport carries its connection credential on each `SUBSCRIBE`, `FETCH`,
+`TRACK_STATUS`, and `SUBSCRIBE_NAMESPACE`, so a relay or origin that reads tokens
+only from requests admits it. After a token change (`Connection::tokens()`) the
+next request carries the new one, and a `REQUEST_UPDATE` carries it on every
+live subscription and `SUBSCRIBE_NAMESPACE`, since a previous-release relay
+renews only the request a token arrives on; a `FETCH` keeps the token it went out
+with. A dial whose URL brings its own `?jwt=`, as a cluster peer's does, keeps
+carrying that one, and one whose tokens a per-dial signer (`Dials`) made carries
+none, since its proof is presented once, in `SETUP`. A session verifies at most
 128 tokens at once, counting
 checks still running past the admission timeout. Later tokens wait their turn
 rather than being refused. Each HTTP request is admitted on its own, so an

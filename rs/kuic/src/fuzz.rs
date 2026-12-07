@@ -14,7 +14,9 @@
 //! [`Plaintext`] is the crypto the `connection` target and the benchmarks run on, and
 //! [`SentPackets`] is the sent-packet storage its benchmark drives.
 
+mod bench;
 mod connection;
+mod endpoint;
 mod plaintext;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -27,14 +29,17 @@ use crate::{
 	ConnectionId, Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, Side, StreamId, VarInt,
 	coding::BufMutExt,
 	connection::{Retransmits, Streams, StreamsState},
-	frame::{self, Frame},
+	frame::{self, Frame, FrameType},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
 	transport_parameters::{PreferredAddress, TransportParameters},
 };
 
 #[cfg(feature = "fuzz")]
 pub use crate::connection::BenchSentPackets as SentPackets;
+pub use crate::connection::mux::fuzz::mux_wire;
+pub use bench::{Protection, TokenLog, ack_receive_timestamps, decode_frames, stream_frames};
 pub use connection::connection;
+pub use endpoint::endpoint;
 pub use plaintext::Plaintext;
 
 /// Whether `conn` is still handshaking, for the benches to wait out.
@@ -42,8 +47,22 @@ pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
 }
 
+/// Counts send streams whose frames may still be unacknowledged.
+pub fn send_streams(conn: &mut crate::connection::Connection) -> usize {
+	conn.streams().send_streams()
+}
+
+/// Counts remote streams still occupying receive state in the given direction.
+pub fn remote_open_streams(conn: &mut crate::connection::Connection, dir: Dir) -> u64 {
+	conn.streams().remote_open_streams(dir)
+}
+
 /// Pins every packet to `mtu`, so black hole detection cannot shrink them.
+///
+/// # Panics
+/// When `mtu` is outside the valid UDP payload range for QUIC.
 pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
+	assert!((crate::INITIAL_MTU..=crate::MAX_UDP_PAYLOAD).contains(&mtu));
 	transport.initial_mtu = mtu;
 	transport.min_mtu = mtu;
 }
@@ -60,6 +79,8 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("streams", streams),
 	("frame", frame),
 	("connection", connection),
+	("endpoint", endpoint),
+	("mux_wire", mux_wire),
 ];
 
 /// A cid length byte, a grease byte, and a datagram: the unprotected packet header.
@@ -229,32 +250,94 @@ pub fn streams(data: &[u8]) -> bool {
 	true
 }
 
-/// A decrypted packet payload: every frame `frame::Iter` yields, until one fails.
+/// A decrypted packet payload: every frame `frame::Iter` yields, until one fails, decoded both
+/// with multipath negotiated and without.
 ///
-/// An ACK's ranges walk downward from its largest acknowledged packet without
-/// overlapping, which is what the decoder's block scan promises the iterator.
+/// An ACK's or PATH_ACK's ranges walk downward from its largest acknowledged packet without
+/// overlapping, which is what the decoder's block scan promises the iterator. Without
+/// multipath, the decoder yields the same frames, field for field, up to the first of RFC
+/// 10069's, which fails there as an unknown type.
 pub fn frame(data: &[u8]) -> bool {
-	let Ok(iter) = frame::Iter::new(Bytes::copy_from_slice(data)) else {
+	let payload = Bytes::copy_from_slice(data);
+	let Ok(mut with) = frame::Iter::new(payload.clone(), true) else {
 		return false;
 	};
+	let mut without = Some(frame::Iter::new(payload, false).expect("the same payload"));
+	// What any type the decoder does not know fails with
+	let unknown = frame::Iter::new(Bytes::from_static(&[0x40, 0x3d]), false)
+		.expect("not empty")
+		.next()
+		.expect("one frame")
+		.expect_err("an unknown type")
+		.reason;
 
 	let mut decoded = false;
-	for frame in iter {
+	while let Some((frame, size)) = with.next_with_size() {
+		let ty = match &frame {
+			Ok(frame) => Some(frame.ty()),
+			Err(err) => err.ty,
+		};
+		if let Some(iter) = &mut without {
+			let (other, other_size) = iter.next_with_size().expect("frames end at the same place");
+			if ty.is_some_and(|ty| MULTIPATH_FRAME_TYPES.contains(&ty)) {
+				let err = other.expect_err("an RFC 10069 frame decoded without multipath");
+				assert_eq!(
+					(err.ty, err.reason),
+					(ty, unknown),
+					"refused other than as an unknown type"
+				);
+				assert!(iter.next().is_none(), "decoding went on past a refused frame");
+				without = None;
+			} else {
+				// `Debug` shows every decoded field, or the error's type and reason
+				assert_eq!(
+					(format!("{other:?}"), other_size),
+					(format!("{frame:?}"), size),
+					"multipath changed how an RFC 9000 frame decodes"
+				);
+			}
+		}
+
 		let Ok(frame) = frame else {
 			return false;
 		};
 		decoded = true;
 
-		if let Frame::Ack(ack) = &frame {
-			let mut floor = ack.largest + 1;
-			for range in ack.iter() {
-				assert!(range.end() < &floor, "ACK ranges overlap or ascend");
-				floor = *range.start();
+		let ack = match frame {
+			Frame::Ack(ack) => ack,
+			Frame::PathAck(ack) => ack.into(),
+			_ => continue,
+		};
+		let mut floor = ack.largest + 1;
+		for range in ack.iter() {
+			assert!(range.end() < &floor, "ACK ranges overlap or ascend");
+			floor = *range.start();
+		}
+		if let Some(timestamps) = ack.receive_timestamps() {
+			let mut latest = u64::MAX;
+			for (packet, time) in timestamps {
+				assert!(packet <= ack.largest, "timestamp exceeds the largest ACKed packet");
+				assert!(time <= latest, "timestamps are out of arrival order");
+				latest = time;
 			}
 		}
 	}
 	decoded
 }
+
+/// RFC 10069's frame types, which decode only with multipath
+const MULTIPATH_FRAME_TYPES: [FrameType; 10] = [
+	FrameType::PATH_ACK,
+	FrameType::PATH_ACK_ECN,
+	FrameType::PATH_ABANDON,
+	FrameType::PATH_STATUS_BACKUP,
+	FrameType::PATH_STATUS_AVAILABLE,
+	FrameType::PATH_NEW_CONNECTION_ID,
+	FrameType::PATH_RETIRE_CONNECTION_ID,
+	FrameType::MAX_PATH_ID,
+	FrameType::PATHS_BLOCKED,
+	FrameType::PATH_CIDS_BLOCKED,
+];
 
 /// Truncate a fuzzer integer into the varint range.
 fn varint(x: u64) -> VarInt {
@@ -279,7 +362,9 @@ pub fn seeds() -> Vec<Seed> {
 
 	// Real datagrams from a handshake and a short exchange, so the packet target starts
 	// from every header form the endpoints actually send.
-	for datagram in connection::datagrams() {
+	let datagrams = connection::datagrams();
+	seeds.extend(endpoint::seeds(&datagrams));
+	for datagram in datagrams {
 		let mut data = vec![connection::CID_LEN as u8, 0];
 		data.extend_from_slice(&datagram);
 		seeds.push(Seed { target: "packet", data });
@@ -304,6 +389,23 @@ pub fn seeds() -> Vec<Seed> {
 			});
 		}
 	}
+	for ecn in [
+		None,
+		Some(frame::EcnCounts {
+			ect0: 3,
+			ect1: 2,
+			ce: 1,
+		}),
+	] {
+		let mut ranges = crate::range_set::ArrayRangeSet::new();
+		ranges.insert(0..6);
+		let mut data = Vec::new();
+		frame::Ack::encode(0, &ranges, ecn.as_ref(), true, &mut data);
+		frame::ReceiveTimestamps::encode(5, [(3, 500), (2, 499), (5, 490)].into_iter(), 64, &mut data);
+		seeds.push(Seed { target: "frame", data });
+	}
+
+	seeds.extend(crate::connection::mux::fuzz::seeds());
 
 	// The op-sequence targets read `arbitrary` structures, which have no byte layout
 	// worth writing by hand, so they start from noise of a few sizes.
@@ -311,6 +413,10 @@ pub fn seeds() -> Vec<Seed> {
 		for (seed, len) in [64, 256, 1024].into_iter().enumerate() {
 			let mut data = vec![0; len];
 			StdRng::seed_from_u64(seed as u64).fill_bytes(&mut data);
+			if target == "connection" {
+				let extended = [connection::EXTENSIONS, &data].concat();
+				seeds.push(Seed { target, data: extended });
+			}
 			seeds.push(Seed { target, data });
 		}
 	}
@@ -335,7 +441,10 @@ fn transport_parameters(side: Side) -> TransportParameters {
 		disable_active_migration: true,
 		grease_quic_bit: true,
 		min_ack_delay: Some(2_000u32.into()),
+		max_receive_timestamps_per_ack: 32u32.into(),
+		receive_timestamps_exponent: 3u32.into(),
 		reset_stream_at: true,
+		initial_max_path_id: Some(crate::path::Id(4)),
 		..TransportParameters::default()
 	};
 	if side.is_client() {
@@ -353,9 +462,12 @@ fn transport_parameters(side: Side) -> TransportParameters {
 }
 
 /// Every frame type the decoder dispatches: RFC 9000's, RESET_STREAM_AT, IMMEDIATE_ACK,
-/// DATAGRAM, and ACK_FREQUENCY.
+/// DATAGRAM, ACK_FREQUENCY, ACK_RECEIVE_TIMESTAMPS, and RFC 10069's.
 fn frame_types() -> impl Iterator<Item = u64> {
-	(0x00..=0x1f).chain([0x24, 0x30, 0x31, 0xaf])
+	(0x00..=0x1f)
+		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
+		.chain(0x3e75..=0x3e7c)
+		.chain([0x03178307, 0x03178308])
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,
@@ -411,6 +523,17 @@ mod tests {
 			.filter(|&ty| !FRAME_FILLS.iter().any(|&fill| frame(&frame_seed(ty, fill))))
 			.collect();
 		assert!(missing.is_empty(), "no frame seed decodes for {missing:02x?}");
+	}
+
+	/// Multipath changes how no one- or two-byte frame type decodes but RFC 10069's, which fail
+	/// without it as unknown types; `frame` asserts both.
+	#[test]
+	fn multipath_changes_only_its_frames() {
+		for ty in 0..=0x3fff {
+			for fill in FRAME_FILLS {
+				frame(&frame_seed(ty, fill));
+			}
+		}
 	}
 
 	/// Replay the crash inputs committed under `fuzz/regressions/`, so a bug the fuzzer
