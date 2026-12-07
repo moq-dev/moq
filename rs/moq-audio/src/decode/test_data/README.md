@@ -73,8 +73,8 @@ those bounds require that padding to be exact silence and compare only what foll
 HE-AAC figure was checked against the source on an afconvert encode: FFmpeg's output
 sits 962 frames behind the 2112-frame core priming afconvert's edit list declares, and
 AudioToolbox's on it.
-AudioToolbox also flushes that latency at the end, which FFmpeg drops, so those bounds
-expect as many extra frames. AC-3 and E-AC-3 are the exception: AudioToolbox trims 256
+At a flush the converter still holds that much again, past the last packet, where FFmpeg
+stops too, so the backend drops it and every packet readies exactly one output. AC-3 and E-AC-3 are the exception: AudioToolbox trims 256
 frames of the overlap and holds back the last 32 frames, never returning them, so their
 output trails the reference by 32 frames.
 

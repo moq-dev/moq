@@ -9,7 +9,9 @@
 //! refuse `kAudioConverterPrimeMethod` outright), so the first output comes back
 //! short of its packet. The backend puts that much silence back in front, where a
 //! raw decoder such as FFmpeg's or symphonia emits its warmup, so every output
-//! spans its own packet and every sample sits where the packet timestamps put it.
+//! spans its own packet and every sample sits where the packet timestamps put it. The
+//! latency the converter still holds at a flush lies past the last packet, where a raw
+//! decoder stops, so the backend drops it.
 //! That latency is the decoder's, not priming the encoder declared, so the backend
 //! reports no startup delay and the front end has nothing to track. AAC-LC and FLAC
 //! trim nothing, and AAC-LC comes out sample-aligned with symphonia's output on the
@@ -112,8 +114,6 @@ enum Feed {
 	Packet,
 	/// No packet is waiting; the converter returns what it has.
 	Starved,
-	/// The input has ended; the converter drains what it still holds.
-	End,
 }
 
 /// The input callback's state, boxed so the pointer handed to the converter stays put.
@@ -291,7 +291,7 @@ impl AudioToolbox {
 			match status {
 				// A full chunk, with more to come for the same input.
 				0 if frames > 0 => continue,
-				// Drained after the end of input.
+				// Nothing more for this input.
 				0 => break,
 				// The converter consumed the packet and wants another.
 				STARVED => break,
@@ -371,13 +371,10 @@ impl Backend for AudioToolbox {
 		Ok(self.ready.pop_front())
 	}
 
+	/// Every packet's output is ready already. What the converter still holds is the
+	/// latency the start padded, past the last packet's span: a raw decoder never returns
+	/// it, and one output per packet leaves it no place, so the restart drops it.
 	fn flush(&mut self) -> Result<(), Error> {
-		self.input.feed = Feed::End;
-		// A refused drain loses only what the converter held, and it restarts either way.
-		if let Err(Rejected(reason)) = self.pull()? {
-			tracing::warn!(%reason, "dropping what audiotoolbox held at a flush");
-		}
-		// A converter that has seen the end of input takes no more until it restarts.
 		self.restart()
 	}
 
@@ -472,13 +469,13 @@ unsafe extern "C-unwind" fn feed(
 			}
 			0
 		}
-		Feed::Starved | Feed::End => {
+		Feed::Starved => {
 			buffer.mDataByteSize = 0;
 			buffer.mData = std::ptr::null_mut();
 			// SAFETY: `packets` is valid for the call.
 			unsafe { *packets = 0 };
-			// Zero packets with `noErr` is how the converter learns the input ended.
-			if input.feed == Feed::End { 0 } else { STARVED }
+			// Zero packets with `noErr` would tell the converter the input ended, and drain it.
+			STARVED
 		}
 	}
 }

@@ -20,9 +20,6 @@ struct Bound {
 	errors: Errors,
 	/// Frames this backend's output trails the reference by.
 	lag: usize,
-	/// Frames this backend returns past the reference's end: decoder latency it flushes,
-	/// which FFmpeg never does.
-	tail: usize,
 	/// Leading frames of silence this backend pads where FFmpeg emits decoder warmup.
 	silence: usize,
 }
@@ -33,20 +30,13 @@ impl Bound {
 		Self {
 			errors,
 			lag: 0,
-			tail: 0,
 			silence: 0,
 		}
 	}
 
-	/// Pads `silence` frames, trails the reference by `lag` frames, and returns `tail`
-	/// frames past its end.
-	const fn shifted(errors: Errors, silence: usize, lag: usize, tail: usize) -> Self {
-		Self {
-			errors,
-			lag,
-			tail,
-			silence,
-		}
+	/// Pads `silence` frames and trails the reference by `lag` frames.
+	const fn shifted(errors: Errors, silence: usize, lag: usize) -> Self {
+		Self { errors, lag, silence }
 	}
 }
 
@@ -124,13 +114,12 @@ const SURROUND: &[(&str, Expect)] = &[
 	("audiotoolbox", Expect::Matches(Bound::exact(AUDIOTOOLBOX_AAC))),
 ];
 /// HE-AAC signaled in its config, which only a platform decoder opens. AudioToolbox
-/// pads the 962 frames of SBR delay FFmpeg emits as warmup, and flushes as many past
-/// the reference's end.
+/// pads the 962 frames of SBR delay FFmpeg emits as warmup.
 const HE: &[(&str, Expect)] = &[
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_HE))),
 	(
 		"audiotoolbox",
-		Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0, 962)),
+		Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0)),
 	),
 ];
 /// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so every
@@ -140,7 +129,7 @@ const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core), ("audiotool
 /// probed, since Windows 11's offers passthrough alone.
 const DOLBY: &[(&str, Expect)] = &[(
 	"audiotoolbox",
-	Expect::Matches(Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32, 0)),
+	Expect::Matches(Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32)),
 )];
 
 #[derive(Clone, Copy)]
@@ -303,7 +292,7 @@ const VECTORS: &[Vector] = &[
 		channels: 2,
 		backends: &[(
 			"audiotoolbox",
-			Expect::Matches(Bound::shifted(AUDIOTOOLBOX_MP3, 529, 0, 529)),
+			Expect::Matches(Bound::shifted(AUDIOTOOLBOX_MP3, 529, 0)),
 		)],
 		description: None,
 	},
@@ -360,16 +349,14 @@ fn samples(bytes: &[u8]) -> Vec<f32> {
 fn compare(vector: &Vector, name: &str, bound: Bound, got: &[f32]) {
 	let channels = vector.channels as usize;
 	let reference = samples(vector.reference);
-	let expected = reference.len() + bound.tail * channels;
-	assert_eq!(got.len(), expected, "{} {name}: sample count", vector.name);
+	assert_eq!(got.len(), reference.len(), "{} {name}: sample count", vector.name);
 	let (silence, got) = got.split_at(bound.silence * channels);
 	assert!(
 		silence.iter().all(|&sample| sample == 0.0),
 		"{} {name}: padded warmup is not silent",
 		vector.name
 	);
-	// Compare where both hold decoded frames: past the reference's end lies only what this
-	// backend flushed and FFmpeg dropped.
+	// A lagging backend never returns the reference's last `lag` frames.
 	let reference = &reference[(bound.silence - bound.lag) * channels..];
 	let reference = &reference[..got.len().min(reference.len())];
 	let got = &got[..reference.len()];
@@ -679,14 +666,11 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 			continue;
 		};
 
-		let Expect::Matches(mut bound) = expect else {
+		let Expect::Matches(bound) = expect else {
 			continue;
 		};
 		let mut decoder = decode::Consumer::new(&broadcast, &config, name, options).await.unwrap();
 		assert_eq!(decoder.name(), backend, "{}", vector.name);
-		// The consumer ends output where the track's last packet does, clipping a flushed
-		// tail that runs past it.
-		bound.tail = 0;
 		let mut pcm = Vec::new();
 		let mut first = None;
 		while let Some(read) = decoder.read().await.unwrap() {
