@@ -1,6 +1,6 @@
 //! Replays `tests/corpus.json`, which `js/auth/src/corpus.test.ts` replays too, so the
-//! two parsers cannot disagree on a token, key, key set, grant, signable root, or scope
-//! field without both failing.
+//! two parsers cannot disagree on a token, key, key set, grant, signable root, or wire
+//! field name without both failing.
 
 use crate::{Claims, Grant, Key, KeySet};
 use kio::clock::Wall;
@@ -27,6 +27,12 @@ struct Corpus {
 #[serde(deny_unknown_fields)]
 struct Fields {
 	scope: Vec<String>,
+	claims: Vec<String>,
+	grant: Vec<String>,
+	/// A grant's publish role in its object form.
+	publish: Vec<String>,
+	/// A token's or grant's capped role, `{path, rate}`.
+	access: Vec<String>,
 }
 
 /// A root, and whether a token or key scope may be minted for it: exactly when
@@ -212,6 +218,11 @@ fn fields<T: for<'de> Deserialize<'de>>() -> Vec<&'static str> {
 }
 
 #[test]
-fn scope_fields() {
-	assert_eq!(fields::<crate::wire::Scope>(), corpus().fields.scope);
+fn wire_fields() {
+	let expected = corpus().fields;
+	assert_eq!(fields::<crate::wire::Scope>(), expected.scope, "scope");
+	assert_eq!(fields::<crate::wire::Claims>(), expected.claims, "claims");
+	assert_eq!(fields::<crate::wire::Grant>(), expected.grant, "grant");
+	assert_eq!(fields::<crate::wire::alias::ReadPublish>(), expected.publish, "publish");
+	assert_eq!(fields::<crate::access::Capped<Vec<String>>>(), expected.access, "access");
 }
