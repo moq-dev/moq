@@ -673,6 +673,14 @@ impl<S: Stream> Export<S> {
 			return Poll::Pending;
 		}
 
+		// A zero cap emits each block as its own cluster, so a cluster left open is one a switch to
+		// it found: it goes out first, before any block is taken.
+		if self.fragment_duration == Some(Duration::ZERO)
+			&& let Some(open) = self.cluster.take()
+		{
+			return Poll::Ready(Ok(Some(open.finish())));
+		}
+
 		// A frame released into the open cluster returns nothing, yet may be what kept its track
 		// from reading on: read again, since a track whose end already arrived wakes nothing.
 		let mut released = false;
@@ -1299,9 +1307,6 @@ impl<S: Stream> Export<S> {
 		let zero = self.fragment_duration == Some(Duration::ZERO);
 		let roll_over = match &self.cluster {
 			None => true,
-			// A zero cap closes a cluster a reconfiguration left open with the cue in it, so a
-			// frame parked behind the cue keeps its place.
-			Some(_) if zero => false,
 			Some(cluster) => {
 				start >= cluster.start_ticks
 					&& (!cluster.fits(start)
@@ -1351,14 +1356,9 @@ impl<S: Stream> Export<S> {
 		let frame_ticks = ticks(&frame)?;
 
 		// A zero cap means one cluster per frame. Emit immediately instead of
-		// holding the frame until its successor rolls the cluster.
+		// holding the frame until its successor rolls the cluster; `poll_next` already flushed
+		// any cluster a switch to it left open.
 		if self.fragment_duration == Some(Duration::ZERO) {
-			// A reconfiguration can leave a cluster open. Roll it out first and
-			// retry this frame on the next poll.
-			if let Some(open) = self.cluster.take() {
-				self.held = Some(Block::Frame(key.clone(), frame));
-				return Ok(Some(open.finish()));
-			}
 			self.cluster_start = Some(frame_ticks);
 			let mut cluster = ClusterBuilder::new(frame_ticks);
 			cluster.append(track_number, frame_ticks, keyframe, &frame.payload, is_video)?;
