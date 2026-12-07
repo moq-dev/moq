@@ -1,9 +1,9 @@
-publishing smoke-js-web-4331-8343.hang (fake camera, vite) to https://relay.moqt.research.skyway.io:443
+publishing smoke-js-web-4331-14292.hang (fake camera, vite) to https://relay.moqt.research.skyway.io:443
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] negotiated protocol: moqt-18
 [page] https://relay.moqt.research.skyway.io:443 connected via WebTransport
 [page] https://relay.moqt.research.skyway.io:443 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0x7:8B, 0x1fff:0B]
-[page] announce refused: broadcast=smoke-js-web-4331-8343.hang error=unauthorized (code=1) namespace does not belong to the token's appId
-[page] announce refused: broadcast=smoke-js-web-4331-8343.hang error=unauthorized (code=1) namespace does not belong to the token's appId
-[page] announce refused: broadcast=smoke-js-web-4331-8343.hang error=unauthorized (code=1) namespace does not belong to the token's appId
+[page] announce refused: broadcast=smoke-js-web-4331-14292.hang error=unauthorized (code=1) namespace does not belong to the token's appId
+[page] announce refused: broadcast=smoke-js-web-4331-14292.hang error=unauthorized (code=1) namespace does not belong to the token's appId
+[page] announce refused: broadcast=smoke-js-web-4331-14292.hang error=unauthorized (code=1) namespace does not belong to the token's appId

@@ -1,9 +1,11 @@
-publishing smoke-js-web-4331-2013.hang (fake camera, vite) to https://moqt.nokiaresearch.com:4443/moq
+publishing smoke-js-web-4331-2290.hang (fake camera, vite) to https://moqt.nokiaresearch.com:4443/moq
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+[page] https://moqt.nokiaresearch.com:4443 WebTransport not open after 500ms; dialing a second
+[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_CONNECTION_REFUSED.
 [page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_CONNECTION_REFUSED.
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:38331/assets/index-Dwxun2QX.js:1:530895
-    at async y6 (http://localhost:38331/assets/index-Dwxun2QX.js:1:530754)
-    at async v6 (http://localhost:38331/assets/index-Dwxun2QX.js:1:529343)
-    at async h6 (http://localhost:38331/assets/index-Dwxun2QX.js:1:527928)
-    at async http://localhost:38331/assets/index-Dwxun2QX.js:1:628341
+    at http://localhost:34403/assets/index-Dwxun2QX.js:1:530895
+    at async y6 (http://localhost:34403/assets/index-Dwxun2QX.js:1:530754)
+    at async v6 (http://localhost:34403/assets/index-Dwxun2QX.js:1:529343)
+    at async h6 (http://localhost:34403/assets/index-Dwxun2QX.js:1:527928)
+    at async http://localhost:34403/assets/index-Dwxun2QX.js:1:628341

@@ -1,30 +1,24 @@
-publishing smoke-js-web-4331-6696.hang (fake camera, vite) to https://us-west-2.relay.quicr.org:33437/relay
+publishing smoke-js-web-4331-12862.hang (fake camera, vite) to https://us-west-2.relay.quicr.org:33437/relay
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] negotiated protocol: moqt-18
 [page] https://us-west-2.relay.quicr.org:33437 connected via WebTransport
 [page] https://us-west-2.relay.quicr.org:33437 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0xf1:22B]
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
-[page] publish ok: broadcast=smoke-js-web-4331-6696.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4331-6696.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4331-6696.hang track=audio
+[page] publish ok: broadcast=smoke-js-web-4331-12862.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4331-12862.hang track=audio
+[page] publish ok: broadcast=smoke-js-web-4331-12862.hang track=video
 [page] error processing bidi stream NetworkError: The stream was aborted by the remote server
-    at e.write (http://localhost:36545/assets/index-Dwxun2QX.js:1:47531)
-    at N_ (http://localhost:36545/assets/index-Dwxun2QX.js:1:334544)
-    at async #h (http://localhost:36545/assets/connection-CHjRAAM4.js:1:38422)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:36585)
-    at async e.serve (http://localhost:36545/assets/connection-CHjRAAM4.js:1:31653)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:109182)
+    at e.write (http://localhost:33651/assets/index-Dwxun2QX.js:1:47531)
+    at N_ (http://localhost:33651/assets/index-Dwxun2QX.js:1:334544)
+    at async #h (http://localhost:33651/assets/connection-CHjRAAM4.js:1:38422)
+    at async #m (http://localhost:33651/assets/connection-CHjRAAM4.js:1:36585)
+    at async e.serve (http://localhost:33651/assets/connection-CHjRAAM4.js:1:31653)
+    at async #m (http://localhost:33651/assets/connection-CHjRAAM4.js:1:109182)
 [page] error processing bidi stream NetworkError: The stream was aborted by the remote server
-    at e.write (http://localhost:36545/assets/index-Dwxun2QX.js:1:47531)
-    at N_ (http://localhost:36545/assets/index-Dwxun2QX.js:1:334544)
-    at async #h (http://localhost:36545/assets/connection-CHjRAAM4.js:1:38422)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:36585)
-    at async e.serve (http://localhost:36545/assets/connection-CHjRAAM4.js:1:31653)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:109182)
 [page] error processing bidi stream NetworkError: The stream was aborted by the remote server
-    at e.write (http://localhost:36545/assets/index-Dwxun2QX.js:1:47531)
-    at N_ (http://localhost:36545/assets/index-Dwxun2QX.js:1:334544)
-    at async #h (http://localhost:36545/assets/connection-CHjRAAM4.js:1:38422)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:36585)
-    at async e.serve (http://localhost:36545/assets/connection-CHjRAAM4.js:1:31653)
-    at async #m (http://localhost:36545/assets/connection-CHjRAAM4.js:1:109182)
+    at e.write (http://localhost:33651/assets/index-Dwxun2QX.js:1:47531)
+    at N_ (http://localhost:33651/assets/index-Dwxun2QX.js:1:334544)
+    at async #h (http://localhost:33651/assets/connection-CHjRAAM4.js:1:38422)
+    at async #m (http://localhost:33651/assets/connection-CHjRAAM4.js:1:36585)
+    at async e.serve (http://localhost:33651/assets/connection-CHjRAAM4.js:1:31653)
+    at async #m (http://localhost:33651/assets/connection-CHjRAAM4.js:1:109182)

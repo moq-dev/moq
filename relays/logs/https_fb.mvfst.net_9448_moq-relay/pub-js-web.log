@@ -1,12 +1,12 @@
-publishing smoke-js-web-4331-18348.hang (fake camera, vite) to https://fb.mvfst.net:9448/moq-relay
+publishing smoke-js-web-4331-27426.hang (fake camera, vite) to https://fb.mvfst.net:9448/moq-relay
 [page] negotiated protocol: moqt-18
 [page] https://fb.mvfst.net:9448 connected via WebTransport
 [page] https://fb.mvfst.net:9448 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0x7:21B]
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
-[page] publish ok: broadcast=smoke-js-web-4331-18348.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4331-18348.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4331-18348.hang track=audio
-[page] publish done: broadcast=smoke-js-web-4331-18348.hang track=catalog.json
-[page] publish done: broadcast=smoke-js-web-4331-18348.hang track=audio
-[page] publish done: broadcast=smoke-js-web-4331-18348.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4331-27426.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4331-27426.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4331-27426.hang track=audio
+[page] publish done: broadcast=smoke-js-web-4331-27426.hang track=catalog.json
+[page] publish done: broadcast=smoke-js-web-4331-27426.hang track=audio
+[page] publish done: broadcast=smoke-js-web-4331-27426.hang track=video

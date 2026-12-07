@@ -5,16 +5,15 @@
 [page] https://us-west-2.relay.quicr.org:33437 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[0xf1:22B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-rust-4331-18838.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4331-18838.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-rust-4331-18838.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4331-18838.hang track=catalog.json
-[page] joining fetch: id=4 group=0
-[page] received catalog hang smoke-rust-4331-18838.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=6 broadcast=smoke-rust-4331-18838.hang track=0.avc3
-[page] join head: group=0 objects=1
-[page] subscribe written: id=6 broadcast=smoke-rust-4331-18838.hang track=0.avc3
-[page] subscribe ok: id=6 broadcast=smoke-rust-4331-18838.hang track=0.avc3
-[page] joining fetch: id=8 group=0
-[page] join head: group=0 objects=11
-decoded 17 frames from smoke-rust-4331-18838.hang (vite)
+[page] announced: broadcast=smoke-rust-4331-5029.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4331-5029.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-rust-4331-5029.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4331-5029.hang track=catalog.json
+[page] joining fetch: id=4 group=10313
+[page] received catalog hang smoke-rust-4331-5029.hang {video: Object, sync: Object}
+[page] subscribe start: id=6 broadcast=smoke-rust-4331-5029.hang track=0.avc3
+[page] join head: group=10313 objects=1
+[page] subscribe written: id=6 broadcast=smoke-rust-4331-5029.hang track=0.avc3
+[page] subscribe ok: id=6 broadcast=smoke-rust-4331-5029.hang track=0.avc3
+[page] joining fetch: id=8 group=61268
+decoded 1 frames from smoke-rust-4331-5029.hang (vite)
