@@ -2606,6 +2606,11 @@ where
 						}
 						replacement.last_emit = existing.last_emit;
 						replacement.position = existing.position;
+						if existing.interval != entry.interval {
+							self.program
+								.schedule
+								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+						}
 						*existing = replacement;
 					}
 					Some(existing) => {
