@@ -295,9 +295,13 @@ def functions(annotate):
 
 def build(tree, side, env):
     """Build the counted bench targets natively, in a target directory of this side's own."""
-    target = target_root(tree) / f"kuic-perf-{side}"
-    # Each tree's own path, like Cargo's home, leaves its binaries' data, not their code.
-    side_env = dict(env, RUSTFLAGS=f"{env['RUSTFLAGS']} --remap-path-prefix={tree}=/moq")
+    # Under the head's target directory, so the base's build outlives the scratch worktree it built from.
+    target = target_root(Path.cwd()) / f"kuic-perf-{side}"
+    # Each tree's own path, like Cargo's home, leaves its binaries' data, not their code. The release
+    # profile strips symbols, which attribution reads; stripping happens after linking, so the code is the same.
+    side_env = dict(
+        env, RUSTFLAGS=f"{env['RUSTFLAGS']} --remap-path-prefix={tree}=/moq", CARGO_PROFILE_BENCH_STRIP="none"
+    )
     command = [
         "cargo",
         "bench",
@@ -683,6 +687,8 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
         for case, delta, low, high, miss in relays:
             lines.append(f"| {case} | {delta:+.2f}% | {low:+.2f}% to {high:+.2f}% | {'**miss**' if miss else 'ok'} |")
     for title, rows_ in attribution:
+        if not rows_:
+            continue
         lines += ["", f"#### {title}", "", "| change | function |", "|---:|---|"]
         lines += [f"| {d:+} | `{n}` |" for d, n in rows_]
     return "\n".join(lines) + "\n"
