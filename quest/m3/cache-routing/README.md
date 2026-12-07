@@ -39,7 +39,7 @@ a node that says it carries a broadcast). What stands and what goes:
   rejected: settled pulls). Its wire targets the first wip version after the
   lite-07 cut (decided 2026-11-20, superseding 2026-11-19). Retargeted
   2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md))
-  to `kixel-01-wip` (opt-in multicast-demand adverts ordered on Kixel's Route
+  to `kixel-00-wip` (opt-in multicast-demand adverts ordered on Kixel's Route
   Stream + rank/offer on the MoQ service's `SUBSCRIBE`/answer) since
   `moq-lite-08-wip` strips relay routing. The port is
   measured and not yet built, pending the maintainer (the coordinating

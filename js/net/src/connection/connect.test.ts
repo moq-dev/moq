@@ -1,4 +1,4 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, type Manual } from "@moq/clock/test";
 import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmux";
@@ -13,7 +13,11 @@ import { type ConnectProps, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
-function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
+type Options = Omit<ConnectProps, "url">;
+// The options of a dial, which takes no supplied transport.
+type DialOptions = Omit<Options, "transport">;
+
+function connect(url: URL, props: Options = {}) {
 	return connectSession({ url, ...props });
 }
 
@@ -65,7 +69,7 @@ function stubWebTransport(transport: WebTransport) {
 
 // Connect through a stubbed `new WebTransport(...)`, returning the offered protocols and
 // the negotiated version.
-async function offered(alpn: string, props: Omit<ConnectProps, "url"> = {}) {
+async function offered(alpn: string, props: DialOptions = {}) {
 	const pair = createMockTransportPair(alpn);
 	let protocols: string[] | undefined;
 
@@ -503,15 +507,29 @@ test("versions reject empty, duplicate, unsupported and ALPN spellings", async (
 
 test("the removed per-transport protocols fail loudly", async () => {
 	for (const props of [{ webtransport: { protocols: [ALPN_06] } }, { websocket: { protocols: [ALPN_06] } }]) {
-		await expect(connect(url, props as Omit<ConnectProps, "url">)).rejects.toThrow("protocols was removed");
+		await expect(connect(url, props as Options)).rejects.toThrow("protocols was removed");
 	}
 });
 
-test("urlAuth cannot reach a supplied transport, which never dials the URL", async () => {
-	const pair = createMockTransportPair(ALPN_05);
-	await expect(connect(url, { transport: pair.client, urlAuth: true, tokens: ["a"] })).rejects.toThrow(
-		"urlAuth cannot reach a supplied transport",
-	);
+test("a supplied transport warns that it ignores the dial's transport options", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => warn.mockRestore());
+	const pair = createMockTransportPair(ALPN_06);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client, websocket: { enabled: false } }),
+	]);
+	expect(warn).toHaveBeenCalledWith("webtransport and websocket options are ignored with a supplied transport");
+	client.abort();
+	server.abort();
+});
+
+test("a supplied transport refuses a spread credential or version list at runtime", async () => {
+	const transport = {} as WebTransport;
+	for (const extra of [{ urlAuth: true }, { versions: ["moq-lite-06"] }]) {
+		const spread: { transport: WebTransport } = { transport, ...extra };
+		await expect(connect(url, spread)).rejects.toThrow(TypeError);
+	}
 });
 
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
@@ -639,11 +657,13 @@ test("a default server answers lite-08-wip in the moql SETUP only when listed", 
 });
 
 test("a peer without an ALPN is refused when no named version negotiates in SETUP", async () => {
+	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	await expect(connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } })).rejects.toThrow(
-		"server negotiated no protocol",
-	);
+	const connecting = connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } });
+	// The refusal waits out the grace a peer's close code gets.
+	await clock.drive(connecting.catch(() => {}));
+	await expect(connecting).rejects.toThrow("no version negotiates in SETUP");
 });
 
 // moq-transport negotiates only through its own ALPN, so the `moql` SETUP refuses every supported draft.
@@ -676,7 +696,7 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 });
 
 // The WebSocket subprotocols one connect() attempt asks a server for.
-async function websocketOffer(props: Omit<ConnectProps, "url">): Promise<string[]> {
+async function websocketOffer(props: DialOptions): Promise<string[]> {
 	// No WebTransport, so the WebSocket attempt goes at once.
 	stubTransport(undefined);
 	let offer: string[] = [];
@@ -731,7 +751,7 @@ interface ReceiveWindows {
 
 // How many streams the WebSocket fallback lets a server open in each direction: a qmux
 // server accepts the dial and opens streams until the client's limit refuses one.
-async function websocketStreamLimits(props: Omit<ConnectProps, "url">) {
+async function websocketStreamLimits(props: DialOptions) {
 	// No WebTransport, so the WebSocket attempt goes at once.
 	stubTransport(undefined);
 	const accepted = Promise.withResolvers<Qmux>();
@@ -1396,7 +1416,7 @@ async function raceOnce(
 	target: URL,
 	webtransport: Dial,
 	websocket: WebSocketDial,
-	props: Omit<ConnectProps, "url"> = {},
+	props: Options = {},
 ): Promise<number[]> {
 	// `webSocketPlan` removes WebTransport; `webTransportPlan` puts a stub back over it.
 	const sockets = webSocketPlan(clock, () => websocket);

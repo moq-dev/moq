@@ -104,4 +104,4 @@ setup after the capabilities land.
 - [Routing guide](/quest/m3/routing-guide.md) - concept page and federation setup
 - [Route wakes](/quest/m3/route-wakes.md) - local work follows affected fronts rather than the whole covered table
 - [Cache-aware routing](/quest/m3/cache-routing/README.md) - per-broadcast warm routes ranked against these node routes
-- [kixel-net](/quest/m3/kixel-net/README.md) - extracts this route layer into `rs/kixel-net` and `kixel-01-wip` for `0.23`
+- [kixel-net](/quest/m3/kixel-net/README.md) - extracts this route layer into `rs/kixel-net` and `kixel-00-wip` for `0.23`

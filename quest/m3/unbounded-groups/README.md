@@ -67,8 +67,10 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   group caps went. The 32 MB counts a group copy's live tail (its
   `kio::log` run), and nothing is kept below it: no head, no refilled runs.
   (Superseded 2026-12-06 by [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md),
-  which adds an evictable ~1 MiB warm-start `Head` on uncompressed `offset == 0`
-  groups and allows replacing `kio::log` if a unified store benchmarks as fast.)
+  which adds an evictable ~1 MiB warm-start `Head` on reflyable uncompressed
+  `offset == 0` `latest_group` copies, ordered Tier 1b refresh-eligible before
+  Tier 1a non-refreshing with superseded still-open groups moving to Tier 4, and
+  allows replacing `kio::log` if a unified store benchmarks as fast.)
 - With [fastest-reader pacing](https://github.com/moq-dev/moq/pull/7664),
   the 32 MB is one budget split between "ahead" (bytes the fastest reader has
   not read, bounded by pacing) and "behind" (bytes it has read, kept for
@@ -164,8 +166,8 @@ Decided 2026-10-16 (maintainer interview):
   victims go front to back.
 - Whole cold groups are still evicted first. A group loses part of itself
   only when it is the protected live edge or is being read. (Superseded
-  2026-12-06 by Tier 3 -> Tier 4 -> Tier 2 -> Tier 1 eviction on reflyable
-  copies in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).)
+  2026-12-06 by Tier 3 -> Tier 4 -> Tier 2 -> Tier 1b -> Tier 1a eviction on
+  reflyable copies in [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md).)
 - Over moq-transport, a flight starts only at an object boundary; a reader
   inside a shed object refreshes or gets `Evicted`.
 - `GroupTooLarge` and `FrameTooLarge` stay, raised only when an allocation
