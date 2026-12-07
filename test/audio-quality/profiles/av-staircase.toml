@@ -1,0 +1,37 @@
+# A downlink whose capacity walks down a staircase and back up under audio and a video ladder, each
+# stair behind a one second queue: 4 Mbit/s, then 1 Mbit/s at 20 s, 450 kbit/s at 32 s, 1 Mbit/s at
+# 44 s, and 4 Mbit/s again at 56 s. Times are from shaper startup.
+#
+# Each stair down leaves room for audio and the next rung down but not the rung above it, so a player
+# that steps down promptly and once per stair plays through, and the last stair up has room for the
+# top rung again.
+name = "av-staircase"
+seed = 10
+shared = true
+
+[up]
+delay = "10ms"
+
+[down]
+delay = "10ms"
+
+[down.rate]
+bits_per_second = 4000000
+burst = 1500
+queue = "1s"
+
+[[down.steps]]
+at = "20s"
+bits_per_second = 1000000
+
+[[down.steps]]
+at = "32s"
+bits_per_second = 450000
+
+[[down.steps]]
+at = "44s"
+bits_per_second = 1000000
+
+[[down.steps]]
+at = "56s"
+bits_per_second = 4000000

@@ -1,0 +1,138 @@
+import { expect, test } from "bun:test";
+import type { Frame, RateStep, Rung } from "./schema.ts";
+import { freezes, recovered, rungOf, video } from "./video.ts";
+
+const ladder: Rung[] = [
+	{ name: "hi", bitrate: 1_200_000, height: 480, framerate: 30 },
+	{ name: "mid", bitrate: 500_000, height: 360, framerate: 30 },
+	{ name: "lo", bitrate: 200_000, height: 240, framerate: 30 },
+];
+const AUDIO = 160_000;
+const INTERVAL = 1000 / 30;
+
+/** Pictures every frame interval from `from` to `to`, at `height`, with audio `skew` ahead of each. */
+function run(from: number, to: number, height: number, skew = 0): Frame[] {
+	const frames: Frame[] = [];
+	for (let at = from; at < to; at += INTERVAL)
+		frames.push({ at, timestamp: at - 100, height, audio: at - 100 + skew });
+	return frames;
+}
+
+test("a coded height padded past the advertised one still names its rung", () => {
+	expect(rungOf(ladder, 368)?.name).toBe("mid");
+	expect(rungOf(ladder, 480)?.name).toBe("hi");
+	expect(rungOf([{ name: "x" }], 480)).toBeUndefined();
+});
+
+test("a freeze is a gap past two frame intervals, including a picture held to the window's end", () => {
+	const frames = [...run(0, 1000, 480), ...run(1500, 2000, 480)];
+	const found = freezes(frames, INTERVAL, 0, 3000);
+	expect(found).toHaveLength(2);
+	expect(found[0]?.end).toBe(1500);
+	// The last picture went up just short of 2000, and nothing followed before 3000.
+	expect(found[1]?.end).toBe(3000);
+	// Two intervals exactly is not a freeze; one more frame's worth is.
+	const steady = [
+		{ at: 0, timestamp: 0, height: 480 },
+		{ at: 2 * INTERVAL, timestamp: 0, height: 480 },
+	];
+	expect(freezes(steady, INTERVAL, 0, 2 * INTERVAL)).toHaveLength(0);
+});
+
+test("video recovers at its first two seconds without a freeze after the rate comes back", () => {
+	const z = (start: number, end: number) => ({ start, end });
+	// Nothing froze: recovered at once.
+	expect(recovered([], 10_000, 20_000)).toBe(10_000);
+	// A freeze running across the rise, then a short gap and another, then clear.
+	expect(recovered([z(9_000, 10_500), z(11_000, 11_400)], 10_000, 20_000)).toBe(11_400);
+	// A lone hiccup after two clear seconds is not the congestion lasting.
+	expect(recovered([z(12_500, 12_700)], 10_000, 20_000)).toBe(10_000);
+	// Freezing to within two seconds of the next change never recovered: it lasts to the change.
+	expect(recovered([z(10_000, 19_000)], 10_000, 20_000)).toBe(20_000);
+});
+
+test("a row with no picture in its window measures no video", () => {
+	const metrics = video({ frames: [], ladder, schedule: [], audioBitrate: AUDIO, from: 0, to: 10_000 });
+	expect(metrics.video_freezes_total).toBeNull();
+	expect(metrics.video_switches_total).toBeNull();
+});
+
+test("an unshaped steady row freezes never and switches never, and grades no steps", () => {
+	const metrics = video({
+		frames: run(0, 10_000, 480, 25),
+		ladder,
+		schedule: [],
+		audioBitrate: AUDIO,
+		from: 0,
+		to: 10_000,
+	});
+	expect(metrics).toMatchObject({
+		video_freezes_total: 0,
+		video_freeze_ms_max: 0,
+		video_switches_total: 0,
+		video_switches_max: null,
+		video_downgrade_ms_max: null,
+		video_upgrade_ms_max: null,
+		video_recover_ms_max: null,
+	});
+	expect(new Set(metrics.video_skew_ms.map(Math.round))).toEqual(new Set([25]));
+});
+
+// The staircase: 4 Mbit/s, down to 1 Mbit/s at 10 s and 450 kbit/s at 20 s, then 4 Mbit/s at 30 s.
+const schedule: RateStep[] = [
+	{ at: -5000, bps: 4_000_000 },
+	{ at: 10_000, bps: 1_000_000 },
+	{ at: 20_000, bps: 450_000 },
+	{ at: 30_000, bps: 4_000_000 },
+];
+
+test("a ladder that steps down once per stair and back up grades each stair", () => {
+	const frames = [
+		...run(0, 10_500, 480),
+		// Down to mid 500 ms after the first stair.
+		...run(10_500, 21_000, 360),
+		// A freeze across the second stair, then lo 1.5 s after it.
+		...run(21_500, 30_200, 240),
+		// Back on top 2 s after the rate returns, after one more freeze.
+		...run(30_800, 32_000, 240),
+		...run(32_000, 40_000, 480),
+	];
+	const metrics = video({ frames, ladder, schedule, audioBitrate: AUDIO, from: 0, to: 40_000 });
+	expect(metrics.video_freezes_total).toBe(2);
+	expect(metrics.video_freeze_ms_max).toBeCloseTo(600, 0);
+	expect(metrics.video_downgrade_ms_max).toBeCloseTo(1500, 0);
+	expect(metrics.video_upgrade_ms_max).toBeCloseTo(2000, 0);
+	expect(metrics.video_recover_ms_max).toBeCloseTo(800, 0);
+	expect(metrics.video_switches_total).toBe(3);
+	expect(metrics.video_switches_max).toBe(1);
+});
+
+test("a rung that never steps down, or never comes back, lasts to the next change", () => {
+	const stuck = video({ frames: run(0, 40_000, 480), ladder, schedule, audioBitrate: AUDIO, from: 0, to: 40_000 });
+	// Top plus audio fits neither stair down, so each waits out its whole 10 s; the rate's return finds
+	// the top rung already playing.
+	expect(stuck.video_downgrade_ms_max).toBe(10_000);
+	expect(stuck.video_upgrade_ms_max).toBe(0);
+
+	const low = video({
+		frames: [...run(0, 10_200, 480), ...run(10_200, 40_000, 240)],
+		ladder,
+		schedule,
+		audioBitrate: AUDIO,
+		from: 0,
+		to: 40_000,
+	});
+	expect(low.video_upgrade_ms_max).toBe(10_000);
+});
+
+test("a rung oscillating within a stair counts every switch", () => {
+	const frames = [
+		...run(0, 10_000, 480),
+		...run(10_000, 11_000, 360),
+		...run(11_000, 12_000, 480),
+		...run(12_000, 13_000, 360),
+		...run(13_000, 40_000, 360),
+	];
+	const metrics = video({ frames, ladder, schedule, audioBitrate: AUDIO, from: 0, to: 40_000 });
+	expect(metrics.video_switches_max).toBe(3);
+});

@@ -34,3 +34,26 @@ test("the nightly matrix includes every profile whose path changes", () => {
 		expect(rows.filter((row) => row.endsWith(`-${profile}`))).toHaveLength(2);
 	}
 });
+
+test("the A/V rows play in the browser only, beyond each profile's last rate change", () => {
+	const listed = Bun.spawnSync([
+		"bash",
+		script,
+		"--av",
+		"--runtimes",
+		"chromium,native",
+		"--duration",
+		"75",
+		"--list",
+	]);
+	expect(listed.exitCode).toBe(0);
+	expect(listed.stdout.toString().trim().split("\n")).toEqual([
+		"chromium-opus-48000-av-bloat",
+		"chromium-aac-44100-av-bloat",
+		"chromium-opus-48000-av-staircase",
+		"chromium-aac-44100-av-staircase",
+	]);
+	const short = Bun.spawnSync(["bash", script, "--profiles", "av-staircase", "--duration", "56", "--list"]);
+	expect(short.exitCode).toBe(2);
+	expect(short.stderr.toString()).toContain("must exceed av-staircase's change, which ends by 56s");
+});

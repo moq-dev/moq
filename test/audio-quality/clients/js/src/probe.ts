@@ -14,7 +14,15 @@ import { Duration } from "@moq/clock";
 import { Effect } from "@moq/signals";
 import type MoqWatch from "@moq/watch/element";
 import { Capture } from "./capture.ts";
-import { type Arrival, type Environment, SAMPLE_INTERVAL_MS, type Sample, SILENCE_RMS, type Stall } from "./schema.ts";
+import {
+	type Arrival,
+	type Environment,
+	type Frame,
+	SAMPLE_INTERVAL_MS,
+	type Sample,
+	SILENCE_RMS,
+	type Stall,
+} from "./schema.ts";
 import { type Tap, tap } from "./tap.ts";
 
 /** Chromium's render capacity surface, which is not in lib.dom. */
@@ -50,7 +58,7 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		if (notes.length < 200) notes.push(line.slice(0, 200));
 	};
 
-	const { audio, sync, broadcast } = watch;
+	const { audio, video, sync, broadcast } = watch;
 	const recording = capture
 		? new Capture({
 				broadcast: audio.source.in.broadcast,
@@ -90,6 +98,17 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		if (!reported) return undefined;
 		return audio.out.stalled.peek() ? reported.timestamp : reported.timestamp + (at - reported.at);
 	};
+
+	// Every picture as it goes up, not a sample of them: a freeze is the gap between two of them. The
+	// frame is read in the notification, before the player can replace and close it.
+	let frames: Frame[] = [];
+	signals.cleanup(
+		video.out.frame.subscribe((frame) => {
+			if (!frame) return;
+			const at = performance.now();
+			frames.push({ at, timestamp: frame.timestamp / 1000, height: frame.displayHeight, audio: playhead(at) });
+		}),
+	);
 
 	let tapped: AudioNode | undefined;
 	let current: Tap | undefined;
@@ -134,6 +153,8 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		const gaps = current?.take() ?? [];
 		const taken = stalls;
 		stalls = [];
+		const pictures = frames;
+		frames = [];
 		const at = performance.now();
 		return {
 			// Read back to back, so the pair calibrates the render clock against the viewer's.
@@ -148,6 +169,8 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			trimmed: audio.out.stats.peek()?.trimmed.asMillis(),
 			accelerated: audio.out.stats.peek()?.accelerated.asMillis(),
 			rtt: watch.connection.probe.peek()?.rtt?.asMillis(),
+			estimate: watch.connection.probe.peek()?.estimatedRecvRate,
+			rendition: video.source.out.track.peek(),
 			jitter: audio.source.out.config.peek()?.jitter,
 			renditionDelay: audio.source.out.config.peek()?.delay,
 			outputLatency: context ? context.outputLatency * 1000 : undefined,
@@ -157,6 +180,7 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			quiet: counts?.quiet,
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: taken.length > 0 ? taken : undefined,
+			frames: pictures.length > 0 ? pictures : undefined,
 		};
 	};
 
@@ -201,6 +225,16 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 				config,
 				largest: recording?.largest(),
 				contextRate: audio.out.context.peek()?.sampleRate,
+				bitrate: config?.bitrate,
+				video: catalog.video
+					? Object.entries(catalog.video.renditions).map(([name, rendition]) => ({
+							name,
+							bitrate: rendition.bitrate,
+							height: rendition.codedHeight,
+							framerate: rendition.framerate,
+						}))
+					: undefined,
+				timeOrigin: performance.timeOrigin,
 			};
 		},
 		notes: () => notes.slice(),

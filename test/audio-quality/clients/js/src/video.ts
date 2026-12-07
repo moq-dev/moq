@@ -1,0 +1,181 @@
+/**
+ * Reduces the pictures a row put up, against the shaped rate, to its video metrics.
+ *
+ * Pure, like `analyze.ts`, so each derivation is unit tested against synthetic frames. Every number
+ * is read off when pictures went up and which rung each was, never off the player's choice of
+ * rendition: a switch the player made but never showed is not one a viewer saw.
+ *
+ * @module
+ */
+import type { Frame, Ms, RateStep, Rung } from "./schema.ts";
+
+/** What the video reduction reads. */
+export type VideoInput = {
+	/** Every picture the row put up, in order. */
+	frames: Frame[];
+	/** The ladder the catalog advertised. */
+	ladder: Rung[];
+	/** The shaped downlink rate over the run, in order, or empty for an unshaped one. */
+	schedule: RateStep[];
+	/** The audio rendition's bitrate, which shares every rate step with video. */
+	audioBitrate: number;
+	/** The graded window, on the `viewer` clock. */
+	from: Ms;
+	to: Ms;
+};
+
+/** The video metrics, keyed as `METRICS` names them. Null is unmeasured. */
+export type VideoMetrics = {
+	video_freezes_total: number | null;
+	video_freeze_ms_total: number | null;
+	video_freeze_ms_max: number | null;
+	video_skew_ms: number[];
+	video_recover_ms_max: number | null;
+	video_downgrade_ms_max: number | null;
+	video_upgrade_ms_max: number | null;
+	video_switches_total: number | null;
+	video_switches_max: number | null;
+};
+
+/** A frame interval when the ladder names no frame rate. */
+const DEFAULT_FPS = 30;
+
+/** A gap between pictures past this many frame intervals is a freeze. */
+const FREEZE_INTERVALS = 2;
+
+/**
+ * Video has recovered once it plays this long without a freeze: two of the publisher's one-second
+ * groups, so a lone hiccup well after the rate came back is not read as the congestion lasting.
+ */
+const RECOVERED_MS = 2000;
+
+/** The rung a picture's height names: the advertised height nearest it, since coding can pad it. */
+export function rungOf(ladder: Rung[], height: number): Rung | undefined {
+	let best: Rung | undefined;
+	for (const rung of ladder) {
+		if (rung.height === undefined) continue;
+		if (!best || Math.abs(rung.height - height) < Math.abs((best.height ?? 0) - height)) best = rung;
+	}
+	return best;
+}
+
+/** A freeze: the picture stood still from `start` until the next went up at `end`, or the window ended. */
+type Freeze = { start: Ms; end: Ms };
+
+/**
+ * The freezes whose end falls in the window: gaps between consecutive pictures longer than
+ * {@link FREEZE_INTERVALS} frame intervals, and a last picture held that long before the window ends.
+ */
+export function freezes(frames: Frame[], intervalMs: Ms, from: Ms, to: Ms): Freeze[] {
+	const limit = FREEZE_INTERVALS * intervalMs;
+	const out: Freeze[] = [];
+	for (let i = 1; i < frames.length; i++) {
+		const start = (frames[i - 1] as Frame).at;
+		const end = (frames[i] as Frame).at;
+		if (end >= from && end <= to && end - start > limit) out.push({ start, end });
+	}
+	const last = frames.filter((f) => f.at <= to).at(-1);
+	if (last && to - last.at > limit) out.push({ start: last.at, end: to });
+	return out;
+}
+
+/**
+ * When video recovered after the rate came back at `from`: the start of its first stretch of
+ * {@link RECOVERED_MS} without a freeze, or `to` when none began before the next change.
+ */
+export function recovered(frozen: Freeze[], from: Ms, to: Ms): Ms {
+	let clear = from;
+	for (const z of frozen) {
+		if (z.end <= clear) continue;
+		if (z.start >= to || z.start - clear >= RECOVERED_MS) break;
+		clear = z.end;
+	}
+	return to - clear >= RECOVERED_MS ? clear : to;
+}
+
+/** Reduce a row's pictures. Every metric is null when the row put up no picture in its window. */
+export function video(input: VideoInput): VideoMetrics {
+	const { frames, ladder, schedule, audioBitrate, from, to } = input;
+	const shown = frames.filter((f) => f.at >= from && f.at <= to);
+	if (shown.length === 0) {
+		return {
+			video_freezes_total: null,
+			video_freeze_ms_total: null,
+			video_freeze_ms_max: null,
+			video_skew_ms: [],
+			video_recover_ms_max: null,
+			video_downgrade_ms_max: null,
+			video_upgrade_ms_max: null,
+			video_switches_total: null,
+			video_switches_max: null,
+		};
+	}
+
+	const fps = Math.max(...ladder.map((r) => r.framerate ?? 0)) || DEFAULT_FPS;
+	const frozen = freezes(frames, 1000 / fps, from, to);
+
+	const skew = shown.flatMap((f) => (f.audio === undefined ? [] : [f.audio - f.timestamp]));
+
+	// Each picture's rung, by bitrate; a picture no rung names is left out of the switches.
+	const bitrateOf = (f: Frame) => rungOf(ladder, f.height)?.bitrate;
+	const top = Math.max(...ladder.map((r) => r.bitrate ?? 0));
+	const switches = (pictures: Frame[], playing?: number) => {
+		let count = 0;
+		let previous = playing;
+		for (const f of pictures) {
+			const bitrate = bitrateOf(f);
+			if (bitrate === undefined) continue;
+			if (previous !== undefined && bitrate !== previous) count++;
+			previous = bitrate;
+		}
+		return count;
+	};
+
+	// Each step inside the window, until the next or the window's end. A step before the window has no
+	// pictures graded against it.
+	let recover: number | null = null;
+	let downgrade: number | null = null;
+	let upgrade: number | null = null;
+	let perStep: number | null = null;
+	for (let i = 1; i < schedule.length; i++) {
+		const step = schedule[i] as RateStep;
+		if (step.at < from || step.at >= to) continue;
+		const prior = (schedule[i - 1] as RateStep).bps;
+		const end = Math.min(to, schedule[i + 1]?.at ?? to);
+		const during = frames.filter((f) => f.at >= step.at && f.at < end);
+		const playing = frames.filter((f) => f.at < step.at).at(-1);
+		const before = playing === undefined ? undefined : bitrateOf(playing);
+		// Counted from the rung playing as the rate changed, so the step's own switch is one of them.
+		perStep = Math.max(perStep ?? 0, switches(during, before));
+
+		if (step.bps > prior) {
+			recover = Math.max(recover ?? 0, recovered(frozen, step.at, end) - step.at);
+
+			// Room for the top rung again: how long until it showed. One that never did lasts to the
+			// next change.
+			if (top > 0 && top + audioBitrate <= step.bps) {
+				const reached = before === top ? step : during.find((f) => bitrateOf(f) === top);
+				upgrade = Math.max(upgrade ?? 0, (reached?.at ?? end) - step.at);
+			}
+		} else if (step.bps < prior && before !== undefined && before + audioBitrate > step.bps) {
+			// No room for the rung playing: how long until a lower one showed.
+			const lower = during.find((f) => {
+				const bitrate = bitrateOf(f);
+				return bitrate !== undefined && bitrate < before;
+			});
+			downgrade = Math.max(downgrade ?? 0, (lower?.at ?? end) - step.at);
+		}
+	}
+
+	return {
+		video_freezes_total: frozen.length,
+		video_freeze_ms_total: frozen.reduce((a, z) => a + (z.end - z.start), 0),
+		video_freeze_ms_max: Math.max(0, ...frozen.map((z) => z.end - z.start)),
+		video_skew_ms: skew,
+		video_recover_ms_max: recover,
+		video_downgrade_ms_max: downgrade,
+		video_upgrade_ms_max: upgrade,
+		video_switches_total: switches(shown),
+		video_switches_max: perStep,
+	};
+}

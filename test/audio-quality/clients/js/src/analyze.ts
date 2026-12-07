@@ -18,6 +18,7 @@ import {
 	MAX_RENDER_DRIFT,
 	METRIC_KEYS,
 	type Ms,
+	type RateStep,
 	type Row,
 	type Sample,
 	type Shaper,
@@ -27,6 +28,7 @@ import {
 	type Summary,
 	type Void,
 } from "./schema.ts";
+import { video } from "./video.ts";
 
 /** Everything a row left behind. */
 export type Input = {
@@ -36,6 +38,8 @@ export type Input = {
 	voids: Void[];
 	notes: string[];
 	shaper: Shaper | null;
+	/** The shaped downlink rate over the run, on the `viewer` clock, or empty when no rate was shaped. */
+	schedule: RateStep[];
 	/** Discarded after first audio: every profile spends its first seconds converging on purpose. */
 	warmupMs: Ms;
 };
@@ -270,6 +274,25 @@ export function analyze(input: Input): Summary {
 
 	const loads = window.flatMap((s) => (s.renderLoad === undefined ? [] : [s.renderLoad]));
 
+	// ── video ───────────────────────────────────────────────────────────────
+	// A rate step before the window would grade pictures nobody measured, so the window must hold every
+	// change of the schedule.
+	const early = input.schedule.slice(1).find((step) => step.at < t0);
+	if (early && first) {
+		voids.push({
+			assertion: "window",
+			detail: `the rate changed ${round(t0 - early.at)} ms before the graded window began`,
+		});
+	}
+	const pictures = video({
+		frames: samples.flatMap((s) => s.frames ?? []),
+		ladder: environment?.video ?? [],
+		schedule: input.schedule,
+		audioBitrate: environment?.bitrate ?? 0,
+		from: t0,
+		to: t1,
+	});
+
 	const metrics: Record<string, number | null> = Object.fromEntries(METRIC_KEYS.map((k) => [k, null]));
 	const perMin = (total: number) => round(total / minutes);
 	Object.assign(metrics, {
@@ -300,6 +323,17 @@ export function analyze(input: Input): Summary {
 		target_ms_max: round(percentile(targets, 100)),
 		converge_ms_last: round(converge),
 		render_load_max: round(percentile(loads, 100), 3),
+		video_freezes_total: pictures.video_freezes_total,
+		video_freezes_per_min: pictures.video_freezes_total === null ? null : perMin(pictures.video_freezes_total),
+		video_freeze_ms_total: round(pictures.video_freeze_ms_total),
+		video_freeze_ms_max: round(pictures.video_freeze_ms_max),
+		video_skew_ms_p50: round(percentile(pictures.video_skew_ms, 50)),
+		video_skew_ms_p95: round(percentile(pictures.video_skew_ms, 95)),
+		video_recover_ms_max: round(pictures.video_recover_ms_max),
+		video_downgrade_ms_max: round(pictures.video_downgrade_ms_max),
+		video_upgrade_ms_max: round(pictures.video_upgrade_ms_max),
+		video_switches_total: pictures.video_switches_total,
+		video_switches_max: pictures.video_switches_max,
 	});
 
 	// ── stages ──────────────────────────────────────────────────────────────

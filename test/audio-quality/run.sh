@@ -22,6 +22,9 @@ source "$AQ_DIR/../lib/harness.sh"
 RERUN="$(harness_env AQ_PROFILE RELAY_BIN)just test audio-quality$(harness_argv "$@")"
 
 ALL_PROFILES=(near-zero mild wide bursty step congestion fixed-250)
+# Audio beside a video ladder through a bloated downlink, shaped by the profiles under profiles/. Run
+# on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
+AV_PROFILES=(av-bloat av-staircase)
 ALL_RUNTIMES=(chromium native)
 ALL_CODECS=(opus aac)
 
@@ -67,6 +70,10 @@ while [[ $# -gt 0 ]]; do
         --replays)
             # Only the recorded traces: seconds, and no browser, relay, or shaper.
             PROFILES=("${ALL_TRACES[@]}")
+            shift
+            ;;
+        --av)
+            PROFILES=("${AV_PROFILES[@]}")
             shift
             ;;
         --runtimes)
@@ -139,10 +146,22 @@ valid() {
     echo "error: unknown $name '$want' (known: $*)" >&2
     exit 2
 }
+# The A/V profiles' last rate change, in whole seconds from shaper startup, rounded up.
+last_change() {
+    awk -F'"' '/^at = / { v = $2; ms = v ~ /ms$/ ? v + 0 : (v + 0) * 1000; if (ms > last) last = ms }
+        END { print int((last + 999) / 1000) }' "$AQ_DIR/profiles/$1.toml"
+}
+
+is_av() { [[ " ${AV_PROFILES[*]} " == *" $1 "* ]]; }
+
 for p in "${PROFILES[@]}"; do
-    valid "$p" profile "${ALL_PROFILES[@]}" "${ALL_TRACES[@]}"
+    valid "$p" profile "${ALL_PROFILES[@]}" "${AV_PROFILES[@]}" "${ALL_TRACES[@]}"
     if [[ "$p" == step || "$p" == congestion ]] && ((DURATION <= 30)); then
         echo "error: --duration must exceed $p's change, which ends by 30s" >&2
+        exit 2
+    fi
+    if is_av "$p" && ((DURATION <= $(last_change "$p"))); then
+        echo "error: --duration must exceed $p's change, which ends by $(last_change "$p")s" >&2
         exit 2
     fi
 done
@@ -179,7 +198,13 @@ shaper_of() {
         mild) echo "--delay 5ms --jitter 5ms --jitter-model gaussian --shared" ;;
         wide) echo "--delay 40ms --jitter 40ms --jitter-model gaussian --shared" ;;
         bursty | step | congestion) echo "--profile $1" ;;
+        av-*) echo "--profile $AQ_DIR/profiles/$1.toml" ;;
     esac
+}
+
+# What a row plays: the tone alone, or the media QA pattern's tone beside its picture as a ladder.
+broadcast_of() {
+    if is_av "$2"; then echo "av-$1.hang"; else echo "tone-$1.hang"; fi
 }
 
 ROWS=()
@@ -191,6 +216,8 @@ for profile in "${PROFILES[@]}"; do
     fi
     for codec in "${CODECS[@]}"; do
         for runtime in "${RUNTIMES[@]}"; do
+            # The native player plays no video, so it has no A/V row.
+            [[ "$runtime" == native ]] && is_av "$profile" && continue
             ROWS+=("$runtime-$codec-$(rate_of "$codec")-$profile")
         done
     done
@@ -310,8 +337,42 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             "$MOQ" --connect "$RELAY_URL" --broadcast "tone-aac.hang" import ts
     }
 
+    # The media QA pattern, as the native media QA publisher sends it (test/interop's
+    # `run_native_media`): a frame counter over a sweeping bar, and a tone stepping through its table,
+    # both off ffmpeg's timestamps. The picture goes out as three constant-rate rungs, so each rung's
+    # advertised bitrate is what it costs on the wire, and the player has a ladder to adapt along.
+    # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+    publish_av() {
+        local codec="$1" picture tone encoder
+        picture=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts video)
+        tone=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts audio "$(rate_of "$codec")")
+        case "$codec" in
+            opus) encoder=(-c:a libopus -b:a 128k) ;;
+            aac) encoder=(-c:a aac -b:a 128k) ;;
+        esac
+        rung() { echo "-c:v:$1 libx264 -b:v:$1 $2 -minrate:v:$1 $2 -maxrate:v:$1 $2 -bufsize:v:$1 $3"; }
+        # shellcheck disable=SC2046  # each rung's flags are meant to split
+        ffmpeg -hide_banner -v error -re -f lavfi -i "$picture" -re -f lavfi -i "$tone" \
+            -filter_complex "[0:v]split=3[a][b][c];[a]scale=640:480[hi];[b]scale=480:360[mid];[c]null[lo]" \
+            -map '[hi]' -map '[mid]' -map '[lo]' -map 1:a \
+            $(rung 0 1200k 600k) $(rung 1 500k 250k) $(rung 2 200k 100k) \
+            -profile:v baseline -preset ultrafast -pix_fmt yuv420p \
+            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" \
+            -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
+            "$MOQ" --connect "$RELAY_URL" --broadcast "av-$codec.hang" import fmp4
+    }
+
+    # Only the publishers some row plays.
     for codec in "${CODECS[@]}"; do
-        harness_spawn "pub-$codec" "$HARNESS_RUN/pub-$codec.log" "publish_$codec"
+        tone=0
+        av=0
+        for tag in "${ROWS[@]}"; do
+            IFS=- read -r _ row_codec _ profile <<<"$tag"
+            [[ "$row_codec" == "$codec" ]] || continue
+            if is_av "$profile"; then av=1; else tone=1; fi
+        done
+        [[ $tone -eq 0 ]] || harness_spawn "pub-$codec" "$HARNESS_RUN/pub-$codec.log" "publish_$codec"
+        [[ $av -eq 0 ]] || harness_spawn "pub-av-$codec" "$HARNESS_RUN/pub-av-$codec.log" publish_av "$codec"
     done
 
     # ── rows ────────────────────────────────────────────────────────────────
@@ -341,6 +402,8 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             fi
             sleep 0.05
         done
+        # A profile's steps are timed from here, which the analysis places on the page's clock.
+        date +%s%3N >"$HARNESS_RUN/shaper-$tag.start"
 
         status=0
         if [[ "$tag" == native-* ]]; then
@@ -352,7 +415,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
                 --moq "$MOQ" \
                 --url "https://127.0.0.1:$SHAPER_PORT" \
                 --fingerprint "$RELAY_URL/certificate.sha256" \
-                --broadcast "tone-$codec.hang" \
+                --broadcast "$(broadcast_of "$codec" "$profile")" \
                 --delay "$(delay_of "$profile")" \
                 --duration "$DURATION" \
                 --tag "$tag" \
@@ -364,7 +427,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" bun "$CLIENT/driver.ts" \
                 --url "http://127.0.0.1:$SHAPER_PORT" \
                 --fingerprint "$RELAY_URL/certificate.sha256" \
-                --broadcast "tone-$codec.hang" \
+                --broadcast "$(broadcast_of "$codec" "$profile")" \
                 --page "$HARNESS_RUN/page" \
                 --delay "$(delay_of "$profile")" \
                 --duration "$DURATION" \
@@ -384,7 +447,9 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
         harness_wait "$shaper_pid" || shaper_status=$?
         echo "$shaper_status" >"$HARNESS_RUN/shaper-$tag.status"
 
-        bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag" >"$HARNESS_RUN/$tag.summary.md" || {
+        analyze=(bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag")
+        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml")
+        "${analyze[@]}" >"$HARNESS_RUN/$tag.summary.md" || {
             echo "analyze failed for $tag" >&2
             failed=1
         }

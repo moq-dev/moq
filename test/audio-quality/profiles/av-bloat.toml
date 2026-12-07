@@ -1,0 +1,28 @@
+# A downlink that bloats mid-run under audio and a video ladder: 4 Mbit/s behind a one second queue,
+# collapsing to 450 kbit/s from 20 s to 35 s, then back. Times are from shaper startup.
+#
+# 450 kbit/s carries the audio and the lowest video rung, but not the rung playing before the drop,
+# so the queue fills to its second of wait and drops the rest until the player steps down. Audio is
+# sent first, so it should play through while video freezes, skips, or steps down.
+name = "av-bloat"
+seed = 9
+shared = true
+
+[up]
+delay = "10ms"
+
+[down]
+delay = "10ms"
+
+[down.rate]
+bits_per_second = 4000000
+burst = 1500
+queue = "1s"
+
+[[down.steps]]
+at = "20s"
+bits_per_second = 450000
+
+[[down.steps]]
+at = "35s"
+bits_per_second = 4000000
