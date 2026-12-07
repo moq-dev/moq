@@ -193,6 +193,66 @@ impl<'a> Message<'a> for Group {
 	}
 }
 
+/// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+	use crate::coding::{Form, varint};
+
+	fn any_version() -> Version {
+		if kani::any() { Version::Lite06 } else { Version::Lite07 }
+	}
+
+	/// Any `Timestamp Delta` or GROUP_END delta a peer sends, from any clock state, decodes to
+	/// a timestamp or `None` without overflowing.
+	#[kani::proof]
+	fn decode_never_overflows() {
+		let mut clock = Clock::new(any_version(), kani::any(), kani::any());
+		clock.prev = kani::any();
+		let _ = clock.end(kani::any());
+		let _ = clock.decode_delta(kani::any());
+		let _ = clock.end(kani::any());
+	}
+
+	/// Whatever delta the clock writes for each of two frames, a receiving clock that
+	/// started alike reads back the same timestamps.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn delta_round_trips() {
+		let mut sender = Clock::new(any_version(), kani::any(), kani::any());
+		let mut receiver = sender;
+		for timestamp in [kani::any(), kani::any()] {
+			match sender.encode_delta(timestamp) {
+				Ok(None) => {
+					assert!(receiver.implicit());
+					assert_eq!(receiver.decode_implicit(), timestamp);
+				}
+				Ok(Some(delta)) => {
+					assert!(!receiver.implicit());
+					assert_eq!(receiver.decode_delta(delta), Some(timestamp));
+				}
+				Err(_) => return,
+			}
+		}
+	}
+
+	/// Every delta between two timestamps within the 2^61 - 1 bound fits a QUIC varint, so a
+	/// relay can forward any timestamp onto lite-05/06's zigzag deltas, the first from 0.
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn bounded_timestamps_fit_quic_deltas() {
+		let bounded = |value: &u64| crate::Timestamp::new(*value, crate::Timescale::MICRO).is_ok();
+		let prev: u64 = kani::any_where(bounded);
+		let timestamp: u64 = kani::any_where(bounded);
+		for from in [0, prev] {
+			let mut clock = Clock::new(Version::Lite06, 0, 0);
+			clock.prev = from;
+			let delta = clock.encode_delta(timestamp).unwrap().unwrap();
+			assert!(varint::size(delta, Form::Quic).is_ok());
+		}
+	}
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;

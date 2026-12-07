@@ -84,6 +84,39 @@ pub(super) fn decode_with<'a, T: Message<'a>>(
 	result
 }
 
+/// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+	use crate::coding::{Form, varint};
+
+	/// The size prefix never admits a body past `max`, whatever the prefix says, and reads
+	/// nothing past the varint.
+	#[kani::proof]
+	#[kani::unwind(11)]
+	fn size_never_exceeds_the_cap() {
+		let bytes: [u8; varint::MAX_LEN] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= varint::MAX_LEN);
+		let form = if kani::any() { Form::Quic } else { Form::LeadingOnes };
+		let max: usize = kani::any();
+		let mut r = Decoder::new(&bytes[..len], form);
+		match decode_size(&mut r, max) {
+			Ok(size) => {
+				assert!(size <= max);
+				let mut prefix = Decoder::new(&bytes[..len], form);
+				assert_eq!(prefix.varint().unwrap(), size as u64);
+				assert_eq!(prefix.remaining(), r.remaining());
+			}
+			Err(DecodeError::MessageTooLarge { size, max: refused }) => {
+				assert_eq!(refused, max);
+				assert!(size > max);
+			}
+			Err(DecodeError::Short) => assert_eq!(r.remaining(), len),
+			Err(_) => panic!("a size prefix fails only short or too large"),
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

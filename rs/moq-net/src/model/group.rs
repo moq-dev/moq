@@ -53,6 +53,20 @@ use crate::{Error, Result, StreamError, Timestamp};
 /// frame size is [`StreamError::FrameTooLarge`] before allocating.
 pub(crate) const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
 
+/// Refuse a frame of `size` stored bytes that no copy holds, before allocating: a plain
+/// frame past [`MAX_CACHE_BYTES`], or a compressed slice, whose plain size `inflated`
+/// declares, past it once inflated or larger than DEFLATE ever makes that size.
+fn check_size(size: u64, inflated: Option<u64>) -> Result<()> {
+	let fits = match inflated {
+		Some(inflated) => inflated <= MAX_CACHE_BYTES && size <= flate::bound(inflated),
+		None => size <= MAX_CACHE_BYTES,
+	};
+	match fits {
+		true => Ok(()),
+		false => Err(Error::Stream(StreamError::FrameTooLarge)),
+	}
+}
+
 /// How far behind a copy's fastest reader a reader may board it: half the live tail, less
 /// the most one shed frees at once, since the other half may be all ahead of that reader.
 pub(super) const ADMIT: u64 = super::pace::AHEAD - kio::log::Writer::<Entry>::SEGMENT_HEAP as u64;
@@ -673,7 +687,7 @@ impl Plain {
 	}
 
 	/// Inflated local frame `local`, or why it is not.
-	fn get(&self, local: usize) -> Result<Bytes> {
+	fn get(&self, local: usize) -> Result<Payload> {
 		let state = self.lock();
 		if let Some(err) = &state.released {
 			return Err(err.clone());
@@ -682,7 +696,7 @@ impl Plain {
 			return Err(Error::Stream(StreamError::Evicted));
 		};
 		match state.frames.get(at) {
-			Some(entry) => Ok(entry.frame.payload.contiguous(0)),
+			Some(entry) => Ok(entry.frame.payload.clone()),
 			None => Err(state.err.clone().unwrap_or(Error::Dropped)),
 		}
 	}
@@ -870,7 +884,7 @@ impl Inflate {
 						bill.add_state(flate::DECODER_HEAP);
 						flate::Decoder::new()
 					});
-					decoder.frame(&slice.frame.payload.contiguous(0), size)
+					decoder.frame(&slice.frame.payload, size)
 				});
 			match frame {
 				Ok(frame) => {
@@ -878,7 +892,7 @@ impl Inflate {
 					let entry = Entry {
 						owner: Mutex::new(None),
 						frame: Cached {
-							payload: frame.into(),
+							payload: frame,
 							..slice.frame.clone()
 						},
 						fields: slice.fields.clone(),
@@ -910,7 +924,7 @@ impl Inflate {
 	}
 
 	/// Inflated local frame `local`, or why it is not.
-	fn get(&self, local: usize) -> Result<Bytes> {
+	fn get(&self, local: usize) -> Result<Payload> {
 		let released = self.release.error.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(err) = released.as_ref() {
 			return Err(err.clone());
@@ -1241,14 +1255,16 @@ impl GroupState {
 	}
 
 	/// Shed the oldest committed frames until `extra` more bytes fit the live tail
-	/// ([`MAX_CACHE_BYTES`]) with their slots, returning whether the bytes do.
+	/// ([`MAX_CACHE_BYTES`]) with their slots, or until none is left. A lone frame is always
+	/// admitted, so the tail can pass the cap by what [`check_size`] lets a frame pass it
+	/// (a slice's DEFLATE overhead), plus its fields and slot, all bounded per frame.
 	///
 	/// Slots free a segment at a time, so each shed frame counts as one slot's worth.
-	fn trim(&mut self, extra: u64) -> bool {
+	fn trim(&mut self, extra: u64) {
 		let mut tail = self.tail().saturating_add(extra);
 		let mut slots = self.slots();
 		if tail.saturating_add(slots) <= MAX_CACHE_BYTES {
-			return true;
+			return;
 		}
 		let mut end = self.held();
 		while tail.saturating_add(slots) > MAX_CACHE_BYTES
@@ -1259,7 +1275,6 @@ impl GroupState {
 			end += 1;
 		}
 		self.shed_to(end);
-		tail <= MAX_CACHE_BYTES
 	}
 
 	/// Shed whole frames from the front toward `debt`, freeing at most about `cap`, and
@@ -2295,9 +2310,7 @@ impl Producer {
 		};
 		let size = payload.len() as u64;
 		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
-		if !state.trim(size.saturating_add(metadata_bytes)) {
-			return Err(self.abort_too_large(state));
-		}
+		state.trim(size.saturating_add(metadata_bytes));
 		let inflated = if state.sized() { inflated } else { 0 };
 		let frame = Cached {
 			timestamp,
@@ -2363,7 +2376,7 @@ impl Producer {
 	///
 	/// The batch is validated before anything is written, so a rejected frame leaves
 	/// both the group and the buffer exactly as they were, ready to retry or redirect,
-	/// unless it fails the group: too large, or held differently by another copy.
+	/// unless it fails the group: held differently by another copy.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
 		if self.handle.alive.meta {
@@ -2558,9 +2571,7 @@ impl Producer {
 	fn open_frame(&mut self, header: frame::Header) -> Result<(frame::Info, FrameBuf, Option<frame::Admission>)> {
 		let frame = header.info;
 		let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
-		if frame.size > MAX_CACHE_BYTES || header.inflated.is_some_and(|inflated| inflated > MAX_CACHE_BYTES) {
-			return Err(Error::Stream(StreamError::FrameTooLarge));
-		}
+		check_size(frame.size, header.inflated)?;
 		// Only a compressed group takes a stored slice, and every frame a local producer
 		// streams into one is plain until it commits.
 		if header.inflated.is_some() && !self.handle.track.compressed() {
@@ -2585,9 +2596,7 @@ impl Producer {
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
-		if !state.trim(frame.size.saturating_add(metadata_bytes)) {
-			return Err(self.abort_too_large(state));
-		}
+		state.trim(frame.size.saturating_add(metadata_bytes));
 		let (buf, admission) = match state.content.as_ref().filter(|_| !scratch) {
 			Some(content) => {
 				let key = Content::key(state.next_index, header.fields.as_deref(), state.wire().is_some());
@@ -2873,14 +2882,6 @@ impl Producer {
 		}
 	}
 
-	/// Abort a write that shedding the front could not make room for, holding the lock
-	/// already taken for that write so nothing else lands in between.
-	fn abort_too_large(&self, state: kio::Mut<'_, GroupState>) -> Error {
-		self.handle
-			.commit_abort(state, Error::Stream(StreamError::GroupTooLarge));
-		Error::Stream(StreamError::GroupTooLarge)
-	}
-
 	/// Fail the group with a whole frame that another copy of it holds differently. A
 	/// compressed group already took the frame into its history, which no reader gets.
 	fn abort_conflict(&self, state: kio::Mut<'_, GroupState>, err: Error) -> Error {
@@ -3081,10 +3082,9 @@ impl Handle {
 		if state.outcome.frames().is_some() || state.relay.as_ref().is_some_and(|relay| relay.end_object.is_some()) {
 			return Err(Error::MalformedTrack);
 		}
+		// Terminal metadata is bounded like a frame's fields and ends the group, so it sheds
+		// nothing: trimming for it could evict a last frame no reader has taken yet.
 		let bytes = fields.heap();
-		if !state.trim(bytes) {
-			return Err(Error::Stream(StreamError::GroupTooLarge));
-		}
 		state.charge.add(bytes);
 		let relay = state.relay();
 		relay.bytes += bytes;
@@ -5874,7 +5874,7 @@ impl Cursor {
 						fields,
 						inflated: None,
 					};
-					(header, frame::Source::Complete(payload.into()))
+					(header, frame::Source::Complete(payload))
 				}
 			},
 		};
@@ -8522,7 +8522,7 @@ mod test {
 		group.handle.shed_taken();
 		assert_eq!(plain.lock().base, 1, "only the frame its reader took went");
 		assert!(plain.bill.size() < billed, "the inflated frame was billed");
-		assert_eq!(plain.get(1).unwrap(), verbose(1), "an owed frame stayed");
+		assert_eq!(plain.get(1).unwrap().contiguous(0), verbose(1), "an owed frame stayed");
 
 		group.handle.state.read().pace.took(ends[3]);
 		group.handle.shed_taken();
@@ -8604,8 +8604,8 @@ mod test {
 		group.handle.shed_taken();
 		assert_eq!(plain.lock().base, 2, "a frame the job needs went");
 		job.run(&stats::Meter::default());
-		assert_eq!(job.get(2).unwrap(), verbose(2));
-		assert_eq!(job.get(3).unwrap(), verbose(3));
+		assert_eq!(job.get(2).unwrap().contiguous(0), verbose(2));
+		assert_eq!(job.get(3).unwrap().contiguous(0), verbose(3));
 
 		drop(job);
 		group.handle.shed_taken();
@@ -8671,7 +8671,7 @@ mod test {
 				};
 				let slice = object.frame.payload.contiguous(0);
 				assert_eq!(slice, *expected, "reuse must emit a cold stream");
-				assert_eq!(decoder.frame(&slice, frame.len()).unwrap(), *frame);
+				assert_eq!(decoder.frame(&slice.into(), frame.len()).unwrap().contiguous(0), *frame);
 			}
 		}
 		concurrent
@@ -8764,8 +8764,9 @@ mod test {
 			let size = object.inflated.expect("a stored slice carries its size");
 			assert_eq!(size, verbose(index).len() as u64);
 			let frame = decoder
-				.frame(&object.frame.payload.contiguous(0), size as usize)
-				.unwrap();
+				.frame(&object.frame.payload, size as usize)
+				.unwrap()
+				.contiguous(0);
 			assert_eq!(frame, verbose(index), "slice {index}");
 		}
 
@@ -8875,7 +8876,7 @@ mod test {
 			stored + copy,
 			"the second reader inflates nothing"
 		);
-		assert_eq!(second.get(1).unwrap(), verbose(1));
+		assert_eq!(second.get(1).unwrap().contiguous(0), verbose(1));
 		assert_eq!(inflated(), plain, "each inflated byte counts once");
 
 		let group = write();
@@ -9220,6 +9221,28 @@ mod test {
 
 		let res = Info::from(0u64).produce_untimed().create_object(header(1));
 		assert!(matches!(res, Err(Error::ProtocolViolation)));
+	}
+
+	/// A slice is capped by the frame it declares, not by the plain cap: one as large as
+	/// DEFLATE makes a frame at the cap opens, and one a byte past DEFLATE's bound of its
+	/// declared size is refused before allocating.
+	#[test]
+	fn a_slice_is_capped_by_its_inflated_size() {
+		let header = |size, inflated| frame::Header {
+			info: untimed(size),
+			fields: None,
+			inflated: Some(inflated),
+		};
+		let pool = cache::Pool::unbounded();
+		let cap = flate::bound(MAX_CACHE_BYTES);
+		assert!(cap > MAX_CACHE_BYTES);
+		let opened = compressed_group(&pool).create_object(header(cap as usize, MAX_CACHE_BYTES));
+		assert!(opened.is_ok(), "a slice of a frame at the cap opens");
+
+		let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize + 1, 1000));
+		assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
+		let res = compressed_group(&pool).create_object(header(flate::bound(1000) as usize, 1000));
+		assert!(res.is_ok(), "a slice at its bound opens");
 	}
 
 	/// A budget that gives up exactly when the test says so, waking the reads it judged as
