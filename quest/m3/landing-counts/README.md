@@ -58,7 +58,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) - files a red Nightly batch suite as a `0-urgent` quest naming its failing tests and range
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) - files a red Nightly batch suite into the first milestone in `comparePaths` order (`quest/0-urgent/red/`) naming its failing tests and range (updated by [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391), which dropped `m0-gate.md`)
 - [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - its `0-urgent` gate holds every release while `main`'s `quest/0-urgent/` holds any quest
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper
