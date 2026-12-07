@@ -2727,7 +2727,10 @@ mod tests {
 					last = slot.index;
 				}
 			}
-			assert!(pats.len() > 2, "{rate:?} {known:?} {count}: the grid repeats the tables");
+			assert!(
+				pats.len() > 2,
+				"{rate:?} {known:?} {count}: the grid repeats the tables"
+			);
 			for pair in pats.windows(2) {
 				let apart = pair[1] - pair[0];
 				assert!(
