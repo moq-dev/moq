@@ -3,11 +3,11 @@ https://moq-relay.red5.net:4433 negotiated ALPN: moqt-22
 peer SETUP options: vars=[] bytes=[]
 connected version=moq-transport-22
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4331-27181.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4331-27181.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4331-27181.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-js-web-4331-27181.hang track=catalog.json
-dropping a group with no head: alias=3 group=360 start=1
+announced: broadcast=smoke-js-web-4161-17120.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4161-17120.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4161-17120.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4161-17120.hang track=catalog.json
+dropping a group with no head: alias=3 group=527 start=1
 error: timed out waiting for data
-subscribe error: id=2 broadcast=smoke-js-web-4331-27181.hang track=catalog.json error=remote error: 0 (connection error: closed)
-announced: broadcast=smoke-js-web-4331-27181.hang active=false
+announced: broadcast=smoke-js-web-4161-17120.hang active=false
+subscribe error: id=2 broadcast=smoke-js-web-4161-17120.hang track=catalog.json error=remote error: 0 (connection error: closed)

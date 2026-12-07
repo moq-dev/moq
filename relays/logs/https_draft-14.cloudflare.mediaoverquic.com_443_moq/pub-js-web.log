@@ -1,14 +1,14 @@
-publishing smoke-js-web-4331-23462.hang (fake camera, vite) to https://draft-14.cloudflare.mediaoverquic.com:443/moq
+publishing smoke-js-web-4161-5782.hang (fake camera, vite) to https://draft-14.cloudflare.mediaoverquic.com:443/moq
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 connected via WebTransport
 [page] https://draft-14.cloudflare.mediaoverquic.com:443 negotiated ALPN: (none)
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] connection failed, not retrying: Wr: unexpected end of stream
-    at #l (http://localhost:38457/assets/index-Dwxun2QX.js:1:42039)
-    at async Ur.decode (http://localhost:38457/assets/index-Dwxun2QX.js:1:42675)
-    at async e0 (http://localhost:38457/assets/index-Dwxun2QX.js:1:346501)
-    at async e.decode (http://localhost:38457/assets/index-Dwxun2QX.js:1:347246)
-    at async x6 (http://localhost:38457/assets/index-Dwxun2QX.js:1:532192)
-    at async b6 (http://localhost:38457/assets/index-Dwxun2QX.js:1:531102)
-    at async v6 (http://localhost:38457/assets/index-Dwxun2QX.js:1:529953)
-    at async h6 (http://localhost:38457/assets/index-Dwxun2QX.js:1:527928)
-    at async http://localhost:38457/assets/index-Dwxun2QX.js:1:628341
+    at #l (http://localhost:33631/assets/index-Dwxun2QX.js:1:42039)
+    at async Ur.decode (http://localhost:33631/assets/index-Dwxun2QX.js:1:42675)
+    at async e0 (http://localhost:33631/assets/index-Dwxun2QX.js:1:346501)
+    at async e.decode (http://localhost:33631/assets/index-Dwxun2QX.js:1:347246)
+    at async x6 (http://localhost:33631/assets/index-Dwxun2QX.js:1:532192)
+    at async b6 (http://localhost:33631/assets/index-Dwxun2QX.js:1:531102)
+    at async v6 (http://localhost:33631/assets/index-Dwxun2QX.js:1:529953)
+    at async h6 (http://localhost:33631/assets/index-Dwxun2QX.js:1:527928)
+    at async http://localhost:33631/assets/index-Dwxun2QX.js:1:628341

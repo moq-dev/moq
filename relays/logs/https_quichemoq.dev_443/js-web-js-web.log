@@ -5,8 +5,8 @@
 [page] https://quichemoq.dev:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[] bytes=[0x7:27B]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4331-15260.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4331-15260.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4331-15260.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4331-15260.hang track=catalog.json
-decoded 0 frames from smoke-js-web-4331-15260.hang (vite)
+[page] announced: broadcast=smoke-js-web-4161-1234.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4161-1234.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4161-1234.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4161-1234.hang track=catalog.json
+decoded 0 frames from smoke-js-web-4161-1234.hang (vite)

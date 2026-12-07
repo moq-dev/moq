@@ -1,6 +1,6 @@
-publishing smoke-js-web-4331-193.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+publishing smoke-js-web-4161-27365.hang (fake camera, vite) to https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443/interop
 [page] negotiated protocol: moqt-22
 [page] https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 connected via WebTransport
 [page] https://interop-k7m2-prestage.ove.us-phoenix-1.oci.oraclecloud.com:4443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[] bytes=[]
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}

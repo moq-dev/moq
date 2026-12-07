@@ -3,32 +3,26 @@ https://relay.moqtail.dev:443 negotiated ALPN: moqt-22
 peer SETUP options: vars=[0x6=32, 0x8=0, 0x40b54=980118522272201067, 0x40b56=1] bytes=[0x7:22B]
 connected version=moq-transport-22
 subscribe_namespace written: requestId=0
+announced: broadcast=moqtail/testsrc active=true
+announced: broadcast=smoke-rust-4161-5493.hang active=true
+announced: broadcast=moqtail/ch01 active=true
+announced: broadcast=moqtail/ch03 active=true
+announced: broadcast=moqtail/ch07_vod active=true
 announced: broadcast=moqtail/ch06 active=true
 announced: broadcast=moqtail/ch02 active=true
-announced: broadcast=moqtail/ch00_all active=true
-announced: broadcast=moqtail/ch07 active=true
-announced: broadcast=smoke-rust-4331-22499.hang active=true
-announced: broadcast=moqtail/ch05 active=true
-announced: broadcast=moqtail/ch07_vod active=true
-announced: broadcast=moqtail/ch03 active=true
 announced: broadcast=moqtail/ch04 active=true
-announced: broadcast=moqtail/testsrc active=true
-announced: broadcast=moqtail/ch01 active=true
 announced: broadcast=moqtail/ch07_all active=true
+announced: broadcast=moqtail/ch07 active=true
+announced: broadcast=moqtail/ch05 active=true
+announced: broadcast=moqtail/ch00_all active=true
 announced: broadcast=moqtail/ch00 active=true
-announced: broadcast=smoke-js-web-4331-27297.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4331-27297.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4331-27297.hang track=catalog.json
-announced: broadcast=smoke-js-web-4331-27297.hang rerouted
-subscribe ok: id=2 broadcast=smoke-js-web-4331-27297.hang track=catalog.json
-announced: broadcast=smoke-rust-4331-22499.hang active=false
+announced: broadcast=smoke-js-web-4161-11294.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4161-11294.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4161-11294.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4161-11294.hang track=catalog.json
+announced: broadcast=smoke-js-web-4161-11294.hang rerouted
+announced: broadcast=smoke-rust-4161-5493.hang active=false
 error: timed out waiting for data
-announced: broadcast=moqtail/ch04 active=false
-announced: broadcast=moqtail/ch07_vod active=false
-announced: broadcast=moqtail/ch00_all active=false
-announced: broadcast=smoke-js-web-4331-27297.hang active=false
-announced: broadcast=moqtail/ch06 active=false
-announced: broadcast=moqtail/ch07_all active=false
 subscribe_namespace error: connection error: closed (source=session)
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
@@ -63,12 +57,18 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-announced: broadcast=moqtail/testsrc active=false
-announced: broadcast=moqtail/ch03 active=false
-announced: broadcast=moqtail/ch05 active=false
-announced: broadcast=moqtail/ch07 active=false
-announced: broadcast=moqtail/ch02 active=false
-announced: broadcast=moqtail/ch00 active=false
+announced: broadcast=moqtail/ch07_vod active=false
 announced: broadcast=moqtail/ch01 active=false
-subscribe error: id=2 broadcast=smoke-js-web-4331-27297.hang track=catalog.json error=remote error: 0 (connection error: closed)
-dropping a group with no head: alias=0 group=378 start=1
+announced: broadcast=moqtail/ch07 active=false
+announced: broadcast=smoke-js-web-4161-11294.hang active=false
+announced: broadcast=moqtail/testsrc active=false
+announced: broadcast=moqtail/ch07_all active=false
+announced: broadcast=moqtail/ch04 active=false
+announced: broadcast=moqtail/ch00_all active=false
+announced: broadcast=moqtail/ch02 active=false
+announced: broadcast=moqtail/ch06 active=false
+announced: broadcast=moqtail/ch03 active=false
+announced: broadcast=moqtail/ch00 active=false
+announced: broadcast=moqtail/ch05 active=false
+subscribe error: id=2 broadcast=smoke-js-web-4161-11294.hang track=catalog.json error=remote error: 0 (connection error: closed)
+dropping a group with no head: alias=0 group=513 start=1
