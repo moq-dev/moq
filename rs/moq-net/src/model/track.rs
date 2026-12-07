@@ -37374,7 +37374,10 @@ mod test {
 		write_sized(producer.create_empty(group::Info { start: 9 }).map(Some), 9, 100_000);
 		assert!(producer.state.read().fill_holds.holds(9), "held as it lands");
 		pool.resize(pool.pinned() + 1_000);
-		assert!(!producer.state.read().lookup.contains_key(&9), "the shrink evicted group 9");
+		assert!(
+			!producer.state.read().lookup.contains_key(&9),
+			"the shrink evicted group 9"
+		);
 		assert!(
 			fill.unfit().iter().eq(std::iter::once(&(9..10))),
 			"group 9 does not fit"
