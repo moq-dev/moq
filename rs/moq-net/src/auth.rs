@@ -27,8 +27,11 @@
 //! The session enforces each grant it issues. An AUTH token's grant, and a moq-transport
 //! token's on a SUBSCRIBE, FETCH, TRACK_STATUS, or SUBSCRIBE_NAMESPACE (or an update to one),
 //! joins the session's scope, which every request is held to, so a later token renews every
-//! request at once. Only a route's token, on a PUBLISH_NAMESPACE or PUBLISH, holds its request
-//! to that token's grant alone and ends with it.
+//! request at once. A moq-transport session token only adds to the scope: a request the scope
+//! already covers goes on while its token verifies, and a refusal ends nothing else covers.
+//! The scope keeps the newest one granted, withdrawing the one before. Only a route's token, on
+//! a PUBLISH_NAMESPACE or PUBLISH, holds its request to that token's grant alone and ends with
+//! it.
 //!
 //! Older moq-lite versions and moq-transport carry no AUTH exchange: there the grant stays
 //! `None`. On moq-transport a [`Credential`] is still answered, with a grant that stays
@@ -2347,8 +2350,8 @@ impl Request {
 	}
 
 	/// Grant the token. The grant holds until the returned [`Issued`] is revoked
-	/// or dropped, or the peer withdraws the token, ends the last route request naming it, or
-	/// closes the session.
+	/// or dropped, or the peer withdraws the token, ends the last route request naming it,
+	/// replaces it with a newer moq-transport session token, or closes the session.
 	///
 	/// Revoking a session token's grant once `expires` passes is the acceptor's job; a route
 	/// token's grant lapses at `expires` by itself.
@@ -2798,9 +2801,9 @@ impl Issued {
 		refuse(&self.issue, code, reason.into());
 	}
 
-	/// Wait for the peer to withdraw the token (`Error::Stream(StreamError::Cancel)`), the route
-	/// request it rode on to end (`Error::Stream(StreamError::Cancel)`), or its stream or the
-	/// session to end.
+	/// Wait for the peer to withdraw the token (`Error::Stream(StreamError::Cancel)`), whether
+	/// by ending the route request it rode on or by a newer moq-transport session token's grant
+	/// replacing it, or for its stream or the session to end.
 	///
 	/// The future holds the issue, not the grant, so dropping the grant still ends it.
 	#[cfg(feature = "async")]

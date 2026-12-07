@@ -631,6 +631,8 @@ export class Reload {
 								signal,
 							},
 							reusing,
+							// A signed set is presented once, in SETUP: its requests carry nothing.
+							this.#dials !== undefined,
 						);
 					} catch (err) {
 						this.#setDialing(false);

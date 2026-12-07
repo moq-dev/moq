@@ -9,7 +9,7 @@ import { ALPN, ALPN_05, ALPN_06, ALPN_07, ALPN_08_WIP, Version as Lite } from ".
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -1468,4 +1468,18 @@ test("a WebTransport win restores the head start", async () => {
 	// WebSocket won last, so it dials at once, but WebTransport opens first and wins.
 	expect(await raceOnce(clock, target, { openWhen: sleep(Duration.millis(100)) }, "hang")).toEqual([0]);
 	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+});
+
+test("a moq-transport dial's requests carry SETUP's token, unless a Dials signer made it", () => {
+	const text = (token?: Uint8Array) => token && new TextDecoder().decode(token);
+	const setup = { url, setup: "jwt", connection: "jwt" };
+	expect(text(carried(setup, false).token)).toBe("jwt");
+	expect(carried(setup, false).pinned).toBe(false);
+	// A signed proof is presented once, in SETUP, and a token change brings nothing either.
+	expect(carried(setup, true)).toEqual({ pinned: true });
+	// A URL's own credential rides the requests, and a token change leaves it.
+	expect(carried({ url: authUrl, connection: SECRET }, false)).toEqual({
+		token: new TextEncoder().encode(SECRET),
+		pinned: true,
+	});
 });

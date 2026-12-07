@@ -233,10 +233,14 @@ a request's `AUTHORIZATION TOKEN` is a session credential. Each distinct token o
 `REQUEST_UPDATE` for one, is verified once per session, and its grant joins the
 session's grant like an in-band token's, outliving the request that carried it:
 a later request under it is admitted with or without a token, and a newer token
-renews every request at once, paused ones included. A refused token refuses the
-request carrying it. The grant leaves the session when it expires, is refused at
-revalidation, or the session ends, and requests nothing else covers then end as
-unauthorized. A route's token on a `PUBLISH_NAMESPACE` or `PUBLISH` still admits
+renews every request at once, paused ones included. A token only adds to what
+the session allows: a request the session already covers is served at once while
+its token verifies, and a refused token, or one a relay that verifies no tokens
+turns away, refuses only a request nothing else covers. The session keeps the
+newest such token's grant: once a newer one is granted, the one before leaves the
+session and its lease at the auth server ends. The grant leaves the session when it
+expires, is refused at revalidation, or the session ends, and requests nothing else
+covers then end as unauthorized. A route's token on a `PUBLISH_NAMESPACE` or `PUBLISH` still admits
 only the requests naming it, independently of the session's grant: a
 `PUBLISH_NAMESPACE` grant must cover the whole namespace (a grant of `room/a`
 does not admit announcing `room`), the last naming request ending releases the
@@ -252,7 +256,8 @@ next request carries the new one, and a `REQUEST_UPDATE` carries it on every
 live subscription and `SUBSCRIBE_NAMESPACE`, since a previous-release relay
 renews only the request a token arrives on; a `FETCH` keeps the token it went out
 with. A dial whose URL brings its own `?jwt=`, as a cluster peer's does, keeps
-carrying that one. A session verifies at most
+carrying that one, and one whose tokens a per-dial signer (`Dials`) made carries
+none, since its proof is presented once, in `SETUP`. A session verifies at most
 128 tokens at once, counting
 checks still running past the admission timeout. Later tokens wait their turn
 rather than being refused. Each HTTP request is admitted on its own, so an
