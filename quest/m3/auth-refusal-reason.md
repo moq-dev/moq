@@ -41,4 +41,3 @@ gains `forbidden`, which auth servers must accept; MoQ wire unchanged.
 ## Related
 
 - [The last error-variant matches outside moq-lite stop](/quest/m3/error-matches.md) - rewrites the same revalidation match
-- [Expose per-token live grants and peer verdicts](/quest/m3/net-token-verdicts.md) - revalidation verdicts in moq-net

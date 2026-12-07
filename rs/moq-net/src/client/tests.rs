@@ -7,8 +7,8 @@ use std::{
 
 use std::task::Poll;
 
-use crate::SessionError;
 use crate::coding::{Decode, Encode};
+use crate::{ALPN_LITE_04, SessionError};
 use bytes::{BufMut, Bytes};
 
 #[derive(Debug, Clone, Default)]

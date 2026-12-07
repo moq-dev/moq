@@ -5,7 +5,7 @@ use std::task::Poll;
 use bytes::Bytes;
 use url::Url;
 
-use super::{Answer, Handle, State};
+use super::{Answer, Grant, Handle, Selector, State};
 use crate::{Error, Result};
 
 /// A credential to present when dialing, such as a JWT.
@@ -145,6 +145,23 @@ impl Tokens {
 		Poll::Ready(answer(&state).expect("checked answered"))
 	}
 
+	/// Watch the peer's verdict on `token` and the grant it holds, while it is configured, the
+	/// connection credential the latest dial carried, or a replaced token whose grant is still
+	/// held. Any other token reads as unanswered with no grant, and is watched again once a set
+	/// presents it.
+	///
+	/// Unlike [`answered`](Self::answered), it follows the token past its first verdict: a
+	/// revocation turns it into a refusal, and it presents nothing new to the peer.
+	pub fn watch(&self, token: &Token) -> TokenWatch {
+		let mut watch = TokenWatch {
+			handle: self.handle.clone(),
+			token: token.clone(),
+			last: TokenStatus::default(),
+		};
+		watch.last = watch.peek();
+		watch
+	}
+
 	/// Decide what a dial to `url` would present, leaving the live session's tokens untouched
 	/// until [`commit`](Self::commit).
 	pub(crate) fn preview(&self, url: &Url) -> Dial {
@@ -182,6 +199,7 @@ impl Tokens {
 		let configured = state.configured.as_mut().expect("built by Tokens::new");
 		configured.dialed = Some(dial.connection.clone());
 		configured.session = None;
+		configured.kept = None;
 		configured.unsupported = false;
 		state.hold();
 	}
@@ -211,6 +229,15 @@ impl Tokens {
 		// A session that closed before this bound it has its answer already.
 		state.record();
 	}
+
+	/// The peer refused the latest [`commit`](Self::commit)ted dial with `err` before it built a
+	/// session, such as with HTTP 401, which answers the connection credential it carried.
+	#[cfg(feature = "async")]
+	pub(crate) fn refused(&self, err: Error) {
+		let mut state = self.handle.state.lock();
+		state.configured.as_mut().expect("built by Tokens::new").session = Some(Connected::Refused(err));
+		state.record();
+	}
 }
 
 /// The configured tokens a [`Tokens`] presents, kept on its handle's state so each verdict
@@ -224,9 +251,11 @@ pub(super) struct Configured {
 	/// The tokens held on their own AUTH streams, by their id among the handle's tokens.
 	held: Vec<(Token, u64)>,
 	/// Tokens a change replaced, kept presented until every held token has its answer.
-	retiring: Vec<u64>,
-	/// The latest dial's session, once it connected.
+	retiring: Vec<(Token, u64)>,
+	/// The latest dial's session, once it connected or the peer refused it.
 	session: Option<Connected>,
+	/// The latest verdict that session gave the connection credential, kept past its drop.
+	kept: Option<Result<()>>,
 	/// The tokens the latest sets newly presented whose verdict is not yet known.
 	fresh: Vec<Token>,
 	/// The first verdict on the latest set.
@@ -242,6 +271,8 @@ enum Connected {
 	Accepted { link: u64 },
 	/// Its own AUTH stream on that session.
 	Slot { link: u64, id: u64 },
+	/// The peer refused the dial before any session, such as with HTTP 401.
+	Refused(Error),
 }
 
 impl Configured {
@@ -254,11 +285,11 @@ impl Configured {
 			.then_some(connection)
 	}
 
-	/// The peer's verdict on the connection credential, `None` while it has none or no
-	/// session is live.
+	/// The answer to the connection credential, even if the session closed after a refusal.
 	fn credential(&self, state: &State) -> Option<Result<()>> {
 		let (link, id) = match self.session.as_ref()? {
 			Connected::Slot { link, id } => (link, id),
+			Connected::Refused(err) => return Some(Err(err.clone())),
 			Connected::Accepted { link } => {
 				let link = state.links.get(link)?;
 				let awaiting = link.acceptance == super::Acceptance::Awaiting;
@@ -273,18 +304,53 @@ impl Configured {
 			}
 		};
 		let link = state.links.get(link)?;
-		if let Some(err) = &link.closed {
-			// Cut off unanswered, like a session that closed before accepting it.
-			return link.cut.contains(id).then(|| Err(err.clone()));
-		}
-		let slot = link.slots.get(id)?;
-		match slot.phase.ended() {
+		match (&link.slots.get(id)?.verdict, &link.closed) {
 			// The moq-transport SETUP that carried it accepted it before the peer declined AUTH.
-			Some(Error::Stream(crate::StreamError::NotSupported)) => Some(Ok(())),
-			Some(err) => Some(Err(err.clone())),
-			None if slot.phase.answered() => Some(Ok(())),
-			// Unanswered, or waiting out a refusal that may pass.
-			None => None,
+			(Some(Err(Error::Stream(crate::StreamError::NotSupported))), _) => Some(Ok(())),
+			(Some(verdict), _) => Some(verdict.clone()),
+			// Closed before the peer answered: the close is the answer, since the connection
+			// keeps redialing with the same credential and nothing else would answer.
+			(None, Some(err)) => Some(Err(err.clone())),
+			(None, None) => None,
+		}
+	}
+
+	/// The latest verdict on the connection credential: [`credential`](Self::credential), kept
+	/// past its session's drop until the next dial.
+	fn standing(&self, state: &State) -> Option<Result<()>> {
+		self.credential(state).or_else(|| self.kept.clone())
+	}
+
+	/// Where the peer stands on `token`, for [`Tokens::watch`].
+	fn status(&self, state: &State, token: &Token) -> TokenStatus {
+		let find = |list: &[(Token, u64)]| list.iter().find(|(held, _)| held == token).map(|(_, id)| *id);
+		let dialed = self.dialed.as_ref().and_then(|dialed| dialed.as_deref()) == Some(token.as_str());
+		if let Some(id) = find(&self.held) {
+			return held_status(state, id);
+		}
+		// A bound session's SETUP verdict on the token it carried outranks a predecessor's
+		// AUTH stream still retiring it.
+		if dialed && self.session.is_some() {
+			return self.credential_status(state);
+		}
+		if let Some(id) = find(&self.retiring) {
+			return held_status(state, id);
+		}
+		match dialed {
+			true => self.credential_status(state),
+			false => TokenStatus::default(),
+		}
+	}
+
+	/// Where the peer stands on the latest dial's connection credential.
+	fn credential_status(&self, state: &State) -> TokenStatus {
+		let grant = match self.session.as_ref() {
+			Some(&Connected::Slot { link, id }) => Selector::Setup { link, id }.current(state).cloned(),
+			_ => None,
+		};
+		TokenStatus {
+			verdict: self.standing(state),
+			grant,
 		}
 	}
 
@@ -378,6 +444,10 @@ impl State {
 	/// dropped one takes away where it came from.
 	pub(super) fn record(&mut self) {
 		let Some(configured) = &self.configured else { return };
+		let kept = configured.standing(self);
+		let configured = self.configured.as_mut().expect("checked configured");
+		configured.kept = kept;
+		let configured = self.configured.as_ref().expect("checked configured");
 		if configured.answer.is_some() {
 			return;
 		}
@@ -427,7 +497,7 @@ impl State {
 		}
 		let configured = self.configured.as_mut().expect("checked configured");
 		let old = std::mem::replace(&mut configured.held, held);
-		for (_, id) in old {
+		for (token, id) in old {
 			if self.configured(id) {
 				continue;
 			}
@@ -440,7 +510,12 @@ impl State {
 				.any(|link| link.slots.get(&id).is_some_and(|slot| slot.phase.grant().is_some()));
 
 			match granted {
-				true => self.configured.as_mut().expect("checked configured").retiring.push(id),
+				true => self
+					.configured
+					.as_mut()
+					.expect("checked configured")
+					.retiring
+					.push((token, id)),
 				false => self.withdraw(id),
 			}
 		}
@@ -466,10 +541,106 @@ impl State {
 			return;
 		}
 		let retiring = std::mem::take(&mut self.configured.as_mut().expect("checked configured").retiring);
-		for id in retiring {
+		for (_, id) in retiring {
 			self.withdraw(id);
 		}
 	}
+}
+
+/// Where the peer stands on one configured token, from [`TokenWatch`].
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct TokenStatus {
+	/// The peer's latest verdict: `None` while it has none, such as before the first dial,
+	/// `Ok` once granted, in band or as the connection credential a dial carried, and an error
+	/// once it ends: the refusal or revocation as [`Error::Session`],
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the session cannot
+	/// carry it in band, the close of a session that never answered the connection credential
+	/// it carried, the peer refusing a dial before any session (such as with HTTP 401) for the
+	/// connection credential that dial carried, or the handle's end for a token held in band.
+	/// Any other dial that fails before it yields a session answers nothing here:
+	/// [`answered`](Tokens::answered) reports it.
+	pub verdict: Option<Result<()>>,
+	/// Its own grant on the live session: `None` until the peer grants it in band, while no
+	/// session is live, and once it ends.
+	pub grant: Option<Grant>,
+}
+
+impl TokenStatus {
+	/// Whether `other` reads the same. Errors are compared by outcome alone: a verdict ends a
+	/// token for good, and a token presented again reads as unanswered first.
+	fn same(&self, other: &Self) -> bool {
+		let outcome = |status: &Self| status.verdict.as_ref().map(Result::is_ok);
+		outcome(self) == outcome(other) && self.grant == other.grant
+	}
+}
+
+/// Watches one configured token's [`TokenStatus`], from [`Tokens::watch`].
+pub struct TokenWatch {
+	handle: Handle,
+	token: Token,
+	last: TokenStatus,
+}
+
+impl TokenWatch {
+	/// The token's status right now.
+	pub fn peek(&self) -> TokenStatus {
+		status(&self.handle.state.read(), &self.token)
+	}
+
+	/// The token's status once it differs from the last one this watch returned (or saw at
+	/// creation).
+	///
+	/// # Errors
+	///
+	/// The handle's end, once nothing will change the status again.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<TokenStatus>> {
+		let (token, last) = (&self.token, &self.last);
+		let state = match self.handle.state.poll(waiter, |state| {
+			match state.closed.is_some() || !status(state, token).same(last) {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}) {
+			Poll::Ready(state) => state,
+			Poll::Pending => return Poll::Pending,
+		};
+		let current = status(&state, &self.token);
+		if !current.same(&self.last) {
+			self.last = current.clone();
+			return Poll::Ready(Ok(current));
+		}
+		Poll::Ready(Err(state.closed.clone().expect("checked closed")))
+	}
+}
+
+/// Where the peer stands on the token held on its own AUTH stream as `id`.
+fn held_status(state: &State, id: u64) -> TokenStatus {
+	let grant = Selector::Token(id).current(state).cloned();
+	let verdict = state
+		.tokens
+		.get(&id)
+		.and_then(|entry| match (&entry.ended, &entry.answered) {
+			(Some(err), _) => Some(Err(err.clone())),
+			// Granted in band by some session, whatever an earlier one first answered.
+			(None, _) if grant.is_some() || entry.inband => Some(Ok(())),
+			(None, Some(Ok(Answer::Granted))) => Some(Ok(())),
+			// Taken only for the requests that name it, and a configured token rides none.
+			(None, Some(Ok(Answer::Requests))) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
+			(None, Some(Err(err))) => Some(Err(err.clone())),
+			(None, None) => None,
+		});
+	TokenStatus { verdict, grant }
+}
+
+/// `token`'s status on a handle a [`Tokens`] built.
+fn status(state: &State, token: &Token) -> TokenStatus {
+	state
+		.configured
+		.as_ref()
+		.expect("built by Tokens::new")
+		.status(state, token)
 }
 
 /// Each of `tokens` once, in order.

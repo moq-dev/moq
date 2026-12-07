@@ -428,25 +428,43 @@ impl Held {
 
 impl SendStream {
 	/// Box a stream, keeping its own send-group type behind the boundary.
-	#[cfg(test)]
-	pub(crate) fn new(stream: impl poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync) -> Self {
+	pub(crate) fn new(
+		stream: impl poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync + 'static,
+	) -> Self {
 		Self(Sender::Own(Held::new(Box::new(stream))))
 	}
 
-	fn own(stream: impl poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync + 'static) -> Self {
-		Self(Sender::Own(Held::new(Box::new(stream))))
-	}
-
-	/// Run `f` on the transport's stream, then leave the session's list if `unlist`.
-	fn with<T>(&mut self, unlist: bool, f: impl FnOnce(&mut Held) -> T) -> T {
+	/// Run `f` on the transport's stream.
+	fn with<T>(&mut self, f: impl FnOnce(&mut Held) -> T) -> T {
 		match &mut self.0 {
 			Sender::Own(held) => f(held),
+			Sender::Listed(listing) => f(&mut listing.listed.lock().stream),
+		}
+	}
+
+	/// Read the transport's stream through `f`.
+	fn read<T>(&self, f: impl FnOnce(&Held) -> T) -> T {
+		match &self.0 {
+			Sender::Own(held) => f(held),
+			Sender::Listed(listing) => f(&listing.listed.lock().stream),
+		}
+	}
+
+	/// End the stream with `f` and leave the session's list, failing instead once the session
+	/// preempted it, checked under the same lock so a preemption cannot slip in between.
+	fn end<T>(&mut self, f: impl FnOnce(&mut Held) -> T) -> Result<T, Error> {
+		match &mut self.0 {
+			Sender::Own(held) => Ok(f(held)),
 			Sender::Listed(listing) => {
-				let res = f(&mut listing.listed.lock().stream);
-				if unlist {
-					listing.unlist();
-				}
-				res
+				let res = {
+					let mut state = listing.listed.lock();
+					if let Some(err) = state.preempted() {
+						return Err(err);
+					}
+					f(&mut state.stream)
+				};
+				listing.unlist();
+				Ok(res)
 			}
 		}
 	}
@@ -454,21 +472,21 @@ impl SendStream {
 	/// From now on, every reset of the stream, a preemption included, still delivers the bytes
 	/// written so far. Dropping it unreset leaves that to the transport's own drop.
 	pub(crate) fn hold(&mut self) {
-		self.with(false, |held| held.floor = Some(held.stream.offset()));
+		self.with(|held| held.floor = Some(held.stream.offset()));
 	}
 
 	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
 	pub(crate) fn held(&self) -> bool {
-		self.get().held().floor.is_some()
+		self.read(|held| held.floor.is_some())
 	}
 
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
 	pub(crate) fn held_acked(&self) -> bool {
-		let read = self.get();
-		let held = read.held();
-		held.floor
-			.as_ref()
-			.is_some_and(|floor| matches!(held.stream.poll_acked(&kio::Waiter::noop(), floor), Poll::Ready(Ok(()))))
+		self.read(|held| {
+			held.floor
+				.as_ref()
+				.is_some_and(|floor| matches!(held.stream.poll_acked(&kio::Waiter::noop(), floor), Poll::Ready(Ok(()))))
+		})
 	}
 
 	/// Whether the session reset the stream to make room for a higher-ranked one.
@@ -500,36 +518,6 @@ impl SendStream {
 				res
 			}
 		}
-	}
-
-	fn get(&self) -> Read<'_> {
-		match &self.0 {
-			Sender::Own(held) => Read::Own(held),
-			Sender::Listed(listing) => Read::Listed(listing.listed.lock()),
-		}
-	}
-}
-
-/// A boxed stream borrowed for a read through `&self`.
-enum Read<'a> {
-	Own(&'a Held),
-	Listed(std::sync::MutexGuard<'a, ListedState>),
-}
-
-impl Read<'_> {
-	fn held(&self) -> &Held {
-		match self {
-			Read::Own(held) => held,
-			Read::Listed(state) => &state.stream,
-		}
-	}
-}
-
-impl std::ops::Deref for Read<'_> {
-	type Target = dyn ErasedSend;
-
-	fn deref(&self) -> &Self::Target {
-		self.held().stream.as_ref()
 	}
 }
 
@@ -649,10 +637,7 @@ impl RecvStream {
 			session,
 			held: None,
 			pacing: OnceLock::new(),
-			shaped: None,
-			unshaped: false,
-			probed: false,
-			slot: None,
+			shaping: Shaping::Unasked { slot: None },
 		}))
 	}
 
@@ -706,14 +691,19 @@ struct Budgeted<T> {
 	/// Read from the session's receive windows when ingest first paces the stream, so one
 	/// that arrived before admission widened them paces at the wider ones.
 	pacing: OnceLock<Pacing>,
-	/// The window last set with [`poll::RecvStream::set_window`], `None` for the full credit.
-	shaped: Option<u64>,
+	shaping: Shaping,
+}
+
+/// Whether the transport shapes a stream's credit, learned the first time its window is set.
+/// A `slot` is the stream's among the session's shaped streams, taken on first use and given
+/// back once the stream drops or turns out unshaped.
+enum Shaping {
+	/// No window set yet, so the stream holds its full credit.
+	Unasked { slot: Option<u64> },
 	/// The transport cannot set a stream's window, so a paused stream holds its full credit.
-	unshaped: bool,
-	/// Whether the transport has been asked yet to set the stream's window.
-	probed: bool,
-	/// The stream's slot among the session's shaped streams, until it drops.
-	slot: Option<u64>,
+	Unsupported,
+	/// The window last set with [`poll::RecvStream::set_window`].
+	Shaped { window: u64, slot: Option<u64> },
 }
 
 impl<T> Budgeted<T> {
@@ -730,22 +720,24 @@ impl<T> Budgeted<T> {
 	/// The credit this stream lets the peer send past the room its group has left, from its
 	/// slot, taking one on first use; see [`Pacing::allowance`].
 	fn allowance(&mut self, pacing: &Pacing) -> u64 {
-		let slot = match self.slot {
-			Some(slot) => slot,
+		let (Shaping::Unasked { slot } | Shaping::Shaped { slot, .. }) = &mut self.shaping else {
+			return 0;
+		};
+		let slot = match slot {
+			Some(slot) => *slot,
 			None => {
 				let Some(shared) = self.session.upgrade() else {
 					return 0;
 				};
-				let slot = shared.slots.lock().expect("slots poisoned").take();
-				*self.slot.insert(slot)
+				*slot.insert(shared.slots.lock().expect("slots poisoned").take())
 			}
 		};
 		pacing.allowance(slot)
 	}
 
 	/// Give the slot back, once the stream drops or its transport cannot shape credit.
-	fn free(&mut self) {
-		if let Some(slot) = self.slot.take()
+	fn free(&mut self, slot: Option<u64>) {
+		if let Some(slot) = slot
 			&& let Some(shared) = self.session.upgrade()
 		{
 			shared.slots.lock().expect("slots poisoned").give(slot);
@@ -767,15 +759,18 @@ impl<T: poll::RecvStream> Budgeted<T> {
 	/// Set the stream's window to `window`, returning the connection credit it may hold, or
 	/// `None` once the transport turned out not to support it.
 	fn set_window(&mut self, window: u64) -> Option<u64> {
-		if self.unshaped {
-			return None;
-		}
+		let slot = match self.shaping {
+			Shaping::Unsupported => return None,
+			Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } => slot,
+		};
 		let credit = self.stream.set_window(window);
-		self.unshaped = credit.is_none();
-		if self.unshaped {
-			self.free();
-		}
-		self.shaped = credit.map(|_| window);
+		self.shaping = match credit {
+			Some(_) => Shaping::Shaped { window, slot },
+			None => {
+				self.free(slot);
+				Shaping::Unsupported
+			}
+		};
 		credit
 	}
 }
@@ -783,7 +778,9 @@ impl<T: poll::RecvStream> Budgeted<T> {
 impl<T> Drop for Budgeted<T> {
 	fn drop(&mut self) {
 		self.release();
-		self.free();
+		if let Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } = self.shaping {
+			self.free(slot);
+		}
 	}
 }
 
@@ -927,7 +924,7 @@ fn unbox<'a, G: 'static>(options: SendOptions<'a, Group>) -> SendOptions<'a, G> 
 }
 
 fn bi<S: poll::Boxable>((send, recv): poll::BiStreams<S>, budget: Budget) -> (SendStream, RecvStream) {
-	(SendStream::own(send), RecvStream::budgeted(recv, budget))
+	(SendStream::new(send), RecvStream::budgeted(recv, budget))
 }
 
 impl<S: poll::Boxable> ErasedSession for S {
@@ -942,7 +939,7 @@ impl<S: poll::Boxable> ErasedSession for S {
 
 	fn poll_open_uni(&self, waiter: &kio::Waiter, options: SendOptions<'_, Group>) -> Poll<Result<SendStream, Error>> {
 		poll::Session::poll_open_uni(self, waiter, unbox(options))
-			.map(|res| res.map(SendStream::own).map_err(Error::new))
+			.map(|res| res.map(SendStream::new).map_err(Error::new))
 	}
 
 	fn poll_open_bi(
@@ -1127,11 +1124,10 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		let pacing = self.pacing();
 		// Whether the transport shapes credit decides the window, so ask before the first one
 		// rather than learn it from the first shaping that moves.
-		if pacing.cap > 0 && !self.probed {
-			self.probed = true;
+		if pacing.cap > 0 && matches!(self.shaping, Shaping::Unasked { .. }) {
 			Budgeted::set_window(self, pacing.stream);
 		}
-		match self.unshaped || pacing.cap == 0 {
+		match matches!(self.shaping, Shaping::Unsupported) || pacing.cap == 0 {
 			true => pacing.window,
 			// A shaped stream holds a stream window less once paused, so its group holds it
 			// instead, and a paced reader has as much buffered ahead as before.
@@ -1151,19 +1147,23 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 	fn shaper(&mut self) -> Shaper {
 		let pacing = self.pacing();
 		// Nothing is shared without a connection window, so nothing needs to stay small.
-		if pacing.cap == 0 || self.unshaped {
-			return Shaper::default();
-		}
+		let current = match self.shaping {
+			Shaping::Unasked { .. } if pacing.cap > 0 => pacing.stream,
+			Shaping::Shaped { window, .. } if pacing.cap > 0 => window,
+			_ => return Shaper::default(),
+		};
 		Shaper {
 			active: true,
 			stream: pacing.stream,
 			allowance: self.allowance(&pacing),
-			current: self.shaped.unwrap_or(pacing.stream),
+			current,
 		}
 	}
 
 	fn shaped(&mut self, window: u64) {
-		self.shaped = Some(window);
+		if let Shaping::Unasked { slot } | Shaping::Shaped { slot, .. } = self.shaping {
+			self.shaping = Shaping::Shaped { window, slot };
+		}
 	}
 
 	fn pause(&mut self) -> bool {
@@ -1184,7 +1184,8 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		let pacing = self.pacing();
 		// The least it could hold, checked first, so a stream past the cap reads on without
 		// taking the transport's lock.
-		let least = match self.unshaped {
+		let unshaped = matches!(self.shaping, Shaping::Unsupported);
+		let least = match unshaped {
 			true => receive.stream,
 			false => 0,
 		};
@@ -1192,7 +1193,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 			return false;
 		}
 		// A transport that shapes says what the stream holds; any other holds its full credit.
-		let credit = match self.unshaped {
+		let credit = match unshaped {
 			true => None,
 			false => {
 				let allowance = self.allowance(&pacing);
@@ -1334,11 +1335,11 @@ impl poll::SendStream for SendStream {
 	type Offset = Offset;
 
 	fn offset(&self) -> Offset {
-		self.get().offset()
+		self.read(|held| held.stream.offset())
 	}
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
-		self.get().poll_acked(waiter, offset)
+		self.read(|held| held.stream.poll_acked(waiter, offset))
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {
@@ -1353,43 +1354,28 @@ impl poll::SendStream for SendStream {
 		if let Sender::Listed(listing) = &self.0 {
 			listing.listed.lock().priority = priority;
 		}
-		self.with(false, |held| held.stream.set_priority(priority))
+		self.with(|held| held.stream.set_priority(priority))
 	}
 
 	fn set_group(&mut self, group: &Group) {
 		if let Sender::Listed(listing) = &self.0 {
 			listing.listed.lock().group = Some(group.rank.clone());
 		}
-		self.with(false, |held| held.stream.set_group(group))
+		self.with(|held| held.stream.set_group(group))
 	}
 
 	fn finish(&mut self) -> Result<(), Error> {
-		if let Sender::Listed(listing) = &self.0
-			&& let Some(err) = listing.listed.lock().preempted()
-		{
-			return Err(err);
-		}
-		self.with(true, |held| held.stream.finish())
+		self.end(|held| held.stream.finish())?
 	}
 
-	/// Resets at the [held](Self::hold) offset once there is one.
+	/// Resets at the [held](Self::hold) offset once there is one; a preempted stream keeps the
+	/// code it was reset with.
 	fn reset(&mut self, code: u32) {
-		// A preempted stream keeps the code it was reset with.
-		if let Sender::Listed(listing) = &self.0
-			&& listing.listed.lock().preempted
-		{
-			return;
-		}
-		self.with(true, |held| held.reset(code))
+		let _ = self.end(|held| held.reset(code));
 	}
 
 	fn reset_at(&mut self, offset: &Offset, code: u32) {
-		if let Sender::Listed(listing) = &self.0
-			&& listing.listed.lock().preempted
-		{
-			return;
-		}
-		self.with(true, |held| held.stream.reset_at(offset, code))
+		let _ = self.end(|held| held.stream.reset_at(offset, code));
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {

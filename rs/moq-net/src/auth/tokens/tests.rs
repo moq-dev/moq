@@ -212,7 +212,10 @@ fn an_unanswered_replacement_is_withdrawn_when_replaced() {
 	set.set(tokens(&["connection", "second"]));
 	assert!(!presented(&set, first), "the unanswered replacement is still presented");
 	assert!(presented(&set, old), "the granted token was withdrawn before an answer");
-	assert_eq!(set.handle.state.read().configured.as_ref().unwrap().retiring, [old]);
+	assert_eq!(
+		set.handle.state.read().configured.as_ref().unwrap().retiring,
+		[(tokens(&["old"]).remove(0), old)]
+	);
 
 	session.link.grant(id(&set, "second"), Grant::all());
 	ok(&set);
@@ -333,14 +336,23 @@ fn a_credential_refused_before_the_server_setup_is_no_grant() {
 /// A refusal that closes the session before the reconnect loop binds it still answers.
 #[test]
 fn a_credential_refused_before_the_session_is_bound_is_no_grant() {
-	let set = Tokens::new(tokens(&["connection"]));
-	let presented = set.preview(&"moqt://relay.example.com/".parse().unwrap());
-	set.commit(&presented);
-	let link = Link::attach(&set.handle, false, false).unwrap();
-	link.await_acceptance();
-	link.close(Error::Session(SessionError::Unauthorized));
-	set.connect(link.id(), None);
-	refused(&set, SessionError::Unauthorized);
+	for auth in [false, true] {
+		let set = Tokens::new(tokens(&["connection"]));
+		let presented = set.preview(&"moqt://relay.example.com/".parse().unwrap());
+		set.commit(&presented);
+		let link = Link::attach(&set.handle, auth, false).unwrap();
+		link.await_acceptance();
+		let credential = auth.then(|| link.present(Bytes::new(), true).unwrap());
+		let session = Session { link, credential };
+		if auth {
+			session.refuse(session.credential(), SessionError::Unauthorized);
+			session.link.close(Error::Transport("lost".into()));
+		} else {
+			session.link.close(Error::Session(SessionError::Unauthorized));
+		}
+		set.connect(session.link.id(), session.credential.as_ref());
+		refused(&set, SessionError::Unauthorized);
+	}
 }
 
 /// The connection credential revoked after its grant refuses a later set that keeps it.
@@ -535,6 +547,187 @@ fn a_unix_credential_joins_the_path_target() {
 		// The rewritten target is read back as already carrying the credential.
 		assert_eq!(jwt(&dialed).as_deref(), Some("a"));
 	}
+}
+
+fn token(name: &str) -> Token {
+	name.parse().unwrap()
+}
+
+fn room(path: &str) -> Grant {
+	Grant {
+		subscribe: [path.parse::<crate::Prefix>().unwrap()].into_iter().collect(),
+		..Default::default()
+	}
+}
+
+/// The verdict a watch on `name` reads: `None`, `Some(Ok)`, or the session code refusing it.
+fn verdict(set: &Tokens, name: &str) -> Option<std::result::Result<(), SessionError>> {
+	set.watch(&token(name)).peek().verdict.map(|verdict| {
+		verdict.map_err(|err| match err {
+			Error::Session(code) => code,
+			err => panic!("not a refusal: {err:?}"),
+		})
+	})
+}
+
+fn grant_of(set: &Tokens, name: &str) -> Option<Grant> {
+	set.watch(&token(name)).peek().grant
+}
+
+/// With another token granting the same path, each configured token reports its own
+/// verdict: a refusal names the refused token alone, and so does a later revocation.
+#[test]
+fn each_configured_token_reports_its_own_verdict() {
+	let set = Tokens::new(tokens(&["primary", "alpha", "beta"]));
+	let session = dial(&set, true, false);
+	assert_eq!(verdict(&set, "alpha"), None);
+	session.link.grant(session.credential(), room("room"));
+	session.refuse(id(&set, "alpha"), SessionError::Unauthorized);
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	assert_eq!(grant_of(&set, "primary"), Some(room("room")));
+	assert_eq!(verdict(&set, "alpha"), Some(Err(SessionError::Unauthorized)));
+	assert_eq!(verdict(&set, "beta"), None, "the refusal of another token answered it");
+	assert!(matches!(answered(&set), Poll::Ready(Err(_))));
+
+	// The same with the roles swapped, and a revocation after a grant of the same path.
+	let set = Tokens::new(tokens(&["primary", "alpha", "beta"]));
+	let session = dial(&set, true, false);
+	session.link.grant(session.credential(), room("room"));
+	session.link.grant(id(&set, "alpha"), room("room"));
+	session.link.grant(id(&set, "beta"), room("room"));
+	ok(&set);
+	session.refuse(id(&set, "beta"), SessionError::Expired);
+	assert_eq!(verdict(&set, "alpha"), Some(Ok(())));
+	assert_eq!(grant_of(&set, "alpha"), Some(room("room")));
+	assert_eq!(verdict(&set, "beta"), Some(Err(SessionError::Expired)));
+	assert_eq!(grant_of(&set, "beta"), None);
+	ok(&set);
+}
+
+/// The connection credential a dial carried reports the session's verdict on it, which a
+/// later revocation turns into a refusal and the session's drop keeps until the next dial.
+#[test]
+fn the_connection_credential_reports_its_verdict() {
+	let set = Tokens::new(tokens(&["primary", "alpha"]));
+	let session = dial(&set, true, false);
+	session.link.grant(session.credential(), room("room"));
+	let mut watch = set.watch(&token("primary"));
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	session.refuse(session.credential(), SessionError::Unauthorized);
+	let changed = watch.poll_changed(&kio::Waiter::noop());
+	assert!(
+		matches!(&changed, Poll::Ready(Ok(status)) if status.verdict.as_ref().is_some_and(Result::is_err)),
+		"{changed:?}"
+	);
+	assert_eq!(verdict(&set, "primary"), Some(Err(SessionError::Unauthorized)));
+
+	session.lost();
+	assert_eq!(
+		verdict(&set, "primary"),
+		Some(Err(SessionError::Unauthorized)),
+		"the drop lost the verdict"
+	);
+	let _next = dial(&set, true, false);
+	assert_eq!(verdict(&set, "primary"), None, "the next dial is answered anew");
+}
+
+/// A session that closes after granting the connection credential keeps that verdict until the
+/// next dial, even once it drops.
+#[test]
+fn a_granted_connection_credential_outlives_its_session() {
+	let set = Tokens::new(tokens(&["primary"]));
+	let session = dial(&set, true, false);
+	session.grant_credential();
+	session.link.close(Error::Transport("lost".into()));
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	assert_eq!(grant_of(&set, "primary"), None, "no session is live");
+	drop(session);
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+}
+
+/// A granted credential whose stream is lost as its session closes, or ends without the
+/// peer's verdict while it drains, stays granted: neither is a refusal.
+#[test]
+fn a_granted_credential_lost_with_its_session_is_no_refusal() {
+	let lost = || Error::Transport("lost".into());
+	let set = Tokens::new(tokens(&["primary"]));
+	let session = dial(&set, true, false);
+	session.grant_credential();
+	// The stream errors before the close reaches the link, so the driver presents it again.
+	assert!(session.link.retry(session.credential(), &lost()).is_some());
+	session.link.close(lost());
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	ok(&set);
+
+	let set = Tokens::new(tokens(&["primary"]));
+	let session = dial(&set, true, false);
+	session.grant_credential();
+	session.link.ended(session.credential(), lost());
+	session.link.close(lost());
+	assert_eq!(verdict(&set, "primary"), Some(Ok(())));
+	ok(&set);
+}
+
+/// A token first taken only for requests, then granted in band, stays granted once that
+/// session drops: the earlier answer is no longer the latest.
+#[test]
+fn a_later_grant_outranks_a_requests_answer() {
+	let set = Tokens::new(tokens(&["primary", "old"]));
+	dial(&set, false, true).lost();
+	assert!(matches!(set.watch(&token("old")).peek().verdict, Some(Err(_))));
+	let session = dial(&set, true, false);
+	session.link.grant(id(&set, "old"), room("room"));
+	session.lost();
+	assert_eq!(verdict(&set, "old"), Some(Ok(())));
+	assert_eq!(grant_of(&set, "old"), None);
+}
+
+/// A replaced token stays observable while its grant is held, until its replacement answers.
+#[test]
+fn a_retiring_token_stays_observable_while_its_grant_is_held() {
+	let set = Tokens::new(tokens(&["primary", "old"]));
+	let session = dial(&set, true, false);
+	session.grant_credential();
+	session.link.grant(id(&set, "old"), room("room"));
+	set.set(tokens(&["primary", "new"]));
+	assert_eq!(verdict(&set, "old"), Some(Ok(())));
+	assert_eq!(grant_of(&set, "old"), Some(room("room")));
+	assert_eq!(verdict(&set, "new"), None);
+
+	session.link.grant(id(&set, "new"), room("room"));
+	assert_eq!(verdict(&set, "new"), Some(Ok(())));
+	assert_eq!(verdict(&set, "old"), None, "a withdrawn token is no longer presented");
+	assert_eq!(grant_of(&set, "old"), None);
+}
+
+/// A watch wakes on its token's change alone and ends with the handle.
+#[test]
+fn a_watch_follows_its_token_until_the_handle_ends() {
+	let set = Tokens::new(tokens(&["primary", "alpha", "beta"]));
+	let session = dial(&set, true, false);
+	let mut watch = set.watch(&token("alpha"));
+	let waiter = kio::Waiter::noop();
+	assert!(watch.poll_changed(&waiter).is_pending());
+	session.link.grant(id(&set, "beta"), room("room"));
+	assert!(watch.poll_changed(&waiter).is_pending(), "woke on another token");
+	session.link.grant(id(&set, "alpha"), room("room"));
+	let changed = watch.poll_changed(&waiter);
+	assert!(
+		matches!(&changed, Poll::Ready(Ok(status)) if status.grant == Some(room("room"))),
+		"{changed:?}"
+	);
+
+	set.handle().abort(Error::Session(SessionError::Unauthorized));
+	let ended = watch.poll_changed(&waiter);
+	assert!(
+		matches!(&ended, Poll::Ready(Ok(status)) if status.verdict.as_ref().is_some_and(Result::is_err)),
+		"{ended:?}"
+	);
+	let ended = watch.poll_changed(&waiter);
+	assert!(
+		matches!(ended, Poll::Ready(Err(Error::Session(SessionError::Unauthorized)))),
+		"{ended:?}"
+	);
 }
 
 #[test]

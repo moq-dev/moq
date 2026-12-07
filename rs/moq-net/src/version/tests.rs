@@ -35,5 +35,27 @@ fn lite_08_wip_is_opt_in_only() {
 	assert!(!ALPNS.contains(&wip.alpn()));
 	assert_eq!(Versions::from(wip).alpns(), [wip.alpn()]);
 	// A `moql` session negotiates it in SETUP once a caller names it.
-	assert!(Versions::from(wip).filter(&NEGOTIATED.into()).is_some());
+	assert!(Versions::from(wip).lite().is_some());
+}
+
+#[test]
+fn table_round_trips() {
+	for &version in Version::ALL {
+		assert_eq!(Version::from_code(version.code()), Some(version));
+		assert_eq!(version.as_str().parse::<Version>(), Ok(version));
+	}
+}
+
+#[test]
+fn pinned_alpns() {
+	for &version in Version::ALL {
+		let pinned = Version::pinned(version.alpn());
+		match version.alpn() {
+			// The shared `moql` ALPN negotiates its version in SETUP.
+			ALPN_LITE => assert_eq!(pinned, None),
+			_ => assert_eq!(pinned, Some(version)),
+		}
+	}
+	assert_eq!(Version::pinned("moq-lite-08"), None);
+	assert_eq!(Version::pinned("h3"), None);
 }

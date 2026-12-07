@@ -6,7 +6,7 @@ use std::{
 	sync::{Arc, Mutex},
 };
 
-use crate::ALPN_LITE_05;
+use crate::{ALPN_18, ALPN_22, ALPN_LITE_05};
 use bytes::Bytes;
 
 fn occurrences(log: &crate::lite::test_transport::Log, needle: &[u8]) -> usize {
@@ -791,11 +791,7 @@ async fn anonymous_peer_hop_filters_routes_from_server_session() {
 	let log = transport.log.clone();
 	let version = ietf::Version::Draft18;
 	let request = Handshake {
-		path: None,
-		role: None,
-		origin: None,
-		token: None,
-		peer_implementation: None,
+		peer: Peer::default(),
 		assigned_node: crate::NodeId::random(),
 		auth: crate::auth::Link::ietf(),
 		timer: Timer::new(None),
