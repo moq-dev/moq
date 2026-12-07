@@ -43,6 +43,8 @@ fn route_stream(node: &crate::route::Node) -> crate::route::node::Stream {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role: relay::Role::Scoped(Vec::new()),
 	};
 	let stream = node.connect(1, port).unwrap();

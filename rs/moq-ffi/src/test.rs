@@ -1242,7 +1242,7 @@ async fn raw_audio_frame_durations() {
 }
 
 /// An absent frame duration takes the codec's own frame, and AAC, which encodes only
-/// through a platform encoder, is refused where there is none.
+/// through a platform encoder, opens where there is one and is refused elsewhere.
 #[tokio::test]
 async fn raw_audio_codec_default_frame() {
 	use crate::audio::*;
@@ -1284,7 +1284,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_the_platform_encodes(aac);
+	aac_opens_where_encoded(aac);
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1302,15 +1302,17 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_the_platform_encodes(aac);
+	aac_opens_where_encoded(aac);
 
 	broadcast.close().unwrap();
 }
 
-/// AudioToolbox encodes AAC on macOS and iOS; every other host refuses it.
-fn aac_opens_where_the_platform_encodes(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
-	if cfg!(any(target_os = "macos", target_os = "ios")) {
-		aac.expect("AudioToolbox encodes AAC").finish().unwrap();
+/// AAC opens through a platform encoder (AudioToolbox on macOS and iOS, Media
+/// Foundation on Windows), whose frames are 1024 samples, and is refused on hosts
+/// with no platform encoder.
+fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
+	if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
+		aac.expect("the platform encodes AAC").finish().unwrap();
 		return;
 	}
 	let Err(MoqError::Audio { reason: message }) = aac else {

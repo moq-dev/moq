@@ -16,7 +16,7 @@ use crate::pcm;
 use crate::{Error, Format, Layout};
 
 /// Samples per channel in one AAC-LC frame.
-const AAC_FRAME_SIZE: usize = 1024;
+pub(super) const AAC_FRAME_SIZE: usize = 1024;
 
 /// The audioObjectType of AAC-LC (ISO 14496-3 Table 1.17), `mp4a.40.2`.
 const AAC_LC: u8 = 2;
@@ -141,10 +141,13 @@ pub struct Config {
 	/// Layout accepted by the codec.
 	///
 	/// AAC takes the layouts its channelConfiguration names: mono, stereo, 3.0,
-	/// 4.0, 5.0, 5.1, and 7.1.
+	/// 4.0, 5.0, 5.1, and 7.1. Windows' Media Foundation encoder codes mono,
+	/// stereo, and 5.1 of those.
 	pub layout: Layout,
 	/// Bitrate in bits per second. `None` lets the codec pick. PCM requires
 	/// `None` because its bitrate is fixed by the sample rate and channel count.
+	/// AAC through Media Foundation takes only a bitrate its encoder offers for
+	/// the rate and layout, and refuses any other.
 	///
 	/// Rates too low for Opus to code anything at the chosen
 	/// [`frame_duration`](Self::frame_duration) are rejected. The floor is 1200
@@ -966,15 +969,17 @@ mod tests {
 		Config::from_input(Codec::Aac, &Input::new(48_000, layout))
 	}
 
-	/// Open `config` on the test stub, the same backend on every host.
+	/// Open `config` on the test stub, so these tests run the same with or without
+	/// a platform AAC encoder.
 	fn stub(config: &Config) -> Result<Encoder, Error> {
 		let _stub = backend::stub::install();
 		Encoder::new(config)
 	}
 
-	/// Without the stub, the public constructor sees the real tiers and refuses.
+	/// Without the stub, the public constructor sees the real tiers and refuses
+	/// where no platform encoder is compiled in.
 	#[test]
-	#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 	fn aac_is_refused_without_an_encoder() {
 		let err = Encoder::new(&aac(Layout::Stereo))
 			.err()

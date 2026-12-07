@@ -53,8 +53,8 @@ pub enum Resource {
 		/// The rendition's name, percent-decoded.
 		rendition: String,
 	},
-	/// `@{token}/{kind}/{rendition}/init.{hash}.mp4`: a rendition's CMAF init segment,
-	/// answered by [`Rendition::init`](super::Rendition::init).
+	/// `@{token}/{kind}/{rendition}/init.{hash}.mp4`: a video or audio rendition's CMAF init
+	/// segment, answered by [`Rendition::init`](super::Rendition::init). A text rendition has none.
 	#[non_exhaustive]
 	Init {
 		/// The publisher identity's URL token, percent-decoded and without its `@`.
@@ -66,8 +66,8 @@ pub enum Resource {
 		/// The hash of the init bytes the URL names.
 		hash: String,
 	},
-	/// `@{token}/{kind}/{rendition}/seg/{segment}.m4s`: a media segment, answered by
-	/// [`Rendition::segment`](super::Rendition::segment).
+	/// `@{token}/{kind}/{rendition}/seg/{segment}.m4s`: a media segment, or `.vtt` for a text
+	/// rendition's WebVTT segment, answered by [`Rendition::segment`](super::Rendition::segment).
 	#[non_exhaustive]
 	Segment {
 		/// The publisher identity's URL token, percent-decoded and without its `@`.
@@ -153,20 +153,27 @@ impl Route {
 				broadcast,
 				Resource::Init {
 					token: parse_token(identity)?,
-					kind: Kind::parse(kind)?,
+					kind: Kind::parse(kind).filter(|kind| *kind != Kind::Text)?,
 					rendition: rendition.clone(),
 					hash: init_hash(file)?.to_string(),
 				},
 			),
-			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "seg" => (
-				broadcast,
-				Resource::Segment {
-					token: parse_token(identity)?,
-					kind: Kind::parse(kind)?,
-					rendition: rendition.clone(),
-					segment: segments::Id::parse(file.strip_suffix(".m4s")?)?,
-				},
-			),
+			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "seg" => {
+				let kind = Kind::parse(kind)?;
+				let extension = match kind {
+					Kind::Text => ".vtt",
+					Kind::Video | Kind::Audio => ".m4s",
+				};
+				(
+					broadcast,
+					Resource::Segment {
+						token: parse_token(identity)?,
+						kind,
+						rendition: rendition.clone(),
+						segment: segments::Id::parse(file.strip_suffix(extension)?)?,
+					},
+				)
+			}
 			_ => return None,
 		};
 
@@ -302,6 +309,35 @@ mod tests {
 			"a segment URL names its record track"
 		);
 		assert!(Route::parse("/project/live/@run/video/main/seg/1.ts").is_none());
+	}
+
+	#[test]
+	fn text_renditions_serve_vtt_segments_and_no_init() {
+		let resource = |path| Route::parse(path).map(|route| route.resource);
+		assert_eq!(
+			resource("/project/live/@run/text/subs/seg/ab12cd34.t2000.vtt"),
+			Some(Resource::Segment {
+				token: "run".to_string(),
+				kind: Kind::Text,
+				rendition: "subs".to_string(),
+				segment: Id {
+					generation: None,
+					tag: "ab12cd34".to_string(),
+					at: At::Pts(2000),
+				},
+			})
+		);
+		assert_eq!(
+			resource("/project/live/@run/text/subs/media.m3u8"),
+			Some(Resource::Media {
+				token: "run".to_string(),
+				kind: Kind::Text,
+				rendition: "subs".to_string(),
+			})
+		);
+		assert!(Route::parse("/project/live/@run/text/subs/seg/ab12cd34.42.m4s").is_none());
+		assert!(Route::parse("/project/live/@run/video/main/seg/ab12cd34.42.vtt").is_none());
+		assert!(Route::parse("/project/live/@run/text/subs/init.0123abcd.mp4").is_none());
 	}
 
 	#[test]

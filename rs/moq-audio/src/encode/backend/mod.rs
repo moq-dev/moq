@@ -10,9 +10,9 @@
 //! [`open`] tries the platform encoders before the software ones, skipping any
 //! that does not emit the codec, and refuses when none opens. Which backend
 //! encodes a codec stays the library's choice. The platform tier is AudioToolbox
-//! on macOS and iOS. The software tier is libopus for Opus and a passthrough for
-//! PCM. AAC has no software encoder, so it is only as available as the
-//! platform's.
+//! on macOS and iOS and Media Foundation's AAC encoder on Windows. The software
+//! tier is libopus for Opus and a passthrough for PCM. AAC has no software
+//! encoder, so it is only as available as the platform's.
 
 use super::Encoded;
 use super::encoder::{Backend as Choice, Codec, Config};
@@ -21,6 +21,8 @@ use crate::Error;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod audiotoolbox;
 mod libopus;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod pcm;
 
 #[cfg(test)]
@@ -32,7 +34,7 @@ pub(crate) mod stub;
 /// for the config's layout; a codec with another native order reorders it here.
 ///
 /// Every frame becomes exactly one packet, in submission order, but a codec that
-/// pipelines (MediaCodec, AudioToolbox) may hold it past later submissions: the
+/// pipelines (MediaCodec, AudioToolbox, Media Foundation) may hold it past later submissions: the
 /// producer stamps each packet with the frame it pairs with by that order.
 ///
 /// Unwind safe because the published `Encoder` that boxes it is.
@@ -85,6 +87,12 @@ const PLATFORM: &[Candidate] = &[
 		name: audiotoolbox::NAME,
 		codecs: &[Codec::Aac],
 		open: audiotoolbox::AudioToolbox::open,
+	},
+	#[cfg(target_os = "windows")]
+	Candidate {
+		name: mediafoundation::NAME,
+		codecs: &[Codec::Aac],
+		open: mediafoundation::MediaFoundation::open,
 	},
 ];
 
@@ -286,10 +294,10 @@ mod tests {
 		);
 	}
 
-	/// A host without a platform AAC encoder refuses AAC at construction and says
-	/// there is nothing to fall back to.
+	/// Where no platform AAC encoder is compiled in, `Auto` refuses at
+	/// construction and says there is nothing to fall back to.
 	#[test]
-	#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 	fn aac_without_a_platform_encoder_is_refused() {
 		let err = open(&aac(Choice::Auto)).err().expect("no AAC encoder on this host");
 		let message = err.to_string();

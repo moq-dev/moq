@@ -587,7 +587,8 @@ fn layout(labels: &[AudioChannelLabel]) -> Result<(Layout, Option<Vec<usize>>), 
 	// AAC's channelConfiguration 7 codes a center, three pairs, and an LFE, which
 	// AudioToolbox labels C Lc Rc L R Ls Rs LFE and FFmpeg reads as 7.1: the fronts, the
 	// sides, then the backs. FFmpeg decodes AAC in browsers, and the encoder fills the
-	// pairs the way it reads them, so this reads them the same way.
+	// pairs the way it reads them, so this reads them the same way, unlike AudioToolbox's
+	// own players, which take the first pair as front-of-center.
 	let config7 = labels
 		== [
 			kAudioChannelLabel_Center,

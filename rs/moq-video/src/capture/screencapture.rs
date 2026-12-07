@@ -13,7 +13,6 @@
 //! display, so it can't run headless. Exercise it with `moq devices` plus
 //! `moq import capture --display/--window/--app`.
 
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +21,7 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::{CFRetained, CFUUID};
+use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
@@ -31,9 +30,8 @@ use objc2_screen_capture_kit::{
 	SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
-use super::list::{self, Bounds, Screen};
 use super::surface::surface_frame;
-use super::{Config, Desktop, Display, FrameChannel, Stream, Window};
+use super::{App, Config, Display, FrameChannel, Stream, Window};
 use crate::Error;
 
 const DEFAULT_FRAMERATE: i32 = 30;
@@ -45,7 +43,7 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// otherwise flood the list with things nobody means by "a window".
 const NORMAL_WINDOW_LAYER: isize = 0;
 
-/// Open a whole-display capture. `device` is a display id (`None` = main).
+/// Open a whole-display capture. `device` is a display index (`None` = main).
 pub(super) async fn open_display(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
 	init_core_graphics();
 	ensure_screen_access().await?;
@@ -77,18 +75,18 @@ pub(super) async fn open_window(config: &Config, id: &str) -> Result<Stream, Err
 	open(config, &filter, size).await
 }
 
-/// Open an application capture: every window owned by every running instance
-/// of `id` (an [`App::id`](super::App::id)), including ones opened later.
+/// Open an application capture: every window owned by `id` (a bundle
+/// identifier), including ones opened later.
 pub(super) async fn open_app(config: &Config, id: &str) -> Result<Stream, Error> {
 	init_core_graphics();
 	ensure_screen_access().await?;
 	let content = shareable_content().await?;
-	let apps = find_app(&content, id)?;
+	let app = find_app(&content, id)?;
 
 	// An application's windows can span displays, but a filter is display-scoped,
 	// so the app is captured as it appears on the main display.
 	let display = find_display(&content, None)?;
-	let apps = NSArray::from_retained_slice(&apps);
+	let apps = NSArray::from_retained_slice(&[app]);
 	let excepting = NSArray::<SCWindow>::new();
 	let filter = unsafe {
 		SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
@@ -220,183 +218,95 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 	))
 }
 
-/// List the displays, the on-screen windows, and the apps that own them.
-pub(super) async fn desktop() -> Result<Desktop, Error> {
-	init_core_graphics();
+/// List the displays.
+pub(super) async fn displays() -> Result<Vec<Display>, Error> {
 	let content = shareable_content().await?;
-	Ok(snapshot(&content))
+	let displays = unsafe { content.displays() };
+	Ok((0..displays.count())
+		.map(|index| {
+			let display = displays.objectAtIndex(index);
+			Display {
+				id: index.to_string(),
+				name: format!("Display {}", unsafe { display.displayID() }),
+				width: unsafe { display.width() } as u32,
+				height: unsafe { display.height() } as u32,
+			}
+		})
+		.collect())
 }
 
-/// The displays, windows, and apps `content` holds.
-///
-/// Only on-screen windows at the normal window layer are listed, so a minimized
-/// window, or one on another Space, drops out of the list and comes back under
-/// the same id. A window whose app has no identity (no owner, or a process
-/// whose executable cannot be read) is left out, since its app could not be
-/// named.
-pub(super) fn snapshot(content: &SCShareableContent) -> Desktop {
-	let main = objc2_core_graphics::CGMainDisplayID();
-	let mut ids: Vec<u32> = {
-		let displays = unsafe { content.displays() };
-		(0..displays.count())
-			.map(|index| unsafe { displays.objectAtIndex(index).displayID() })
-			.collect()
-	};
-	// The main display first, as `DisplaySelection::default` opens it.
-	ids.sort_by_key(|&id| id != main);
-	let ids: Vec<(u32, String)> = ids
-		.into_iter()
-		.filter_map(|id| match display_uuid(id) {
-			Some(uuid) => Some((id, uuid)),
-			None => {
-				tracing::warn!(
-					display = id,
-					"a display without a UUID cannot be named, so it is not listed"
-				);
-				None
-			}
-		})
-		.collect();
-	let screens: Vec<Screen<'_>> = ids
-		.iter()
-		.map(|(id, name)| {
-			let bounds = objc2_core_graphics::CGDisplayBounds(*id);
-			let points = bounds.size.width;
-			let pixels = objc2_core_graphics::CGDisplayCopyDisplayMode(*id)
-				.map(|mode| objc2_core_graphics::CGDisplayMode::pixel_width(Some(&mode)) as f64)
-				.filter(|pixels| *pixels > 0.0);
-			Screen {
-				id: name,
-				bounds: Bounds {
-					x: bounds.origin.x,
-					y: bounds.origin.y,
-					width: bounds.size.width,
-					height: bounds.size.height,
-				},
-				scale: match pixels {
-					Some(pixels) if points > 0.0 => pixels / points,
-					_ => 1.0,
-				},
-			}
-		})
-		.collect();
-	let displays = ids
-		.iter()
-		.zip(&screens)
-		.map(|((id, _), screen)| {
-			let (width, height) = screen.pixels();
-			Display {
-				id: screen.id.to_string(),
-				name: if objc2_core_graphics::CGDisplayIsBuiltin(*id) {
-					"Built-in Display".to_string()
-				} else {
-					format!("Display {id}")
-				},
-				width,
-				height,
-			}
-		})
-		.collect();
-
+/// List the on-screen application windows.
+pub(super) async fn windows() -> Result<Vec<Window>, Error> {
+	let content = shareable_content().await?;
 	let windows = unsafe { content.windows() };
-	let mut identities = std::collections::HashMap::new();
-	let mut names = std::collections::HashMap::new();
-	let windows: Vec<Window> = (0..windows.count())
+	Ok((0..windows.count())
 		.map(|index| windows.objectAtIndex(index))
 		.filter(|window| unsafe { window.isOnScreen() } && unsafe { window.windowLayer() } == NORMAL_WINDOW_LAYER)
-		.filter_map(|window| {
-			let owner = unsafe { window.owningApplication() }?;
-			let pid = unsafe { owner.processID() };
-			let app = identities.entry(pid).or_insert_with(|| identity(&owner)).clone()?;
-			names
-				.entry(app.clone())
-				.or_insert_with(|| unsafe { owner.applicationName() }.to_string());
+		.map(|window| {
 			let frame = unsafe { window.frame() };
-			let bounds = Bounds {
-				x: frame.origin.x,
-				y: frame.origin.y,
-				width: frame.size.width,
-				height: frame.size.height,
-			};
-			Some(Window {
+			Window {
 				id: unsafe { window.windowID() }.to_string(),
 				title: unsafe { window.title() }.map(|t| t.to_string()).unwrap_or_default(),
-				app,
+				app: unsafe { window.owningApplication() }
+					.map(|app| unsafe { app.applicationName() }.to_string())
+					.unwrap_or_default(),
 				width: frame.size.width as u32,
 				height: frame.size.height as u32,
-				minimized: false,
-				placements: list::place(bounds, &screens),
-			})
-		})
-		.collect();
-	let apps = list::apps(&windows, |window| names[&window.app].clone());
-	Desktop {
-		displays,
-		windows,
-		apps,
-	}
-}
-
-/// The [`App::id`](super::App::id) of a running application: its bundle
-/// identifier, or its executable's path when it has none. `None` when neither
-/// can be read, so an app is never named by an empty id.
-fn identity(app: &SCRunningApplication) -> Option<String> {
-	let bundle = unsafe { app.bundleIdentifier() }.to_string();
-	if !bundle.is_empty() {
-		return Some(bundle);
-	}
-	executable(unsafe { app.processID() })
-}
-
-/// The path of the executable process `pid` runs.
-fn executable(pid: i32) -> Option<String> {
-	let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-	// SAFETY: `path` is writable for its whole length, which is the size passed.
-	let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-	if length <= 0 {
-		tracing::debug!(pid, error = %std::io::Error::last_os_error(), "could not read an app's executable path");
-		return None;
-	}
-	path.truncate(length as usize);
-	String::from_utf8(path).ok()
-}
-
-#[link(name = "ColorSync", kind = "framework")]
-unsafe extern "C" {
-	/// Declared in ColorSync's `ColorSyncDevice.h`, which objc2 does not bind.
-	fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Option<NonNull<CFUUID>>;
-}
-
-/// A display's [`Display::id`]: its UUID, which names the monitor across
-/// reconnects and restarts, where its `CGDirectDisplayID` may change.
-fn display_uuid(display: u32) -> Option<String> {
-	// SAFETY: takes a plain id, and returns a +1 reference or null.
-	let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(display) }?;
-	// SAFETY: the reference is +1 and ours.
-	let uuid = unsafe { CFRetained::from_raw(uuid) };
-	CFUUID::new_string(None, Some(&uuid)).map(|uuid| uuid.to_string())
-}
-
-/// Resolve a display by the id [`snapshot`] reports (`None` = the main display).
-fn find_display(content: &SCShareableContent, device: Option<&str>) -> Result<Retained<SCDisplay>, Error> {
-	let displays = unsafe { content.displays() };
-	let main = objc2_core_graphics::CGMainDisplayID();
-	(0..displays.count())
-		.map(|index| displays.objectAtIndex(index))
-		.find(|display| {
-			let id = unsafe { display.displayID() };
-			match device {
-				None => id == main,
-				Some(device) => display_uuid(id).is_some_and(|uuid| uuid.eq_ignore_ascii_case(device)),
 			}
 		})
-		.ok_or_else(|| match device {
-			None => Error::SourceUnavailable("no main display".to_string()),
-			Some(id) => Error::SourceUnavailable(format!("no display with id {id} (was it disconnected?)")),
-		})
+		.collect())
 }
 
-/// Resolve a window by the id [`snapshot`] reports.
+/// List the applications owning at least one on-screen window.
+///
+/// Derived from the window list rather than `content.applications()`, which also
+/// reports background processes that have nothing to capture.
+pub(super) async fn apps() -> Result<Vec<App>, Error> {
+	let content = shareable_content().await?;
+	let windows = unsafe { content.windows() };
+
+	let mut apps = Vec::new();
+	let mut seen = std::collections::HashSet::new();
+	for index in 0..windows.count() {
+		let window = windows.objectAtIndex(index);
+		if !unsafe { window.isOnScreen() } || unsafe { window.windowLayer() } != NORMAL_WINDOW_LAYER {
+			continue;
+		}
+		let Some(app) = (unsafe { window.owningApplication() }) else {
+			continue;
+		};
+		let id = unsafe { app.bundleIdentifier() }.to_string();
+		if seen.insert(id.clone()) {
+			apps.push(App {
+				id,
+				name: unsafe { app.applicationName() }.to_string(),
+			});
+		}
+	}
+	Ok(apps)
+}
+
+/// Resolve a display index (`None` = the main display, which ScreenCaptureKit
+/// reports first).
+fn find_display(content: &SCShareableContent, device: Option<&str>) -> Result<Retained<SCDisplay>, Error> {
+	let displays = unsafe { content.displays() };
+	// Accept a bare index or the `display:{index}` form a label reports, and
+	// reject anything else rather than silently using display 0.
+	let index = match device {
+		None => 0,
+		Some(spec) => spec
+			.strip_prefix("display:")
+			.unwrap_or(spec)
+			.parse::<usize>()
+			.map_err(|_| Error::codec(anyhow::anyhow!("invalid display selector {spec:?}")))?,
+	};
+	if index >= displays.count() {
+		return Err(Error::SourceUnavailable(format!("no display at index {index}")));
+	}
+	Ok(displays.objectAtIndex(index))
+}
+
+/// Resolve a window by the id [`windows`] reports.
 fn find_window(content: &SCShareableContent, id: &str) -> Result<Retained<SCWindow>, Error> {
 	let wanted: u32 = id
 		.parse()
@@ -409,20 +319,13 @@ fn find_window(content: &SCShareableContent, id: &str) -> Result<Retained<SCWind
 		.ok_or_else(|| Error::SourceUnavailable(format!("no window with id {id} (did it close?)")))
 }
 
-/// Resolve every running instance of the app with this identity.
-fn find_app(content: &SCShareableContent, id: &str) -> Result<Vec<Retained<SCRunningApplication>>, Error> {
-	if id.is_empty() {
-		return Err(Error::SourceUnavailable("an app id cannot be empty".to_string()));
-	}
+/// Resolve an application by bundle identifier.
+fn find_app(content: &SCShareableContent, id: &str) -> Result<Retained<SCRunningApplication>, Error> {
 	let apps = unsafe { content.applications() };
-	let found: Vec<_> = (0..apps.count())
+	(0..apps.count())
 		.map(|index| apps.objectAtIndex(index))
-		.filter(|app| identity(app).as_deref() == Some(id))
-		.collect();
-	if found.is_empty() {
-		return Err(Error::SourceUnavailable(format!("no running application {id:?}")));
-	}
-	Ok(found)
+		.find(|app| unsafe { app.bundleIdentifier() }.to_string() == id)
+		.ok_or_else(|| Error::SourceUnavailable(format!("no running application with bundle id {id:?}")))
 }
 
 /// Capture size for a source measured in points.
@@ -462,61 +365,28 @@ impl Drop for StreamGuard {
 }
 
 /// Await the async `getShareableContent` to learn the available displays.
-pub(super) async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
-	let (tx, rx) = tokio::sync::oneshot::channel();
-	request_content(move |result| {
-		let _ = tx.send(result);
-	});
-	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
-		Ok(Ok(result)) => content_result(result),
-		Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("shareable content handler dropped"))),
-		Err(_) => Err(content_timeout()),
-	}
-}
-
-/// [`shareable_content`] for a plain thread: blocks until ScreenCaptureKit answers.
-pub(super) fn shareable_content_blocking() -> Result<Retained<SCShareableContent>, Error> {
-	let (tx, rx) = std::sync::mpsc::sync_channel(1);
-	request_content(move |result| {
-		let _ = tx.send(result);
-	});
-	match rx.recv_timeout(ASYNC_TIMEOUT) {
-		Ok(result) => content_result(result),
-		Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-			Err(Error::codec(anyhow::anyhow!("shareable content handler dropped")))
-		}
-		Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(content_timeout()),
-	}
-}
-
-type ContentResult = Result<SendObj<SCShareableContent>, String>;
-
-/// Ask ScreenCaptureKit for the shareable content, handing the answer to
-/// `done` on its own queue.
-fn request_content(done: impl FnOnce(ContentResult) + Send + 'static) {
-	let done = std::sync::Mutex::new(Some(done));
+async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
+	let (tx, rx) = tokio::sync::oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
+	let tx = std::sync::Mutex::new(Some(tx));
 	let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
 		let result = match unsafe { Retained::retain(content) } {
 			Some(content) => Ok(SendObj(content)),
 			None => Err(error_message(error)),
 		};
-		if let Some(done) = done.lock().unwrap().take() {
-			done(result);
+		if let Some(tx) = tx.lock().unwrap().take() {
+			let _ = tx.send(result);
 		}
 	});
 	unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
-}
 
-fn content_result(result: ContentResult) -> Result<Retained<SCShareableContent>, Error> {
-	result
-		.map(|content| content.0)
-		.map_err(|msg| Error::codec(anyhow::anyhow!("shareable content: {msg}")))
-}
-
-fn content_timeout() -> Error {
-	Error::codec(anyhow::anyhow!(
-		"timed out listing shareable content (screen recording permission?)"
-	))
+	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
+		Ok(Ok(Ok(content))) => Ok(content.0),
+		Ok(Ok(Err(msg))) => Err(Error::codec(anyhow::anyhow!("shareable content: {msg}"))),
+		Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("shareable content handler dropped"))),
+		Err(_) => Err(Error::codec(anyhow::anyhow!(
+			"timed out listing shareable content (screen recording permission?)"
+		))),
+	}
 }
 
 /// Await the async `startCapture`, surfacing any error.

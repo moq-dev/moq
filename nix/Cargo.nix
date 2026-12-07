@@ -430,6 +430,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-transcribe" = rec {
+      packageId = "moq-transcribe";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-transcribe";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-uring" = rec {
       packageId = "moq-uring";
       build = internal.buildRustCrateWithFeatures {
@@ -682,24 +692,24 @@ rec {
       };
       "aes" = rec {
         crateName = "aes";
-        version = "0.8.4";
-        edition = "2021";
-        sha256 = "1853796anlwp4kqim0s6wm1srl4ib621nm0cl2h3c8klsjkgfsdi";
+        version = "0.9.4";
+        edition = "2024";
+        sha256 = "1labw01pbfwqc8f62k01ppmmdq403si0ifk8ajs1bl20finw63zw";
         authors = [
           "RustCrypto Developers"
         ];
         dependencies = [
           {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
             name = "cipher";
             packageId = "cipher";
           }
           {
+            name = "cpubits";
+            packageId = "cpubits";
+          }
+          {
             name = "cpufeatures";
-            packageId = "cpufeatures 0.2.17";
+            packageId = "cpufeatures 0.3.1";
             target =
               { target, features }:
               (
@@ -718,6 +728,30 @@ rec {
         ];
         features = {
           "zeroize" = [ "dep:zeroize" ];
+        };
+      };
+      "aes-kw" = rec {
+        crateName = "aes-kw";
+        version = "0.3.1";
+        edition = "2024";
+        sha256 = "03gxaf332jcvn7ra5cb34szaj4i084flynh8arf7cq5x2085gb21";
+        libName = "aes_kw";
+        authors = [
+          "RustCrypto Developers"
+        ];
+        dependencies = [
+          {
+            name = "aes";
+            packageId = "aes";
+          }
+        ];
+        features = {
+          "default" = [ "oid" ];
+          "oid" = [ "dep:const-oid" ];
+          "zeroize" = [
+            "dep:zeroize"
+            "aes/zeroize"
+          ];
         };
       };
       "ahash" = rec {
@@ -4900,16 +4934,22 @@ rec {
       };
       "cipher" = rec {
         crateName = "cipher";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "1b9x9agg67xq5nq879z66ni4l08m6m3hqcshk37d4is4ysd3ngvp";
+        version = "0.5.2";
+        edition = "2024";
+        sha256 = "0v7sic43nmz4rgql62wmxq0z63s80gnmd0w5q1vlhw6djcn2mkz8";
         authors = [
           "RustCrypto Developers"
         ];
         dependencies = [
           {
+            name = "block-buffer";
+            packageId = "block-buffer 0.12.1";
+            optional = true;
+          }
+          {
             name = "crypto-common";
-            packageId = "crypto-common 0.1.7";
+            packageId = "crypto-common 0.2.2";
+            rename = "common";
           }
           {
             name = "inout";
@@ -4918,16 +4958,22 @@ rec {
         ];
         features = {
           "blobby" = [ "dep:blobby" ];
+          "block-buffer" = [ "dep:block-buffer" ];
           "block-padding" = [ "inout/block-padding" ];
           "dev" = [ "blobby" ];
-          "rand_core" = [ "crypto-common/rand_core" ];
-          "std" = [
-            "alloc"
-            "crypto-common/std"
-            "inout/std"
+          "getrandom" = [ "common/getrandom" ];
+          "rand_core" = [ "common/rand_core" ];
+          "stream-wrapper" = [ "block-buffer" ];
+          "zeroize" = [
+            "dep:zeroize"
+            "common/zeroize"
+            "block-buffer?/zeroize"
           ];
-          "zeroize" = [ "dep:zeroize" ];
         };
+        resolvedDefaultFeatures = [
+          "block-buffer"
+          "stream-wrapper"
+        ];
       };
       "clang-sys" = rec {
         crateName = "clang-sys";
@@ -5893,7 +5939,7 @@ rec {
           "regex" = [ "dep:regex" ];
         };
       };
-      "convert_case 0.10.0" = rec {
+      "convert_case" = rec {
         crateName = "convert_case";
         version = "0.10.0";
         edition = "2021";
@@ -5908,19 +5954,6 @@ rec {
           }
         ];
 
-      };
-      "convert_case 0.4.0" = rec {
-        crateName = "convert_case";
-        version = "0.4.0";
-        edition = "2018";
-        sha256 = "03jaf1wrsyqzcaah9jf8l1iznvdw5mlsca2qghhzr9w27sddaib2";
-        authors = [
-          "David Purdum <purdum41@gmail.com>"
-        ];
-        features = {
-          "rand" = [ "dep:rand" ];
-          "random" = [ "rand" ];
-        };
       };
       "cookie-factory" = rec {
         crateName = "cookie-factory";
@@ -6605,6 +6638,16 @@ rec {
         ];
 
       };
+      "cpubits" = rec {
+        crateName = "cpubits";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "1bh6rvanxm00myf1rmnh44hq2jdxn69971c92s4klz0k76f5zf0m";
+        authors = [
+          "RustCrypto Developers"
+        ];
+
+      };
       "cpufeatures 0.2.17" = rec {
         crateName = "cpufeatures";
         version = "0.2.17";
@@ -7196,9 +7239,9 @@ rec {
       };
       "ctr" = rec {
         crateName = "ctr";
-        version = "0.9.2";
-        edition = "2021";
-        sha256 = "0d88b73waamgpfjdml78icxz45d95q7vi2aqa604b0visqdfws83";
+        version = "0.10.1";
+        edition = "2024";
+        sha256 = "088z8sa9aw7ij1sy4hlpxz20jhffnsfiwmsdysb2a29pnb2a3b5s";
         authors = [
           "RustCrypto Developers"
         ];
@@ -7206,6 +7249,7 @@ rec {
           {
             name = "cipher";
             packageId = "cipher";
+            features = [ "stream-wrapper" ];
           }
         ];
         devDependencies = [
@@ -7218,10 +7262,6 @@ rec {
         features = {
           "alloc" = [ "cipher/alloc" ];
           "block-padding" = [ "cipher/block-padding" ];
-          "std" = [
-            "cipher/std"
-            "alloc"
-          ];
           "zeroize" = [ "cipher/zeroize" ];
         };
       };
@@ -7952,116 +7992,7 @@ rec {
         ];
 
       };
-      "derive_more 0.99.20" = rec {
-        crateName = "derive_more";
-        version = "0.99.20";
-        edition = "2018";
-        sha256 = "0zvz94kbc5d4r817wni1l7xk8f289nhf73vqk677p5rxlij4pnvf";
-        procMacro = true;
-        authors = [
-          "Jelte Fennema <github-tech@jeltef.nl>"
-        ];
-        dependencies = [
-          {
-            name = "convert_case";
-            packageId = "convert_case 0.4.0";
-            optional = true;
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "rustc_version";
-            packageId = "rustc_version";
-            optional = true;
-          }
-        ];
-        features = {
-          "convert_case" = [ "dep:convert_case" ];
-          "default" = [
-            "add_assign"
-            "add"
-            "as_mut"
-            "as_ref"
-            "constructor"
-            "deref"
-            "deref_mut"
-            "display"
-            "error"
-            "from"
-            "from_str"
-            "index"
-            "index_mut"
-            "into"
-            "into_iterator"
-            "iterator"
-            "mul_assign"
-            "mul"
-            "not"
-            "sum"
-            "try_into"
-            "is_variant"
-            "unwrap"
-          ];
-          "display" = [ "syn/extra-traits" ];
-          "error" = [ "syn/extra-traits" ];
-          "from" = [ "syn/extra-traits" ];
-          "generate-parsing-rs" = [ "peg" ];
-          "into" = [ "syn/extra-traits" ];
-          "is_variant" = [ "convert_case" ];
-          "mul" = [ "syn/extra-traits" ];
-          "mul_assign" = [ "syn/extra-traits" ];
-          "not" = [ "syn/extra-traits" ];
-          "peg" = [ "dep:peg" ];
-          "rustc_version" = [ "dep:rustc_version" ];
-          "testing-helpers" = [ "rustc_version" ];
-          "try_into" = [ "syn/extra-traits" ];
-          "unwrap" = [
-            "convert_case"
-            "rustc_version"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "add"
-          "add_assign"
-          "as_mut"
-          "as_ref"
-          "constructor"
-          "convert_case"
-          "default"
-          "deref"
-          "deref_mut"
-          "display"
-          "error"
-          "from"
-          "from_str"
-          "index"
-          "index_mut"
-          "into"
-          "into_iterator"
-          "is_variant"
-          "iterator"
-          "mul"
-          "mul_assign"
-          "not"
-          "rustc_version"
-          "sum"
-          "try_into"
-          "unwrap"
-        ];
-      };
-      "derive_more 2.1.1" = rec {
+      "derive_more" = rec {
         crateName = "derive_more";
         version = "2.1.1";
         edition = "2021";
@@ -8135,11 +8066,15 @@ rec {
           "unwrap" = [ "derive_more-impl/unwrap" ];
         };
         resolvedDefaultFeatures = [
+          "add"
           "debug"
           "default"
+          "deref"
           "display"
           "error"
           "from"
+          "into"
+          "mul"
           "std"
         ];
       };
@@ -8156,7 +8091,7 @@ rec {
         dependencies = [
           {
             name = "convert_case";
-            packageId = "convert_case 0.10.0";
+            packageId = "convert_case";
             optional = true;
           }
           {
@@ -8267,11 +8202,15 @@ rec {
           "unwrap" = [ "dep:convert_case" ];
         };
         resolvedDefaultFeatures = [
+          "add"
           "debug"
           "default"
+          "deref"
           "display"
           "error"
           "from"
+          "into"
+          "mul"
         ];
       };
       "digest 0.10.7" = rec {
@@ -8291,12 +8230,6 @@ rec {
           {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
-          }
-          {
-            name = "subtle";
-            packageId = "subtle";
-            optional = true;
-            usesDefaultFeatures = false;
           }
         ];
         features = {
@@ -8320,9 +8253,7 @@ rec {
           "block-buffer"
           "core-api"
           "default"
-          "mac"
           "std"
-          "subtle"
         ];
       };
       "digest 0.11.3" = rec {
@@ -12490,7 +12421,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
               "from"
               "display"
@@ -12830,33 +12761,7 @@ rec {
         ];
 
       };
-      "hmac 0.12.1" = rec {
-        crateName = "hmac";
-        version = "0.12.1";
-        edition = "2018";
-        sha256 = "0pmbr069sfg76z7wsssfk5ddcqd9ncp79fyz6zcm6yn115yc6jbc";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "mac" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "std" = [ "digest/std" ];
-        };
-      };
-      "hmac 0.13.0" = rec {
+      "hmac" = rec {
         crateName = "hmac";
         version = "0.13.0";
         edition = "2024";
@@ -14665,21 +14570,20 @@ rec {
       };
       "inout" = rec {
         crateName = "inout";
-        version = "0.1.4";
-        edition = "2021";
-        sha256 = "008xfl1jn9rxsq19phnhbimccf4p64880jmnpg59wqi07kk117w7";
+        version = "0.2.6";
+        edition = "2024";
+        sha256 = "1ydvvz2v7pbgmaixjmhnbqf0a9mp84d6ngyx8bpkbhzzy09hqn1s";
         authors = [
           "RustCrypto Developers"
         ];
         dependencies = [
           {
-            name = "generic-array";
-            packageId = "generic-array";
+            name = "hybrid-array";
+            packageId = "hybrid-array";
           }
         ];
         features = {
           "block-padding" = [ "dep:block-padding" ];
-          "std" = [ "block-padding/std" ];
         };
       };
       "io-uring" = rec {
@@ -16261,6 +16165,92 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+        };
+      };
+      "kodecs-srt" = rec {
+        crateName = "kodecs-srt";
+        version = "0.3.0";
+        edition = "2024";
+        sha256 = "0kpg9wj626v2z9lf0lz7rbx3l9m520frf52bibkvdym5i5w86xcv";
+        libName = "kodecs_srt";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "aes";
+            packageId = "aes";
+          }
+          {
+            name = "aes-kw";
+            packageId = "aes-kw";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "array-init";
+            packageId = "array-init";
+          }
+          {
+            name = "arraydeque";
+            packageId = "arraydeque";
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "cipher";
+            packageId = "cipher";
+          }
+          {
+            name = "ctr";
+            packageId = "ctr";
+          }
+          {
+            name = "derive_more";
+            packageId = "derive_more";
+            features = [
+              "add"
+              "deref"
+              "display"
+              "into"
+              "mul"
+            ];
+          }
+          {
+            name = "keyed_priority_queue";
+            packageId = "keyed_priority_queue";
+          }
+          {
+            name = "pbkdf2";
+            packageId = "pbkdf2";
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "sha1";
+            packageId = "sha1";
+          }
+          {
+            name = "streaming-stats";
+            packageId = "streaming-stats";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
           }
         ];
         features = {
@@ -21581,6 +21571,15 @@ rec {
             packageId = "hang";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "runtime" ];
+          }
+          {
+            name = "kodecs-srt";
+            packageId = "kodecs-srt";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21588,14 +21587,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
-          }
-          {
-            name = "srt-tokio";
-            packageId = "srt-tokio";
           }
           {
             name = "thiserror";
@@ -21616,11 +21607,6 @@ rec {
             name = "hang";
             packageId = "hang";
             features = [ "async" ];
-          }
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "runtime" ];
           }
           {
             name = "tracing-subscriber";
@@ -22266,6 +22252,138 @@ rec {
           "vaapi"
         ];
       };
+      "moq-transcribe" = rec {
+        crateName = "moq-transcribe";
+        version = "0.22.0";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-transcribe;
+        };
+        libName = "moq_transcribe";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "hang";
+            packageId = "hang";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "runtime" ];
+          }
+          {
+            name = "moq-audio";
+            packageId = "moq-audio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-crypto";
+            packageId = "moq-crypto";
+            usesDefaultFeatures = false;
+            features = [ "provider" ];
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+          }
+          {
+            name = "rustls";
+            packageId = "rustls";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "rustls-platform-verifier";
+            packageId = "rustls-platform-verifier";
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "rt"
+              "macros"
+              "sync"
+              "time"
+            ];
+          }
+          {
+            name = "tokio-tungstenite";
+            packageId = "tokio-tungstenite";
+            usesDefaultFeatures = false;
+            features = [
+              "connect"
+              "handshake"
+              "__rustls-tls"
+            ];
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
+          {
+            name = "url";
+            packageId = "url";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "full"
+              "test-util"
+            ];
+          }
+          {
+            name = "usage-rs";
+            packageId = "usage-rs";
+          }
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+
+      };
       "moq-uring" = rec {
         crateName = "moq-uring";
         version = "0.22.0";
@@ -22685,11 +22803,6 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
-            name = "libc";
-            packageId = "libc";
-            target = { target, features }: ("macos" == target."os" or null);
-          }
-          {
             name = "libloading";
             packageId = "libloading 0.9.1";
             optional = true;
@@ -22742,34 +22855,6 @@ rec {
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
-            name = "objc2-app-kit";
-            packageId = "objc2-app-kit 0.3.2";
-            usesDefaultFeatures = false;
-            target = { target, features }: ("macos" == target."os" or null);
-            features = [
-              "std"
-              "NSGraphicsContext"
-              "NSImage"
-              "NSImageRep"
-              "NSRunningApplication"
-              "NSWorkspace"
-              "objc2-core-graphics"
-            ];
-          }
-          {
-            name = "objc2-application-services";
-            packageId = "objc2-application-services";
-            usesDefaultFeatures = false;
-            target = { target, features }: ("macos" == target."os" or null);
-            features = [
-              "std"
-              "AXError"
-              "AXUIElement"
-              "HIServices"
-              "libc"
-            ];
-          }
-          {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             target = { target, features }: ("macos" == target."os" or null);
@@ -22783,10 +22868,7 @@ rec {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
             target = { target, features }: ("macos" == target."os" or null);
-            features = [
-              "CGDirectDisplay"
-              "CGWindow"
-            ];
+            features = [ "CGDirectDisplay" ];
           }
           {
             name = "objc2-core-media";
@@ -22873,13 +22955,8 @@ rec {
               "Graphics_Capture"
               "Graphics_DirectX_Direct3D11"
               "Security_Authorization_AppCapabilityAccess"
-              "Win32_Devices_DeviceAndDriverInstallation"
-              "Win32_Devices_Display"
-              "Win32_Devices_Properties"
               "Win32_Foundation"
               "Win32_System_Com"
-              "Win32_System_Com_StructuredStorage"
-              "Win32_Media_KernelStreaming"
               "Win32_Media_MediaFoundation"
               "Win32_Security"
               "Win32_Graphics_Direct3D"
@@ -22890,20 +22967,13 @@ rec {
               "Win32_Graphics_Dxgi_Common"
               "Win32_Graphics_Gdi"
               "Win32_Graphics_Dwm"
-              "Win32_Storage_EnhancedStorage"
-              "Win32_Storage_FileSystem"
-              "Win32_Storage_Packaging_Appx"
-              "Win32_System_LibraryLoader"
               "Win32_System_Ole"
               "Win32_System_Threading"
               "Win32_System_Variant"
               "Win32_System_WinRT"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
-              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
-              "Win32_UI_Shell"
-              "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
           }
@@ -23138,7 +23208,10 @@ rec {
           {
             name = "uuid";
             packageId = "uuid";
-            features = [ "v4" ];
+            features = [
+              "v7"
+              "v4"
+            ];
           }
         ];
         devDependencies = [
@@ -23193,7 +23266,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "from" ];
           }
           {
@@ -24742,7 +24815,7 @@ rec {
           "std"
         ];
       };
-      "objc2-app-kit 0.2.2" = rec {
+      "objc2-app-kit" = rec {
         crateName = "objc2-app-kit";
         version = "0.2.2";
         edition = "2021";
@@ -26954,2481 +27027,6 @@ rec {
           "alloc"
           "bitflags"
           "default"
-          "std"
-        ];
-      };
-      "objc2-app-kit 0.3.2" = rec {
-        crateName = "objc2-app-kit";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "132ijwni8lsi8phq7wnmialkxp46zx998fns3zq5np0ya1mr77nl";
-        libName = "objc2_app_kit";
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2-core-graphics";
-            packageId = "objc2-core-graphics";
-            optional = true;
-            usesDefaultFeatures = false;
-            target = { target, features }: ("apple" == target."vendor" or null);
-            features = [
-              "CGColor"
-              "CGColorSpace"
-              "CGContext"
-              "CGDirectDisplay"
-              "CGEventTypes"
-              "CGFont"
-              "CGImage"
-              "CGPath"
-              "objc2"
-            ];
-          }
-          {
-            name = "objc2-foundation";
-            packageId = "objc2-foundation 0.3.2";
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-        ];
-        features = {
-          "NSATSTypesetter" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSAccessibility" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSAccessibilityColor" = [ "objc2-foundation/NSString" ];
-          "NSAccessibilityConstants" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSAccessibilityCustomAction" = [ "objc2-foundation/NSString" ];
-          "NSAccessibilityCustomRotor" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSAccessibilityElement" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSAccessibilityProtocols" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSActionCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSAdaptiveImageGlyph" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSAffineTransform" = [ "objc2-foundation/NSAffineTransform" ];
-          "NSAlert" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSString"
-          ];
-          "NSAlignmentFeedbackFilter" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSAnimation" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSValue"
-          ];
-          "NSAnimationContext" = [ "objc2-foundation/NSDate" ];
-          "NSAppearance" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSAppleScriptExtensions" = [
-            "objc2-foundation/NSAppleScript"
-            "objc2-foundation/NSAttributedString"
-          ];
-          "NSApplication" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSException"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSUserActivity"
-          ];
-          "NSApplicationScripting" = [ "objc2-foundation/NSArray" ];
-          "NSArrayController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSPredicate"
-            "objc2-foundation/NSSortDescriptor"
-            "objc2-foundation/NSString"
-          ];
-          "NSAttributedString" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSFileWrapper"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSBackgroundExtensionView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSBezierPath" = [
-            "objc2-foundation/NSAffineTransform"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSBitmapImageRep" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSBox" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSBrowser" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSBrowserCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSButton" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSButtonCell" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSButtonTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSCIImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCachedImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCandidateListTouchBarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSCell" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSFormatter"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSClickGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-          ];
-          "NSClipView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionView" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionViewCompositionalLayout" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionViewFlowLayout" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionViewGridLayout" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionViewLayout" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCollectionViewTransitionLayout" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSColor" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSColorList" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSColorPanel" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSColorPicker" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSColorPickerTouchBarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSColorPicking" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSColorSpace" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSColorWell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSComboBox" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSComboBoxCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSComboButton" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSControl" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSFormatter"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSController" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-          ];
-          "NSCursor" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCustomImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSCustomTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSDataAsset" = [
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSDatePicker" = [
-            "objc2-foundation/NSCalendar"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSLocale"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSTimeZone"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSDatePickerCell" = [
-            "bitflags"
-            "objc2-foundation/NSCalendar"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSLocale"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSTimeZone"
-          ];
-          "NSDictionaryController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSDiffableDataSource" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSDirection" = [ "bitflags" ];
-          "NSDockTile" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSDocument" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSFilePresenter"
-            "objc2-foundation/NSFileVersion"
-            "objc2-foundation/NSFileWrapper"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSUndoManager"
-          ];
-          "NSDocumentController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSDocumentScripting" = [
-            "objc2-foundation/NSScriptCommand"
-            "objc2-foundation/NSScriptObjectSpecifiers"
-            "objc2-foundation/NSScriptStandardSuiteCommands"
-            "objc2-foundation/NSString"
-          ];
-          "NSDragging" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSDraggingItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSDraggingSession" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSDrawer" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSEPSImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSErrors" = [
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSString"
-          ];
-          "NSEvent" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSFilePromiseProvider" = [
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSOperation"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSFilePromiseReceiver" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSOperation"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSFileWrapperExtensions" = [ "objc2-foundation/NSFileWrapper" ];
-          "NSFont" = [
-            "objc2-foundation/NSAffineTransform"
-            "objc2-foundation/NSCharacterSet"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSFontAssetRequest" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSProgress"
-          ];
-          "NSFontCollection" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSLocale"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSValue"
-          ];
-          "NSFontDescriptor" = [
-            "bitflags"
-            "objc2-foundation/NSAffineTransform"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-          ];
-          "NSFontManager" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSString"
-          ];
-          "NSFontPanel" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSForm" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSFormCell" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGlassEffectView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGlyphGenerator" = [ "objc2-foundation/NSAttributedString" ];
-          "NSGlyphInfo" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSGradient" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGraphics" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGraphicsContext" = [
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGridView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSGroupTouchBarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSHelpManager" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSImage" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSItemProvider"
-            "objc2-foundation/NSLocale"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSImageCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSImageRep" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSImageView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSInputManager" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSInputServer" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSInterfaceStyle" = [ "objc2-foundation/NSString" ];
-          "NSItemBadge" = [ "objc2-foundation/NSString" ];
-          "NSItemProvider" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSItemProvider"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSKeyValueBinding" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSLayoutAnchor" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSLayoutConstraint" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSLayoutGuide" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSLayoutManager" = [
-            "bitflags"
-            "objc2-foundation/NSAffineTransform"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSLevelIndicator" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSLevelIndicatorCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSMagnificationGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-          ];
-          "NSMatrix" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSMediaLibraryBrowserController" = [
-            "bitflags"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSMenu" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSZone"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSMenuItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSMenuItemBadge" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSMenuItemCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSMenuToolbarItem" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSMovie" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-          ];
-          "NSNib" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSNibConnector" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSNibControlConnector" = [ "objc2-foundation/NSObject" ];
-          "NSNibOutletConnector" = [ "objc2-foundation/NSObject" ];
-          "NSObjectController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSPredicate"
-            "objc2-foundation/NSString"
-          ];
-          "NSOpenGL" = [
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSLock"
-            "objc2-foundation/NSObject"
-          ];
-          "NSOpenGLLayer" = [ "objc2-foundation/NSObject" ];
-          "NSOpenGLView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSOpenPanel" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSOutlineView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSortDescriptor"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPDFImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPDFInfo" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPDFPanel" = [
-            "bitflags"
-            "objc2-foundation/NSString"
-          ];
-          "NSPICTImageRep" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPageController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPageLayout" = [ "objc2-foundation/NSArray" ];
-          "NSPanGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPanel" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSParagraphStyle" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCharacterSet"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSLocale"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSPasteboard" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSFileWrapper"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSPasteboardItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-          ];
-          "NSPathCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPathComponentCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSPathControl" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPathControlItem" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSPersistentDocument" = [
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSFilePresenter"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSPickerTouchBarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSPopUpButton" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPopUpButtonCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPopover" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPopoverTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSPredicateEditor" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPredicateEditorRowTemplate" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSComparisonPredicate"
-            "objc2-foundation/NSExpression"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSPredicate"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSValue"
-          ];
-          "NSPressGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSObject"
-          ];
-          "NSPreviewRepresentingActivityItem" = [
-            "objc2-foundation/NSItemProvider"
-            "objc2-foundation/NSString"
-          ];
-          "NSPrintInfo" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPrintOperation" = [
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSPrintPanel" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-          ];
-          "NSPrinter" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSProgressIndicator" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSProgress"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSResponder" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSUndoManager"
-          ];
-          "NSRotationGestureRecognizer" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-          ];
-          "NSRuleEditor" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSPredicate"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSRulerMarker" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSRulerView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSRunningApplication" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSSavePanel" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScreen" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScrollView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScroller" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScrubber" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScrubberItemView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSScrubberLayout" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSearchField" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSearchFieldCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSearchToolbarItem" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSSecureTextField" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSegmentedCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSegmentedControl" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSShadow" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSharingCollaborationModeRestriction" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSSharingService" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSItemProvider"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSharingServicePickerToolbarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSSharingServicePickerTouchBarItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSSlider" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSliderAccessory" = [ "objc2-foundation/NSObject" ];
-          "NSSliderCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSliderTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSSound" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSSpeechRecognizer" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSString"
-          ];
-          "NSSpeechSynthesizer" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "NSSpellChecker" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSOrthography"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSTextCheckingResult"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSplitView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSplitViewController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSplitViewItem" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSObject"
-          ];
-          "NSSplitViewItemAccessoryViewController" = [
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSStackView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSStatusBarButton" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSStatusItem" = [
-            "bitflags"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSStepper" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSStepperCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSStepperTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSFormatter"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSStoryboard" = [
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSString"
-          ];
-          "NSStoryboardSegue" = [ "objc2-foundation/NSString" ];
-          "NSStringDrawing" = [
-            "bitflags"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSSwitch" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTabView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTabViewController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTabViewItem" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableCellView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableColumn" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSortDescriptor"
-            "objc2-foundation/NSString"
-          ];
-          "NSTableHeaderCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableHeaderView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableRowView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableView" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSEnumerator"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSIndexSet"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSSortDescriptor"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTableViewRowAction" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSText" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextAlternatives" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextAttachment" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSFileWrapper"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextAttachmentCell" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextCheckingClient" = [
-            "bitflags"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextCheckingController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSTextCheckingResult"
-          ];
-          "NSTextContainer" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextContent" = [ "objc2-foundation/NSString" ];
-          "NSTextContentManager" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextElement" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-          ];
-          "NSTextField" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSTextCheckingResult"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextFieldCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextFinder" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextInputClient" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextInputContext" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextInsertionIndicator" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextLayoutFragment" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSOperation"
-          ];
-          "NSTextLayoutManager" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSOperation"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextLineFragment" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextList" = [
-            "bitflags"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextListElement" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextRange" = [ "objc2-foundation/NSObjCRuntime" ];
-          "NSTextSelection" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextSelectionNavigation" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextStorage" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSTextStorageScripting" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-          ];
-          "NSTextTable" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTextView" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSOrthography"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSTextCheckingResult"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSUndoManager"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTintConfiguration" = [ "objc2-foundation/NSObject" ];
-          "NSTitlebarAccessoryViewController" = [
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTokenField" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCharacterSet"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTokenFieldCell" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCharacterSet"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSToolbar" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-          ];
-          "NSToolbarItem" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSToolbarItemGroup" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTouch" = [
-            "bitflags"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTouchBar" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-          ];
-          "NSTouchBarItem" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTrackingArea" = [
-            "bitflags"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSTrackingSeparatorToolbarItem" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSTreeController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSortDescriptor"
-            "objc2-foundation/NSString"
-          ];
-          "NSTreeNode" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSIndexPath"
-            "objc2-foundation/NSSortDescriptor"
-          ];
-          "NSTypesetter" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSUserActivity" = [
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSUserActivity"
-          ];
-          "NSUserDefaultsController" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSUserDefaults"
-          ];
-          "NSUserInterfaceCompression" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSUserInterfaceItemIdentification" = [ "objc2-foundation/NSString" ];
-          "NSUserInterfaceItemSearching" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-          ];
-          "NSView" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSViewController" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSBundle"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSExtensionContext"
-            "objc2-foundation/NSExtensionRequestHandling"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSViewLayoutRegion" = [
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSVisualEffectView" = [
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSWindow" = [
-            "bitflags"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObjCRuntime"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSUndoManager"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSWindowController" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "NSWindowRestoration" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSCoder"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSOperation"
-            "objc2-foundation/NSString"
-          ];
-          "NSWindowScripting" = [
-            "objc2-foundation/NSScriptCommand"
-            "objc2-foundation/NSScriptStandardSuiteCommands"
-          ];
-          "NSWindowTab" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSString"
-          ];
-          "NSWindowTabGroup" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSString"
-          ];
-          "NSWorkspace" = [
-            "bitflags"
-            "objc2-foundation/NSAppleEventDescriptor"
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSFileManager"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSNotification"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSWritingToolsCoordinator" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSGeometry"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSUUID"
-            "objc2-foundation/NSValue"
-            "objc2-foundation/objc2-core-foundation"
-          ];
-          "NSWritingToolsCoordinatorContext" = [
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSRange"
-            "objc2-foundation/NSUUID"
-          ];
-          "bitflags" = [ "dep:bitflags" ];
-          "block2" = [ "dep:block2" ];
-          "default" = [
-            "std"
-            "AppKitDefines"
-            "AppKitErrors"
-            "NSATSTypesetter"
-            "NSAccessibility"
-            "NSAccessibilityColor"
-            "NSAccessibilityConstants"
-            "NSAccessibilityCustomAction"
-            "NSAccessibilityCustomRotor"
-            "NSAccessibilityElement"
-            "NSAccessibilityProtocols"
-            "NSActionCell"
-            "NSAdaptiveImageGlyph"
-            "NSAffineTransform"
-            "NSAlert"
-            "NSAlignmentFeedbackFilter"
-            "NSAnimation"
-            "NSAnimationContext"
-            "NSAppearance"
-            "NSAppleScriptExtensions"
-            "NSApplication"
-            "NSApplicationScripting"
-            "NSArrayController"
-            "NSAttributedString"
-            "NSBackgroundExtensionView"
-            "NSBezierPath"
-            "NSBitmapImageRep"
-            "NSBox"
-            "NSBrowser"
-            "NSBrowserCell"
-            "NSButton"
-            "NSButtonCell"
-            "NSButtonTouchBarItem"
-            "NSCIImageRep"
-            "NSCachedImageRep"
-            "NSCandidateListTouchBarItem"
-            "NSCell"
-            "NSClickGestureRecognizer"
-            "NSClipView"
-            "NSCollectionView"
-            "NSCollectionViewCompositionalLayout"
-            "NSCollectionViewFlowLayout"
-            "NSCollectionViewGridLayout"
-            "NSCollectionViewLayout"
-            "NSCollectionViewTransitionLayout"
-            "NSColor"
-            "NSColorList"
-            "NSColorPanel"
-            "NSColorPicker"
-            "NSColorPickerTouchBarItem"
-            "NSColorPicking"
-            "NSColorSampler"
-            "NSColorSpace"
-            "NSColorWell"
-            "NSComboBox"
-            "NSComboBoxCell"
-            "NSComboButton"
-            "NSControl"
-            "NSController"
-            "NSCursor"
-            "NSCustomImageRep"
-            "NSCustomTouchBarItem"
-            "NSDataAsset"
-            "NSDatePicker"
-            "NSDatePickerCell"
-            "NSDictionaryController"
-            "NSDiffableDataSource"
-            "NSDirection"
-            "NSDockTile"
-            "NSDocument"
-            "NSDocumentController"
-            "NSDocumentScripting"
-            "NSDragging"
-            "NSDraggingItem"
-            "NSDraggingSession"
-            "NSDrawer"
-            "NSEPSImageRep"
-            "NSErrors"
-            "NSEvent"
-            "NSFilePromiseProvider"
-            "NSFilePromiseReceiver"
-            "NSFileWrapperExtensions"
-            "NSFont"
-            "NSFontAssetRequest"
-            "NSFontCollection"
-            "NSFontDescriptor"
-            "NSFontManager"
-            "NSFontPanel"
-            "NSForm"
-            "NSFormCell"
-            "NSGestureRecognizer"
-            "NSGlassEffectView"
-            "NSGlyphGenerator"
-            "NSGlyphInfo"
-            "NSGradient"
-            "NSGraphics"
-            "NSGraphicsContext"
-            "NSGridView"
-            "NSGroupTouchBarItem"
-            "NSHapticFeedback"
-            "NSHelpManager"
-            "NSImage"
-            "NSImageCell"
-            "NSImageRep"
-            "NSImageView"
-            "NSInputManager"
-            "NSInputServer"
-            "NSInterfaceStyle"
-            "NSItemBadge"
-            "NSItemProvider"
-            "NSKeyValueBinding"
-            "NSLayoutAnchor"
-            "NSLayoutConstraint"
-            "NSLayoutGuide"
-            "NSLayoutManager"
-            "NSLevelIndicator"
-            "NSLevelIndicatorCell"
-            "NSMagnificationGestureRecognizer"
-            "NSMatrix"
-            "NSMediaLibraryBrowserController"
-            "NSMenu"
-            "NSMenuItem"
-            "NSMenuItemBadge"
-            "NSMenuItemCell"
-            "NSMenuToolbarItem"
-            "NSMovie"
-            "NSNib"
-            "NSNibConnector"
-            "NSNibControlConnector"
-            "NSNibDeclarations"
-            "NSNibLoading"
-            "NSNibOutletConnector"
-            "NSObjectController"
-            "NSOpenGL"
-            "NSOpenGLLayer"
-            "NSOpenGLView"
-            "NSOpenPanel"
-            "NSOutlineView"
-            "NSPDFImageRep"
-            "NSPDFInfo"
-            "NSPDFPanel"
-            "NSPICTImageRep"
-            "NSPageController"
-            "NSPageLayout"
-            "NSPanGestureRecognizer"
-            "NSPanel"
-            "NSParagraphStyle"
-            "NSPasteboard"
-            "NSPasteboardItem"
-            "NSPathCell"
-            "NSPathComponentCell"
-            "NSPathControl"
-            "NSPathControlItem"
-            "NSPersistentDocument"
-            "NSPickerTouchBarItem"
-            "NSPopUpButton"
-            "NSPopUpButtonCell"
-            "NSPopover"
-            "NSPopoverTouchBarItem"
-            "NSPredicateEditor"
-            "NSPredicateEditorRowTemplate"
-            "NSPressGestureRecognizer"
-            "NSPressureConfiguration"
-            "NSPreviewRepresentingActivityItem"
-            "NSPrintInfo"
-            "NSPrintOperation"
-            "NSPrintPanel"
-            "NSPrinter"
-            "NSProgressIndicator"
-            "NSResponder"
-            "NSRotationGestureRecognizer"
-            "NSRuleEditor"
-            "NSRulerMarker"
-            "NSRulerView"
-            "NSRunningApplication"
-            "NSSavePanel"
-            "NSScreen"
-            "NSScrollView"
-            "NSScroller"
-            "NSScrubber"
-            "NSScrubberItemView"
-            "NSScrubberLayout"
-            "NSSearchField"
-            "NSSearchFieldCell"
-            "NSSearchToolbarItem"
-            "NSSecureTextField"
-            "NSSegmentedCell"
-            "NSSegmentedControl"
-            "NSShadow"
-            "NSSharingCollaborationModeRestriction"
-            "NSSharingService"
-            "NSSharingServicePickerToolbarItem"
-            "NSSharingServicePickerTouchBarItem"
-            "NSSlider"
-            "NSSliderAccessory"
-            "NSSliderCell"
-            "NSSliderTouchBarItem"
-            "NSSound"
-            "NSSpeechRecognizer"
-            "NSSpeechSynthesizer"
-            "NSSpellChecker"
-            "NSSpellProtocol"
-            "NSSplitView"
-            "NSSplitViewController"
-            "NSSplitViewItem"
-            "NSSplitViewItemAccessoryViewController"
-            "NSStackView"
-            "NSStatusBar"
-            "NSStatusBarButton"
-            "NSStatusItem"
-            "NSStepper"
-            "NSStepperCell"
-            "NSStepperTouchBarItem"
-            "NSStoryboard"
-            "NSStoryboardSegue"
-            "NSStringDrawing"
-            "NSSwitch"
-            "NSTabView"
-            "NSTabViewController"
-            "NSTabViewItem"
-            "NSTableCellView"
-            "NSTableColumn"
-            "NSTableHeaderCell"
-            "NSTableHeaderView"
-            "NSTableRowView"
-            "NSTableView"
-            "NSTableViewDiffableDataSource"
-            "NSTableViewRowAction"
-            "NSText"
-            "NSTextAlternatives"
-            "NSTextAttachment"
-            "NSTextAttachmentCell"
-            "NSTextCheckingClient"
-            "NSTextCheckingController"
-            "NSTextContainer"
-            "NSTextContent"
-            "NSTextContentManager"
-            "NSTextElement"
-            "NSTextField"
-            "NSTextFieldCell"
-            "NSTextFinder"
-            "NSTextInputClient"
-            "NSTextInputContext"
-            "NSTextInsertionIndicator"
-            "NSTextLayoutFragment"
-            "NSTextLayoutManager"
-            "NSTextLineFragment"
-            "NSTextList"
-            "NSTextListElement"
-            "NSTextRange"
-            "NSTextSelection"
-            "NSTextSelectionNavigation"
-            "NSTextStorage"
-            "NSTextStorageScripting"
-            "NSTextTable"
-            "NSTextView"
-            "NSTextViewportLayoutController"
-            "NSTintConfiguration"
-            "NSTintProminence"
-            "NSTitlebarAccessoryViewController"
-            "NSTokenField"
-            "NSTokenFieldCell"
-            "NSToolbar"
-            "NSToolbarItem"
-            "NSToolbarItemGroup"
-            "NSTouch"
-            "NSTouchBar"
-            "NSTouchBarItem"
-            "NSTrackingArea"
-            "NSTrackingSeparatorToolbarItem"
-            "NSTreeController"
-            "NSTreeNode"
-            "NSTypesetter"
-            "NSUserActivity"
-            "NSUserDefaultsController"
-            "NSUserInterfaceCompression"
-            "NSUserInterfaceItemIdentification"
-            "NSUserInterfaceItemSearching"
-            "NSUserInterfaceLayout"
-            "NSUserInterfaceValidation"
-            "NSView"
-            "NSViewController"
-            "NSViewLayoutRegion"
-            "NSVisualEffectView"
-            "NSWindow"
-            "NSWindowController"
-            "NSWindowRestoration"
-            "NSWindowScripting"
-            "NSWindowTab"
-            "NSWindowTabGroup"
-            "NSWorkspace"
-            "NSWritingToolsCoordinator"
-            "NSWritingToolsCoordinatorAnimationParameters"
-            "NSWritingToolsCoordinatorContext"
-            "bitflags"
-            "block2"
-            "libc"
-            "objc2-cloud-kit"
-            "objc2-core-data"
-            "objc2-core-foundation"
-            "objc2-core-graphics"
-            "objc2-core-image"
-            "objc2-core-text"
-            "objc2-core-video"
-            "objc2-quartz-core"
-          ];
-          "gnustep-1-7" = [
-            "objc2/gnustep-1-7"
-            "block2?/gnustep-1-7"
-            "objc2-foundation/gnustep-1-7"
-            "objc2-core-data?/gnustep-1-7"
-            "objc2-quartz-core?/gnustep-1-7"
-          ];
-          "gnustep-1-8" = [
-            "gnustep-1-7"
-            "objc2/gnustep-1-8"
-            "block2?/gnustep-1-8"
-            "objc2-foundation/gnustep-1-8"
-            "objc2-core-data?/gnustep-1-8"
-            "objc2-quartz-core?/gnustep-1-8"
-          ];
-          "gnustep-1-9" = [
-            "gnustep-1-8"
-            "objc2/gnustep-1-9"
-            "block2?/gnustep-1-9"
-            "objc2-foundation/gnustep-1-9"
-            "objc2-core-data?/gnustep-1-9"
-            "objc2-quartz-core?/gnustep-1-9"
-          ];
-          "gnustep-2-0" = [
-            "gnustep-1-9"
-            "objc2/gnustep-2-0"
-            "block2?/gnustep-2-0"
-            "objc2-foundation/gnustep-2-0"
-            "objc2-core-data?/gnustep-2-0"
-            "objc2-quartz-core?/gnustep-2-0"
-          ];
-          "gnustep-2-1" = [
-            "gnustep-2-0"
-            "objc2/gnustep-2-1"
-            "block2?/gnustep-2-1"
-            "objc2-foundation/gnustep-2-1"
-            "objc2-core-data?/gnustep-2-1"
-            "objc2-quartz-core?/gnustep-2-1"
-          ];
-          "libc" = [ "dep:libc" ];
-          "objc2-cloud-kit" = [ "dep:objc2-cloud-kit" ];
-          "objc2-core-data" = [ "dep:objc2-core-data" ];
-          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
-          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
-          "objc2-core-image" = [ "dep:objc2-core-image" ];
-          "objc2-core-text" = [ "dep:objc2-core-text" ];
-          "objc2-core-video" = [ "dep:objc2-core-video" ];
-          "objc2-open-gl" = [ "dep:objc2-open-gl" ];
-          "objc2-quartz-core" = [ "dep:objc2-quartz-core" ];
-          "objc2-uniform-type-identifiers" = [ "dep:objc2-uniform-type-identifiers" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [
-          "NSGraphicsContext"
-          "NSImage"
-          "NSImageRep"
-          "NSRunningApplication"
-          "NSWorkspace"
-          "alloc"
-          "bitflags"
-          "objc2-core-graphics"
-          "std"
-        ];
-      };
-      "objc2-application-services" = rec {
-        crateName = "objc2-application-services";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "0fymzd2yy2amd66kvzlfx58vabjk34v13qlxrc3vm3y5bcmjqa39";
-        libName = "objc2_application_services";
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "libc";
-            packageId = "libc";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "objc2-core-foundation";
-            packageId = "objc2-core-foundation";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "AXAttributeConstants" = [ "bitflags" ];
-          "AXUIElement" = [
-            "bitflags"
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFRunLoop"
-          ];
-          "HIShape" = [ "objc2-core-foundation/CFCGTypes" ];
-          "Icons" = [ "objc2-core-foundation/CFCGTypes" ];
-          "PMCore" = [
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFURL"
-          ];
-          "Pasteboard" = [
-            "bitflags"
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFURL"
-          ];
-          "Processes" = [ "objc2-core-foundation/CFDictionary" ];
-          "TranslationServices" = [
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFURL"
-          ];
-          "UniversalAccess" = [ "objc2-core-foundation/CFCGTypes" ];
-          "bitflags" = [ "dep:bitflags" ];
-          "default" = [
-            "std"
-            "AXActionConstants"
-            "AXAttributeConstants"
-            "AXConstants"
-            "AXError"
-            "AXNotificationConstants"
-            "AXRoleConstants"
-            "AXTextAttributedString"
-            "AXUIElement"
-            "AXValue"
-            "AXValueConstants"
-            "AXWebConstants"
-            "Accessibility"
-            "HIServices"
-            "HIShape"
-            "Icons"
-            "InternetConfig"
-            "PDEPluginInterface"
-            "PMCore"
-            "PMDefinitions"
-            "PMErrors"
-            "PMPrintAETypes"
-            "PMPrintSettingsKeys"
-            "PMPrintingDialogExtensions"
-            "Pasteboard"
-            "PrintCore"
-            "Processes"
-            "TranslationServices"
-            "UniversalAccess"
-            "bitflags"
-            "libc"
-            "objc2"
-            "objc2-core-graphics"
-            "objc2-core-services"
-            "objc2-foundation"
-          ];
-          "libc" = [ "dep:libc" ];
-          "objc2" = [
-            "dep:objc2"
-            "objc2-core-foundation/objc2"
-            "objc2-core-graphics?/objc2"
-            "objc2-core-services?/objc2"
-          ];
-          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
-          "objc2-core-services" = [ "dep:objc2-core-services" ];
-          "objc2-foundation" = [ "dep:objc2-foundation" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [
-          "AXError"
-          "AXUIElement"
-          "HIServices"
-          "alloc"
-          "bitflags"
-          "libc"
           "std"
         ];
       };
@@ -34764,7 +32362,7 @@ rec {
           }
           {
             name = "objc2-app-kit";
-            packageId = "objc2-app-kit 0.2.2";
+            packageId = "objc2-app-kit";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
@@ -40384,37 +37982,63 @@ rec {
       };
       "pbkdf2" = rec {
         crateName = "pbkdf2";
-        version = "0.12.2";
-        edition = "2021";
-        sha256 = "1wms79jh4flpy1zi8xdp4h8ccxv4d85adc6zjagknvppc5vnmvgq";
+        version = "0.13.0";
+        edition = "2024";
+        sha256 = "0a867f3jikfwjfni9fhmrjhdb7qcjzjd917lk96m5gy5p3784b8i";
         authors = [
           "RustCrypto Developers"
         ];
         dependencies = [
           {
             name = "digest";
-            packageId = "digest 0.10.7";
+            packageId = "digest 0.11.3";
             features = [ "mac" ];
+          }
+          {
+            name = "hmac";
+            packageId = "hmac";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        devDependencies = [
+          {
+            name = "hmac";
+            packageId = "hmac";
           }
         ];
         features = {
+          "alloc" = [
+            "mcf?/alloc"
+            "password-hash?/alloc"
+          ];
           "default" = [ "hmac" ];
+          "getrandom" = [ "password-hash/getrandom" ];
           "hmac" = [ "dep:hmac" ];
-          "parallel" = [
-            "rayon"
-            "std"
+          "kdf" = [
+            "sha2"
+            "dep:kdf"
+          ];
+          "mcf" = [
+            "sha2"
+            "password-hash"
+            "dep:mcf"
           ];
           "password-hash" = [ "dep:password-hash" ];
-          "rayon" = [ "dep:rayon" ];
-          "sha1" = [ "dep:sha1" ];
-          "sha2" = [ "dep:sha2" ];
-          "simple" = [
-            "hmac"
-            "password-hash"
+          "phc" = [
+            "password-hash/phc"
             "sha2"
           ];
-          "std" = [ "password-hash/std" ];
+          "rand_core" = [ "password-hash/rand_core" ];
+          "sha2" = [
+            "hmac"
+            "dep:sha2"
+          ];
         };
+        resolvedDefaultFeatures = [
+          "default"
+          "hmac"
+        ];
       };
       "pem" = rec {
         crateName = "pem";
@@ -44510,7 +42134,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
               "debug"
               "display"
@@ -46437,7 +44061,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "http";
@@ -46841,7 +44465,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "jiff";
@@ -46883,7 +44507,7 @@ rec {
           }
           {
             name = "hmac";
-            packageId = "hmac 0.13.0";
+            packageId = "hmac";
           }
           {
             name = "jiff";
@@ -48392,55 +46016,6 @@ rec {
           "parsed-types"
         ];
       };
-      "sha-1" = rec {
-        crateName = "sha-1";
-        version = "0.10.1";
-        edition = "2018";
-        sha256 = "1700fs5aiiailpd5h0ax4sgs2ngys0mqf3p4j0ry6j2p2zd8l1gm";
-        libName = "sha1";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
-            name = "cpufeatures";
-            packageId = "cpufeatures 0.2.17";
-            target =
-              { target, features }:
-              (
-                ("aarch64" == target."arch" or null)
-                || ("x86" == target."arch" or null)
-                || ("x86_64" == target."arch" or null)
-              );
-          }
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "digest";
-            packageId = "digest 0.10.7";
-            features = [ "dev" ];
-          }
-        ];
-        features = {
-          "asm" = [ "sha1-asm" ];
-          "default" = [ "std" ];
-          "oid" = [ "digest/oid" ];
-          "sha1-asm" = [ "dep:sha1-asm" ];
-          "std" = [ "digest/std" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
-      };
       "sha1" = rec {
         crateName = "sha1";
         version = "0.11.0";
@@ -49238,7 +46813,7 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "debug" ];
           }
           {
@@ -49269,7 +46844,7 @@ rec {
         dependencies = [
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [ "debug" ];
           }
           {
@@ -49495,180 +47070,6 @@ rec {
           "alloc"
           "pem"
         ];
-      };
-      "srt-protocol" = rec {
-        crateName = "srt-protocol";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "0ipj40fdbhhl956zw3hfzpbasdzhl7bdwin2kxg3ad2xrn2hly92";
-        libName = "srt_protocol";
-        authors = [
-          "Russell Greene <russellgreene8@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "aes";
-            packageId = "aes";
-          }
-          {
-            name = "array-init";
-            packageId = "array-init";
-          }
-          {
-            name = "arraydeque";
-            packageId = "arraydeque";
-          }
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "cipher";
-            packageId = "cipher";
-          }
-          {
-            name = "ctr";
-            packageId = "ctr";
-          }
-          {
-            name = "derive_more";
-            packageId = "derive_more 0.99.20";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-          }
-          {
-            name = "hmac";
-            packageId = "hmac 0.12.1";
-          }
-          {
-            name = "keyed_priority_queue";
-            packageId = "keyed_priority_queue";
-          }
-          {
-            name = "log";
-            packageId = "log";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "pbkdf2";
-            packageId = "pbkdf2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "regex";
-            packageId = "regex";
-          }
-          {
-            name = "sha-1";
-            packageId = "sha-1";
-          }
-          {
-            name = "streaming-stats";
-            packageId = "streaming-stats";
-          }
-          {
-            name = "take-until";
-            packageId = "take-until";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 1.0.69";
-          }
-          {
-            name = "url";
-            packageId = "url";
-          }
-        ];
-        features = {
-          "log_disable" = [ "log/max_level_off" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "srt-tokio" = rec {
-        crateName = "srt-tokio";
-        version = "0.4.4";
-        edition = "2021";
-        sha256 = "1lvk6d1q00aqgx81nbdmygz2q9nx8qc2kqsl16q74mmcmy8cnm8a";
-        libName = "srt_tokio";
-        authors = [
-          "Russell Greene <russellgreene8@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
-            usesDefaultFeatures = false;
-            features = [
-              "std"
-              "async-await"
-            ];
-          }
-          {
-            name = "log";
-            packageId = "log";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "socket2";
-            packageId = "socket2 0.5.10";
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "net"
-              "time"
-              "test-util"
-              "macros"
-              "io-util"
-              "io-std"
-              "sync"
-            ];
-          }
-          {
-            name = "tokio-stream";
-            packageId = "tokio-stream";
-            features = [ "sync" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "rand";
-            packageId = "rand 0.8.8";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt-multi-thread" ];
-          }
-        ];
-        features = {
-          "ac-ffmpeg" = [ "dep:ac-ffmpeg" ];
-          "log_disable" = [ "log/max_level_off" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
       };
       "stable_deref_trait" = rec {
         crateName = "stable_deref_trait";
@@ -50678,17 +48079,6 @@ rec {
         sha256 = "05r4mwvlsclx1ayj65hpzjv3dn4wpi8j4xm695vydccf9k7r683v";
         authors = [
           "Oliver Giersch"
-        ];
-
-      };
-      "take-until" = rec {
-        crateName = "take-until";
-        version = "0.2.0";
-        edition = "2021";
-        sha256 = "1fqbg8pk6yl03k9pr411h6fvj8ygknx42w3bwv0khyx6vyh6znwb";
-        libName = "take_until";
-        authors = [
-          "Hannes De Valkeneer <hannes@de-valkeneer.be>"
         ];
 
       };
@@ -51758,75 +49148,6 @@ rec {
           "zlib" = [ "rustls/zlib" ];
         };
         resolvedDefaultFeatures = [ "tls12" ];
-      };
-      "tokio-stream" = rec {
-        crateName = "tokio-stream";
-        version = "0.1.19";
-        edition = "2021";
-        sha256 = "02s2ag7j40z8kx3yjy2g28l1wangawp3f1wlnwk7r99b105nzl53";
-        libName = "tokio_stream";
-        authors = [
-          "Tokio Contributors <team@tokio.rs>"
-        ];
-        dependencies = [
-          {
-            name = "futures-core";
-            packageId = "futures-core";
-          }
-          {
-            name = "pin-project-lite";
-            packageId = "pin-project-lite";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "sync" ];
-          }
-          {
-            name = "tokio-util";
-            packageId = "tokio-util";
-            optional = true;
-          }
-        ];
-        devDependencies = [
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "full"
-              "test-util"
-            ];
-          }
-        ];
-        features = {
-          "default" = [ "time" ];
-          "fs" = [ "tokio/fs" ];
-          "full" = [
-            "time"
-            "net"
-            "io-util"
-            "fs"
-            "rt"
-            "sync"
-            "signal"
-          ];
-          "io-util" = [ "tokio/io-util" ];
-          "net" = [ "tokio/net" ];
-          "rt" = [ "tokio/rt" ];
-          "signal" = [ "tokio/signal" ];
-          "sync" = [
-            "tokio/sync"
-            "tokio-util"
-          ];
-          "time" = [ "tokio/time" ];
-          "tokio-util" = [ "dep:tokio-util" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "sync"
-          "time"
-          "tokio-util"
-        ];
       };
       "tokio-tungstenite" = rec {
         crateName = "tokio-tungstenite";
@@ -59450,8 +56771,6 @@ rec {
           "Win32_Security"
           "Win32_Security_Authorization"
           "Win32_Storage"
-          "Win32_Storage_EnhancedStorage"
-          "Win32_Storage_FileSystem"
           "Win32_Storage_Packaging"
           "Win32_Storage_Packaging_Appx"
           "Win32_System"
@@ -59478,7 +56797,6 @@ rec {
           "Win32_System_WinRT_Graphics"
           "Win32_System_WinRT_Graphics_Capture"
           "Win32_UI"
-          "Win32_UI_Accessibility"
           "Win32_UI_HiDpi"
           "Win32_UI_Shell"
           "Win32_UI_Shell_PropertiesSystem"
@@ -60648,7 +57966,7 @@ rec {
           }
           {
             name = "objc2-app-kit";
-            packageId = "objc2-app-kit 0.2.2";
+            packageId = "objc2-app-kit";
             target = { target, features }: ("macos" == target."os" or null);
             features = [
               "NSAppearance"
@@ -61622,22 +58940,23 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "digest";
             packageId = "digest 0.10.7";
             rename = "digest-93f6ce9d446188ac";
-            features = [
-              "mac"
-              "std"
-            ];
+            features = [ "std" ];
           }
           {
             name = "digest";
@@ -62757,12 +60076,6 @@ rec {
             ];
           }
           {
-            name = "typenum";
-            packageId = "typenum";
-            usesDefaultFeatures = false;
-            features = [ "const-generics" ];
-          }
-          {
             name = "url";
             packageId = "url";
             features = [ "serde" ];
@@ -62857,8 +60170,6 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
-              "Win32_Storage_EnhancedStorage"
-              "Win32_Storage_FileSystem"
               "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
@@ -62878,7 +60189,6 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
-              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
@@ -63173,32 +60483,37 @@ rec {
           }
           {
             name = "derive_more";
-            packageId = "derive_more 2.1.1";
+            packageId = "derive_more";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "derive_more-impl";
             packageId = "derive_more-impl";
             features = [
+              "add"
               "debug"
+              "deref"
               "display"
               "error"
               "from"
+              "into"
+              "mul"
             ];
           }
           {
             name = "digest";
             packageId = "digest 0.10.7";
             rename = "digest-93f6ce9d446188ac";
-            features = [
-              "mac"
-              "std"
-            ];
+            features = [ "std" ];
           }
           {
             name = "digest";
@@ -64325,12 +61640,6 @@ rec {
             ];
           }
           {
-            name = "typenum";
-            packageId = "typenum";
-            usesDefaultFeatures = false;
-            features = [ "const-generics" ];
-          }
-          {
             name = "url";
             packageId = "url";
             features = [ "serde" ];
@@ -64425,8 +61734,6 @@ rec {
               "Win32_Media_MediaFoundation"
               "Win32_Media_Multimedia"
               "Win32_Security_Authorization"
-              "Win32_Storage_EnhancedStorage"
-              "Win32_Storage_FileSystem"
               "Win32_Storage_Packaging_Appx"
               "Win32_System_Com_StructuredStorage"
               "Win32_System_Diagnostics_Debug"
@@ -64446,7 +61753,6 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
-              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"

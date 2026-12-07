@@ -400,8 +400,11 @@ fn channel_order(layout: Layout) -> Result<(AudioChannelLayoutTag, Option<&'stat
 		Layout::FivePointOne => (kAudioChannelLayoutTag_AAC_5_1, Some(&[2, 0, 1, 4, 5, 3])),
 		// channelConfiguration 7 codes a center, three pairs, and an LFE, which
 		// AudioToolbox labels C Lc Rc L R Ls Rs LFE and FFmpeg reads as 7.1: C, the
-		// fronts, the sides, the backs, and LFE. FFmpeg decodes AAC in browsers, so the
-		// pairs carry what it reads them as, from L R C LFE Lb Rb Ls Rs.
+		// fronts, the sides, the backs, and LFE. FFmpeg decodes AAC in browsers and OBS,
+		// so the pairs carry what it reads them as, from L R C LFE Lb Rb Ls Rs. The cost:
+		// a player that honors AudioToolbox's labels (Safari, macOS players) puts the
+		// front pair on front-of-center speakers and the sides and backs one pair forward.
+		// A synthesized ASC can say only "config 7", so no mapping suits both readings.
 		Layout::SevenPointOne => (kAudioChannelLayoutTag_AAC_7_1, Some(&[2, 0, 1, 6, 7, 4, 5, 3])),
 		layout => {
 			return Err(Error::Unsupported(format!(

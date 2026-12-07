@@ -18,6 +18,11 @@ use super::Kind;
 /// needs more, and every rendition's fMP4 segments need 6.
 const VERSION: u32 = 6;
 const AUDIO_GROUP: &str = "aud";
+const SUBTITLES_GROUP: &str = "subs";
+/// The `CHARACTERISTICS` of captions, which transcribe the dialogue and describe the other sounds
+/// too, for viewers who can't hear them.
+const CAPTION_CHARACTERISTICS: &str =
+	"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound";
 
 /// RFC 3986 unreserved characters, which are safe in one URL path segment.
 ///
@@ -121,6 +126,20 @@ pub struct AudioVariant {
 	pub codec: String,
 }
 
+/// A subtitles rendition entry for the master playlist: WebVTT segments every video variant can
+/// show.
+#[derive(Clone, Debug)]
+pub struct SubtitleVariant {
+	/// The picker label, rendered as the `NAME` attribute.
+	pub name: String,
+	/// The BCP-47 language tag (`LANGUAGE`), if known.
+	pub language: Option<String>,
+	/// Whether it captions every sound rather than only the dialogue (`CHARACTERISTICS`).
+	pub caption: bool,
+	/// Media-playlist URI, relative to the master or absolute, including any query.
+	pub uri: String,
+}
+
 struct AudioGroup<'a> {
 	id: String,
 	bandwidth: u64,
@@ -155,7 +174,7 @@ fn group_audio(audio: &[AudioVariant]) -> Vec<AudioGroup<'_>> {
 		.collect()
 }
 
-fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGroup<'_>>) {
+fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGroup<'_>>, subtitles: bool) {
 	let bandwidth = variant
 		.bandwidth
 		.saturating_add(audio.map_or(0, |group| group.bandwidth));
@@ -171,15 +190,19 @@ fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGr
 	if let Some(group) = audio {
 		let _ = write!(line, ",AUDIO=\"{}\"", group.id);
 	}
+	if subtitles {
+		let _ = write!(line, ",SUBTITLES=\"{SUBTITLES_GROUP}\"");
+	}
 	let _ = writeln!(out, "{line}");
 	let _ = writeln!(out, "{}", uri_line(&variant.uri));
 }
 
-/// Render the multivariant playlist. The first rendition in each audio codec group is default.
+/// Render the multivariant playlist. The first rendition in each audio codec group is default;
+/// every subtitles rendition is offered in one group, none of them on by default.
 ///
-/// A `"` or control character in a name, codec, or URI is percent-encoded, as is a leading
-/// `#` on a variant's URI line, so none can break out of its attribute or line.
-pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
+/// A `"` or control character in a name, language, codec, or URI is percent-encoded, as is a
+/// leading `#` on a variant's URI line, so none can break out of its attribute or line.
+pub fn render(video: &[VideoVariant], audio: &[AudioVariant], subtitles: &[SubtitleVariant]) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
 	let _ = writeln!(out, "#EXT-X-VERSION:{VERSION}");
@@ -205,12 +228,30 @@ pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 		}
 	}
 
+	let mut names = std::collections::BTreeSet::new();
+	for variant in subtitles {
+		let mut name = quoted_string(&variant.name);
+		while !names.insert(name.clone()) {
+			name.push('~');
+		}
+		let mut line = format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"{SUBTITLES_GROUP}\",NAME=\"{name}\"");
+		if let Some(language) = &variant.language {
+			let _ = write!(line, ",LANGUAGE=\"{}\"", quoted_string(language));
+		}
+		let _ = write!(line, ",AUTOSELECT=YES,DEFAULT=NO");
+		if variant.caption {
+			let _ = write!(line, ",CHARACTERISTICS=\"{CAPTION_CHARACTERISTICS}\"");
+		}
+		let _ = writeln!(out, "{line},URI=\"{}\"", quoted_string(&variant.uri));
+	}
+	let subtitled = !subtitles.is_empty();
+
 	for variant in video {
 		if audio_groups.is_empty() {
-			render_video(&mut out, variant, None);
+			render_video(&mut out, variant, None, subtitled);
 		} else {
 			for group in &audio_groups {
-				render_video(&mut out, variant, Some(group));
+				render_video(&mut out, variant, Some(group), subtitled);
 			}
 		}
 	}
@@ -218,9 +259,13 @@ pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 	// Audio-only broadcast: still expose a playable variant per audio rendition.
 	if video.is_empty() {
 		for variant in audio {
+			let subtitles = match subtitled {
+				true => format!(",SUBTITLES=\"{SUBTITLES_GROUP}\""),
+				false => String::new(),
+			};
 			let _ = writeln!(
 				out,
-				"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
+				"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"{subtitles}",
 				variant.bandwidth,
 				quoted_string(&variant.codec)
 			);
@@ -259,6 +304,7 @@ mod tests {
 		let out = render(
 			&[video("video", Some(1280), Some(720))],
 			&[audio("audio", 128_000, "mp4a.40.2")],
+			&[],
 		);
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"));
 		assert!(out.contains(
@@ -271,13 +317,47 @@ mod tests {
 	}
 
 	#[test]
+	fn renders_subtitles_for_every_variant() {
+		let subtitles = [
+			SubtitleVariant {
+				name: "English".into(),
+				language: Some("en".into()),
+				caption: false,
+				uri: rendition_uri("run", Kind::Text, "subs", None),
+			},
+			SubtitleVariant {
+				name: "English".into(),
+				language: Some("en\"x".into()),
+				caption: true,
+				uri: rendition_uri("run", Kind::Text, "cc", None),
+			},
+		];
+		let out = render(
+			&[video("video", Some(1280), Some(720))],
+			&[audio("audio", 128_000, "mp4a.40.2")],
+			&subtitles,
+		);
+		assert!(out.contains(
+			"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",AUTOSELECT=YES,DEFAULT=NO,URI=\"@run/text/subs/media.m3u8\"\n"
+		));
+		assert!(out.contains(
+			"#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English~\",LANGUAGE=\"en%22x\",AUTOSELECT=YES,DEFAULT=NO,CHARACTERISTICS=\"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound\",URI=\"@run/text/cc/media.m3u8\"\n"
+		));
+		assert!(out.contains("CODECS=\"avc1.42c01f,mp4a.40.2\",AUDIO=\"aud\",SUBTITLES=\"subs\"\n"));
+
+		// An audio-only variant references them too.
+		let out = render(&[], &[audio("audio", 128_000, "opus")], &subtitles[..1]);
+		assert!(out.contains("#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"opus\",SUBTITLES=\"subs\"\n"));
+	}
+
+	#[test]
 	fn renders_each_variant_at_its_own_uri() {
 		let mut hd = video("hd", None, None);
 		hd.uri = "hd/media.m3u8".into();
 		let mut main = audio("main", 128_000, "opus");
 		main.uri = "https://cdn.example/main/media.m3u8?jwt=abc".into();
 
-		let out = render(&[hd], &[main]);
+		let out = render(&[hd], &[main], &[]);
 		assert!(out.contains("\nhd/media.m3u8\n"));
 		assert!(out.contains("URI=\"https://cdn.example/main/media.m3u8?jwt=abc\""));
 	}
@@ -291,6 +371,7 @@ mod tests {
 				audio("aac-high", 128_000, "mp4a.40.2"),
 				audio("opus", 160_000, "opus"),
 			],
+			&[],
 		);
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-low\",DEFAULT=YES"));
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-high\",DEFAULT=NO"));
@@ -302,7 +383,7 @@ mod tests {
 
 	#[test]
 	fn audio_only_is_playable() {
-		let out = render(&[], &[audio("audio", 128_000, "opus")]);
+		let out = render(&[], &[audio("audio", 128_000, "opus")], &[]);
 		assert!(out.contains("#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"opus\"\n"));
 		assert!(out.contains("\n@run/audio/audio/media.m3u8\n"));
 	}
@@ -332,7 +413,7 @@ mod tests {
 			assert_eq!(uri, format!("@{encoded}/video/hd/media.m3u8?jwt=abc"));
 			let mut variant = video("hd", None, None);
 			variant.uri = uri;
-			let playlist = render(&[variant], &[]);
+			let playlist = render(&[variant], &[], &[]);
 			let uri = playlist.lines().find(|line| !line.starts_with('#')).unwrap();
 			let url = url::Url::parse("https://example.com/live/master.m3u8")
 				.unwrap()
@@ -360,7 +441,7 @@ mod tests {
 		let mut variant = audio("音声\"\nINJECT\u{7f}\u{85}\u{1f3b5}", 128_000, "opus");
 		variant.uri = "a\"\n#EXT-X-INJECT".into();
 
-		let out = render(&[], &[variant]);
+		let out = render(&[], &[variant], &[]);
 
 		assert!(out.contains("NAME=\"音声%22%0AINJECT%7F%C2%85🎵\""), "{out}");
 		assert!(out.contains("URI=\"a%22%0A#EXT-X-INJECT\""));
@@ -378,6 +459,7 @@ mod tests {
 				audio("a\"", 128_000, "opus"),
 				audio("a%22", 128_000, "opus"),
 			],
+			&[],
 		);
 		let names: Vec<_> = out
 			.lines()
@@ -393,7 +475,7 @@ mod tests {
 		let mut hd = video("hd", None, None);
 		hd.codec = "avc1\"\n#EXT-X-ENDLIST".into();
 		hd.uri = "#EXT-X-ENDLIST".into();
-		let out = render(&[hd], &[]);
+		let out = render(&[hd], &[], &[]);
 		assert!(
 			out.contains("CODECS=\"avc1%22%0A#EXT-X-ENDLIST\"\n%23EXT-X-ENDLIST\n"),
 			"{out}"
@@ -402,7 +484,7 @@ mod tests {
 
 		let mut main = audio("main", 128_000, "opus\"\n#EXT-X-ENDLIST");
 		main.uri = "#frag".into();
-		let out = render(&[], &[main]);
+		let out = render(&[], &[main], &[]);
 		assert!(out.contains("CODECS=\"opus%22%0A#EXT-X-ENDLIST\"\n%23frag\n"), "{out}");
 		assert!(!out.contains("\n#EXT-X-ENDLIST"), "{out}");
 	}
