@@ -30,7 +30,7 @@ also trimming the whole root `AGENTS.md`; leaving `AGENTS.md` unchanged).
   session's relay on the host, with stopping the demo from its own console
   (Ctrl+C), or else stopping only this checkout's debug `moq-relay.exe` and
   `moq.exe` (the ones that lock the rebuild) from PowerShell at the checkout root (for example `Get-Process
-  moq-relay, moq | Where-Object Path -like "$PWD\target\debug\*" | Stop-Process`).
+  moq-relay, moq -ErrorAction SilentlyContinue | Where-Object Path -like "$PWD\target\debug\*" | Stop-Process`).
 
 Public API: none. Wire: none.
 

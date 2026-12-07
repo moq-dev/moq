@@ -17,11 +17,11 @@ so it measures what users can install (rejected: quarterly; one-off).
 - Run outside any checkout, so no `AGENTS.md` loads. Claude:
   `claude -p --setting-sources project` from an empty directory (WebSearch and
   WebFetch only for phases 1-2; full permissions for phase 3). Codex:
-  `codex exec --skip-git-repo-check` with a fresh `CODEX_HOME` holding only
+  `codex exec --skip-git-repo-check --search` with a fresh `CODEX_HOME` holding only
   `auth.json` and the model and provider settings (no `AGENTS.md`, hooks, or
   plugins), `-s read-only` for phases 1-2 and `-s danger-full-access` for
   phase 3, so it can clone, write, and download dependencies. Confirm first
-  that each loads no instructions.
+  that each loads no instructions and can fetch `https://moq.dev`.
 - Run phase 3 for each agent in its own disposable VM (Windows for the Windows
   runs) with network access and no other sessions or workspaces, so its full
   permissions reach nothing else, and discard the VM afterwards.

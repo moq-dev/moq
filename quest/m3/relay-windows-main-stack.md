@@ -22,8 +22,10 @@ changing relay behavior.
   `rs/moq-cli/tests/integration/stack.rs`.
 - The relay's own 1 MiB test, `rs/moq-relay/tests/integration/stack.rs`,
   stops at readiness, so it misses the overflow. Extend it to connect a
-  publisher (and a subscriber) before shutdown, reproduce the overflow there,
-  and let the failing frame decide what to box. Measure with `size_of_val` /
+  publisher (and a subscriber) before shutdown, with the listeners `just dev`
+  enables and the clients on their own runtime so the 1 MiB thread runs only
+  the relay, reproduce the overflow there, and let the failing frame decide
+  what to box. Measure with `size_of_val` /
   `clippy::large_futures` and box at the oversized boundaries.
 - Verify on Windows with the `just dev` demo path: relay, `just pub bbb`, and a
   browser watch page, on a debug build.
