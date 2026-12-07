@@ -13,7 +13,7 @@ export type AnnounceMode = "always" | "source";
 
 export type IdleMode = "hold" | "release";
 
-export type SourceType = "camera" | "screen" | "file";
+export type SourceType = "camera" | "file" | "screen";
 
 export type Visible = "always" | "never";
 
@@ -21,7 +21,7 @@ export default class extends HTMLElement {
 	constructor();
 	get announce(): AnnounceMode;
 	set announce(value: AnnounceMode);
-	attributeChangedCallback(name: "source" | "url" | "stats" | "announce" | "name" | "backend" | "versions" | "muted" | "visible" | "invisible" | "preview" | "echo-path" | "idle", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "announce" | "backend" | "echo-path" | "idle" | "invisible" | "muted" | "name" | "preview" | "source" | "stats" | "url" | "versions" | "visible", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Encoder;
 	get backend(): Preview.Backend;
 	set backend(value: Preview.Backend);
@@ -52,13 +52,13 @@ export default class extends HTMLElement {
 	get muted(): boolean;
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;
-	set name(value: string | Net.Path.Valid);
+	set name(value: Net.Path.Valid | string);
 	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "invisible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
 	get preview(): Preview.Mode;
 	set preview(value: Preview.Mode);
 	readonly signals: Signals.Effect;
-	get source(): SourceType | File | undefined;
-	set source(value: SourceType | File | undefined);
+	get source(): File | SourceType | undefined;
+	set source(value: File | SourceType | undefined);
 	readonly sources: Signals.Readonlys<{
 		audio: Signals.Signal<Source.Microphone | Source.Screen | undefined>;
 		file: Signals.Signal<Source.File | undefined>;
@@ -67,7 +67,7 @@ export default class extends HTMLElement {
 	get stats(): boolean;
 	set stats(value: boolean);
 	get url(): URL | undefined;
-	set url(value: string | URL | undefined);
+	set url(value: URL | string | undefined);
 	get versions(): readonly string[] | undefined;
 	set versions(value: readonly string[] | undefined);
 	readonly video: Video.Encoder;
