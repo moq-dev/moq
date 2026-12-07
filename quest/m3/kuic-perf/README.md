@@ -126,8 +126,11 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    passes the CPU counts without multiplexing.
    - Time per call is the paired change, never a fixed-duration run's
      `task-clock`, which fills that time with fewer calls of a slower row.
-     `receive`'s rows time the server's thread CPU, so they leave out the
-     client half; `streams` and `endpoint` time the wall clock.
+     A row that returns its own `Duration` (`receive_lease`, `receive_loss`,
+     `receive_reset_debt`, `receive`'s `streams` rows, `receive_bursts`)
+     times the server's thread CPU, leaving out the client half; every
+     other row, `receive_reset`, `receive_stop`, and
+     `receive_lease_counted` among them, times the wall clock.
    - Counters cover only the calls, not their setup. swole reads
      `L1-icache-load-misses` but not the vendor refill events below, and
      times one build a side, not several copies
