@@ -19,5 +19,6 @@ Remaining: set `KIO_DENY_HOST_WALL=1` beside `KIO_DENY_HOST_TIMERS=1` in `rs/jus
 - `moq_uring::quic::driver::endpoint::Inner::demux` (38) and `qlog::Sink::directory` (7): real-socket integration tests (`host_time()`) or mocked unit tests.
 - `moq-auth` (~100: `Grant::deadline`, `Key::verify`, `serve::Policy::verify`, test `create_test_claims` helpers) and `moq-relay` integration auth helpers (~20).
 - Smaller: `moq_bench::stats::Latency::snapshot` (9), `moq_net::stats::Scope::announce` (6), `moq_relay::session::Registry::register` (4), `moq_audio::decode::Consumer::next` (4), `moq_hls::export` (4), `moq_net::lite::publisher::AuthServe::write` (2).
+- `kio::clock::origin()` (the anchor behind `moq_net::Timestamp` and `moq-stats`' `since_epoch`) still reads the host wall unguarded; guard it too, then rerun the census.
 
 Public API: none (additive env var in `kio`'s test harness). Wire: none.
