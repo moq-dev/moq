@@ -9329,12 +9329,17 @@ impl Consumer {
 	/// out. The retention is the cache's idle window, clamped by the track's
 	/// [`max_age`](Info::max_age) when set. Groups cached later, even within `groups`, are not
 	/// pinned, and idle expiry still reclaims a pinned group nobody touches for that window.
-	/// The pin protects only this process's cache.
+	/// The pin protects only this process's cache: on a relay, the copy serving the track
+	/// when it was taken.
 	///
 	/// `None` when the pool's pin budget ([`cache::Config::with_pins`]) cannot fit the groups
 	/// no pin holds yet, or the track has ended: nothing is pinned then.
 	pub fn pin(&self, groups: impl RangeBounds<u64>) -> Option<cache::Pin> {
 		let bounds = (groups.start_bound().cloned(), groups.end_bound().cloned());
+		// A relay's front caches nothing itself: pin the copy that serves it now.
+		if let Some(serving) = self.serving() {
+			return serving.pin(bounds);
+		}
 		let account = self.with_state(|state| Some(state?.read().cache.clone()))?;
 		let state = account.track()?;
 		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
