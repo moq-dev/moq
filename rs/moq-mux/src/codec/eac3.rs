@@ -25,9 +25,9 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	refused: None,
 };
 
-/// Parse the header of any sync frame an E-AC-3 stream carries: a substream of any kind, or the
-/// AC-3 frame standing as its independent substream 0.
-fn frame_header(data: &[u8]) -> legacy::Result<legacy::Header> {
+/// Parse the header of any Dolby sync frame: an E-AC-3 substream of any kind, or an AC-3 frame
+/// (such as one standing as an E-AC-3 stream's independent substream 0).
+pub(crate) fn frame_header(data: &[u8]) -> legacy::Result<legacy::Header> {
 	match ac3_core(data) {
 		true => super::ac3::parse_header(data),
 		false => sync_header(data),
@@ -41,12 +41,6 @@ pub(crate) fn carried_header(data: &[u8]) -> legacy::Result<legacy::Header> {
 		true => super::ac3::parse_header(data),
 		false => parse_header(data),
 	}
-}
-
-/// The length of the E-AC-3 sync frame (of any substream) at the start of `data`, if its header
-/// parses.
-pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
-	sync_header(data).ok().map(|header| header.len)
 }
 
 /// Whether the sync frame at the start of `data` is AC-3 (bsid 10 or less), which an E-AC-3

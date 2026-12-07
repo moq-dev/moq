@@ -53,7 +53,7 @@ decoder for each codec. Everything else it keeps rides through whole:
 | Source | Carried as |
 | --- | --- |
 | H.264, H.265 | Video renditions, with each PID and its descriptors |
-| AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
+| AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. An AC-3 stream keeps only its AC-3 frames, so one a DVB AC-3 descriptor mislabels that carries an AC-3 core with E-AC-3 substreams imports as that core. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
 | MPEG-2 video, LATM AAC, KLV and other metadata, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
 | SCTE-35, DSM-CC, private sections | Whole sections; SCTE-35 `pts_adjustment` rebased |
 | DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`; pending (`current_next_indicator` 0) sections are dropped |
@@ -63,8 +63,8 @@ It refuses, with a warning and a `refused` count in the
 [stats](/concept/stats#mpeg-ts-sections): a scrambled stream; PES carrying an
 ESCR, pack header or TREF; a non-video PES with no length or a malformed
 header; `0x86` without a SCTE-35 registration, which may be DTS audio; MP3 on
-an MPEG audio stream type (`0x03`/`0x04`); E-AC-3 on an AC-3 stream, as a DVB AC-3
-descriptor sometimes mislabels it; ADTS frames of several raw data
+an MPEG audio stream type (`0x03`/`0x04`); an AC-3 or E-AC-3 stream with none
+of the frames its track carries, such as pure E-AC-3 under a DVB AC-3 descriptor; ADTS frames of several raw data
 blocks without a CRC; and any stream in a program with no PCR. A PID no table claims, such as the CAT, conditional access or ATSC
 PSIP, is dropped with one warning and counted the same way.
 

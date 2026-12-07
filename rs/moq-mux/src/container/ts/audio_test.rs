@@ -77,6 +77,13 @@ fn eac3_frame(dependent: bool, id: u8, fill: u8) -> Vec<u8> {
 	frame
 }
 
+/// One AC-3 sync frame of 128 bytes (48 kHz, 32 kbps, bsid 8, 3/2 + LFE) filled with `fill`.
+fn ac3_frame(fill: u8) -> Vec<u8> {
+	let mut frame = vec![0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0xE1];
+	frame.resize(128, fill);
+	frame
+}
+
 /// An imported program, its catalog carrying the `mpegts` section.
 struct Imported {
 	consumer: moq_net::broadcast::Consumer,
@@ -289,8 +296,8 @@ async fn eac3_without_substream_zero_refuses_only_its_pid() {
 	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
 }
 
-/// A DVB AC-3 descriptor labelling an E-AC-3 stream refuses only that PID, rather than scanning
-/// past the resync budget and ending the import.
+/// A DVB AC-3 descriptor labelling a pure E-AC-3 stream carries none of its frames, so its PID is
+/// refused once a resync budget of them passes, rather than ending the import.
 #[tokio::test(start_paused = true)]
 async fn eac3_under_a_dvb_ac3_descriptor_refuses_only_its_pid() {
 	const DVB_AC3: &[u8] = &[0x6a, 0x01, 0x00];
@@ -309,6 +316,45 @@ async fn eac3_under_a_dvb_ac3_descriptor_refuses_only_its_pid() {
 	let imported = import(&mux.bytes());
 	assert_eq!(imported.codecs(), ["mp4a.40.2"]);
 	assert_eq!(imported.stats(AUDIO_PID).refused, 1);
+}
+
+/// A DVB AC-3 descriptor labelling a 7.1 stream, an AC-3 core extended by an E-AC-3 dependent
+/// substream, carries the AC-3 core and passes over the substream, rather than ending the import.
+#[tokio::test(start_paused = true)]
+async fn ac3_core_under_a_dvb_ac3_descriptor_carries_the_core() {
+	const DVB_AC3: &[u8] = &[0x6a, 0x01, 0x00];
+	let mut mux = program(&[(0x06, AUDIO_PID, DVB_AC3)]);
+	let mut expected = Vec::new();
+	// Past the resync budget, which a scan for AC-3 sync would exhaust.
+	for i in 0..300u64 {
+		let core = ac3_frame(i as u8);
+		pes(
+			&mut mux,
+			AUDIO_PID,
+			90_000 + i * 2_880,
+			&[core.clone(), eac3_frame(true, 0, 0x20)].concat(),
+		);
+		expected.push(core);
+	}
+
+	let imported = import(&mux.bytes());
+	assert_eq!(
+		imported.stats(AUDIO_PID).resyncs,
+		0,
+		"the substream doesn't read as lost sync"
+	);
+	assert_eq!(imported.stats(AUDIO_PID).refused, 0);
+	let snapshot = imported.catalog.snapshot();
+	let config = snapshot.audio.renditions.values().next().expect("the AC-3 track");
+	assert_eq!(config.channel_count, 6);
+	let published = imported.frames("ac-3").await;
+	let payloads: Vec<_> = published.iter().map(|frame| frame.payload.to_vec()).collect();
+	assert_eq!(payloads, expected);
+	assert_eq!(
+		published[1].timestamp,
+		at(32_000),
+		"the substream doesn't move the clock"
+	);
 }
 
 /// E-AC-3's dependent substreams (7.1 and up) and additional programs are passed over whole: the
@@ -348,9 +394,7 @@ async fn eac3_carries_an_ac3_core() {
 	let mut mux = program(&[(0x87, AUDIO_PID, &[])]);
 	let mut expected = Vec::new();
 	for i in 0..4u8 {
-		// 48 kHz, 32 kbps (128 bytes), bsid 8, 3/2 + LFE.
-		let mut core = vec![0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0xE1];
-		core.resize(128, 0x10 + i);
+		let core = ac3_frame(0x10 + i);
 		pes(
 			&mut mux,
 			AUDIO_PID,
