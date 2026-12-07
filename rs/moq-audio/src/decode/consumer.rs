@@ -2741,7 +2741,13 @@ mod tests {
 					samples += frame.data.len() / size_of::<f32>();
 				}
 				Ok(read) => panic!("unexpected {read:?}"),
-				Err(_) => break,
+				Err(err) => {
+					assert!(
+						!matches!(err, Error::Codec(_) | Error::Decode(_)),
+						"the track's error, not a codec one: {err:?}"
+					);
+					break;
+				}
 			}
 		}
 		super::super::backend::lag::set(None);

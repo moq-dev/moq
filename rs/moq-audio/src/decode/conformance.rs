@@ -33,7 +33,8 @@ const OPUS_SURROUND: Errors = Errors {
 	peak: power(8),
 };
 /// Media Foundation's AAC-LC parts from FFmpeg and symphonia, which agree with each
-/// other, by up to 1% of full scale around transients.
+/// other, by up to 1% of full scale around transients (measured on mono and stereo
+/// before those moved to symphonia alone).
 const MEDIA_FOUNDATION_LC: Errors = Errors {
 	rms: power(9),
 	peak: power(6),
@@ -53,18 +54,13 @@ enum Expect {
 	Core,
 }
 
-/// The backends that decode plain AAC-LC mono or stereo.
-const LC: &[(&str, Expect)] = &[
-	("symphonia", Expect::Matches(SYMPHONIA)),
-	("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_LC)),
-];
+/// Plain AAC-LC mono or stereo, which Media Foundation leaves to symphonia.
+const LC: &[(&str, Expect)] = &[("symphonia", Expect::Matches(SYMPHONIA))];
 /// HE-AAC signaled in its config, which only Media Foundation decodes.
 const HE: &[(&str, Expect)] = &[("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_HE))];
-/// HE-AAC signaled only in band.
-const HE_IN_BAND: &[(&str, Expect)] = &[
-	("symphonia", Expect::Core),
-	("mediafoundation", Expect::Matches(MEDIA_FOUNDATION_HE)),
-];
+/// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so symphonia
+/// takes it on every platform and plays the core.
+const HE_IN_BAND: &[(&str, Expect)] = &[("symphonia", Expect::Core)];
 
 #[derive(Clone, Copy)]
 enum Container {
@@ -211,12 +207,12 @@ impl Vector {
 	}
 }
 
-/// Every candidate this host compiles in that advertises `codec`.
-fn candidates(codec: &hang::catalog::AudioCodec) -> impl Iterator<Item = &'static Candidate> {
+/// Every candidate this host compiles in that advertises `config`.
+fn candidates(config: &hang::catalog::AudioConfig) -> impl Iterator<Item = &'static Candidate> {
 	SOFTWARE
 		.iter()
 		.chain(PLATFORM)
-		.filter(move |candidate| (candidate.supports)(codec))
+		.filter(move |candidate| (candidate.supports)(config))
 }
 
 fn samples(bytes: &[u8]) -> Vec<f32> {
@@ -294,35 +290,52 @@ fn import(
 	(source, consumer, name.clone(), config)
 }
 
+/// A vector's catalog rendition and every packet of its track, in order.
+async fn packets(vector: &Vector) -> (hang::catalog::AudioConfig, Vec<bytes::Bytes>) {
+	let (_source, broadcast, name, config) = import(vector);
+	let track = broadcast.track(&name).unwrap();
+	let track = track
+		.subscribe(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(Duration::from_secs(1)),
+					max: Some(Duration::from_secs(1)),
+				},
+			)]),
+		)
+		.await
+		.unwrap();
+	let wire = moq_mux::catalog::hang::Wire::try_from(&config).unwrap();
+	let mut encoded = moq_mux::container::Consumer::new(track, wire);
+	let mut packets = Vec::new();
+	while let Some(read) = encoded.read().await.unwrap() {
+		match read {
+			moq_mux::container::Read::Frame { frame, .. } => packets.push(frame.payload),
+			moq_mux::container::Read::End { .. } => {}
+			other => panic!("fixture has only frames and ends: {other:?}"),
+		}
+	}
+	(config, packets)
+}
+
 /// Independent references pin frequency, level, speaker order, packet history, and pre-skip.
 #[tokio::test(start_paused = true)]
 async fn every_backend_matches_independent_reference() {
 	for vector in VECTORS {
-		let (_source, broadcast, name, config) = import(vector);
-		let track = broadcast.track(&name).unwrap();
-		let track = track
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
-			)
-			.await
-			.unwrap();
-		let wire = moq_mux::catalog::hang::Wire::try_from(&config).unwrap();
-		let mut encoded = moq_mux::container::Consumer::new(track, wire);
-		let mut packets = Vec::new();
-		while let Some(read) = encoded.read().await.unwrap() {
-			match read {
-				moq_mux::container::Read::Frame { frame, .. } => packets.push(frame.payload),
-				moq_mux::container::Read::End { .. } => {}
-				other => panic!("fixture has only frames and ends: {other:?}"),
-			}
-		}
+		let (config, packets) = packets(vector).await;
 
-		for candidate in candidates(&config.codec) {
+		for (name, _) in vector.backends {
+			let compiled = SOFTWARE
+				.iter()
+				.chain(PLATFORM)
+				.find(|candidate| candidate.name == *name);
+			assert!(
+				compiled.is_none_or(|candidate| (candidate.supports)(&config)),
+				"{} {name}: decodes the vector but does not advertise it",
+				vector.name
+			);
+		}
+		for candidate in candidates(&config) {
 			let Some(expect) = vector.expect(candidate.name) else {
 				let refused = (candidate.open)(&config).err();
 				assert!(
@@ -334,28 +347,20 @@ async fn every_backend_matches_independent_reference() {
 				continue;
 			};
 			let mut decoder: Box<dyn Backend> = (candidate.open)(&config).unwrap();
-			let errors = match expect {
-				Expect::Matches(errors) => errors,
-				Expect::Core => {
-					assert_eq!(
-						decoder.sample_rate(),
-						vector.rate / 2,
-						"{} {}",
-						vector.name,
-						candidate.name
-					);
-					continue;
-				}
+			let (rate, channels) = match expect {
+				Expect::Matches(_) => (vector.rate, vector.channels),
+				// The core's rate and the channels its config declares.
+				Expect::Core => (vector.rate / 2, config.channel_count),
 			};
-			assert_eq!(decoder.sample_rate(), vector.rate, "{} {}", vector.name, candidate.name);
+			assert_eq!(decoder.sample_rate(), rate, "{} {}", vector.name, candidate.name);
 			assert_eq!(
 				decoder.layout().channels(),
-				vector.channels,
+				channels,
 				"{} {}",
 				vector.name,
 				candidate.name
 			);
-			let delay = decoder.delay() * vector.channels as usize;
+			let delay = decoder.delay() * channels as usize;
 
 			// One output per packet, in order, though a pipelining codec readies one
 			// only after later packets or the flush.
@@ -374,10 +379,58 @@ async fn every_backend_matches_independent_reference() {
 				candidate.name
 			);
 
+			let errors = match expect {
+				Expect::Matches(errors) => errors,
+				// No reference at the core rate, but every packet decodes to one AAC frame.
+				Expect::Core => {
+					assert!(
+						outputs
+							.iter()
+							.all(|output| output.samples.len() == 1024 * channels as usize),
+						"{} {}: one AAC-LC frame per packet",
+						vector.name,
+						candidate.name
+					);
+					continue;
+				}
+			};
 			let pcm: Vec<f32> = outputs.into_iter().flat_map(|output| output.samples).collect();
 			compare(vector, candidate.name, errors, &pcm[delay..]);
 		}
 	}
+}
+
+/// Media Foundation readies a stream's first packet only once the next packet or
+/// a flush arrives. Every packet still comes out as one output, in order; a reset
+/// drops what it holds.
+#[cfg(target_os = "windows")]
+#[tokio::test(start_paused = true)]
+async fn mediafoundation_holds_the_first_packet() {
+	let vector = VECTORS.iter().find(|vector| vector.name == "aac-he-v1").unwrap();
+	let (config, packets) = packets(vector).await;
+	let packets = &packets[..3];
+	let mut decoder = decode::Decoder::new(&config, &decode::Config::default()).unwrap();
+	assert_eq!(decoder.name(), "mediafoundation");
+	assert_eq!(
+		(decoder.sample_rate(), decoder.layout()),
+		(vector.rate, crate::Layout::Stereo)
+	);
+
+	assert!(decoder.decode_all(&packets[0]).unwrap().is_empty());
+	decoder.reset().unwrap();
+	assert!(decoder.flush_all().unwrap().is_empty());
+
+	let mut outputs = Vec::new();
+	for packet in packets {
+		outputs.extend(decoder.decode_all(packet).unwrap());
+	}
+	outputs.extend(decoder.flush_all().unwrap());
+	assert_eq!(outputs.len(), packets.len());
+
+	// New input after the flush.
+	let mut outputs = decoder.decode_all(&packets[0]).unwrap();
+	outputs.extend(decoder.flush_all().unwrap());
+	assert_eq!(outputs.len(), 1);
 }
 
 /// The consumer stamps decoded samples, including codec delay and every CMAF sample boundary.
@@ -393,11 +446,11 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 			..Default::default()
 		};
 		// Auto takes the first candidate, platform before software, that opens the track.
-		let Some(expect) = PLATFORM
+		let Some((backend, expect)) = PLATFORM
 			.iter()
 			.chain(SOFTWARE)
-			.filter(|candidate| (candidate.supports)(&config.codec))
-			.find_map(|candidate| vector.expect(candidate.name))
+			.filter(|candidate| (candidate.supports)(&config))
+			.find_map(|candidate| Some((candidate.name, vector.expect(candidate.name)?)))
 		else {
 			let refused = decode::Consumer::new(&broadcast, &config, name, options).await.err();
 			assert!(
@@ -413,6 +466,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 			continue;
 		};
 		let mut decoder = decode::Consumer::new(&broadcast, &config, name, options).await.unwrap();
+		assert_eq!(decoder.name(), backend, "{}", vector.name);
 		let mut pcm = Vec::new();
 		let mut first = None;
 		while let Some(read) = decoder.read().await.unwrap() {

@@ -188,8 +188,8 @@ pub(crate) mod tests {
 		b"\x01\x1e\x32\x8a\x22\x7d\x40\x87\x48\xdb\xdf\xff\xf9\x4f\xff\x87\xde\xef\x8b\xeb\x1e\x77\x5d\xfc\x67\x8f\x8c\x77\x8a\xd6\x29\x96\x1f\x29\xe7\x39\xd4\x53\xcf\x3c\xf3\xce\x79\xd4\x27\x9c\xf5\x65\x2a\x9b\xe9\x80\xb7\xba\xa9\xf9\x58\xc7\x3c\x58\x27\x8a\x60\xa1\x57",
 	];
 
-	/// The software tier alone, so these AAC tests reach symphonia on a host whose
-	/// platform decoder would take the track first.
+	/// The software tier alone, so these AAC tests keep testing symphonia should a
+	/// platform decoder ever take mono or stereo AAC-LC.
 	fn symphonia() -> Config {
 		Config {
 			backend: Backend::Software,
@@ -340,32 +340,15 @@ pub(crate) mod tests {
 		assert!((0.65..0.8).contains(&rms), "expected a full-scale sine, got {rms} RMS");
 	}
 
-	/// Media Foundation readies a stream's first packet only once the next packet or
-	/// a flush arrives. Every packet still comes out as one output, in order; a
-	/// reset drops what it holds.
-	#[cfg(target_os = "windows")]
+	/// Mono and stereo AAC-LC decodes in software on every platform, with no
+	/// platform decoder ahead of it.
 	#[test]
-	fn mediafoundation_holds_the_first_packet() {
-		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
-		assert_eq!(decoder.name(), "mediafoundation");
-		assert_eq!((decoder.sample_rate(), decoder.layout()), (44_100, Layout::Mono));
-
-		assert!(decoder.decode_all(AAC_FRAMES[0]).unwrap().is_empty());
-		decoder.reset().unwrap();
-		assert!(decoder.flush_all().unwrap().is_empty());
-
-		let mut outputs = Vec::new();
-		for frame in AAC_FRAMES {
-			outputs.extend(decoder.decode_all(frame).unwrap());
+	fn plain_aac_lc_selects_symphonia() {
+		let stereo = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+		for catalog in [aac_catalog(), stereo] {
+			let decoder = Decoder::new(&catalog, &Config::default()).unwrap();
+			assert_eq!(decoder.name(), "symphonia", "{catalog:?}");
 		}
-		outputs.extend(decoder.flush_all().unwrap());
-		assert_eq!(outputs.len(), AAC_FRAMES.len());
-		assert!(outputs.iter().all(|output| output.samples.len() == 1024));
-
-		// New input after the flush.
-		let mut outputs = decoder.decode_all(AAC_FRAMES[0]).unwrap();
-		outputs.extend(decoder.flush_all().unwrap());
-		assert_eq!(outputs.len(), 1);
 	}
 
 	#[test]

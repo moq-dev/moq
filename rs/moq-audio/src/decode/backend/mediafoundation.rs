@@ -1,7 +1,10 @@
 //! Media Foundation decoder MFTs, the platform decoders on Windows.
 //!
 //! AAC goes through the inbox AAC decoder, which reads SBR and PS in band
-//! (HE-AAC v1 and v2) and decodes multichannel configurations. AC-3 and E-AC-3 go
+//! (HE-AAC v1 and v2) and decodes multichannel configurations. It takes only the
+//! AAC symphonia can't decode: HE-AAC the config signals and AAC-LC with three or
+//! more channels. Mono and stereo AAC-LC stays on symphonia, which decodes it with
+//! less error and no held packet, and never loads `mfplat.dll`. AC-3 and E-AC-3 go
 //! through whatever Dolby decoder the host registers: Windows 11 registers one that
 //! only passes the bitstream through, which offers no PCM output, so it refuses
 //! the track at open and the codec has no decoder there.
@@ -48,9 +51,16 @@ use crate::{Activity, Error, Layout, aac};
 
 pub(super) const NAME: &str = "mediafoundation";
 
-/// The catalog codecs this backend tries, each only where the host registers a decoder.
-pub(super) fn supports(codec: &AudioCodec) -> bool {
-	matches!(codec, AudioCodec::AAC(_) | AudioCodec::Ac3 | AudioCodec::Ec3)
+/// The renditions this backend tries, each only where the host registers a decoder:
+/// AC-3, E-AC-3, and the AAC [`aac::needs_platform`] names.
+pub(super) fn supports(catalog: &AudioConfig) -> bool {
+	match &catalog.codec {
+		AudioCodec::AAC(codec) => {
+			aac::config(catalog, codec.profile).is_ok_and(|(_, config)| aac::needs_platform(&config))
+		}
+		AudioCodec::Ac3 | AudioCodec::Ec3 => true,
+		_ => false,
+	}
 }
 
 /// The most PCM one packet decodes to, in frames, for an MFT that reports no
@@ -335,6 +345,13 @@ impl Input {
 		match &catalog.codec {
 			AudioCodec::AAC(codec) => {
 				let (description, config) = aac::config(catalog, codec.profile)?;
+				// Refused before Media Foundation loads, so a track symphonia decodes never
+				// touches `mfplat.dll`.
+				if !aac::needs_platform(&config) {
+					return Err(Error::Unsupported(
+						"Media Foundation decodes only HE-AAC and multichannel AAC; symphonia decodes mono and stereo AAC-LC".into(),
+					));
+				}
 				// The decoder refuses a config that leads with PS, but finds SBR and PS in
 				// band from the LC core's, as it does for every ADTS stream. It gets the
 				// core alone however the extension is signaled, so its input type always
@@ -745,4 +762,20 @@ impl Drop for Locked<'_> {
 
 fn mf(context: &str, err: windows::core::Error) -> Error {
 	Error::Codec(format!("Media Foundation {context}: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Opened directly, Media Foundation still refuses the AAC symphonia decodes,
+	/// before it loads `mfplat.dll`.
+	#[test]
+	fn refuses_mono_and_stereo_aac_lc() {
+		for channels in [1, 2] {
+			let catalog = AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, channels);
+			assert!(!supports(&catalog));
+			assert!(matches!(MediaFoundation::open(&catalog), Err(Error::Unsupported(_))));
+		}
+	}
 }

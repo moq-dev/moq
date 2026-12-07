@@ -7,9 +7,11 @@ v1 and v2 signaled explicitly, backward-compatibly, and only in band, and AAC-LC
 5.1 with a distinct tone per speaker. Tests compare every sample and the exact
 sample count against FFmpeg's independent native AAC/Opus decoders. Tests need no
 FFmpeg installation or network. Every compiled backend participates: Symphonia
-AAC and the Rust libopus port everywhere, and Media Foundation on Windows. Each
-vector names the backends that decode it, and every other compiled candidate for
-its codec must refuse it.
+AAC and the Rust libopus port everywhere, and Media Foundation on Windows for the
+HE-AAC its config signals and the 5.1 AAC-LC, leaving mono and stereo AAC-LC
+(and HE-AAC signaled only in band, whose core it plays) to Symphonia. Each vector
+names the backends that decode it, and every other compiled candidate that
+advertises it must refuse it.
 
 ## Recording and license
 
@@ -71,7 +73,8 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | Media Foundation AAC-LC (speech, tones, 5.1) | 1.336e-3 | 1.086e-2 | 2^-9 | 2^-6 |
 | Media Foundation HE-AAC v1 and v2 | 2.687e-6 | 3.464e-5 | 2^-18 | 2^-14 |
 
-Media Foundation rows were measured on Windows 11 (x86-64). Its AAC-LC output
+Media Foundation rows were measured on Windows 11 (x86-64), its AAC-LC row
+before mono and stereo AAC-LC moved to Symphonia alone. Its AAC-LC output
 matches the reference to about 2e-6 in steady frames and departs by up to 1% of
 full scale in the frames around a transient (the stereo tones' frequency step,
 speech onsets), where FFmpeg and Symphonia, independent decoders, agree to 1e-7.

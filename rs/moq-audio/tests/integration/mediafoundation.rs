@@ -19,11 +19,17 @@ fn mfplat_is_loaded_at_runtime_not_imported() {
 		"mfplat.dll is a load-time import: {imports:?}"
 	);
 
-	// The runtime load still reaches Media Foundation's AAC decoder.
-	let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44_100, 1);
-	catalog.description = Some(bytes::Bytes::from_static(b"\x12\x08"));
-	let decoder = decode::Decoder::new(&catalog, &decode::Config::new()).expect("open AAC decoder");
+	// The runtime load still reaches Media Foundation's AAC decoder, for HE-AAC: a
+	// 24 kHz stereo AAC-LC core with SBR to 48 kHz signaled backward-compatibly.
+	let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 5 }, 48_000, 2);
+	catalog.description = Some(bytes::Bytes::from_static(&[0x13, 0x10, 0x56, 0xE5, 0x98]));
+	let decoder = decode::Decoder::new(&catalog, &decode::Config::new()).expect("open HE-AAC decoder");
 	assert_eq!(decoder.name(), "mediafoundation");
+
+	// Plain stereo AAC-LC stays on symphonia.
+	let catalog = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+	let decoder = decode::Decoder::new(&catalog, &decode::Config::new()).expect("open AAC-LC decoder");
+	assert_eq!(decoder.name(), "symphonia");
 }
 
 /// The DLL names in a PE image's import directory (not its delay-load one).
