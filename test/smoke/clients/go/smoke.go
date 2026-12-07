@@ -74,7 +74,7 @@ func publish(url, broadcast string) error {
 
 	// Hold the route for the lifetime of the publish loop; Close on its
 	// broadcast unpublishes.
-	route, err := client.Route(broadcast, moq.RouteOptions{})
+	route, err := client.Route(broadcast, moq.RouteOptions{Hidden: true})
 	if err != nil {
 		return err
 	}

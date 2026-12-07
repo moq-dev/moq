@@ -21,7 +21,7 @@ READ_CHUNK = 64 * 1024
 async def publish(url: str, broadcast: str) -> None:
     async with moq.Client(url, tls=moq.ClientTls(insecure=True)) as client:
         # Hold the route while publishing: dropping it retracts the broadcast.
-        route = client.route(broadcast)
+        route = client.route(broadcast, hidden=True)
         # TrackStreamProducer feeds a raw Annex-B pipe to the streaming importer,
         # which infers frame boundaries and fills in the catalog.
         media = moq.media.TrackStreamProducer.video(

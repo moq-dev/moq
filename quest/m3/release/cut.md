@@ -476,7 +476,7 @@ Decided 2026-12-06 (maintainer, answering the cut's asks):
 - ✅ The agent lands the release-to-main merge with `--admin` as a merge commit, as part of "just release it" (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
 - npm trusted publishing stays with the maintainer: `bws` holds no npm token and npm needs an interactive login. Done 2026-12-06 about 17:52Z: `@moq/obs` 0.0.0 published as a placeholder, the stale publishers of `@moq/clock` and `@moq/libav` revoked, and fresh ones (`release-js.yml`, moq-dev/moq, environment `npm`, publish and stage publish) created for all three, so `release-js.yml` must publish before about 2026-12-08 17:00Z.
 - ✅ Cut anyway with Nightly and Interop red on the candidate ([moq-dev/moq#10807](https://github.com/moq-dev/moq/pull/10807)'s Validation names each job): every red job also failed on `main`'s scheduled runs the same day and is tracked or being fixed.
-- ✅ #10807 queues without a quest review record: `quest review --accept` accepts only findings of a round that ran, and none ran on the cut's diff, which is `main`'s reviewed tree; the `release` queue runs `just gate` and `just api-diff` (rejected: a full review round of the ~6,000-file diff).
+- ✅ The cut PR queues without a quest review record (decided for [moq-dev/moq#10807](https://github.com/moq-dev/moq/pull/10807); [moq-dev/moq#10834](https://github.com/moq-dev/moq/pull/10834) replaced it and is the cut that landed): `quest review --accept` accepts only findings of a round that ran, and none ran on the cut's diff, which is `main`'s reviewed tree; the `release` queue runs `just gate` and `just api-diff` (rejected: a full review round of the ~6,000-file diff).
 
 ## Closes
 
