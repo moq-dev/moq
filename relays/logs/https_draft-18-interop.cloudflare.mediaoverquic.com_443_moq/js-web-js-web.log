@@ -5,8 +5,8 @@
 [page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[]
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4161-14333.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-js-web-4161-14333.hang track=catalog.json
-[page] subscribe written: id=2 broadcast=smoke-js-web-4161-14333.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-js-web-4161-14333.hang track=catalog.json
-decoded 0 frames from smoke-js-web-4161-14333.hang (vite)
+[page] announced: broadcast=smoke-js-web-4159-6674.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-js-web-4159-6674.hang track=catalog.json
+[page] subscribe written: id=2 broadcast=smoke-js-web-4159-6674.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-js-web-4159-6674.hang track=catalog.json
+decoded 0 frames from smoke-js-web-4159-6674.hang (vite)

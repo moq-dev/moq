@@ -1,8 +1,8 @@
-publishing smoke-js-web-4161-14333.hang (fake camera, vite) to https://draft-18-interop.cloudflare.mediaoverquic.com:443/moq
+publishing smoke-js-web-4159-6674.hang (fake camera, vite) to https://draft-18-interop.cloudflare.mediaoverquic.com:443/moq
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
 [page] negotiated protocol: moqt-18
 [page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 connected via WebTransport
 [page] https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-18
 [page] peer SETUP options: vars=[] bytes=[]
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
-[page] publish ok: broadcast=smoke-js-web-4161-14333.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4161-14333.hang track=video
+[page] publish ok: broadcast=smoke-js-web-4159-6674.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4159-6674.hang track=video

@@ -4,26 +4,26 @@
 [page] https://relay.moqtail.dev:443 connected via WebTransport
 [page] https://relay.moqtail.dev:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=32, 0x8=0, 0x40b54=980118522272201067, 0x40b56=1] bytes=[0x7:22B]
-[page] announced: broadcast=moqtail/ch05 active=true
-[page] announced: broadcast=moqtail/ch04 active=true
-[page] subscribe_namespace written: requestId=0
 [page] announced: broadcast=moqtail/ch07_vod active=true
-[page] announced: broadcast=moqtail/ch06 active=true
-[page] announced: broadcast=smoke-rust-4161-5493.hang active=true
 [page] announced: broadcast=moqtail/ch00_all active=true
-[page] announced: broadcast=moqtail/ch07 active=true
+[page] subscribe_namespace written: requestId=0
 [page] announced: broadcast=moqtail/ch00 active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4161-5493.hang track=catalog.json
 [page] announced: broadcast=moqtail/ch03 active=true
-[page] announced: broadcast=moqtail/ch01 active=true
+[page] announced: broadcast=moqtail/ch05 active=true
 [page] announced: broadcast=moqtail/ch02 active=true
-[page] announced: broadcast=moqtail/testsrc active=true
+[page] announced: broadcast=moqtail/ch01 active=true
+[page] announced: broadcast=smoke-rust-4159-11596.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4159-11596.hang track=catalog.json
 [page] announced: broadcast=moqtail/ch07_all active=true
-[page] subscribe written: id=2 broadcast=smoke-rust-4161-5493.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4161-5493.hang track=catalog.json
-[page] received catalog hang smoke-rust-4161-5493.hang {video: Object, sync: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4161-5493.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4161-5493.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4161-5493.hang track=0.avc3
-[page] received catalog hang smoke-rust-4161-5493.hang {video: Object, sync: Object}
-decoded 11 frames from smoke-rust-4161-5493.hang (vite)
+[page] announced: broadcast=moqtail/ch04 active=true
+[page] announced: broadcast=moqtail/ch07 active=true
+[page] announced: broadcast=moqtail/ch06 active=true
+[page] announced: broadcast=moqtail/testsrc active=true
+[page] subscribe written: id=2 broadcast=smoke-rust-4159-11596.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4159-11596.hang track=catalog.json
+[page] received catalog hang smoke-rust-4159-11596.hang {video: Object, sync: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4159-11596.hang track=0.avc3
+[page] subscribe written: id=4 broadcast=smoke-rust-4159-11596.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4159-11596.hang track=0.avc3
+[page] received catalog hang smoke-rust-4159-11596.hang {video: Object, sync: Object}
+decoded 6 frames from smoke-rust-4159-11596.hang (vite)

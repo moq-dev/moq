@@ -3,20 +3,20 @@ https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-
 peer SETUP options: vars=[] bytes=[]
 connected version=moq-transport-18
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-rust-4161-7135.hang active=true
-subscribe start: id=2 broadcast=smoke-rust-4161-7135.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-rust-4161-7135.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-rust-4161-7135.hang track=catalog.json
-joining fetch: id=4 group=10358
-subscribe start: id=6 broadcast=smoke-rust-4161-7135.hang track=0.avc3
-join head: group=10358 objects=1
-subscribe written: id=6 broadcast=smoke-rust-4161-7135.hang track=0.avc3
-subscribe ok: id=6 broadcast=smoke-rust-4161-7135.hang track=0.avc3
-joining fetch: id=8 group=62854
-received 6709 bytes from smoke-rust-4161-7135.hang
-join head: group=62854 objects=96509
+announced: broadcast=smoke-rust-4159-19948.hang active=true
+subscribe start: id=2 broadcast=smoke-rust-4159-19948.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-rust-4159-19948.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-rust-4159-19948.hang track=catalog.json
+joining fetch: id=4 group=10333
+subscribe start: id=6 broadcast=smoke-rust-4159-19948.hang track=0.avc3
+join head: group=10333 objects=1
+subscribe written: id=6 broadcast=smoke-rust-4159-19948.hang track=0.avc3
+subscribe ok: id=6 broadcast=smoke-rust-4159-19948.hang track=0.avc3
+joining fetch: id=8 group=59112
+received 6709 bytes from smoke-rust-4159-19948.hang
+join head: group=59112 objects=411545
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-rust-4161-7135.hang active=false
+announced: broadcast=smoke-rust-4159-19948.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -50,5 +50,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=6 broadcast=smoke-rust-4161-7135.hang track=0.avc3 error=remote error: 0 (connection error: closed)
-subscribe error: id=2 broadcast=smoke-rust-4161-7135.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-rust-4159-19948.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=6 broadcast=smoke-rust-4159-19948.hang track=0.avc3 error=remote error: 0 (connection error: closed)
