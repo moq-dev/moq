@@ -5134,12 +5134,14 @@ fn stream_edge(source: ExportSource, kind: &Kind, replay: bool) -> ExportSource 
 /// A video level's T-STD limits (H.222.0 2.14.3.1, 2.17.2), in bits per second and bits.
 #[derive(Clone, Copy, Debug)]
 struct Level {
-	/// The leak from MB into EB, Rbx: the profile's CpbBrNalFactor * MaxBR.
+	/// The leak from MB into EB, Rbx: 1200 * MaxBR for H.264 whatever the profile (H.222.0
+	/// 2.14.3.1), and the profile's CpbNalFactor * MaxBR for H.265.
 	leak: u64,
 	/// BitRate without an HRD, which `factor` scales to Rx: the profile's cpbBrNalFactor *
 	/// MaxBR for H.264 and CpbBrVclFactor * MaxBR for H.265.
 	bit_rate: u64,
-	/// EB without an HRD: CpbBrNalFactor * MaxCPB.
+	/// EB without an HRD: 1200 * MaxCPB for H.264 whatever the profile, and the profile's
+	/// CpbNalFactor * MaxCPB for H.265.
 	cpb: u64,
 	/// Rx over an HRD's BitRate, in thousandths: 1.2 for H.264, CpbBrNalFactor /
 	/// CpbBrVclFactor for H.265.
@@ -5183,9 +5185,9 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				_ => 1_200,
 			};
 			limits.map(|(max_br, max_cpb)| Level {
-				leak: nal * max_br,
+				leak: 1_200 * max_br,
 				bit_rate: nal * max_br,
-				cpb: nal * max_cpb,
+				cpb: 1_200 * max_cpb,
 				factor: 1_200,
 			})
 		}
@@ -6364,8 +6366,9 @@ mod tests {
 		}
 	}
 
-	/// Each H.264 profile scales its level's MaxBR and MaxCPB by its cpbBrNalFactor (Table A-2):
-	/// level 4 is 20 Mb/s and 25 Mb of CPB at Baseline's and Main's 1200.
+	/// Each H.264 profile scales its level's default BitRate by its cpbBrNalFactor (Table A-2),
+	/// while Rbx and the default EB stay at 1200 (H.222.0 2.14.3.1): level 4 is 20 Mb/s and
+	/// 25 Mb of CPB.
 	#[test]
 	fn h264_t_std_limits_scale_by_profile() {
 		for (profile, nal) in [
@@ -6386,7 +6389,7 @@ mod tests {
 			let level = super::video_level(&config, "video");
 			assert_eq!(
 				(level.leak, level.bit_rate, level.cpb, level.factor),
-				(nal * 20_000, nal * 20_000, nal * 25_000, 1_200),
+				(1_200 * 20_000, nal * 20_000, 1_200 * 25_000, 1_200),
 				"profile {profile}"
 			);
 		}
