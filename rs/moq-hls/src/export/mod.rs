@@ -520,14 +520,15 @@ impl Broadcaster {
 		if let (false, Some(err)) = (listable, skipped) {
 			return Err(err);
 		}
-		// Subtitles alone play nothing, and never hold the presentation dynamic.
+		// Subtitles alone play nothing.
 		let representations = || video.iter().chain(&audio);
 		if representations().all(|rep| rep.segments.is_empty()) {
 			return Ok(None);
 		}
 		// Static only once every representation is final and no init is still building, so
-		// neither a listed nor a pending rendition stops being refreshed early.
-		let finished = !pending && representations().all(|rep| rep.ended);
+		// neither a listed nor a pending rendition stops being refreshed early. Subtitles count:
+		// a transcript's last captions can land after the media ends.
+		let finished = !pending && representations().chain(&text).all(|rep| rep.ended);
 		if !finished {
 			// A dynamic presentation needs pts 0 anchored to the wall clock. The fallback is
 			// set whenever a segment has been listed.

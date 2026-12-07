@@ -268,15 +268,23 @@ fn payload(sample: &Sample) -> crate::Result<Bytes> {
 		if !cue.id.is_empty() {
 			put(&mut body, b"iden", cue.id.as_bytes())?;
 		}
-		// Inline timestamps are on the broadcast clock, which `ctim` anchors at the sample start.
-		if text::has_timestamp(&cue.text) {
-			let now = text::stamp(Timestamp::new(sample.start, TIMESCALE)?).map_err(text::Error::InvalidVtt)?;
+		// Inline timestamps are on the broadcast clock, which `ctim` anchors at the sample start. A
+		// cue split across samples keeps in each only the transitions that happen during it.
+		let start = Timestamp::new(sample.start, TIMESCALE)?;
+		let text = match text::has_timestamp(&cue.text) {
+			true => {
+				text::clip(&cue.text, start..Timestamp::new(sample.end, TIMESCALE)?).map_err(text::Error::InvalidVtt)?
+			}
+			false => cue.text.clone(),
+		};
+		if text::has_timestamp(&text) {
+			let now = text::stamp(start).map_err(text::Error::InvalidVtt)?;
 			put(&mut body, b"ctim", now.as_bytes())?;
 		}
 		if !cue.settings.is_empty() {
 			put(&mut body, b"sttg", cue.settings.as_bytes())?;
 		}
-		put(&mut body, b"payl", cue.text.as_bytes())?;
+		put(&mut body, b"payl", text.as_bytes())?;
 		put(&mut output, b"vttc", &body)?;
 	}
 	Ok(output.freeze())
@@ -432,5 +440,13 @@ mod tests {
 			cues: Vec::new(),
 		};
 		assert_eq!(payload(&empty).unwrap(), boxed(b"vtte", b""));
+
+		// A later sample of the same cue has passed its transition, so it carries neither.
+		let later = Sample {
+			start: 1500,
+			end: 2000,
+			cues: vec![cue("hi <00:00:01.500>there")],
+		};
+		assert_eq!(payload(&later).unwrap(), boxed(b"vttc", &boxed(b"payl", b"hi there")));
 	}
 }

@@ -266,6 +266,22 @@ impl Index {
 			.filter_map(|group| group.reach.map(|(_, hi)| hi))
 			.chain(self.latest)
 			.max();
+		// Where the loop below could list up to: rows further than a window behind it would slide
+		// out as soon as they were pushed, so they are skipped rather than built. Text far ahead of
+		// a stalled media edge, or a last cue reaching far ahead, would otherwise cost a row per
+		// segment of the gap.
+		let horizon = match ended {
+			true => content.map(|content| self.segment(content).saturating_add(1)),
+			false => self
+				.latest
+				.map(|latest| self.segment(latest))
+				.max(edge.map(|edge| edge.saturating_sub(hold).saturating_add(1))),
+		};
+		if let Some(horizon) = horizon
+			&& horizon > next.saturating_add(segments::MAX_SEGMENTS as u64)
+		{
+			next = horizon - segments::MAX_SEGMENTS as u64;
+		}
 		loop {
 			let b = self.line(next + 1);
 			let listable = match ended {

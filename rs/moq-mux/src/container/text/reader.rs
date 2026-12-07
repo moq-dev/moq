@@ -11,8 +11,8 @@ use crate::container::consumer::Event;
 /// Reads one text rendition's cues in start order, each once every cue starting before it is final.
 ///
 /// It reads the first text rendition in a catalog-narrowed stream whose format a [`Decoder`]
-/// supports, warning when several are listed, and follows it as the catalog moves it to another
-/// track, as the Annex-B exporters follow their rendition.
+/// supports, warning when several are listed, keeps it while the catalog lists it, and follows it
+/// as the catalog moves it to another track, as the Annex-B exporters follow their rendition.
 pub(crate) struct Reader<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,

@@ -126,7 +126,7 @@ pub struct SelectArgs {
 	#[usage(long, value_enum)]
 	pub audio: Option<Mode>,
 
-	/// Pick the text rendition with this exact name.
+	/// Pick the text rendition with this exact name (`fmp4`, `mp4`, `mkv`, `vtt`, and `subrip`).
 	#[usage(long)]
 	pub text_name: Option<String>,
 }

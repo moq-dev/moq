@@ -85,7 +85,8 @@ pub fn segment<'a>(cues: impl IntoIterator<Item = &'a Cue>, span: Range<Timestam
 ///
 /// Built from a [`Source`](crate::Source) and a catalog stream narrowed to the rendition (e.g. with
 /// [`select::Text::name`](crate::select::Text::name)), it reads the first text rendition whose
-/// format is `vtt`, `ttml`, `utf8`, or `transcript`, warning when several are listed. The first
+/// format is `vtt`, `ttml`, `utf8`, or `transcript`, warning when several are listed, and keeps
+/// reading it while the catalog lists it, even once a rendition sorting before it joins. The first
 /// chunk is the header; each later chunk is one cue, written in start order once every cue starting
 /// before it is final. A transcript writes only its final segments.
 pub struct Export<S: Stream> {

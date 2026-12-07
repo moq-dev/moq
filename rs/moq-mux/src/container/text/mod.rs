@@ -81,8 +81,15 @@ impl Cue {
 	}
 
 	/// Whether the cue shows during any of `span`.
+	///
+	/// Compared by elapsed time, since [`Timestamp`] orders equal times of different scales by
+	/// scale: a cue ending in microseconds exactly where a millisecond span starts stays out.
 	pub fn overlaps(&self, span: &Range<Timestamp>) -> bool {
-		self.start < span.end && self.end > span.start
+		let nanos = |timestamp: Timestamp| timestamp.as_nanos().ok();
+		match (nanos(self.start), nanos(self.end), nanos(span.start), nanos(span.end)) {
+			(Some(start), Some(end), Some(from), Some(to)) => start < to && end > from,
+			_ => self.start < span.end && self.end > span.start,
+		}
 	}
 }
 
@@ -200,6 +207,33 @@ pub(crate) fn has_timestamp(body: &str) -> bool {
 		.any(|tag| tag.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Cue text keeping only the inline timestamps strictly inside `span`, for a sample showing part
+/// of a cue: an earlier transition has already happened when it starts, and a later one never
+/// happens during it.
+pub(crate) fn clip(body: &str, span: Range<Timestamp>) -> Result<String, &'static str> {
+	let nanos = |timestamp: Timestamp| timestamp.as_nanos().map_err(|_| "inline timestamp overflow");
+	let (from, to) = (nanos(span.start)?, nanos(span.end)?);
+	let mut output = String::with_capacity(body.len());
+	let mut remaining = body;
+	while let Some(open) = remaining.find('<') {
+		output.push_str(&remaining[..open]);
+		let tag = &remaining[open + 1..];
+		if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+			let close = tag.find('>').ok_or("unterminated inline timestamp")?;
+			let at = nanos(timestamp(&tag[..close])?)?;
+			if from < at && at < to {
+				output.push_str(&remaining[open..open + close + 2]);
+			}
+			remaining = &tag[close + 1..];
+		} else {
+			output.push('<');
+			remaining = tag;
+		}
+	}
+	output.push_str(remaining);
+	Ok(output)
+}
+
 /// Rebase inline timestamps from their source origin onto the cue's presentation time.
 pub(crate) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Result<String, &'static str> {
 	let start = cue.start;
@@ -283,6 +317,28 @@ pub(crate) fn comments(output: &mut String, value: &str) -> Result<(), &'static 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn clip_keeps_the_timestamps_inside_a_span() {
+		let ms = |value: u64| Timestamp::from_millis(value).unwrap();
+		let body = "a<00:00:01.000>b<00:00:02.000>c<00:00:03.000>d <i>e</i>";
+		assert_eq!(clip(body, ms(1000)..ms(3000)).unwrap(), "ab<00:00:02.000>cd <i>e</i>");
+		assert_eq!(clip(body, ms(0)..ms(4000)).unwrap(), body);
+		assert!(clip("a<00:01", ms(0)..ms(1000)).is_err());
+	}
+
+	#[test]
+	fn overlap_compares_time_across_scales() {
+		let cue = Cue::new(
+			Timestamp::from_micros(0).unwrap(),
+			Timestamp::from_micros(2_000_000).unwrap(),
+			"a",
+		);
+		let span = |from: u64, to: u64| Timestamp::from_millis(from).unwrap()..Timestamp::from_millis(to).unwrap();
+		assert!(!cue.overlaps(&span(2000, 4000)));
+		assert!(cue.overlaps(&span(1999, 4000)));
+		assert!(!cue.overlaps(&(Timestamp::from_secs(3).unwrap()..Timestamp::from_secs(4).unwrap())));
+	}
 
 	#[test]
 	fn inline_timestamps_must_advance_inside_the_cue() {

@@ -181,14 +181,21 @@ pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str
 }
 
 /// Append the raw text of a paragraph's TTML content, breaking lines at `br`.
+///
+/// Walked with a stack of its own rather than recursion, since a publisher picks the nesting depth.
 fn paragraph_text(node: roxmltree::Node, output: &mut String) {
-	for child in node.children() {
+	let mut stack = vec![node.children()];
+	while let Some(children) = stack.last_mut() {
+		let Some(child) = children.next() else {
+			stack.pop();
+			continue;
+		};
 		if child.is_text() {
 			output.push_str(child.text().unwrap_or_default());
 		} else if is(child, "br") {
 			output.push('\n');
 		} else if child.is_element() && is_ttml(child) && !is(child, "metadata") {
-			paragraph_text(child, output);
+			stack.push(child.children());
 		}
 	}
 }
@@ -734,6 +741,19 @@ mod tests {
 		assert!(unset.time("1f").is_err());
 		assert!(unset.time("00:00:00:01").is_err());
 		assert!(unset.time("1t").is_err());
+	}
+
+	#[test]
+	fn deeply_nested_paragraphs_do_not_recurse() {
+		let depth = 100_000;
+		let document = format!(
+			r#"<tt xmlns="{NAMESPACE}"><body><div><p begin="0s" end="1s">{}deep{}</p></div></body></tt>"#,
+			"<span>".repeat(depth),
+			"</span>".repeat(depth),
+		);
+		let paragraphs = paragraphs(document.as_bytes()).unwrap();
+		assert_eq!(paragraphs.len(), 1);
+		assert_eq!(paragraphs[0].text, "deep");
 	}
 
 	#[test]

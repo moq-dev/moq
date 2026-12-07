@@ -344,3 +344,23 @@ async fn subtitles_never_hold_back_the_video() {
 	listed(&subs, 1).await;
 	assert_eq!(subs.listed_segment(1).await.unwrap().unwrap(), "WEBVTT\n\n");
 }
+
+/// Text that jumps far ahead of the media lists only the window behind it, rather than a row per
+/// segment of the gap.
+#[tokio::test(start_paused = true)]
+async fn a_text_jump_lists_only_the_window_behind_it() {
+	let mut live = Live::new(TextConfig::new(TextFormat::Utf8)).await;
+	live.video_through(0, 4_000);
+	live.text.write(text(500, "hello", true)).unwrap();
+	// Half a billion segments past the media.
+	live.text.write(text(1_000_000_000_000, "far", false)).unwrap();
+	let (_broadcaster, _video, subs) = live.serve().await;
+	let last = 1_000_000_000_000 / INTERVAL.as_millis() as u64 - 1;
+	listed(&subs, last).await;
+	let segments = subs.snapshot().segments;
+	assert!(
+		segments.len() <= crate::export::segments::MAX_SEGMENTS,
+		"{}",
+		segments.len()
+	);
+}

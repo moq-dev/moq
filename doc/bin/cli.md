@@ -143,7 +143,8 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
 and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags. `--text-name` keeps only the named text rendition.
+export everything and refuse these flags. `--text-name` keeps only the named text rendition
+in `fmp4`, `mp4`, `mkv`, and the `vtt` and `subrip` sidecars; the exports without text refuse it.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4

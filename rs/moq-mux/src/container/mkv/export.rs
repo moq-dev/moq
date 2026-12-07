@@ -286,6 +286,7 @@ impl MkvTrack {
 						// never worth the recording's video and audio.
 						Err(err) => {
 							self.read = Read::Lost;
+							self.source.stop();
 							return Ok(Some(err.into()));
 						}
 					};
@@ -1051,7 +1052,13 @@ impl<S: Stream> Export<S> {
 		}
 
 		for (name, config) in catalog.text.renditions.iter() {
-			if self.tracks.contains_key(name) || !Decoder::supports(&config.format) {
+			if !Decoder::supports(&config.format) {
+				continue;
+			}
+			if let Some(track) = self.tracks.get(name) {
+				if track.kind != TrackKind::Text {
+					tracing::warn!(rendition = %name, "a text rendition shares its name with a media one; leaving it out");
+				}
 				continue;
 			}
 			let Some(source) = ExportSource::for_text(&self.source, name, config, self.delay)? else {
@@ -1124,10 +1131,18 @@ impl<S: Stream> Export<S> {
 			.text
 			.renditions
 			.keys()
-			.filter(|name| self.tracks.contains_key(*name))
+			.filter(|name| {
+				self.tracks
+					.get(*name)
+					.is_some_and(|track| track.kind == TrackKind::Text)
+			})
 			.map(|name| (name, TrackKind::Text))
 			.collect();
 		for (name, kind) in video.chain(audio).chain(text) {
+			// A rendition sharing its name with an earlier section's has no track of its own.
+			if self.tracks.get(name).is_some_and(|track| track.kind != kind) {
+				continue;
+			}
 			if let Some(track) = self.tracks.get_mut(name)
 				&& track.finished()
 				&& !declarable(catalog, name, track)
