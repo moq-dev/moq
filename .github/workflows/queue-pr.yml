@@ -65,7 +65,8 @@ jobs:
 
   nvidia:
     name: NVIDIA gate / Tests
-    if: ${{ false }}
+    # Only queue.yml receives merge_group. This placeholder always skips here.
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - run: "true"

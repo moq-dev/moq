@@ -86,8 +86,7 @@ assert.equal(reportJob.steps.length, 1, "the report checks nothing out and runs 
 assert.equal(reportJob.steps[0].env.CONTEXT, context);
 assert.equal(reportJob.steps[0].env.NVIDIA_CONTEXT, nvidiaContext);
 assert.equal(queuePr.jobs.nvidia.name, nvidiaContext);
-// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(queuePr.jobs.nvidia.if, "${{ false }}");
+assert.equal(queuePr.jobs.nvidia.if, "github.event_name == 'merge_group'");
 assert.equal(queuePr.jobs.nvidia.permissions, undefined);
 // A dispatch posts its context only on an open main or release PR's head, never on a merge group's commit.
 const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
