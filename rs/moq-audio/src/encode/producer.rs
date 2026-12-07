@@ -911,10 +911,13 @@ impl Producer {
 	/// and the next frame sets a fresh anchor. See
 	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
 	///
-	/// Unlike [`reanchor`](Self::reanchor), the marker goes out now and closes the open group
-	/// where its last packet ends, so subscribers hear the silence as declared from its start:
-	/// the decoder reports it as [`Read::End`](crate::decode::Read::End), and a player fills it
-	/// with comfort noise rather than counting a gap.
+	/// Unlike [`reanchor`](Self::reanchor), the marker closes the open group where its last
+	/// packet ends, so subscribers hear the silence as declared from its start: the decoder
+	/// reports it as [`Read::End`](crate::decode::Read::End), and a player fills it with
+	/// comfort noise rather than counting a gap. The marker goes out now unless the producer
+	/// still retains audio for a later subscriber, as a capture encode's does: it then follows
+	/// the newest retained frame out, once that is replayed, or at the next refresh after it
+	/// expires unpublished, so a subscriber reading the replay hears the audio before the end.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
 		// Only a capture retains audio for a later subscriber, which comes before the break: the
 		// retained frames are kept, and the marker follows the newest of them out, once it is
