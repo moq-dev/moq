@@ -715,9 +715,16 @@ struct ConsumerInner {
 
 impl ConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqAudioRead>, MoqError> {
-		let read = self.consumer.read().await;
-		self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
-		Ok(read?.map(MoqAudioRead::new))
+		loop {
+			let read = self.consumer.read().await;
+			self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
+			match read {
+				// One packet the codec rejected is that packet's problem: the decoder stays
+				// usable, so drop it rather than ending the caller's stream, as libmoq does.
+				Err(moq_audio::Error::Decode(err)) => tracing::warn!(%err, "dropping an audio frame"),
+				read => return Ok(read?.map(MoqAudioRead::new)),
+			}
+		}
 	}
 }
 
@@ -737,7 +744,8 @@ pub struct MoqAudioConsumer {
 
 #[uniffi::export]
 impl MoqAudioConsumer {
-	/// The next decoded frame, gap, or encoder end, or `None` once the track ends.
+	/// The next decoded frame, gap, or encoder end, or `None` once the track ends. A packet the
+	/// codec rejects is dropped (and logged) rather than returned as an error.
 	pub async fn next(&self) -> Result<Option<MoqAudioRead>, MoqError> {
 		self.task.run(|mut state| async move { state.next().await }).await
 	}
