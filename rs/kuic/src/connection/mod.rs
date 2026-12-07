@@ -1813,18 +1813,20 @@ impl<R: Route> Conn<R> {
 	/// Update traffic keys spontaneously
 	///
 	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
-	pub(crate) fn force_key_update(&mut self) {
+	/// Returns whether the update started.
+	pub(crate) fn force_key_update(&mut self) -> bool {
 		if !self.state.is_established() {
 			debug!("ignoring forced key update in illegal state");
-			return;
+			return false;
 		}
 		if self.prev_crypto.is_some() {
 			// We already just updated, or are currently updating, the keys. Concurrent key updates
 			// are illegal.
 			debug!("ignoring redundant forced key update");
-			return;
+			return false;
 		}
 		self.update_keys(None, false);
+		true
 	}
 
 	pub fn handshake_data(&self) -> Option<crypto::HandshakeData> {
@@ -4131,6 +4133,10 @@ impl<R: Route> Conn<R> {
 	}
 
 	pub fn local_address_changed(&mut self) {
+		// A closed connection migrates nowhere, and past Drained it must emit no endpoint event.
+		if self.state.is_closed() {
+			return;
+		}
 		self.update_rem_cid();
 		self.ping();
 		// The PING and any RETIRE_CONNECTION_ID are due now.

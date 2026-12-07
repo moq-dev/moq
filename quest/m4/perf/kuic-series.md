@@ -51,10 +51,11 @@ What exists, to build on and not beside:
   instructions`. [Loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   makes the latter refuse a figure another process disturbed; use its
   rule, not a second one.
-- **Real crypto.** [Bench coverage](/quest/m3/quic-fuzz-and-bench-coverage.md)
-  plans the `rind` AEAD and header-protection benches, and the multipath
-  protocol quest adds a real-TLS handshake and seal and open first. The
-  series takes whichever exist.
+- **Real crypto.** Bench coverage (finished in
+  [moq-dev/moq#10869](https://github.com/moq-dev/moq/pull/10869)) added the
+  `rind` AEAD and header-protection benches, and the multipath protocol quest
+  adds a real-TLS handshake and seal and open first. The series takes
+  whichever exist.
 
 What this quest adds:
 
@@ -108,4 +109,3 @@ Public API: none. Wire: none.
 - [Performance audit](/quest/m3/audit-perf.md) - each release's audit reads these series for kuic
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside
-- [Close kuic fuzzing, real-crypto benchmark, and sim coverage gaps](/quest/m3/quic-fuzz-and-bench-coverage.md) - the real-crypto rows the series takes
