@@ -13,7 +13,8 @@ retargeted the cluster drill's mutation to `fills-never-asked`. One gap
 remains, plus one drill no mutation targets:
 
 - `bursts_cross_a_transport_peer::loopback` passes in about 0.1 s under both
-  the old `fetch-never-sent` and its replacement `fills-never-asked`. Find which recovery path its skipped
+  the old `fetch-never-sent` and its replacement `fills-never-asked`, including
+  after `fills-never-asked` also removed `Recovery`. Find which recovery path its skipped
   groups take, then add a mutation that removes that path. If they take none,
   narrow the drill to what it does exercise.
 - `lite_subscriber_max_age_skips_bufferbloat` (`test/drill/README.md`) has no

@@ -11,7 +11,7 @@ mutation or loosening its `expect` is not a fix.
 
 Found in Nightly [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240)
 (`8cdf41b658`): `cancel_under_backpressure_releases_the_reader::loopback still
-passed with 'subscriber-leaks-broadcasts' applied`, beside the existing
+passed with 'subscriber-leaks-broadcasts' applied`, beside the since-fixed
 `fills-never-asked` miss.
 Reproduced locally in 85 s with
 `nix develop --command just test drill-sensitivity subscriber-leaks-broadcasts`.
