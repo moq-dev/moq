@@ -610,12 +610,11 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
-	/// What the link has yet to take, as `poll_acked` counts it: a record assembled but
-	/// still buffered ahead of the link's flush is not on the wire, and `wire_tx` counts only
-	/// what flushed.
+	/// What has yet to go into a record. An assembled record reaches the link unless the
+	/// connection fails, so a reset no longer takes it back, even while its flush is pending.
 	fn unsent(&self, offset: &send::Offset) -> u64 {
-		let taken = self.inner.lock().conn.send_stream(self.id).acked_len();
-		u64::from(*offset).saturating_sub(taken)
+		let sent = self.inner.lock().conn.send_stream(self.id).sent_len();
+		u64::from(*offset).saturating_sub(sent)
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, mut buf: &[u8]) -> Poll<Result<usize, Error>> {
