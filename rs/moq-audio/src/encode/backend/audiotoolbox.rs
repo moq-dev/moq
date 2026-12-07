@@ -643,9 +643,8 @@ mod tests {
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
-		let bytes_per_frame = Format::F32.bytes_per_sample() * 2;
 		let mut next: Option<u64> = None;
-		let mut frames = 0;
+		let mut decoded = Vec::new();
 		while let Some(read) = consumer.read().await.unwrap() {
 			match read {
 				decode::Read::Frame(frame) => {
@@ -653,15 +652,31 @@ mod tests {
 					if let Some(next) = next {
 						assert!(at.abs_diff(next) <= 1, "a hole before {at}, expected {next}");
 					}
-					let samples = (frame.data.len() / bytes_per_frame) as u64;
-					next = Some(at + samples * 1_000_000 / u64::from(RATE));
-					frames += samples;
+					let samples: Vec<f32> = frame
+						.data
+						.chunks_exact(Format::F32.bytes_per_sample())
+						.map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+						.collect();
+					next = Some(at + (samples.len() / 2) as u64 * 1_000_000 / u64::from(RATE));
+					decoded.extend(samples);
 				}
 				decode::Read::Gap { .. } => panic!("the priming read as loss"),
 				decode::Read::End { .. } => {}
 			}
 		}
-		// The priming and the input, trimmed at the source's end.
-		assert!(frames >= RATE as u64 / 2, "{frames}");
+		// The timeline starts at zero with the priming, so the input follows it by the encoder
+		// delay and decodes to its end: the lookahead still in the codec at finish reaches the
+		// track rather than being cut off.
+		let delay = Encoder::new(&options.config).unwrap().folded_delay();
+		assert_eq!(decoded.len(), pcm.len() + delay * 2);
+		let tail = 2000 * 2;
+		let input = &pcm[pcm.len() - tail..];
+		let output = &decoded[decoded.len() - tail..];
+		let own = correlation(input, 0, output, 0, 2);
+		assert!(
+			own > 0.95,
+			"the last {} ms decode to {own} of the input",
+			tail / 2 * 1000 / RATE as usize
+		);
 	}
 }

@@ -1284,10 +1284,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	let Err(MoqError::Audio { reason: message }) = aac else {
-		panic!("no platform AAC encoder on this host");
-	};
-	assert!(message.contains("no aac audio encoder"), "{message}");
+	aac_opens_where_the_platform_encodes(aac);
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1305,12 +1302,21 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
+	aac_opens_where_the_platform_encodes(aac);
+
+	broadcast.close().unwrap();
+}
+
+/// AudioToolbox encodes AAC on macOS and iOS; every other host refuses it.
+fn aac_opens_where_the_platform_encodes(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
+	if cfg!(any(target_os = "macos", target_os = "ios")) {
+		aac.expect("AudioToolbox encodes AAC").finish().unwrap();
+		return;
+	}
 	let Err(MoqError::Audio { reason: message }) = aac else {
 		panic!("no platform AAC encoder on this host");
 	};
 	assert!(message.contains("no aac audio encoder"), "{message}");
-
-	broadcast.close().unwrap();
 }
 
 #[tokio::test]

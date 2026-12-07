@@ -174,8 +174,9 @@ macos-test:
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
-    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references.
-    run just rs test -p moq-audio --lib -E 'test(/^decode::/)'
+    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references,
+    # and encodes AAC that round-trips through it and symphonia.
+    run just rs test -p moq-audio --lib -E 'test(/^decode::/) | test(/^encode::backend::audiotoolbox::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
     # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
     run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'

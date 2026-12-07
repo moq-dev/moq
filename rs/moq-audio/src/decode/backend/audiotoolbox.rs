@@ -31,9 +31,10 @@ use objc2_audio_toolbox::{
 };
 use objc2_core_audio_types::{
 	AudioBuffer, AudioBufferList, AudioChannelDescription, AudioChannelLabel, AudioChannelLayout, AudioFormatID,
-	AudioFormatListItem, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioChannelLabel_Left,
-	kAudioChannelLabel_LeftCenter, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_Mono, kAudioChannelLabel_Right,
-	kAudioChannelLabel_RightCenter, kAudioChannelLabel_RightSurround, kAudioChannelLayoutTag_UseChannelBitmap,
+	AudioFormatListItem, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioChannelLabel_Center,
+	kAudioChannelLabel_LFEScreen, kAudioChannelLabel_Left, kAudioChannelLabel_LeftCenter,
+	kAudioChannelLabel_LeftSurround, kAudioChannelLabel_Mono, kAudioChannelLabel_Right, kAudioChannelLabel_RightCenter,
+	kAudioChannelLabel_RightSurround, kAudioChannelLayoutTag_UseChannelBitmap,
 	kAudioChannelLayoutTag_UseChannelDescriptions, kAudioFormatAC3, kAudioFormatEnhancedAC3, kAudioFormatFLAC,
 	kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM, kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE,
 	kAudioFormatMPEG4AAC_HE_V2, kAudioFormatMPEGLayer3,
@@ -587,9 +588,17 @@ fn layout(labels: &[AudioChannelLabel]) -> Result<(Layout, Option<Vec<usize>>), 
 	// AudioToolbox labels C Lc Rc L R Ls Rs LFE and FFmpeg reads as 7.1: the fronts, the
 	// sides, then the backs. FFmpeg decodes AAC in browsers, and the encoder fills the
 	// pairs the way it reads them, so this reads them the same way.
-	let config7 = labels.len() == 8
-		&& labels.contains(&kAudioChannelLabel_LeftCenter)
-		&& labels.contains(&kAudioChannelLabel_RightCenter);
+	let config7 = labels
+		== [
+			kAudioChannelLabel_Center,
+			kAudioChannelLabel_LeftCenter,
+			kAudioChannelLabel_RightCenter,
+			kAudioChannelLabel_Left,
+			kAudioChannelLabel_Right,
+			kAudioChannelLabel_LeftSurround,
+			kAudioChannelLabel_RightSurround,
+			kAudioChannelLabel_LFEScreen,
+		];
 	let speakers = labels
 		.iter()
 		.map(|&label| match label {
@@ -802,8 +811,6 @@ fn flac_cookie(catalog: &AudioConfig) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
-	use objc2_core_audio_types::{kAudioChannelLabel_Center, kAudioChannelLabel_LFEScreen};
-
 	use super::*;
 
 	#[test]
@@ -839,6 +846,12 @@ mod tests {
 		let (layout, order) = layout(&labels).unwrap();
 		assert_eq!(layout, Layout::SevenPointOne);
 		assert_eq!(order.unwrap(), [1, 2, 0, 7, 5, 6, 3, 4]);
+
+		// The same speakers in another order are not channelConfiguration 7, so the wide pair
+		// stays unplaceable.
+		let mut wide = labels;
+		wide.rotate_left(3);
+		assert!(matches!(super::layout(&wide), Err(Error::Unsupported(_))));
 	}
 
 	#[test]

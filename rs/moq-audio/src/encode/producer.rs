@@ -109,8 +109,8 @@ pub struct Producer {
 	/// Taken from the first frame after each (re)start. `None` until the first write so the
 	/// next frame re-anchors to its timestamp.
 	anchor: Option<Anchor>,
-	/// Where the latest stamped packet ends, in microseconds: the next anchor's floor, since
-	/// group starts strictly increase.
+	/// Where the latest stamped packet ends, in microseconds: the next timeline's packets start no
+	/// earlier, since group starts strictly increase.
 	stamped: u64,
 	/// Where the newest published packet ends: the open group's end when encoding stops, since
 	/// frames stamped since may still wait in the backlog or the codec. `None` after a packet
@@ -549,8 +549,9 @@ impl Producer {
 	/// The first frame after construction (or [`reanchor`](Self::reanchor))
 	/// anchors the timeline: its timestamp becomes the anchor, and emitted PTS
 	/// then advances purely by the running sample count, so subsequent frames'
-	/// timestamps are ignored. A timeline only moves forward, so an anchor before
-	/// where the packets already stamped end is raised to there. An idle gap is
+	/// timestamps are ignored. A timeline only moves forward, so an anchor whose
+	/// packets, codec priming included, would start before where the packets
+	/// already stamped end is raised until they start there. An idle gap is
 	/// only reflected in the PTS if you call [`reanchor`](Self::reanchor) on
 	/// resume (which re-anchors from the next frame's wall-clock stamp); writing
 	/// straight across a gap without resetting compresses it out.
@@ -945,23 +946,6 @@ impl Producer {
 		// Nothing written since a reanchor: whatever is left continues where the stamps end.
 		let anchor = self.anchor.unwrap_or_else(|| self.anchor_at(self.stamped));
 		self.publish_full_frames(anchor)?;
-		// What the codec still holds came from full frames, so it goes out at their stamps, leaving
-		// the terminal drain's packets to start where the source's partial tail does.
-		self.encoder.flush()?;
-		self.publish_ready(None)?;
-		if !self.in_flight.is_empty() {
-			return Err(Error::Codec(format!(
-				"{} kept {} packet(s) past its flush",
-				self.encoder.name(),
-				self.in_flight.len()
-			)));
-		}
-		// A gap no full frame carried, such as history expiring right before capture ended,
-		// still separates the final partial frame from the epoch before it.
-		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
-			self.track.live()?.discontinuity()?;
-			self.decoder_boundary = true;
-		}
 
 		let frame_size = self.encoder.frame_size();
 		let codec_rate = self.encoder.codec_rate();
@@ -971,9 +955,36 @@ impl Producer {
 		let start = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
 		// The source ends where it ends: priming only moves the packets carrying it.
 		let end = Self::timestamp(anchor, self.frames_produced + source_frames as u64, 0, codec_rate)?;
+		// One drain on the running codec, so the input its lookahead still holds comes out in the
+		// terminal packets rather than being cut off at a flush.
 		let finish = self.encoder.drain(&self.pending)?;
 		let discard_padding = finish.discard_padding();
-		let packets = finish.into_packets();
+		let mut packets = finish.into_packets();
+
+		// The packets the codec still held came from full frames, so they go out at their stamps,
+		// leaving the terminal packets to start where the source's partial tail does.
+		let held = self.in_flight.len();
+		if packets.len() < held {
+			return Err(Error::Codec(format!(
+				"{} kept {} packet(s) past its drain",
+				self.encoder.name(),
+				held - packets.len()
+			)));
+		}
+		let terminal = packets.split_off(held);
+		for (packet, stamp) in packets.into_iter().zip(std::mem::take(&mut self.in_flight)) {
+			if let Err(err) = self.publish_gated(packet, stamp) {
+				self.fail_track(err.clone());
+				return Err(err);
+			}
+		}
+		let packets = terminal;
+		// A gap no full frame carried, such as history expiring right before capture ended,
+		// still separates the final partial frame from the epoch before it.
+		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
+			self.track.live()?.discontinuity()?;
+			self.decoder_boundary = true;
+		}
 
 		// A voice encode that ends silent already declared the end of speech, so its tail is
 		// silence nobody needs.
