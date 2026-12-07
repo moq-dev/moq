@@ -2,7 +2,7 @@
 
 ## Goal
 
-Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as an m0 quest. Rises that offset within one range are not caught. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. A release check has a batch count the candidate's `main` landings that no batch has counted yet, so nothing ships uncounted.
+Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as a `0-urgent` quest. A regression offset by an improvement in the same range goes unnamed. Anything in `0-urgent` blocks every release through moq's `0-urgent` gate, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. A release check has a batch count the candidate's `main` landings that no batch has counted yet, so nothing ships uncounted.
 
 Non-goals:
 
@@ -27,6 +27,15 @@ Decided 2026-12-01 (maintainer, `/quest-plan` of "how useful is swole, and can i
 
 Decided 2026-12-06 (maintainer, /quest-run, on [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021#issuecomment-7459624807)), superseding the two kuic points above for kuic only: ✅ count every landing that can move kuic on `main` right after it lands, each against its parent, so a regression names its PR without a bisect; nothing gates the merge queue (rejected: gating the queue on the exact count for kuic PRs; the rule and the nightly series alone). [kuic's landing quest](/quest/m3/kuic-perf/landing.md) builds it. The batch count here still counts kuic's rows over its range; it skips kuic's rows for landings the landing count already judged, so a kuic regression is one m0 quest, and one accepted by deleting its quest is not filed again.
 
+
+Decided 2026-12-06 (maintainer, on [moq-dev/moq#10272](https://github.com/moq-dev/moq/pull/10272#issuecomment-7463268611)):
+
+- ✅ A batch counts its range's ends, so a regression offset by an improvement in the same batch goes unnamed (rejected: counting each landing whose packages the range touched, which multiplies the suite's cost by the range's length).
+- ✅ Only batch runs advance the suite's tested history, so a release-check failure stays red until a batch has counted the landing and filed its m0 quest (rejected: a release-check run counting as tested, where kixel-ai/quest's red-suites filer files nothing for a failure the queue pins on the candidate, so a rerun of the same candidate sees an empty range and passes). The [release count](/quest/m3/landing-counts/release-count.md)'s later decision the same day ([comment](https://github.com/moq-dev/moq/pull/10288#issuecomment-7464781668)) keeps this by making the release check's count itself an ordinary batch run on the candidate's merge base with `main`, which files and moves the checkpoint as any batch does.
+- ✅ A backport's release check has no accepted-disposition clearing: the accept file stays rejected (rejected: letting an accepted disposition for the exact release-base and candidate pair clear it). That later release count decision leaves a backport no range of its own: it is counted where it landed on `main`.
+
+Decided 2026-12-06 (maintainer, revisiting a review finding on [moq-dev/moq#10272](https://github.com/moq-dev/moq/pull/10272) it had accepted): ✅ a moq-owned m0 gate in the [release checks](/quest/m3/ci/release-checks.md) holds every release while `main`'s `quest/m0/` holds a quest, since kixel-ai/quest dropped its `quest check --release` on 2026-12-04 and a red batch moves the checkpoint past its range once its m0 quest is filed (rejected: accepting that a release count rerun after that batch passes on an empty range while the regression's quest is open).
+
 Why, from the evaluation done the same day:
 
 - **swole's exact counts settled every real question:**
@@ -38,13 +47,18 @@ Why, from the evaluation done the same day:
 
 This README's own work, after the children:
 
-- Confirm end to end on real batches. Check that one regressing landing produced an m0 quest naming its PR, with swole's table and the functions that moved, and that a release candidate was held until that quest was deleted. Use a landing that happens to regress if one occurs; otherwise land a scratch change that adds a loop to one counted bench, then revert it.
+- Confirm end to end on real batches. Check that one regressing landing produced a `0-urgent` quest naming its PR, with swole's table and the functions that moved, and that a release candidate was held until that quest was deleted. Use a landing that happens to regress if one occurs; otherwise land a scratch change that adds a loop to one counted bench, then revert it.
 - Describe the flow in `bench/README.md`'s "Instruction counts" and "Kixel Quest" sections. The PR author's own `just rs instructions compare origin/main` stays the way to see a cost before landing.
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- kixel-ai/quest: the [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) filer's quest lists the failing tests, the first failing run, and the range, but not the count suite's bisected PR and moved rows, which this epic's end-to-end check expects. The jobs API omits a job's step summary, so check that kixel-ai/quest plans downloading the count suite's uploaded report artifact and copying its culprit PR, moved rows, and swole table into the filed quest. The [batch count](/quest/m3/landing-counts/batch-count.md)'s checkpoint also needs every red run of the count suite named on `main`'s `quest/0-urgent/` by its run ID, in an Instructions quest the filer opens or in the suite's open incident it updates, so a run recounting an unfiled range adds its ID to the same quest rather than filing a second one.
+
 ## Related
 
-- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) - files a red Nightly batch suite into the first milestone in `comparePaths` order (`quest/0-urgent/red/`) naming its failing tests and range (updated by [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391), which dropped `m0-gate.md`)
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - its `0-urgent` gate holds every release while `main`'s `quest/0-urgent/` holds any quest
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper

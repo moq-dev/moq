@@ -2,11 +2,11 @@
 
 ## Goal
 
-`draft-lcurley-moq-cluster` (`HOP_ID`, `RELAY_COST`, `HOP_PATH`, `ROUTE_COST` over IETF `moq-transport`) is removed from `rs/moq-net`, `js/net`, tests, docs, and `drafts/`, leaving IETF `moq-transport` strictly as a single-route edge compatibility layer while Kixel (`kixel-01-wip`, plus the temporary `moq-lite-07` shim) owns mesh gossip routing (and custom non-gossip routers may still cluster over plain `moq-lite-08-wip` links).
+`draft-lcurley-moq-cluster` (`HOP_ID`, `RELAY_COST`, `HOP_PATH`, `ROUTE_COST` over IETF `moq-transport`) is removed from `rs/moq-net`, `js/net`, tests, docs, and `drafts/`, leaving IETF `moq-transport` strictly as a single-route edge compatibility layer while Kixel (`kixel-00-wip`, plus the temporary `moq-lite-07` shim) owns mesh gossip routing (and custom non-gossip routers may still cluster over plain `moq-lite-08-wip` links).
 
 ## Plan
 
-Decided 2026-12-06 (maintainer, `/quest-plan`): ✅ drop `moq-cluster` once `kixel-01-wip` replaces the IETF mesh gossip wire, making `moq-transport` edge-only and removing the second hop-chain routing wire (rejected: keeping `moq-cluster` for `openmoq/moqx` and `openmoq/moq5` relay interop). This is wire work for `0.23` in `m3` (gated on `version.json` `phase = "wire"` after the `0.22.0` post-cut re-split).
+Decided 2026-12-06 (maintainer, `/quest-plan`): ✅ drop `moq-cluster` once `kixel-00-wip` replaces the IETF mesh gossip wire, making `moq-transport` edge-only and removing the second hop-chain routing wire (rejected: keeping `moq-cluster` for `openmoq/moqx` and `openmoq/moq5` relay interop). This is wire work for `0.23` in `m3` (gated on `version.json` `phase = "wire"` after the `0.22.0` post-cut re-split).
 
 Steps:
 - Delete `rs/moq-net/src/ietf/cluster.rs`, its setup/namespace/publish-namespace hooks, and any `moq-cluster`-only routing code in `rs/moq-net/src/ietf/` and `rs/moq-net/src/model/origin.rs`.
@@ -20,7 +20,7 @@ Public API: removes any `moq-cluster`-specific options if exposed. Wire: removes
 
 ## Required
 
-- [MoQ over kixel-01-wip](/quest/m3/kixel-net/moq-service.md) - replaces the IETF gossip wire with `kixel-01-wip` mesh routing before removing `moq-cluster`
+- [MoQ over kixel-00-wip](/quest/m3/kixel-net/moq-service.md) - replaces the IETF gossip wire with `kixel-00-wip` mesh routing before removing `moq-cluster`
 
 ## Related
 

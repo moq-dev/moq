@@ -3,13 +3,16 @@
 These short encoded inputs and little-endian interleaved `f32` references exercise
 AAC-LC mono/stereo at 44.1/48 kHz, Opus pre-skip, real speech, stepped frequencies,
 and family-one 5.1 channel order, plus what only a platform decoder opens: HE-AAC
-v1 and v2, 5.1 AAC-LC, 5.1 AC-3 and E-AC-3, MP3, and FLAC. Tests compare every
-sample and the exact sample count against FFmpeg's independent native decoders.
-Tests need no FFmpeg installation or network. Every compiled backend participates:
-Symphonia AAC and the Rust libopus port everywhere, and AudioToolbox on macOS and
-iOS. A backend that advertises a vector's codec without a measured bound for it
-must refuse the vector, so symphonia is checked to refuse HE-AAC rather than play
-its core.
+v1 and v2 signaled explicitly, backward-compatibly, and only in band, AAC-LC 5.1
+with a distinct tone per speaker, 5.1 AC-3 and E-AC-3, MP3, and FLAC. Tests compare
+every sample and the exact sample count against FFmpeg's independent native
+decoders. Tests need no FFmpeg installation or network. Every compiled backend
+participates: Symphonia AAC and the Rust libopus port everywhere, AudioToolbox on
+macOS and iOS for every vector but Opus, and Media Foundation on Windows for the
+HE-AAC its config signals and the 5.1 AAC-LC, leaving mono and stereo AAC-LC (and
+HE-AAC signaled only in band, whose core it plays) to Symphonia. Each vector names
+the backends that decode it, and every other compiled candidate that advertises it
+must refuse it, so symphonia is checked to refuse HE-AAC rather than play its core.
 
 ## Recording and license
 
@@ -29,20 +32,18 @@ waveform reference.
 
 ## Reproduction
 
-Generated with FFmpeg 9.0.2 from the repository's Nix dev shell:
+Generated with FFmpeg 9.0.2 from the repository's Nix dev shell, plus the
+Fraunhofer FDK encoder's `aac-enc` example and GPAC's `MP4Box` for HE-AAC, which
+FFmpeg can't encode:
 
 ```sh
 curl --fail --location https://upload.wikimedia.org/wikipedia/commons/b/bb/Neil_Armstrong_small_step.wav --output .tmp/apollo11.wav
-nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py .tmp/apollo11.wav
+fdk=$(nix build --no-link --print-out-paths --impure --expr   '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem}.fdk_aac.override { exampleSupport = true; }')
+gpac=$(nix build --no-link --print-out-paths nixpkgs#gpac)
+PATH=$fdk/bin:$gpac/bin:$PATH nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py .tmp/apollo11.wav
 ```
 
-The HE-AAC vectors need Apple's encoder, since FFmpeg has no free HE-AAC encoder.
-Regenerate them on macOS from the same source, still decoding the references with
-FFmpeg:
-
-```sh
-nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py --apple .tmp/apollo11.wav
-```
+Regenerating reproduces the earlier vectors byte for byte.
 
 The script checks the source hash and contains every encode/decode argument.
 Its input-side `-c:a` selects FFmpeg's native decoders explicitly.
@@ -69,8 +70,9 @@ frames of SBR filter banks for HE-AAC, 529 of MP3's synthesis filter, and 288 of
 AC-3 and E-AC-3 transform overlap. The backend pads that much silence in front of its
 first output so it stays sample-aligned with a raw decoder, as encoders expect, and
 those bounds require that padding to be exact silence and compare only what follows. The
-HE-AAC figure was checked against the source: FFmpeg's output sits 962 frames behind
-the 2112-frame core priming afconvert's edit list declares, and AudioToolbox's on it.
+HE-AAC figure was checked against the source on an afconvert encode: FFmpeg's output
+sits 962 frames behind the 2112-frame core priming afconvert's edit list declares, and
+AudioToolbox's on it.
 AudioToolbox also flushes that latency at the end, which FFmpeg drops, so those bounds
 expect as many extra frames. AC-3 and E-AC-3 are the exception: AudioToolbox trims 256
 frames of the overlap and holds back the last 32 frames, never returning them, so their
@@ -86,6 +88,16 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | AAC (speech and stereo tones, both rates) | 4.933e-8 | 5.868e-7 | 2^-24 | 2^-20 |
 | Opus mono speech | 1.543e-8 | 7.451e-8 | 2^-25 | 2^-23 |
 | Opus 5.1 tones | 8.162e-5 | 2.347e-3 | 2^-13 | 2^-8 |
+| Media Foundation AAC-LC (speech, tones, 5.1) | 1.336e-3 | 1.086e-2 | 2^-9 | 2^-6 |
+| Media Foundation HE-AAC v1 and v2 | 2.687e-6 | 3.464e-5 | 2^-18 | 2^-14 |
+
+Media Foundation rows were measured on Windows 11 (x86-64), its AAC-LC row
+before mono and stereo AAC-LC moved to Symphonia alone. Its AAC-LC output
+matches the reference to about 2e-6 in steady frames and departs by up to 1% of
+full scale in the frames around a transient (the stereo tones' frequency step,
+speech onsets), where FFmpeg and Symphonia, independent decoders, agree to 1e-7.
+Its HE-AAC output matches closely throughout. Media Foundation's first output
+arrives with the second packet; every packet still yields one output.
 
 AudioToolbox, measured on macOS 26 on Apple silicon:
 

@@ -17,7 +17,7 @@ The first of three pieces that per-path state split into on 2026-12-06
 [number spaces](/quest/m3/quic-multipath/number-spaces.md) and
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md),
 which can be built and reviewed in parallel once this lands, after
-[the receive fix](/quest/m3/quic-multipath/frame-drop-glue.md) lands on its
+the receive fix ([moq-dev/moq#10790](https://github.com/moq-dev/moq/pull/10790)) lands on its
 own (rejected: one XL piece; the receive fix plus one XL piece; decided on
 [moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787)). This order rewrites
 about 20 lines twice. Putting the number spaces first would rewrite about 93
@@ -81,7 +81,3 @@ fallback, and the order timers fire in.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [The receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md) - a clean merge-base, so its receive win doesn't hide this piece's cost

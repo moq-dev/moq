@@ -960,7 +960,7 @@ fn expiring() -> cache::Pool {
 }
 
 /// Every publisher history over a few keys, read directly and through relay copies cold,
-/// warmed, and evicting, checked with [`kio::model`]: each copy reads what the publisher does.
+/// warmed, and evicting, checked with [`kla`]: each copy reads what the publisher does.
 ///
 /// A history is publisher steps with the readers subscribing somewhere among them. Each is
 /// read from the publisher's own track, then through one hop with an unbounded pool and two
@@ -968,7 +968,7 @@ fn expiring() -> cache::Pool {
 /// relay pool with no room for one held group beside the live edges is left out: it gives up
 /// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
 mod parity {
-	use kio::model::{self, Disabled, Explore, Machine};
+	use kla::{Disabled, Explore, Machine};
 
 	use super::*;
 
@@ -1156,6 +1156,15 @@ mod parity {
 	}
 
 	impl Explore for History {
+		/// Only the depth bound ends a history: every shorter one has an event left to take.
+		fn quiet(&self) -> Result<(), &'static str> {
+			if self.events.len() >= self.depth {
+				Ok(())
+			} else {
+				Err("Deadlock")
+			}
+		}
+
 		fn events(&self, out: &mut Vec<Event>) {
 			if self.events.len() >= self.depth {
 				return;
@@ -1166,13 +1175,24 @@ mod parity {
 	}
 
 	/// Check every history, printing the shortest one any copy reads differently.
-	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> model::Stats {
-		match model::check(History::new(source, depth, alphabet, warms)) {
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> kla::Stats {
+		match kla::checker(History::new(source, depth, alphabet, warms)).check() {
 			Ok(stats) => stats,
-			Err(violation) => {
-				let history = &violation.trace.steps.last().expect("the empty history reads nothing").1;
-				panic!("{:?}: {:#?}", history.events, history.differing());
+			Err(kla::Error::Violation(violation)) => {
+				let history = &violation
+					.trace
+					.steps
+					.last()
+					.expect("the empty history reads nothing")
+					.state;
+				panic!(
+					"{} after {:?}: {:#?}",
+					violation.rule,
+					history.events,
+					history.differing()
+				);
 			}
+			Err(err) => panic!("{err:?}"),
 		}
 	}
 

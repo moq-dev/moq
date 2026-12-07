@@ -8,7 +8,7 @@ A new public `rs/kixel-net` crate in the `moq-dev/moq` workspace owns the media-
 
 Decided 2026-12-06 (maintainer, `/quest-plan`): ✅ start `rs/kixel-net` inside the `moq-dev/moq` workspace (extracting to a standalone repo later once the API stabilizes) with `moq-net` depending on `kixel-net` (never the reverse) and one crate holding both the sans-IO router (`default = []`) and async link layer (`async` feature) (rejected: creating `kixel-ai/kixel-net` immediately; splitting `kixel-route` and `kixel-link` into separate crates upfront; making `kixel-net` depend on `moq-net`).
 
-This quest makes no wire changes, so it can land during `phase = "api"` (after the `0.22.0` cut) ahead of the `kixel-01-wip` wire quests.
+This quest makes no wire changes, so it can land during `phase = "api"` (after the `0.22.0` cut) ahead of the `kixel-00-wip` wire quests.
 
 Steps:
 - Create `rs/kixel-net` (MIT OR Apache-2.0, `default = []` sans-IO + `async` + `fuzz`/`test-support` features mirroring `moq-net`).

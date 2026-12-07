@@ -57,9 +57,9 @@ const STARVED: i32 = i32::from_be_bytes(*b"moq?");
 const SAMPLE_BYTES: u32 = size_of::<f32>() as u32;
 
 /// The catalog codecs this backend opens.
-pub(super) fn supports(codec: &AudioCodec) -> bool {
+pub(super) fn supports(catalog: &AudioConfig) -> bool {
 	matches!(
-		codec,
+		catalog.codec,
 		AudioCodec::AAC(_) | AudioCodec::Ac3 | AudioCodec::Ec3 | AudioCodec::Mp3 | AudioCodec::Flac
 	)
 }

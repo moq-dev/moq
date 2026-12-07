@@ -3971,18 +3971,17 @@ impl<R: Route> Conn<R> {
 					trace!("handshake confirmed");
 				}
 				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet
-				Frame::PathAck(_)
-				| Frame::PathAbandon(_)
+				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
+				// matching it (see `Frame`).
+				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
+				Frame::PathAbandon(_)
 				| Frame::PathStatus(_)
 				| Frame::MaxPathId(_)
 				| Frame::PathsBlocked(_)
 				| Frame::PathCidsBlocked { .. }
 				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
 				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-					err.frame = Some(frame.ty());
-					return Err(err);
+					return Err(multipath_frame(frame.ty()));
 				}
 			}
 		}
@@ -5297,6 +5296,17 @@ fn min_packet_space(space: SpaceId) -> usize {
 		SpaceId::Data => MIN_SHORT_PACKET_SPACE,
 		SpaceId::Initial | SpaceId::Handshake => MIN_PACKET_SPACE,
 	}
+}
+
+/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
+///
+/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
+#[cold]
+#[inline(never)]
+fn multipath_frame(ty: frame::FrameType) -> TransportError {
+	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+	err.frame = Some(ty);
+	err
 }
 
 /// Largest amount of space that could be occupied by a Handshake packet's header

@@ -259,13 +259,19 @@ impl Prefetch {
 		for i in batch.pos..batch.len {
 			match job.get(local + i) {
 				Ok(payload) => {
-					batch.frames[i]
-						.as_mut()
-						.expect("written by push and not yet taken")
-						.payload = payload;
-					if let Some(chains) = &mut batch.chains {
-						chains[i] = None;
-					}
+					let slot = batch.frames[i].as_mut().expect("written by push and not yet taken");
+					// A frame inflated past one segment stays in segments, as `push` keeps one.
+					slot.payload = match (payload, &mut batch.chains) {
+						(Payload::Whole(bytes), Some(chains)) => {
+							chains[i] = None;
+							bytes
+						}
+						(Payload::Whole(bytes), None) => bytes,
+						(Payload::Chain(chain), chains) => {
+							chains.get_or_insert_default()[i] = Some(chain);
+							Bytes::new()
+						}
+					};
 				}
 				Err(err) => {
 					batch.frames[i..batch.len].fill_with(|| None);

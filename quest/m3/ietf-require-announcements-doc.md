@@ -10,7 +10,7 @@ Decided 2026-12-05 (maintainer, `/quest-import` of [#10674](https://github.com/m
 
 Decided 2026-12-06 (maintainer, `/quest-plan` on [single-session moq-net](/quest/m3/kixel-net/single-session.md)): ✅ supersedes the 2026-12-05 rejection for `0.23` by adding direct unannounced `SUBSCRIBE` on single-session `moq-net` clients once routing decouples from `Session`; this quest stays to document `0.22.0`'s behavior until `0.23` lands.
 
-- Update the Standards page under `doc/` with a clear note stating that `moq-dev` readers subscribe only to announced broadcasts and that publishers serving `moq-dev` clients should send `PUBLISH_NAMESPACE` or answer `SUBSCRIBE_NAMESPACE`.
+- Update the Standards page under `doc/` with a clear note stating that `moq-dev` readers subscribe only to announced broadcasts and that publishers serving `moq-dev` clients should send `PUBLISH_NAMESPACE` or answer `SUBSCRIBE_NAMESPACE`. If [single-session moq-net](/quest/m3/kixel-net/single-session.md) has already landed and removed that limitation from the Standards page, close this quest without re-adding the `0.22` note.
 
 ## Closes
 

@@ -43,7 +43,15 @@ capture = [
     "dep:objc2-core-media",
     "dep:objc2-foundation",
     "dep:objc2-screen-capture-kit",
-    "dep:windows",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Security",
+    "windows/Win32_Storage_Packaging_Appx",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Diagnostics_ToolHelp",
+    "windows/Win32_System_Performance",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_Variant",
     "dep:windows-core",
 ]
 # Device playback. Mixes any number of `playback::Sink`s into one cpal output
@@ -133,23 +141,15 @@ objc2-core-media = { workspace = true, features = [
 objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
 
-# Windows-only, and only pulled in by the `capture` feature. cpal reaches
-# microphones, but system and per-application audio need WASAPI process
-# loopback, which cpal does not expose. `windows-core` is named directly only
-# because the `implement` macro expands to paths in it.
+# Windows-only. The Media Foundation decoder MFTs (AAC, and whichever of AC-3
+# and E-AC-3 the host registers) load `mfplat.dll` at runtime through
+# LibraryLoader, so a binary still starts on Windows N without the Media Feature
+# Pack, and `windows` is not behind a feature.
+# The `capture` feature adds WASAPI process loopback for system and
+# per-application audio, which cpal does not expose. `windows-core` is named
+# directly only because the `implement` macro expands to paths in it.
 [target.'cfg(target_os="windows")'.dependencies]
-windows = { version = "0.62", optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Media_Audio",
-    "Win32_Security",
-    "Win32_Storage_Packaging_Appx",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Performance",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
 windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]

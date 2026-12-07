@@ -69,8 +69,15 @@ async fn through(hops: &[&str], head: usize) -> Vec<(Timestamp, Vec<u8>)> {
 		group.write_frame(frame).unwrap();
 	}
 
+	// Wait for the announcement to cross every hop: a request before then is unroutable.
 	let consumer = nodes.last().unwrap().consume();
-	let broadcast = consumer.request("room", None).await.unwrap();
+	let broadcast = consumer
+		.follow("room", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.expect("the broadcast resolves");
 	let mut subscriber = broadcast
 		.track("video")
 		.unwrap()
