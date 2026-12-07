@@ -3,28 +3,26 @@ import { type Duration, type Instant, now } from "@moq/clock";
 /**
  * Puts one subscription's frames in timestamp order for the audio decoder.
  *
- * Groups go out newest-first, so a subscription's head (the groups the publisher still holds) can
- * arrive after the live edge it was served alongside. The container's ordered read waits for it from
- * where the publisher's feed starts and hands groups over in start order, so the head comes first here;
- * this keeps the order should it not. Chrome's AudioDecoder stamps every output from its first input,
- * so decoding the head after the live edge shifts the rest of the track, and the ring, anchored at the
- * first decoded frame, cannot place the head anyway.
+ * Chrome's AudioDecoder stamps every output from its first input, so decoding a subscription's head
+ * after frames newer than it shifts the rest of the track, and the ring, anchored at the first
+ * decoded frame, cannot place the head anyway. A buffered subscription asks for its groups oldest
+ * first and the container's ordered read hands them over in start order, but frames from streams
+ * still in flight together may land out of order, which a subscriber must tolerate.
  *
- * A buffered subscription holds its head and releases it sorted. The head is complete once a newer
- * group than the first arrives, or once the first group alone runs past the floor: the ring could not
- * start playing before holding that much, so waiting for the head costs no startup latency. It is
- * also released once it spans the subscription's live join max, since nothing older is served, or
- * once it has waited that long, which bounds what it keeps by arrival time whatever the timestamps
- * say. After
- * that, and throughout when not holding, a frame older than one already decoded is not admitted.
+ * So a buffered subscription holds its head until it spans the floor, then releases it sorted: the
+ * ring could not start playing before holding that much, so the hold costs no startup latency. A
+ * head whose span never reaches the floor, such as a publisher repeating one timestamp, is released
+ * once it has waited the subscription's live join max, which bounds what it keeps by arrival time.
+ * After that, and throughout when not holding, a frame older than one already decoded is not
+ * admitted.
  */
-export class Order<T extends { group: bigint; frame: { timestamp: Duration } }> {
+export class Order<T extends { frame: { timestamp: Duration } }> {
 	// The current bounds in microseconds, while the head is still arriving.
 	#hold: (() => { floor: number; maxDelay: number }) | undefined;
 	// The head, in arrival order.
 	#held: T[] = [];
-	// The group the head started with, its own first frame, and when that arrived.
-	#first?: { group: bigint; timestamp: number; arrived: Instant };
+	// When the head's first frame arrived.
+	#arrived?: Instant;
 	// The oldest and newest held timestamps.
 	#span?: { oldest: number; newest: number };
 	// The newest frame admitted since the decoder was last reset.
@@ -40,19 +38,15 @@ export class Order<T extends { group: bigint; frame: { timestamp: Duration } }> 
 		const hold = this.#hold?.();
 		if (!hold) return [read];
 
-		const { group, frame } = read;
-		const timestamp = frame.timestamp.asMicros();
-		this.#first ??= { group, timestamp, arrived: now() };
-		if (group > this.#first.group) return [...this.flush(), read];
-
+		const timestamp = read.frame.timestamp.asMicros();
+		this.#arrived ??= now();
 		this.#held.push(read);
 		const oldest = Math.min(this.#span?.oldest ?? timestamp, timestamp);
 		const newest = Math.max(this.#span?.newest ?? timestamp, timestamp);
 		this.#span = { oldest, newest };
 
-		const ran = group === this.#first.group && timestamp - this.#first.timestamp > hold.floor;
-		const waited = now().since(this.#first.arrived).asMicros();
-		if (ran || newest - oldest >= hold.maxDelay || waited >= hold.maxDelay) return this.flush();
+		const waited = now().since(this.#arrived).asMicros();
+		if (newest - oldest >= hold.floor || waited >= hold.maxDelay) return this.flush();
 		return [];
 	}
 

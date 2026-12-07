@@ -7,7 +7,7 @@ import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type 
 import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
@@ -574,8 +574,9 @@ export class Decoder {
 	}
 
 	#runDecoder(effect: Effect): void {
-		// The reorder policy belongs to the playback mode, so a mode change starts a new reader.
-		effect.get(this.sync.out.buffered);
+		// The group order and the head hold belong to the playback mode, so a mode change subscribes
+		// and reads anew.
+		const order = mediaOrder(effect.get(this.sync.out.buffered));
 		const running = effect.get(this.in.enabled) && !effect.get(this.sync.out.instant);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
@@ -663,14 +664,17 @@ export class Decoder {
 				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
+				order,
 			});
 			// A second subscription to the same track, read in key order, delivers the audio; `sub`
-			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
+			// only feeds the arrival estimate. Both share one upstream request, at the wider budget,
+			// and ask the same order, since a newest-first one at the same priority would win upstream.
 			const read = subscribeMedia(run, {
 				broadcast: active,
 				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
+				order,
 			});
 			if (!sub || !read) {
 				this.#retire();
@@ -957,8 +961,8 @@ export class Decoder {
 		return true;
 	}
 
-	// A buffered subscription holds its head until it runs past the floor, which playback waits for
-	// anyway, or spans the window the relay serves.
+	// A buffered subscription holds its head until it spans the floor, which playback waits for
+	// anyway, or has waited the live join's max.
 	#order(): Order<FrameRead> {
 		if (!this.sync.out.buffered.peek()) return new Order(undefined);
 		return new Order(() => ({

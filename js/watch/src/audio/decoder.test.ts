@@ -639,25 +639,25 @@ it("re-primes an AAC decoder on frames that state no duration", async () => {
 	}
 });
 
-// A subscription's head arrives newest-first, one group per frame. Chrome's AudioDecoder stamps every
-// output from its first input, so decoding the older frames after it shifts the rest of the track.
+// A head arriving newest-first, one group per frame, as a relay serving a live audience too sends it.
+// Chrome's AudioDecoder stamps every output from its first input, so decoding the older frames after
+// it shifts the rest of the track.
 for (const cmaf of [false, true]) {
 	it(`decodes a ${cmaf ? "CMAF" : "legacy"} buffered subscription head in timestamp order`, async () => {
 		const playback = await play(Duration.millis(100), true, cmaf);
 		try {
-			for (const ms of [140, 120, 100, 80, 60, 40, 20, 0]) {
+			for (const ms of [80, 60, 40, 20, 0]) {
 				frameTimestamp = (ms - 20) * 1000;
 				playback.push({ ...frame(), group: BigInt(ms / 20) });
 				await playback.caughtUp();
 			}
 			expect(playback.inserted()).toEqual([]);
 
-			// The live edge moves on, so the head is complete and plays from its oldest frame, refilling
-			// the 100 ms floor.
-			frameTimestamp = 140_000;
-			playback.push({ ...frame(), group: 8n });
+			// The head spans the 100 ms floor, so it plays from its oldest frame.
+			frameTimestamp = 80_000;
+			playback.push({ ...frame(), group: 5n });
 			await waitFor(playback.inserted, (value) => value.length >= 5);
-			expect(playback.inserted()).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
+			expect(playback.inserted().slice(0, 5)).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
 		} finally {
 			playback.close();
 		}
@@ -686,16 +686,18 @@ for (const cmaf of [false, true]) {
 		it("starts a buffered Opus head whose pre-skip outlasts the floor", async () => {
 			const playback = await play(Duration.millis(1000), true);
 			try {
-				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor, yet
-				// within the head the harness covers, since it queues nothing behind a released batch.
+				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor.
 				playback.restore({ description: "4f707573486561640102" + "8061" + "80bb0000" + "0000" + "00" });
 				await waitFor(
 					() => audioConfigs.at(-1),
 					(value) => value?.description !== undefined,
 				);
 				const target = playback.target().asMillis();
+				const first = frameTimestamp + 20_000;
 				while (frameTimestamp <= (target + 2000) * 1000) {
 					playback.push(frame());
+					// What arrives while the decode loop waits is still queued behind it, as a consumer reports.
+					playback.queued([{ start: Duration.micros(first), end: Duration.micros(frameTimestamp + 20_000) }]);
 					await playback.caughtUp();
 				}
 				// The first output to outlast the pre-skip lands at the start of the timeline.
@@ -2198,6 +2200,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 		const next = frame();
 		next.group = 1n;
 		playback.push(next);
+		// The ordered read reports the hole once it gives up on it, which releases the held head.
+		playback.push({ kind: "gap", timestamp: Duration.millis(620), duration: Duration.millis(880) });
 		await clock.advance(Duration.ZERO);
 		const ring = playback.rings()[0];
 		expect(ring.ring?.length).toBe(24000);
@@ -2278,12 +2282,15 @@ for (const cmaf of [false, true]) {
 				await playback.caughtUp();
 				const inserted = playback.inserted().length;
 				const start = frameTimestamp;
-				for (const ms of [140, 120, 100, 80, 60, 40, 20, 0, 160]) {
+				// A newest-first head: buffered audio holds it until it spans the floor and plays it sorted,
+				// where live audio skips what is older than its live edge.
+				const head = buffered ? [80, 60, 40, 20, 0, 100] : [140, 120, 100, 80, 60, 40, 20, 0, 160];
+				for (const ms of head) {
 					frameTimestamp = start + (ms - 20) * 1000;
 					playback.push({ ...frame(), group: BigInt(1 + ms / 20) });
 					await playback.caughtUp();
 				}
-				expect(playback.inserted().slice(inserted)).toEqual(
+				expect(playback.inserted().slice(inserted, inserted + 5)).toEqual(
 					(buffered ? [0, 20, 40, 60, 80] : [140, 160]).map((ms) => start + ms * 1000),
 				);
 

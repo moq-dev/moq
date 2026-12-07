@@ -269,6 +269,14 @@ lookahead and `stretch`; a zero `stretch` still turns the stretch off:
 `delay`, since playback only skips ahead once media sits more than
 `delay + lookahead` past the playhead.
 
+A nonzero `lookahead` subscribes to audio and video oldest group first, so the
+start of a reply arrives before its live edge rather than after it. Live
+playback asks for the newest group first, which lets it skip a backlog after a
+stall. The order needs moq-lite-07 end to end; an older hop sends newest first.
+A relay serving both kinds of viewer from one upstream subscription asks
+upstream for newest first, so a track with a mixed audience reaches a buffered
+viewer newest first too, and audio sorts the opening before decoding it.
+
 Durations need a unit; a bare number other than zero is rejected. From script,
 the `delay`, `lookahead`, and `stretch` properties take a `Duration` from
 `@moq/clock`, such as
