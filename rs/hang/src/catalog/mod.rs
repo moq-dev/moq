@@ -12,6 +12,8 @@ mod consumer;
 mod container;
 mod echo;
 mod ext;
+#[cfg(test)]
+mod fields;
 mod hex;
 mod include;
 mod json;
@@ -25,8 +27,6 @@ mod stats;
 mod text;
 mod timeline;
 mod video;
-#[cfg(test)]
-mod fields;
 
 pub use audio::*;
 pub use binary::*;

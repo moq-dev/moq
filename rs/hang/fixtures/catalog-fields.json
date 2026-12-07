@@ -68,7 +68,12 @@
 		},
 		"audio": {
 			"renditions": {
-				"opus": { "codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": { "kind": "legacy" } }
+				"opus": {
+					"codec": "opus",
+					"sampleRate": 48000,
+					"numberOfChannels": 2,
+					"container": { "kind": "legacy" }
+				}
 			}
 		},
 		"sync": {

@@ -22,7 +22,9 @@ import {
 	VideoSchema,
 } from "./video.ts";
 
-const fixture = (await Bun.file(new URL("../../../../rs/hang/fixtures/catalog-fields.json", import.meta.url)).json()) as {
+const fixture = (await Bun.file(
+	new URL("../../../../rs/hang/fixtures/catalog-fields.json", import.meta.url),
+).json()) as {
 	fields: Record<string, string[]>;
 };
 

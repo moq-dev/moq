@@ -224,5 +224,9 @@ fn wire_fields() {
 	assert_eq!(fields::<crate::wire::Claims>(), expected.claims, "claims");
 	assert_eq!(fields::<crate::wire::Grant>(), expected.grant, "grant");
 	assert_eq!(fields::<crate::wire::alias::ReadPublish>(), expected.publish, "publish");
-	assert_eq!(fields::<crate::access::Capped<Vec<String>>>(), expected.access, "access");
+	assert_eq!(
+		fields::<crate::access::Capped<Vec<String>>>(),
+		expected.access,
+		"access"
+	);
 }
