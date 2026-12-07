@@ -17,7 +17,8 @@
 //! Every producer call is non-blocking: a slot comes back through a completion
 //! the producer checks on its next acquire, and a producer with no idle slot
 //! drops that frame before anything encodes it. Only [`Source::close`] waits,
-//! so the producer can free its images afterwards.
+//! for the encoders; the producer then waits for its own last copy into each
+//! slot before freeing it.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -325,8 +326,11 @@ impl Source {
 		self.inner.dropped.load(Ordering::Relaxed)
 	}
 
-	/// Stop capturing and release every import once the GPU is done with it. Returns only after that, so the producer may destroy its images and
-	/// semaphores next. The stream keeps encoding from any other camera.
+	/// Stop capturing and release every import once the encoders are done with
+	/// it. The producer's own last copy into a slot, such as one no encoder
+	/// took, may still be in flight: wait for each slot's last `ready` before
+	/// destroying its image and semaphore. The stream keeps encoding from any
+	/// other camera.
 	pub fn close(self) {
 		drop(self);
 	}

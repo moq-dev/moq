@@ -26,7 +26,9 @@ use self::session::{Picture, Session};
 
 pub(super) const NAME: &str = "vulkan";
 
-const DEPTH: usize = 3;
+// `receive` waits for the job `encode` just submitted, so a caller draining
+// after each frame never queues a second.
+const DEPTH: usize = 1;
 
 pub(super) struct Encoder {
 	// Drop drains the jobs before the pipeline and session release GPU state.
@@ -224,7 +226,7 @@ impl super::Backend for Encoder {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		if bitrate == 0 || bitrate > self.session.max_bitrate {
 			return Err(unsupported(format!(
-				"RADV supports nonzero bitrates up to {} bps",
+				"this session takes nonzero bitrates up to {} bps, the lower of RADV's and its codec level's limits",
 				self.session.max_bitrate
 			)));
 		}

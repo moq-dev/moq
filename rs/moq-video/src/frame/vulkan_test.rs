@@ -589,9 +589,14 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 		let frame = crate::Frame::new(timestamp, Surface::Vulkan(surface));
 		for (_, _, encoder) in &mut renditions {
 			if capture == 2 {
-				encoder
-					.set_bitrate(moq_net::bandwidth::Rate::from_bps(1_000_000))
-					.unwrap();
+				// A raise past the advertised level's limit is refused and changes
+				// nothing; adapting downwards retunes live.
+				let opening = encoder.bitrate();
+				let past = moq_net::bandwidth::Rate::from_bps(1_000_000_000);
+				assert!(encoder.set_bitrate(past).is_err());
+				assert_eq!(encoder.bitrate(), opening);
+				let half = moq_net::bandwidth::Rate::from_bps(opening.as_bps() / 2);
+				encoder.set_bitrate(half).unwrap();
 			}
 			if capture == 4 {
 				encoder.cut().unwrap();

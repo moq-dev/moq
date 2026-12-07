@@ -88,6 +88,8 @@ impl Limits {
 		let base = vk::VideoSessionParametersCreateInfoKHR::default().video_session(session.raw);
 		match self {
 			Self::H264(caps) => {
+				let (level, max_bitrate) = Level::h264(coded, config, caps.max_level_idc)?;
+				session.max_bitrate = session.max_bitrate.min(max_bitrate);
 				let mut vui = std_video!(StdVideoH264SequenceParameterSetVui {
 					video_format: 5,
 					colour_primaries: codes.primaries,
@@ -102,7 +104,7 @@ impl Limits {
 				vui.flags.set_bitstream_restriction_flag(1);
 				let mut sps = std_video!(StdVideoH264SequenceParameterSet {
 					profile_idc: H264,
-					level_idc: Level::h264(coded, config).min(caps.max_level_idc),
+					level_idc: level,
 					chroma_format_idc: StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
 					pic_order_cnt_type: StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_0,
 					log2_max_frame_num_minus4: 12,
@@ -137,9 +139,11 @@ impl Limits {
 				)
 			}
 			Self::H265(caps) => {
+				let (level, max_bitrate) = Level::h265(coded, config, caps.max_level_idc)?;
+				session.max_bitrate = session.max_bitrate.min(max_bitrate);
 				let mut profile = std_video!(StdVideoH265ProfileTierLevel {
 					general_profile_idc: H265,
-					general_level_idc: Level::h265(coded, config).min(caps.max_level_idc)
+					general_level_idc: level
 				});
 				profile.flags.set_general_progressive_source_flag(1);
 				profile.flags.set_general_frame_only_constraint_flag(1);
@@ -252,13 +256,21 @@ const H265_LEVELS: [[u64; 4]; 13] = [
 
 impl Level {
 	/// In macroblocks, since the coded size is a whole number of them.
-	fn h264(coded: vk::Extent2D, config: &Config) -> StdVideoH264LevelIdc {
+	fn h264(
+		coded: vk::Extent2D,
+		config: &Config,
+		max: StdVideoH264LevelIdc,
+	) -> Result<(StdVideoH264LevelIdc, u64), Error> {
 		let (width, height) = (u64::from(coded.width / 16), u64::from(coded.height / 16));
-		Self::need(width, height, config).lowest(&H264_LEVELS)
+		Self::need(width, height, config).lowest(&H264_LEVELS, max)
 	}
 
-	fn h265(coded: vk::Extent2D, config: &Config) -> StdVideoH265LevelIdc {
-		Self::need(u64::from(coded.width), u64::from(coded.height), config).lowest(&H265_LEVELS)
+	fn h265(
+		coded: vk::Extent2D,
+		config: &Config,
+		max: StdVideoH265LevelIdc,
+	) -> Result<(StdVideoH265LevelIdc, u64), Error> {
+		Self::need(u64::from(coded.width), u64::from(coded.height), config).lowest(&H265_LEVELS, max)
 	}
 
 	fn need(width: u64, height: u64, config: &Config) -> Self {
@@ -267,16 +279,17 @@ impl Level {
 		Self([width.max(height), size, rate, config.resolved_bitrate().as_bps()])
 	}
 
-	/// The lowest level covering the stream, or the highest when none does, so
-	/// a small rendition never claims a level its decoders may refuse. The
-	/// bitrate is the configured one, which callers set to the highest they
-	/// will ask for.
-	fn lowest(&self, levels: &[[u64; 4]]) -> u32 {
-		let level = levels
+	/// The lowest level covering the stream, up to the device's `max`, and its
+	/// bitrate limit, so a small rendition never claims a level its decoders
+	/// may refuse. The bitrate is the configured one, which callers set to the
+	/// highest they will ask for; the session refuses a raise past the limit.
+	fn lowest(&self, levels: &[[u64; 4]], max: u32) -> Result<(u32, u64), Error> {
+		levels
 			.iter()
 			.position(|limits| limits.iter().zip(self.0).all(|(limit, need)| need <= *limit))
-			.unwrap_or(levels.len() - 1);
-		level as u32
+			.filter(|&level| level as u32 <= max)
+			.map(|level| (level as u32, levels[level][3]))
+			.ok_or_else(|| super::unsupported("the stream needs a higher codec level than this device encodes"))
 	}
 }
 
@@ -494,54 +507,52 @@ mod tests {
 		vk::Extent2D { width, height }
 	}
 
+	const H264_MAX: StdVideoH264LevelIdc = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2;
+	const H265_MAX: StdVideoH265LevelIdc = StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_2;
+
+	fn h264(width: u32, height: u32, fps: u32, mbps: Option<u64>) -> Option<(StdVideoH264LevelIdc, u64)> {
+		Level::h264(coded(width, height), &config(width, height, fps, mbps), H264_MAX).ok()
+	}
+
+	fn h265(width: u32, height: u32, fps: u32, mbps: Option<u64>) -> Option<(StdVideoH265LevelIdc, u64)> {
+		Level::h265(coded(width, height), &config(width, height, fps, mbps), H265_MAX).ok()
+	}
+
 	/// The answers worked by hand from H.264 Table A-1 and H.265 Table A.8.
 	#[test]
 	fn the_lowest_level_covers_size_rate_and_bitrate() {
-		let h264 = |width, height, fps, mbps| Level::h264(coded(width, height), &config(width, height, fps, mbps));
-		assert_eq!(
-			h264(1920, 1088, 30, None),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0
-		);
-		assert_eq!(
-			h264(640, 368, 30, None),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0
-		);
-		assert_eq!(
-			h264(1920, 1088, 60, None),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2
-		);
-		// Bitrate alone raises it: 1080p30 at 30 Mbps exceeds 4.0's 20 Mbps.
-		assert_eq!(
-			h264(1920, 1088, 30, Some(30)),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1
-		);
-		// So does one long side: 2048x64 fits 4.0's frame size but not 3.2's width.
-		assert_eq!(
-			h264(4096, 64, 30, None),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0
-		);
-		// Nothing covers it, so the highest.
-		assert_eq!(
-			h264(8192, 8192, 120, None),
-			StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2
-		);
+		use StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0 as H264_3_0;
+		use StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0 as H264_4_0;
+		use StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1 as H264_4_1;
+		use StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2 as H264_4_2;
+		use StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1 as H265_2_1;
+		use StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0 as H265_4_0;
+		use StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1 as H265_4_1;
+		use StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0 as H265_5_0;
 
-		let h265 = |width, height, fps, mbps| Level::h265(coded(width, height), &config(width, height, fps, mbps));
-		assert_eq!(
-			h265(1920, 1088, 30, None),
-			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0
-		);
-		assert_eq!(
-			h265(640, 368, 30, None),
-			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1
-		);
-		assert_eq!(
-			h265(3840, 2160, 30, None),
-			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0
-		);
-		assert_eq!(
-			h265(1920, 1088, 30, Some(15)),
-			StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1
-		);
+		assert_eq!(h264(1920, 1088, 30, None), Some((H264_4_0, 20_000_000)));
+		assert_eq!(h264(640, 368, 30, None), Some((H264_3_0, 10_000_000)));
+		assert_eq!(h264(1920, 1088, 60, None), Some((H264_4_2, 50_000_000)));
+		// Bitrate alone raises it: 1080p30 at 30 Mbps exceeds 4.0's 20 Mbps.
+		assert_eq!(h264(1920, 1088, 30, Some(30)), Some((H264_4_1, 50_000_000)));
+		// So does one long side: 4096x64 is a small frame, but 256 macroblocks
+		// wide is past 3.2's 202.
+		assert_eq!(h264(4096, 64, 30, None), Some((H264_4_0, 20_000_000)));
+		// Nothing covers it.
+		assert_eq!(h264(8192, 8192, 120, None), None);
+
+		assert_eq!(h265(1920, 1088, 30, None), Some((H265_4_0, 12_000_000)));
+		assert_eq!(h265(640, 368, 30, None), Some((H265_2_1, 3_000_000)));
+		assert_eq!(h265(3840, 2160, 30, None), Some((H265_5_0, 25_000_000)));
+		assert_eq!(h265(1920, 1088, 30, Some(15)), Some((H265_4_1, 20_000_000)));
+	}
+
+	/// A device topping out below what the stream needs refuses it at open, so
+	/// a probe passes over it rather than emit a stream past its level.
+	#[test]
+	fn a_level_past_the_device_maximum_is_refused() {
+		let config = config(1920, 1088, 60, None);
+		let max = StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1;
+		assert!(Level::h264(coded(1920, 1088), &config, max).is_err());
 	}
 }
