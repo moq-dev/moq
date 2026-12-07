@@ -299,7 +299,7 @@ impl AudioToolbox {
 					// The converter may still point into the packet; a restart lets it go
 					// before the buffer is reused. Output already readied stays.
 					self.restart()?;
-					return Ok(Err(Rejected(format!("audiotoolbox: {}", fourcc(status)))));
+					return Ok(Err(Rejected::decode(format!("audiotoolbox: {}", fourcc(status)))));
 				}
 			}
 		}
@@ -336,13 +336,13 @@ impl Backend for AudioToolbox {
 			None => packet,
 		};
 		if payload.is_empty() {
-			return Ok(Err(Rejected("audiotoolbox cannot decode an empty packet".into())));
+			return Ok(Err(Rejected::decode("audiotoolbox cannot decode an empty packet")));
 		}
 		if self.eac3 {
 			match eac3_blocks(payload) {
 				Ok(6) => {}
 				Ok(blocks) => {
-					return Ok(Err(Rejected(format!(
+					return Ok(Err(Rejected::decode(format!(
 						"audiotoolbox decodes E-AC-3 with 6 audio blocks per syncframe (got {blocks})"
 					))));
 				}
@@ -359,7 +359,7 @@ impl Backend for AudioToolbox {
 		// readies some output for each packet it decodes, the first included.
 		match self.pull()? {
 			Ok(true) => Ok(Ok(())),
-			Ok(false) => Ok(Err(Rejected(format!(
+			Ok(false) => Ok(Err(Rejected::decode(format!(
 				"audiotoolbox decoded nothing from a {}-byte packet",
 				payload.len()
 			)))),
@@ -429,7 +429,7 @@ fn eac3_blocks(packet: &[u8]) -> Result<u8, Rejected> {
 			3 => 6,
 			_ => [1, 2, 3, 6][usize::from((info >> 4) & 0b11)],
 		}),
-		_ => Err(Rejected("E-AC-3 packet does not start with a syncframe".into())),
+		_ => Err(Rejected::decode("E-AC-3 packet does not start with a syncframe")),
 	}
 }
 

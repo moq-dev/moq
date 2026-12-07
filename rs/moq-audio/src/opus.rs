@@ -88,7 +88,7 @@ pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
 /// mean we handed libopus something wrong, which no later packet fixes.
 pub(crate) fn decode_error(err: kodecs_opus::Error) -> Result<Rejected, Error> {
 	if err == kodecs_opus::Error::InvalidPacket {
-		return Ok(Rejected(format!("libopus rejected the packet: {err}")));
+		return Ok(Rejected::decode(format!("libopus rejected the packet: {err}")));
 	}
 	Err(error(err, "decode"))
 }

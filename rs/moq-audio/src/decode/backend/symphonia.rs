@@ -88,7 +88,7 @@ impl Backend for Symphonia {
 
 		let decoded = match self.inner.decode_ref(&packet) {
 			Ok(decoded) => decoded,
-			Err(err) => return Ok(Err(Rejected(format!("aac: {err}")))),
+			Err(err) => return Ok(Err(Rejected::decode(format!("aac: {err}")))),
 		};
 
 		let mut samples = Vec::new();

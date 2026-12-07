@@ -27,10 +27,18 @@ mod pcm;
 mod symphonia;
 
 /// A packet the codec could not decode (truncated, corrupt, or using a feature it lacks),
-/// though it stays usable for the next one. Kept apart from [`Error`], which ends the
-/// decoder, so callers drop the packet without telling the two apart by variant.
+/// though it stays usable for the next one. Kept apart from an [`Error`] that ends the
+/// decoder, so callers drop the packet without telling the two apart by variant, while
+/// [`Decoder::decode`](super::Decoder::decode) still returns the [`Error`] it carries.
 #[derive(Debug)]
-pub(crate) struct Rejected(pub(crate) String);
+pub(crate) struct Rejected(pub(crate) Error);
+
+impl Rejected {
+	/// A packet rejected as [`Error::Decode`].
+	pub(crate) fn decode(reason: impl Into<String>) -> Self {
+		Self(Error::Decode(reason.into()))
+	}
+}
 
 /// Whether a submitted packet decoded or was [`Rejected`] alone.
 pub(crate) type Submitted = Result<(), Rejected>;

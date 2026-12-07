@@ -109,7 +109,8 @@ impl Description {
 			return Ok(packet);
 		}
 
-		let header = moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Rejected(format!("aac: {err}")))?;
+		let header =
+			moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Rejected::decode(format!("aac: {err}")))?;
 		let (rate, channels) = match self.config.profile {
 			PROFILE_SBR => (self.config.sample_rate / 2, self.config.channel_count),
 			PROFILE_PS => (self.config.sample_rate / 2, 1),
@@ -125,11 +126,13 @@ impl Description {
 			|| header_channels != channels
 			|| header.blocks != 1
 		{
-			return Err(Rejected(
-				"ADTS header disagrees with the AAC catalog or carries multiple blocks".into(),
+			return Err(Rejected::decode(
+				"ADTS header disagrees with the AAC catalog or carries multiple blocks",
 			));
 		}
-		header.payload(packet).map_err(|err| Rejected(format!("aac: {err}")))
+		header
+			.payload(packet)
+			.map_err(|err| Rejected::decode(format!("aac: {err}")))
 	}
 }
 

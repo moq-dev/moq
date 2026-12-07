@@ -114,8 +114,9 @@ impl Decoder {
 	/// libopus, PCM, symphonia, and AudioToolbox ready exactly one output per packet at once.
 	/// Call [`flush`](Self::flush) after the last packet for whatever is still held.
 	///
-	/// A packet the codec rejects returns [`Error::Decode`] and leaves the decoder usable
-	/// for the next one; any other error ends it.
+	/// A packet the codec rejects returns [`Error::Decode`] (or [`Error::Misaligned`] for a PCM
+	/// packet that is not a whole number of frames) and leaves the decoder usable for the next
+	/// one; any other error ends it.
 	///
 	/// An empty Opus packet marks one lost packet and conceals as much audio as the
 	/// last packet that decoded held, so a lost 20 ms packet yields 20 ms. It is
@@ -123,8 +124,7 @@ impl Decoder {
 	/// [`reset`](Self::reset), since there is no length to conceal. Loss during DTX
 	/// remains classified as DTX, while loss during active audio remains active.
 	pub fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
-		self.submit(packet)?
-			.map_err(|backend::Rejected(reason)| Error::Decode(reason))
+		self.submit(packet)?.map_err(|backend::Rejected(err)| err)
 	}
 
 	/// [`decode`](Self::decode), with a rejected packet kept apart from an error that ends
@@ -689,8 +689,14 @@ pub(crate) mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2);
 		let mut decoder = Decoder::new(&catalog, &Config::default()).unwrap();
 
-		assert!(matches!(decoder.decode(&[]), Err(Error::Decode(_))));
-		assert!(matches!(decoder.decode(&[0; 4]), Err(Error::Decode(_))));
+		assert!(matches!(
+			decoder.decode(&[]),
+			Err(Error::Misaligned { got: 0, expected: 8 })
+		));
+		assert!(matches!(
+			decoder.decode(&[0; 4]),
+			Err(Error::Misaligned { got: 4, expected: 8 })
+		));
 		decoder.decode(&[0; 8]).unwrap();
 	}
 

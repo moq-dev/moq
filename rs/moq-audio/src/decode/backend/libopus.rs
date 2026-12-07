@@ -132,8 +132,8 @@ impl Backend for Libopus {
 			(false, _) => self.max_frame_size,
 			(true, Some(last)) => last,
 			(true, None) => {
-				return Ok(Err(Rejected(
-					"opus packet lost before any packet decoded, so no length to conceal".into(),
+				return Ok(Err(Rejected::decode(
+					"opus packet lost before any packet decoded, so no length to conceal",
 				)));
 			}
 		};
