@@ -49,7 +49,7 @@ with the other lite-07 subscriber fixes, not under
 3. **A bounded Position range inside a known span can hang.** `miss::holes`
    (`rs/moq-net/src/model/track/miss.rs:2245`) suppresses keys inside a cached
    whole group's span, but a lite-07 Position range never includes that group
-   (`rs/moq-net/src/lite/publisher.rs:5462`), so its `GROUP_END` is never sent,
+   (`rs/moq-net/src/lite/publisher.rs:4201`), so its `GROUP_END` is never sent,
    `told_covered` (`publisher.rs:7257`, coverage check at `:7304`) never holds,
    and `SUBSCRIBE_START` and the one-shot FIN wait until eviction or track end.
    Fix: queue SKIP for the requested keys inside a proven span whose group
