@@ -323,7 +323,8 @@ impl RouteMesh {
 	pub fn own(&mut self, claims: usize) -> RouteTally {
 		for c in 1..=claims {
 			let broadcast = (Path::new(&format!("own/{c}")).unwrap(), self.identity.clone());
-			self.node.own(Default::default(), broadcast, Change::Live(route_claim(0, 0)));
+			self.node
+				.own(Default::default(), broadcast, Change::Live(route_claim(0, 0)));
 		}
 		self.collect()
 	}
