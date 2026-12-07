@@ -20,6 +20,9 @@ changing relay behavior.
   [moq-dev/moq#10563](https://github.com/moq-dev/moq/pull/10563): follow its
   approach (decided there: box, don't raise the stack) and its regression test,
   `rs/moq-cli/tests/integration/stack.rs`.
+  The native Windows test failures in `moq-mux` and `moq-cli` were fixed separately
+  (finished in [moq-dev/moq#10663](https://github.com/moq-dev/moq/pull/10663));
+  none of them covered `moq-relay`.
 - The relay's own 1 MiB test, `rs/moq-relay/tests/integration/stack.rs`,
   stops at readiness, so it misses the overflow. Extend it to connect a
   publisher (and a subscriber) before shutdown, with the listeners `just dev`
@@ -38,5 +41,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Windows test fixes](/quest/m3/windows-test-fixes.md) - other native Windows failures
 - [Agent discovery audit](/quest/m3/agent-discovery-audit.md) - found this
