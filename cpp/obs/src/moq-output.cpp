@@ -48,7 +48,8 @@ MoQError::Code FailureCode(const moq::Error &error)
 		return MoQError::Code::Unauthorized;
 	if (std::holds_alternative<moq::Error::kForbidden>(variant))
 		return MoQError::Code::Forbidden;
-	if (std::holds_alternative<moq::Error::kConnect>(variant))
+	if (std::holds_alternative<moq::Error::kConnect>(variant) ||
+	    std::holds_alternative<moq::Error::kRefused>(variant))
 		return MoQError::Code::Connect;
 	if (const auto *protocol = std::get_if<moq::Error::kProtocol>(&variant)) {
 		if (protocol->details.kind == moq::ProtocolKind::kTooManyRequests)
