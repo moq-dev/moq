@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use kodecs_srt::access::{
-	AccessControlList, ConnectionMode, RejectReason, ServerRejectReason, StandardAccessControlEntry,
+	AccessControlList, ConnectionMode, CoreRejectReason, RejectReason, ServerRejectReason, StandardAccessControlEntry,
 };
+use kodecs_srt::caller::ConnectionReject;
 use kodecs_srt::options::{MediaDirection, SocketOptions};
 use kodecs_srt::statistics::SocketStatistics;
 use moq_mux::container::Frame;
@@ -34,7 +35,7 @@ use moq_net::transport::Wire;
 use tokio::sync::watch;
 
 use crate::srt::{Connection, Incoming, Listener};
-use crate::{Passphrase, Program, Result};
+use crate::{Error, Passphrase, Program, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,10 +283,19 @@ struct Pending {
 impl Pending {
 	/// Complete the handshake, encrypting with `passphrase` when there is one, for a connection
 	/// that carries media `direction` from here. kodecs-srt refuses a caller whose encryption does
-	/// not match with libsrt's reason, and this fails.
+	/// not match with libsrt's reason, and this fails with [`Error::Encrypted`] for keys sent
+	/// without a passphrase, or [`ConnectionRefused`](std::io::ErrorKind::ConnectionRefused)
+	/// around the reason otherwise.
 	async fn accept(self, passphrase: Option<&Passphrase>, direction: MediaDirection) -> Result<Connection> {
 		let keys = passphrase.map(|passphrase| passphrase.key_settings(direction));
-		Ok(self.request.accept(keys).await?)
+		match self.request.accept(keys).await? {
+			Ok(connection) => Ok(connection),
+			Err(RejectReason::Core(CoreRejectReason::Unsecure)) if passphrase.is_none() => Err(Error::Encrypted),
+			Err(reason) => {
+				let refused = ConnectionReject::Rejecting(reason);
+				Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, refused).into())
+			}
+		}
 	}
 }
 
@@ -708,8 +718,6 @@ mod tests {
 
 	use super::*;
 	use bytes::Bytes;
-	use kodecs_srt::access::CoreRejectReason;
-	use kodecs_srt::caller::ConnectionReject;
 	use kodecs_srt::options::KeySize;
 	use std::time::Duration;
 
@@ -720,9 +728,15 @@ mod tests {
 			.unwrap()
 	}
 
+	/// kodecs-srt's default sender buffer holds libsrt's 8192 packets, which a large keyframe
+	/// needs (see the burst test below).
+	#[test]
+	fn the_sender_buffer_holds_libsrts_window() {
+		assert!(options(DEFAULT_LATENCY).sender.buffer_size.0 >= 8192 * SRT_PAYLOAD as u64);
+	}
+
 	/// Regression: a 32-packet sender buffer, srt-tokio's and kodecs-srt 0.1's default, evicts unsent packets
-	/// once a burst overflows it, wedging the connection within the first few messages
-	/// (see [`options`]).
+	/// once a burst overflows it, wedging the connection within the first few messages.
 	#[tokio::test]
 	async fn accepted_socket_sends_a_burst_larger_than_the_default_buffer() {
 		kio::clock::host_time(); // real SRT sockets
@@ -743,7 +757,7 @@ mod tests {
 		let Request::Play(play) = request else {
 			panic!("m=request must create a play request");
 		};
-		let mut sender = play.0.request.accept(None).await.unwrap();
+		let mut sender = play.0.request.accept(None).await.unwrap().unwrap();
 		let mut receiver = caller.await.unwrap();
 
 		// Several times the 32-packet default, which stalls before the tenth message. Keep it
@@ -816,7 +830,7 @@ mod tests {
 		let Some(Request::Play(play)) = server.accept().await else {
 			panic!("m=request must create a play request");
 		};
-		let mut sender = play.0.request.accept(None).await.unwrap();
+		let mut sender = play.0.request.accept(None).await.unwrap().unwrap();
 		let mut receiver = caller.await.unwrap();
 
 		let (sent, received) = (Wire::new(), Wire::new());
@@ -1437,6 +1451,20 @@ mod tests {
 		}
 	}
 
+	/// The reason the listener gave for refusing a caller it was told to accept.
+	fn refused(accepted: Result<Connection>) -> RejectReason {
+		let err = match accepted {
+			Ok(_) => panic!("a refused SRT caller was accepted"),
+			Err(Error::Io(err)) => err,
+			Err(err) => panic!("not an I/O error: {err}"),
+		};
+		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+		match err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()) {
+			Some(ConnectionReject::Rejecting(reason)) => *reason,
+			other => panic!("not a refusal: {other:?}"),
+		}
+	}
+
 	/// A caller with the passphrase connects, and what it receives was decrypted with it,
 	/// whether it advertises its key size or leaves it to the listener as libsrt does by default.
 	#[tokio::test]
@@ -1461,7 +1489,7 @@ mod tests {
 	async fn a_caller_without_the_passphrase_is_refused() {
 		let mut server = loopback().await;
 		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), options(LATENCY)).await;
-		assert!(accepted.is_err());
+		assert_eq!(refused(accepted), RejectReason::Core(CoreRejectReason::Unsecure));
 		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 	}
 
@@ -1470,7 +1498,7 @@ mod tests {
 		let mut server = loopback().await;
 		let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
 		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), caller).await;
-		assert!(accepted.is_err());
+		assert_eq!(refused(accepted), RejectReason::Core(CoreRejectReason::BadSecret));
 		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
 	}
 
@@ -1483,7 +1511,7 @@ mod tests {
 		let mut server = loopback().await;
 		for key_size in [KeySize::Unspecified, KeySize::AES128] {
 			let (accepted, caller) = handshake(&mut server, None, encrypted(PASSPHRASE, key_size)).await;
-			assert!(accepted.is_err(), "key size {key_size:?}");
+			assert!(matches!(accepted, Err(Error::Encrypted)), "key size {key_size:?}");
 			assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 		}
 

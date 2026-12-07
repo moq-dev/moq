@@ -28,9 +28,6 @@ pub enum Error {
 	InvalidPassphrase(usize),
 
 	/// The caller encrypts, but was accepted without a passphrase, so it was refused.
-	#[deprecated(
-		note = "never returned: the listener refuses a mismatched caller during the handshake, and accept fails with `Error::Io`"
-	)]
 	#[error("the SRT caller encrypts, but no passphrase was given")]
 	Encrypted,
 }

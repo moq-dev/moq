@@ -173,6 +173,20 @@ async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> Receiv
 	Ok((packet, from))
 }
 
+/// The reason a handshake refusal carries: SRT puts it in the handshake type field, a big-endian
+/// `i32` 36 bytes in (16 of header, then version, encryption and extension, sequence number,
+/// MSS, and flow window), which kodecs-srt doesn't expose on its packets.
+fn refusal(packet: &Packet) -> Option<RejectReason> {
+	let mut bytes = Vec::new();
+	packet.serialize(&mut bytes);
+	// A handshake is control type 0.
+	if bytes.get(..2)? != [0x80, 0] {
+		return None;
+	}
+	let shake = i32::from_be_bytes(bytes.get(36..40)?.try_into().ok()?);
+	RejectReason::try_from(shake).ok()
+}
+
 /// Serialize one packet into `buffer` and send it, logging a failure: the protocol recovers
 /// from a lost datagram.
 async fn send(socket: &UdpSocket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
@@ -268,12 +282,15 @@ pub(crate) struct Incoming {
 	responses: Option<mpsc::UnboundedSender<Response>>,
 }
 
+/// Where an accepted handshake delivers its connection, or why the listener refused it.
+type Opened = oneshot::Sender<Result<Connection, RejectReason>>;
+
 /// An answer to an [`Incoming`], and where to deliver its connection if it opens.
 struct Response {
 	session: SessionId,
 	generation: u64,
 	answer: AccessControlResponse,
-	accepted: Option<oneshot::Sender<Connection>>,
+	accepted: Option<Opened>,
 }
 
 impl Incoming {
@@ -288,9 +305,9 @@ impl Incoming {
 	}
 
 	/// Accept the handshake, encrypting with `keys` when given, resolving once the connection is
-	/// open. Fails when the listener refuses the caller instead, such as for encryption that does
-	/// not match `keys`.
-	pub async fn accept(mut self, keys: Option<KeySettings>) -> io::Result<Connection> {
+	/// open, or with the reason the listener refused the caller instead, such as encryption that
+	/// does not match `keys`.
+	pub async fn accept(mut self, keys: Option<KeySettings>) -> io::Result<Result<Connection, RejectReason>> {
 		let (accepted, connection) = oneshot::channel();
 		self.answer(AccessControlResponse::Accepted(keys), Some(accepted))?;
 		connection
@@ -303,11 +320,7 @@ impl Incoming {
 		self.answer(AccessControlResponse::Rejected(reason), None)
 	}
 
-	fn answer(
-		&mut self,
-		answer: AccessControlResponse,
-		accepted: Option<oneshot::Sender<Connection>>,
-	) -> io::Result<()> {
+	fn answer(&mut self, answer: AccessControlResponse, accepted: Option<Opened>) -> io::Result<()> {
 		let response = Response {
 			session: self.session,
 			generation: self.generation,
@@ -404,7 +417,7 @@ impl ListenerTask {
 		let mut accepted = None;
 		loop {
 			let action = self.listener.handle_input(self.clock.now(), input);
-			let opening: Option<(SessionId, oneshot::Sender<Connection>)> = accepted.take();
+			let opening: Option<(SessionId, Opened)> = accepted.take();
 			let next = NextInputContext::for_action(&action);
 			let result = match action {
 				Action::SendPacket(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
@@ -432,6 +445,12 @@ impl ListenerTask {
 				}
 				Action::RejectConnection(session, packet) => {
 					self.asked.remove(&session);
+					let reason = packet.as_ref().and_then(|(packet, _)| refusal(packet));
+					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session)
+						&& let Some(reason) = reason
+					{
+						let _ = accepted.send(Err(reason));
+					}
 					match packet {
 						Some(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
 						None => Ok(()),
@@ -448,7 +467,7 @@ impl ListenerTask {
 						Connection::spawn(connection, self.clock, self.socket.clone(), Packets::Listener(queue));
 					// If the acceptor gave up, dropping the connection closes it.
 					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
-						let _ = accepted.send(connection);
+						let _ = accepted.send(Ok(connection));
 					}
 					self.asked.remove(&session);
 					self.open.insert(session, packets);
@@ -598,6 +617,7 @@ mod tests {
 			.expect("a handshake")
 			.accept(None)
 			.await
+			.unwrap()
 			.unwrap();
 		let mut flood = caller.await.unwrap().unwrap();
 
@@ -650,6 +670,7 @@ mod tests {
 			.expect("a handshake")
 			.accept(None)
 			.await
+			.unwrap()
 			.unwrap();
 		let mut sender = caller.await.unwrap().unwrap();
 
@@ -706,6 +727,7 @@ mod tests {
 			.expect("a handshake")
 			.accept(None)
 			.await
+			.unwrap()
 			.unwrap();
 		let mut receiver = caller.await.unwrap().unwrap();
 
