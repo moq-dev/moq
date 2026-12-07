@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
 - `encode::Publication::set_muted` mutes a capture publication without ending
   its track. The track declares an end, as a voice encode's pause does, so
   players stay subscribed and fill the pause with comfort noise. Nothing

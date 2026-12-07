@@ -16,7 +16,7 @@ capture or playback is enabled.
 | Module | Does |
 | --- | --- |
 | `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows |
-| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM |
+| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
@@ -57,9 +57,9 @@ push-to-talk mute does, and players fill the pause with comfort noise.
 subscribed, nothing captured while muted is encoded or retained, the level keeps measuring the
 input, and the unmuted audio resumes at its capture instant. A source that gives no capture
 time, such as macOS system audio, is placed by when the audio arrived, so the first buffer
-after an unmute can carry up to its delivery delay of audio from just before it. There is no
-AAC encoder, so an
-AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
+after an unmute can carry up to its delivery delay of audio from just before it. AAC encodes only
+through a platform encoder, so a host without one (anywhere but Windows for now, and Windows N
+without the Media Feature Pack) refuses an AAC encode request.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
 feature the codec lacks) and reads on, so one bad packet costs only its own media:

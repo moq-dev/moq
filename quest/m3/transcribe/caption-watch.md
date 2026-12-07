@@ -50,15 +50,11 @@ Implementation guidance:
 
 Public API: none (`captions` attribute and `controls.text.target` stay
 unchanged). Wire: none (uses `format: "cea608"` defined by
-[caption import](/quest/m3/transcribe/caption-import.md)).
+[the hang draft](/drafts/draft-lcurley-moq-hang.md)).
 
 ## Closes
 
 - [#9442](https://github.com/moq-dev/moq/issues/9442) - a player wants to draw a feed's in-band A/53 captions
-
-## Required
-
-- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - defines `format: "cea608"` and produces the extracted caption tracks
 
 ## Related
 

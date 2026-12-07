@@ -525,17 +525,22 @@ function installFailableAudioEncoder() {
 
 	class FailableAudioEncoder {
 		state: CodecState = "unconfigured";
+		#output: AudioEncoderInit["output"];
 		#error: AudioEncoderInit["error"];
 		constructor(init: AudioEncoderInit) {
+			this.#output = init.output;
 			this.#error = init.error;
 			instances.push(this);
 		}
 		configure(): void {
 			this.state = "configured";
 		}
-		encode(): void {}
+		// The input passes through unencoded with no priming, so the priming probe measures none.
+		encode(data: FakeAudioData): void {
+			this.#output({ timestamp: data.timestamp, samples: data.samples } as unknown as EncodedAudioChunk);
+		}
 		async flush(): Promise<void> {
-			// The throwaway description probe is not a live capture encoder.
+			// The throwaway priming probe is not a live capture encoder.
 			instances.splice(instances.indexOf(this), 1);
 		}
 		close(): void {
@@ -548,13 +553,55 @@ function installFailableAudioEncoder() {
 	}
 
 	class FakeAudioData {
+		readonly timestamp: number;
+		readonly sampleRate: number;
+		readonly numberOfFrames: number;
+		// The first channel.
+		readonly samples: Float32Array;
+		constructor(init: AudioDataInit) {
+			this.timestamp = init.timestamp;
+			this.sampleRate = init.sampleRate;
+			this.numberOfFrames = init.numberOfFrames;
+			this.samples = (init.data as Float32Array).slice(0, init.numberOfFrames);
+		}
+		copyTo(dest: Float32Array): void {
+			dest.set(this.samples);
+		}
 		close(): void {}
 	}
 
-	// The decoder only has to exist, or the encoder loads the Opus polyfill instead.
+	class FakeAudioDecoder {
+		state: CodecState = "unconfigured";
+		#output: AudioDecoderInit["output"];
+		#rate = 0;
+		constructor(init: AudioDecoderInit) {
+			this.#output = init.output;
+		}
+		configure(config: AudioDecoderConfig): void {
+			this.state = "configured";
+			this.#rate = config.sampleRate;
+		}
+		decode(chunk: { timestamp: number; samples: Float32Array }): void {
+			const data = new FakeAudioData({
+				format: "f32-planar",
+				sampleRate: this.#rate,
+				numberOfChannels: 1,
+				numberOfFrames: chunk.samples.length,
+				timestamp: chunk.timestamp,
+				data: Float32Array.from(chunk.samples),
+			});
+			this.#output(data as unknown as AudioData);
+		}
+		async flush(): Promise<void> {}
+		close(): void {
+			this.state = "closed";
+		}
+	}
+
+	// The decoder has to exist, or the encoder loads the Opus polyfill instead.
 	const globals: Record<string, unknown> = {
 		AudioEncoder: FailableAudioEncoder,
-		AudioDecoder: class {},
+		AudioDecoder: FakeAudioDecoder,
 		AudioData: FakeAudioData,
 	};
 	const originals = new Map<string, PropertyDescriptor | undefined>();
