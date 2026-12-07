@@ -157,6 +157,11 @@ rust() {
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
         features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
+        # Temporary: moq-mux 0.22.0's `fuzz` reads files its tarball lacks, so that baseline can't
+        # build with it (moq-dev/moq#10897). Delete once moq-mux 0.22.1 is published.
+        if [[ $name == moq-mux && $version == 0.22.0 ]]; then
+            features=$(jq -c 'map(select(. != "fuzz"))' <<<"$features")
+        fi
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
         if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
