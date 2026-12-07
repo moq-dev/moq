@@ -577,9 +577,10 @@ async fn the_pcr_wrap_continues_the_timeline() {
 	assert!(imported.section().random_access, "a wrap is not a discontinuity");
 }
 
-/// A flagged jump forward starts a group at the break, and the count carries on by the
-/// jump, so the timeline never steps back. The break is marked whether or not the splice is also a
-/// random access point, and only a group started by the break alone gives up random access.
+/// A flagged jump forward starts a group at the break and is spliced, not carried: twenty seconds
+/// of PCR inside one broadcast would put every group before it that far behind the live edge. The
+/// break is marked whether or not the splice is also a random access point, and only a group
+/// started by the break alone gives up random access.
 #[tokio::test(start_paused = true)]
 async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 	for random_access in [false, true] {
@@ -607,7 +608,7 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 		let before = groups[jump - 1].last().unwrap().micros;
 		let after = groups[jump][0].micros;
 		assert!((11_959_000..11_960_000).contains(&before), "{before}");
-		assert!((29_999_000..30_000_000).contains(&after), "{after}");
+		assert!((before..before + 50_000).contains(&after), "the jump is spliced: {after}");
 		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
 		assert_eq!(imported.section().random_access, random_access);
@@ -615,8 +616,8 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 }
 
 /// A capture that took the catalog's clock first keeps it: the import shifts every object by one
-/// offset that lands the first at now, so the timeline still never steps back and a flagged jump
-/// still adds its step.
+/// offset that lands the first at now, so the timeline still never steps back, across a flagged
+/// jump too.
 #[tokio::test(start_paused = true)]
 async fn an_import_shifts_onto_a_clock_already_in_use() {
 	let mut mux = Mux::default();
@@ -662,12 +663,14 @@ async fn an_import_shifts_onto_a_clock_already_in_use() {
 	}
 }
 
-/// The clock steps that are not elapsed time: back with or without the flag, and forward more
-/// than ten seconds without it.
-const SPLICES: [(&str, u64, bool); 3] = [
+/// The clock steps that are not elapsed time: any the flag declares, and back or forward more than
+/// ten seconds without it.
+const SPLICES: [(&str, u64, bool); 5] = [
 	("unflagged back", 2_000 * MS, false),
 	("flagged back", 2_000 * MS, true),
 	("unflagged leap", 60_000 * MS, false),
+	("flagged leap", 60_000 * MS, true),
+	("flagged step", 13_000 * MS, true),
 ];
 
 /// A step that is not elapsed time, as a switch between two unlocked encoders makes, is spliced:

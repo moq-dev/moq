@@ -870,16 +870,17 @@ fn stepped(step: i64, flagged: bool) -> Vec<u8> {
 	[KYRION, &second].concat()
 }
 
-/// Every clock break crosses the release without holding the output: a flagged jump forward,
-/// which the timestamps carry, and the steps the importer splices, which they don't. The capture
-/// repeated unchanged is an encoder restarting, its clock stepping back by the capture's length.
+/// Every clock break crosses the release without holding the output, and the timestamps carry on
+/// past it, since the importer splices them all. The capture repeated unchanged is an encoder
+/// restarting, its clock stepping back by the capture's length. Each break starts a new clock,
+/// which [`Release::discontinuity`] counts.
 #[tokio::test(start_paused = true)]
 async fn a_clock_break_crosses_without_holding_the_output() {
-	for (name, step, flagged, carried) in [
-		("flagged jump", 20 * 90_000, true, true),
-		("unflagged back", 0, false, false),
-		("flagged back", -90_000, true, false),
-		("unflagged leap", 20 * 90_000, false, false),
+	for (name, step, flagged) in [
+		("flagged jump", 20 * 90_000, true),
+		("unflagged back", 0, false),
+		("flagged back", -90_000, true),
+		("unflagged leap", 20 * 90_000, false),
 	] {
 		let input = stepped(step, flagged);
 		let objects = import(&input).await.objects;
@@ -893,8 +894,16 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 		let republished = republish(objects.clone(), move |i, _| arrivals[i]);
 		let source = crate::source::announced(&republished.consumer).await;
 		let delay = Duration::from_millis(500);
-		let release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
-		let (released, release) = drain(release).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
+		let mut released = Vec::new();
+		let mut clocks = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
+			released.push((Instant::now(), frame));
+			clocks.push(release.discontinuity());
+		}
+		clocks.dedup();
+		assert_eq!(clocks.len(), 2, "{name}: one clock on each side of the break: {clocks:?}");
+		assert!(clocks[0] < clocks[1], "{name}: {clocks:?}");
 
 		assert!(
 			payloads(&released) == bytes(objects.iter().map(|object| &object.payload)),
@@ -916,13 +925,10 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 			})
 			.max_by_key(|(_, step)| *step)
 			.unwrap();
-		match carried {
-			true => assert!(step > 10_000_000, "{name}: the timestamps carry the jump"),
-			false => assert!(
-				(0..100_000).contains(&step),
-				"{name}: the timestamps carry on past the splice: {step}"
-			),
-		}
+		assert!(
+			(0..100_000).contains(&step),
+			"{name}: the timestamps carry on past the splice: {step}"
+		);
 		let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
 		let pause = pauses.max().unwrap();
 		assert!(pause <= delay, "{name}: the output paused {pause:?} at {jump}");
@@ -1171,7 +1177,9 @@ async fn rest(release: &mut Release, len: usize) -> Vec<u8> {
 	out
 }
 
-/// Objects received while a sink stalls stay in the source and retain their arrival bound.
+/// Objects received while a sink stalls stay in the source and retain their arrival bound: under
+/// no delay they go out once it reads again, and under a delay, every one due meanwhile is shed
+/// rather than written late.
 #[tokio::test(start_paused = true)]
 async fn a_backlog_stays_in_the_source_until_due() {
 	let mut objects = import(KYRION).await.objects;
@@ -1203,6 +1211,13 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		// The publisher keeps its capture pace while the sink stops polling. Sleeping
 		// on the paused clock lets each publication wake at its own scheduled instant.
 		kio::clock::sleep(RECORDING).await;
+		if !delay.is_zero() {
+			let next = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap();
+			assert!(next.is_none(), "{delay:?}: everything came due during the stall");
+			assert!(release.dropped() > 0, "{delay:?}: the backlog is shed");
+			assert_eq!(release.buffered(), 0);
+			continue;
+		}
 		for (index, object) in objects.iter().enumerate().skip(first + 1) {
 			let output = rest(&mut release, object.payload.len()).await;
 			assert!(output == object.payload, "{delay:?}: object {index}");

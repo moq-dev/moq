@@ -503,11 +503,16 @@ impl<T: Followed> Follower<T> {
 						// so only the broadcast being exported is its own.
 						None if broadcast.is_clone(&self.export.source().broadcast()) => Serving::Ours,
 						// Even the same broadcast handed out again is a return: the origin hands
-						// one out only for an announcement that brings it.
-						Some(identity) if broadcast.info().identity.as_ref() == Some(identity) => match self.priming {
-							true => Serving::Ours,
-							false => Serving::Return(broadcast),
-						},
+						// one out only for an announcement that brings it. While priming, only
+						// the broadcast the export resolved is the route it already reads: the
+						// identity reconnecting since is a return, which carries on once the
+						// stale route leaves.
+						Some(identity) if broadcast.info().identity.as_ref() == Some(identity) => {
+							match self.priming && broadcast.is_clone(&self.export.source().broadcast()) {
+								true => Serving::Ours,
+								false => Serving::Return(broadcast),
+							}
+						}
 						_ => Serving::Other(broadcast),
 					};
 				}

@@ -830,7 +830,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.liveness.discontinuity();
 			self.si.discontinuity();
 			if changed {
-				self.reset_mux_rate()?;
+				self.mux_rate.discontinuity();
 			}
 			self.settle_placement()?;
 		}
@@ -1706,22 +1706,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.published = false;
 		self.liveness.discontinuity();
 		self.si.discontinuity();
-		self.reset_mux_rate()?;
+		self.mux_rate.discontinuity();
 		tracing::debug!("MPEG-TS system time-base discontinuity");
 		Ok(())
 	}
 
-	/// The program clock changed, so the measured rate no longer holds. A leading flag starts this
-	/// identity's clock and cannot invalidate a window not begun.
-	fn reset_mux_rate(&mut self) -> Result<()> {
-		if !self.mux_rate.started() {
-			return Ok(());
-		}
-		if self.mux_rate.discontinuity() {
-			self.record_mux_rate()?;
-		}
-		Ok(())
-	}
 
 	/// Copy the measured multiplex rate into the `mpegts` section, publishing the
 	/// catalog. Called only when the measurement changed, so a steady source republishes
@@ -10578,7 +10567,7 @@ pub(super) mod test {
 
 	/// The catalog follows the clock: a stable multiplex rate is recorded, a source that
 	/// stops holding it clears the record, a fresh stable window records it again, and a
-	/// declared time-base break clears it at once.
+	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
 		use crate::catalog::hang::Catalog;
@@ -10623,8 +10612,12 @@ pub(super) mod test {
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");
 
+		// The multiplex keeps its pace across a break of the clock stamping it, so the rate
+		// stands until a window on the new clock judges it.
 		import.decode(&clock_break_packet(PCR_PID)).unwrap();
-		assert_eq!(rate(), None, "a time-base break clears the record at once");
+		assert_eq!(rate(), Some(3_760_000), "a time-base break keeps the record");
+		feed(&mut import, 4, &|_| 99);
+		assert_eq!(rate(), Some(3_760_000), "the same rate after the break holds it");
 	}
 
 	/// The same flag on an elementary PID declares only that the continuity counter jumped.
