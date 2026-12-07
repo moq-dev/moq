@@ -112,7 +112,8 @@ pub(super) fn write(value: u64, form: Form, out: &mut Vec<u8>) -> Result<(), Bou
 // whose `Result<u64, DecodeError>` goes through memory, which doubles the cost of a varint
 // in a tight loop. The QUIC read is an if-chain rather than a `match` on the tag: the jump
 // table measured ~35% slower on a mixed-length stream. The reads name every byte rather
-// than bind a `lo @ ..` subslice, which Kani's codegen rejects.
+// than bind a `lo @ ..` subslice, which Kani rejects (a codegen crash in 0.68.0, since
+// "Sub-array binding is not currently supported": https://github.com/model-checking/kani/issues/707).
 
 #[inline(always)]
 fn write_quic(value: u64, out: &mut Vec<u8>) -> Result<(), BoundsExceeded> {
