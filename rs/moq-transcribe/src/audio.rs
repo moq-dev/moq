@@ -150,6 +150,11 @@ impl Reader {
 		self.skipped.iter().cloned().chain(self.gap.map(|start| start..end))
 	}
 
+	/// Forget the skipped audio ending by `end`, which the caller has accounted for.
+	pub fn forget(&mut self, end: u64) {
+		self.skipped.retain(|skipped| skipped.end > end);
+	}
+
 	/// A group key in microseconds.
 	fn micros(&self, key: u64) -> Result<u64, Error> {
 		Ok(moq_net::Timestamp::new(key, self.scale)?

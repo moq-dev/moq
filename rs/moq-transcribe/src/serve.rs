@@ -188,6 +188,8 @@ async fn session(
 	let mut recognizer = Recognizer::new(ctx.store.end(), None);
 	let mut writer = Writer::new(claims, ctx);
 	let mut finished = false;
+	// Where the audio counted as heard in the store ends.
+	let mut heard = start;
 
 	let result: Result<(), Error> = async {
 		timeline.push(first.timestamp, first.len());
@@ -222,13 +224,8 @@ async fn session(
 				event = receiver.recv() => match event? {
 					Some(event) => {
 						if let Some(event) = map(&timeline, event) {
-							let heard = writer.finished;
 							writer.apply(recognizer.event(event))?;
-							// No group starts before the latest one finished ends: what lies before it
-							// is heard, so a time start into a pause before it is answered.
-							if writer.finished > heard {
-								hear(&ctx.store, start..writer.finished, &reader);
-							}
+							progress(&ctx.store, &mut heard, writer.finished, &mut reader);
 						}
 					}
 					None => return Ok(()),
@@ -251,6 +248,7 @@ async fn session(
 						}
 						Some(_) => {
 							writer.apply(recognizer.advance(timeline.split()))?;
+							progress(&ctx.store, &mut heard, writer.finished, &mut reader);
 							Command::KeepAlive
 						}
 						None => Command::KeepAlive,
@@ -266,17 +264,28 @@ async fn session(
 
 	let result = result.and_then(|()| writer.apply(recognizer.close()));
 	let heard_to = match &result {
-		Ok(()) => timeline.end(),
+		Ok(()) => timeline.end().unwrap_or(start),
 		// What was heard up to the last whole group is kept; the group cut short is not.
 		Err(_) => {
 			writer.abort();
-			Some(writer.finished)
+			writer.finished
 		}
 	};
-	if let Some(end) = heard_to {
-		hear(&ctx.store, start..end, &reader);
-	}
+	progress(&ctx.store, &mut heard, heard_to, &mut reader);
 	result.map(|()| finished)
+}
+
+/// Count a live session's audio as heard from `heard` up to `to`, moving `heard` there. No group
+/// starts before the latest one finished ends, so a time start into a pause before it is answered
+/// while the session runs. Each call records only what is new, and the reader forgets the skips
+/// it accounted for.
+fn progress(store: &Store, heard: &mut u64, to: u64, reader: &mut Reader) {
+	if to <= *heard {
+		return;
+	}
+	hear(store, *heard..to, reader);
+	reader.forget(to);
+	*heard = to;
 }
 
 /// Count `span` as heard, but for the audio `reader` skipped, which a later run may still get.
