@@ -981,7 +981,7 @@ function declare(dir: string, out: string, manifest: Manifest) {
 		if (!existsSync(join(out, types))) throw new Error(`${manifest.name} emitted no ${types}`);
 	}
 	// A private workspace dependency ships inside the package, as its release build bundles it.
-	bundleDeclarations(dir, out, manifest.devDependencies);
+	bundleDeclarations(dir, out, manifest.devDependencies, false);
 	writeFileSync(join(out, "package.json"), JSON.stringify({ ...manifest, exports }));
 }
 
