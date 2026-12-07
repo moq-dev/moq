@@ -158,14 +158,17 @@ fi
 # Ids are `path+file://<dir>#<version>` for a directory named after its crate.
 names=$(tr ' ' '\n' <<<"$packages" | sed -n 's|.*/\([^/#]*\)#.*|\1|p' | sort -u | tr '\n' ' ')
 
-# True when the selection includes a crate matching the pattern.
+# True when the selection includes a crate whose whole name matches the
+# pattern. `grep -w` would not do: `-` ends a word, so `moq-net` would match
+# `moq-net-tests`.
 wants() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$names"
+    [[ "$packages" == ALL ]] || tr ' ' '\n' <<<"$names" | grep -qxE "$1"
 }
 
-# True when the diff directly seeded a crate matching the pattern (or selected ALL).
+# True when the diff directly seeded a crate whose whole name matches the
+# pattern (or selected ALL).
 seeded() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$seed_names"
+    [[ "$packages" == ALL ]] || tr ' ' '\n' <<<"$seed_names" | grep -qxE "$1"
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,

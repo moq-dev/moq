@@ -245,6 +245,14 @@ class SelectTest(unittest.TestCase):
                 calls = self.selected(path, action=action)
                 for recipe in recipes:
                     self.assertNotIn(recipe, calls)
+        # moq-net-tests builds against moq-net without changing it, and its
+        # name only starts with moq-net's, so it runs none of moq-net's builds.
+        for action in ("lint", "check-test"):
+            with self.subTest(path="rs/moq-net-tests", action=action):
+                calls = self.selected("rs/moq-net-tests/tests/integration/main.rs", action=action)
+                self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
+                for recipe in recipes + ("rs send-depth",):
+                    self.assertNotIn(recipe, calls)
 
     def test_device_features_join_the_one_test_build(self):
         for path, features in (
