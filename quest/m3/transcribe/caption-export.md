@@ -21,7 +21,7 @@ text format, CEA-608/708 included where the container carries it (rejected:
 WebVTT for transcripts only; narrowed 2026-12-02 below so passthrough SEI is
 preserved and on-demand `moq-hls` uses passthrough declarations plus WebVTT
 sidecars). The exporters already write the text-native tracks themselves
-(`rs/moq-mux/src/container/text.rs`).
+(`rs/moq-mux/src/container/text/`).
 
 Decided 2026-12-02 (maintainer, `/quest-plan`):
 

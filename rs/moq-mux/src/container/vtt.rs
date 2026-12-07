@@ -37,18 +37,13 @@ pub(crate) fn parse(payload: &str) -> Result<Vec<Cue>, Error> {
 	let mut cues = Vec::new();
 	for block in blocks {
 		let lines: Vec<&str> = block.lines().collect();
+		// A block with a timing line first or after an identifier is a cue, whatever the identifier
+		// (`NOTE-12` included). Comments, styles, and regions can't hold `-->`, so they are skipped
+		// with the other blocks the format says to ignore.
 		let timing = match lines.iter().position(|line| line.contains("-->")) {
 			Some(index @ (0 | 1)) => index,
-			// Comments, styles, regions, and blocks the format says to ignore.
 			_ => continue,
 		};
-		if timing == 1
-			&& ["NOTE", "STYLE", "REGION"]
-				.iter()
-				.any(|kind| lines[0].starts_with(kind))
-		{
-			continue;
-		}
 		let id = if timing == 1 { lines[0] } else { "" };
 		let (start, rest) = lines[timing]
 			.split_once("-->")
@@ -142,9 +137,9 @@ mod tests {
 
 	#[test]
 	fn frames_parse_into_cues() {
-		let payload = "WEBVTT\r\nKind: captions\r\n\r\nNOTE a comment\r\n\r\nSTYLE\n::cue { color: red }\n\nintro\n00:01.000 --> 00:00:02.500 align:start   line:0\n<i>hello</i>\nthere\n\n00:00:03.000 --> 00:00:04.000\nnext\n";
+		let payload = "WEBVTT\r\nKind: captions\r\n\r\nNOTE a comment\r\n\r\nSTYLE\n::cue { color: red }\n\nintro\n00:01.000 --> 00:00:02.500 align:start   line:0\n<i>hello</i>\nthere\n\n00:00:03.000 --> 00:00:04.000\nnext\n\nNOTE-12\n00:00:05.000 --> 00:00:06.000\nlast\n";
 		let cues = parse(payload).unwrap();
-		assert_eq!(cues.len(), 2);
+		assert_eq!(cues.len(), 3);
 		assert_eq!(
 			cues[0],
 			Cue {
@@ -156,6 +151,8 @@ mod tests {
 			}
 		);
 		assert_eq!(cues[1], Cue::new(ms(3000), ms(4000), "next"));
+		// A cue identifier may start with a block keyword.
+		assert_eq!(cues[2].id, "NOTE-12");
 		assert!(parse("not webvtt").is_err());
 		assert!(parse("WEBVTT\n\n00:00.000 --> bad\ntext").is_err());
 	}
@@ -214,15 +211,16 @@ mod tests {
 		assert_eq!(next(&mut export).await.unwrap(), HEADER);
 
 		live.track.write(revision(1000, 0, false, 1.2, "hel", true)).unwrap();
-		live.track.write(revision(1000, 0, true, 1.5, "hello", false)).unwrap();
-		// Still open at its own start, so nothing before 1 s is known final yet.
-		live.track.write(revision(1000, 1, false, 1.1, "x", false)).unwrap();
 		assert!(next(&mut export).await.is_err());
-		live.track.write(revision(1600, 1, false, 2.0, "wor", false)).unwrap();
+		// A final segment goes out with its own frame, even with no later frame to settle it.
+		live.track.write(revision(1000, 0, true, 1.5, "hello", false)).unwrap();
 		assert_eq!(
 			next(&mut export).await.unwrap(),
 			"00:00:01.000 --> 00:00:01.500\n<v Speaker 2>hello\n\n"
 		);
+		live.track.write(revision(1000, 1, false, 1.1, "x", false)).unwrap();
+		live.track.write(revision(1600, 1, false, 2.0, "wor", false)).unwrap();
+		assert!(next(&mut export).await.is_err());
 		// The utterance ends with segment 1 unfinished; the next one's final segment follows.
 		live.track.cut(None).unwrap();
 		live.track.write(revision(5000, 0, true, 5.5, "next", true)).unwrap();

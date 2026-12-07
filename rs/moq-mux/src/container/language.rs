@@ -1,4 +1,5 @@
-//! The ISO 639-2/T language code fMP4's `mdhd` and Matroska's `Language` take, from a catalog's BCP 47 tag.
+//! The ISO 639-2 language codes fMP4's `mdhd` (terminology) and Matroska's `Language`
+//! (bibliographic) take, from a catalog's BCP 47 tag.
 
 /// ISO 639-1 codes with their ISO 639-2/T equivalent, sorted for a binary search.
 #[rustfmt::skip]
@@ -58,6 +59,24 @@ pub(crate) fn iso639(tag: Option<&str>) -> String {
 	}
 }
 
+/// ISO 639-2/T codes whose bibliographic (B) form differs, sorted for a binary search.
+#[rustfmt::skip]
+const BIBLIOGRAPHIC: &[(&str, &str)] = &[
+	("bod", "tib"), ("ces", "cze"), ("cym", "wel"), ("deu", "ger"), ("ell", "gre"), ("eus", "baq"),
+	("fas", "per"), ("fra", "fre"), ("hye", "arm"), ("isl", "ice"), ("kat", "geo"), ("mkd", "mac"),
+	("mri", "mao"), ("msa", "may"), ("mya", "bur"), ("nld", "dut"), ("ron", "rum"), ("slk", "slo"),
+	("sqi", "alb"), ("zho", "chi"),
+];
+
+/// The ISO 639-2/B code for a BCP 47 tag's primary language subtag, or `und`: [`iso639`] with
+/// the bibliographic form where it differs, as Matroska's `Language` takes.
+pub(crate) fn iso639_bibliographic(tag: Option<&str>) -> String {
+	let code = iso639(tag);
+	BIBLIOGRAPHIC
+		.binary_search_by_key(&code.as_str(), |(terminology, _)| terminology)
+		.map_or(code, |index| BIBLIOGRAPHIC[index].1.to_string())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -65,6 +84,20 @@ mod tests {
 	#[test]
 	fn table_is_sorted() {
 		assert!(ALPHA2.windows(2).all(|pair| pair[0].0 < pair[1].0));
+		assert!(BIBLIOGRAPHIC.windows(2).all(|pair| pair[0].0 < pair[1].0));
+	}
+
+	#[test]
+	fn matroska_takes_bibliographic_codes() {
+		for (tag, code) in [
+			(Some("fr-CA"), "fre"),
+			(Some("de"), "ger"),
+			(Some("zho"), "chi"),
+			(Some("en"), "eng"),
+			(None, "und"),
+		] {
+			assert_eq!(iso639_bibliographic(tag), code, "{tag:?}");
+		}
 	}
 
 	#[test]

@@ -151,6 +151,14 @@ impl Decoder {
 		)
 	}
 
+	/// Whether a cue starting at `start` can go out in start order: no cue starting earlier can
+	/// still arrive. With nothing pending, a cue starting at the latest frame goes out with it,
+	/// since a later frame only adds cues starting at or after that frame.
+	pub fn ready(&self, start: Timestamp) -> bool {
+		self.settled()
+			.is_some_and(|settled| start < settled || (self.pending().is_none() && start <= settled))
+	}
+
 	/// Where the cue still being decided starts: a `utf8` cue still showing, or a transcript
 	/// segment awaiting its final revision. `None` when every cue decoded so far has been returned,
 	/// so a segmented exporter may close a span with no newer frame once the rest of the broadcast
@@ -263,6 +271,8 @@ mod tests {
 			.unwrap();
 		assert_eq!(texts(&cues), [(1000, 1500, "hello")]);
 		assert_eq!(decoder.pending(), None);
+		// The final cue goes out with its own frame, not at the next one.
+		assert!(decoder.ready(ms(1000)));
 		assert!(
 			decoder
 				.decode(&frame(1600, &revision(1, false, 1.6, 2.0, "wor")))
@@ -270,6 +280,9 @@ mod tests {
 				.is_empty()
 		);
 		assert_eq!(decoder.settled(), Some(ms(1600)));
+		// A cue starting where the open segment does waits for it.
+		assert!(decoder.ready(ms(1599)));
+		assert!(!decoder.ready(ms(1600)));
 		// The utterance ended before the segment finalized: it never reaches an export.
 		decoder.group_end();
 		assert_eq!(decoder.settled(), Some(ms(1600)));

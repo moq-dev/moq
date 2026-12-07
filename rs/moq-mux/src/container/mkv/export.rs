@@ -64,6 +64,7 @@ const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 /// final, before the first media frame it does not follow. Text never holds media back: a cue
 /// that becomes final after media past its start went out joins the open cluster, starting before
 /// it, and is dropped with a warning once that is further back than a block timestamp reaches.
+/// A malformed text frame ends only its track, which keeps the cues it already wrote.
 pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,
@@ -138,7 +139,7 @@ impl Cues {
 	/// frame settled it.
 	fn first(&self, ended: bool) -> Option<&Cue> {
 		let first = self.queue.front()?;
-		let settled = ended || self.decoder.settled().is_some_and(|settled| first.start < settled);
+		let settled = ended || self.decoder.ready(first.start);
 		settled.then_some(first)
 	}
 
@@ -279,7 +280,15 @@ impl MkvTrack {
 						continue;
 					}
 					cues.playhead = Some(frame.timestamp);
-					let decoded = cues.decoder.decode(&frame)?;
+					let decoded = match cues.decoder.decode(&frame) {
+						Ok(decoded) => decoded,
+						// A malformed text frame ends only its track, as in fMP4: captions are
+						// never worth the recording's video and audio.
+						Err(err) => {
+							self.read = Read::Lost;
+							return Ok(Some(err.into()));
+						}
+					};
 					cues.queue(decoded);
 				}
 				Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
@@ -1531,7 +1540,7 @@ fn build_text_track_entry(track_number: u64, config: &TextConfig) -> MatroskaSpe
 		entry.push(MatroskaSpec::Name(label.clone()));
 	}
 	// Without Language, readers take the track as English.
-	entry.push(MatroskaSpec::Language(crate::container::language::iso639(
+	entry.push(MatroskaSpec::Language(crate::container::language::iso639_bibliographic(
 		config.lang.as_deref(),
 	)));
 	if let Some(lang) = &config.lang {

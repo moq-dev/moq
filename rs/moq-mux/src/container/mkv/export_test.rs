@@ -1820,7 +1820,7 @@ async fn text_renditions_become_subtitle_tracks() {
 		MatroskaSpec::CodecPrivate(b"WEBVTT".to_vec()),
 		MatroskaSpec::MaxBlockAdditionID(1),
 		MatroskaSpec::Name("Français".into()),
-		MatroskaSpec::Language("fra".into()),
+		MatroskaSpec::Language("fre".into()),
 		MatroskaSpec::LanguageIETF("fra-CA".into()),
 	] {
 		assert!(entry(webvtt).contains(&field), "{field:?} in {:?}", entry(webvtt));
@@ -1858,6 +1858,38 @@ async fn text_renditions_become_subtitle_tracks() {
 		out.windows(8).any(|window| window == b"matroska"),
 		"WebM has no S_TEXT codecs"
 	);
+}
+
+/// A malformed text frame ends only its subtitle track: the cues before it and every video frame
+/// are still written.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_text_frame_ends_only_its_track() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let mut utf8 = add_text(&mut live, ".utf8", TextFormat::Utf8, None, None);
+	for ms in [0, 1000, 2000, 3000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	utf8.write(raw_frame(500_000, b"hello", true)).unwrap();
+	utf8.write(raw_frame(1_000_000, b"", true)).unwrap();
+	utf8.write(raw_frame(1_500_000, b"\xff", true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, text) = text_blocks(&out);
+	let srt = number_of(&entries, "S_TEXT/UTF8");
+	assert_eq!(text.iter().map(|block| block.track).collect::<Vec<_>>(), [srt]);
+	assert_eq!(text[0].data, "hello");
+	assert_eq!(blocks(out).len(), 4, "every video frame");
 }
 
 /// Sparse text never holds media back: video goes out while a `utf8` cue is still showing, and

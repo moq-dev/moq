@@ -115,7 +115,7 @@ impl<S: Stream> Reader<S> {
 		let ready = match track {
 			None => true,
 			Some(track) if track.ended => true,
-			Some(track) => track.decoder.settled().is_some_and(|settled| first.start < settled),
+			Some(track) => track.decoder.ready(first.start),
 		};
 		ready.then(|| self.queue.remove(0))
 	}
@@ -133,10 +133,14 @@ impl<S: Stream> Reader<S> {
 		if picked.len() > 1 {
 			tracing::warn!(
 				count = picked.len(),
-				"multiple text renditions in catalog snapshot; using the first. Narrow with --text-name to pick one."
+				"multiple text renditions in catalog snapshot; keeping the one being read, else the first. Narrow with --text-name to pick one."
 			);
 		}
-		let Some((name, config)) = picked.into_iter().next() else {
+		// Keep the rendition being read while the catalog lists it, so a later rendition sorting
+		// first doesn't take over partway through the file.
+		let current = self.track.as_ref().map(|track| track.name.as_str());
+		let keep = picked.iter().position(|(name, _)| Some(name.as_str()) == current);
+		let Some((name, config)) = picked.into_iter().nth(keep.unwrap_or(0)) else {
 			// Cues already decoded still go out; the rendition only stops adding more.
 			if let Some(track) = self.track.as_mut() {
 				track.ended = true;

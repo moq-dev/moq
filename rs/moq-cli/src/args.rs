@@ -419,6 +419,14 @@ impl Invocation {
 				}
 			}
 			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265 | SubscribeFormat::Flv)
+			{
+				anyhow::ensure!(
+					export.select.text_name.is_none(),
+					"video elementary streams and FLV carry no text; remove --text-name"
+				);
+			}
+			if let Some(stdout) = export.sink.container()
 				&& matches!(stdout.format, SubscribeFormat::Vtt | SubscribeFormat::Subrip)
 				&& let Some(flag) = export.select.media_flag()
 			{
@@ -1747,6 +1755,18 @@ mod tests {
 			let selection = export.select.selection(None);
 			assert!(selection.has_video());
 			assert!(selection.has_audio());
+		}
+	}
+
+	/// `--text-name` is refused by the sinks that carry no text, rather than ignored.
+	#[test]
+	fn text_name_needs_a_sink_with_text() {
+		for sink in ["h264", "h265", "flv"] {
+			let flags = ["--text-name", "captions", sink];
+			assert!(export(&flags).unwrap().validate().is_err(), "{flags:?} must be refused");
+		}
+		for sink in ["fmp4", "mkv", "vtt", "subrip"] {
+			export(&["--text-name", "captions", sink]).unwrap().validate().unwrap();
 		}
 	}
 
