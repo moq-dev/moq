@@ -6,7 +6,7 @@
 //! came out survives a re-encode; the session targets are described in `session`. The bodies live in the crate
 //! rather than in `fuzz/fuzz_targets/` because the `lite` and `ietf` modules are
 //! private modules, so an outside harness cannot reach a single decoder. Keeping them
-//! here also lets the tests below replay them on stable, which is what turns a crash
+//! here also lets the tests in `fuzz/tests.rs` replay them on stable, which is what turns a crash
 //! the fuzzer found into a regression `just check` runs.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.

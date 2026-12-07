@@ -31,7 +31,7 @@ No open findings. Mutations that must fail: `Evict.cfg` with `ReArm = FALSE` fai
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume.rs`'s `mod test`, one call per step: `received_copy` (route), `routes.serve(copy.consume())` (switch), `write` (landing group), `finish()` (declared end), `abort(..)` (route failing), `drain` or `poll_recv_group` (poll). Pin a path the code follows as a `residual_*` test with its own config marked `\* Open finding:`.
+Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`, one call per step: `received_copy` (route), `routes.serve(copy.consume())` (switch), `write` (landing group), `finish()` (declared end), `abort(..)` (route failing), `drain` or `poll_recv_group` (poll). Pin a path the code follows as a `residual_*` test with its own config marked `\* Open finding:`.
 
 ## Coverage
 
