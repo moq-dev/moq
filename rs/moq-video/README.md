@@ -133,8 +133,8 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
 H.265), so the matching `moq_mux::codec` importer handles framing and catalog
@@ -179,8 +179,9 @@ Public entry points:
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`, so a default
-build has no software encoder. `openh264` adds the software H.264 fallback, the
+The default features are `nvidia`, `v4l2`, `vaapi`, `mediacodec`, and
+`vulkan-video`, so a default build has no software encoder.
+`openh264` adds the software H.264 fallback, the
 only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
@@ -193,18 +194,21 @@ consumers do not compile wgpu.
 ### External Vulkan producers
 
 External Linux Vulkan producers construct `frame::vulkan::Slot` from exported
-memory and timeline FDs, an `Image` describing the format, allocation, and
-memory handle type, and a guard retaining the producer's allocation. Device
-and driver UUIDs identify the exporter; opaque memory also carries its original
-memory type index, while DMA-BUF memory carries its DRM modifier and explicit
-plane offsets and row pitches, including producer padding.
+memory and timeline FDs, an `Image` describing the exact Vulkan allocation,
+and a guard retaining the producer's allocation. The unsafe constructor
+requires the original allocation size, memory type for opaque FDs, and
+matching image creation parameters. Before signalling ready, release ownership
+to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL` layout. Acquire it back in the same
+layout after completion and before reusing the image. The wgpu exporter handles
+this for its own slots.
 
 Set `encode::Config::input` to the image's device before opening or probing the
 encoder. `Backend::Auto` selects an importing backend on that device and refuses
 unsupported devices without a CPU fallback. Feed each published image through
-`Surface::Vulkan`; NVENC privately imports it into CUDA, shares one full-size
-NV12 conversion per capture and color space, and scales each rendition on the
-GPU. Pin `Config::color` when renditions cross the SD/HD color-inference boundary.
+`Surface::Vulkan`. NVENC imports it into CUDA and shares one full-size NV12
+conversion per capture and color space. Vulkan Video imports opaque FDs on
+RADV and converts and scales on the GPU for H.264 and H.265. Pin `Config::color`
+when renditions cross the SD/HD color-inference boundary.
 
 `Slot::publish` consumes the producer slot and `Completion::wait` returns it
 only after the last reader finishes its GPU work. Publish only what you will
@@ -213,13 +217,10 @@ good, since nothing signalled its timeline, so drop excess captures before
 publishing. Non-exportable application images need a GPU copy into an exportable
 slot. External Vulkan images have no CPU mapping or download fallback.
 
-Run `just rs gpu` for the opt-in native hardware exercise. It creates a
-Vulkan image independently of Unreal, imports it once into CUDA, checks repeated
-slot reuse and held-reader ordering, and tears down through cancellation; a
-second test converts RGBA and BGRA uploads to NV12, scales them, fills the pool,
-and encodes both renditions through NVENC. A third runs the target workload,
-three 1280x720 views at 30 fps, and prints per-stage latency and CPU time
-instead of asserting a threshold.
+Run `just rs gpu` for the opt-in hardware tests. On NVIDIA, they check CUDA
+imports, slot reuse, and NVENC renditions. On AMD with both Vulkan Video encode
+extensions, they decode two renditions of each codec and check that wgpu
+selects Vulkan Video.
 
 ## Decode
 
