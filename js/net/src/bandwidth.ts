@@ -518,8 +518,12 @@ export class Allocator implements Handle {
 	 *
 	 * A connection's readers are the subscriptions its own sessions serve, so take each allocator
 	 * from its connection (`Connection.Reload.allocator`). A closed one drops out; the reservation
-	 * reports `undefined` while no connection has an estimate. The handle owns none of them, so it
-	 * has nothing to close.
+	 * reports `undefined` while no connection has an estimate.
+	 *
+	 * It returns a borrowing {@link Handle}, not an {@link Allocator}: an `Allocator` owns its
+	 * estimate and must be closed, but this combination owns none of its connections, so it has
+	 * nothing to close. Rust's `Allocator::lowest` returns an `Allocator` because Rust's allocator
+	 * is a shared handle released on drop, with no owning/borrowing split.
 	 *
 	 * @throws {TypeError} for a handle neither an {@link Allocator} nor another `lowest`.
 	 */
