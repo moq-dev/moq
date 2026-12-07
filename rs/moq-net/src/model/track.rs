@@ -1094,7 +1094,7 @@ pub(crate) struct TrackState {
 	// The groups taken fills hold for their readers until taken, which eviction, shedding,
 	// and expiry pass over; see [`held`].
 	fill_holds: held::Holds,
-	// The groups consumers in this process pin, and the history floor behind the live edge,
+	// The groups consumers in this process pin, and the floor behind the live edge,
 	// both of which pressure passes over; see [`kept`].
 	pins: kept::Pins,
 	floor: kept::Floor,
@@ -4137,10 +4137,11 @@ impl TrackState {
 
 	/// The live edge moved past group `demoted`: admit it to the floor if the track keeps one
 	/// and its session's budget fits it, then drop the floor's oldest groups once the ones after
-	/// them span the history alone. The history is the session's, clamped by the retention.
+	/// them span the floor alone. The floor is the pool's for a local track, clamped by the
+	/// retention.
 	fn floor_moved(&mut self, demoted: u64) {
-		let history = self.cache.history().min(self.retention());
-		if history.is_zero() {
+		let floor = self.cache.floor().min(self.retention());
+		if floor.is_zero() {
 			return;
 		}
 		let Some(latest) = self.latest_group.and_then(|key| self.lookup.get(&key)) else {
@@ -4165,7 +4166,7 @@ impl TrackState {
 			let after = next
 				.and_then(|(key, stamp)| self.lookup.get(&key).filter(|slot| slot.stamp == stamp))
 				.map_or(latest, |slot| slot.arrived);
-			if current && latest.duration_since(after) < history {
+			if current && latest.duration_since(after) < floor {
 				break;
 			}
 			self.floor.pop_oldest();

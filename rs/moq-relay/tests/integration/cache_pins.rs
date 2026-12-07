@@ -1,5 +1,5 @@
 //! What the relay that origin-serves a broadcast keeps past cache pressure: the groups an
-//! in-process consumer pins, and the history floor of every track a client publishes.
+//! in-process consumer pins, and the floor of every track it originates.
 
 use std::time::Duration;
 

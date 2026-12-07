@@ -624,7 +624,7 @@ impl CacheUsage {
 		single(
 			encoder,
 			"moq_relay_cache_pinned_bytes",
-			"The part of the cache's charge pressure never evicts: live edges, history floors, and consumer pins.",
+			"The part of the cache's charge pressure never evicts: live edges, floors, and consumer pins.",
 			ConstGauge::new(self.pinned),
 		)?;
 		if let Some(capacity) = self.capacity {

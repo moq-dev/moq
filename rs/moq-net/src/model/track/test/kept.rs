@@ -1,29 +1,46 @@
-//! What pressure passes over beside the live edge: consumer pins and history floors.
+//! What pressure passes over beside the live edge: consumer pins and floors.
 
 use super::*;
+use crate::origin;
 
 /// One finished group's cached footprint in [`finished_group`]'s tracks: its frame, and the
 /// overhead it bills.
 const GROUP: u64 = 10_000 + cache::ENTRY_OVERHEAD;
 
-/// A pool every shrink reaches, with the default idle window and `pins` for consumer pins.
-fn kept_pool(pins: Option<u64>) -> cache::Pool {
+/// How much recent history the floor tests' pools keep behind each local live edge.
+const FLOOR: Duration = Duration::from_secs(5);
+
+/// A pool every shrink reaches, with the default idle window, `pins` for consumer pins, and a
+/// `floor` behind each local track's live edge.
+fn kept_pool(pins: Option<u64>, floor: Duration) -> cache::Pool {
 	cache::Pool::new(
 		cache::Config::default()
 			.with_capacity(u64::MAX / 2)
 			.with_expiry(cache::DEFAULT_EXPIRY)
-			.with_pins(pins),
+			.with_pins(pins)
+			.with_floor(floor),
 	)
 }
 
-/// A broadcast ingested by a session keeping `history` of each track as a floor, its live
-/// edges and floors within `limit` bytes.
-fn history_broadcast(pool: &cache::Pool, limit: Option<u64>, history: Duration) -> Arc<broadcast::Info> {
+/// A broadcast a session ingested on `link`, its live edges and floors within `limit` bytes.
+fn session_broadcast(pool: &cache::Pool, limit: Option<u64>, link: origin::Link) -> Arc<broadcast::Info> {
 	Arc::new(broadcast::Info {
 		pool: pool.clone(),
-		edges: cache::Edges::new(limit).with_history(history),
+		edges: cache::Edges::new(limit).with_link(link),
 		..Default::default()
 	})
+}
+
+/// An origin handle on `link` whose tracks charge `pool`, as a session's or an in-process
+/// publisher's.
+fn origin_on(pool: &cache::Pool, link: origin::Link) -> origin::Producer {
+	use crate::model::origin_impl::ProduceTest;
+	origin::Config {
+		pool: pool.clone(),
+		..origin::Config::new(std::num::NonZeroU64::new(1).unwrap())
+	}
+	.produce()
+	.with_link(link)
 }
 
 /// Which of `keys` the track still caches.
@@ -44,7 +61,7 @@ fn paced(producer: &mut Producer, pool: &cache::Pool, count: usize) {
 /// with no drop and no write: a stalled consumer cannot hold memory indefinitely.
 #[test]
 fn a_pin_survives_pressure_until_it_lapses() {
-	let pool = kept_pool(None);
+	let pool = kept_pool(None, Duration::ZERO);
 	let mut producer = track_producer_pooled("video", pool.clone());
 	for _ in 0..8 {
 		finished_group(&mut producer, 10_000);
@@ -75,7 +92,7 @@ fn a_pin_survives_pressure_until_it_lapses() {
 /// A track's max age shortens what its pins may hold, and dropping a pin releases it at once.
 #[test]
 fn a_pin_lapses_at_the_tracks_max_age_and_releases_on_drop() {
-	let pool = kept_pool(None);
+	let pool = kept_pool(None, Duration::ZERO);
 	let broadcast = Arc::new(broadcast::Info {
 		pool: pool.clone(),
 		..Default::default()
@@ -103,7 +120,7 @@ fn a_pin_lapses_at_the_tracks_max_age_and_releases_on_drop() {
 /// while one over groups already pinned costs nothing.
 #[test]
 fn a_pin_past_the_budget_is_refused() {
-	let pool = kept_pool(Some(2 * GROUP + GROUP / 2));
+	let pool = kept_pool(Some(2 * GROUP + GROUP / 2), Duration::ZERO);
 	let mut producer = track_producer_pooled("video", pool.clone());
 	for _ in 0..4 {
 		finished_group(&mut producer, 10_000);
@@ -128,7 +145,7 @@ fn a_pin_past_the_budget_is_refused() {
 /// leaving the target best-effort until the pins go.
 #[test]
 fn a_shrink_below_the_pins_evicts_all_else() {
-	let pool = kept_pool(None);
+	let pool = kept_pool(None, Duration::ZERO);
 	let mut a = track_producer_pooled("a", pool.clone());
 	let mut b = track_producer_pooled("b", pool.clone());
 	for _ in 0..6 {
@@ -151,12 +168,12 @@ fn a_shrink_below_the_pins_evicts_all_else() {
 	assert_eq!(cached(&a, 0..6), vec![5], "released pins go at the next shrink");
 }
 
-/// A session with a history keeps a floor of each track's newest groups behind its live
-/// edge, spanning that history, which pressure never evicts and the metric counts as pinned.
+/// A pool with a floor keeps each local track's newest groups behind its live edge, spanning
+/// the floor, which pressure never evicts, the metric counts as pinned, and the session bills.
 #[test]
 fn the_floor_survives_pressure() {
-	let pool = kept_pool(None);
-	let broadcast = history_broadcast(&pool, Some(1 << 30), Duration::from_secs(5));
+	let pool = kept_pool(None, FLOOR);
+	let broadcast = session_broadcast(&pool, Some(1 << 30), origin::Link::Local);
 	let mut producer = Producer::new(broadcast.clone(), "video", Info::timed());
 	paced(&mut producer, &pool, 10);
 	// Groups arrived a second apart: 4 through 8 span the five seconds behind the edge at 9.
@@ -180,29 +197,69 @@ fn the_floor_survives_pressure() {
 	assert_eq!(cached(&producer, 0..11), (5..11).collect::<Vec<_>>());
 }
 
-/// A track received from a peer, whose session keeps no history, holds no floor, and a
-/// floor never spans more than the track's retention.
+/// A pool with no floor keeps none, and a floor never spans more than the track's retention.
 #[test]
-fn the_floor_needs_a_history_and_stays_within_retention() {
-	let pool = kept_pool(None);
-	let peer = history_broadcast(&pool, None, Duration::ZERO);
-	let mut copy = Producer::new(peer, "video", Info::timed());
-	paced(&mut copy, &pool, 4);
-	assert_eq!(copy.state.read().floor_len(), 0);
-	pool.resize(0);
-	assert_eq!(cached(&copy, 0..4), vec![3]);
+fn the_floor_needs_a_duration_and_stays_within_retention() {
+	let bare = kept_pool(None, Duration::ZERO);
+	let local = session_broadcast(&bare, Some(1 << 30), origin::Link::Local);
+	let mut none = Producer::new(local, "video", Info::timed());
+	paced(&mut none, &bare, 4);
+	assert_eq!(none.state.read().floor_len(), 0);
+	bare.resize(0);
+	assert_eq!(cached(&none, 0..4), vec![3]);
 
-	let publisher = history_broadcast(&pool, Some(1 << 30), Duration::from_secs(5));
+	let pool = kept_pool(None, FLOOR);
+	let publisher = session_broadcast(&pool, Some(1 << 30), origin::Link::Local);
 	let mut short = Producer::new(publisher, "video", Info::timed().with_max_age(Duration::from_secs(2)));
 	paced(&mut short, &pool, 6);
-	assert_eq!(short.state.read().floor_len(), 2, "the max age clamps the history");
+	assert_eq!(short.state.read().floor_len(), 2, "the max age clamps the floor");
+}
+
+/// An in-process publisher with no session, routed through a local origin handle, keeps the
+/// pool's floor while it fits the capacity beside what pressure always spares, and gives it up
+/// to pressure once it does not.
+#[test]
+fn a_sessionless_local_track_keeps_a_floor_while_it_fits() {
+	let pool = kept_pool(None, FLOOR);
+	let origin = origin_on(&pool, origin::Link::Local);
+	let route = origin.route("live", origin::RouteOptions::default()).unwrap();
+	let mut producer = route.broadcast().create_track("video", Info::timed()).unwrap();
+	paced(&mut producer, &pool, 8);
+	assert_eq!(producer.state.read().floor_len(), 5);
+
+	let kept = pool.pinned();
+	pool.resize(kept + 1_000);
+	assert_eq!(cached(&producer, 0..8), (2..8).collect::<Vec<_>>(), "the floor fits");
+
+	pool.resize(0);
+	assert_eq!(
+		cached(&producer, 0..8),
+		vec![7],
+		"past the capacity, only the live edge stays"
+	);
+}
+
+/// A track that entered on a peer or upstream handle is a copy a cache can fetch again, so it
+/// keeps no floor, even with a live-edge budget that has room for one.
+#[test]
+fn a_peer_or_upstream_track_keeps_no_floor() {
+	for link in [origin::Link::Peer, origin::Link::Upstream] {
+		let pool = kept_pool(None, FLOOR);
+		let origin = origin_on(&pool, link).with_own_budgets(Some(1 << 30));
+		let route = origin.route("live", origin::RouteOptions::default()).unwrap();
+		let mut copy = route.broadcast().create_track("video", Info::timed()).unwrap();
+		paced(&mut copy, &pool, 8);
+		assert_eq!(copy.state.read().floor_len(), 0, "{link:?}");
+		pool.resize(0);
+		assert_eq!(cached(&copy, 0..8), vec![7], "{link:?}: only the live edge stays");
+	}
 }
 
 /// A full pin budget refuses consumer pins, never a new track's floor: the two bound
 /// different things.
 #[test]
 fn a_new_tracks_floor_is_admitted_while_pins_fill_the_budget() {
-	let pool = kept_pool(Some(2 * GROUP));
+	let pool = kept_pool(Some(2 * GROUP), FLOOR);
 	let mut pinned = track_producer_pooled("pinned", pool.clone());
 	for _ in 0..3 {
 		finished_group(&mut pinned, 10_000);
@@ -210,7 +267,7 @@ fn a_new_tracks_floor_is_admitted_while_pins_fill_the_budget() {
 	let pin = pinned.consume().pin(0..2).expect("fits");
 	assert!(pinned.consume().pin(..).is_none(), "the budget is full");
 
-	let broadcast = history_broadcast(&pool, Some(1 << 30), Duration::from_secs(5));
+	let broadcast = session_broadcast(&pool, Some(1 << 30), origin::Link::Local);
 	let mut fresh = Producer::new(broadcast, "fresh", Info::timed());
 	paced(&mut fresh, &pool, 4);
 	assert_eq!(fresh.state.read().floor_len(), 3);
@@ -220,13 +277,13 @@ fn a_new_tracks_floor_is_admitted_while_pins_fill_the_budget() {
 	drop(pin);
 }
 
-/// A session with no live-edge budget keeps its floors only while everything pressure
+/// Floors with no live-edge budget over them are kept only while everything pressure
 /// always spares fits the target beside them: past that its floors are evicted like any
 /// other group, and its live edges stay.
 #[test]
 fn an_unbudgeted_sessions_floors_go_once_they_no_longer_fit() {
-	let pool = kept_pool(None);
-	let broadcast = history_broadcast(&pool, None, Duration::from_secs(5));
+	let pool = kept_pool(None, FLOOR);
+	let broadcast = session_broadcast(&pool, None, origin::Link::Local);
 	let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
 	let mut b = Producer::new(broadcast, "b", Info::timed());
 	for _ in 0..8 {
@@ -268,8 +325,8 @@ fn an_unbudgeted_sessions_floors_go_once_they_no_longer_fit() {
 #[cfg(feature = "async")]
 fn a_session_past_its_budget_releases_floors_before_any_live_edge() {
 	const LIMIT: u64 = 20 * GROUP;
-	let pool = kept_pool(None);
-	let broadcast = history_broadcast(&pool, Some(LIMIT), Duration::from_secs(5));
+	let pool = kept_pool(None, FLOOR);
+	let broadcast = session_broadcast(&pool, Some(LIMIT), origin::Link::Local);
 	let mut low = Producer::new(broadcast.clone(), "low", Info::timed().with_priority(-1));
 	let mut high = Producer::new(broadcast.clone(), "high", Info::timed().with_priority(1));
 	for _ in 0..8 {

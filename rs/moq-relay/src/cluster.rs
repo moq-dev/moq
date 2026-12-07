@@ -1906,10 +1906,7 @@ impl Cluster {
 				.filter(|max| max.get() <= 32)
 				.context("--cluster-max-hops must be from 1 to 32")?;
 		}
-		let mut client_limits = client.resolve()?;
 		if let Some(cache) = cache {
-			// Only clients publish what this relay originates: a peer's copy can be fetched again.
-			client_limits.history = cache.history;
 			origin_config.pool = cache.pool;
 			origin_config.cache_duration = cache.duration;
 			if let Some(governor) = cache.governor {
@@ -1943,7 +1940,7 @@ impl Cluster {
 			origin,
 			stats,
 			shared: Arc::new(Shared {
-				client_limits,
+				client_limits: client.resolve()?,
 				peer_limits: peer.resolve()?,
 				peer_quic: peer.quic,
 				config,
@@ -3261,24 +3258,6 @@ mod tests {
 			let lease = auth::Lease::new("/.cluster/untrusted", consumer).unwrap();
 			let limits = cluster.limits(&lease);
 			assert_eq!(limits.announces, expected);
-		}
-	}
-
-	/// Clients publish what this relay originates, so only their sessions keep the cache's
-	/// history floor: a peer's copy can be fetched again.
-	#[tokio::test]
-	async fn only_client_sessions_keep_a_history_floor() {
-		let options = Options::default().with_cache(crate::cache::Config::default().init().unwrap());
-		let cluster = Cluster::spawn(options).unwrap();
-		for (link, expected) in [
-			(None, std::time::Duration::from_secs(5)),
-			(Some(moq_auth::Link::Peer), std::time::Duration::ZERO),
-			(Some(moq_auth::Link::Upstream), std::time::Duration::ZERO),
-		] {
-			let mut grant = moq_auth::Grant::new(moq_net::Prefix::all(), moq_net::Prefix::all());
-			grant.link = link;
-			let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-			assert_eq!(cluster.limits(&lease).history, expected, "{link:?}");
 		}
 	}
 

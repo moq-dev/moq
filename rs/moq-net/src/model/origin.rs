@@ -2547,12 +2547,12 @@ impl Producer {
 	}
 
 	/// Give this handle budgets of its own, so what one session allocates up front never
-	/// crowds out another's, and its tracks' live edges and history floors hold at most the
-	/// session's `live_edges` bytes.
-	#[cfg(feature = "async")]
-	pub(crate) fn with_own_budgets(mut self, limits: &crate::session::Limits) -> Self {
+	/// crowds out another's, and its tracks' live edges and floors hold at most `live_edges`
+	/// bytes.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
 		self.frames = Default::default();
-		self.edges = super::cache::Edges::new(limits.live_edges).with_history(limits.history);
+		self.edges = super::cache::Edges::new(live_edges);
 		self
 	}
 
@@ -2769,7 +2769,8 @@ impl Producer {
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
-			edges: self.edges.clone(),
+			// Only a local link's tracks keep the pool's floor: a peer's can be fetched again.
+			edges: self.edges.clone().with_link(self.link),
 		};
 		let source = info.produce().with_stats(ingress);
 		let entry = announcing.announce(
@@ -2833,7 +2834,7 @@ impl Producer {
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
-			edges: self.edges.clone(),
+			edges: self.edges.clone().with_link(self.link),
 		}
 		.produce()
 		.with_stats(ingress)

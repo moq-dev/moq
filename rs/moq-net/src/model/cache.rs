@@ -42,11 +42,13 @@
 //! ingests bills its live edge there, and a session past its budget pays with its own
 //! live edges in delivery's priority order, never another session's.
 //!
-//! Two more kinds of group outlast pressure, though never idle expiry. A session with a
-//! history (`session::Limits::history`) keeps a floor of each track's recent groups behind
-//! its live edge, billed to the same budget: a session past it first gives up its floors'
-//! protection, then sheds live edges. A session with no budget keeps its floors only while
-//! they fit the capacity beside everything else the pool spares. And a consumer in this
+//! Two more kinds of group outlast pressure, though never idle expiry. A pool with a floor
+//! ([`Config::with_floor`]) keeps the recent groups behind the live edge of every track that
+//! entered on an [`origin::Link::Local`](crate::origin::Link::Local) handle (an in-process
+//! publisher or a client session), never a peer's or upstream's copy, which a cache can fetch
+//! again. A session's floors bill its live-edge budget: a session past it first gives up its
+//! floors' protection, then sheds live edges. Floors with no budget over them are kept only
+//! while they fit the capacity beside everything else the pool spares. And a consumer in this
 //! process can [`Pin`] cached groups it still needs (a segmenter's listed segments, a
 //! recorder's unwritten groups), within the pool's pin budget ([`Config::with_pins`]) and
 //! for at most the track's retention, after which the pin lapses on its own.
@@ -66,6 +68,7 @@ use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use super::origin::Link;
 use super::track::{self, Position, TrackState};
 use super::{expiry, flate, group};
 
@@ -115,6 +118,7 @@ pub struct Config {
 	capacity: Option<u64>,
 	expiry: Option<Duration>,
 	pins: Option<u64>,
+	floor: Duration,
 }
 
 impl Config {
@@ -147,9 +151,25 @@ impl Config {
 	///
 	/// A pin that would take the pool past this budget is refused. Pinned groups that grow
 	/// afterwards (an open group still being written) can carry it past the budget until
-	/// their pins drop or lapse. Neither live edges nor history floors count here.
+	/// their pins drop or lapse. Neither live edges nor floors count here.
 	pub fn with_pins(mut self, budget: impl Into<Option<u64>>) -> Self {
 		self.pins = budget.into();
+		self
+	}
+
+	/// Keep about `floor` of recent groups behind the live edge of every track that entered on
+	/// an [`origin::Link::Local`](crate::origin::Link::Local) handle, past cache pressure. Zero,
+	/// the default, keeps none.
+	///
+	/// The floor is the newest groups whose successors arrived within `floor`, never spanning
+	/// longer than the cache retains the track. A peer's or upstream's copy keeps none: a cache
+	/// can fetch it again. Floors bill their session's `session::Limits::live_edges`, and a
+	/// session past it first gives up its floors' protection (leaving those groups to
+	/// eviction), then sheds a live edge. Floors with no such budget over them are kept only
+	/// while they fit the capacity beside what pressure always spares. Idle expiry still
+	/// reclaims them.
+	pub fn with_floor(mut self, floor: Duration) -> Self {
+		self.floor = floor;
 		self
 	}
 }
@@ -162,8 +182,8 @@ impl Config {
 /// [`Self::resize`] evicts across them at once. Idle expiration runs during
 /// [`Self::poll`]. The capacity is
 /// therefore a target usage converges toward, not a hard limit: carried debt, capped
-/// payments, and what pressure never evicts (live edges, consumer [`Pin`]s, and history
-/// floors) all let usage exceed it.
+/// payments, and what pressure never evicts (live edges, consumer [`Pin`]s, and floors) all
+/// let usage exceed it.
 #[derive(Clone)]
 pub struct Pool {
 	// Every track and handoff registry reaches back into group state, so the cell
@@ -197,6 +217,8 @@ struct Inner {
 	pins: AtomicI64,
 	// What consumer pins may hold in all; `None` is unbounded.
 	pin_budget: Option<u64>,
+	// The recent groups a local track keeps past pressure; zero keeps none.
+	floor: Duration,
 	// The part of `used` the floors of sessions with no live-edge budget hold, apart from
 	// `pinned`: only spared while it fits the capacity beside the pins (see
 	// [`Pool::floors_fit`]). Signed as `pinned` is.
@@ -283,6 +305,7 @@ impl Pool {
 				pinned: AtomicI64::new(0),
 				pins: AtomicI64::new(0),
 				pin_budget: config.pins,
+				floor: config.floor,
 				floating: AtomicI64::new(0),
 				fill_held: AtomicI64::new(0),
 				recorded: AtomicU64::new(0),
@@ -319,7 +342,7 @@ impl Pool {
 	}
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's newest group and spare encoder, history floors while they are protected, and
+	/// track's newest group and spare encoder, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
 		match self.floors_fit() {
@@ -462,7 +485,7 @@ impl Pool {
 	/// A capacity below what is cached evicts the stalest unprotected groups before
 	/// returning, tracks idle or not, until usage is back within the target or nothing
 	/// evictable is left: every live track's newest group stays, as do consumer [`Pin`]s and
-	/// history floors (an unbudgeted session's only while they fit the new capacity). A resize to the same
+	/// floors (unbudgeted ones only while they fit the new capacity). A resize to the same
 	/// capacity retries what aged since. Only tracks opened while the pool had a capacity
 	/// or an expiry are reached; the rest pay as they write. Takes track locks: call with
 	/// none held.
@@ -506,6 +529,11 @@ impl Pool {
 				}
 			}
 		}
+	}
+
+	/// How much recent history each local track keeps past pressure; see [`Config::with_floor`].
+	pub(super) fn floor(&self) -> Duration {
+		self.inner.floor
 	}
 
 	/// The wall-clock LRU window, or `None` when idle content is never reclaimed.
@@ -967,14 +995,13 @@ const EDGE_SLACK: usize = 64;
 /// everything; the one being written keeps its newest frame. The default is unbounded and
 /// costs nothing.
 ///
-/// The session's history floors bill here too: before shedding any live edge, a session past
-/// its limit gives up its floors' protection, leaving their groups to eviction.
+/// The session's floors bill here too: before shedding any live edge, a session past its
+/// limit gives up its floors' protection, leaving their groups to eviction.
 #[derive(Clone, Default)]
 pub(crate) struct Edges {
 	budget: Option<Arc<EdgesInner>>,
-	// How much recent history each track the session ingests keeps past pressure, as a floor
-	// behind its live edge; zero keeps none.
-	history: Duration,
+	// The link the tracks entered on: only a local one keeps the pool's floor.
+	link: Link,
 }
 
 /// Where a live edge pays in its session's order: its track's rank, lowest first, then the
@@ -1002,7 +1029,7 @@ struct EdgesInner {
 	// Held through a reclaim, so one that finds no taken frame listed never sheds a whole
 	// edge while another is still shedding the taken frames it popped.
 	reclaiming: Mutex<()>,
-	// The tracks with a history floor billing here, which a reclaim releases before it sheds
+	// The tracks with a floor billing here, which a reclaim releases before it sheds
 	// any live edge.
 	floors: Mutex<BTreeMap<Id, Weak<Track>>>,
 	// Run once when a reclaim's whole-edge pass starts, so a test can move edges mid-pass.
@@ -1034,14 +1061,13 @@ impl Edges {
 		});
 		Self {
 			budget,
-			history: Duration::ZERO,
+			link: Link::Local,
 		}
 	}
 
-	/// Keep `history` of each track's recent groups as a floor behind its live edge.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
-	pub(crate) fn with_history(mut self, history: Duration) -> Self {
-		self.history = history;
+	/// The same budget for tracks that entered on `link`: only a local one keeps a floor.
+	pub(crate) fn with_link(mut self, link: Link) -> Self {
+		self.link = link;
 		self
 	}
 
@@ -1676,9 +1702,12 @@ impl Track {
 	}
 
 	/// How much recent history the track keeps past pressure as a floor behind its live edge,
-	/// zero for none: its session's, as the pool's retention allows.
-	pub(super) fn history(&self) -> Duration {
-		self.edges.history
+	/// zero for none: the pool's for a track that entered on a local link, none for a copy.
+	pub(super) fn floor(&self) -> Duration {
+		match self.edges.link {
+			Link::Local => self.pool.floor(),
+			Link::Peer | Link::Upstream => Duration::ZERO,
+		}
 	}
 
 	/// Admit `size` bytes more to the track's floor: always while its session has no budget, in
@@ -2146,8 +2175,7 @@ const FINAL: u64 = 1 << 62;
 const HELD: u64 = 1 << 61;
 /// The flag bit in a [`Footprint`]'s counts: set while a consumer [`Pin`] holds its group.
 const PIN: u64 = 1 << 59;
-/// The flag bit in a [`Footprint`]'s counts: set while its group is in its track's history
-/// floor.
+/// The flag bit in a [`Footprint`]'s counts: set while its group is in its track's floor.
 const FLOOR: u64 = 1 << 58;
 /// The byte count under a [`Footprint`]'s flags.
 const BYTES: u64 = !(EDGE | FINAL | HELD | PIN | FLOOR);
@@ -2160,7 +2188,7 @@ pub(super) enum Mark {
 	Held,
 	/// A consumer [`Pin`] holds it.
 	Pinned,
-	/// It is in its track's history floor.
+	/// It is in its track's floor.
 	Floor,
 }
 

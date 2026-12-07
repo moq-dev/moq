@@ -667,8 +667,13 @@ fn marks_count_every_byte_in_one_class() {
 	for bounded in [false, true] {
 		for seed in 0..64u64 {
 			let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-			let pool = Pool::new(Config::default().with_capacity(1 << 20).with_pins(None));
-			let edges = Edges::new(bounded.then_some(u64::MAX / 4)).with_history(Duration::from_secs(5));
+			let pool = Pool::new(
+				Config::default()
+					.with_capacity(1 << 20)
+					.with_pins(None)
+					.with_floor(Duration::from_secs(5)),
+			);
+			let edges = Edges::new(bounded.then_some(u64::MAX / 4));
 			let track = Track::new(pool.clone(), Default::default(), edges.clone(), kio::Weak::new());
 			// Each group: its charge, and the flags the model expects, as (edge, whole, marks).
 			let mut groups: Vec<(Charge, bool, bool, u8)> = Vec::new();

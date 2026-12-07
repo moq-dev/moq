@@ -1,5 +1,5 @@
 //! What a track keeps past pressure beside its live edge: the groups consumers pin, and its
-//! history floor.
+//! floor.
 //!
 //! Both are bookkeeping alone: the track marks each group's copies as these report (see
 //! `cache::Mark`), which moves their bytes to the pool counters pressure spares, and passes
@@ -9,9 +9,10 @@
 //! and served again later is not pinned by it. It lapses once the track's retention passes,
 //! so a stalled consumer cannot hold memory indefinitely.
 //!
-//! The floor names the newest groups behind the live edge that its track's history spans,
-//! oldest first. The track admits each group the live edge leaves behind and drops the oldest
-//! once the ones after it span the history alone.
+//! The floor names the newest groups behind the live edge that the pool's floor duration
+//! spans, oldest first, on a track that entered on a local link. The track admits each group
+//! the live edge leaves behind and drops the oldest once the ones after it span the floor
+//! alone.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -100,7 +101,7 @@ impl Pins {
 	}
 }
 
-/// A track's history floor.
+/// A track's floor.
 #[derive(Default)]
 pub(super) struct Floor {
 	/// The groups it keeps, oldest first.
