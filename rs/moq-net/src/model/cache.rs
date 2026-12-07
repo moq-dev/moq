@@ -363,47 +363,50 @@ impl Pool {
 
 	/// Change the capacity. `None` makes the pool unbounded.
 	///
-	/// A shrink below what is cached evicts the stalest unprotected groups before returning,
-	/// tracks idle or not, until usage is back within the target or nothing evictable is
-	/// left: every live track's newest group stays. Only tracks opened while the pool had a
-	/// capacity or an expiry are reached; the rest pay as they write. Takes track locks: call
-	/// with none held.
+	/// A capacity below what is cached evicts the stalest unprotected groups before
+	/// returning, tracks idle or not, until usage is back within the target or nothing
+	/// evictable is left: every live track's newest group stays. A resize to the same
+	/// capacity retries what aged since. Only tracks opened while the pool had a capacity
+	/// or an expiry are reached; the rest pay as they write. Takes track locks: call with
+	/// none held.
 	pub fn resize(&self, capacity: impl Into<Option<u64>>) {
 		let capacity = capacity.into().unwrap_or(u64::MAX);
-		let previous = self.inner.capacity.swap(capacity, Ordering::Relaxed);
-		if capacity < previous {
-			self.reclaim();
-		}
+		self.inner.capacity.store(capacity, Ordering::Relaxed);
+		self.reclaim();
 	}
 
 	/// Evict toward [`Self::target`] across every registered track, without waiting for a
 	/// write: what a shrink owes is paid even while publishers are idle.
 	///
-	/// Each round offers every track that can still pay an equal share of the excess, paid
-	/// stalest first and only with whole groups past the pool's mean access time, never
-	/// readers' records, frames being read, or a live edge. A track's last victim may
-	/// overshoot its share, but the pass stops at the first track that finds the pool within
-	/// its target, so the whole pass overshoots by at most one group. A track that pays
-	/// nothing leaves the rounds; once none is left, what remains is fresh or protected, and
-	/// writes pay it as they come.
+	/// Each round splits the excess among the tracks that paid in the last and offers every
+	/// track that share, paid stalest first and only with whole groups past the pool's mean
+	/// access time, never readers' records, frames being read, or a live edge. Every track
+	/// stays in the rounds: evicting raises the mean, so a track with nothing stale in one
+	/// round may have some in the next. A track's last victim may overshoot its share, but
+	/// each pays at most what is still owed and the pass stops at the first track that finds
+	/// the pool within its target, so the whole pass overshoots by at most one group. Once a
+	/// round frees nothing, what remains is fresh or protected, and writes pay it as they come.
 	fn reclaim(&self) {
 		if self.excess().is_none() {
 			return;
 		}
 		self.reclaim_held();
-		let mut tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
-		while let Some(excess) = self.excess()
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
+		let mut payers = tracks.len();
+		while payers > 0
+			&& let Some(excess) = self.excess()
 			&& self.reclaimable() > 0
-			&& !tracks.is_empty()
 		{
-			let count = u64::try_from(tracks.len()).unwrap_or(u64::MAX);
-			let share = excess.div_ceil(count);
-			// Each track pays at most what is still owed, so one that overshoots its share
-			// leaves the rest less to pay.
-			tracks.retain(|track| match self.excess() {
-				None => true,
-				Some(excess) => track.reclaim(share.min(excess)) > 0,
-			});
+			let share = excess.div_ceil(u64::try_from(payers).unwrap_or(u64::MAX));
+			payers = 0;
+			for track in &tracks {
+				let Some(owed) = self.excess() else {
+					return;
+				};
+				if track.reclaim(share.min(owed)) > 0 {
+					payers += 1;
+				}
+			}
 		}
 	}
 

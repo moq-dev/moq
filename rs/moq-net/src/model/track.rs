@@ -32722,6 +32722,39 @@ mod test {
 		assert!(subscriber.assert_group().start > 0, "evicted group is not delivered");
 	}
 
+	/// A track with nothing stale in a shrink's first round still pays in a later one: the
+	/// stale groups another track evicted no longer hold the pool's mean access time down.
+	#[test]
+	fn a_shrink_retries_tracks_the_rising_mean_makes_stale() {
+		let config = cache::Config::default()
+			.with_capacity(u64::MAX / 2)
+			.with_expiry(cache::DEFAULT_EXPIRY);
+		let pool = cache::Pool::new(config);
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let mut a = Producer::new(broadcast.clone(), "a", Info::timed());
+		let mut b = Producer::new(broadcast, "b", Info::timed());
+		for _ in 0..3 {
+			finished_group(&mut b, 10_000);
+		}
+		pool.step(Duration::from_secs(1));
+		for _ in 0..4 {
+			finished_group(&mut a, 10_000);
+		}
+		finished_group(&mut b, 10_000);
+
+		// Room for the two live edges alone: b's old groups go first, then a's.
+		let group = 10_000 + cache::ENTRY_OVERHEAD;
+		pool.resize(2 * group + cache::ENTRY_OVERHEAD);
+		assert!(
+			pool.used() <= 2 * group + 2 * cache::ENTRY_OVERHEAD,
+			"the shrink evicted down to the live edges: {}",
+			pool.used()
+		);
+	}
+
 	/// A shrink below what idle tracks cache evicts their stalest groups at once, across
 	/// tracks and with no write behind it, keeping every live edge.
 	#[test]

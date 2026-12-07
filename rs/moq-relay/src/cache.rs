@@ -142,7 +142,7 @@ impl Config {
 
 		let mut governed = None;
 		if let Some(headroom) = headroom {
-			let pressure = Pressure::arm();
+			let pressure = Pressure::arm()?;
 			tracing::info!(?capacity, headroom, ?pressure, "cache governor enabled");
 			let mut sys = system()?;
 			let memory = move || available(&mut sys);
@@ -211,50 +211,24 @@ enum Pressure {
 	/// PSI triggers on this process's cgroup and the host, which fire when memory
 	/// pressure stalls tasks there.
 	#[cfg(target_os = "linux")]
-	Psi(psi::Triggers),
+	Psi(psi::Watch),
 	/// No trigger could be armed (not Linux, no PSI, or not permitted to arm one):
 	/// re-sample every [`FALLBACK_INTERVAL`] instead.
 	Interval,
 }
 
 impl Pressure {
-	/// Arm PSI triggers where the host offers them, or fall back to the interval.
-	fn arm() -> Self {
+	/// Watch PSI triggers where the host offers them, or fall back to the interval.
+	fn arm() -> anyhow::Result<Self> {
 		#[cfg(target_os = "linux")]
-		if let Some(triggers) = psi::Triggers::arm() {
-			return Self::Psi(triggers);
+		if let Some(watch) =
+			psi::Watch::start().map_err(|err| anyhow::anyhow!("failed to watch memory pressure: {err}"))?
+		{
+			return Ok(Self::Psi(watch));
 		}
-		Self::Interval
+		Ok(Self::Interval)
 	}
 
-	/// Start watching, once the governor runs.
-	fn watch(self) -> Watch {
-		match self {
-			#[cfg(target_os = "linux")]
-			Self::Psi(triggers) => Watch::Psi(triggers.watch().expect("watch memory pressure triggers")),
-			Self::Interval => Watch::Interval,
-		}
-	}
-}
-
-impl std::fmt::Debug for Pressure {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			#[cfg(target_os = "linux")]
-			Self::Psi(triggers) => triggers.fmt(f),
-			Self::Interval => write!(f, "every {FALLBACK_INTERVAL:?}"),
-		}
-	}
-}
-
-/// A started [`Pressure`].
-enum Watch {
-	#[cfg(target_os = "linux")]
-	Psi(psi::Watch),
-	Interval,
-}
-
-impl Watch {
 	/// Resolve once memory may have tightened outside the pool.
 	async fn fired(&mut self) {
 		match self {
@@ -268,6 +242,16 @@ impl Watch {
 				}
 			}
 			Self::Interval => kio::clock::sleep(FALLBACK_INTERVAL).await,
+		}
+	}
+}
+
+impl std::fmt::Debug for Pressure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			#[cfg(target_os = "linux")]
+			Self::Psi(watch) => watch.fmt(f),
+			Self::Interval => write!(f, "every {FALLBACK_INTERVAL:?}"),
 		}
 	}
 }
@@ -295,9 +279,8 @@ async fn governor(
 	pool: cache::PoolWeak,
 	capacity: Option<u64>,
 	headroom: u64,
-	pressure: Pressure,
+	mut pressure: Pressure,
 ) {
-	let mut watch = pressure.watch();
 	let step = step(headroom);
 
 	loop {
@@ -332,7 +315,7 @@ async fn governor(
 					return;
 				}
 			}
-			() = watch.fired() => {}
+			() = pressure.fired() => {}
 		}
 	}
 }

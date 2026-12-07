@@ -24,65 +24,69 @@ const TRIGGER: &[u8] = b"some 100000 2000000\0";
 /// The host-wide pressure file, which counts every task's stalls.
 const HOST: &str = "/proc/pressure/memory";
 
-/// Armed triggers, not yet watched.
-pub(super) struct Triggers(Vec<(PathBuf, File)>);
-
-impl Triggers {
-	/// Arm a trigger on this process's own cgroup and one on the host, keeping each
-	/// that arms. `None` when neither does: no PSI, cgroup v1, or not permitted.
-	pub(super) fn arm() -> Option<Self> {
-		let mut paths = Vec::new();
-		if let Some(cgroup) = own_cgroup() {
-			paths.push(cgroup.join("memory.pressure"));
-		}
-		paths.push(PathBuf::from(HOST));
-
-		let mut armed = Vec::new();
-		for path in paths {
-			match open(&path) {
-				Ok(file) => armed.push((path, file)),
-				Err(err) => tracing::debug!(path = %path.display(), %err, "memory pressure trigger unavailable"),
-			}
-		}
-		(!armed.is_empty()).then_some(Self(armed))
-	}
-
-	/// Watch every trigger from a thread of its own blocked in `poll(2)`, so the governor
-	/// runs on any executor (the cluster driver needs no Tokio runtime).
-	pub(super) fn watch(self) -> io::Result<Watch> {
-		let (stop, hangup) = UnixStream::pair()?;
-		// One slot: a wake already pending covers any that fire before the governor takes it.
-		let (fired, wakes) = mpsc::channel(0);
-		let files = self.0.into_iter().map(|(_, file)| file).collect();
-		std::thread::Builder::new()
-			.name("moq-relay-psi".into())
-			.spawn(move || wait(files, hangup, fired))?;
-		Ok(Watch { wakes, _stop: stop })
-	}
-}
-
-impl std::fmt::Debug for Triggers {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_list()
-			.entries(self.0.iter().map(|(path, _)| path.display()))
-			.finish()
-	}
-}
-
-/// Watched triggers. Dropping it ends the watching thread.
+/// Armed triggers, watched from a thread of their own blocked in `poll(2)` so the
+/// governor runs on any executor (the cluster driver needs no Tokio runtime). Dropping it
+/// ends the thread and disarms the triggers.
 pub(super) struct Watch {
+	paths: Vec<PathBuf>,
 	wakes: mpsc::Receiver<io::Result<()>>,
 	// Dropping it hangs up the thread's end, which wakes the thread to return.
 	_stop: UnixStream,
 }
 
 impl Watch {
+	/// Arm a trigger on this process's own cgroup and one on the host, keeping each that
+	/// arms, and start watching them. `None` when neither arms: no PSI, cgroup v1, or not
+	/// permitted.
+	pub(super) fn start() -> io::Result<Option<Self>> {
+		let mut candidates = Vec::new();
+		if let Some(cgroup) = own_cgroup() {
+			candidates.push(cgroup.join("memory.pressure"));
+		}
+		candidates.push(PathBuf::from(HOST));
+
+		let mut paths = Vec::new();
+		let mut files = Vec::new();
+		for path in candidates {
+			match open(&path) {
+				Ok(file) => {
+					paths.push(path);
+					files.push(file);
+				}
+				Err(err) => tracing::debug!(path = %path.display(), %err, "memory pressure trigger unavailable"),
+			}
+		}
+		if files.is_empty() {
+			return Ok(None);
+		}
+
+		let (stop, hangup) = UnixStream::pair()?;
+		// One slot: a wake already pending covers any that fire before the governor takes it.
+		let (fired, wakes) = mpsc::channel(0);
+		std::thread::Builder::new()
+			.name("moq-relay-psi".into())
+			.spawn(move || wait(files, hangup, fired))?;
+		Ok(Some(Self {
+			paths,
+			wakes,
+			_stop: stop,
+		}))
+	}
+
 	/// Resolve once any trigger fires, or with the error that one reports.
 	pub(super) async fn fired(&mut self) -> io::Result<()> {
 		self.wakes
 			.next()
 			.await
 			.unwrap_or_else(|| Err(io::Error::other("memory pressure watch ended")))
+	}
+}
+
+impl std::fmt::Debug for Watch {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_list()
+			.entries(self.paths.iter().map(|path| path.display()))
+			.finish()
 	}
 }
 
@@ -149,14 +153,12 @@ fn open(path: &Path) -> io::Result<File> {
 mod tests {
 	use super::*;
 
-	/// Every trigger that arms is watched outside any async runtime, so the governor never
+	/// Whatever triggers arm are watched outside any async runtime, so the governor never
 	/// fails starting on a host that offers PSI. A host without it arms none, which the
 	/// governor answers with its interval.
 	#[test]
 	fn armed_triggers_watch_without_a_runtime() {
-		if let Some(triggers) = Triggers::arm() {
-			drop(triggers.watch().expect("watch"));
-		}
+		drop(Watch::start().expect("watch"));
 	}
 
 	/// The trigger the kernel parses, after it NUL-terminates the buffer in place, keeps
