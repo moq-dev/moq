@@ -396,6 +396,33 @@ def siblings(cpu):
     return cpus(path.read_text()) - {cpu} if path.exists() else set()
 
 
+class Watch:
+    """How busy the pinned CPU's SMT siblings were since the pass started, which names why a pass was noisy."""
+
+    def __init__(self, cpu):
+        self.cpus = sorted(siblings(cpu))
+        self.start = self.sample()
+
+    def sample(self):
+        times = {}
+        for line in Path("/proc/stat").read_text().splitlines():
+            name, *fields = line.split()
+            if name.startswith("cpu") and name[3:].isdigit() and int(name[3:]) in self.cpus:
+                values = list(map(int, fields))
+                times[int(name[3:])] = (sum(values), values[3] + values[4])  # total, idle + iowait
+        return times
+
+    def describe(self):
+        now = self.sample()
+        parts = []
+        for cpu in self.cpus:
+            total = now[cpu][0] - self.start[cpu][0]
+            idle = now[cpu][1] - self.start[cpu][1]
+            if total:
+                parts.append(f"CPU {cpu}, its SMT sibling, was {1 - idle / total:.0%} busy")
+        return f" ({'; '.join(parts)})" if parts else ""
+
+
 def perf_stat(binary, events, args, cpu, scratch):
     """One pinned `perf stat` run's counts by event, refusing any event the kernel multiplexed."""
     out = scratch / "perf.csv"
@@ -479,7 +506,7 @@ def check_events():
             raise Refused(f"this CPU has no {name} event: the hardware pass counts AMD Zen's instruction-cache refills")
 
 
-def counters(sets, cpu, repetitions, scratch):
+def counters(sets, cpu, repetitions, scratch, watch):
     """Cycles, refills, and branch misses per instruction for every counter row, A/A'd over the copies."""
     figures = []
     for bench, row in COUNTER_ROWS:
@@ -509,17 +536,21 @@ def counters(sets, cpu, repetitions, scratch):
                 if spread(values) > REPEAT_LIMIT and metric != "branch misses/instruction":
                     raise Refused(
                         f"{row}: repetitions of one binary spread {spread(values):.1%} in {metric}, "
-                        f"past {REPEAT_LIMIT:.0%}: the host was not quiet"
+                        f"past {REPEAT_LIMIT:.0%}: the host was not quiet{watch.describe()}"
                     )
                 medians[i] = statistics.median(values)
-            figures.append(side_figure(row, metric, sets, medians, judged=metric != "branch misses/instruction"))
+            figures.append(
+                side_figure(row, metric, sets, medians, judged=metric != "branch misses/instruction", watch=watch)
+            )
         for event in REPORTED:
             medians = {i: reported[i][event] / statistics.median(c["instructions:u"] for c in runs[i]) for i in runs}
-            figures.append(side_figure(row, f"{event.split(':')[0]}/instruction", sets, medians, judged=False))
+            figures.append(
+                side_figure(row, f"{event.split(':')[0]}/instruction", sets, medians, judged=False, watch=watch)
+            )
     return figures
 
 
-def side_figure(row, metric, sets, medians, judged):
+def side_figure(row, metric, sets, medians, judged, watch):
     figure = Figure(
         row,
         metric,
@@ -530,12 +561,12 @@ def side_figure(row, metric, sets, medians, judged):
     if judged and figure.noise > AA_LIMIT:
         raise Refused(
             f"{row}: copies of one side spread {figure.noise:.1%} in {metric}, "
-            f"past {AA_LIMIT:.0%}: the host was not quiet"
+            f"past {AA_LIMIT:.0%}: the host was not quiet{watch.describe()}"
         )
     return figure
 
 
-def timing(sets, cpu, scratch):
+def timing(sets, cpu, scratch, watch):
     """Criterion's thread-CPU estimate per iteration, every copy, base and head alternating."""
     figures = []
     order = [
@@ -558,7 +589,7 @@ def timing(sets, cpu, scratch):
             )
             estimates[i] = criterion_estimate(home)
         log(f"timed {row}")
-        figures.append(side_figure(row, "time/iteration (ns)", sets, estimates, judged=True))
+        figures.append(side_figure(row, "time/iteration (ns)", sets, estimates, judged=True, watch=watch))
     return figures
 
 
@@ -743,7 +774,8 @@ def main(argv=None):
                 log(f"hardware pass on CPU {cpu}, its SMT siblings {sorted(siblings(cpu)) or 'none'} left idle")
                 lock()
                 sets = copies(binaries, args.copies, scratch)
-                figures = counters(sets, cpu, args.repetitions, scratch) + timing(sets, cpu, scratch)
+                watch = Watch(cpu)
+                figures = counters(sets, cpu, args.repetitions, scratch, watch) + timing(sets, cpu, scratch, watch)
                 hardware = dict(cpu=cpu, copies=args.copies, repetitions=args.repetitions, figures=figures)
                 relays = relay(sides.base, scratch)
         if missed or (hardware and any(f.miss for f in hardware["figures"])):
