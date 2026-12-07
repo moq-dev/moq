@@ -371,7 +371,10 @@ async fn a_slow_reader_falls_off_without_slowing_the_fast_one() {
 				fell => break fell,
 			}
 		};
-		assert!(warm < 3, "{version}: the slow reader read {warm} frames from the warm head");
+		assert!(
+			warm < 3,
+			"{version}: the slow reader read {warm} frames from the warm head"
+		);
 		assert!(
 			matches!(fell, Err(moq_net::Error::Stream(moq_net::StreamError::Evicted))),
 			"{version}: the slow reader got {fell:?}"

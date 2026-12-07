@@ -2661,7 +2661,10 @@ impl Producer {
 		// Room for the batch and its slots, or for as much of it as fits: its own front
 		// sheds once committed.
 		let slots = (count * size_of::<Entry>()) as u64;
-		state.trim(stored.saturating_add(slots).min(MAX_CACHE_BYTES), self.handle.state.wanted());
+		state.trim(
+			stored.saturating_add(slots).min(MAX_CACHE_BYTES),
+			self.handle.state.wanted(),
+		);
 
 		// The last frame's tick, reused below so settling does not re-read the clock.
 		let mut now = None;
@@ -3624,7 +3627,7 @@ impl Handle {
 	}
 
 	/// Whether this copy keeps a warm head below a shed gap.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "async"))]
 	pub(super) fn warm(&self) -> usize {
 		self.state.read().warm.len()
 	}
@@ -6237,6 +6240,8 @@ impl Cursor {
 				self.compressed || self.alive.meta,
 			) > 0
 		{
+			// The batch is the reader's whatever the copy sheds, as `pace` counts it.
+			self.reading.at(index + self.prefetch.len());
 			self.refresh_if_stale();
 			let (frames, bytes) = self.prefetch.buffered();
 			stats.frames(frames);
@@ -6278,6 +6283,7 @@ impl Cursor {
 
 		// The refill already updated the eviction rank under the group lock.
 		self.reading.refresh(self.cache.pool().now());
+		self.reading.at(index + self.prefetch.len());
 
 		// A fresh batch was just filled (empty only on a clean end). Count the whole
 		// batch once here, under no lock, so the drained pops that follow stay free.

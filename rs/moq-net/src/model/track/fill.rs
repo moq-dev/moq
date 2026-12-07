@@ -849,7 +849,9 @@ impl FillState {
 			.filter(|(_, pending)| {
 				pending.flight
 					&& pending.start.group == key
-					&& frame.checked_sub(pending.start.frame).is_some_and(|behind| behind <= NEAR)
+					&& frame
+						.checked_sub(pending.start.frame)
+						.is_some_and(|behind| behind <= NEAR)
 					&& !pending.result.read().resolved.contains(&key)
 			})
 			.max_by_key(|(_, pending)| pending.start.frame);
