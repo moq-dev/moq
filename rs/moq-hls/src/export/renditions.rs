@@ -652,6 +652,32 @@ impl Producer {
 		}
 	}
 
+	/// Be ready once every enabled text rendition lists a segment of its own, or is refused, so the
+	/// first manifest a DASH player loads carries its text adaptation sets: a player keeps the sets
+	/// of the first manifest, and a text rendition lists only once the media passed its declared
+	/// lag. A lazy one lists only on demand, so it is not waited for.
+	#[cfg_attr(
+		not(feature = "server"),
+		allow(dead_code, reason = "only the `server` feature uses it")
+	)]
+	#[cfg_attr(test, kio::wrapper)]
+	pub(crate) fn poll_subtitled(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let poll = self.state.poll_ref(waiter, |current| {
+			let waiting = current.listed().0.values().any(|rendition| {
+				rendition.kind == Kind::Text
+					&& rendition.is_enabled()
+					&& !rendition.is_lazy()
+					&& rendition.poll_refused(waiter).is_pending()
+					&& rendition.poll_represented(waiter).is_pending()
+			});
+			if waiting { Poll::Pending } else { Poll::Ready(()) }
+		});
+		match poll {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		}
+	}
+
 	/// Enroll freshly created renditions with what their siblings share, and start following
 	/// their own records.
 	///

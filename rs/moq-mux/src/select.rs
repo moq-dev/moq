@@ -42,7 +42,7 @@ impl Broadcast {
 		self
 	}
 
-	/// Narrow text renditions by `text`; without it every text rendition is kept.
+	/// Narrow text renditions by `text`; without it every text rendition in a known container is kept.
 	pub fn text(mut self, text: Text) -> Self {
 		self.text = Some(text);
 		self
@@ -74,12 +74,12 @@ impl Broadcast {
 				.retain(|name, config| audio.matches(name, config)),
 			None => catalog.audio.renditions.clear(),
 		}
-		if let Some(text) = &self.text {
-			catalog
-				.text
-				.renditions
-				.retain(|name, config| text.matches(name, config));
-		}
+		// Without criteria every text rendition is kept, save one in a container no exporter reads.
+		let text = self.text.clone().unwrap_or_default();
+		catalog
+			.text
+			.renditions
+			.retain(|name, config| text.matches(name, config));
 	}
 }
 
@@ -218,6 +218,18 @@ mod tests {
 		Broadcast::default().retain(&mut catalog);
 		assert!(catalog.video.renditions.is_empty());
 		assert!(catalog.audio.renditions.is_empty());
+	}
+
+	#[test]
+	fn text_keeps_every_rendition_in_a_known_container() {
+		let mut catalog = catalog(vec![], vec![]);
+		let known = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		let mut future = known.clone();
+		future.container = serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap();
+		catalog.text.renditions.insert("en".into(), known);
+		catalog.text.renditions.insert("fr".into(), future);
+		Broadcast::default().retain(&mut catalog);
+		assert_eq!(catalog.text.renditions.keys().collect::<Vec<_>>(), ["en"]);
 	}
 
 	#[test]

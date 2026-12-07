@@ -139,6 +139,8 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	// A player keeps the adaptation sets of the first manifest it loads, so wait for one video
 	// init rather than every init: a stuck rendition never holds a sibling that can play.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.video_init()).await;
+	// Likewise for text: one that lists after the first manifest never reaches its player.
+	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.subtitled()).await;
 	match broadcaster.manifest(query) {
 		Ok(Some(manifest)) => mpd(manifest),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),

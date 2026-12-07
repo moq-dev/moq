@@ -145,6 +145,11 @@ impl Writer {
 	}
 
 	fn push(&mut self, cue: Cue) -> crate::Result<()> {
+		// A cue whose inline timestamps don't parse can't be clipped into its samples, so it is
+		// refused here, which ends only this track, rather than failing the export when written.
+		if text::has_timestamp(&cue.text) {
+			text::clip(&cue.text, Timestamp::ZERO..Timestamp::ZERO).map_err(text::Error::InvalidVtt)?;
+		}
 		let start = super::timestamp_ticks(cue.start, TIMESCALE)?;
 		let end = super::timestamp_ticks(cue.end, TIMESCALE)?;
 		if !self.splitter.push(start, end, cue) {
@@ -409,6 +414,15 @@ mod tests {
 				.push(Cue::new(Timestamp::ZERO, Timestamp::from_millis(1000).unwrap(), text))
 				.is_err()
 		);
+	}
+
+	#[test]
+	fn a_cue_with_an_unparsable_timestamp_is_refused_on_entry() {
+		let mut writer = Writer::new(&TextFormat::Vtt).unwrap();
+		let end = Timestamp::from_millis(1000).unwrap();
+		assert!(writer.push(Cue::new(Timestamp::ZERO, end, "I <3 you")).is_err());
+		assert!(!writer.holds(), "nothing reaches a sample");
+		assert!(writer.push(Cue::new(Timestamp::ZERO, end, "I &lt;3 you")).is_ok());
 	}
 
 	#[test]

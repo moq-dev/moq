@@ -90,23 +90,23 @@ pub struct Export<S: Stream> {
 	delay: Delay,
 	fragment_duration: Option<Duration>,
 
-	/// The tracks being read, by rendition name. Before the init a rendition that leaves the
+	/// The tracks being read, by rendition. Before the init a rendition that leaves the
 	/// catalog is dropped; after it, the track moves to `departed` once written out.
-	tracks: HashMap<String, Fmp4Track>,
+	tracks: HashMap<Key, Fmp4Track>,
 
 	/// Renditions that left the catalog after the init, kept out of the polled set so one
 	/// returning reuses its track. A late rendition that wrote nothing is dropped instead,
 	/// so a publisher cycling names holds only what it recorded.
-	departed: HashMap<String, Fmp4Track>,
+	departed: HashMap<Key, Fmp4Track>,
 
 	/// Renditions that joined after the init while a declared track of their medium still
 	/// reads: each waits to continue a declared track of its medium that fails
 	/// ([`Phase::Lost`]), and fails the export once none is left that could.
-	spares: HashMap<String, Rendition>,
+	spares: HashMap<Key, Rendition>,
 
 	/// Renditions ignored while still listed: a failed one a spare replaced, one whose track
 	/// failed before the init described it, or a text rendition that joined after the init.
-	retired: HashSet<String>,
+	retired: HashSet<Key>,
 
 	init: Init,
 
@@ -188,7 +188,7 @@ impl Init {
 /// A fragment cut from one track's run of samples, on its way to the caller.
 struct Cut {
 	/// The rendition the samples were read from.
-	name: String,
+	key: Key,
 	track_id: u32,
 	/// The samples the fragment carries.
 	samples: u64,
@@ -271,11 +271,25 @@ enum Rendition {
 }
 
 /// The kind of media a track carries, ordered as the init declares them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Medium {
 	Video,
 	Audio,
 	Text,
+}
+
+/// A rendition by medium and name. The medium tells apart renditions of different media sharing
+/// a name, such as English audio and English captions.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+	medium: Medium,
+	name: String,
+}
+
+impl std::fmt::Display for Key {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.name)
+	}
 }
 
 impl Rendition {
@@ -991,13 +1005,13 @@ impl<S: Stream> Export<S> {
 			// track that holds its share parks instead.
 			let waiting = !self.init.written();
 			let mut lost = Vec::new();
-			for (name, track) in &mut self.tracks {
+			for (key, track) in &mut self.tracks {
 				if track.pending.is_some() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
 					continue;
 				}
 				if track.text.is_some() {
 					if let Some(err) = track.read_text(waiter, waiting)? {
-						lost.push((name.clone(), err));
+						lost.push((key.clone(), err));
 					}
 					continue;
 				}
@@ -1005,7 +1019,7 @@ impl<S: Stream> Export<S> {
 					let event = match subscription.source.poll_event(waiter) {
 						Poll::Ready(Err(err)) if subscription.source.lost() => {
 							track.lose();
-							lost.push((name.clone(), err));
+							lost.push((key.clone(), err));
 							break;
 						}
 						event => event?,
@@ -1014,7 +1028,7 @@ impl<S: Stream> Export<S> {
 						Poll::Ready(Some(Event::Frame { frame, .. })) => {
 							// A keyframe may carry new parameter sets, so check it still matches.
 							if !track.described() || frame.keyframe {
-								track.describe(name)?;
+								track.describe(&key.name)?;
 								if !track.described() {
 									continue;
 								}
@@ -1055,8 +1069,8 @@ impl<S: Stream> Export<S> {
 				}
 			}
 			let mut continued = false;
-			for (name, err) in lost {
-				continued |= self.survive(&name, err)?;
+			for (key, err) in lost {
+				continued |= self.survive(&key, err)?;
 			}
 			// A track that ended may have been the last a spare could continue. A continued track's
 			// new source is read before parking, since nothing else would wake the export for it.
@@ -1096,10 +1110,10 @@ impl<S: Stream> Export<S> {
 
 			// 4. A closed group is complete even when the track remains live. Emit it
 			// (or an ended track's tail) once no other track holds earlier content.
-			if let Some(name) = self.completed_fragment() {
-				let track = self.tracks.get_mut(&name).unwrap();
+			if let Some(key) = self.completed_fragment() {
+				let track = self.tracks.get_mut(&key).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, None)?;
 				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
@@ -1112,16 +1126,16 @@ impl<S: Stream> Export<S> {
 			let chosen = self
 				.tracks
 				.iter()
-				.filter_map(|(name, t)| {
+				.filter_map(|(key, t)| {
 					let f = t.pending.as_ref()?;
-					Some((crate::container::time(f.timestamp)?, t.medium, name.clone()))
+					Some((crate::container::time(f.timestamp)?, key.clone()))
 				})
 				.min()
-				.map(|(_, _, name)| name);
+				.map(|(_, key)| key);
 
-			if let Some(name) = chosen {
+			if let Some(key) = chosen {
 				let frag = self.fragment_duration;
-				let track = self.tracks.get_mut(&name).unwrap();
+				let track = self.tracks.get_mut(&key).unwrap();
 				let frame = track.pending.take().unwrap();
 				// A zero cap emits one sample at a time. Unknown video duration still
 				// needs a successor timestamp or endpoint before it can be encoded.
@@ -1129,7 +1143,7 @@ impl<S: Stream> Export<S> {
 					if let Some(batch) = track.buffer.take() {
 						// A catalog change can leave buffered frames behind. Drain them
 						// first and retry this frame on the next poll.
-						let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+						let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, Some(&frame))?;
 						track.pending = Some(frame);
 						cut
 					} else if track.medium == Medium::Video && frame.duration.is_none() {
@@ -1140,11 +1154,11 @@ impl<S: Stream> Export<S> {
 							independent: frame.keyframe,
 							frames: vec![frame],
 						};
-						emit_fragment(&name, track, &mut self.sequence_number, batch, None)?
+						emit_fragment(&key, track, &mut self.sequence_number, batch, None)?
 					}
 				} else if should_flush(&track.buffer, &frame, frag) {
 					let batch = track.buffer.take().unwrap();
-					let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
+					let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, Some(&frame))?;
 					// The flushed run is done; the incoming frame opens the next buffer.
 					track.buffer.push(frame);
 					cut
@@ -1166,17 +1180,17 @@ impl<S: Stream> Export<S> {
 			let flushable = self
 				.tracks
 				.iter()
-				.filter_map(|(name, t)| {
+				.filter_map(|(key, t)| {
 					let first = crate::container::time(t.buffer.first()?.timestamp)?;
-					(t.finished() || t.buffer.is_closed()).then(|| (first, t.medium, name.clone()))
+					(t.finished() || t.buffer.is_closed()).then(|| (first, key.clone()))
 				})
 				.min()
-				.map(|(_, _, name)| name);
+				.map(|(_, key)| key);
 
-			if let Some(name) = flushable {
-				let track = self.tracks.get_mut(&name).unwrap();
+			if let Some(key) = flushable {
+				let track = self.tracks.get_mut(&key).unwrap();
 				let batch = track.buffer.take().unwrap();
-				let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, None)?;
+				let cut = emit_fragment(&key, track, &mut self.sequence_number, batch, None)?;
 				if let Some(chunk) = self.deliver(cut) {
 					return Poll::Ready(Ok(Some(chunk)));
 				}
@@ -1210,7 +1224,7 @@ impl<S: Stream> Export<S> {
 	/// Hand a fragment to the caller, counting its samples as written.
 	fn write(&mut self, cut: Cut) -> Chunk {
 		let row = self.stats.tracks.entry(cut.track_id).or_default();
-		row.rendition = cut.name;
+		row.rendition = cut.key.name;
 		row.samples += cut.samples;
 		Chunk::Fragment(cut.fragment)
 	}
@@ -1221,29 +1235,29 @@ impl<S: Stream> Export<S> {
 			.tracks
 			.iter()
 			.filter(|(_, track)| !track.described())
-			.map(|(name, _)| name.clone())
+			.map(|(key, _)| key.name.clone())
 			.collect();
 		names.sort();
 		names
 	}
 
 	/// The earliest completed group or ended track tail, if no track holds earlier content.
-	fn completed_fragment(&self) -> Option<String> {
+	fn completed_fragment(&self) -> Option<Key> {
 		let earliest = self.tracks.values().filter_map(Fmp4Track::next_start).min()?;
 		self.tracks
 			.iter()
-			.filter_map(|(name, track)| {
+			.filter_map(|(key, track)| {
 				let first = crate::container::time(track.buffer.first()?.timestamp)?;
 				// A stopped track's pending frame joins its buffer first.
 				let complete = (track.finished() && track.pending.is_none())
 					|| track.buffer.is_closed()
 					|| (self.fragment_duration == Some(Duration::ZERO)
 						&& track.buffer.last().is_some_and(|frame| frame.duration.is_some()));
-				complete.then_some((first, track.medium, name))
+				complete.then_some((first, key))
 			})
-			.filter(|(start, _, _)| *start <= earliest)
+			.filter(|(start, _)| *start <= earliest)
 			.min()
-			.map(|(_, _, name)| name.clone())
+			.map(|(_, key)| key.clone())
 	}
 
 	fn update_catalog(&mut self, catalog: &Catalog) -> Result<()> {
@@ -1283,46 +1297,48 @@ impl<S: Stream> Export<S> {
 		let mut listed = HashSet::new();
 		let mut spares = HashMap::new();
 		for (name, config) in video.chain(audio).chain(text) {
-			// A name several media use is the video one, else the audio one.
-			if active.contains(&name) || !listed.insert(name.clone()) || self.retired.contains(&name) {
+			let key = Key {
+				medium: config.medium(),
+				name,
+			};
+			let name = &key.name;
+			listed.insert(key.clone());
+			if self.retired.contains(&key) {
 				continue;
 			}
-			if !self.tracks.contains_key(&name)
-				&& !self.departed.contains_key(&name)
-				&& self.init.written()
-				&& !self.late
+			if !self.tracks.contains_key(&key) && !self.departed.contains_key(&key) && self.init.written() && !self.late
 			{
 				// Text is no medium a spare continues, and a late one is not worth failing for.
 				if config.medium() == Medium::Text {
 					tracing::warn!(track = %name, "text rendition joined after the init; ignoring it");
-					self.retired.insert(name);
+					self.retired.insert(key);
 					continue;
 				}
-				if !self.spares.contains_key(&name) {
+				if !self.spares.contains_key(&key) {
 					tracing::warn!(track = %name, "rendition joined after the init; it waits to continue a failed one");
 				}
-				spares.insert(name, config);
+				spares.insert(key, config);
 				continue;
 			}
-			if !self.tracks.contains_key(&name)
-				&& let Some(track) = self.departed.remove(&name)
+			if !self.tracks.contains_key(&key)
+				&& let Some(track) = self.departed.remove(&key)
 			{
-				self.tracks.insert(name.clone(), track);
+				self.tracks.insert(key.clone(), track);
 			}
 			let moved = self
 				.tracks
-				.get(&name)
+				.get(&key)
 				.and_then(Fmp4Track::subscription)
-				.is_some_and(|subscription| !config.read_by(&subscription.source, &self.source, &name));
+				.is_some_and(|subscription| !config.read_by(&subscription.source, &self.source, name));
 			// Before the init nothing of a moved rendition went out, so it starts over as a new one.
 			if moved && let Init::Waiting { queued, .. } = &mut self.init {
-				self.tracks.remove(&name);
-				queued.retain(|cut| cut.name != name);
+				self.tracks.remove(&key);
+				queued.retain(|cut| cut.key != key);
 			}
-			match self.tracks.get_mut(&name) {
-				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(&name, config)?,
+			match self.tracks.get_mut(&key) {
+				Some(track) if track.subscription().is_some() && !moved => track.reconfigure(name, config)?,
 				Some(track) => {
-					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+					let Some(source) = config.subscribe(&self.source, name, self.delay)? else {
 						continue;
 					};
 					// The publisher still caches the group the rendition left on, which a fresh
@@ -1336,21 +1352,21 @@ impl<S: Stream> Export<S> {
 						Phase::Departed(resume) => source.resuming(&resume),
 						Phase::Stopped => source,
 					};
-					track.rejoin(&name, config, source)?;
+					track.rejoin(name, config, source)?;
 				}
 				None => {
 					// Subscribe via ExportSource, which applies any per-codec transform
 					// (Annex-B → length-prefixed) at pull time.
-					let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+					let Some(source) = config.subscribe(&self.source, name, self.delay)? else {
 						continue;
 					};
 					let mut track = Fmp4Track::new(source, config, self.next_track_id)?;
 					self.next_track_id += 1;
-					track.describe(&name)?;
-					self.tracks.insert(name.clone(), track);
+					track.describe(name)?;
+					self.tracks.insert(key.clone(), track);
 				}
 			}
-			active.insert(name);
+			active.insert(key);
 		}
 
 		match &mut self.init {
@@ -1358,8 +1374,8 @@ impl<S: Stream> Export<S> {
 				// The init declared these tracks, so keep them for a rendition that returns.
 				// Ending the subscription writes out what was already read. A failed track stays
 				// for a spare to continue, which may join as its rendition leaves.
-				for (name, track) in &mut self.tracks {
-					if !active.contains(name) && !track.lost() {
+				for (key, track) in &mut self.tracks {
+					if !active.contains(key) && !track.lost() {
 						track.depart();
 					}
 				}
@@ -1367,23 +1383,23 @@ impl<S: Stream> Export<S> {
 				let drained = self
 					.tracks
 					.extract_if(|_, track| track.subscription().is_none() && !track.holds());
-				for (name, track) in drained {
+				for (key, track) in drained {
 					if track.written.is_some() || track.track_id < *first_late {
-						self.departed.insert(name, track);
+						self.departed.insert(key, track);
 					}
 				}
 			}
 			Init::Waiting { queued, .. } => {
-				self.tracks.retain(|name, _| active.contains(name));
-				queued.retain(|cut| active.contains(&cut.name));
+				self.tracks.retain(|key, _| active.contains(key));
+				queued.retain(|cut| active.contains(&cut.key));
 			}
 		}
-		self.retired.retain(|name| listed.contains(name));
+		self.retired.retain(|key| listed.contains(key));
 		self.spares = spares;
 		self.settle_spares().map(|_| ())
 	}
 
-	/// Whether the export outlives the failure of track `name`, which ended it.
+	/// Whether the export outlives the failure of the track under `key`, which ended it.
 	///
 	/// A spare of its medium continues it at once. Otherwise, while another track still reads,
 	/// only that rendition ends: a publisher that loses a source, such as a microphone, may list
@@ -1391,15 +1407,15 @@ impl<S: Stream> Export<S> {
 	/// export's, as before.
 	///
 	/// Returns whether a spare continued a track, whose new source has yet to be polled.
-	fn survive(&mut self, name: &str, err: crate::Error) -> Result<bool> {
+	fn survive(&mut self, key: &Key, err: crate::Error) -> Result<bool> {
 		// Before the init a track that could not be described declares nothing, and its rendition
 		// is not read again while the publisher keeps it listed.
 		if !self.init.written()
-			&& let Some(track) = self.tracks.get(name)
+			&& let Some(track) = self.tracks.get(key)
 			&& !track.described()
 		{
-			self.tracks.remove(name);
-			self.retired.insert(name.to_string());
+			self.tracks.remove(key);
+			self.retired.insert(key.clone());
 		}
 		let continued = self.settle_spares()?;
 		if !self
@@ -1409,8 +1425,8 @@ impl<S: Stream> Export<S> {
 		{
 			return Err(err);
 		}
-		if self.tracks.get(name).is_some_and(Fmp4Track::lost) {
-			tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
+		if self.tracks.get(key).is_some_and(Fmp4Track::lost) {
+			tracing::warn!(track = %key, %err, "rendition failed; the export keeps its other media");
 		}
 		Ok(continued)
 	}
@@ -1422,13 +1438,13 @@ impl<S: Stream> Export<S> {
 	/// spare with none of these is a new rendition the init never declared, which fails the
 	/// export. Returns whether a spare continued a track, whose new source has yet to be polled.
 	fn settle_spares(&mut self) -> Result<bool> {
-		let mut names: Vec<String> = self.spares.keys().cloned().collect();
-		names.sort();
+		let mut keys: Vec<Key> = self.spares.keys().cloned().collect();
+		keys.sort();
 		let mut continued = false;
-		for name in names {
-			let of = self.spares[&name].medium();
+		for key in keys {
+			let of = key.medium;
 			let medium = |track: &Fmp4Track| track.medium == of;
-			let pick = |tracks: &HashMap<String, Fmp4Track>, phase: fn(&Phase) -> bool| {
+			let pick = |tracks: &HashMap<Key, Fmp4Track>, phase: fn(&Phase) -> bool| {
 				tracks
 					.iter()
 					.filter(|(_, track)| medium(track) && phase(&track.phase))
@@ -1442,18 +1458,18 @@ impl<S: Stream> Export<S> {
 				.any(|track| medium(track) && matches!(track.phase, Phase::Reading(_)));
 			let lost = pick(&self.tracks, |phase| matches!(phase, Phase::Lost(_)));
 			let track = match lost {
-				Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
+				Some(previous) => self.tracks.remove(&previous).map(|track| (previous, track)),
 				None if reading => continue,
 				None => match pick(&self.tracks, |phase| matches!(phase, Phase::Departed(_))) {
-					Some(key) => self.tracks.remove(&key).map(|track| (key, track)),
-					None => pick(&self.departed, |_| true).and_then(|key| self.departed.remove_entry(&key)),
+					Some(previous) => self.tracks.remove(&previous).map(|track| (previous, track)),
+					None => pick(&self.departed, |_| true).and_then(|previous| self.departed.remove_entry(&previous)),
 				},
 			};
 			let Some((previous, mut track)) = track else {
-				return Err(Error::TrackAdded(name).into());
+				return Err(Error::TrackAdded(key.name).into());
 			};
-			let config = self.spares.remove(&name).expect("a listed spare");
-			let Some(source) = config.subscribe(&self.source, &name, self.delay)? else {
+			let config = self.spares.remove(&key).expect("a listed spare");
+			let Some(source) = config.subscribe(&self.source, &key.name, self.delay)? else {
 				// The catalog entry names no track to read, so the declared track stays as it was.
 				match track.phase {
 					Phase::Departed(_) if track.subscription().is_none() && track.buffer.is_empty() => {
@@ -1471,10 +1487,10 @@ impl<S: Stream> Export<S> {
 				Phase::Departed(resume) => source.resuming(&resume),
 				_ => unreachable!("picked a lost or departed track"),
 			};
-			tracing::info!(track = %name, replaces = %previous, "continuing a declared rendition");
+			tracing::info!(track = %key, replaces = %previous, "continuing a declared rendition");
 			track.moved();
-			track.rejoin(&name, config, source)?;
-			self.tracks.insert(name, track);
+			track.rejoin(&key.name, config, source)?;
+			self.tracks.insert(key, track);
 			continued = true;
 		}
 		Ok(continued)
@@ -1642,7 +1658,7 @@ fn encode_fragment(
 /// wrote. A keyframe presents after every frame decoded before it, so only a source that
 /// went back in time breaks this, such as a resubscription replaying cached groups.
 fn emit_fragment(
-	name: &str,
+	key: &Key,
 	track: &mut Fmp4Track,
 	sequence_number: &mut u32,
 	batch: Batch,
@@ -1662,7 +1678,7 @@ fn emit_fragment(
 		let start = Duration::try_from(first.timestamp)?;
 		if independent && start <= written {
 			return Err(Error::TrackRewound {
-				track: name.to_string(),
+				track: key.name.clone(),
 				start,
 				written,
 			}
@@ -1683,7 +1699,7 @@ fn emit_fragment(
 	let samples = frames.len() as u64;
 	let data = encode_fragment(track, sequence_number, frames, independent)?;
 	Ok(Cut {
-		name: name.to_string(),
+		key: key.clone(),
 		track_id: track.track_id,
 		samples,
 		fragment: Fragment {

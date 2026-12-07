@@ -3355,6 +3355,36 @@ async fn sparse_text_holds_back_nothing() {
 	);
 }
 
+/// A text rendition sharing its name with a media one, as English audio and English captions both
+/// named `en` may, still gets its own `wvtt` track: tracks are keyed by medium and name.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
+	let mut live = Live::avc3();
+	let video = live.track.name().to_string();
+	let mut text = live.add_track(".captions", |catalog, track| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.track = Some(track);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(video.clone(), config);
+	});
+	for i in 0..3u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	text.write(text_frame(500, b"hello")).unwrap();
+	text.write(text_frame(1500, b"")).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = text.finish().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let text = handler_trak(&init, b"text").tkhd.track_id;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, text), [(500, 1000, vttc("hello"))]);
+	assert_eq!(track_samples(&fragments, video).len(), 3);
+}
+
 /// A frame the text format refuses fails the text track alone, and the video plays on.
 #[tokio::test(start_paused = true)]
 async fn a_malformed_text_frame_fails_only_its_track() {
