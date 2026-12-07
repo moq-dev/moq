@@ -37,8 +37,12 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// Two releases that each receive every object before its deadline write the same bytes; where
 /// each held an object's successor when it came due, at the same times
 /// too, so a delay longer than the arrival jitter by a PCR interval keeps them in step. An
-/// object that arrives past its deadline is dropped and counted; the output shows a continuity
-/// error there, since nothing is rewritten, and carries on with the next object. A PCR clock
+/// object that arrives past its deadline is held for up to a delay: if what follows lags as a
+/// source that paused and resumed where it stopped, the clock re-anchors a delay behind it and
+/// nothing is lost; otherwise the late objects are dropped and counted, and the output shows a
+/// continuity error there, since nothing is rewritten, and carries on with the next object. A
+/// lag that holds again before the re-anchored clock has steered fails with
+/// [`Error::Lag`](crate::Error::Lag). A PCR clock
 /// break opens a new clock. The bytes carry the break as the source sent it.
 ///
 /// A [`Follower`](super::Follower) carries it across its broadcast's returns and, when
@@ -76,6 +80,9 @@ pub struct Release {
 	/// object dropped late, or a switch of track, so the next one read is no successor to spread
 	/// up to.
 	lost: bool,
+	/// The objects the jitter buffer had dropped when the last one was read, so those a held
+	/// lag drops when it settles count as a loss too.
+	dropped: u64,
 	/// The track's gaps when the last object was read.
 	skipped: u64,
 	/// The object going out, a run at a time.
@@ -234,7 +241,8 @@ impl Spread {
 impl Release {
 	/// Subscribe to the catalog of `source`, waiting for a Hang passthrough or MSFTS track.
 	///
-	/// Each object is written `delay` after its PCR time; late objects are dropped.
+	/// Each object is written `delay` after its PCR time; late objects are dropped, unless they
+	/// show the source paused, which re-anchors the clock (see [`Release`]).
 	#[cfg(feature = "async")]
 	pub async fn new(source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
 		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
@@ -258,6 +266,7 @@ impl Release {
 			delay,
 			jitter,
 			lost: false,
+			dropped: 0,
 			skipped: 0,
 			spread: None,
 			timer: None,
@@ -352,6 +361,7 @@ impl Release {
 		if self.spread.is_none()
 			&& let Poll::Ready(ready) = self.jitter.poll_next(waiter)
 		{
+			let ready = ready?;
 			self.released = true;
 			// No delay releases an object as it arrives, ahead of its deadline, and none is spread
 			// up to an object that follows a loss, whose interval the source spent elsewhere.
@@ -417,7 +427,8 @@ impl Release {
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
-				let lost = std::mem::take(&mut self.lost);
+				let lost = std::mem::take(&mut self.lost) || self.jitter.dropped() > self.dropped;
+				self.dropped = self.jitter.dropped();
 				let arrived = arrived.max(self.subscribed);
 				let arrival = Arrival {
 					arrived,
