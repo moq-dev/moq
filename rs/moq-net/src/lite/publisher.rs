@@ -57,7 +57,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then does a publication outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
+	/// outside our grant abort.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
@@ -261,8 +262,9 @@ pub(super) struct Publisher {
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
-	/// Aborts the session on a publication outside our grant (dialing side only), boxed
-	/// because a server holds none and its state is most of this struct.
+	/// Aborts the session on a publication outside our grant (dialing side only, and not on
+	/// a cluster link), boxed because a server holds none and its state is most of this
+	/// struct.
 	enforce: Option<Box<Enforce>>,
 }
 
@@ -273,7 +275,10 @@ impl Publisher {
 		// across every session, required for cross-session loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
 		let accept = config.session.clone();
-		let enforce = (config.client && config.version.has_auth()).then(Box::<Enforce>::default);
+		// A cluster link serves every broadcast its origin holds, so a grant narrower than
+		// that only bounds what crosses: the answer leaves the rest out.
+		let enforce = (config.client && config.version.has_auth() && config.origin.link() == origin::Link::Local)
+			.then(Box::<Enforce>::default);
 		Self {
 			enforce,
 			shared: Arc::new(Shared {
