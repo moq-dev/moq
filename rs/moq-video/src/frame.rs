@@ -906,18 +906,24 @@ impl I420 {
 	/// The bring-your-own-pixels entry point for an image you rendered or decoded
 	/// yourself: wrap the result in [`Surface::I420`] and a [`Frame`] to encode it.
 	/// `stride` is the source row pitch in bytes, at least `width * 3`, so a
-	/// padded buffer (a GPU readback, a sub-rectangle) converts in place. Both
-	/// dimensions must be even and non-zero, and `rgb` must hold `height` rows.
+	/// buffer with padded rows (a GPU readback) converts in place. `rgb` must
+	/// hold `stride * height` bytes, padding of the last row included. Both
+	/// dimensions must be even and non-zero, so a caller rendering at an odd
+	/// size (a resizable window) crops or pads to an even one first.
 	///
 	/// `color`'s matrix and range pick the conversion and the whole value labels
 	/// the result, which an encoder writes into the bitstream, so the samples and
-	/// their label cannot disagree. Pass [`Color::infer`] for the conventional
-	/// choice by resolution. The RGB values are taken as already gamma-encoded,
+	/// their label cannot disagree. [`Color::infer`] picks the matrix by
+	/// resolution, as [`Surface::rgba`] does, but labels standard-definition
+	/// frames with BT.601 primaries. sRGB content has BT.709 primaries at any
+	/// size, so pass [`Color::BT709`] for it, or
+	/// `Color { primaries: Primaries::Bt709, ..Color::infer(size) }` to keep the
+	/// matrix the size suggests. The RGB values are taken as already gamma-encoded,
 	/// what an 8-bit image holds, so no transfer function is applied. Each chroma
 	/// sample is the average of its 2x2 block. The conversion is SIMD where the
 	/// CPU supports it.
 	pub fn from_rgb(rgb: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(size, color, "RGB", |planar, range, matrix| {
+		Self::convert(rgb, stride, size, color, "RGB", |planar, range, matrix| {
 			rgb_to_yuv420(planar, rgb, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -926,7 +932,7 @@ impl I420 {
 	/// I420 in `color`. `stride` is at least `width * 4`; otherwise the same as
 	/// [`from_rgb`](Self::from_rgb).
 	pub fn from_rgba(rgba: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(size, color, "RGBA", |planar, range, matrix| {
+		Self::convert(rgba, stride, size, color, "RGBA", |planar, range, matrix| {
 			rgba_to_yuv420(planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -935,7 +941,7 @@ impl I420 {
 	/// BGRX) to I420 in `color`. `stride` is at least `width * 4`; otherwise the
 	/// same as [`from_rgb`](Self::from_rgb).
 	pub fn from_bgra(bgra: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(size, color, "BGRA", |planar, range, matrix| {
+		Self::convert(bgra, stride, size, color, "BGRA", |planar, range, matrix| {
 			bgra_to_yuv420(planar, bgra, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -950,12 +956,23 @@ impl I420 {
 	/// Run one of the `yuv` crate's RGB to 4:2:0 conversions straight into a
 	/// tightly packed buffer, labelled with the `color` it converted to.
 	fn convert(
+		pixels: &[u8],
+		stride: u32,
 		size: Size,
 		color: Color,
 		what: &str,
 		convert: impl FnOnce(&mut YuvPlanarImageMut<'_, u8>, YuvRange, YuvStandardMatrix) -> Result<(), YuvError>,
 	) -> Result<Self, Error> {
 		size.validate(what)?;
+		// `yuv` accepts a last row without its padding but then skips the
+		// final row pair, leaving it black, so insist on whole rows.
+		let needed = stride as usize * size.height as usize;
+		if pixels.len() < needed {
+			return Err(Error::codec(anyhow::anyhow!(
+				"{what} {size} to I420: {} bytes, need {needed} for stride {stride}",
+				pixels.len()
+			)));
+		}
 		let (range, matrix) = color.yuv();
 		let mut data = vec![0u8; Self::len(size)?];
 		convert(&mut Self::planes(&mut data, size), range, matrix)
@@ -3363,10 +3380,7 @@ mod tests {
 		use crate::Color;
 		use crate::color::Range;
 
-		let full = |color: Color| Color {
-			range: Range::Full,
-			..color
-		};
+		let full = |color: Color| color.with_range(Range::Full);
 		let cases: [(Color, [u8; 3], [u8; 3]); 9] = [
 			(Color::BT601, [255, 0, 0], [81, 90, 240]),
 			(Color::BT601, [0, 255, 0], [145, 54, 34]),
@@ -3445,6 +3459,17 @@ mod tests {
 				.collect();
 			let strided = from_packed(layout, &padded, (row + pad) as u32, size, Color::BT601).unwrap();
 			assert_eq!(strided.data(), tight.data(), "{layout}: padding changed the picture");
+			assert!(
+				from_packed(
+					layout,
+					&padded[..padded.len() - pad],
+					(row + pad) as u32,
+					size,
+					Color::BT601
+				)
+				.is_err(),
+				"{layout}: last row without its padding"
+			);
 
 			let convert = |pixels: &[u8], stride: usize, size: Size| {
 				from_packed(layout, pixels, stride as u32, size, Color::BT601)
@@ -3472,10 +3497,7 @@ mod tests {
 		let rgb: Vec<u8> = (0..size.height)
 			.flat_map(|y| (0..size.width).flat_map(move |x| [(x * 4) as u8, (y * 5) as u8, (255 - x * 2 - y) as u8]))
 			.collect();
-		let full709 = Color {
-			range: Range::Full,
-			..Color::BT709
-		};
+		let full709 = Color::BT709.with_range(Range::Full);
 		for color in [Color::BT601, Color::BT709, full709] {
 			for (layout, packed) in packed_layouts(&rgb) {
 				let stride = size.width * bytes_per_pixel(layout);
