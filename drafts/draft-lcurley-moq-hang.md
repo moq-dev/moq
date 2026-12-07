@@ -316,6 +316,7 @@ Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `A
 - `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
+- An AAC frame's timestamp is the presentation time of its first decoded sample, encoder priming included: a publisher stamps frames earlier by its encoder's priming, so the priming lands before the first source sample, and consumers present decoded output at the frame timestamp without trimming.
 
 ### warmup {#field-warmup}
 Integer pre-roll in milliseconds (rounded up; absent or `0` = none) after a group start before decoded output is presentable without the previous group (e.g., `80` for Opus).
@@ -610,6 +611,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
+- An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
