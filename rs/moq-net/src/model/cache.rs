@@ -162,7 +162,8 @@ impl Config {
 /// [`Self::resize`] evicts across them at once. Idle expiration runs during
 /// [`Self::poll`]. The capacity is
 /// therefore a target usage converges toward, not a hard limit: carried debt, capped
-/// payments, and the always-protected live edge all let usage transiently exceed it.
+/// payments, and what pressure never evicts (live edges, consumer [`Pin`]s, and history
+/// floors) all let usage exceed it.
 #[derive(Clone)]
 pub struct Pool {
 	// Every track and handoff registry reaches back into group state, so the cell
@@ -459,7 +460,8 @@ impl Pool {
 	///
 	/// A capacity below what is cached evicts the stalest unprotected groups before
 	/// returning, tracks idle or not, until usage is back within the target or nothing
-	/// evictable is left: every live track's newest group stays. A resize to the same
+	/// evictable is left: every live track's newest group stays, as do consumer [`Pin`]s and
+	/// history floors (an unbudgeted session's only while they fit the new capacity). A resize to the same
 	/// capacity retries what aged since. Only tracks opened while the pool had a capacity
 	/// or an expiry are reached; the rest pay as they write. Takes track locks: call with
 	/// none held.
@@ -476,7 +478,8 @@ impl Pool {
 	/// track that share, paid stalest first and only with whole groups past the pool's mean
 	/// access time, never readers' records, frames being read, or a live edge. Every track
 	/// stays in the rounds: evicting raises the mean, so a track with nothing stale in one
-	/// round may have some in the next. A track's last victim may overshoot its share, but
+	/// round may have some in the next. Pinned groups and floors are passed over as live edges
+	/// are. A track's last victim may overshoot its share, but
 	/// each pays at most what is still owed and the pass stops at the first track that finds
 	/// the pool within its target, so the whole pass overshoots by at most one group. Once a
 	/// round frees nothing, what remains is fresh or protected, and writes pay it as they come.

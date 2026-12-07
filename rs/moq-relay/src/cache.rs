@@ -77,7 +77,8 @@ pub struct Config {
 	/// first thing reclaimed when the rest of the system needs it: a shrink evicts
 	/// idle groups at once. It is a target, not a guarantee: memory taken outside
 	/// the cache between samples can overshoot it, and the newest group of every
-	/// live track is kept past it, bounded per session by `limits.*.live_edges` instead.
+	/// live track is kept past it, bounded per session by `limits.*.live_edges` instead,
+	/// as are `history` floors and consumer pins (bounded by `pins`).
 	/// `capacity` caps that target.
 	/// "none" removes the governor, leaving the cache unbounded unless `capacity`
 	/// is set: an authenticated publisher can then grow the relay without limit.
@@ -443,6 +444,34 @@ mod tests {
 		let cache = config.init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(duration));
 		assert_eq!(cache.duration, Some(duration));
+	}
+
+	/// In-process consumers pin within a finite budget, 5% of memory by default, and a client's
+	/// tracks keep five seconds of history past pressure unless set otherwise.
+	#[test]
+	fn pins_need_a_finite_budget_and_history_defaults_to_five_seconds() {
+		let cache = Config::default().init().unwrap();
+		assert_eq!(cache.history, Duration::from_secs(5));
+
+		let none = Config {
+			pins: Some(Size::NONE),
+			..Default::default()
+		};
+		let err = none.init().err().expect("an unbounded pin budget is refused").to_string();
+		assert!(err.contains("cache.pins"), "{err}");
+
+		let off = Config {
+			pins: Some(Size::from(0)),
+			history: Some(Duration::ZERO.into()),
+			capacity: Some(Size::from(1 << 30)),
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		let cache = off.init().unwrap();
+		assert_eq!(cache.history, Duration::ZERO);
+		let (_broadcast, track) = track(&cache.pool);
+		append(&track, 0, 1_000);
+		assert!(track.consume().pin(..).is_none(), "a zero budget refuses every pin");
 	}
 
 	/// A zero capacity is zero bytes, and `none` is no capacity.

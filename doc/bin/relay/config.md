@@ -373,6 +373,8 @@ replacement is up and it carries no subscription or fetch.
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
 duration = "30s"                     # Set the cache idle window and cap every track's max age.
+history = "5s"                       # Keep this much recent history of every published track past pressure (the default).
+pins = "5%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
@@ -401,6 +403,7 @@ zero bytes is refused at startup, so write `"none"` to turn either off.
 up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
 stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
 waiting readers within the byte budget. Setting `duration` also caps how long
 a superseded group stays fresh. When it is unset, each track keeps its own max
@@ -426,6 +429,21 @@ Object when the FETCH leaves its end implicit and the track originates here or
 arrives over moq-lite. A reader who cannot replay the newest group asks for a
 new group on tracks that opt into refresh. Other readers who lose their group
 see `Evicted`.
+
+Pressure never evicts a track below a history floor: the newest groups behind
+its live edge spanning `history` (5s by default, `"0s"` for none, never more than
+the track's retention). Only tracks a client publishes keep one, since this relay
+is their origin; a peer's copy can be fetched again. Floors bill the publisher's
+`limits.client.live_edges`: a session past it first lets its floors be evicted,
+then sheds live edges. With `live_edges = "none"`, floors are kept only while
+they fit the target beside everything else pressure keeps. A consumer running in
+the relay process (a segmenter, a recorder) can also pin cached groups it still
+needs, within `pins` (5% of memory by default; a pin past it is refused, `"0"`
+refuses every pin, and `"none"` is refused at startup). A pin lapses on its own
+after the track's retention, so a stalled consumer cannot hold memory. Idle
+expiry still takes floors and pinned groups. A shrink below what pressure keeps
+evicts everything else and waits for pins to drop or lapse. The
+`moq_relay_cache_pinned_bytes` metric counts live edges, floors, and pins.
 
 While a group has readers, the relay receives at most 16 MB of it past the
 fastest one, then stops reading its stream until that reader catches up, so
