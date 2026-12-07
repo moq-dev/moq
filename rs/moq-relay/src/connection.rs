@@ -200,6 +200,7 @@ impl<R: Incoming> Serving<R> {
 			publisher,
 			subscriber,
 			stats,
+			limits,
 		} = admitted;
 
 		// Accept the connection.
@@ -209,7 +210,7 @@ impl<R: Incoming> Serving<R> {
 		//
 		// moq-net defaults the unset side to a fresh no-op origin, which is fine for a
 		// publish-only or subscribe-only session.
-		let mut request = request.with_stats(stats).with_limits(lifecycle.cluster.limits(&lease));
+		let mut request = request.with_stats(stats).with_limits(limits);
 		if let Some(subscriber) = subscriber {
 			request = request.with_publisher(subscriber);
 		}

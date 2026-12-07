@@ -1579,7 +1579,7 @@ impl Mesh {
 			DialCommand::Api(desired) => {
 				// A scope only the origin can refuse, such as overlapping mounts, rejects the
 				// whole list like any other invalid entry.
-				if let Some(err) = desired.values().find_map(|target| self.cluster.dialed(target).err()) {
+				if let Some(err) = desired.values().find_map(|target| self.cluster.scoped(target).err()) {
 					tracing::warn!(%err, "invalid cluster.api.url peer list; keeping current peers");
 					return;
 				}
@@ -1811,9 +1811,16 @@ pub(crate) struct StatsPaths {
 	pub roots: bool,
 }
 
-/// A gateway or network session admitted with its lease, scoped origins, and stats.
+/// An accepted session admitted with its lease, scoped origins, stats, and limits,
+/// from [`Cluster::scope`].
+///
+/// Hand [`publisher`](Self::publisher) to the session's `with_subscriber` and
+/// [`subscriber`](Self::subscriber) to its `with_publisher` (a relay subscribes to
+/// what its client publishes), along with [`stats`](Self::stats) and
+/// [`limits`](Self::limits), then hold it with
+/// [`connection::supervise`](crate::supervise) and the [`lease`](Self::lease).
 #[non_exhaustive]
-pub(crate) struct Admitted {
+pub struct Admitted {
 	/// The live authorization that must be held for the session's lifetime.
 	pub lease: auth::Lease,
 	/// Where an admitted publisher writes its broadcasts.
@@ -1822,16 +1829,34 @@ pub(crate) struct Admitted {
 	pub subscriber: Option<origin::Consumer>,
 	/// The session's root and tier attribution.
 	pub stats: moq_net::stats::Session,
+	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
+	/// link, [`Options::client`]'s otherwise.
+	pub limits: moq_net::session::Limits,
 }
 
-/// What a cluster peer link runs with, from [`Cluster::peer_link`].
+impl std::fmt::Debug for Admitted {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Admitted")
+			.field("root", &self.lease.granted().root)
+			.field("limits", &self.limits)
+			.finish_non_exhaustive()
+	}
+}
+
+/// A cluster peer link this process dials itself, from [`Cluster::peer_link`].
 ///
-/// Hand it to the session of a link this relay did not dial or accept itself,
-/// such as one over a transport the embedder runs: [`publisher`](Self::publisher)
-/// to its `with_publisher`, [`subscriber`](Self::subscriber) to its
-/// `with_subscriber`, and so on, on a [`moq_net::Client`] or an accepted
-/// [`moq_net::server::Handshake`].
-#[derive(Clone)]
+/// Hand clones of [`publisher`](Self::publisher) to each session's
+/// `with_publisher`, of [`subscriber`](Self::subscriber) to its `with_subscriber`,
+/// and of the [`limits`](Self::limits) and [`stats`](Self::stats) likewise, on the
+/// [`moq_net::Client`] the embedder dials with.
+///
+/// It counts in the relay's drain from the moment it is taken, as the relay's own
+/// dialed links do. Once [`Relay::shutdown`](crate::Relay::shutdown) starts, pass
+/// the live session to [`drain`](Self::drain); dropping it releases the count, such
+/// as when no session is up between reconnects. Never count a dialed link with
+/// [`Observer::serve`](crate::shutdown::Observer::serve): the drain waits for such a
+/// session to leave, and a neighbour never leaves a link, so every drain would run
+/// to its deadline.
 #[non_exhaustive]
 pub struct PeerLink {
 	/// Every route this relay offers the peer, hidden ones included.
@@ -1842,6 +1867,33 @@ pub struct PeerLink {
 	pub limits: moq_net::session::Limits,
 	/// The link's presence in the cluster's stats tier.
 	pub stats: moq_net::stats::Session,
+	/// The link's count in the relay's drain.
+	serving: crate::shutdown::Serving,
+}
+
+impl PeerLink {
+	/// Drains `session`, the link's live session, as the relay drains the links it
+	/// dials itself.
+	///
+	/// Sends the peer a GOAWAY, then closes the session once every accepted session
+	/// has left the relay and nothing reads through the link, so a neighbour whose
+	/// only route is this link keeps the broadcasts of publishers still moving off
+	/// this relay. Aborts the session at the drain's deadline. Returns once the
+	/// session has closed.
+	pub async fn drain(self, session: &moq_net::Session) {
+		self.serving.drain_dialed(session).await;
+	}
+}
+
+/// What a dialed link runs with; see [`Cluster::dialed`].
+struct Dialed {
+	/// Where the peer's routes land, unless the link imports nothing.
+	import: Option<origin::Producer>,
+	/// What the link offers the peer, unless it exports nothing.
+	export: Option<origin::Consumer>,
+	limits: moq_net::session::Limits,
+	stats: moq_net::stats::Session,
+	serving: crate::shutdown::Serving,
 }
 
 impl std::fmt::Debug for PeerLink {
@@ -1991,7 +2043,7 @@ impl Cluster {
 		};
 		for target in statics.values() {
 			cluster
-				.dialed(target)
+				.scoped(target)
 				.with_context(|| format!("invalid --cluster-connect peer {}", target.key))?;
 		}
 		Ok((cluster, Driver { work }))
@@ -2054,8 +2106,27 @@ impl Cluster {
 		Ok(admitted)
 	}
 
-	/// Resolve origin handles for a lease already admitted by a local relay rule.
-	pub(crate) fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
+	/// Returns the origin handles, stats, and limits for a session accepted under
+	/// `lease`, scoped to its grant and to the SETUP role in `request`.
+	///
+	/// For a session the embedder accepts itself, such as one on a transport the
+	/// relay has no listener for: take the lease from [`auth::Auth::admit`], or from
+	/// [`auth::Lease::new`] for a grant the embedder decided, such as a `peer` grant
+	/// for a cluster peer it authenticated. Then take the session's count with
+	/// [`Observer::serve`](crate::shutdown::Observer::serve) before the SETUP reply,
+	/// and hold the session with [`connection::supervise`](crate::supervise),
+	/// which brings revocation, re-checks, and the shutdown drain's GOAWAY.
+	///
+	/// The origins are fixed to the admitted grant, so they enforce it from the first
+	/// request. The relay's own listeners widen them to every path instead, since a
+	/// network session also checks each request against its live grant, which an
+	/// in-band AUTH may change; an embedder's session has no such check until a
+	/// re-check re-authorizes it. A re-check narrows the session in place, but a grant
+	/// wider than the admitted one takes a new session.
+	///
+	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
+	/// `request` asks for nor, without one, either direction.
+	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let token = lease.granted();
 		let publisher = self.publisher(token);
 		let subscriber = self.subscriber(token);
@@ -2107,6 +2178,7 @@ impl Cluster {
 			}),
 		};
 		Ok(Admitted {
+			limits: self.limits(&lease),
 			lease: lease.with_stats(stats.clone()),
 			publisher,
 			subscriber,
@@ -2181,47 +2253,37 @@ impl Cluster {
 		origin.scope(&token.root, &token.publish.path).ok()
 	}
 
-	/// Returns the origin handles, limits, and stats of a cluster peer link, as the
-	/// relay's own dials run with.
+	/// Returns the origin handles, limits, stats, and drain count of a cluster peer
+	/// link this process dials itself, as the relay's own dials run with.
 	///
-	/// For a link over a session the embedder established itself, dialed or
-	/// accepted, on a transport the relay has no listener or dialer for. The
-	/// embedder decides that the remote end is a cluster peer: the link reads every
-	/// broadcast, hidden ones included, and publishes anywhere. An `upstream` link
-	/// is never offered a route learned on another upstream link, as with
-	/// [`Peer::with_upstream`].
+	/// For a link over a session the embedder dials on a transport the relay has no
+	/// dialer for. The embedder decides that the remote end is a cluster peer: the
+	/// link reads every broadcast, hidden ones included, and publishes anywhere. A
+	/// [`Link::Upstream`](moq_auth::Link::Upstream) link is never offered a route
+	/// learned on another upstream link, as with [`Peer::with_upstream`]. A session
+	/// the embedder accepts goes through [`scope`](Self::scope) instead, under a
+	/// grant naming the link.
 	///
-	/// Each call starts a new presence in the stats; take one per link and keep it
-	/// across the link's reconnects.
+	/// Each call starts a new presence in the stats and a new count in the drain;
+	/// take one per link and keep it across the link's reconnects.
 	///
 	/// Pin the session's peer node with
-	/// [`Client::with_peer_node`](moq_net::Client::with_peer_node) or
-	/// [`Handshake::with_peer_node`](moq_net::server::Handshake::with_peer_node),
-	/// derived from the identity the transport authenticated, so reconnects and
-	/// redundant links to the same relay count as one peer and routes never loop
-	/// between them.
-	///
-	/// The relay does not track the session: its graceful shutdown neither waits for
-	/// the link nor sends it a GOAWAY. Watch [`Relay::shutdown`](crate::Relay::shutdown)
-	/// to close the link alongside the relay's own sessions.
-	pub fn peer_link(&self, upstream: bool) -> PeerLink {
-		// The peer's routes entered the cluster elsewhere. A peer that predates the
-		// hidden opt-in still discovers our hidden routes; see `Cluster::scope`.
-		let subscriber = match upstream {
-			true => self.origin.clone().with_link(origin::Link::Upstream),
-			false => self.origin.clone().with_link(origin::Link::Peer),
-		};
-		// Cluster peers carry no auth root, so presence is keyed under the empty root
-		// within the cluster tier.
-		let stats = self
-			.stats
-			.tier(self.cluster_tier())
-			.session(moq_net::stats::SessionInfo::new(Path::empty()));
+	/// [`Client::with_peer_node`](moq_net::Client::with_peer_node), derived from the
+	/// identity the transport authenticated, so reconnects and redundant links to the
+	/// same relay count as one peer and routes never loop between them.
+	pub fn peer_link(&self, link: moq_auth::Link) -> PeerLink {
+		let granted = PeerScope::default()
+			.granted(link)
+			.expect("an unscoped link is a valid grant");
+		let dialed = self
+			.dialed(&granted, origin::Priority::default())
+			.expect("an unscoped link exchanges both ways");
 		PeerLink {
-			publisher: subscriber.consume().with_hidden(true),
-			subscriber,
-			limits: self.shared.peer_limits,
-			stats,
+			publisher: dialed.export.expect("an unscoped link exports"),
+			subscriber: dialed.import.expect("an unscoped link imports"),
+			limits: dialed.limits,
+			stats: dialed.stats,
+			serving: dialed.serving,
 		}
 	}
 
@@ -2314,33 +2376,63 @@ impl Cluster {
 		grant
 	}
 
-	/// The root a dial of `target` is scoped to, plus the handles it lands the peer's
-	/// routes in and offers ours from, scoped as a grant would scope the peer dialing
-	/// in, either `None` when the link imports or exports nothing.
+	/// What a dialed link scoped as `granted` runs with: the handles it lands the
+	/// peer's routes in, ranked at `priority`, and offers ours from, scoped as the grant
+	/// would scope the peer dialing in, either `None` when the link imports or exports
+	/// nothing; and its limits, stats, and count in the drain. The relay's own dials
+	/// and [`Self::peer_link`] both take theirs from here.
 	///
 	/// The peer's routes entered the cluster elsewhere, and an upstream peer is never
 	/// offered another upstream's. A peer that predates the hidden opt-in still
 	/// discovers our hidden routes; see [`Self::scope`].
-	fn dialed(
+	fn dialed(&self, granted: &auth::Granted, priority: origin::Priority) -> anyhow::Result<Dialed> {
+		let (import, export) = self.handles(granted, priority)?;
+		// Cluster dials use their configured stats tier and record under the link's
+		// root, as an accepted peer with the same grant does, with an empty label.
+		// The link is one presence across reconnects: each session it dials records how it
+		// ended, and the last one to end decides whether the link failed.
+		let stats = self
+			.stats
+			.tier(self.cluster_tier())
+			.session(moq_net::stats::SessionInfo::new(Path::empty()).with_root(granted.root.clone()));
+		Ok(Dialed {
+			import,
+			export,
+			limits: self.shared.peer_limits,
+			stats,
+			// Counted before the first dial, so a drain that starts while the session
+			// connects still waits for it.
+			serving: self.shared.shutdown.serve_link(),
+		})
+	}
+
+	/// Check that the origin accepts `target`'s scope, such as mounts that do not
+	/// overlap, without starting a link.
+	fn scoped(&self, target: &DialTarget) -> anyhow::Result<()> {
+		self.handles(&target.granted()?, target.priority).map(drop)
+	}
+
+	/// The origin handles of a dialed link scoped as `granted`; see [`Self::dialed`].
+	fn handles(
 		&self,
-		target: &DialTarget,
-	) -> anyhow::Result<(Path, Option<origin::Producer>, Option<origin::Consumer>)> {
-		let granted = target.granted()?;
+		granted: &auth::Granted,
+		priority: origin::Priority,
+	) -> anyhow::Result<(Option<origin::Producer>, Option<origin::Consumer>)> {
 		let import = match granted.publish.path.is_empty() {
 			true => None,
 			false => {
-				let origin = self.publisher(&granted).context("cluster peer import scope refused")?;
-				Some(origin.with_priority(target.priority))
+				let origin = self.publisher(granted).context("cluster peer import scope refused")?;
+				Some(origin.with_priority(priority))
 			}
 		};
 		let export = match granted.subscribe.path.is_empty() {
 			true => None,
 			false => {
-				let origin = self.subscriber(&granted).context("cluster peer export scope refused")?;
+				let origin = self.subscriber(granted).context("cluster peer export scope refused")?;
 				Some(origin.consume().with_hidden(true))
 			}
 		};
-		Ok((granted.root, import, export))
+		Ok((import, export))
 	}
 
 	/// Resolve origin handles for an accepted LAN peer, its routes ranked at
@@ -2878,16 +2970,14 @@ impl Cluster {
 			}
 		};
 
-		let (root, import, export) = self.dialed(target)?;
-		// Cluster dials use their configured stats tier and record under the link's
-		// root, as an accepted peer with the same grant does, with an empty label.
-		// The link is one presence across reconnects: each session it dials records how it
-		// ended, and the last one to end decides whether the link failed.
-		let stats = self
-			.stats
-			.tier(self.cluster_tier())
-			.session(moq_net::stats::SessionInfo::new(Path::empty()).with_root(root));
-		let mut client = client.with_stats(stats).with_limits(self.shared.peer_limits);
+		let Dialed {
+			import,
+			export,
+			limits,
+			stats,
+			serving,
+		} = self.dialed(&target.granted()?, target.priority)?;
+		let mut client = client.with_stats(stats).with_limits(limits);
 		if let Some(export) = export {
 			client = client.with_publisher(export);
 		}
@@ -2901,9 +2991,6 @@ impl Cluster {
 		// from a session that could not renew its token in band is the same peer
 		// reconnecting: routes learned on either stay off both.
 		let client = client.with_peer_node(moq_net::NodeId::random());
-		// Counted by the relay's drain before the first dial, so a drain that starts
-		// while the session connects still waits for it.
-		let serving = self.shared.shutdown.serve_link();
 		// The GOAWAY lifecycle lives in the reconnect loop: on an upstream GOAWAY it
 		// dials the replacement while the old session keeps serving, so the old
 		// routes stay attached and the origin hands live tracks over at a group
@@ -5724,11 +5811,11 @@ mod tests {
 			.publisher(&client)
 			.expect("client")
 			.route(".hidden", Default::default());
-		let peer = cluster.peer_link(false);
+		let peer = cluster.peer_link(moq_auth::Link::Peer);
 		let _mesh = peer.subscriber.route("mesh", Default::default());
-		let core = cluster.peer_link(true);
+		let core = cluster.peer_link(moq_auth::Link::Upstream);
 		let _core = core.subscriber.route("core", Default::default());
-		let other = cluster.peer_link(true);
+		let other = cluster.peer_link(moq_auth::Link::Upstream);
 		assert_eq!(other.limits.announces, 7, "the peer limits");
 
 		let prefixes = |link: PeerLink| {

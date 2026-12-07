@@ -277,7 +277,10 @@ impl Observer {
 	/// One served after the deadline is closed at once and not counted: arrivals
 	/// a listener still lets through must not hold a drain that is past it.
 	///
-	/// A cluster link the relay dials is counted the same way, from before its first dial.
+	/// A cluster link the relay dials is counted the same way, from before its first dial,
+	/// but as a link, which the drain closes once the accepted sessions have left. Count
+	/// a link the embedder dials with [`Cluster::peer_link`](crate::cluster::Cluster::peer_link)
+	/// instead: counted here, the drain would wait for it to leave, which a neighbour never does.
 	pub fn serve(&self) -> Serving {
 		self.serve_as(false)
 	}
@@ -455,6 +458,53 @@ impl Observer {
 			tracing::debug!(%err, "dialed link did not leave before the drain deadline");
 		}
 	}
+
+	/// Drain the live session of a cluster link an embedder dialed, as
+	/// [`drain_link`](Self::drain_link) does one the relay dialed: a GOAWAY, then a
+	/// close once every accepted session has left and the session carries nothing,
+	/// or an abort at the deadline.
+	async fn drain_dialed(&self, session: &moq_net::Session, counted: bool) {
+		let now = Instant::now();
+		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
+		let _draining = counted.then(|| self.draining(deadline));
+
+		// A client never names a redirect and this runs once per link, so neither error
+		// is reachable; the deadline closes the session regardless.
+		let goaway = moq_net::goaway::Goaway::new().with_timeout(Some(deadline.saturating_duration_since(now)));
+		if let Err(err) = session.goaway(goaway) {
+			tracing::warn!(%err, "failed to drain dialed link");
+		}
+
+		let idle = async {
+			self.accepted_left().await;
+			kio::wait(|waiter| session.poll_idle(waiter)).await;
+		};
+		let expired = kio::clock::sleep_until(deadline);
+		tokio::pin!(expired);
+		tokio::select! {
+			biased;
+			_ = session.closed() => return,
+			() = &mut expired => {}
+			() = idle => {
+				tracing::debug!("drained dialed link carries nothing; closing");
+				// A clean close withdraws the link's announcements first, bounded by the
+				// same deadline.
+				tokio::select! {
+					biased;
+					res = session.clone().close() => {
+						if let Err(err) = res {
+							tracing::debug!(%err, "drained dialed link closed with an error");
+						}
+						return;
+					}
+					() = &mut expired => {}
+				}
+			}
+		}
+		tracing::debug!("dialed link did not leave before the drain deadline; closing");
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+		session.closed().await;
+	}
 }
 
 /// A session the drain waits on, from [`Observer::serve`].
@@ -490,6 +540,13 @@ impl Serving {
 	pub(crate) async fn drain_link(&self, link: moq_tokio::Connection) {
 		let counted = !matches!(self.count, Count::Uncounted);
 		self.shutdown.drain_link(link, counted).await;
+	}
+
+	/// Drain the live session of a cluster link an embedder dialed; see
+	/// [`Observer::drain_dialed`].
+	pub(crate) async fn drain_dialed(&self, session: &moq_net::Session) {
+		let counted = !matches!(self.count, Count::Uncounted);
+		self.shutdown.drain_dialed(session, counted).await;
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.
