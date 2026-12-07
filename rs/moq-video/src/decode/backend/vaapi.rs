@@ -168,7 +168,11 @@ impl Vaapi {
 			return None;
 		}
 
-		let exported = self.decoder.decode_exported(access_unit, key).and_then(share);
+		let exported = self
+			.decoder
+			.decode_exported(access_unit, key)
+			.map_err(anyhow::Error::from)
+			.and_then(share);
 		Some(self.exported(exported))
 	}
 
@@ -179,7 +183,11 @@ impl Vaapi {
 			return None;
 		}
 
-		let exported = self.decoder.flush_exported().and_then(share);
+		let exported = self
+			.decoder
+			.flush_exported()
+			.map_err(anyhow::Error::from)
+			.and_then(share);
 		Some(self.exported(exported))
 	}
 
@@ -189,9 +197,8 @@ impl Vaapi {
 	/// A driver can decode without being able to share what it decoded, and
 	/// native output permits CPU pictures, so until one picture
 	/// has come back that way a failure is read as this driver answering the
-	/// question. Losing the pictures of the call that found out beats losing the
-	/// stream, and the DPB is untouched by it: those pictures had already been
-	/// bumped out of it.
+	/// question. The decoder keeps the pictures of the call that found out
+	/// queued, so the first download after the switch hands them back.
 	///
 	/// Once a picture has come back the question is settled, and a later failure
 	/// is a decode error rather than a verdict on the driver. Reporting it as
