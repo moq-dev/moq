@@ -1381,6 +1381,16 @@ mod tests {
 			outlived.close();
 			assert_eq!(sorted(&outlived), ["audio0", "subs", "video0"]);
 		}
+		// Captions renamed after the media left keep only what was listed then and at close.
+		let renamed = |name: &str| {
+			let mut catalog = none.clone();
+			let subs = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+			catalog.text.renditions.insert(name.to_string(), subs);
+			catalog
+		};
+		let rotated = set(&[&captioned, &captions, &renamed("subs2"), &renamed("subs3")]);
+		rotated.close();
+		assert_eq!(sorted(&rotated), ["audio0", "subs", "subs3", "video0"]);
 
 		let cleared = set(&[&both, &none]);
 		cleared.clear();

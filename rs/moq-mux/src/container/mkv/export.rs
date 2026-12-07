@@ -273,17 +273,25 @@ impl MkvTrack {
 		name: &str,
 		waiter: &kio::Waiter,
 	) -> Result<Option<crate::Error>> {
+		if self.read != Read::Live {
+			return Ok(None);
+		}
 		if self.moved
 			&& let Some(catalog) = catalog
 		{
+			self.moved = false;
 			// A subtitle track its header entry no longer describes (a new format, label, or
-			// language) ends alone: captions never cost the media.
-			if Some(self.track_entry(catalog, &self.rendition)?) != self.entry {
+			// language, or none at all) ends alone: captions never cost the media.
+			let changed = match self.track_entry(catalog, &self.rendition) {
+				Ok(entry) if Some(&entry) == self.entry.as_ref() => None,
+				Ok(_) => Some(Error::TrackChanged(name.to_string()).into()),
+				Err(err) => Some(err),
+			};
+			if let Some(err) = changed {
 				self.read = Read::Lost;
 				self.source.stop();
-				return Ok(Some(Error::TrackChanged(name.to_string()).into()));
+				return Ok(Some(err));
 			}
-			self.moved = false;
 		}
 		let Some(cues) = self.cues.as_mut() else {
 			return Ok(None);

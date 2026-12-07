@@ -925,16 +925,24 @@ impl Producer {
 			.map(Arc::downgrade)
 			.collect();
 		let audio = std::mem::replace(&mut current.audio, audio);
-		// Only an update that leaves no media keeps what it removed: while any video or audio is
-		// listed, a removed rendition is gone for good. Captions outliving their media, as a
-		// transcript's last ones do, add to what is kept.
-		if current.renditions.keys().any(|(kind, _)| *kind != Kind::Text) {
+		// Only the update that leaves no media, or empties the set, keeps what it last listed:
+		// what it removed and the captions still listed. While any video or audio is listed, a
+		// removed rendition is gone for good, and later caption changes add nothing: `close`
+		// merges in only the captions listed then.
+		let media = |key: &Key| key.0 != Kind::Text;
+		if current.renditions.keys().any(media) {
 			current.emptied = None;
-		} else if !removed.is_empty() {
-			match current.emptied.as_mut() {
-				Some((kept, _)) => kept.extend(removed),
-				None => current.emptied = Some((removed, audio)),
-			}
+		} else if current.emptied.is_none()
+			&& (removed.keys().any(media) || (current.renditions.is_empty() && !removed.is_empty()))
+		{
+			let mut kept = removed;
+			kept.extend(
+				current
+					.renditions
+					.iter()
+					.map(|(key, rendition)| (key.clone(), rendition.clone())),
+			);
+			current.emptied = Some((kept, audio));
 		}
 	}
 }

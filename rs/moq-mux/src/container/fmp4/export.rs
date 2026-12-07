@@ -1431,8 +1431,14 @@ impl<S: Stream> Export<S> {
 		// and a media track's once no media still reads.
 		let media = |track: &&Fmp4Track| track.medium != Medium::Text;
 		let reading = |track: &Fmp4Track| matches!(track.phase, Phase::Reading(_));
+		// Media written out and departed from the catalog is media all the same.
+		let recorded = self
+			.tracks
+			.values()
+			.chain(self.departed.values())
+			.any(|track| media(&track));
 		let fatal = match key.medium {
-			Medium::Text => !self.tracks.values().any(|track| media(&track)) && !self.tracks.values().any(reading),
+			Medium::Text => !recorded && !self.tracks.values().any(reading),
 			Medium::Video | Medium::Audio => !self.tracks.values().filter(media).any(reading),
 		};
 		if fatal {
