@@ -263,7 +263,10 @@ mod tests {
 	#[test]
 	fn an_unmappable_channel_count_is_unsupported() {
 		// Seven channels have no channelConfiguration, so no backend can open them.
-		assert!(matches!(description(&catalog(2, 48_000, 7), 2), Err(Error::Unsupported(_))));
+		assert!(matches!(
+			description(&catalog(2, 48_000, 7), 2),
+			Err(Error::Unsupported(_))
+		));
 	}
 
 	#[test]

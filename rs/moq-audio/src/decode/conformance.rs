@@ -117,10 +117,7 @@ const SURROUND: &[(&str, Expect)] = &[
 /// pads the 962 frames of SBR delay FFmpeg emits as warmup.
 const HE: &[(&str, Expect)] = &[
 	("mediafoundation", Expect::Matches(Bound::exact(MEDIA_FOUNDATION_HE))),
-	(
-		"audiotoolbox",
-		Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0)),
-	),
+	("audiotoolbox", Expect::Matches(Bound::shifted(AUDIOTOOLBOX_HE, 962, 0))),
 ];
 /// HE-AAC signaled only in band: its config looks like stereo AAC-LC, so every
 /// backend that takes it plays the core.
@@ -474,7 +471,8 @@ async fn restarts_ready_the_same_outputs() {
 				let mut lengths = Vec::new();
 				for packet in &packets {
 					decoder.decode(packet).unwrap().unwrap();
-					lengths.extend(std::iter::from_fn(|| decoder.receive().unwrap()).map(|output| output.samples.len()));
+					lengths
+						.extend(std::iter::from_fn(|| decoder.receive().unwrap()).map(|output| output.samples.len()));
 				}
 				decoder.flush().unwrap();
 				lengths.extend(std::iter::from_fn(|| decoder.receive().unwrap()).map(|output| output.samples.len()));
@@ -491,7 +489,12 @@ async fn restarts_ready_the_same_outputs() {
 			);
 			decoder.decode(&packets[0]).unwrap().unwrap();
 			decoder.reset().unwrap();
-			assert!(decoder.receive().unwrap().is_none(), "{} {}", vector.name, candidate.name);
+			assert!(
+				decoder.receive().unwrap().is_none(),
+				"{} {}",
+				vector.name,
+				candidate.name
+			);
 			assert_eq!(
 				pass(&mut decoder),
 				fresh,

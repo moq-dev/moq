@@ -358,7 +358,10 @@ pub(crate) mod tests {
 			// an ideal full-scale sine.
 			let last = decoded.last().unwrap();
 			let rms = (last.iter().map(|s| s * s).sum::<f32>() / last.len() as f32).sqrt();
-			assert!((0.65..0.8).contains(&rms), "{name}: expected a full-scale sine, got {rms} RMS");
+			assert!(
+				(0.65..0.8).contains(&rms),
+				"{name}: expected a full-scale sine, got {rms} RMS"
+			);
 		}
 	}
 
@@ -380,7 +383,11 @@ pub(crate) mod tests {
 
 			let truncated = &AAC_FRAMES[0][..16];
 			let refused = decoder.decode(truncated);
-			assert!(matches!(refused, Err(Error::Decode(_))), "{}: {refused:?}", decoder.name());
+			assert!(
+				matches!(refused, Err(Error::Decode(_))),
+				"{}: {refused:?}",
+				decoder.name()
+			);
 
 			// A refused packet leaves the decoder usable.
 			let pcm = crate::single(decoder.decode_all(AAC_FRAMES[0]).unwrap()).samples;
