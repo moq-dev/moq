@@ -19,10 +19,6 @@ Steps:
 
 Public API: additive across `moq-ffi` and all 7 binding wrappers (sorts to `m2` additive). Wire: none.
 
-## Required
-
-- [Expose per-token auth verdicts](/quest/m3/net-token-verdicts.md) - lands `moq_net::auth::Tokens::watch` ([moq-dev/moq#10353](https://github.com/moq-dev/moq/pull/10353))
-
 ## Closes
 
 - [#10831](https://github.com/moq-dev/moq/issues/10831)
