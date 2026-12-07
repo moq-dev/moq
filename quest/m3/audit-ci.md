@@ -15,7 +15,7 @@ Baselines from the 2026-12-06 run (window 2026-11-06 to 2026-12-06, read from th
 
 Check first next run:
 
-- Kixel Quest dispatched 64 full Nightly runs as bisect steps on `kixel-bisect/*` branches from 2026-11-25 to 2026-11-29: 2,985 job-hours, 3.5 times a month of scheduled Nightly. None could finish green, since Nightly was already red. They stopped when kixel.quest deleted its regression investigations (kixel-ai/kixel.quest@664cdcd). The 64 leftover `kixel-bisect/regressions/*` branches were deleted on 2026-12-07. Recount `workflow_dispatch` runs on bot-created branches, and check any revived bisect passes a scope (the Instructions `benchmarks` input, or one Nightly job).
+- Kixel Quest dispatched 64 full Nightly runs as bisect steps on `kixel-bisect/*` branches from 2026-11-25 to 2026-11-29: 2,985 job-hours (about 218 jobs and 47 job-hours each, against a scheduled run's 28), 3.5 times a month of scheduled Nightly. None could finish green, since Nightly was already red. They stopped when kixel.quest deleted its regression investigations (kixel-ai/kixel.quest@664cdcd). The 64 leftover `kixel-bisect/regressions/*` branches were deleted after this run, leaving none; check none came back. Recount `workflow_dispatch` runs on bot-created branches, and check any revived bisect passes a scope (the Instructions `benchmarks` input, or one Nightly job).
 - Fuzz builds still compile cold: the maintainer picked the flake's dated nightly for them, but mbx bypasses cargo-fuzz's `-Cpasses=sancov-module` compilations ([moq-dev/moq#10258](https://github.com/moq-dev/moq/issues/10258#issuecomment-7470570095)). Check whether mbx models `-C passes` yet, and if so whether the pin landed.
 - Dispatches on `measure/*` branches edit `nightly.yml` down to one job first; they are scoped, not a bug.
 
@@ -27,7 +27,7 @@ Owned elsewhere, so recheck rather than refile: Nightly's always-red jobs and da
 
 ## Required
 
-- [m1](/quest/m1/README.md) - the run after the one that sat in m1
+- [Release cut](/quest/m3/release/cut.md) - the release in flight ships before this run starts
 
 ## Scheduled
 
