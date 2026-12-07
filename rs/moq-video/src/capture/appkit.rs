@@ -15,16 +15,11 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::Poll;
 
-use objc2::Message;
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXObserver, AXUIElement};
 use objc2_core_foundation::{
-	CFArray, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, CFType, kCFRunLoopCommonModes,
-	kCFRunLoopDefaultMode,
+	CFArray, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, CFType, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
 	CGBitmapContextCreate, CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayChangeSummaryFlags,
@@ -32,7 +27,7 @@ use objc2_core_graphics::{
 	kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-	NSBundle, NSNotification, NSNotificationName, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+	NSBundle, NSPoint, NSRect, NSSize, NSString,
 };
 
 use super::screencapture;
@@ -142,86 +137,6 @@ fn draw(picture: &objc2_core_graphics::CGImage, size: u32) -> Result<Icon, Error
 	Ok(Icon { width, height, rgba })
 }
 
-/// How long [`main_run_loop`] waits for the main run loop to take a turn.
-const MAIN_RUN_LOOP: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Fail unless the main run loop is running, naming `what` needs it.
-///
-/// AVFoundation, `NSWorkspace`, and CoreGraphics deliver their change
-/// notifications through it, so without one a watch would stay silent. A loop
-/// inside a turn passes at once, which includes a call from one of its own
-/// callbacks. Otherwise, since an app's main thread spends part of each turn
-/// outside the loop handling the event it took, this asks the loop to run a
-/// block rather than refusing on one sample.
-pub(super) async fn main_run_loop(what: &str) -> Result<(), Error> {
-	let refused = || {
-		Error::Unsupported(format!(
-			"{what} on macOS needs the main run loop running, as an app's is, since the system reports those changes through it"
-		))
-	};
-	let turned = match main_loop() {
-		None => return Err(refused()),
-		Some(MainLoop::Running) => return Ok(()),
-		Some(MainLoop::Probe(turned)) => turned,
-	};
-	let turned = kio::wait(|waiter| {
-		turned
-			.poll(waiter, |ran| match **ran {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
-			})
-			.map(|ran| ran.is_ok())
-	});
-	match kio::clock::timeout(MAIN_RUN_LOOP, turned).await {
-		Ok(true) => Ok(()),
-		Ok(false) | Err(_) => Err(refused()),
-	}
-}
-
-/// What [`main_loop`] found.
-enum MainLoop {
-	/// Inside a turn now, such as when asked from one of its callbacks.
-	Running,
-	/// Turns true once the loop runs the probe's block.
-	Probe(kio::Consumer<bool>),
-}
-
-/// The probe still queued on the main run loop, shared by every watch waiting
-/// on it, so a process whose loop never turns holds one block however often
-/// it asks.
-static PROBE: Mutex<Option<kio::Consumer<bool>>> = Mutex::new(None);
-
-/// Whether the main run loop is turning now, else a probe of its next turn;
-/// `None` without one. Synchronous, so no block or run loop is held across
-/// the caller's wait.
-fn main_loop() -> Option<MainLoop> {
-	let main = CFRunLoop::main()?;
-	if main.current_mode().is_some() {
-		return Some(MainLoop::Running);
-	}
-	let mut probe = PROBE.lock().unwrap();
-	// One that ran says only that the loop turned then, so ask again.
-	if let Some(queued) = probe.as_ref().filter(|queued| !*queued.read()) {
-		return Some(MainLoop::Probe(queued.clone()));
-	}
-	let ran = kio::Producer::new(false);
-	let turned = ran.consume();
-	let ran = Mutex::new(Some(ran));
-	let block = block2::RcBlock::new(move || {
-		if let Some(ran) = ran.lock().unwrap().take()
-			&& let Ok(mut ran) = ran.write()
-		{
-			*ran = true;
-		}
-	});
-	// SAFETY: kCFRunLoopCommonModes is a static CFString, and the run loop
-	// copies the block, which captures only owned, thread-safe values.
-	unsafe { main.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&block)) };
-	main.wake_up();
-	*probe = Some(turned.clone());
-	Some(MainLoop::Probe(turned))
-}
-
 /// Follow the desktop, learning of window changes as `events` says.
 pub(super) async fn watch(events: WindowEvents) -> Result<Watch<Desktop>, Error> {
 	if events == WindowEvents::Accessibility {
@@ -232,7 +147,7 @@ pub(super) async fn watch(events: WindowEvents) -> Result<Watch<Desktop>, Error>
 					.to_string(),
 			));
 		}
-		main_run_loop("following apps and displays through the Accessibility API").await?;
+		super::apple::main_run_loop("following apps and displays through the Accessibility API").await?;
 	}
 	let publisher = Publisher::new();
 	publisher.publish(screencapture::desktop().await?);
@@ -342,7 +257,7 @@ unsafe impl Send for Wake {}
 struct Observe {
 	signal: Arc<Signal>,
 	thread: Option<std::thread::JoinHandle<()>>,
-	_workspace: Observers,
+	_workspace: super::apple::Observers,
 }
 
 impl Observe {
@@ -363,7 +278,7 @@ impl Observe {
 		let mut this = Self {
 			signal: signal.clone(),
 			thread: Some(thread),
-			_workspace: Observers::default(),
+			_workspace: super::apple::Observers::default(),
 		};
 		started
 			.recv()
@@ -688,41 +603,6 @@ unsafe extern "C-unwind" fn display_changed(_: CGDirectDisplayID, _: CGDisplayCh
 	let signal = unsafe { &*(info as *const Signal) };
 	signal.changed.store(true, Ordering::Release);
 	signal.notify();
-}
-
-/// Notification observers, removed on drop.
-#[derive(Default)]
-pub(super) struct Observers(Vec<(Retained<objc2_foundation::NSNotificationCenter>, Token)>);
-
-/// What `addObserverForName:object:queue:usingBlock:` hands back.
-type Token = Retained<ProtocolObject<dyn NSObjectProtocol>>;
-
-// SAFETY: NSNotificationCenter is thread-safe, including removeObserver:, and
-// the tokens are only handed back to it.
-unsafe impl Send for Observers {}
-
-impl Observers {
-	/// Call `changed` on each `name` posted to `center`, on the posting thread.
-	pub fn observe(
-		&mut self,
-		center: &objc2_foundation::NSNotificationCenter,
-		name: &NSNotificationName,
-		changed: impl Fn() + 'static,
-	) {
-		let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| changed());
-		// SAFETY: the block is copied by the center and takes the declared argument.
-		let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
-		self.0.push((center.retain(), token));
-	}
-}
-
-impl Drop for Observers {
-	fn drop(&mut self) {
-		for (center, token) in self.0.drain(..) {
-			// SAFETY: `token` came from this center's addObserverForName.
-			unsafe { center.removeObserver(token.as_ref()) };
-		}
-	}
 }
 
 #[cfg(test)]

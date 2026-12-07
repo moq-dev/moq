@@ -28,6 +28,7 @@ use moq_net::Timestamp;
 #[cfg(any(
 	all(target_os = "linux", feature = "pipewire"),
 	target_os = "macos",
+	ios_capture,
 	target_os = "windows",
 	test
 ))]
@@ -98,6 +99,7 @@ impl FrameChannel {
 	#[cfg(any(
 		all(target_os = "linux", feature = "pipewire"),
 		target_os = "macos",
+		ios_capture,
 		target_os = "windows",
 		test
 	))]

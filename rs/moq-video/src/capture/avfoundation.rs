@@ -1,4 +1,4 @@
-//! Camera capture via AVFoundation (macOS), the zero-copy path.
+//! Camera capture via AVFoundation (macOS and iOS), the zero-copy path.
 //!
 //! `AVCaptureVideoDataOutput` delivers IOSurface-backed `CVPixelBuffer`s on a
 //! dispatch queue; the delegate wraps each as a [`Surface::PixelBuffer`] and pushes it
@@ -13,6 +13,16 @@
 //! a camera that vanishes simply stops delivering, and without them a parked
 //! [`Stream::read`] would never return. See [`observe`] for which notifications
 //! are terminal and why an interruption is not.
+//!
+//! iOS differs in three ways. An app in the background loses the camera: the
+//! session is interrupted and AVFoundation resumes it on return, so the stream
+//! just pauses. The sensor is mounted landscape, so a phone held upright
+//! delivers sideways pictures, and the stream reports the turn that shows them
+//! upright (iOS 17 and later, through `AVCaptureDeviceRotationCoordinator`).
+//! And the output scales only through a session preset, so a requested size
+//! picks the nearest preset instead of an exact one. The app's Info.plist must
+//! carry `NSCameraUsageDescription`, without which iOS ends the app at the
+//! permission request.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,30 +45,35 @@ use objc2_foundation::{
 	NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 
+use super::apple::Pace;
 use super::surface::surface_frame;
 use super::watch::Publisher;
-use super::{Camera, CameraKind, Config, FrameChannel, Stream, Watch};
+use super::{Camera, CameraKind, Config, FrameChannel, Rotation, Stream, Watch};
 use crate::Error;
 
 /// How long `open` waits for the first frame before assuming the camera never
-/// started (e.g. permission denied).
+/// started (e.g. permission denied). An interrupted session waits on.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to wait for the user to answer the camera-permission prompt the
 /// first time capture runs.
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// `AVErrorMediaServicesWereReset`, which the bindings leave out: the media
+/// server restarted under the session, which a new session survives.
+const MEDIA_SERVICES_WERE_RESET: AVError = AVError(-11819);
+
+/// Where to turn on a camera's permission.
+#[cfg(target_os = "macos")]
+const SETTINGS: &str = "System Settings > Privacy & Security > Camera";
+#[cfg(target_os = "ios")]
+const SETTINGS: &str = "Settings > Privacy & Security > Camera";
+
 /// List the cameras. Unlike capture, enumeration needs no TCC grant: an
 /// unauthorized process still sees the devices, just not their frames.
 pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
-	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
-	#[expect(
-		deprecated,
-		reason = "its replacement needs device-type constants that are macOS 14+, which would drop cameras on older systems"
-	)]
-	let devices = unsafe { AVCaptureDevice::devicesWithMediaType(media) };
-	Ok((0..devices.count())
-		.map(|index| devices.objectAtIndex(index))
+	Ok(devices()?
+		.into_iter()
 		.map(|device| Camera {
 			id: unsafe { device.uniqueID() }.to_string(),
 			name: unsafe { device.localizedName() }.to_string(),
@@ -67,17 +82,82 @@ pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
 		.collect())
 }
 
+/// Every camera on this Mac.
+#[cfg(target_os = "macos")]
+fn devices() -> Result<Vec<Retained<AVCaptureDevice>>, Error> {
+	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
+	#[expect(
+		deprecated,
+		reason = "its replacement needs device-type constants that are macOS 14+, which would drop cameras on older systems"
+	)]
+	let devices = unsafe { AVCaptureDevice::devicesWithMediaType(media) };
+	Ok(devices.to_vec())
+}
+
+/// Every physical camera on this phone or tablet, plus an external one an iPad
+/// has plugged in (iOS 17 and later). The virtual multi-camera devices are left
+/// out: each switches between lenses listed here on its own.
+#[cfg(target_os = "ios")]
+fn devices() -> Result<Vec<Retained<AVCaptureDevice>>, Error> {
+	use objc2_av_foundation::{
+		AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInTelephotoCamera,
+		AVCaptureDeviceTypeBuiltInUltraWideCamera, AVCaptureDeviceTypeBuiltInWideAngleCamera,
+	};
+	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
+	// By value: linking `AVCaptureDeviceTypeExternal` would stop the library
+	// loading on iOS 16, and naming a type the system lacks raises.
+	let external = NSString::from_str(EXTERNAL);
+	// SAFETY: framework-provided static strings, all present since iOS 13.
+	let mut types: Vec<&NSString> = unsafe {
+		vec![
+			AVCaptureDeviceTypeBuiltInWideAngleCamera,
+			AVCaptureDeviceTypeBuiltInUltraWideCamera,
+			AVCaptureDeviceTypeBuiltInTelephotoCamera,
+		]
+	};
+	if objc2::available!(ios = 17.0, ..) {
+		types.push(&external);
+	}
+	let types = objc2_foundation::NSArray::from_slice(&types);
+	let session = unsafe {
+		AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+			&types,
+			Some(media),
+			AVCaptureDevicePosition::Unspecified,
+		)
+	};
+	Ok(unsafe { session.devices() }.to_vec())
+}
+
+/// The value of `AVCaptureDeviceTypeExternal` (iOS 17, macOS 14).
+#[cfg(target_os = "ios")]
+const EXTERNAL: &str = "AVCaptureDeviceTypeExternal";
+
 /// What kind of camera `device` is, from its device type and how it is attached.
 ///
 /// The device type names a Continuity Camera or Desk View only for an app that
-/// opts in through its Info.plist, so the transport type, which every device
-/// reports, decides the rest.
+/// opts in through its Info.plist, so the transport type, which every Mac
+/// camera reports, decides the rest. iOS reports no transport, and lists only
+/// built-in and external types.
 fn kind(device: &AVCaptureDevice) -> Option<CameraKind> {
 	let device_type = unsafe { device.deviceType() }.to_string();
 	if PHONE_TYPES.contains(&device_type.as_str()) {
 		return Some(CameraKind::Phone);
 	}
-	transport(unsafe { device.transportType() })
+	#[cfg(target_os = "macos")]
+	{
+		transport(unsafe { device.transportType() })
+	}
+	#[cfg(target_os = "ios")]
+	{
+		if device_type.starts_with("AVCaptureDeviceTypeBuiltIn") {
+			Some(CameraKind::BuiltIn)
+		} else if device_type == EXTERNAL {
+			Some(CameraKind::External)
+		} else {
+			None
+		}
+	}
 }
 
 /// The values of `AVCaptureDeviceTypeContinuityCamera` (macOS 14) and
@@ -89,6 +169,7 @@ const PHONE_TYPES: [&str; 2] = [
 ];
 
 /// A camera's kind by its CoreAudio-style transport type, a four-character code.
+#[cfg(target_os = "macos")]
 fn transport(code: i32) -> Option<CameraKind> {
 	match &code.to_be_bytes() {
 		b"bltn" => Some(CameraKind::BuiltIn),
@@ -104,7 +185,7 @@ fn transport(code: i32) -> Option<CameraKind> {
 
 /// Follow the cameras through AVFoundation's connect and disconnect notifications.
 pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
-	super::appkit::main_run_loop("following cameras").await?;
+	super::apple::main_run_loop("following cameras").await?;
 	let publisher = Arc::new(Publisher::new());
 	// Each list is taken and published under one lock, so a list taken before
 	// a change never replaces one taken after it.
@@ -122,7 +203,7 @@ pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
 		}
 	};
 	let center = NSNotificationCenter::defaultCenter();
-	let mut observers = super::appkit::Observers::default();
+	let mut observers = super::apple::Observers::default();
 	// SAFETY: both are framework-provided static strings.
 	let names = unsafe {
 		[
@@ -164,15 +245,18 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		.map_err(|e| Error::codec(anyhow::anyhow!("camera input: {e:?}")))?;
 
 	let chan = FrameChannel::new();
-	let interval = config
-		.framerate
-		.map(|rate| Duration::from_secs_f64(1.0 / rate.as_f64()));
-	let delegate = Delegate::new(chan.clone(), device_id.clone(), interval);
+	let delegate = Delegate::new(chan.clone(), device_id.clone(), Pace::new(config.framerate));
 	let dispatch = DispatchQueue::new("dev.moq.video.capture", None);
 
+	// macOS scales the output to any size; iOS refuses a size in the output's
+	// settings and scales through the session preset instead.
+	#[cfg(target_os = "macos")]
+	let size = scaled(config, dimensions(&device));
+	#[cfg(target_os = "ios")]
+	let size = None;
 	let output = unsafe { AVCaptureVideoDataOutput::new() };
 	unsafe {
-		output.setVideoSettings(Some(&nv12_settings(scaled(config, dimensions(&device)))));
+		output.setVideoSettings(Some(&nv12_settings(size)));
 		// Drop late frames instead of queuing them; we want the newest.
 		output.setAlwaysDiscardsLateVideoFrames(true);
 		let proto = ProtocolObject::from_ref(&*delegate);
@@ -189,6 +273,10 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	let guard = SessionGuard::new(session.clone(), delegate, dispatch);
 
 	let configuration = SessionConfiguration::new(&session);
+	#[cfg(target_os = "ios")]
+	if let Some(preset) = preset(&session, config) {
+		unsafe { session.setSessionPreset(preset) };
+	}
 	unsafe {
 		if !session.canAddInput(&input) {
 			return Err(Error::codec(anyhow::anyhow!("cannot add camera input")));
@@ -200,14 +288,33 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		session.addOutput(&output);
 	}
 	drop(configuration);
+	// Before the session starts, so the first frame already has its turn.
+	#[cfg(target_os = "ios")]
+	let (rotation, upright) = {
+		let rotation = Arc::new(Rotation::default());
+		let upright = Upright::follow(&device, rotation.clone());
+		(upright.is_some().then_some(rotation), upright)
+	};
+	#[cfg(target_os = "macos")]
+	let rotation: Option<Arc<Rotation>> = None;
 	unsafe { session.startRunning() };
 
 	// Await the first frame to learn the negotiated resolution (and to surface a
-	// permission failure as an error rather than a silent hang).
+	// permission failure as an error rather than a silent hang). An interrupted
+	// session, such as one opened by an app in the background, delivers once the
+	// interruption ends, so it waits on rather than failing.
 	let first = match kio::clock::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
-		Ok(Ok(Some(frame))) => frame,
-		Ok(Err(error)) => return Err(error),
-		Ok(Ok(None)) | Err(_) => {
+		Err(_) if unsafe { session.isInterrupted() } => {
+			tracing::info!(device = %device_id, "camera interrupted while opening; waiting for it to resume");
+			chan.recv().await
+		}
+		Err(_) => Ok(None),
+		Ok(read) => read,
+	};
+	let first = match first {
+		Ok(Some(frame)) => frame,
+		Err(error) => return Err(error),
+		Ok(None) => {
 			return Err(Error::codec(anyhow::anyhow!(
 				"no frames from camera {device_id} within {FIRST_FRAME_TIMEOUT:?} (permission denied?)"
 			)));
@@ -217,7 +324,11 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 
 	tracing::info!(device = %device_id, width, height, "opened camera (AVFoundation)");
 
-	Ok(Stream::new(
+	#[cfg(target_os = "ios")]
+	let backend = Box::new((guard, upright));
+	#[cfg(target_os = "macos")]
+	let backend = Box::new(guard);
+	let stream = Stream::new(
 		chan,
 		width,
 		height,
@@ -225,8 +336,165 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		None,
 		device_id,
 		Some(first),
-		Box::new(guard),
-	))
+		backend,
+	);
+	Ok(match rotation {
+		Some(rotation) => stream.with_rotation(rotation),
+		None => stream,
+	})
+}
+
+/// The session preset nearest the size `config` asks for, the only way iOS
+/// scales a camera's output: the smallest 16:9 preset at least as tall, or the
+/// largest the session takes. `None` keeps the default preset, the camera's
+/// own high-quality mode.
+#[cfg(target_os = "ios")]
+fn preset(session: &AVCaptureSession, config: &Config) -> Option<&'static objc2_av_foundation::AVCaptureSessionPreset> {
+	use objc2_av_foundation::{
+		AVCaptureSessionPreset1280x720, AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset3840x2160,
+		AVCaptureSessionPresetiFrame960x540,
+	};
+	let height = asked_height(config)?;
+	// SAFETY: framework-provided static strings, present since iOS 9.
+	let presets = unsafe {
+		[
+			(540, AVCaptureSessionPresetiFrame960x540),
+			(720, AVCaptureSessionPreset1280x720),
+			(1080, AVCaptureSessionPreset1920x1080),
+			(2160, AVCaptureSessionPreset3840x2160),
+		]
+	};
+	let usable: Vec<_> = presets
+		.into_iter()
+		.filter(|(_, preset)| unsafe { session.canSetSessionPreset(preset) })
+		.collect();
+	preset_for(height, &usable)
+}
+
+/// The height a 16:9 landscape picture needs to cover what `config` asks for,
+/// or `None` when it asks for no size. The sensor delivers landscape, so the
+/// shorter side asked for is its height.
+#[cfg(any(target_os = "ios", test))]
+fn asked_height(config: &Config) -> Option<u32> {
+	match (config.width, config.height) {
+		(None, None) => None,
+		(Some(width), Some(height)) => Some(width.min(height)),
+		(Some(width), None) => Some((u64::from(width) * 9 / 16) as u32),
+		(None, Some(height)) => Some(height),
+	}
+}
+
+/// The first of `presets`, smallest first, at least `height` tall, else the largest.
+#[cfg(any(target_os = "ios", test))]
+fn preset_for<T: Copy>(height: u32, presets: &[(u32, T)]) -> Option<T> {
+	presets
+		.iter()
+		.find(|(tall, _)| *tall >= height)
+		.or(presets.last())
+		.map(|(_, preset)| *preset)
+}
+
+/// Follows which way the device is held, through the camera's rotation
+/// coordinator, and reports the clockwise turn that shows its pictures upright
+/// and level with the horizon. The coordinator posts each change on the main
+/// queue.
+#[cfg(target_os = "ios")]
+struct Upright {
+	coordinator: Retained<objc2_av_foundation::AVCaptureDeviceRotationCoordinator>,
+	observer: Retained<RotationObserver>,
+}
+
+#[cfg(target_os = "ios")]
+impl Upright {
+	/// The key path the coordinator's capture angle is observed under.
+	const KEY: &str = "videoRotationAngleForHorizonLevelCapture";
+
+	/// Follow `device`'s turn into `rotation`, or `None` before iOS 17, which
+	/// has no coordinator; its pictures then report no turn.
+	fn follow(device: &AVCaptureDevice, rotation: Arc<Rotation>) -> Option<Self> {
+		use objc2_foundation::{NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration};
+		if !objc2::available!(ios = 17.0, ..) {
+			tracing::warn!("iOS 16 reports no camera rotation; portrait pictures play sideways");
+			return None;
+		}
+		let coordinator = unsafe {
+			objc2_av_foundation::AVCaptureDeviceRotationCoordinator::initWithDevice_previewLayer(
+				objc2_av_foundation::AVCaptureDeviceRotationCoordinator::alloc(),
+				device,
+				None,
+			)
+		};
+		let observer = RotationObserver::new(rotation);
+		// SAFETY: `Drop` removes the observation before releasing the observer,
+		// and the observer implements the KVO callback. `Initial` reports the
+		// current angle before this returns.
+		unsafe {
+			coordinator.addObserver_forKeyPath_options_context(
+				&observer,
+				&NSString::from_str(Self::KEY),
+				NSKeyValueObservingOptions::Initial | NSKeyValueObservingOptions::New,
+				std::ptr::null_mut(),
+			);
+		}
+		Some(Self { coordinator, observer })
+	}
+}
+
+#[cfg(target_os = "ios")]
+impl Drop for Upright {
+	fn drop(&mut self) {
+		use objc2_foundation::NSObjectNSKeyValueObserverRegistration;
+		// SAFETY: `follow` registered exactly this observer for this key path.
+		unsafe {
+			self.coordinator
+				.removeObserver_forKeyPath(&self.observer, &NSString::from_str(Self::KEY));
+		}
+		// A change the main queue is delivering may still be inside the
+		// observer, so release it from there, after that delivery returns.
+		struct Release(#[expect(dead_code, reason = "held only to drop on the main queue")] Retained<RotationObserver>);
+		// SAFETY: the observer's only state is an `Arc` of an atomic, and it is
+		// only released, not messaged, on the main queue.
+		unsafe impl Send for Release {}
+		let release = Release(self.observer.clone());
+		DispatchQueue::main().exec_async(move || drop(release));
+	}
+}
+
+#[cfg(target_os = "ios")]
+define_class!(
+	#[unsafe(super(NSObject))]
+	#[name = "MoqVideoRotationObserver"]
+	#[ivars = Arc<Rotation>]
+	struct RotationObserver;
+
+	unsafe impl NSObjectProtocol for RotationObserver {}
+
+	impl RotationObserver {
+		#[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+		fn observe_value(
+			&self,
+			_key_path: Option<&NSString>,
+			object: Option<&AnyObject>,
+			_change: Option<&AnyObject>,
+			_context: *mut std::ffi::c_void,
+		) {
+			let Some(coordinator) =
+				object.and_then(|object| object.downcast_ref::<objc2_av_foundation::AVCaptureDeviceRotationCoordinator>())
+			else {
+				return;
+			};
+			let degrees = unsafe { coordinator.videoRotationAngleForHorizonLevelCapture() };
+			self.ivars().set(degrees);
+		}
+	}
+);
+
+#[cfg(target_os = "ios")]
+impl RotationObserver {
+	fn new(rotation: Arc<Rotation>) -> Retained<Self> {
+		let this = Self::alloc().set_ivars(rotation);
+		unsafe { msg_send![super(this), init] }
+	}
 }
 
 /// The `videoSettings` that make the output deliver NV12, scaled to `size`
@@ -248,6 +516,7 @@ fn nv12_settings(size: Option<(u32, u32)>) -> Retained<NSDictionary<NSString, An
 }
 
 /// The size of the frames `device`'s active format delivers.
+#[cfg(target_os = "macos")]
 fn dimensions(device: &AVCaptureDevice) -> Option<(u32, u32)> {
 	let format = unsafe { device.activeFormat() };
 	let description = unsafe { format.formatDescription() };
@@ -259,6 +528,7 @@ fn dimensions(device: &AVCaptureDevice) -> Option<(u32, u32)> {
 /// The size to scale a camera's frames to: what `config` asks for, with a
 /// dimension it leaves out following the camera's aspect, each even and at
 /// least 2. `None` keeps the camera's own size.
+#[cfg(any(target_os = "macos", test))]
 fn scaled(config: &Config, native: Option<(u32, u32)>) -> Option<(u32, u32)> {
 	let even = |value: u64| (value.min(u64::from(u32::MAX)) as u32 & !1).max(2);
 	match (config.width, config.height, native) {
@@ -307,9 +577,7 @@ async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
 
 		return match kio::clock::timeout(ACCESS_TIMEOUT, rx).await {
 			Ok(Ok(true)) => Ok(()),
-			Ok(Ok(false)) => Err(Error::PermissionDenied(
-				"camera access; enable it in System Settings > Privacy & Security > Camera".to_string(),
-			)),
+			Ok(Ok(false)) => Err(Error::PermissionDenied(format!("camera access; enable it in {SETTINGS}"))),
 			Ok(Err(_)) => Err(Error::PermissionDenied(
 				"camera-permission prompt dismissed without a decision".to_string(),
 			)),
@@ -320,9 +588,9 @@ async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
 	}
 
 	// Denied or restricted: no prompt will appear, so fail fast with a fix.
-	Err(Error::PermissionDenied(
-		"camera access is denied or restricted; enable it in System Settings > Privacy & Security > Camera".to_string(),
-	))
+	Err(Error::PermissionDenied(format!(
+		"camera access is denied or restricted; enable it in {SETTINGS}"
+	)))
 }
 
 /// Subscribe `delegate` to the notifications that mean the camera stopped
@@ -339,12 +607,17 @@ async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
 /// - **Interruption is not terminal.** AVFoundation stops an interrupted session
 ///   and restarts it itself once the interruption ends, so frames resume and the
 ///   parked read simply wakes with the next one; failing here would tear down a
-///   publish the OS is about to resume. macOS also gives us no way to tell a
-///   recoverable interruption from a hopeless one, because
+///   publish the OS is about to resume. On iOS that is the app going to the
+///   background, another app taking the camera, or a split-screen neighbor, and
+///   each ends on its own. macOS gives us no way to tell a recoverable
+///   interruption from a hopeless one, because
 ///   `AVCaptureSessionInterruptionReasonKey` is iOS-only, so guessing "terminal"
 ///   would be guessing. The causes that really are fatal (unplug, revoked
 ///   permission, a session-killing error) each post their own notification
 ///   above, so nothing is lost by letting an interruption ride.
+/// - **A media services reset ends the stream cleanly.** iOS restarts its media
+///   server under a session, which stops for good; a new one works, so the
+///   reader sees the recoverable end and reopens.
 fn observe(delegate: &Delegate, session: &AVCaptureSession) {
 	let center = NSNotificationCenter::defaultCenter();
 	let observer: &AnyObject = delegate;
@@ -393,15 +666,19 @@ fn notification_error(notification: &NSNotification) -> Option<Retained<NSError>
 	info.objectForKey(key)?.downcast::<NSError>().ok()
 }
 
-/// Translate a session runtime error into the error the consumer sees.
+/// Translate a session runtime error into how the stream ends: `None` when a
+/// new session would work, else the error the consumer sees.
 ///
 /// A revoked camera grant and a camera that went away both arrive as this one
 /// notification, so the `AVError` code is what separates "you may not" from
-/// "it's gone". Every other cause still stopped the session, so it is terminal
-/// too and reports the system's own description.
-fn runtime_error(error: Option<&NSError>) -> Error {
+/// "it's gone", and a media services reset from both. Every other cause still
+/// stopped the session, so it is terminal too and reports the system's own
+/// description.
+fn runtime_error(error: Option<&NSError>) -> Option<Error> {
 	let Some(error) = error else {
-		return Error::SourceUnavailable("camera session stopped without a reason".to_string());
+		return Some(Error::SourceUnavailable(
+			"camera session stopped without a reason".to_string(),
+		));
 	};
 
 	let reason = error.localizedDescription().to_string();
@@ -409,11 +686,30 @@ fn runtime_error(error: Option<&NSError>) -> Error {
 	let av = unsafe { AVFoundationErrorDomain }.is_some_and(|expected| *domain == *expected);
 	let code = AVError(error.code());
 
+	if av && code == MEDIA_SERVICES_WERE_RESET {
+		return None;
+	}
 	if av && (code == AVError::ApplicationIsNotAuthorizedToUseDevice || code == AVError::ApplicationIsNotAuthorized) {
-		return Error::PermissionDenied(reason);
+		return Some(Error::PermissionDenied(reason));
 	}
 
-	Error::SourceUnavailable(reason)
+	Some(Error::SourceUnavailable(reason))
+}
+
+/// Why an iOS session was interrupted, as `AVCaptureSessionInterruptionReason`
+/// (1 is the app going to the background), for the log. macOS gives none.
+fn interruption_reason(notification: &NSNotification) -> Option<isize> {
+	#[cfg(target_os = "ios")]
+	{
+		let info = notification.userInfo()?;
+		let key: &AnyObject = unsafe { objc2_av_foundation::AVCaptureSessionInterruptionReasonKey };
+		Some(info.objectForKey(key)?.downcast::<NSNumber>().ok()?.integerValue())
+	}
+	#[cfg(target_os = "macos")]
+	{
+		let _ = notification;
+		None
+	}
 }
 
 /// Commits the session configuration before any later guard stops the session.
@@ -483,37 +779,8 @@ struct DelegateIvars {
 	/// notifications against.
 	device_id: String,
 	/// When the next frame may go out, for a capture asking a lower rate than
-	/// the camera runs at. The camera keeps its own rate: setting the device's
-	/// frame duration would slow every other capture of it in this process.
+	/// the camera runs at.
 	pace: Option<Mutex<Pace>>,
-}
-
-/// Lets frames out at most one per interval.
-struct Pace {
-	interval: Duration,
-	next: kio::clock::Instant,
-}
-
-impl Pace {
-	/// Whether a frame arriving at `now` may go out, taking its slot if so.
-	fn take(&mut self, now: kio::clock::Instant) -> bool {
-		// A frame up to this far either side of its slot keeps to the
-		// schedule, so the camera's timing jitter cannot halve the rate.
-		let jitter = self.interval / 8;
-		if now.saturating_add(jitter) < self.next {
-			return false;
-		}
-		// A late frame keeps its slot, carrying up to a whole interval of
-		// lateness, so a rate that doesn't divide the camera's keeps its
-		// average and one late callback costs no frame. A rate just under the
-		// camera's carries nearly that much, so a smaller bound loses frames
-		// (half an interval gives 24 of an asked 25 from 30 fps). Lateness
-		// beyond it is dropped, so after a stall at most one frame goes out
-		// early rather than a burst taking every missed slot.
-		let slot = self.next.max(now.saturating_sub(self.interval));
-		self.next = slot.saturating_add(self.interval);
-		true
-	}
 }
 
 define_class!(
@@ -549,9 +816,16 @@ define_class!(
 	impl Delegate {
 		#[unsafe(method(moqSessionRuntimeError:))]
 		fn session_runtime_error(&self, notification: &NSNotification) {
-			let error = runtime_error(notification_error(notification).as_deref());
-			tracing::warn!(device = %self.ivars().device_id, %error, "camera session failed");
-			self.ivars().chan.fail(error);
+			match runtime_error(notification_error(notification).as_deref()) {
+				Some(error) => {
+					tracing::warn!(device = %self.ivars().device_id, %error, "camera session failed");
+					self.ivars().chan.fail(error);
+				}
+				None => {
+					tracing::warn!(device = %self.ivars().device_id, "media services were reset; reopening the camera");
+					self.ivars().chan.close();
+				}
+			}
 		}
 
 		#[unsafe(method(moqDeviceWasDisconnected:))]
@@ -573,10 +847,11 @@ define_class!(
 		}
 
 		#[unsafe(method(moqSessionWasInterrupted:))]
-		fn session_was_interrupted(&self, _notification: &NSNotification) {
+		fn session_was_interrupted(&self, notification: &NSNotification) {
 			// Recoverable by design; see `observe`. Frames stop until the
 			// interruption ends, which the reader sees as a gap, not an error.
-			tracing::warn!(device = %self.ivars().device_id, "camera session interrupted; waiting for it to resume");
+			let reason = interruption_reason(notification);
+			tracing::warn!(device = %self.ivars().device_id, ?reason, "camera session interrupted; waiting for it to resume");
 		}
 
 		#[unsafe(method(moqSessionInterruptionEnded:))]
@@ -587,13 +862,7 @@ define_class!(
 );
 
 impl Delegate {
-	fn new(chan: Arc<FrameChannel>, device_id: String, interval: Option<Duration>) -> Retained<Self> {
-		let pace = interval.map(|interval| {
-			Mutex::new(Pace {
-				interval,
-				next: kio::clock::Instant::now(),
-			})
-		});
+	fn new(chan: Arc<FrameChannel>, device_id: String, pace: Option<Mutex<Pace>>) -> Retained<Self> {
 		let this = Self::alloc().set_ivars(DelegateIvars { chan, device_id, pace });
 		unsafe { msg_send![super(this), init] }
 	}
@@ -650,66 +919,6 @@ mod tests {
 			Some(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
 		);
 		assert_eq!((number(&small, width), number(&small, height)), (Some(320), Some(180)));
-	}
-
-	#[test]
-	fn a_paced_camera_keeps_the_asked_rate_through_jitter_and_restarts_after_a_gap() {
-		let start = kio::clock::Instant::now();
-		let at = |millis: u64| start.saturating_add(Duration::from_millis(millis));
-		let mut pace = Pace {
-			interval: Duration::from_secs(1),
-			next: start,
-		};
-		// Nine and a half seconds of a 30 fps camera, whose frames land either
-		// side of each slot: one frame per second goes out, never two.
-		let taken: Vec<u64> = (0..285u64)
-			.map(|frame| frame * 1000 / 30)
-			.filter(|&millis| pace.take(at(millis)))
-			.collect();
-		assert_eq!(taken.len(), 10, "{taken:?}");
-		assert!(taken.windows(2).all(|pair| pair[1] - pair[0] >= 875), "{taken:?}");
-		// After the camera stalls, the next frame goes out and the schedule
-		// resumes an interval before it, so one more frame catches up and the
-		// rest keep to the asked rate.
-		assert!(pace.take(at(20_000)));
-		assert!(pace.take(at(20_033)));
-		assert!(!pace.take(at(20_066)));
-		assert!(!pace.take(at(20_866)));
-		assert!(pace.take(at(21_000)));
-	}
-
-	/// The frames a `rate` fps pace lets out of `seconds` of a `camera` fps
-	/// camera, with the camera's frame `late` milliseconds late.
-	fn paced(rate: u64, camera: u64, seconds: u64, late: Option<u64>) -> Vec<u64> {
-		let start = kio::clock::Instant::now();
-		let mut pace = Pace {
-			interval: Duration::from_micros(1_000_000 / rate),
-			next: start,
-		};
-		(0..camera * seconds)
-			.map(|frame| frame * 1_000_000 / camera)
-			.map(|micros| match late {
-				Some(late) if micros == 1_000_000 => micros + late * 1000,
-				_ => micros,
-			})
-			.filter(|&micros| pace.take(start.saturating_add(Duration::from_micros(micros))))
-			.collect()
-	}
-
-	#[test]
-	fn a_paced_camera_keeps_a_rate_that_does_not_divide_its_own() {
-		// 25 fps from a 30 fps camera takes five frames of every six.
-		assert_eq!(paced(25, 30, 6, None).len(), 150);
-		assert_eq!(paced(24, 30, 5, None).len(), 120);
-		assert_eq!(paced(29, 30, 10, None).len(), 290);
-		assert_eq!(paced(20, 30, 6, None).len(), 120);
-	}
-
-	#[test]
-	fn a_late_callback_at_the_cameras_own_rate_costs_no_frame() {
-		// A frame 10 ms late at an equal rate still goes out, and so does every
-		// frame after it.
-		assert_eq!(paced(30, 30, 3, Some(10)).len(), 90);
 	}
 
 	#[test]
@@ -795,7 +1004,38 @@ mod tests {
 	/// A runtime error with no attached cause is still terminal.
 	#[test]
 	fn a_runtime_error_without_a_cause_is_still_terminal() {
-		assert!(matches!(runtime_error(None), Error::SourceUnavailable(_)));
+		assert!(matches!(runtime_error(None), Some(Error::SourceUnavailable(_))));
+	}
+
+	/// A media services reset ends the stream as a recoverable `None`, which
+	/// reopens the camera, rather than as an error that ends the capture.
+	#[tokio::test]
+	async fn a_media_services_reset_ends_the_stream_for_a_reopen() {
+		let (chan, session, _guard) = wire("media-reset");
+		post_runtime_error(&session, MEDIA_SERVICES_WERE_RESET.0);
+
+		assert!(matches!(chan.recv().await, Ok(None)));
+	}
+
+	#[test]
+	fn an_asked_size_picks_the_nearest_preset_at_least_as_tall() {
+		let config = |width, height| Config {
+			width,
+			height,
+			..Default::default()
+		};
+		assert_eq!(asked_height(&config(None, None)), None);
+		assert_eq!(asked_height(&config(Some(1280), None)), Some(720));
+		assert_eq!(asked_height(&config(None, Some(540))), Some(540));
+		// A portrait ask names the landscape sensor's height by its shorter side.
+		assert_eq!(asked_height(&config(Some(720), Some(1280))), Some(720));
+		let presets = [(540, "540"), (720, "720"), (1080, "1080")];
+		assert_eq!(preset_for(360, &presets), Some("540"));
+		assert_eq!(preset_for(720, &presets), Some("720"));
+		assert_eq!(preset_for(721, &presets), Some("1080"));
+		assert_eq!(preset_for(2160, &presets), Some("1080"), "the largest the session takes");
+		assert_eq!(preset_for::<&str>(720, &[]), None);
+
 	}
 
 	/// Interruptions are recoverable, so they must leave the channel alone: the

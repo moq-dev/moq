@@ -4,6 +4,7 @@
 use std::task::Poll;
 use std::time::Duration;
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 use kio::clock::Instant;
 
 use super::{Camera, Desktop};
@@ -35,6 +36,7 @@ pub const RELIST: Duration = Duration::from_secs(1);
 /// The least time between two lists a [`Watch`] hands out, so one drag of a
 /// window, which reports a move per frame, wakes the caller a few times a
 /// second rather than every frame.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(super) const PACE: Duration = Duration::from_millis(100);
 
 /// Follows a list that changes: the cameras ([`Watch::cameras`]) or what is on
@@ -205,6 +207,8 @@ impl<T: PartialEq> Publisher<T> {
 /// Paces a backend's listings: a change lists at once unless the last list
 /// was under [`PACE`] ago, in which case it waits out the rest, so changes
 /// that arrive together share one list.
+// The desktop backends that list again on change; iOS and Android list only cameras.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 #[derive(Debug, Default)]
 pub(super) struct Pace {
 	/// When the last list ran.
@@ -213,6 +217,7 @@ pub(super) struct Pace {
 	dirty: bool,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 impl Pace {
 	/// Note that something changed.
 	pub fn changed(&mut self) {

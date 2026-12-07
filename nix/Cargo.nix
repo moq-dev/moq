@@ -22610,6 +22610,12 @@ rec {
           {
             name = "block2";
             packageId = "block2 0.6.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22634,6 +22640,12 @@ rec {
               "cuda-12020"
               "nvrtc"
             ];
+          }
+          {
+            name = "dispatch2";
+            packageId = "dispatch2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
           }
           {
             name = "dispatch2";
@@ -22739,6 +22751,12 @@ rec {
           {
             name = "objc2";
             packageId = "objc2 0.6.5";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22772,6 +22790,12 @@ rec {
           {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22801,6 +22825,12 @@ rec {
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22808,6 +22838,22 @@ rec {
             packageId = "objc2-metal 0.3.2";
             optional = true;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+          }
+          {
+            name = "objc2-replay-kit";
+            packageId = "objc2-replay-kit";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "block2"
+              "objc2-core-foundation"
+              "objc2-core-media"
+              "RPBroadcastExtension"
+              "RPError"
+              "RPScreenRecorder"
+            ];
           }
           {
             name = "objc2-screen-capture-kit";
@@ -22985,6 +23031,12 @@ rec {
             "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
+            "dep:block2"
+            "dep:dispatch2"
+            "dep:objc2"
+            "dep:objc2-av-foundation"
+            "dep:objc2-foundation"
+            "dep:objc2-replay-kit"
           ];
           "default" = [
             "mediacodec"
@@ -36265,6 +36317,113 @@ rec {
           "objc2-core-foundation"
           "objc2-core-graphics"
           "objc2-metal"
+          "std"
+        ];
+      };
+      "objc2-replay-kit" = rec {
+        crateName = "objc2-replay-kit";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "0nx2v3drhk7hd3y93xp8jln5bq8d3nxlxa7n5fnbz25l1dnnnj7s";
+        libName = "objc2_replay_kit";
+        dependencies = [
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2-core-foundation";
+            packageId = "objc2-core-foundation";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CFCGTypes"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CMSampleBuffer"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "RPBroadcast" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPBroadcastExtension" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSExtensionContext"
+            "objc2-foundation/NSExtensionRequestHandling"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPError" = [ "objc2-foundation/NSString" ];
+          "RPPreviewViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "RPScreenRecorder" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSURL"
+          ];
+          "block2" = [ "dep:block2" ];
+          "default" = [
+            "std"
+            "RPBroadcast"
+            "RPBroadcastConfiguration"
+            "RPBroadcastExtension"
+            "RPError"
+            "RPPreviewViewController"
+            "RPScreenRecorder"
+            "block2"
+            "objc2-app-kit"
+            "objc2-core-foundation"
+            "objc2-core-media"
+          ];
+          "objc2-app-kit" = [ "dep:objc2-app-kit" ];
+          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
+          "objc2-core-media" = [ "dep:objc2-core-media" ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [
+          "RPBroadcastExtension"
+          "RPError"
+          "RPScreenRecorder"
+          "alloc"
+          "block2"
+          "objc2-core-foundation"
+          "objc2-core-media"
           "std"
         ];
       };
