@@ -107,8 +107,8 @@ apart from one forwarding media.
 
 `moq_relay_cache_used_bytes` is everything the [group cache](/bin/relay/config#cache)
 charges: cached payload plus its bookkeeping. `moq_relay_cache_pinned_bytes` is
-the part no eviction can free while its tracks live, mainly each live track's
-newest group. `moq_relay_cache_capacity_bytes` is the current capacity, as the
+the part pressure never evicts while its tracks live: each live track's newest
+group, the history floors behind them, and consumer pins. `moq_relay_cache_capacity_bytes` is the current capacity, as the
 headroom governor last set it when one runs, and is absent when the cache is
 unbounded. The cache converges on the larger of the capacity and the pinned
 bytes. None of these is process memory: RSS also holds the allocator's slack and
