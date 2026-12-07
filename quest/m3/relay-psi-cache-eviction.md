@@ -28,6 +28,22 @@ Steps:
 
 Public API: a consumer pin handle in `moq-net`'s cache, and possibly `[cache]` floor and pin-budget settings in `moq-relay`'s config. Wire: none.
 
+## Waiting
+
+- Maintainer: The governor's growth wake needs a hook in `moq-net`: [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) adds `cache::Pool::charged()` (gross bytes ever charged) and `cache::PoolWeak::poll_charged(waiter, at)` (async `charged(at)`), which resolves once that total reaches `at`, or `None` once the pool drops. Keep this shape?
+  - Keep `charged` and `poll_charged` (Recommended) - additive, and waiting on the weak handle lets the governor stop with the pool, as it does now
+  - Narrower `PoolWeak::poll_grown(step)` - one call, but bakes the governor's step semantics into `moq-net`
+- Maintainer: Shape of the consumer pin handle in `moq-net` (for segmenters and recorders, later carried by [the cluster pin quest](/quest/m3/cluster-pin.md)).
+  - `track::Consumer::pin(groups: Range<u64>) -> Option<cache::Pin>` (Recommended) - one handle per segment's groups, unpins on drop, lapses after the track's retention, `None` when the pin budget is full; a (broadcast, track, range) is what a cluster message can carry
+  - `group::Consumer::pin() -> Option<cache::Pin>` per group - finer, but a segment needs one handle per group and a cluster message per group
+- Maintainer: Config for pins and floors in `moq-relay`'s `[cache]`.
+  - `cache.pins` pin budget (a `Size`, default "1%" of memory), floor fixed at min(5 s, retention) with no setting (Recommended) - one new knob; the floor is charged to `live_edges`, which already bounds it per session
+  - `cache.pins` plus a `cache.floor` duration (default "5s") - lets an operator trade floor memory for history, at one more knob
+- Maintainer: Scope: [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) lands the governor wakes and prompt shrink eviction; the pin handle and history floor wait on the two decisions above.
+  - Land the governor work now and move pins and floors to a new quest (Recommended) - the governor stands alone, and pins plus floors touch the live-edge accounting enough to review on their own
+  - Keep everything in this PR - one review, but the governor waits on the API decisions
+- Maintainer (PC): Prove the PSI path on a Linux host (kernel 6.5+ for unprivileged triggers): run `quest gate cargo nextest run -p moq-relay -E 'test(/cache::/)'`, then start `moq-relay` with `RUST_LOG=moq_relay::cache=trace` and check the `cache governor enabled` line lists `memory.pressure` paths, and that `cache governor sample` lines follow when the relay's cgroup is squeezed (such as under `systemd-run --user --scope -p MemoryHigh=<below its usage>`).
+
 ## Related
 
 - [Cache capacity under subscriber rejoins with stats enabled](https://github.com/moq-dev/moq/pull/10369) - regression coverage for `0.22.0`
