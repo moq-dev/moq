@@ -792,7 +792,11 @@ mod tests {
 				matches!(scheme, "http" | "ws" | "tcp" | "unix"),
 				"{scheme}: {err}"
 			);
-			let retry = if refused { moq_net::Retry::Never } else { moq_net::Retry::Same };
+			let retry = if refused {
+				moq_net::Retry::Never
+			} else {
+				moq_net::Retry::Same
+			};
 			assert_eq!(err.retry(), retry, "{scheme}: {err}");
 		}
 		assert_eq!(*dialed.lock().unwrap(), ["https", "wss", "moqt", "moql", "tls"]);

@@ -1163,12 +1163,19 @@ impl Publish {
 
 	/// Take a track request to publish an encoder on, with the catalog of the broadcast it was
 	/// made on and that broadcast's children.
+	///
+	/// A request whose broadcast closed is rejected as [`Unroutable`](moq_net::StreamError::Unroutable),
+	/// as [`Self::track_request_accept`] does, so its reader learns the broadcast left.
 	pub(crate) fn track_request_take(&mut self, request: Id) -> Result<Requested, Error> {
 		let TrackRequest {
 			broadcast,
 			children,
 			request,
 		} = self.track_request.remove(request).ok_or(Error::NotFound)?;
+		if children.is_closed() {
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+			return Err(Error::BroadcastNotFound);
+		}
 		let catalog = self.catalog(broadcast)?.clone();
 		Ok(Requested {
 			request,

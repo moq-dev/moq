@@ -1525,7 +1525,10 @@ mod test {
 		}
 
 		let err = Catalog::with_ext(Vec::new(), BadExt::default()).to_json().unwrap_err();
-		assert!(err.to_string().contains("collides with a reserved root member"), "{err}");
+		assert!(
+			err.to_string().contains("collides with a reserved root member"),
+			"{err}"
+		);
 
 		let mut map = serde_json::Map::new();
 		map.insert("generatedAt".into(), serde_json::json!(1));

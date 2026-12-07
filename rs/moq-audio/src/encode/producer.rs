@@ -297,21 +297,6 @@ impl Reserved {
 	}
 }
 
-/// Create the track [`Options::track`] names in `broadcast`, or a unique one after the codec.
-fn named<'a>(
-	broadcast: &'a moq_net::broadcast::Producer,
-	options: &'a Options,
-) -> impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error> + 'a {
-	move |info| match &options.track {
-		Some(name) => Ok(broadcast
-			.create_track(name.clone(), info)
-			.ok_or_else(|| hang::Error::Duplicate(name.clone()))?),
-		// Mirrors the video side, which derives a unique name from the codec
-		// rather than making every caller invent one.
-		None => Ok(broadcast.unique_track(&format!(".{}", options.config.codec), info)),
-	}
-}
-
 /// Accept `request` with `info`, failing if that ended the track, as a renewal with another
 /// info does, so nothing registers a rendition for a track that will never carry frames.
 fn accepted(
@@ -339,16 +324,97 @@ struct Registered {
 	config: hang::catalog::AudioConfig,
 }
 
+/// An encoder opened for a track not yet published: the fallible codec half of
+/// [`Producer::new`].
+///
+/// Opening a codec can take long enough that a caller serializing its publishes behind a lock
+/// should not hold it meanwhile. Open here first, then [`publish`](Self::publish) or serve a
+/// [`requested`](Self::requested) track under the lock; neither opens a codec.
+pub struct Opened {
+	registered: Registered,
+	track: Option<String>,
+	codec: super::Codec,
+}
+
+impl Opened {
+	/// Open the encoder for `input` that `options` describe. A layout or config the codec
+	/// rejects fails here, before any track exists.
+	pub fn new(input: Input, options: &Options) -> Result<Self, Error> {
+		Self::open(input, options, None)
+	}
+
+	/// [`new`](Self::new), following `drift` when it is a capture encode.
+	fn open(input: Input, options: &Options, drift: Option<Drift>) -> Result<Self, Error> {
+		Ok(Self {
+			registered: Registered::new(input, options, drift)?,
+			track: options.track.clone(),
+			codec: options.config.codec,
+		})
+	}
+
+	/// Publish a track for the encoder in `broadcast`, registering its rendition in `catalog`
+	/// immediately, as [`Producer::new`] does.
+	pub fn publish<E: CatalogExt>(
+		self,
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let Self {
+			registered,
+			track,
+			codec,
+		} = self;
+		let reserved = Reserved::new(catalog, &registered, |info| match track {
+			Some(name) => Ok(broadcast
+				.create_track(name.clone(), info)
+				.ok_or(hang::Error::Duplicate(name))?),
+			// Mirrors the video side, which derives a unique name from the codec rather than
+			// making every caller invent one.
+			None => Ok(broadcast.unique_track(&format!(".{codec}"), info)),
+		})?;
+		Ok(reserved.encode(registered))
+	}
+
+	/// Publish the encoder on the track a subscriber's `request` asks for, as
+	/// [`Producer::requested`] does, which documents what is checked and how a failure answers the
+	/// request.
+	pub fn requested<E: CatalogExt>(
+		self,
+		request: moq_net::track::Request,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let mut request = Some(request);
+		let claims = catalog.clone();
+		let published = match self.track {
+			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
+			None => Reserved::new(catalog, &self.registered, |info| {
+				let name = request.as_ref().expect("accepted once").name();
+				if claims.is_claimed::<hang::catalog::AudioConfig>(name) {
+					return Err(hang::Error::Duplicate(name.to_owned()).into());
+				}
+				Ok(accepted(request.take().expect("accepted once"), info)?)
+			})
+			.map(|reserved| reserved.encode(self.registered)),
+		};
+		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
+		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
+		if let (Err(_), Some(request)) = (&published, request) {
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		}
+		published
+	}
+}
+
 impl Producer {
 	/// Publish a track encoding `input` into `broadcast`, registering its
-	/// rendition in `catalog` immediately.
+	/// rendition in `catalog` immediately. [`Opened`] splits the codec open from the publish.
 	pub fn new<E: CatalogExt>(
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, None, named(broadcast, options))
+		Opened::new(input, options)?.publish(broadcast, catalog)
 	}
 
 	/// Publish a track encoding `input` on the track a subscriber's `request` asks for,
@@ -369,24 +435,18 @@ impl Producer {
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		let mut request = Some(request);
-		let claims = catalog.clone();
-		let built = match options.track {
+		// Checked before the codec opens, which would be wasted.
+		let opened = match options.track {
 			Some(_) => Err(Error::Unsupported("a requested track is already named".to_owned())),
-			None => Self::build(catalog, input, options, None, |info| {
-				let name = request.as_ref().expect("accepted once").name();
-				if claims.is_claimed::<hang::catalog::AudioConfig>(name) {
-					return Err(hang::Error::Duplicate(name.to_owned()).into());
-				}
-				Ok(accepted(request.take().expect("accepted once"), info)?)
-			}),
+			None => Opened::new(input, options),
 		};
-		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
-		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
-		if let (Err(_), Some(request)) = (&built, request) {
-			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		match opened {
+			Ok(opened) => opened.requested(request, catalog),
+			Err(err) => {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				Err(err)
+			}
 		}
-		built
 	}
 
 	/// [`new`](Self::new) for a capture device, whose samples keep its own clock: each frame's
@@ -399,20 +459,7 @@ impl Producer {
 		input: Input,
 		options: &Options,
 	) -> Result<Self, Error> {
-		Self::build(catalog, input, options, Some(Drift::new()), named(broadcast, options))
-	}
-
-	fn build<E: CatalogExt>(
-		catalog: moq_mux::catalog::Producer<E>,
-		input: Input,
-		options: &Options,
-		drift: Option<Drift>,
-		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
-	) -> Result<Self, Error> {
-		let registered = Registered::new(input, options, drift)?;
-		// A failure from here drops the track unfinished.
-		let reserved = Reserved::new(catalog, &registered, create)?;
-		Ok(reserved.encode(registered))
+		Opened::open(input, options, Some(Drift::new()))?.publish(broadcast, catalog)
 	}
 
 	/// The cause of an earlier publish failure, which dropped the track.

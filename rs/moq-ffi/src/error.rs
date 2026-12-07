@@ -687,7 +687,11 @@ mod tests {
 			(0x36, MoqProtocolKind::Unroutable, "unroutable"),
 			(0x37, MoqProtocolKind::WrongSize, "wrong frame size"),
 			(0x38, MoqProtocolKind::FrameTooLarge, "frame too large"),
-			(0x39, MoqProtocolKind::TimestampMismatch, "frame timestamp doesn't fit its track"),
+			(
+				0x39,
+				MoqProtocolKind::TimestampMismatch,
+				"frame timestamp doesn't fit its track",
+			),
 			(0x3a, MoqProtocolKind::Skip, "skipped"),
 			(0x3b, MoqProtocolKind::Unauthorized, "unauthorized"),
 		];

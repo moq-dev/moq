@@ -733,18 +733,13 @@ pub unsafe extern "C" fn moq_encode_video(
 		let mut encode = unsafe { Encode::parse(input, output, options)? };
 		encode.options.track = name;
 
-		// Everything the producer needs from the global state, taken out of it: bringing up a
-		// hardware encoder is slow enough that every other call would wait behind it.
-		let (encode, producer, catalog, children) = {
+		// The encoder opens with the global lock released: bringing up a hardware encoder is slow
+		// enough that every other call would wait behind it. The broadcast is looked up first so a
+		// stale handle opens nothing.
+		let encode = {
 			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			let target = state.publish.target(broadcast)?;
-			(
-				encode,
-				target.producer.clone(),
-				target.catalog.clone(),
-				target.children.clone(),
-			)
+			state.publish.target(broadcast)?;
+			encode.resolve(&mut state)?
 		};
 		let Encode {
 			format,
@@ -753,8 +748,16 @@ pub unsafe extern "C" fn moq_encode_video(
 			reserved,
 			..
 		} = encode;
-		let encoder = block_on(moq_video::encode::Producer::new(&producer, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		let opened = block_on(moq_video::encode::Opened::new(options))?;
+
+		// Published and registered under one lock, so a racing close either finds the track among
+		// the broadcast's children or comes first and leaves no track to publish on. Declared after
+		// `opened`, so the guard drops first and a failure closes the encoder unlocked.
+		let mut state = State::lock();
+		let State { publish, video, .. } = &mut *state;
+		let target = publish.target(broadcast)?;
+		let encoder = opened.publish(target.producer, target.catalog.clone())?;
+		video.insert(target.children, encoder, format, size, reserved)
 	})
 }
 
@@ -782,12 +785,9 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 		let request = ffi::parse_id(request)?;
 		let encode = unsafe { Encode::parse(input, output, options)? };
 
-		// Out of the global state, as moq_encode_video opens its encoder.
-		let (encode, requested) = {
-			let mut state = State::lock();
-			let encode = encode.resolve(&mut state)?;
-			(encode, state.publish.track_request_take(request)?)
-		};
+		// Opened with the global lock released, as moq_encode_video does, and before the request is
+		// taken, so a racing close finds it still pending.
+		let encode = encode.resolve(&mut State::lock())?;
 		let Encode {
 			format,
 			size,
@@ -795,13 +795,25 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 			reserved,
 			..
 		} = encode;
+		let opened = block_on(moq_video::encode::Opened::new(options));
+
+		// Taken, accepted, and registered under one lock: a close that came first rejects the
+		// request as `Unroutable`, and one that comes after finds the track among its children.
+		let mut state = State::lock();
 		let crate::publish::Requested {
 			request,
 			catalog,
 			children,
-		} = requested;
-		let encoder = block_on(moq_video::encode::Producer::requested(request, catalog, options))?;
-		State::lock().video.insert(&children, encoder, format, size, reserved)
+		} = state.publish.track_request_take(request)?;
+		let encoder = match opened {
+			Ok(opened) => opened.requested(request, catalog)?,
+			Err(err) => {
+				// A configuration this machine can't encode won't be served.
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				return Err(err.into());
+			}
+		};
+		state.video.insert(&children, encoder, format, size, reserved)
 	})
 }
 

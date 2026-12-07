@@ -254,10 +254,7 @@ fn numeric_range_sampling_frequency() {
 
 #[test]
 fn numeric_range_representable_values_keep_existing_conversion() {
-	for (size, rate, channels) in [
-		(u32::MAX, f64::from(u32::MAX), u32::MAX),
-		(1920, 44_100.5, 2),
-	] {
+	for (size, rate, channels) in [(u32::MAX, f64::from(u32::MAX), u32::MAX), (1920, 44_100.5, 2)] {
 		let data = MkvBuilder::new()
 			.header("matroska")
 			.segment_start()

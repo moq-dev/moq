@@ -711,7 +711,10 @@ mod tests {
 		// In samples, as `Format::from_interleaved_f32` reports it: one stereo 20 ms frame.
 		assert!(matches!(
 			enc.encode(&[0.0f32; 100]),
-			Err(Error::Misaligned { got: 100, expected: 1920 })
+			Err(Error::Misaligned {
+				got: 100,
+				expected: 1920
+			})
 		));
 	}
 

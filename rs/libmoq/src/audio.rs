@@ -231,20 +231,23 @@ impl Audio {
 	pub fn publish(
 		&mut self,
 		target: crate::publish::Target<'_>,
-		input: moq_audio::encode::Input,
-		options: moq_audio::encode::Options,
+		opened: moq_audio::encode::Opened,
+		options: &moq_audio::encode::Options,
 		reserve: bool,
 	) -> Result<Id, Error> {
-		let producer = moq_audio::encode::Producer::new(target.producer, target.catalog.clone(), input, &options)?;
-		self.insert(target.children, producer, &options, reserve)
+		let producer = opened.publish(target.producer, target.catalog.clone())?;
+		self.insert(target.children, producer, options, reserve)
 	}
 
 	/// Encode PCM frames onto the track a subscriber's `request` asks for and return its handle.
+	///
+	/// An encoder that failed to open rejects the request as not found: this configuration
+	/// won't be served.
 	pub(crate) fn publish_requested(
 		&mut self,
 		requested: crate::publish::Requested,
-		input: moq_audio::encode::Input,
-		options: moq_audio::encode::Options,
+		opened: Result<moq_audio::encode::Opened, moq_audio::Error>,
+		options: &moq_audio::encode::Options,
 		reserve: bool,
 	) -> Result<Id, Error> {
 		let crate::publish::Requested {
@@ -252,8 +255,14 @@ impl Audio {
 			catalog,
 			children,
 		} = requested;
-		let producer = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
-		self.insert(&children, producer, &options, reserve)
+		let producer = match opened {
+			Ok(opened) => opened.requested(request, catalog)?,
+			Err(err) => {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				return Err(err.into());
+			}
+		};
+		self.insert(&children, producer, options, reserve)
 	}
 
 	fn insert(
@@ -442,12 +451,22 @@ pub unsafe extern "C" fn moq_encode_audio(
 		encode.track = name;
 
 		let bandwidth = unsafe { encode_bandwidth(options)? };
-		let mut state = State::lock();
-		if let Some(id) = bandwidth {
-			encode.bandwidth = state.bandwidth.allocator(id)?;
+		{
+			let mut state = State::lock();
+			// Looked up first, so a stale handle opens nothing.
+			state.publish.target(broadcast)?;
+			if let Some(id) = bandwidth {
+				encode.bandwidth = state.bandwidth.allocator(id)?;
+			}
 		}
+		// With the global lock released, so every other call doesn't wait behind the codec.
+		let opened = moq_audio::encode::Opened::new(input, &encode)?;
+
+		// Published and registered under one lock, so a racing close either finds the track among
+		// the broadcast's children or comes first and leaves no track to publish on.
+		let mut state = State::lock();
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish(publish.target(broadcast)?, input, encode, bandwidth.is_some())
+		audio.publish(publish.target(broadcast)?, opened, &encode, bandwidth.is_some())
 	})
 }
 
@@ -476,12 +495,23 @@ pub unsafe extern "C" fn moq_track_request_encode_audio(
 		let (input, mut encode) = unsafe { encode_options(input, output)? };
 
 		let bandwidth = unsafe { encode_bandwidth(options)? };
-		let mut state = State::lock();
 		if let Some(id) = bandwidth {
-			encode.bandwidth = state.bandwidth.allocator(id)?;
+			encode.bandwidth = State::lock().bandwidth.allocator(id)?;
 		}
+		// Opened with the global lock released, as moq_encode_audio does, and before the request
+		// is taken, so a racing close finds it still pending.
+		let opened = moq_audio::encode::Opened::new(input, &encode);
+
+		// Taken, accepted, and registered under one lock: a close that came first rejects the
+		// request as `Unroutable`, and one that comes after finds the track among its children.
+		let mut state = State::lock();
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish_requested(publish.track_request_take(request)?, input, encode, bandwidth.is_some())
+		audio.publish_requested(
+			publish.track_request_take(request)?,
+			opened,
+			&encode,
+			bandwidth.is_some(),
+		)
 	})
 }
 
