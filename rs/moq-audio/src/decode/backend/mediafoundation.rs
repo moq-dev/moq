@@ -14,10 +14,11 @@
 //! the WAVE channel-mask order, which is the order [`Layout`] interleaves in. The
 //! AAC decoder may hold a packet's output until the next packet or a flush.
 //!
-//! `mfplat.dll` is loaded at the first open rather than imported, so a binary
-//! linking this crate still starts where Media Foundation is absent (Windows N
-//! without the Media Feature Pack). There every open refuses with
-//! `Unsupported`, naming the missing library.
+//! `mfplat.dll` is loaded at the first open rather than imported, so this crate
+//! adds no load-time dependency on Media Foundation, which Windows N lacks
+//! without the Media Feature Pack. There every open refuses with `Unsupported`,
+//! naming the missing library. (A binary that also links `moq-video` still
+//! imports it from there.)
 
 use std::collections::VecDeque;
 use std::ffi::c_void;

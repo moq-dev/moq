@@ -177,9 +177,15 @@ pub(crate) fn adts(catalog: &hang::catalog::AudioConfig) -> bool {
 pub(crate) fn adts_payload<'a>(packet: &'a [u8], config: &moq_mux::codec::aac::Config) -> Result<&'a [u8], Error> {
 	let header =
 		moq_mux::codec::aac::adts::Header::parse(packet).map_err(|err| Error::Decode(format!("aac: {err}")))?;
+	// ADTS's 3-bit channelConfiguration: 1 to 6 name that many channels, 7 is 7.1,
+	// and 0 (a program config element) matches no synthesized config.
+	let channels = match header.channel_config {
+		7 => 8,
+		config => u32::from(config),
+	};
 	if header.object_type != config.profile
 		|| header.sample_rate != config.sample_rate
-		|| u32::from(header.channel_config) != config.channel_count
+		|| channels != config.channel_count
 		|| header.blocks != 1
 	{
 		return Err(Error::Decode(
@@ -197,6 +203,14 @@ mod tests {
 
 	fn catalog(profile: u8, sample_rate: u32, channels: u32) -> hang::catalog::AudioConfig {
 		hang::catalog::AudioConfig::new(hang::catalog::AAC { profile }, sample_rate, channels)
+	}
+
+	#[test]
+	fn adts_7_1_matches_an_8_channel_config() {
+		// AAC-LC, 48 kHz, channelConfiguration 7, one block of one byte.
+		let packet = [0xFF, 0xF1, 0x4D, 0xC0, 0x01, 0x1F, 0xFC, 0x00];
+		let config = moq_mux::codec::aac::Config::new(2, 48_000, 8);
+		assert_eq!(adts_payload(&packet, &config).unwrap(), &[0x00]);
 	}
 
 	#[test]
