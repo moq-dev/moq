@@ -1248,8 +1248,9 @@ impl Consumer {
 		// Bound to *this* handle's view of the broadcast, so a catalog track resolves its
 		// relative references against the path we were handed out at rather than the one
 		// the producer was created at, and tagged with this broadcast's egress scope so its
-		// subscriptions, fetches, and groups are attributed to the same broadcast.
-		Ok(track::Consumer::lookup(key, self.info.clone(), self.clone(), current).with_stats(self.stats.clone()))
+		// subscriptions, fetches, and groups are attributed to the same broadcast, and to the
+		// track on the session reading it.
+		Ok(track::Consumer::lookup(key, self.info.clone(), self.clone(), current).with_stats(self.stats.track(name)))
 	}
 
 	/// Consume the datagram track `name`, live from now.

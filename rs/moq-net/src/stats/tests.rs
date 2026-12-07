@@ -1170,6 +1170,33 @@ fn distinct_contexts_are_distinct_viewers() {
 }
 
 #[test]
+fn a_track_lists_while_its_session_holds_it() {
+	let stats = test_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let _ingress = ctx.ingress(path.clone()).track("data").subscribe();
+	let _excluded = ctx
+		.egress(crate::Path::from_static(".stats/node"))
+		.track("data")
+		.subscribe();
+	assert!(ctx.tracks().is_empty(), "ingress and excluded paths list nothing");
+
+	let scope = ctx.egress(path.clone()).track("data");
+	let subscription = scope.subscribe();
+	assert!(ctx.carries(&path, "data"));
+	assert!(!ctx.carries(&path, "other"));
+	drop(subscription);
+	assert!(!ctx.carries(&path, "data"));
+	assert_eq!(ctx.tracks().len(), 1, "the scope still holds the track");
+	drop(scope);
+	assert!(ctx.tracks().is_empty());
+	let inner = ctx.inner.as_ref().expect("tagged");
+	assert!(inner.tracks.lock().unwrap().is_empty(), "the session forgets the path");
+}
+
+#[test]
 fn ingress_subscription_has_no_viewer() {
 	// An ingress (producer-lifetime) subscription bumps subscriptions but never
 	// the viewer refcount, which is egress-only.

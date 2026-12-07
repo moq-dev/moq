@@ -286,3 +286,95 @@ async fn egress_counts_each_delivered_group_once_without_a_downstream_cache() {
 		assert_eq!(requests(&registry).1, subscriptions, "{version}");
 	}
 }
+
+/// Two sessions served from one publisher, each subscribed to a different track of one
+/// broadcast, each report only the track they carry and the payload sent on it.
+#[kio::test]
+async fn each_session_reports_the_tracks_it_carries() {
+	let room = moq_net::Path::from_static("room");
+	for &version in VERSIONS {
+		let publisher = produce_origin(1);
+		let registry = stats::Registry::new(Default::default());
+		let mut pairs = Vec::new();
+		let mut sessions = Vec::new();
+		let mut downstreams = Vec::new();
+		for (hop, label) in [(2, "a"), (3, "b")] {
+			let downstream = produce_origin(hop);
+			let session = registry
+				.tier(stats::Tier::default())
+				.session(stats::SessionInfo::new(moq_net::Path::from_static(label)));
+			let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+			options.client_subscribe = Some(downstream.clone());
+			options.server_publish = Some(publisher.consume().with_hidden(true));
+			options.server_stats = session.clone();
+			pairs.push(connect_mock(options).await);
+			sessions.push(session);
+			downstreams.push(downstream);
+		}
+
+		let broadcast = publisher
+			.route("room", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let info = Info::default().with_timescale(Timescale::MILLI);
+		let tracks = [
+			broadcast.broadcast().create_track("one", info.clone()).unwrap(),
+			broadcast.broadcast().create_track("two", info).unwrap(),
+		];
+		broadcast.announce().unwrap();
+
+		let mut readers = Vec::new();
+		for (downstream, name) in downstreams.iter().zip(["one", "two"]) {
+			let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow("room", None).unwrap().available())
+				.await
+				.expect("resolve timeout")
+				.expect("broadcast resolves")
+				.unwrap();
+			let reader = kio::clock::timeout(TIMEOUT, remote.track(name).unwrap().subscribe(Subscription::default()))
+				.await
+				.expect("subscribe timeout")
+				.expect("subscribe");
+			readers.push(reader);
+		}
+		for track in &tracks {
+			subscribed(track).await;
+		}
+
+		// Track "two" carries twice the payload of "one".
+		for ((track, reader), size) in tracks.iter().zip(&mut readers).zip([FRAME, 2 * FRAME]) {
+			track
+				.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; size]))
+				.unwrap()
+				.finish()
+				.unwrap();
+			let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("group 0");
+			assert!(group.read_frame().await.unwrap().is_some(), "{version}");
+		}
+
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		for (session, (carried, other, size)) in sessions.iter().zip([("one", "two", FRAME), ("two", "one", 2 * FRAME)])
+		{
+			assert!(session.carries(&room, carried), "{version}: {carried}");
+			assert!(!session.carries(&room, other), "{version}: {other}");
+			let entries = session.tracks();
+			assert_eq!(entries.len(), 1, "{version}: {entries:?}");
+			let entry = &entries[0];
+			assert_eq!((entry.path.as_str(), &*entry.name), ("room", carried), "{version}");
+			assert_eq!(
+				(entry.sent.groups, entry.sent.frames, entry.sent.bytes),
+				(1, 1, size as u64),
+				"{version}: {carried}"
+			);
+		}
+
+		drop(readers);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		for (session, name) in sessions.iter().zip(["one", "two"]) {
+			assert!(!session.carries(&room, name), "{version}: {name} after unsubscribe");
+		}
+		drop(pairs);
+	}
+}
