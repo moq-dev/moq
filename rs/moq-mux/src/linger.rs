@@ -115,7 +115,7 @@ mod tests {
 	async fn unroutable(origin: &moq_net::origin::Producer) -> bool {
 		matches!(
 			origin.consume().request(PATH, None).await,
-			Err(moq_net::Error::Unroutable)
+			Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 		)
 	}
 

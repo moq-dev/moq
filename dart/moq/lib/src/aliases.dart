@@ -111,8 +111,8 @@ typedef Identity = MoqIdentity;
 /// A route over a prefix: its origin-relative path and route metadata.
 typedef Announce = MoqAnnounce;
 
-/// What an [AnnounceConsumer] yields: [AnnounceEventPresent] or
-/// [AnnounceEventAbsent].
+/// What an [AnnounceConsumer] yields: [AnnounceEventPresent],
+/// [AnnounceEventAbsent], or [AnnounceEventUnknown].
 ///
 /// Another publisher identity taking a path over keeps it present: hold a
 /// [Following] to see the broadcast change.
@@ -124,6 +124,9 @@ typedef AnnounceEventPresent = PresentMoqAnnounceEvent;
 /// No route covers the path any more, whether its origin withdrew it or this
 /// side let go of it; carries its last route.
 typedef AnnounceEventAbsent = AbsentMoqAnnounceEvent;
+
+/// An event kind this version cannot name yet: read past it.
+typedef AnnounceEventUnknown = UnknownMoqAnnounceEvent;
 
 /// The write side of a broadcast: publish tracks into it.
 typedef BroadcastProducer = MoqBroadcastProducer;
@@ -286,7 +289,7 @@ typedef Reservation = MoqReservation;
 typedef Viewers = MoqViewers;
 
 /// One watched broadcast's standing claim on [Viewers]; holding it requests
-/// PROBE, disposing it releases the claim.
+/// PROBE, and `cancel()` or disposing it releases the claim.
 typedef Viewer = MoqViewer;
 
 /// Turns a [Reservation]'s grant into a sender's [RateTarget]; call `update` on every frame.
@@ -324,6 +327,9 @@ typedef ConnectionPhaseMigrating = MigratingMoqConnectionPhase;
 
 /// The connection has stopped for good; carries the terminal error, if any.
 typedef ConnectionPhaseClosed = ClosedMoqConnectionPhase;
+
+/// A phase this version cannot name yet.
+typedef ConnectionPhaseUnknown = UnknownMoqConnectionPhase;
 
 /// One coherent connection lifecycle snapshot.
 typedef ConnectionState = MoqConnectionState;

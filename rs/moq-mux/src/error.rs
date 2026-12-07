@@ -66,7 +66,7 @@ pub enum Error {
 
 	/// Error parsing or building LOC frames.
 	#[error("loc: {0}")]
-	Loc(#[from] moq_loc::Error),
+	Loc(#[from] crate::container::loc::Error),
 
 	/// Error parsing an Annex B NAL stream.
 	#[error("annexb: {0}")]
@@ -180,22 +180,9 @@ pub enum Error {
 	#[error("{0}")]
 	TimestampRewind(#[from] crate::container::TimestampRewind),
 
-	/// A video SEI carried malformed CEA-608 caption data.
-	#[error("{0}")]
-	InvalidCaptions(#[from] crate::container::InvalidCaptions),
-
 	/// A rendition was modified before its initial config was published.
 	#[error("rendition is not published")]
 	NotPublished,
-
-	/// A FLV video frame resolved to a negative presentation timestamp.
-	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
-	NegativeFlvPts {
-		/// The FLV tag decode timestamp in milliseconds.
-		dts_ms: u64,
-		/// The signed FLV composition-time offset in milliseconds.
-		composition_time_ms: i32,
-	},
 
 	/// A timestamp cannot be mapped between the broadcast clock and the wall: PTS zero would land
 	/// before the moq epoch (2020) or after now, the host's wall clock was unset so the clock has no
@@ -212,7 +199,7 @@ pub enum Error {
 	///
 	/// The root is the consumer's authorized subtree, so such a reference is an attempt to
 	/// name content the consumer cannot reach. It rejects the whole catalog
-	/// ([`catalog::hang::Consumer`](crate::catalog::hang::Consumer)) rather than the one
+	/// ([`catalog::Consumer`](crate::catalog::Consumer)) rather than the one
 	/// rendition, and is also what a direct [`Source::resolve`](crate::Source::resolve) /
 	/// [`Source::subscribe_track`](crate::Source::subscribe_track) reports.
 	#[error("broadcast reference escapes the root: {0}")]
@@ -230,38 +217,10 @@ pub enum Error {
 	#[error("capture time is outside the broadcast clock")]
 	InvalidCapture,
 
-	/// A transport stream passthrough's catalog extension carries no `mpegts` section to list its
-	/// track in.
-	#[error("a passthrough lists its track in the `mpegts` section, which the catalog extension does not carry")]
-	NoMpegtsSection,
-
-	/// A transport stream passthrough was fed packets other than 188 bytes.
-	///
-	/// A 192-byte source (BDAV M2TS, a four-byte timestamp before each packet) or a 204-byte one
-	/// (Reed-Solomon parity after each) is refused rather than reframed, since dropping those bytes
-	/// would break the byte identity passthrough exists for.
-	#[error("transport stream uses {0}-byte packets; passthrough carries 188-byte packets only")]
-	TsPacketSize(usize),
-
-	/// A passthrough object did not contain whole TS packets on the sync-byte grid.
-	#[error("MPEG-TS object must contain whole 188-byte packets starting with sync bytes")]
-	InvalidTsObject,
-
-	/// The clock PID carried no PCR across more bytes than a group may hold.
-	///
-	/// Those bytes cannot be timed, and holding them for a PCR that may never come is unbounded.
-	#[error("no PCR on PID {pid} for {bytes} bytes")]
-	PcrGap {
-		/// The clock PID.
-		pid: u16,
-		/// The bytes waiting on a PCR.
-		bytes: u64,
-	},
-
 	/// Another publisher identity replaced a followed broadcast, and stitching was off.
 	#[error("another publisher identity replaced broadcast `{0}`; enable stitch to follow it as a program switch")]
 	Replaced(String),
-	/// A published rendition changed fields that require a new decoder configuration.
+	/// A published rendition changed fields that determine its track identity.
 	#[error("rendition `{0}` changed identity; publish it under a new track name")]
 	IdentityChanged(String),
 
@@ -292,16 +251,6 @@ impl Error {
 	/// The error for a rendition whose container this build does not support.
 	pub(crate) fn unsupported_container(container: &hang::catalog::Container) -> Self {
 		Self::UnsupportedContainer(container_kind(container))
-	}
-
-	/// The reason a track this error aborts gives its subscribers. Only a transport error has a
-	/// wire code; anything else reaches them as a generic failure while the cause stays here.
-	pub(crate) fn reason(&self) -> moq_net::Error {
-		match self {
-			Self::Moq(err) => err.clone(),
-			Self::Json(moq_json::Error::Net(err)) => err.clone(),
-			_ => moq_net::StreamError::Internal.into(),
-		}
 	}
 }
 

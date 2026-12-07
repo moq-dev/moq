@@ -417,7 +417,7 @@ macro_rules! publish {
 					// Captions follow the pictures the video publishes.
 					if super::skip_missing_keyframe(import.decode([frame]))? {
 						published += 1;
-						captions.access_unit(&payload, None, pts, decode, keyframe)?;
+						captions.access_unit(&payload, None, pts, decode, keyframe);
 					}
 				}
 				assembly.clock.commit();

@@ -17,7 +17,7 @@ Precedence is CLI, then env, then file, then defaults.
 ```toml
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
-version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-transport-23.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-08-wip and moq-transport-23.
 timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
@@ -125,6 +125,10 @@ qlog = "/var/log/moq/qlog"           # Existing directory.
 
 `congestion_control = "unlimited"` runs no congestion control and no pacing. It
 is meant for tests and controlled links, where nothing else shares the path.
+A Rust application embedding moq-tokio can instead run its own controller by
+implementing [`kongest::Factory`](https://docs.rs/kongest) and setting
+`moq_tokio::quic::CongestionControl::Custom`; it has no TOML, flag, or
+environment form.
 
 Set `keylog` only while debugging, since the file decrypts every captured session.
 Tokio and io\_uring open the configured path at initialization. New Unix files are
@@ -183,11 +187,11 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
-live_edges = 268435456               # Bytes of live edges its tracks hold (256 MiB).
+live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
-live_edges = 0                       # No bound.
+live_edges = "none"                  # No bound (the default).
 
 [limits.peer.quic]
 max_streams = 100000                 # Concurrent QUIC streams per direction.
@@ -239,7 +243,7 @@ fetches share the group's content: those go with their whole edge. A viewer
 reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
-are never touched. Here zero means no bound.
+are never touched. `"none"` means no bound, and a zero is refused.
 Peers default to none: a peer link carries every publisher behind it, and each
 is bounded where it connects.
 
@@ -318,6 +322,7 @@ connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost pric
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
+standby = false                                       # Watch a second route per track and move off one that stalls.
 
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
@@ -340,9 +345,9 @@ See [Clustering](/bin/relay/cluster).
 ## \[connect]
 
 Settings for outbound dials (cluster peers, auth API). Where and with what
-credential to dial come from `[cluster]`, so the relay refuses to start with
-`connect.url` (`--connect`): use `cluster.connect`; or `connect.tokens`
-(`--connect-token`): use `cluster.token` or a peer's `token`.
+credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
+`cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
+`tokens` key.
 
 ```toml
 [connect]
@@ -375,9 +380,15 @@ when set), checked every five seconds, and shrinks the cache toward it as
 publishers write. It is a target, not a hard bound: a burst of writes between
 checks can overshoot it, and the newest group of every live track is kept
 whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
-the cache at an absolute size. `headroom = "0"` removes the governor, so the
+the cache at an absolute size. `headroom = "none"` removes the governor, so the
 cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
+
+`cache.capacity`, `cache.headroom`, and `limits.{client,peer}.live_edges` take
+bytes (`"8GiB"`, `"512MB"`, or a plain number), a percentage of memory (`"10%"`),
+or `"none"` for no bound. Zero means zero bytes: `capacity = "0"` targets nothing
+past each track's newest group, and a `headroom` or `live_edges` that comes to
+zero bytes is refused at startup, so write `"none"` to turn either off.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
 (30s by default) sets the cache idle window. The cache rounds whole milliseconds
@@ -401,10 +412,14 @@ within 16 MB of a flight's fastest reader share it, and a reader leaves its
 flight for the live copy once that copy holds its frame within 16 MB of the live
 reader, which stops the flight. Each hop serves a flight from its own flights in
 turn, up to the publisher, which replays only if it serves past groups. A
-moq-transport hop streams a FETCH's objects after answering it, so it replays a
-finished group, but it refuses a FETCH of a live group that reaches past what
-the group holds, so a live group's replay stops there. When nothing replays it, a reader of a track's newest group asks for a
-new group on tracks that opt into refresh, and any other reader sees `Evicted`.
+moq-transport hop replays finished groups and waits for older groups still
+arriving to finish. Every supported draft refuses an explicit whole-group FETCH
+or a range past the edge of the live group, so live group replay stops there.
+On drafts 20, 22, and 23, a Rust publisher can serve a prefix through Largest
+Object when the FETCH leaves its end implicit and the track originates here or
+arrives over moq-lite. A reader who cannot replay the newest group asks for a
+new group on tracks that opt into refresh. Other readers who lose their group
+see `Evicted`.
 
 While a group has readers, the relay receives at most 16 MB of it past the
 fastest one, then stops reading its stream until that reader catches up, so

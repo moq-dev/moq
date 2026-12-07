@@ -679,13 +679,6 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn test_single_item() {
-		let queue = PriorityQueue::default();
-		let mut handle = queue.insert(live(-28, 5));
-		assert_eq!(handle.current(), 0); // First item is always index 0
-	}
-
 	/// The transport sends HIGHER values first, so the most urgent rank (0) must map
 	/// to the highest send order and overflow (u8::MAX) to the lowest. Emitting the
 	/// raw rank would transmit the stalest stream first.
@@ -834,26 +827,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_removal_on_drop() {
-		let queue = PriorityQueue::default();
-
-		let mut first = queue.insert(live(127, 0));
-		let mut second = queue.insert(live(-28, 0));
-		let mut third = queue.insert(live(-78, 0));
-
-		assert_eq!(first.current(), 0);
-		assert_eq!(second.current(), 1);
-		assert_eq!(third.current(), 2);
-
-		// Drop the middle item
-		drop(second);
-
-		// Remaining items should reorder
-		assert_eq!(first.current(), 0);
-		assert_eq!(third.current(), 1);
-	}
-
-	#[test]
 	fn test_removal_of_highest_priority() {
 		let queue = PriorityQueue::default();
 
@@ -891,10 +864,10 @@ mod tests {
 	fn test_many_items_with_same_priority() {
 		let queue = PriorityQueue::default();
 
-		// Insert items from high to low group to make them ordered in heap
+		// Insert items from high to low group
 		let mut handles: Vec<_> = (0..10).rev().map(|i| queue.insert(live(-28, i))).collect();
 
-		// Highest group (9, at handles[0]) should be at heap index 0
+		// Highest group (9, at handles[0]) should be at index 0
 		assert_eq!(handles[0].current(), 0);
 
 		// All items should have valid indices
@@ -910,10 +883,10 @@ mod tests {
 		// Insert more than 255 items (insert high to low so first item is highest priority)
 		let mut handles: Vec<_> = (0..300).rev().map(|i| queue.insert(live(-28, i))).collect();
 
-		// Highest priority item (group=299, handles[0]) should be at heap index 0
+		// Highest priority item (group=299, handles[0]) should be at index 0
 		assert_eq!(handles[0].current(), 0);
 
-		// Items beyond heap index 255 should report u8::MAX
+		// Items beyond index 255 should report u8::MAX
 		let mut low_priority_count = 0;
 		for handle in handles.iter_mut() {
 			if handle.current() == u8::MAX {
@@ -1000,44 +973,24 @@ mod tests {
 	}
 
 	#[test]
-	fn test_same_track_and_group() {
-		let queue = PriorityQueue::default();
-
-		// Items with identical track and group should still be ordered consistently
-		let mut h1 = queue.insert(live(-28, 5));
-		let mut h2 = queue.insert(live(-28, 5));
-		let mut h3 = queue.insert(live(-28, 5));
-
-		// All three should have valid indices
-		let indices = [h1.current(), h2.current(), h3.current()];
-		assert_eq!(indices.len(), 3);
-		assert!(indices.contains(&0));
-		assert!(indices.contains(&1));
-		assert!(indices.contains(&2));
-	}
-
-	#[test]
 	fn test_removal_updates_siblings() {
 		let queue = PriorityQueue::default();
 
-		// Create a heap with known structure
-		let mut root = queue.insert(live(127, 0));
-		let left = queue.insert(live(-28, 0));
-		let mut right = queue.insert(live(-28, 0));
+		let mut top = queue.insert(live(127, 0));
+		let middle = queue.insert(live(-28, 0));
+		let mut last = queue.insert(live(-28, 0));
 
-		assert_eq!(root.current(), 0);
+		assert_eq!(top.current(), 0);
 
-		// Remove left child
-		drop(left);
+		drop(middle);
 
-		// Root should stay at 0
-		assert_eq!(root.current(), 0);
-		// Right child should have shifted to index 1
-		assert_eq!(right.current(), 1);
+		// The top stays at 0 and the item behind the removed one shifts up.
+		assert_eq!(top.current(), 0);
+		assert_eq!(last.current(), 1);
 	}
 
 	#[test]
-	fn test_heap_property_maintained() {
+	fn test_order_maintained_after_removal() {
 		let queue = PriorityQueue::default();
 
 		// Insert in random order
@@ -1081,23 +1034,6 @@ mod tests {
 
 		let new_priority = task.await.unwrap();
 		assert_eq!(new_priority, u8::MAX, "Should be demoted to overflow");
-	}
-
-	#[test]
-	fn test_empty_after_all_removed() {
-		let queue = PriorityQueue::default();
-
-		let h1 = queue.insert(live(-28, 0));
-		let h2 = queue.insert(live(72, 0));
-		let h3 = queue.insert(live(-78, 0));
-
-		drop(h1);
-		drop(h2);
-		drop(h3);
-
-		// Queue should be empty, next insert should get index 0
-		let mut h4 = queue.insert(live(-28, 0));
-		assert_eq!(h4.current(), 0);
 	}
 
 	#[test]

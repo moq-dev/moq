@@ -883,7 +883,10 @@ fn bench_request(c: &mut Criterion) {
 							.request("room/missing", None)
 							.now_or_never()
 							.expect("fails synchronously");
-						assert!(matches!(result, Err(moq_net::Error::Unroutable)));
+						assert!(matches!(
+							result,
+							Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+						));
 					}
 				});
 			});

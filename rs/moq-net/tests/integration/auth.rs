@@ -50,6 +50,7 @@ cases!(
 	both_sides_learn_their_grant_from_scoped_origins,
 	a_publish_only_session_grants_no_subscribe,
 	an_out_of_scope_announce_aborts_with_the_path,
+	a_cluster_link_withholds_what_its_grant_leaves_out,
 	a_broadcast_published_before_the_grant_is_checked,
 	an_unanswered_token_holds_the_check,
 	a_broadcast_withdrawn_while_its_token_waits_is_not_refused,
@@ -614,6 +615,52 @@ async fn an_out_of_scope_announce_aborts_with_the_path(version: &'static str) {
 	.expect("timed out");
 }
 
+/// A cluster link serves every broadcast its origin holds, so a grant narrower than that
+/// only bounds what crosses: a broadcast outside it stays here, and the session stays up.
+async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static str) {
+	within(async {
+		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
+		let outside = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		outside.announce().unwrap();
+		// The relay accepts anything; only the grant it tells the client is narrow, so
+		// whatever stays out is the client's doing.
+		let mut pair = connect(Options {
+			version: Some(version),
+			client_publish: Some(publisher.clone().with_link(origin::Link::Peer)),
+			server_subscribe: Some(relay.clone()),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _issued = requests.next().await.expect("setup token").accept(grant(&["baz"], &[]));
+
+		let inside = publisher
+			.route("baz/ok", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		inside.announce().unwrap();
+		wait_announced(&relay.consume(), "baz/ok", true).await;
+		let late = publisher
+			.route("foo/late", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		late.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(pair.client_transport.close_reason(), None);
+		use futures::FutureExt;
+		assert!(pair.server.closed().now_or_never().is_none(), "the link closed");
+		let mut routes = relay.consume().routes();
+		let crossed: Vec<_> = std::iter::from_fn(|| routes.try_next())
+			.map(|event| event.announce.prefix.as_str().to_string())
+			.collect();
+		assert_eq!(crossed, ["baz/ok"]);
+	})
+	.await
+	.expect("timed out");
+}
+
 /// A broadcast published before the grant arrives is checked at admission too.
 async fn a_broadcast_published_before_the_grant_is_checked(version: &'static str) {
 	within(async {
@@ -1031,7 +1078,7 @@ async fn a_refused_token_reports_the_code(version: &'static str) {
 		let err = added(&pair.client.auth(), "forged").await.expect_err("refused");
 		assert!(matches!(err, Error::Session(SessionError::Unauthorized)), "{err:?}");
 		let err = added(&pair.client.auth(), "opaque").await.expect_err("refused");
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 	})
 	.await
 	.expect("timed out");
@@ -1188,7 +1235,7 @@ async fn a_reset_auth_stream_reports_unsupported(version: &'static str) {
 		granted(&pair.client).await;
 
 		let err = added(&pair.client.auth(), "token").await.expect_err("no acceptor");
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
@@ -1205,7 +1252,7 @@ async fn older_versions_have_no_grant(version: &'static str) {
 		match version.starts_with("moq-lite") {
 			true => assert!(matches!(
 				added(&pair.client.auth(), "token").await,
-				Err(Error::Unsupported)
+				Err(Error::Stream(StreamError::NotSupported))
 			)),
 			false => {
 				let auth = added(&pair.client.auth(), "token").await.expect("kept for requests");
@@ -1556,7 +1603,7 @@ async fn a_grant_update_too_large_for_one_message_is_unsupported(version: &'stat
 			.collect();
 		updated.update(grant_of(huge, Prefixes::new()));
 		let err = token.closed().await;
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 		assert_eq!(token.grant().peek(), None);
 		wait_for(pair.client.auth().grant(), |g| g == &Some(grant(&["a"], &[]))).await;
 		assert_eq!(pair.client_transport.close_reason(), None);
@@ -1984,7 +2031,7 @@ async fn a_narrowing_resets_a_fetch_in_flight(version: &'static str) {
 		// leaves ends `Unroutable` locally, so the reader may see either. The wire carries
 		// the revocation regardless.
 		assert!(
-			unauthorized(&err) || matches!(err, moq_net::Error::Unroutable),
+			unauthorized(&err) || matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 			"{err:?}"
 		);
 		let resets = pair.server_transport.resets();

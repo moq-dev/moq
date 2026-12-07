@@ -3,14 +3,21 @@
 //! The SEI stays in the video. Each channel (`CC1` to `CC4`) gets its own track, opened when it
 //! first carries caption data, whose frames hold that channel's raw byte pairs at the presentation
 //! time of the access unit carrying them. Access units arrive in decode order, so each waits
-//! until no later one can present before it: until its presentation time passes the latest decode
-//! time, or, for a source that gives none, until as many access units have followed it as the
-//! source has ever reordered across. Groups cut at the video's keyframes in presentation order.
+//! until no later one can present before it: until its presentation time, plus the most any
+//! decode time has led its presentation time, passes the latest decode time, or, for a source that
+//! gives none, until as many access units have followed it as the source has ever reordered
+//! across. Groups cut at the video's keyframes in presentation order.
 //!
 //! A broadcast carries one track per channel, whichever of its video renditions carry it: the
-//! first to carry a channel publishes it, and when that rendition's captions end, are aborted, or
-//! are dropped (an HLS variant evicted, say), the next rendition carrying the channel takes over
-//! on the same track, so a player keeps the track it selected. The last rendition to end ends it.
+//! first to carry a channel publishes it, and when that rendition's captions end or are dropped
+//! (an HLS variant evicted, say), the next rendition carrying the channel takes over on the same
+//! track, so a player keeps the track it selected. The last rendition to end ends it. A source
+//! whose input stops without its captions ending or dropping (an HLS rendition whose playlist
+//! ended while its siblings carry on) keeps its channels until then.
+//!
+//! Captions are optional to a broadcast, so nothing here fails the video: an access unit
+//! presenting before captions already written is skipped, and a caption track that refuses a
+//! write stops this source's captions and ends unfinished.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -18,12 +25,6 @@ use std::sync::{Arc, Mutex};
 use crate::catalog::hang::{CatalogExt, Wire};
 use crate::codec::cea608::Codec;
 use crate::codec::cea608::{Demux, Triple};
-
-/// An SEI declares more `cc_data` than it holds.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("truncated CEA-608 cc_data")]
-#[non_exhaustive]
-pub struct InvalidCaptions;
 
 /// The most access units held for reordering, whatever the decode times say, so a source whose
 /// decode times never pass its presentation times can't grow the queue without bound. H.264 and
@@ -57,7 +58,7 @@ pub(crate) struct Owners(Arc<Mutex<Elected>>);
 #[derive(Default)]
 struct Elected {
 	next: u64,
-	/// Sources that have not ended, aborted, or been dropped.
+	/// Sources that have not ended, failed, or been dropped.
 	live: usize,
 	/// Sources not yet dropped.
 	handles: usize,
@@ -104,24 +105,55 @@ impl Owners {
 	}
 }
 
+/// How a source stops publishing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+	/// Its input ended: the last source to leave ends each track.
+	End,
+	/// It was dropped: the last source to leave drops each track unfinished, as an importer drops
+	/// its other tracks.
+	Drop,
+	/// A caption track refused a write: every track it writes ends unfinished, since another source
+	/// can't continue a track left mid-group.
+	Fail,
+}
+
 /// The caption tracks of one video track.
 pub(crate) struct Captions {
 	open: Open,
 	owners: Owners,
 	id: u64,
 	codec: Codec,
+	state: State,
+}
+
+/// Whether a source still publishes.
+enum State {
+	Live(Live),
+	/// It ended, failed, or was dropped, and gave up its channels.
+	Left,
+}
+
+/// A publishing source's reorder and routing state.
+#[derive(Default)]
+struct Live {
 	demux: Demux,
 	/// Access units in presentation order.
 	held: VecDeque<Unit>,
 	/// The deepest reordering seen on a source without decode times: the most access units by
 	/// which one decodes after another it presents before.
 	reorder: u64,
+	/// The most any decode time led its presentation time, in microseconds, as signed composition
+	/// offsets give: a later access unit presents no earlier than the latest decode time less this.
+	lag: u128,
 	/// How many access units arrived.
 	count: u64,
 	/// The presentation time and place in decode order of the latest access unit released.
 	released: Option<(moq_net::Timestamp, u64)>,
-	/// Whether this source ended, aborted, or was dropped.
-	left: bool,
+}
+
+fn micros(timestamp: moq_net::Timestamp) -> Option<u128> {
+	timestamp.as_micros().ok()
 }
 
 impl Captions {
@@ -135,12 +167,10 @@ impl Captions {
 			id: owners.join(),
 			owners,
 			codec,
-			demux: Demux::default(),
-			held: VecDeque::new(),
-			reorder: REORDER,
-			count: 0,
-			released: None,
-			left: false,
+			state: State::Live(Live {
+				reorder: REORDER,
+				..Default::default()
+			}),
 		}
 	}
 
@@ -153,40 +183,52 @@ impl Captions {
 		pts: moq_net::Timestamp,
 		decode: Option<moq_net::Timestamp>,
 		keyframe: bool,
-	) -> crate::Result<()> {
+	) {
+		if matches!(self.state, State::Left) {
+			return;
+		}
 		let mut triples = Vec::new();
-		crate::codec::cea608::access_unit(payload, length_size, self.codec, &mut triples)?;
+		crate::codec::cea608::access_unit(payload, length_size, self.codec, &mut triples);
 		self.push(pts, decode, keyframe, triples)
 	}
 
 	/// Take an access unit's captions, at its presentation time on the catalog clock and its
-	/// decode time, when that differs. A keyframe starts a group on every caption track.
+	/// decode time, when that differs. A keyframe starts a group on every caption track. One that
+	/// presents before an access unit already written is dropped.
 	pub fn push(
 		&mut self,
 		pts: moq_net::Timestamp,
 		decode: Option<moq_net::Timestamp>,
 		keyframe: bool,
 		triples: Vec<Triple>,
-	) -> crate::Result<()> {
-		let index = self.count;
-		self.count += 1;
-		let at = self.held.partition_point(|unit| unit.pts <= pts);
+	) {
+		let State::Live(live) = &mut self.state else { return };
+		let index = live.count;
+		live.count += 1;
+		let at = live.held.partition_point(|unit| unit.pts <= pts);
 		// How far in decode order this access unit follows the earliest held one it presents before.
-		let mut depth = self.held.range(at..).map(|unit| index - unit.index).max().unwrap_or(0);
-		if let Some((released, released_index)) = self.released
+		let mut depth = live.held.range(at..).map(|unit| index - unit.index).max().unwrap_or(0);
+		let decode = decode.and_then(|decode| micros(decode).zip(micros(pts)));
+		if let Some((decode, pts)) = decode {
+			live.lag = live.lag.max(decode.saturating_sub(pts));
+		}
+		if let Some((released, released_index)) = live.released
 			&& pts < released
 		{
 			depth = depth.max(index - released_index);
+			live.reorder = live.reorder.max(depth).min(MAX_HELD as u64);
 			if !triples.is_empty() {
 				tracing::warn!(
 					?pts,
 					?released,
-					reorder = self.reorder,
+					reorder = live.reorder,
+					lag_us = live.lag,
 					"a caption access unit presents before one already written; dropping its captions"
 				);
 			}
+			return;
 		}
-		self.held.insert(
+		live.held.insert(
 			at,
 			Unit {
 				pts,
@@ -195,33 +237,49 @@ impl Captions {
 				triples,
 			},
 		);
-		match decode {
-			// Every later access unit decodes at or after this one, so presents no earlier.
-			Some(decode) => self.release(|unit| unit.pts <= decode),
+		let result = match decode {
+			// Every later access unit decodes at or after this one, so presents no earlier than this
+			// decode time less the lag.
+			Some((decode, _)) => {
+				let lag = live.lag;
+				self.release(|unit| micros(unit.pts).is_none_or(|pts| pts + lag <= decode))
+			}
 			// No later access unit presents before one followed by as many as the deepest reordering.
 			None => {
-				self.reorder = self.reorder.max(depth).min(MAX_HELD as u64);
-				let reorder = self.reorder;
+				live.reorder = live.reorder.max(depth).min(MAX_HELD as u64);
+				let reorder = live.reorder;
 				self.release(|unit| index - unit.index >= reorder)
 			}
+		};
+		self.check(result);
+	}
+
+	/// Stop publishing after a caption track refused a write, leaving the video untouched.
+	fn check(&mut self, result: crate::Result<()>) {
+		if let Err(err) = result {
+			tracing::warn!(%err, "a caption track failed; dropping this source's captions");
+			self.leave(Leave::Fail);
 		}
 	}
 
 	/// Write the earliest held access units while `ready` says so, or while more than [`MAX_HELD`]
 	/// are held.
 	fn release(&mut self, ready: impl Fn(&Unit) -> bool) -> crate::Result<()> {
-		while let Some(unit) = self.held.front() {
-			if !ready(unit) && self.held.len() <= MAX_HELD {
-				break;
+		loop {
+			let State::Live(live) = &mut self.state else {
+				return Ok(());
+			};
+			let Some(unit) = live.held.front() else { return Ok(()) };
+			if !ready(unit) && live.held.len() <= MAX_HELD {
+				return Ok(());
 			}
-			let unit = self.held.pop_front().expect("a held unit");
-			self.released = Some((unit.pts, unit.index));
+			let unit = live.held.pop_front().expect("a held unit");
+			live.released = Some((unit.pts, unit.index));
 			if unit.keyframe {
 				self.cut(Some(unit.pts))?;
 			}
 			self.write(unit)?;
 		}
-		Ok(())
 	}
 
 	/// Write everything held.
@@ -242,12 +300,15 @@ impl Captions {
 	}
 
 	fn write(&mut self, unit: Unit) -> crate::Result<()> {
-		if unit.triples.is_empty() || self.left {
+		let State::Live(live) = &mut self.state else {
+			return Ok(());
+		};
+		if unit.triples.is_empty() {
 			return Ok(());
 		}
 		let mut payloads: [Vec<u8>; 4] = Default::default();
 		for triple in unit.triples {
-			if let Some(channel) = self.demux.route(triple) {
+			if let Some(channel) = live.demux.route(triple) {
 				payloads[channel as usize].extend_from_slice(&triple.pair);
 			}
 		}
@@ -269,9 +330,8 @@ impl Captions {
 				}
 			}
 			let channel = slot.as_mut().expect("an open track");
-			channel.state = Writer::Source(self.id);
 			// A new group starts past every earlier one, which a source taking the channel over may
-			// not have reached yet.
+			// not have reached yet: it takes the channel only once it writes.
 			let keyframe = channel.track.needs_keyframe();
 			if channel
 				.written
@@ -286,6 +346,7 @@ impl Captions {
 				keyframe,
 				payload: payload.into(),
 			})?;
+			channel.state = Writer::Source(self.id);
 			channel.written = Some(unit.pts);
 		}
 		Ok(())
@@ -300,82 +361,98 @@ impl Captions {
 	}
 
 	/// Stop publishing: give up every channel, for the next source carrying it to take over on the
-	/// same track. The last source to leave ends each track, or aborts it with `err`.
-	fn leave(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
-		if self.left {
-			return Ok(());
+	/// same track, unless this source failed. The last source to leave ends or drops each track.
+	fn leave(&mut self, how: Leave) {
+		if matches!(self.state, State::Left) {
+			return;
 		}
 		let mut elected = self.owners.lock();
 		let last = elected.live == 1;
-		let mut result = Ok(());
 		for slot in elected.channels.iter_mut() {
 			let Some(channel) = slot else { continue };
 			let owned = channel.written_by(self.id);
-			match (channel.state, last, &err) {
-				(Writer::Ended, _, _) => {}
+			let result = match (channel.state, how, last) {
+				(Writer::Ended, ..) => Ok(()),
+				// Another source can't continue a track left mid-group, so it ends unfinished here.
+				(_, Leave::Fail, _) if owned => {
+					slot.take();
+					Ok(())
+				}
 				// The next owner's pairs need not follow on from these, so the group ends at a loss.
-				(_, false, _) => {
-					if owned && !channel.track.needs_keyframe() {
-						result = result.and(channel.track.cut(None));
-					}
+				(_, _, false) => {
+					let result = match owned && !channel.track.needs_keyframe() {
+						true => channel.track.cut(None),
+						false => Ok(()),
+					};
 					if owned {
 						channel.state = Writer::Free;
 					}
+					result
 				}
-				(_, true, None) => {
-					result = result.and(channel.track.end());
+				(_, Leave::End, true) => {
+					let result = channel.track.end();
 					channel.state = Writer::Ended;
+					result
 				}
-				(_, true, Some(err)) => slot.take().expect("a channel").track.abort(err.clone()),
+				(_, Leave::Drop | Leave::Fail, true) => {
+					slot.take();
+					Ok(())
+				}
+			};
+			if let Err(err) = result {
+				tracing::warn!(%err, "a caption track failed to close; dropping it");
+				slot.take();
 			}
 		}
 		elected.live -= 1;
-		self.left = true;
-		result
+		drop(elected);
+		self.state = State::Left;
 	}
 
 	/// Write everything held and close each open group, without an end, for a source that
 	/// lost what came between.
-	pub fn rejoin(&mut self) -> crate::Result<()> {
-		self.flush()?;
-		self.demux.reset();
-		self.cut(None)
+	pub fn rejoin(&mut self) {
+		let result = self.flush().and_then(|()| self.cut(None));
+		if let State::Live(live) = &mut self.state {
+			live.demux.reset();
+		}
+		self.check(result);
 	}
 
 	/// Write everything held and mark a new timeline on every caption track this source writes.
 	/// The 608 state of the old timeline does not carry over.
-	pub fn discontinuity(&mut self) -> crate::Result<()> {
-		self.flush()?;
-		self.released = None;
-		self.demux.reset();
-		let mut elected = self.owners.lock();
-		for channel in elected.channels.iter_mut().flatten() {
-			if channel.written_by(self.id) {
-				channel.track.discontinuity()?;
-				channel.written = None;
+	pub fn discontinuity(&mut self) {
+		let result = self.flush().and_then(|()| {
+			let mut elected = self.owners.lock();
+			for channel in elected.channels.iter_mut().flatten() {
+				if channel.written_by(self.id) {
+					channel.track.discontinuity()?;
+					channel.written = None;
+				}
 			}
+			Ok(())
+		});
+		if let State::Live(live) = &mut self.state {
+			live.released = None;
+			live.demux.reset();
 		}
-		Ok(())
+		self.check(result);
 	}
 
-	/// Write everything held and stop publishing, keeping the first error. Another rendition
-	/// carrying a channel takes it over; the last to end ends the tracks, which stay servable
-	/// until every source is dropped.
-	pub fn end(&mut self) -> crate::Result<()> {
+	/// Write everything held and stop publishing. Another rendition carrying a channel takes it
+	/// over; the last to end ends the tracks, which stay servable until every source is dropped.
+	pub fn end(&mut self) {
 		let result = self.flush();
-		result.and(self.leave(None))
-	}
-
-	/// Stop publishing after `err`. Another rendition carrying a channel takes it over; the last to
-	/// stop aborts the tracks with `err`.
-	pub fn abort(&mut self, err: moq_net::Error) {
-		let _ = self.leave(Some(err));
+		self.check(result);
+		self.leave(Leave::End);
 	}
 }
 
 impl Drop for Captions {
+	/// Another rendition carrying a channel takes it over; the last to leave drops the tracks
+	/// unfinished.
 	fn drop(&mut self) {
-		let _ = self.leave(Some(moq_net::Error::Dropped));
+		self.leave(Leave::Drop);
 		let mut elected = self.owners.lock();
 		elected.handles -= 1;
 		// The tracks hold the catalog that holds these owners, so the last source lets them go.
@@ -432,6 +509,30 @@ pub(crate) async fn read_cea608(
 	tracks
 }
 
+/// How many frames the one video rendition in `snapshot` carries.
+#[cfg(test)]
+pub(crate) async fn count_video_frames<E: CatalogExt>(
+	consumer: &moq_net::broadcast::Consumer,
+	snapshot: &crate::catalog::hang::Catalog<E>,
+) -> usize {
+	let [(name, config)] = snapshot.video.renditions.iter().collect::<Vec<_>>()[..] else {
+		panic!("one video rendition");
+	};
+	let track = consumer
+		.track(name)
+		.unwrap()
+		.subscribe(crate::container::test_util::within(std::time::Duration::from_secs(30)))
+		.await
+		.unwrap();
+	let wire = Wire::new(&config.container, crate::container::Kind::Video).unwrap();
+	let mut reader = crate::container::Consumer::new(track, wire);
+	let mut frames = 0;
+	while reader.read_frame().await.unwrap().is_some() {
+		frames += 1;
+	}
+	frames
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -470,8 +571,8 @@ mod tests {
 		let mut low = Captions::new(catalog.clone(), Codec::H264);
 
 		for (ms, keyframe, pair) in [(0, true, [0x94, 0x20]), (33, false, [0xc8, 0x49])] {
-			high.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]).unwrap();
-			low.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]).unwrap();
+			high.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]);
+			low.push(at(ms), Some(at(ms)), keyframe, vec![triple(pair)]);
 		}
 		high.flush().unwrap();
 		low.flush().unwrap();
@@ -488,9 +589,8 @@ mod tests {
 		assert_eq!(catalog.snapshot().text.renditions.keys().collect::<Vec<_>>(), [&first]);
 
 		// The other rendition carries the channel on, through the same track.
-		low.push(at(66), Some(at(66)), true, vec![triple([0x94, 0x2f])])
-			.unwrap();
-		low.end().unwrap();
+		low.push(at(66), Some(at(66)), true, vec![triple([0x94, 0x2f])]);
+		low.end();
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.text.renditions.len(), 1);
 		assert_eq!(snapshot.text.renditions.keys().next().unwrap(), &first);
@@ -528,9 +628,9 @@ mod tests {
 				.filter(|(at, _)| *at == ms)
 				.map(|(_, pair)| triple(*pair))
 				.collect();
-			captions.push(at(ms), Some(at(ms)), ms % 100 == 0, triples).unwrap();
+			captions.push(at(ms), Some(at(ms)), ms % 100 == 0, triples);
 		}
-		captions.end().unwrap();
+		captions.end();
 
 		let snapshot = catalog.snapshot();
 		let name = snapshot.text.renditions.keys().next().unwrap();
@@ -553,33 +653,154 @@ mod tests {
 	}
 
 	/// A rendition that ends hands its channel to the next rendition carrying it, and one that is
-	/// aborted does too.
+	/// dropped does too.
 	#[tokio::test(start_paused = true)]
-	async fn ended_or_aborted_publisher_hands_off() {
-		for abort in [false, true] {
+	async fn ended_or_dropped_publisher_hands_off() {
+		for dropped in [false, true] {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 			let _reserved = catalog.reserve();
 			let mut first = Captions::new(catalog.clone(), Codec::H264);
 			let mut second = Captions::new(catalog.clone(), Codec::H264);
-			first
-				.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])])
-				.unwrap();
+			first.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
 			first.flush().unwrap();
-			second
-				.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])])
-				.unwrap();
+			second.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
 			second.flush().unwrap();
-			assert!(!second.owns(0), "abort {abort}");
-			match abort {
-				true => first.abort(moq_net::Error::Dropped),
-				false => first.end().unwrap(),
+			assert!(!second.owns(0), "dropped {dropped}");
+			match dropped {
+				true => drop(first),
+				false => first.end(),
 			}
-			second
-				.push(at(33), Some(at(33)), false, vec![triple([0xc8, 0x49])])
-				.unwrap();
+			second.push(at(33), Some(at(33)), false, vec![triple([0xc8, 0x49])]);
 			second.flush().unwrap();
-			assert!(second.owns(0), "abort {abort}");
+			assert!(second.owns(0), "dropped {dropped}");
 		}
+	}
+
+	/// A source behind the channel's latest caption doesn't take it over, so it can't hold the
+	/// channel from a source that is up to date.
+	#[tokio::test(start_paused = true)]
+	async fn a_lagging_source_takes_a_channel_only_once_it_writes() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut first = Captions::new(catalog.clone(), Codec::H264);
+		let mut lagging = Captions::new(catalog.clone(), Codec::H264);
+		let mut current = Captions::new(catalog.clone(), Codec::H264);
+		first.push(at(100), Some(at(100)), true, vec![triple([0x94, 0x20])]);
+		first.flush().unwrap();
+		drop(first);
+		// Its caption at 50 ms is behind the 100 ms already written.
+		lagging.push(at(50), Some(at(50)), true, vec![triple([0x94, 0x20])]);
+		lagging.flush().unwrap();
+		assert!(!lagging.owns(0));
+		current.push(at(133), Some(at(133)), true, vec![triple([0x94, 0x20])]);
+		current.flush().unwrap();
+		assert!(current.owns(0));
+	}
+
+	/// With signed composition offsets a B-frame decodes after its presentation time (a B-pyramid
+	/// I0 P8 B4 B2 B1 decoded at 0 to 4), so it waits on the lag as well as the decode time. Past the
+	/// first pyramid, which shows the lag, no caption is dropped.
+	#[tokio::test(start_paused = true)]
+	async fn negative_composition_offsets_keep_every_caption() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut captions = Captions::new(catalog.clone(), Codec::H264);
+		// Each pyramid is 8 frames of 10 ms, its own presentation order 0, 8, 4, 2, 1, 3, 6, 5, 7.
+		let order = [0, 8, 4, 2, 1, 3, 6, 5, 7];
+		let mut written = Vec::new();
+		for gop in 0..3u64 {
+			for (step, frame) in order.iter().enumerate() {
+				if gop > 0 && *frame == 0 {
+					continue;
+				}
+				let pts = (gop * 8 + frame) * 10;
+				let decode = (gop * 8 + step as u64) * 10;
+				let keyframe = *frame == 0 || *frame == 8;
+				let pair = match pts {
+					0 => [0x94, 0x20],
+					_ => [0xc1, (pts / 10) as u8 | 0x80],
+				};
+				captions.push(at(pts), Some(at(decode)), keyframe, vec![triple(pair)]);
+				written.push(pts);
+			}
+		}
+		captions.end();
+		let snapshot = catalog.snapshot();
+		let tracks = read_cea608(&consumer, &snapshot.text).await;
+		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
+		// The first pyramid's B1 arrives after B2 was written, before the lag it shows is known.
+		let lost = [10];
+		let mut want: Vec<u64> = written.into_iter().filter(|pts| !lost.contains(pts)).collect();
+		want.sort();
+		let origin = got[0];
+		assert_eq!(got.iter().map(|at| at - origin).collect::<Vec<_>>(), want);
+	}
+
+	/// A keyframe that presents before an access unit already written can't cut a group below its
+	/// own frames: it is dropped, and the captions keep flowing.
+	#[tokio::test(start_paused = true)]
+	async fn a_straggling_keyframe_is_dropped() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut captions = Captions::new(catalog.clone(), Codec::H264);
+		captions.push(at(0), None, true, vec![triple([0x94, 0x20])]);
+		captions.push(at(40), None, false, vec![triple([0xc1, 0xc2])]);
+		captions.push(at(80), None, false, vec![triple([0xc3, 0xc4])]);
+		captions.push(at(120), None, false, vec![triple([0xc5, 0xc6])]);
+		// Reordered past the starting depth of 2: 0 and 40 ms are written by now.
+		captions.push(at(20), None, true, vec![triple([0xc7, 0xc8])]);
+		captions.push(at(160), None, true, vec![triple([0xc9, 0xca])]);
+		captions.end();
+		let snapshot = catalog.snapshot();
+		let tracks = relative(read_cea608(&consumer, &snapshot.text).await);
+		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
+		assert_eq!(got, [0, 40, 80, 120, 160]);
+	}
+
+	/// A caption track that refuses a write stops only this source's captions: the track ends
+	/// unfinished, and another source carrying the channel publishes it on a new track.
+	#[tokio::test(start_paused = true)]
+	async fn a_failed_track_ends_with_an_error() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut broken = Captions::new(catalog.clone(), Codec::H264);
+		let mut other = Captions::new(catalog.clone(), Codec::H264);
+		broken.push(at(0), Some(at(0)), true, vec![triple([0x94, 0x20])]);
+		broken.flush().unwrap();
+		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+		let track = consumer
+			.track(&name)
+			.unwrap()
+			.subscribe(crate::container::test_util::within(std::time::Duration::from_secs(30)))
+			.await
+			.unwrap();
+		broken.owners.lock().channels[0].as_mut().unwrap().track.fail();
+
+		broken.push(at(33), Some(at(33)), false, vec![triple([0xc8, 0x49])]);
+		assert!(matches!(broken.state, State::Left));
+		assert!(broken.owners.lock().channels[0].is_none());
+		let mut reader = crate::container::Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
+		let ended = loop {
+			match reader.read_frame().await {
+				Ok(Some(_)) => continue,
+				ended => break ended,
+			}
+		};
+		assert!(ended.is_err(), "the failed track ends unfinished: {ended:?}");
+
+		other.push(at(66), Some(at(66)), true, vec![triple([0x94, 0x20])]);
+		other.flush().unwrap();
+		assert!(other.owns(0));
+		let renditions = catalog.snapshot().text.renditions;
+		assert_eq!(renditions.len(), 1);
+		assert_ne!(renditions.keys().next().unwrap(), &name);
 	}
 }

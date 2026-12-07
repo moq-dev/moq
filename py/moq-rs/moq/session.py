@@ -303,7 +303,7 @@ class Allocator:
 
         Every track producer hands out its ``demand()``. ``max_bps`` is a
         ceiling, not a measurement: reserve the most the track can ever send.
-        Drop the reservation to hand the room back.
+        Drop or cancel the reservation to hand the room back.
         """
         return Reservation(self._inner.reserve(demand._inner, max_bps))
 
@@ -324,8 +324,17 @@ class Reservation:
         return self._inner.rate()
 
     def update(self, max_bps: int) -> None:
-        """Change the ceiling, keeping the same claim."""
+        """Change the ceiling, keeping the same claim. Does nothing after :meth:`cancel`."""
         self._inner.update(max_bps)
+
+    def cancel(self) -> None:
+        """Let go of the claim now rather than when this handle is collected. Terminal.
+
+        One from :meth:`Allocator.reserve` returns its slice to the other reservations; a
+        producer's own claim stays the producer's, and only this view of it ends. :meth:`rate`
+        is ``None`` afterward.
+        """
+        self._inner.cancel()
 
 
 class Viewers:
@@ -342,7 +351,7 @@ class Viewers:
 
         ``max_bps`` is a ceiling: what the largest rendition the player would
         switch to needs, not what it is receiving. Drop the viewer once the
-        broadcast stops being watched. Holding one requests the receive
+        broadcast stops being watched, or cancel it. Holding one requests the receive
         estimate, like :meth:`Session.recv_bandwidth`. Raises
         ``moq.Error.OutOfRange``, watching nothing, when the ceilings would sum
         above ``2**53 - 1``.
@@ -376,9 +385,15 @@ class Viewer:
         """Change the ceiling, keeping the same claim.
 
         Raises ``moq.Error.OutOfRange``, keeping the previous ceiling, when the
-        ceilings would sum above ``2**53 - 1``.
+        ceilings would sum above ``2**53 - 1``, and ``moq.Error.Cancelled`` after :meth:`cancel`.
         """
         self._inner.update(max_bps)
+
+    def cancel(self) -> None:
+        """Stop watching now rather than when this handle is collected, returning its slice of
+        the receive estimate to the other viewers. :meth:`rate` is ``None`` afterward. Terminal.
+        """
+        self._inner.cancel()
 
 
 class RateControl:

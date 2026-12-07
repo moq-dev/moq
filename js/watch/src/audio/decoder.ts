@@ -1,7 +1,7 @@
+import * as Browser from "@moq/browser";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
@@ -389,11 +389,16 @@ export class Decoder {
 		const held = ring ? ring.held(delay) : delay;
 		this.#delay.set({ min: delay, max });
 		this.#subscribeMinDelay.set(delay.add(warmup));
-		this.#subscribeMaxDelay.set(max.add(warmup));
+		// Upstream gets the sync's coarse budget in place of the max delay, with the same reach past it.
+		const lookahead = budget.maxDelay.saturatingSub(delay);
+		const upstream = effect.get(this.sync.out.budget);
+		const wire = maxDelay({ delay: upstream.saturatingSub(lookahead), maxDelay: upstream });
+		this.#subscribeMaxDelay.set(wire.add(warmup));
 		this.#readMaxDelay.set(holeWait(held, bound(budget)).add(warmup));
 	}
 
-	// The shared delay and max delay, and the stretch threshold the ring skips past.
+	// The shared delay and max delay, and the stretch threshold the ring skips past. Not the coarse
+	// bound asked upstream, which the ring's terms don't depend on.
 	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration } {
 		return {
 			delay: effect.get(this.sync.out.delay),
@@ -449,12 +454,12 @@ export class Decoder {
 			// abandoned, so building against its name would throw. Gate on the race result, not
 			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
 			// on Chrome (Firefox/Safari report "suspended").
-			const loaded = await effect.race(
+			const loaded = await effect.race([
 				RenderWorklet(hosted.url).then(async (url) => {
 					await context.audioWorklet.addModule(url);
 					return true;
 				}),
-			);
+			]);
 			if (!loaded) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
@@ -556,7 +561,7 @@ export class Decoder {
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Util.Gesture.unlock(effect, context);
+		Browser.Gesture.unlock(effect, context);
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}
@@ -693,7 +698,9 @@ export class Decoder {
 		{ config, failure, path, key, ordered }: Attempt,
 	): void {
 		const preSkip =
-			config.codec === "opus" && config.description ? Util.Opus.preSkip(Util.Hex.toBytes(config.description)) : 0;
+			config.codec === "opus" && config.description
+				? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description))
+				: 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -713,7 +720,7 @@ export class Decoder {
 		const { consumer, read } = this.#consume(effect, sub, format, { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.
@@ -733,7 +740,7 @@ export class Decoder {
 
 			const description = decoderDescription(
 				config.codec,
-				config.description ? Util.Hex.toBytes(config.description) : undefined,
+				config.description ? Catalog.Hex.toBytes(config.description) : undefined,
 			);
 			const decoderConfig: AudioDecoderConfig = {
 				codec: config.codec,
@@ -790,8 +797,8 @@ export class Decoder {
 
 		const initSegment = base64ToBytes(config.container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const opusDescription = config.description ? Util.Hex.toBytes(config.description) : init.description;
-		const preSkip = config.codec === "opus" && opusDescription ? Util.Opus.preSkip(opusDescription) : 0;
+		const opusDescription = config.description ? Catalog.Hex.toBytes(config.description) : init.description;
+		const preSkip = config.codec === "opus" && opusDescription ? Catalog.Opus.preSkip(opusDescription) : 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -801,13 +808,13 @@ export class Decoder {
 		// The init segment never yields Opus's dOps, which is not the OpusHead WebCodecs takes.
 		const description = decoderDescription(
 			config.codec,
-			config.description ? Util.Hex.toBytes(config.description) : init.description,
+			config.description ? Catalog.Hex.toBytes(config.description) : init.description,
 		);
 
 		const { consumer, read } = this.#consume(effect, sub, new Cmaf.Format(init), { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.
@@ -1062,7 +1069,7 @@ export class Decoder {
 		for (;;) {
 			const ring = this.#ring.peek();
 			if (ring) return ring;
-			await effect.race(Signal.race(this.#ring));
+			await effect.race([Signal.race(this.#ring)]);
 			if (effect.abort.aborted) return undefined;
 		}
 	}
@@ -1079,7 +1086,9 @@ export class Decoder {
 		const end = written();
 		this.#declare(end ?? 0);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
-		if (!effect.abort.aborted) this.#finish.set("played");
+		if (effect.abort.aborted) return;
+		this.#finish.set("played");
+		this.#track.finish();
 	}
 
 	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.

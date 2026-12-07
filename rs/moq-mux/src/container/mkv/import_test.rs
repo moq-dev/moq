@@ -2252,7 +2252,7 @@ async fn keyframe_decides_where_parameter_sets_live() {
 					.next()
 					.expect("the keyframe publishes the record");
 				let detected = match &config.codec {
-					VideoCodec::H264(codec) => codec.inline,
+					VideoCodec::H264(codec) => codec.in_band,
 					VideoCodec::H265(codec) => codec.in_band,
 					other => panic!("{other:?}"),
 				};
@@ -2590,4 +2590,42 @@ async fn captions_reordered_deeper_than_the_initial_bound_keep_presentation_orde
 		.collect();
 	expected.sort();
 	assert_eq!(cc1, expected);
+}
+
+/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+/// still arrives, and the caption track keeps the good pairs.
+#[tokio::test(start_paused = true)]
+async fn truncated_cc_data_keeps_media_flowing() {
+	let mut bad = captioned_sample(false, &[(0, [0xc1, 0xc2])]);
+	crate::codec::cea608::truncate(&mut bad);
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![avc_track()])
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, &captioned_sample(true, &[(0, [0x94, 0x20])])),
+				simple_block(1, 33, false, &bad),
+				simple_block(1, 66, false, &captioned_sample(false, &[(0, [0xc8, 0x49])])),
+			]
+		})
+		.segment_end()
+		.build();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	mkv.decode(&data).unwrap();
+	let _finished = mkv.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+	assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+	assert_eq!(
+		crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+		3
+	);
 }

@@ -181,9 +181,9 @@ and per Gbps, so it also runs under `perf`; build it with the profiling profile
 and frame pointers to attribute that CPU:
 
 ```bash
-nix develop --command cargo run --release -p qmux@0.7.0 --example bench
-nix develop --command cargo run --release -p qmux@0.7.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
-RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.7.0 --example bench
+nix develop --command cargo run --release -p qmux@0.8.0 --example bench
+nix develop --command cargo run --release -p qmux@0.8.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
+RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.8.0 --example bench
 perf record -F 999 --call-graph fp -- target/profiling/examples/bench --transport ws --sessions 16 --size 1024
 ```
 
@@ -1045,7 +1045,7 @@ them.
 The Instructions workflow and Nightly upload what they measured as
 `kixel-metrics` artifacts, which [Kixel Quest](https://kixel.quest) reads when
 the run finishes and turns a regression into an investigation quest in
-`quest/m0/`. It bisects one to the landing that caused it by dispatching the
+`quest/0-urgent/`. It bisects one to the landing that caused it by dispatching the
 Instructions workflow on a `kixel-bisect/<run>/<commit>` branch, with its
 `benchmarks` input naming the suspects, so each step builds and counts only
 those. A step at a commit lacking some suspects counts the rest

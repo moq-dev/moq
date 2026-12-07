@@ -4,8 +4,9 @@
 //! touching it, and [`Demux`] routes the 608 pairs among them to their channel (`CC1` to `CC4`),
 //! dropping padding, XDS, and Text-mode data. The container importers publish one text track per
 //! channel from them.
-
-use crate::container::InvalidCaptions;
+//!
+//! Caption data is optional to a broadcast, so nothing here fails: a malformed `cc_data` message
+//! is skipped and the video carries on.
 
 /// The ITU-T T.35 registered user data SEI payload type (H.264 D.1.6, H.265 D.2.6).
 const SEI_USER_DATA_REGISTERED: u32 = 4;
@@ -17,11 +18,15 @@ const GA94: [u8; 8] = [0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03];
 /// The largest SEI NAL unit [`Scanner`] holds; a bigger one carries no captions it reads.
 const MAX_SEI: usize = 64 * 1024;
 
-/// One `cc_data` construct: which field (or DTVCC packet) it belongs to and its two bytes, parity
-/// bits included.
+/// The most triples kept from one access unit: as many as one `cc_data` message can carry. A/53
+/// carries one per picture, so a source repeating it in every SEI NAL unit can't grow what an
+/// access unit holds.
+pub(crate) const MAX_TRIPLES: usize = 31;
+
+/// One 608 `cc_data` construct: which field it belongs to and its two bytes, parity bits included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Triple {
-	/// `cc_type`: 0 and 1 are 608 fields 1 and 2, 2 and 3 are CEA-708 DTVCC data.
+	/// `cc_type`: 0 and 1 are 608 fields 1 and 2. CEA-708 DTVCC data (2 and 3) is never kept.
 	pub kind: u8,
 	pub pair: [u8; 2],
 }
@@ -64,78 +69,79 @@ pub(crate) fn hvcc_length_size(record: &[u8]) -> usize {
 	record.get(21).map_or(4, |byte| (byte & 0x03) as usize + 1)
 }
 
-/// Append the valid (non-padding) `cc_data` triples of one SEI NAL unit to `out`.
-pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Vec<Triple>) -> Result<(), InvalidCaptions> {
+/// Append the valid (non-padding) 608 `cc_data` triples of one SEI NAL unit to `out`, up to
+/// [`MAX_TRIPLES`].
+pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Vec<Triple>) {
 	if nal.len() <= codec.header || !(codec.sei)(nal[0]) {
-		return Ok(());
+		return;
 	}
 	let Some(rbsp) = crate::codec::annexb::rbsp_bytes(nal, codec.header) else {
-		return Ok(());
+		return;
 	};
 	for (kind, payload) in crate::codec::annexb::sei_messages(&rbsp) {
 		if kind == SEI_USER_DATA_REGISTERED {
-			cc_data(payload, out)?;
+			cc_data(payload, out);
 		}
 	}
-	Ok(())
 }
 
-/// Append the valid triples of a T.35 payload to `out`, when it is A/53 `cc_data`.
-fn cc_data(payload: &[u8], out: &mut Vec<Triple>) -> Result<(), InvalidCaptions> {
+/// Append the valid 608 triples of a T.35 payload to `out`, when it is A/53 `cc_data`. A message
+/// declaring more triples than it holds is skipped whole.
+fn cc_data(payload: &[u8], out: &mut Vec<Triple>) {
 	let Some(rest) = payload.strip_prefix(&GA94) else {
-		return Ok(());
+		return;
 	};
 	// process_em_data_flag, process_cc_data_flag, additional_data_flag, cc_count; then em_data.
 	let [flags, _em_data, triples @ ..] = rest else {
-		return Err(InvalidCaptions);
+		tracing::debug!("skipping a truncated A/53 cc_data message");
+		return;
 	};
 	if flags & 0x40 == 0 {
-		return Ok(());
+		return;
 	}
 	let count = (flags & 0x1f) as usize;
-	let triples = triples.get(..count * 3).ok_or(InvalidCaptions)?;
+	let Some(triples) = triples.get(..count * 3) else {
+		tracing::debug!(count, "skipping a truncated A/53 cc_data message");
+		return;
+	};
 	for triple in triples.as_chunks::<3>().0 {
 		// marker_bits (5), cc_valid, cc_type.
-		if triple[0] & 0x04 == 0 {
+		if triple[0] & 0x04 == 0 || triple[0] & 0x02 != 0 {
 			continue;
+		}
+		if out.len() == MAX_TRIPLES {
+			return;
 		}
 		out.push(Triple {
 			kind: triple[0] & 0x03,
 			pair: [triple[1], triple[2]],
 		});
 	}
-	Ok(())
 }
 
 /// Append the valid triples of an access unit's SEI NAL units, which are Annex-B, or
 /// length-prefixed when `length_size` is set.
-pub(crate) fn access_unit(
-	payload: &bytes::Bytes,
-	length_size: Option<usize>,
-	codec: Codec,
-	out: &mut Vec<Triple>,
-) -> Result<(), InvalidCaptions> {
+pub(crate) fn access_unit(payload: &bytes::Bytes, length_size: Option<usize>, codec: Codec, out: &mut Vec<Triple>) {
 	match length_size {
 		Some(size) => {
 			let Ok(nals) = crate::codec::annexb::length_prefixed_nals(payload, size) else {
-				return Ok(());
+				return;
 			};
 			for nal in nals.map_while(Result::ok) {
-				self::nal(nal, codec, out)?;
+				self::nal(nal, codec, out);
 			}
 		}
 		None => {
 			let mut buf = payload.clone();
 			let mut nals = crate::codec::annexb::NalIterator::new(&mut buf);
 			while let Some(Ok(nal)) = nals.next() {
-				self::nal(&nal, codec, out)?;
+				self::nal(&nal, codec, out);
 			}
 			if let Ok(Some(nal)) = nals.flush() {
-				self::nal(&nal, codec, out)?;
+				self::nal(&nal, codec, out);
 			}
 		}
 	}
-	Ok(())
 }
 
 /// Reads the captions of length-prefixed access units that arrive in pieces, holding only SEI NAL
@@ -175,7 +181,7 @@ impl Scanner {
 	}
 
 	/// Read the next bytes of the current sample.
-	pub fn push(&mut self, mut data: &[u8]) -> Result<(), InvalidCaptions> {
+	pub fn push(&mut self, mut data: &[u8]) {
 		while !data.is_empty() {
 			match self.state {
 				Scan::Length => {
@@ -206,7 +212,7 @@ impl Scanner {
 					data = &data[take..];
 					self.state = match remaining - take {
 						0 => {
-							nal(&self.sei, self.codec, &mut self.triples)?;
+							nal(&self.sei, self.codec, &mut self.triples);
 							Scan::Length
 						}
 						left => Scan::Keep(left),
@@ -222,7 +228,6 @@ impl Scanner {
 				}
 			}
 		}
-		Ok(())
 	}
 
 	/// End the current sample and return its triples, ready for the next sample.
@@ -337,6 +342,17 @@ pub(crate) fn sei(pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+/// Make the first A/53 `cc_data` in `bytes` claim three more triples than it holds, for tests.
+pub(crate) fn truncate(bytes: &mut [u8]) {
+	let at = bytes
+		.windows(GA94.len())
+		.position(|window| window == GA94)
+		.expect("an A/53 message")
+		+ GA94.len();
+	bytes[at] += 3;
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -369,20 +385,20 @@ mod tests {
 			annexb.extend_from_slice(nal);
 		}
 		let mut out = Vec::new();
-		access_unit(&annexb.into(), None, Codec::H264, &mut out).unwrap();
+		access_unit(&annexb.into(), None, Codec::H264, &mut out);
 		assert_eq!(out, want);
 
 		let sample = prefixed(&[&idr, &sei]);
 		let mut out = Vec::new();
-		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out).unwrap();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
 		assert_eq!(out, want);
 
 		// Whole, or split at every byte, the scanner finds the same triples.
 		let mut scanner = Scanner::new(4, Codec::H264);
-		scanner.push(&sample).unwrap();
+		scanner.push(&sample);
 		assert_eq!(scanner.finish(), want);
 		for byte in sample.chunks(1) {
-			scanner.push(byte).unwrap();
+			scanner.push(byte);
 		}
 		assert_eq!(scanner.finish(), want);
 		assert!(scanner.finish().is_empty());
@@ -394,7 +410,7 @@ mod tests {
 		let mut nal = vec![39 << 1, 0x01];
 		nal.extend_from_slice(&sei(&[(0, [0x94, 0x20])])[1..]);
 		let mut out = Vec::new();
-		self::nal(&nal, Codec::H265, &mut out).unwrap();
+		self::nal(&nal, Codec::H265, &mut out);
 		assert_eq!(out.len(), 1);
 	}
 
@@ -404,22 +420,58 @@ mod tests {
 		// cc_valid cleared.
 		nal[13] = 0xf8;
 		let mut out = Vec::new();
-		self::nal(&nal, Codec::H264, &mut out).unwrap();
+		self::nal(&nal, Codec::H264, &mut out);
 		assert!(out.is_empty());
 
 		// AFD (`DTG1`) is T.35 too.
 		let mut afd = sei(&[(0, [0x94, 0x20])]);
 		afd[6..10].copy_from_slice(b"DTG1");
-		self::nal(&afd, Codec::H264, &mut out).unwrap();
+		self::nal(&afd, Codec::H264, &mut out);
 		assert!(out.is_empty());
 	}
 
 	#[test]
-	fn truncated_cc_data_fails() {
+	fn truncated_cc_data_is_skipped() {
 		let mut nal = sei(&[(0, [0x94, 0x20])]);
 		// Claim three triples where one is present.
 		nal[11] = 0x43;
-		assert!(self::nal(&nal, Codec::H264, &mut Vec::new()).is_err());
+		let mut out = Vec::new();
+		self::nal(&nal, Codec::H264, &mut out);
+		assert!(out.is_empty());
+		// One without even its em_data byte.
+		let short = [0x06, 4, 9, 0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x43, 0x80];
+		self::nal(&short, Codec::H264, &mut out);
+		assert!(out.is_empty());
+	}
+
+	#[test]
+	fn keeps_at_most_one_message_of_triples_per_access_unit() {
+		let sei = sei(&[(0, [0x94, 0x20]); 20]);
+		let mut sample = Vec::new();
+		for _ in 0..100 {
+			sample.extend_from_slice(&(sei.len() as u32).to_be_bytes());
+			sample.extend_from_slice(&sei);
+		}
+		let mut out = Vec::new();
+		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
+		assert_eq!(out.len(), MAX_TRIPLES);
+		let mut scanner = Scanner::new(4, Codec::H264);
+		scanner.push(&sample);
+		assert_eq!(scanner.finish().len(), MAX_TRIPLES);
+	}
+
+	#[test]
+	fn drops_708_triples() {
+		let nal = sei(&[(2, [0x01, 0x02]), (3, [0x03, 0x04]), (0, [0x94, 0x20])]);
+		let mut out = Vec::new();
+		self::nal(&nal, Codec::H264, &mut out);
+		assert_eq!(
+			out,
+			[Triple {
+				kind: 0,
+				pair: [0x94, 0x20]
+			}]
+		);
 	}
 
 	fn route(demux: &mut Demux, kind: u8, pair: [u8; 2]) -> Option<u8> {

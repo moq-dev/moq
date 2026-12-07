@@ -1,7 +1,6 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import {
 	type Computed,
@@ -27,6 +26,11 @@ import { accepted } from "./supported.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
+
+// The chunks a codec yet to return its first picture may take past the decode gate: the largest
+// picture buffer H.264 and HEVC allow, so a codec that holds pictures for reorder or priming shows
+// its poster at once on a grouped join, while what it decodes ahead stays bounded.
+const PRIMING = 16;
 
 // The startup floor counts received media across holes, without counting the missing spans.
 function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start: Duration; end: Duration } {
@@ -222,7 +226,7 @@ export class Decoder {
 			const complete = finish !== undefined || effect.get(active.complete);
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
-		this.#clock = this.sync.track({ target, startup });
+		this.#clock = this.sync.track({ target, startup, video: true });
 		this.#signals.cleanup(() => this.#clock.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -515,9 +519,13 @@ export class Decoder {
 		}, BUFFERING);
 	}
 
+	// Only the rendition on screen ends video's timeline: a pending one finishing before its first
+	// picture leaves the active one playing on the shared track.
 	#runEnded(effect: Effect): void {
 		const active = effect.get(this.#active);
-		effect.set(this.#out.ended, active !== undefined && effect.get(active.finish) === "played", false);
+		const played = active !== undefined && effect.get(active.finish) === "played";
+		effect.set(this.#out.ended, played, false);
+		if (played) this.#clock.finish();
 	}
 
 	// Count each stall, and how long it lasted, against the rendition on screen. Each active rendition
@@ -606,8 +614,10 @@ class Rendition {
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// The consumer reads it exactly; the subscription asks upstream for `#wire` instead.
 	#delay: Getter<Container.Delay>;
+	// What the subscription asks upstream: the delay, under the sync's coarse budget.
+	#wire: Getter<Container.Delay>;
 	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
@@ -635,6 +645,13 @@ class Rendition {
 	#holed = false;
 	// The newest timestamp fed to the codec since it last opened.
 	#submitted?: Duration;
+	// The first timestamp fed to the codec since it last opened or the timeline restarted: frames
+	// within the delay of it decode before the gate holds any, so the poster shows at once.
+	#opening?: Duration;
+	// Whether the codec returned a picture since it last opened, and the chunks it took past the
+	// decode gate before then (see PRIMING).
+	#answered = false;
+	#primed = 0;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
@@ -666,6 +683,7 @@ class Rendition {
 		this.tally = props.tally;
 		this.key = props.key;
 		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#wire = new Derived([this.sync.out.delay, this.sync.out.budget], (min, max) => ({ min, max }));
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
@@ -718,7 +736,7 @@ class Rendition {
 			broadcast: this.broadcast,
 			track: this.name,
 			priority: this.#priority,
-			delay: this.#delay,
+			delay: this.#wire,
 		});
 		if (!sub) return;
 
@@ -730,6 +748,7 @@ class Rendition {
 					// A cancelled codec must not recreate the poster its track already released. Firefox can
 					// still deliver output after close().
 					if (signal.aborted) return;
+					this.#answered = true;
 					this.#count({ decoded: 1 });
 					const timestamp = Duration.micros(frame.timestamp);
 					const generation = this.#generation;
@@ -824,7 +843,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Util.Hex.toBytes(this.config.description) : undefined;
+		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(decoder);
 
 		let previous: Duration | undefined;
@@ -869,6 +888,7 @@ class Rendition {
 				previous = frame.timestamp;
 
 				latest = next.group;
+				if (!(await this.#ready(effect, decoder, frame))) break;
 				this.#resetAtKeyframe(decoder, frame);
 				this.#submit(decoder, frame);
 				if (!this.sync.playing.peek()) await this.#waitStartup(effect, frame.timestamp);
@@ -887,7 +907,7 @@ class Rendition {
 
 		const initSegment = base64ToBytes(container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Util.Hex.toBytes(this.config.description) : init.description;
+		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
 
 		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
 
@@ -943,13 +963,25 @@ class Rendition {
 
 				previous = frame.timestamp;
 
-				if (decoder.state === "closed") break;
 				latest = next.group;
+				if (!(await this.#ready(effect, decoder, frame))) break;
 				this.#resetAtKeyframe(decoder, frame);
 				this.#submit(decoder, frame);
 				if (!this.sync.playing.peek()) await this.#waitStartup(effect, frame.timestamp);
 			}
 		});
+	}
+
+	// Hold `frame` encoded until the clock lets it decode: a tile in step with a slower one would
+	// otherwise hold the whole gap as decoded pictures, which a hardware decoder's frame pool may not
+	// have. Only frames within the delay of the opening decode at once, plus up to PRIMING more until
+	// the codec answers, so a joining tile shows its poster without feeding its whole wait to a codec
+	// that has yet to answer.
+	// Reports whether to keep decoding: false once torn down or the codec closed.
+	async #ready(effect: Effect, decoder: VideoDecoder, frame: Container.ReceivedFrame): Promise<boolean> {
+		const gate = { opening: this.#opening ?? frame.timestamp, prime: !this.#answered && this.#primed < PRIMING };
+		if (await this.clock.ready(frame.timestamp, gate, effect.abort)) this.#primed++;
+		return !effect.abort.aborted && decoder.state !== "closed";
 	}
 
 	// Decoded pictures park until startup releases, so leave further media encoded upstream once this
@@ -979,7 +1011,7 @@ class Rendition {
 		try {
 			// Wait on the first picture, which is due the moment startup releases, so decoding
 			// resumes with the whole floor still ahead instead of once it has played out.
-			await effect.race(refill, this.clock.wait(first, waiting.abort));
+			await effect.race([refill, this.clock.wait(first, waiting.abort)]);
 		} finally {
 			waiting.close();
 		}
@@ -1011,7 +1043,8 @@ class Rendition {
 		if (decoder.state === "configured") await decoder.flush();
 		const last = this.#submitted;
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
-		if (!effect.abort.aborted) this.finish.set("played");
+		if (effect.abort.aborted) return;
+		this.finish.set("played");
 	}
 
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture
@@ -1019,6 +1052,7 @@ class Rendition {
 	#onBreak(): void {
 		this.#generation++;
 		this.first.set(undefined);
+		this.#opening = undefined;
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
@@ -1045,6 +1079,7 @@ class Rendition {
 	// Feed `frame` to the codec, noting the newest timestamp it holds.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
+		this.#opening ??= frame.timestamp;
 		decoder.decode(
 			new EncodedVideoChunk({
 				type: frame.keyframe ? "key" : "delta",
@@ -1074,6 +1109,9 @@ class Rendition {
 	#configure(decoder: VideoDecoder): void {
 		if (this.#codec === undefined) throw new Error("video: configured before the codec was accepted");
 		this.#submitted = undefined;
+		this.#opening = undefined;
+		this.#answered = false;
+		this.#primed = 0;
 		decoder.configure({
 			codec: this.#codec,
 			description: this.#description,

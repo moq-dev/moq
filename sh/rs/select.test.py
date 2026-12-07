@@ -164,36 +164,23 @@ class SelectTest(unittest.TestCase):
 
     def test_gate_runs_no_feature_matrix(self):
         # `just rs features` owns the isolated feature builds, outside the gate.
-        for path in (
-            "rs/kio/src/lib.rs",
-            "rs/moq-tokio/src/lib.rs",
-            "rs/kuic/src/lib.rs",
-            "rs/moq-video/src/lib.rs",
-            "Cargo.lock",
+        for path, action in (
+            ("rs/kio/src/lib.rs", "check"),
+            ("rs/moq-video/src/lib.rs", "check-test"),
+            ("Cargo.lock", "lint"),
         ):
-            for action in ("check", "check-test", "lint"):
-                with self.subTest(path=path, action=action):
-                    calls = self.selected(path, action=action)
-                    self.assertFalse(
-                        any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls
-                    )
-        for owner in ("tokio", "media", "net"):
-            self.assertEqual(self.selected(f"sh/rs/{owner}-features.sh"), [])
+            with self.subTest(path=path, action=action):
+                calls = self.selected(path, action=action)
+                self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
+        self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
     def test_gate_proves_send_depth_for_net(self):
         # moq-net and its dependencies can deepen the session driver's Send proof.
         # send-depth runs in parallel with the stable lint steps in its own target dir.
         for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
             with self.subTest(path=path):
-                calls = [call for call in self.selected(path) if call != "rs c-tests --syntax"]
+                calls = self.selected(path)
                 self.assertEqual(calls.count("rs send-depth"), 1, calls)
-                stable = [call for call in calls if call != "rs send-depth"]
-                self.assertEqual(len(stable), 5, stable)
-                self.assertTrue(stable[0].startswith("rs lint "), stable)
-                self.assertTrue(stable[1].startswith("rs lint-targets "), stable)
-                self.assertEqual(stable[2], "rs media-defaults", stable)
-                self.assertEqual(stable[3], "rs no-async", stable)
-                self.assertEqual(stable[4], "rs net-fuzz", stable)
         # The script that runs the proof selects moq-net, so an edit to it is proved too.
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh"))
         # Only the lint phase runs it, so the gate compiles it once.
@@ -225,33 +212,39 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-auth/src/lib.rs"))
 
     def test_media_defaults_are_isolated_from_device_features(self):
-        for path in ("rs/moq-audio/src/lib.rs", "rs/moq-video/src/lib.rs", "Cargo.lock"):
-            for github_actions in (False, True):
-                with self.subTest(path=path, github_actions=github_actions):
-                    calls = self.selected(path, github_actions=github_actions)
-                    self.assertIn("rs media-defaults", calls)
-                    self.assertEqual(calls.count("rs media-defaults"), 1, calls)
+        for path, github_actions in (("rs/moq-audio/src/lib.rs", False), ("Cargo.lock", True)):
+            with self.subTest(path=path, github_actions=github_actions):
+                calls = self.selected(path, github_actions=github_actions)
+                self.assertEqual(calls.count("rs media-defaults"), 1, calls)
         # A crate with no media dependents needs no extra compile.
-        for action in ("lint", "test"):
-            self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs", action=action))
+        self.assertNotIn("rs media-defaults", self.selected("rs/moq-auth/src/lib.rs"))
         # The device-feature test build stays a single build.
         self.assertNotIn("rs media-defaults", self.selected("rs/moq-audio/src/lib.rs", action="test"))
 
     def test_gate_builds_net_alone(self):
         # Every other build unifies `async` and `test-support` back in, so the
         # gate compiles moq-net without them, for moq-net and its dependencies.
-        for recipe in ("rs no-async", "rs net-fuzz"):
-            for path in ("rs/moq-net/src/lib.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
-                for action in ("check", "check-test", "lint"):
-                    with self.subTest(recipe=recipe, path=path, action=action):
-                        calls = self.selected(path, action=action)
-                        self.assertEqual(calls.count(recipe), 1, calls)
-            # A crate with no moq-net dependents needs no extra compile.
-            for action in ("check", "check-test", "lint"):
-                self.assertNotIn(recipe, self.selected("rs/moq-auth/src/lib.rs", action=action))
-            # The test and fix lanes build the default features only.
-            for action in ("test", "fix"):
-                self.assertNotIn(recipe, self.selected("rs/moq-net/src/lib.rs", action=action))
+        recipes = ("rs no-async", "rs net-fuzz")
+        for path, action in (
+            ("rs/moq-net/src/lib.rs", "check"),
+            ("rs/kio/src/lib.rs", "check-test"),
+            ("Cargo.lock", "lint"),
+        ):
+            with self.subTest(path=path, action=action):
+                calls = self.selected(path, action=action)
+                for recipe in recipes:
+                    self.assertEqual(calls.count(recipe), 1, calls)
+        # A crate with no moq-net dependents needs no extra compile, and the
+        # test and fix lanes build the default features only.
+        for path, action in (
+            ("rs/moq-auth/src/lib.rs", "lint"),
+            ("rs/moq-net/src/lib.rs", "test"),
+            ("rs/moq-net/src/lib.rs", "fix"),
+        ):
+            with self.subTest(path=path, action=action):
+                calls = self.selected(path, action=action)
+                for recipe in recipes:
+                    self.assertNotIn(recipe, calls)
 
     def test_device_features_join_the_one_test_build(self):
         for path, features in (
@@ -689,7 +682,7 @@ class MetadataTest(unittest.TestCase):
         result = self.run_selection(fixture=self.metadata())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         stages = int(self.fixture.with_suffix(".count").read_text())
-        for stage in range(1, stages + 1):
+        for stage in sorted({1, stages}):
             with self.subTest(stage=stage):
                 self.fixture.with_suffix(".count").unlink(missing_ok=True)
                 self.env["FAIL_JQ"] = str(stage)

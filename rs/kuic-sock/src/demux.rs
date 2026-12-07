@@ -115,7 +115,7 @@ pub enum Discard {
 
 impl Discard {
 	/// Every reason, in [`Counters`] order.
-	pub const ALL: [Self; 4] = [Self::Stun, Self::Unknown, Self::Unclaimed, Self::Overflow];
+	pub const ALL: &'static [Self] = &[Self::Stun, Self::Unknown, Self::Unclaimed, Self::Overflow];
 
 	/// A stable lowercase label, for metrics.
 	pub fn as_str(self) -> &'static str {

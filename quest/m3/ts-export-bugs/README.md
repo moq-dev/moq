@@ -7,5 +7,3 @@
 ## Plan
 
 Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ fix all semantic TS export and scheduler defects in `m3` (rejected: deferring behind the `m4` structural refactor). Split into focused per-area children so each PR stays small and independent.
-
-Note on [moq-dev/moq#10045](https://github.com/moq-dev/moq/issues/10045): `moq-net` on `main` already removed subscription-level `Error::Lagged` / `TooFarBehind` in [moq-dev/moq#9579](https://github.com/moq-dev/moq/pull/9579) (the `record.rs` pool-eviction failure from `7c05013e` is gone and `moq-net` skips lagged groups cleanly). What remains on the export side is withdrawing a genuinely failed track's PID from the PMT when `Export::survive` keeps the export alive, and fixing the `leads_video` blackout in [blackout-and-pmt-withdrawal](/quest/m3/ts-export-bugs/blackout-and-pmt-withdrawal.md).

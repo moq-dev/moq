@@ -4,8 +4,9 @@
 //! and cache pools collect at the one they are handed. What reads the clock here is
 //! the explicit [`Timestamp::now`](crate::Timestamp::now) convenience, the
 //! [`anchor`] that maps an instant onto a timestamp, the arrival a group stamps on
-//! each frame it caches, and the cache's wall-clock staleness, so a port swaps this
-//! module for its platform's clock.
+//! each frame it caches, the cache's wall-clock staleness, and the [`Captured`]
+//! clock a datagram track ages its datagrams on, so a port swaps this module for its
+//! platform's clock.
 
 use std::hash::{Hash, Hasher};
 #[cfg(test)]
@@ -35,6 +36,37 @@ pub(super) fn wall() -> crate::clock::Instant {
 	match kio::clock::sim::is_running() {
 		true => kio::clock::now(),
 		false => *FROZEN,
+	}
+}
+
+/// The clock a datagram track stamps and ages its datagrams on, captured where the track
+/// was created and read live from whichever thread or runtime its handles run on.
+///
+/// The ambient [`now`] is the wrong clock for an age that writers and readers on different
+/// workers compare: a worker inside a `kio::clock::Deadlines` queue reads the instant last
+/// handed to that queue, and a paused or manual runtime reads its own timeline.
+//
+// A trait object, whose auto traits are declared, so proving a session's tasks `Send` doesn't
+// recurse through the runtime handle a captured clock may hold.
+pub(super) struct Captured(Box<dyn Fn() -> crate::clock::Instant + Send + Sync>);
+
+impl Captured {
+	/// Capture the ambient clock.
+	///
+	/// Unit tests capture the simulated clock inside `kio::clock::sim`, and outside it the
+	/// frozen [`wall`], so the host's scheduling never ages a datagram a test didn't.
+	pub(super) fn current() -> Self {
+		#[cfg(test)]
+		if !kio::clock::sim::is_running() {
+			return Self(Box::new(wall));
+		}
+		let clock = kio::clock::Clock::current();
+		Self(Box::new(move || clock.now()))
+	}
+
+	/// The current instant on the captured clock.
+	pub(super) fn now(&self) -> crate::clock::Instant {
+		(self.0)()
 	}
 }
 
