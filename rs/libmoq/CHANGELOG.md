@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - updated the following local packages: moq-mux, moq-audio, moq-video
 
-## [0.22.0](https://github.com/moq-dev/moq/compare/libmoq-v0.7.0...libmoq-v0.22.0) - 2026-12-06
+## [0.22.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.28...libmoq-v0.22.0) - 2026-12-06
 
 ### Fixed
 
