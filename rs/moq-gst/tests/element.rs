@@ -262,7 +262,8 @@ fn a_lingering_sink_holds_the_eos_until_the_pipeline_stops() {
 }
 
 // GStreamer resumes data flow at FLUSH_STOP after EOS, as a seek back into a finished file does. The
-// usual restart sequence (flush, a fresh segment, data, with no new CAPS) publishes again, and the new
+// usual restart sequence (flush, a fresh segment, data, with no new CAPS) publishes again, building
+// from the sticky caps at the SEGMENT, since new CAPS could still come before it, and the new
 // publication ends with its own EOS.
 #[test]
 fn a_flush_after_the_end_publishes_and_ends_again() {
@@ -278,12 +279,17 @@ fn a_flush_after_the_end_publishes_and_ends_again() {
 	assert!(pad.send_event(gst::event::FlushStop::new(true)));
 	assert_eq!(
 		status_of(&sink, "sink_0"),
-		"active",
-		"the sticky caps rebuilt the producer in the new publication"
+		"pending",
+		"the flush joined the new publication"
 	);
 	let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
 	segment.set_start(gst::ClockTime::ZERO);
 	assert!(pad.send_event(gst::event::Segment::new(&segment)));
+	assert_eq!(
+		status_of(&sink, "sink_0"),
+		"active",
+		"the sticky caps rebuilt the producer in the new publication"
+	);
 	assert_eq!(pad.chain(h264_keyframe()), Ok(gst::FlowSuccess::Ok));
 
 	assert!(pad.send_event(gst::event::Eos::new()));
@@ -1546,7 +1552,8 @@ fn missing_url_fails_state_change() {
 // A first connect that reaches no session posts a fatal ERROR instead of retrying, so a
 // misconfigured relay URL, certificate, or version surfaces at once; a supervisor restarts the
 // pipeline once the relay is reachable. Reconnecting with backoff is only for a session that
-// once worked. The "relay" accepts each dial and hangs up at once.
+// once worked. The "relay" accepts each dial and hangs up at once. Watchers read `Failed` before the
+// ERROR goes out, since a bus handler that stops the pipeline clears the session.
 #[test]
 fn a_failed_first_connect_errors_without_retrying() {
 	init();
@@ -1569,12 +1576,32 @@ fn a_failed_first_connect_errors_without_retrying() {
 		.build()
 		.expect("create moqsink");
 	pipeline.add(&sink).expect("add sink to pipeline");
+	let watched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	sink.connect_notify(Some("status"), {
+		let watched = watched.clone();
+		move |sink, _| {
+			if sink.property::<gstmoq::ConnectionStatus>("status") == gstmoq::ConnectionStatus::Failed {
+				watched.store(true, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+	});
+	let watched_before_error = std::sync::Arc::new(std::sync::OnceLock::new());
+	let bus = pipeline.bus().expect("pipeline bus");
+	bus.set_sync_handler({
+		let watched = watched.clone();
+		let watched_before_error = watched_before_error.clone();
+		move |_, message| {
+			if let gst::MessageView::Error(_) = message.view() {
+				let _ = watched_before_error.set(watched.load(std::sync::atomic::Ordering::SeqCst));
+			}
+			gst::BusSyncReply::Pass
+		}
+	});
 
 	assert!(
 		pipeline.set_state(gst::State::Playing).is_ok(),
 		"a valid url + broadcast must let the Ready->Playing change start (connect runs in the background)"
 	);
-	let bus = pipeline.bus().expect("pipeline bus");
 	let msg = bus.timed_pop_filtered(gst::ClockTime::from_seconds(30), &[gst::MessageType::Error]);
 	let connected = sink.property::<bool>("connected");
 	let status = sink.property::<gstmoq::ConnectionStatus>("status");
@@ -1583,6 +1610,11 @@ fn a_failed_first_connect_errors_without_retrying() {
 	assert!(msg.is_some(), "a failed first connect must post an ERROR");
 	assert!(!connected);
 	assert_eq!(status, gstmoq::ConnectionStatus::Failed);
+	assert_eq!(
+		watched_before_error.get(),
+		Some(&true),
+		"the ERROR went out before watchers read the failed status"
+	);
 	dials.recv().expect("the sink dialed");
 	assert!(
 		dials.try_recv().is_err(),

@@ -127,11 +127,13 @@ file, starts a new publication without leaving `PLAYING`: the sink closes the
 finished broadcast (cutting its linger short, so its EOS is never posted if it
 was still pending) and publishes a fresh one under a new identity, with its own
 catalog, its own EOS once every pad ends again, and track names that start
-afresh. A flushed pad resumes into it from its sticky caps, and a new stream
-from the caps it sends next. The first catalog waits for every pad that was
+afresh. A resumed pad builds from any caps it sends before its next segment,
+or else from its sticky caps. The first catalog waits for every pad that was
 flushing; a pad that never resumes counts as ended. A pad's `track-status` and
 `track-error` reset as it joins. A flush that resets running time, as a
-flushing seek does, restarts the new publication's clock at the flush. Without
+flushing seek does, restarts the new publication's clock at the flush, and the
+sink posts `reset-time` so a pipeline paused across the seek resumes from
+there too. Without
 a flush or a new stream, buffers after EOS are refused with `EOS`.
 
 Every group the sink publishes stays in its cache until nobody has read it for
