@@ -18,9 +18,11 @@ order, digits before letters), so finished version directories retire with
   regressions, and fixes that cannot wait for their milestone, breaking or not).
   `quest land` already targets the first milestone in `comparePaths` order
   ([kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)), so
-  bot-filed `flaky/` and `red/` quests land here automatically. Until automated
-  `release` queue checks enforce it, every cut or backport confirms manually
-  that `main`'s `quest/0-urgent/` holds no quest. Porting a fix onto `release`
+  bot-filed `flaky/` quests land here automatically; maintainers file red
+  release-gating suite blockers here manually until `kixel-ai/quest`'s
+  `red-suites` filer ships. Before queueing any cut, backport, or `release-plz`
+  patch into `release`, confirm that `main`'s `quest/0-urgent/` holds no quest
+  (see [Releases](/RELEASE.md#releases)). Porting a fix onto `release`
   is release work, not a blocker: the fix lands on `main` and deletes its
   `0-urgent` quest, and the port quest goes in the active patch milestone
   (`0.22.x`), so it never blocks the backport it describes.

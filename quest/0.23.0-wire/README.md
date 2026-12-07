@@ -13,7 +13,7 @@ wire phase by setting `version.json` `phase = "wire"` and removing `## Parked`
 below. Keeping wire changes in their own milestone after `0.23.0` lets `main`
 stay cuttable throughout `additive` and `api` and keeps the wire window short.
 
-Retire this milestone with `quest rm` once empty after `0.23.0` ships.
+Retire this milestone with `quest rm` once empty after the wire cut publishes.
 
 ## Parked
 
