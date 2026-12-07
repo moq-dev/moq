@@ -4168,29 +4168,52 @@ fn lock_own(own: &std::sync::Mutex<OwnClaims>) -> std::sync::MutexGuard<'_, OwnC
 
 impl OwnClaims {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.drain(|cursor| cursor.poll_next(waiter)) {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		}
+	}
+}
+
+impl OwnClaims {
+	/// Feed the node every change the table already holds, so a stream registered next
+	/// sees them without waiting for the driver.
+	fn catch_up(&mut self) {
+		// `try_next` cannot tell a closed cursor from an idle one; the driver's poll sees it.
+		self.drain(|cursor| {
+			cursor
+				.try_next()
+				.map_or(Poll::Pending, |event| Poll::Ready(Some(event)))
+		});
+	}
+
+	/// Read every cursor with `next` until none progresses, then feed what changed. False
+	/// once a cursor has closed.
+	fn drain(&mut self, mut next: impl FnMut(&mut Routes) -> Poll<Option<RouteEvent>>) -> bool {
 		let mut changed = Vec::new();
 		let mut open = true;
 		// One change to the table reaches every cursor, so none is read without the others:
 		// a claim fed between them would be filed as one that crossed a marked link or
 		// entered elsewhere, or as one that did not, for no longer than that, and a peer
-		// shown the difference sees the claim lost.
+		// shown the difference sees the claim lost. A change landing mid-pass (the table is
+		// not under this lock) reaches the cursors already read only on the next pass.
 		loop {
 			let mut progressed = false;
-			while open && let Poll::Ready(event) = self.downstream.poll_next(waiter) {
+			while open && let Poll::Ready(event) = next(&mut self.downstream) {
 				match event {
 					Some(event) => changed.push(serving(&mut self.unmarked, event)),
 					None => open = false,
 				}
 				progressed = true;
 			}
-			while open && let Poll::Ready(event) = self.here.poll_next(waiter) {
+			while open && let Poll::Ready(event) = next(&mut self.here) {
 				match event {
 					Some(event) => changed.push(serving(&mut self.entered, event)),
 					None => open = false,
 				}
 				progressed = true;
 			}
-			while open && let Poll::Ready(event) = self.routes.poll_next(waiter) {
+			while open && let Poll::Ready(event) = next(&mut self.routes) {
 				match event {
 					Some(event) => changed.extend(self.apply(event)),
 					None => open = false,
@@ -4202,28 +4225,7 @@ impl OwnClaims {
 			}
 		}
 		self.feed(changed);
-		match open {
-			true => Poll::Pending,
-			false => Poll::Ready(()),
-		}
-	}
-}
-
-impl OwnClaims {
-	/// Feed the node every change the table already holds, so a stream registered next
-	/// sees them without waiting for the driver.
-	fn catch_up(&mut self) {
-		let mut changed = Vec::new();
-		while let Some(event) = self.downstream.try_next() {
-			changed.push(serving(&mut self.unmarked, event));
-		}
-		while let Some(event) = self.here.try_next() {
-			changed.push(serving(&mut self.entered, event));
-		}
-		while let Some(event) = self.routes.try_next() {
-			changed.extend(self.apply(event));
-		}
-		self.feed(changed);
+		open
 	}
 
 	/// The best route at a prefix changed: the prefix whose claim is to be fed again, if
