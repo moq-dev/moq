@@ -1348,7 +1348,7 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {
-		self.get().unsent(offset)
+		self.read(|held| held.stream.unsent(offset))
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {

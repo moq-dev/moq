@@ -2331,7 +2331,7 @@ impl Delivery {
 	/// Whether a frame's payload the stream took before offset `written` has yet to count as
 	/// transmitted.
 	pub(crate) fn untransmitted(&self, written: u64) -> bool {
-		self.sent < written && self.frames.back().is_some_and(|&(_, end)| end > self.sent)
+		self.sent < written && self.frames.back().is_some_and(|&(_, end, _)| end > self.sent)
 	}
 
 	/// Count the session's payload before stream offset `through` as transmitted, which never
@@ -2343,8 +2343,8 @@ impl Delivery {
 		let bytes: u64 = self
 			.frames
 			.iter()
-			.take_while(|&&(start, _)| start < through)
-			.map(|&(start, end)| end.min(through).saturating_sub(start.max(self.sent)))
+			.take_while(|&&(start, ..)| start < through)
+			.map(|&(start, end, _)| end.min(through).saturating_sub(start.max(self.sent)))
 			.sum();
 		self.sent = through;
 		self.meter.transmitted(bytes);

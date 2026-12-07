@@ -546,7 +546,7 @@ impl<'a> Stream<'a> {
 	/// kept until [`Self::release`], or [`Error::Closed`]
 	fn gone(&self) -> Error {
 		match self.state.ends.get(&self.id) {
-			Some(&(End::Stopped(code), _)) => Error::Stopped(code),
+			Some(&(End::Stopped(code), ..)) => Error::Stopped(code),
 			_ => Error::Closed,
 		}
 	}
