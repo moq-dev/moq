@@ -1,6 +1,9 @@
 ---
 name: verify-credit
 description: Model-check receive and send stream credit, pacing, paused budgets, and stuck-window eviction (`rs/moq-net/verify/credit/`) with TLA+. Use when changing flow-control, pacing, or credit-accounting code in `rs/kuic` or `rs/moq-net`.
+paths:
+  - "rs/kuic/**"
+  - "rs/moq-net/**"
 ---
 
 # Verify credit
@@ -41,8 +44,8 @@ Every config passes.
 Follow `rs/moq-net/verify/README.md`. Replay on the code:
 
 - kuic: the stuck-window tests in `connection/streams/state.rs` (`stuck`, `lease_out_holds_eviction_off`, `evicted_taken_bytes_keep_credit_until_stop`); orderings against the packet builder in `tests/sim.rs`.
-- ingest: `Credited` in `coding/reader.rs` tests.
-- send: the `Opener` tests in `transport/open.rs` and `TrackRun`'s tests in `lite/publisher.rs`.
+- ingest: `Credited` in `coding/reader/tests.rs`.
+- send: the `Opener` tests in `transport/open/tests.rs` and `TrackRun`'s tests in `lite/publisher/serve_group_test.rs`.
 
 In a receive trace, follow `pc`, `q[s]`'s `arr`, `taken`, `rel`, and `msd`, `charge`, and `slot` per stream.
 

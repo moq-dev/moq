@@ -737,7 +737,8 @@ pub struct MoqAudioConsumer {
 
 #[uniffi::export]
 impl MoqAudioConsumer {
-	/// The next decoded frame, gap, or encoder end, or `None` once the track ends.
+	/// The next decoded frame, gap, or encoder end, or `None` once the track ends. A packet the
+	/// codec rejects is dropped (and logged) rather than returned as an error.
 	pub async fn next(&self) -> Result<Option<MoqAudioRead>, MoqError> {
 		self.task.run(|mut state| async move { state.next().await }).await
 	}
@@ -928,7 +929,7 @@ mod tests {
 
 	#[test]
 	fn audio_config_preserves_a_codec_the_decoder_checks() {
-		// In the catalog, and decodable in a browser, but not by moq-audio.
+		// In the catalog, and decodable in a browser, but not by every moq-audio backend.
 		let config = audio_config(catalog_audio("flac")).unwrap();
 		assert!(matches!(config.codec, hang::catalog::AudioCodec::Flac));
 	}

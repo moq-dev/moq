@@ -390,7 +390,7 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 		Ok(Ok(Ok(content))) => Ok(content.0),
 		// Let ScreenCaptureKit handle consent first. Only diagnose the permission after it fails.
 		Ok(Ok(Err(msg))) if !objc2_core_graphics::CGPreflightScreenCaptureAccess() => Err(Error::Capture(format!(
-			"allow system audio capture in System Settings > Privacy & Security > Screen & System Audio Recording ({msg})"
+			"allow system audio capture in System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS) ({msg})"
 		))),
 		Ok(Ok(Err(msg))) => Err(Error::Capture(format!("shareable content: {msg}"))),
 		Ok(Err(_)) => Err(Error::Capture("shareable content handler dropped".into())),

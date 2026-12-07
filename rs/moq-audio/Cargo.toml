@@ -36,12 +36,10 @@ default = []
 capture = [
     "dep:cpal",
     "dep:tokio",
-    "dep:tracing",
     "dep:block2",
     "dep:dispatch2",
     "dep:objc2",
     "dep:objc2-av-foundation",
-    "dep:objc2-core-audio-types",
     "dep:objc2-core-graphics",
     "dep:objc2-core-media",
     "dep:objc2-foundation",
@@ -60,7 +58,7 @@ capture = [
 # Device playback. Mixes any number of `playback::Sink`s into one cpal output
 # stream (CoreAudio / WASAPI / ALSA). Same libasound build dependency on Linux
 # as `capture`.
-playback = ["dep:cpal", "dep:tokio", "dep:tracing"]
+playback = ["dep:cpal", "dep:tokio"]
 # Reach devices through the Linux sound server rather than its ALSA plugin, for
 # the server's own device names and routing. These customize cpal only when
 # `capture` or `playback` activates it, so a host flag alone pulls no audio I/O.
@@ -114,8 +112,15 @@ thiserror = { workspace = true }
 # Only the device features need an async runtime: the on-demand capture loop
 # awaits frames and demand transitions, and playback awaits the driver thread.
 tokio = { workspace = true, optional = true, features = ["rt", "macros", "sync", "time"] }
-# Only used by the device features, for stream-error logging.
-tracing = { workspace = true, optional = true }
+# Stream-error logging in the device features, and the decoder's fallback warning.
+tracing = { workspace = true }
+
+# AudioToolbox's AudioConverter is the platform audio decoder on Apple hosts, and
+# CoreAudioTypes describes its formats. Both are system frameworks, so they cost
+# no build dependency, and `capture` reads ScreenCaptureKit's PCM through the same types.
+[target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
+objc2-core-audio-types = "0.3.2"
 
 # macOS-only, and only pulled in by the `capture` feature (see above); a no-op on
 # other platforms. AVFoundation queries/requests the microphone TCC permission so
@@ -127,8 +132,7 @@ block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-av-foundation = { workspace = true, optional = true }
-objc2-core-audio-types = { version = "0.3.2", optional = true }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
+objc2-core-graphics = { version = "0.3.2", features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
     "CMSampleBuffer",
     "CMBlockBuffer",
@@ -140,9 +144,9 @@ objc2-foundation = { workspace = true, optional = true }
 objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
 
 # Windows-only. The Media Foundation decoder MFTs (AAC, and whichever of AC-3
-# and E-AC-3 the host registers) load `mfplat.dll` at runtime through
-# LibraryLoader, so a binary still starts on Windows N without the Media Feature
-# Pack, and `windows` is not behind a feature.
+# and E-AC-3 the host registers) and its AAC encoder MFT load `mfplat.dll` at
+# runtime through LibraryLoader, so a binary still starts on Windows N without
+# the Media Feature Pack, and `windows` is not behind a feature.
 # The `capture` feature adds WASAPI process loopback for system and
 # per-application audio, which cpal does not expose. `windows-core` is named
 # directly only because the `implement` macro expands to paths in it.
@@ -160,6 +164,7 @@ moq-hls = { path = "../moq-hls", default-features = false, features = ["async"] 
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 # The batching bench counts the instructions each case retires.
