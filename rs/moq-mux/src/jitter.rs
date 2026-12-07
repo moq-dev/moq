@@ -780,7 +780,8 @@ impl<K: Ord, T> Acquire<K, T> {
 	}
 
 	/// Whether its frames lag as a source flowing again behind a pause does, judged at `now`:
-	/// each track it holds delivered `step` of its media, or sends its frames further apart
+	/// each track it holds delivered `step` of its media (its share of it, for one that joined
+	/// the hold late, by the part of the hold it was held for), or sends its frames further apart
 	/// than that and is not a `step` past when its next was due; and each track's least queued
 	/// frame in the last quarter of what it holds is as far behind its decode time as in the
 	/// first, within a quarter of `step` as jitter and [`PACE`] of the decode time between them;
@@ -828,7 +829,13 @@ impl<K: Ord, T> Acquire<K, T> {
 			};
 			let interval = previous.map_or(0, |previous| last.decode.as_nanos() - previous.as_nanos());
 			let sparse = interval > step && since(last.read, now) < interval + step;
-			if span < step && !sparse && held.bytes + queued(key) < max_bytes {
+			// A track that joined the hold late, as one sent behind the track that opened it, has
+			// had less time to deliver: it owes its share of the hold's `step`.
+			let owed = match since(self.since, now) {
+				hold if hold > 0 => step * since(frames[0].read, now).clamp(0, hold) / hold,
+				_ => step,
+			};
+			if span < owed && !sparse && held.bytes + queued(key) < max_bytes {
 				return false;
 			}
 		}
@@ -4461,6 +4468,25 @@ mod tests {
 		assert_recovered(&keyframes, delay, 10.0, 1, 0, "keyframes 60 ms behind");
 		let sparse = paced(delay, 0.8, 0.0, 120.0, |_, sent| pause(sent), |_, _| 0.0).await;
 		assert_recovered(&sparse, delay, 0.8, 1, 0, "a frame every 1.25 s");
+	}
+
+	/// At a 500 ms delay, a pause past it reads as one though the track sent latest joins the
+	/// hold the track sent 400 ms ahead of it opened only 100 ms before the hold ends: each track
+	/// is judged over the time it was held, not over the hold's.
+	#[tokio::test(start_paused = true)]
+	async fn a_track_joining_a_hold_late_is_judged_on_its_own_time() {
+		let delay = Duration::from_millis(500);
+		let run = paced(
+			delay,
+			10.0,
+			0.0,
+			120.0,
+			|track, sent| if track == 2 { 0.4 } else { 0.0 } + if sent >= 20.0 { 1.0 } else { 0.0 },
+			|_, _| 0.0,
+		)
+		.await;
+		let held = delay + Duration::from_millis(400);
+		assert_recovered(&run, held, 10.0, 1, 0, "audio joining a hold 400 ms late");
 	}
 
 	/// At a 200 ms delay, spikes of 80 ms in arrival more often than each steering step leave
