@@ -29,6 +29,8 @@ const HOST: &str = "/proc/pressure/memory";
 /// ends the thread and disarms the triggers.
 pub(super) struct Watch {
 	paths: Vec<PathBuf>,
+	// Whether the trigger on this process's own cgroup armed, not just the host's.
+	cgroup: bool,
 	wakes: mpsc::Receiver<io::Result<()>>,
 	// Dropping it hangs up the thread's end, which wakes the thread to return.
 	_stop: UnixStream,
@@ -36,20 +38,18 @@ pub(super) struct Watch {
 
 impl Watch {
 	/// Arm a trigger on this process's own cgroup and one on the host, keeping each that
-	/// arms, and start watching them. `None` when neither arms: no PSI, cgroup v1, or not
-	/// permitted.
+	/// arms, and start watching them. `None` when neither arms: no PSI, or not permitted.
 	pub(super) fn start() -> io::Result<Option<Self>> {
-		let mut candidates = Vec::new();
-		if let Some(cgroup) = own_cgroup() {
-			candidates.push(cgroup.join("memory.pressure"));
-		}
-		candidates.push(PathBuf::from(HOST));
+		let cgroup = own_cgroup().map(|cgroup| cgroup.join("memory.pressure"));
+		let candidates = cgroup.map(|path| (path, true)).into_iter().chain([(PathBuf::from(HOST), false)]);
 
 		let mut paths = Vec::new();
 		let mut files = Vec::new();
-		for path in candidates {
+		let mut covers_cgroup = false;
+		for (path, is_cgroup) in candidates {
 			match open(&path) {
 				Ok(file) => {
+					covers_cgroup |= is_cgroup;
 					paths.push(path);
 					files.push(file);
 				}
@@ -59,18 +59,38 @@ impl Watch {
 		if files.is_empty() {
 			return Ok(None);
 		}
+		Self::spawn(paths, files, covers_cgroup).map(Some)
+	}
 
+	/// Watch `files` from a thread of their own.
+	fn spawn(paths: Vec<PathBuf>, files: Vec<File>, cgroup: bool) -> io::Result<Self> {
 		let (stop, hangup) = UnixStream::pair()?;
 		// One slot: a wake already pending covers any that fire before the governor takes it.
 		let (fired, wakes) = mpsc::channel(0);
 		std::thread::Builder::new()
 			.name("moq-relay-psi".into())
 			.spawn(move || wait(files, hangup, fired))?;
-		Ok(Some(Self {
+		Ok(Self {
 			paths,
+			cgroup,
 			wakes,
 			_stop: stop,
-		}))
+		})
+	}
+
+	/// A watch whose trigger never fires, standing in for an armed one in tests.
+	/// `/dev/null` never reports `POLLPRI` and never hangs up.
+	#[cfg(test)]
+	pub(super) fn idle(cgroup: bool) -> Self {
+		let file = File::open("/dev/null").expect("open /dev/null");
+		Self::spawn(vec![PathBuf::from("/dev/null")], vec![file], cgroup).expect("watch")
+	}
+
+	/// Whether this process's own cgroup has a trigger armed, not only the host. Linux
+	/// weights each group's stall time by that group's own busy CPUs, so a stall confined
+	/// to a small cgroup can stay below the host trigger's threshold.
+	pub(super) fn covers_cgroup(&self) -> bool {
+		self.cgroup
 	}
 
 	/// Resolve once any trigger fires, or with the error that one reports.

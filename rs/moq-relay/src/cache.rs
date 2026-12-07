@@ -209,7 +209,10 @@ fn system() -> anyhow::Result<sysinfo::System> {
 /// startup.
 enum Pressure {
 	/// PSI triggers on this process's cgroup and the host, which fire when memory
-	/// pressure stalls tasks there.
+	/// pressure stalls tasks there. When only the host's armed (a cgroup it may not
+	/// write, such as systemd's `ProtectControlGroups=yes`), the governor also re-samples
+	/// every [`FALLBACK_INTERVAL`]: the host weights stalls by its own busy CPUs, so it can
+	/// miss a stall in the relay's cgroup.
 	#[cfg(target_os = "linux")]
 	Psi(psi::Watch),
 	/// No trigger could be armed (not Linux, no PSI, or not permitted to arm one):
@@ -234,11 +237,22 @@ impl Pressure {
 		match self {
 			#[cfg(target_os = "linux")]
 			Self::Psi(watch) => {
-				if let Err(err) = watch.fired().await {
-					// A trigger is lost only with its cgroup, which cannot go while this
-					// process is in it; a process moved out watches the wrong cgroup anyway.
-					// Fail the driver, so a restart re-arms, rather than leave the target fixed.
-					panic!("memory pressure trigger failed: {err}");
+				let interval = !watch.covers_cgroup();
+				let fired = async {
+					if let Err(err) = watch.fired().await {
+						// A trigger is lost only with its cgroup, which cannot go while this
+						// process is in it; a process moved out watches the wrong cgroup anyway.
+						// Fail the driver, so a restart re-arms, rather than leave the target fixed.
+						panic!("memory pressure trigger failed: {err}");
+					}
+				};
+				if interval {
+					tokio::select! {
+						() = fired => {}
+						() = kio::clock::sleep(FALLBACK_INTERVAL) => {}
+					}
+				} else {
+					fired.await;
 				}
 			}
 			Self::Interval => kio::clock::sleep(FALLBACK_INTERVAL).await,
@@ -250,7 +264,9 @@ impl std::fmt::Debug for Pressure {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			#[cfg(target_os = "linux")]
-			Self::Psi(watch) => watch.fmt(f),
+			Self::Psi(watch) if watch.covers_cgroup() => watch.fmt(f),
+			#[cfg(target_os = "linux")]
+			Self::Psi(watch) => write!(f, "{watch:?} and every {FALLBACK_INTERVAL:?}"),
 			Self::Interval => write!(f, "every {FALLBACK_INTERVAL:?}"),
 		}
 	}
@@ -578,6 +594,33 @@ mod tests {
 		drop((_broadcast, track));
 		drop(pool);
 		governor.await.expect("governor should stop, not panic");
+	}
+
+	/// With only the host's PSI trigger armed, the governor still re-samples on the
+	/// interval, since the host trigger can miss a stall in the relay's own cgroup. With
+	/// the cgroup's trigger armed, PSI alone wakes it.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(start_paused = true)]
+	async fn governor_keeps_the_interval_without_a_cgroup_trigger() {
+		for (covers_cgroup, resampled) in [(false, true), (true, false)] {
+			let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+			let memory = Memory::new(1 << 40);
+			let pressure = Pressure::Psi(psi::Watch::idle(covers_cgroup));
+			let governor = tokio::spawn(governor(memory.sampler(), pool.downgrade(), None, 1 << 20, pressure));
+			run().await;
+			assert_eq!(memory.samples(), 1, "the governor samples once at start");
+
+			tokio::time::advance(FALLBACK_INTERVAL).await;
+			run().await;
+			assert_eq!(
+				memory.samples(),
+				if resampled { 2 } else { 1 },
+				"covers_cgroup {covers_cgroup}"
+			);
+
+			drop(pool);
+			governor.await.expect("governor should stop, not panic");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
