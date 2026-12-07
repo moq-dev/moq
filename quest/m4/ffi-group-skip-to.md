@@ -32,7 +32,3 @@ Public API: additive in `moq-ffi`, the five wrappers, and the C++ SDK. Wire: non
 ## Closes
 
 - [#10540](https://github.com/moq-dev/moq/issues/10540)
-
-## Related
-
-- [Binding metadata consumers](/quest/m3/binding-metadata-consumers.md) - binding access to group metadata
