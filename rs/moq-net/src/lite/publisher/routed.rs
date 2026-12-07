@@ -159,6 +159,11 @@ pub(in crate::lite) struct Answer {
 	/// The Prefix ID of each prefix in effect, by its absolute path. None nests in another, so
 	/// the one a path lies in is a lookup per segment rather than a scan of them all.
 	by_path: BTreeMap<Path, u64>,
+	/// Each prefix in effect as the peer named it, so an edit checks only what it changes
+	/// against the rest.
+	relatives: BTreeSet<Path>,
+	/// What the prefixes in effect take as the Adds of one ANNOUNCE_REQUEST.
+	size: lite::RequestSize,
 	next_prefix: u64,
 	/// The edit the node has yet to put in effect.
 	request: Option<Request>,
@@ -228,6 +233,8 @@ impl Answer {
 			turn: MAIN,
 			prefixes: BTreeMap::new(),
 			by_path: BTreeMap::new(),
+			relatives: BTreeSet::new(),
+			size: lite::RequestSize::new(Version::Lite07),
 			next_prefix: 0,
 			request: None,
 			parts: None,
@@ -293,24 +300,47 @@ impl Answer {
 			return Ok(());
 		}
 		let Parts { remove, add, .. } = parts;
-		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
-			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
-			.collect();
+		// The set after the edit, checked against what it changes alone: the prefixes in
+		// effect already fit and never nest, so an edit costs what it carries, however many
+		// the peer holds.
 		let mut edit = relay::Edit::default();
+		let mut removed: HashSet<&Path> = HashSet::new();
+		let mut size = self.size.clone();
 		for id in &remove {
-			let (_, path) = left.remove(id).ok_or(Error::ProtocolViolation)?;
+			let prefix = self.prefixes.get(id).ok_or(Error::ProtocolViolation)?;
+			if !removed.insert(&prefix.relative) {
+				return Err(Error::ProtocolViolation);
+			}
+			size.remove(&prefix.relative);
 			// A range lookup, so removing every prefix costs the reads they hold, not each
 			// prefix times every read.
-			let reads = path.map(|path| route::within_set(&self.reads, path));
+			let reads = prefix.path.as_ref().map(|path| route::within_set(&self.reads, path));
 			edit.remove.extend(reads.into_iter().flatten().cloned());
 		}
-		let mut set: HashSet<Path> = left.values().map(|(relative, _)| (*relative).clone()).collect();
+		let mut adding: BTreeSet<Path> = BTreeSet::new();
+		for (relative, _) in &add {
+			let held = self.relatives.contains(relative) && !removed.contains(relative);
+			if held || !adding.insert(relative.clone()) {
+				return Err(Error::ProtocolViolation);
+			}
+			size.add(relative);
+		}
+		// No prefix in the set lies below another, and the whole set fits one message. A pair
+		// that nests has an added one among them, whose ancestors and descendants are looked up.
+		let held = |path: &Path| self.relatives.contains(path) && !removed.contains(path);
+		let nested = |relative: &Path| {
+			route::ancestors(relative)
+				.filter(|above| above != relative)
+				.any(|above| held(&above) || adding.contains(&above))
+				|| (route::within_set(&self.relatives, relative))
+					.any(|below| below != relative && !removed.contains(below))
+		};
+		if adding.iter().any(nested) || !size.fits() {
+			return Err(Error::ProtocolViolation);
+		}
 		let mut added = Vec::new();
 		let mut next = self.next_prefix;
 		for (relative, hidden) in add {
-			if !set.insert(relative.clone()) {
-				return Err(Error::ProtocolViolation);
-			}
 			let path = self.origin.root().join(&relative).ok();
 			let reads = (path.as_ref())
 				.map(|path| self.narrow(self.regions.as_deref(), path))
@@ -326,15 +356,6 @@ impl Answer {
 			};
 			added.push((next, prefix));
 			next += 1;
-		}
-		// No prefix in the set lies below another, and the whole set fits one message.
-		let nested = |prefix: &Path| {
-			route::ancestors(prefix)
-				.filter(|above| above != prefix)
-				.any(|above| set.contains(&above))
-		};
-		if set.iter().any(nested) || !lite::request_fits(set.iter(), Version::Lite07) {
-			return Err(Error::ProtocolViolation);
 		}
 		// The node refuses a routing peer that asks for part of the tree.
 		self.ask(edit, Marker::Request)?;
@@ -407,7 +428,8 @@ impl Answer {
 	fn renarrow(&mut self) -> Result<(), Error> {
 		self.regions = Self::confined(&self.origin, &self.permit);
 		let pending = self.request.as_ref();
-		let removed = |id: &u64| pending.is_some_and(|request| request.remove.contains(id));
+		let removing: HashSet<u64> = pending.iter().flat_map(|request| request.remove.iter().copied()).collect();
+		let removed = |id: &u64| removing.contains(id);
 		let prefixes = (self.prefixes.iter())
 			.filter(|(id, _)| !removed(id))
 			.map(|(_, prefix)| prefix)
@@ -614,7 +636,12 @@ impl Answer {
 		// than one per removed prefix.
 		let mut removed = BTreeSet::new();
 		for id in &request.remove {
-			if let Some(path) = self.prefixes.remove(id).and_then(|prefix| prefix.path) {
+			let Some(prefix) = self.prefixes.remove(id) else {
+				continue;
+			};
+			self.relatives.remove(&prefix.relative);
+			self.size.remove(&prefix.relative);
+			if let Some(path) = prefix.path {
 				self.by_path.remove(&path);
 				removed.insert(path);
 			}
@@ -653,6 +680,8 @@ impl Answer {
 			if let Some(path) = &prefix.path {
 				self.by_path.insert(path.clone(), id);
 			}
+			self.relatives.insert(prefix.relative.clone());
+			self.size.add(&prefix.relative);
 			self.prefixes.insert(id, prefix);
 		}
 		self.main.flush();
@@ -737,6 +766,9 @@ impl Answer {
 				prefix.waiting += waits;
 			}
 			// The mounts beneath a read the grant no longer shows go with it.
+			if dropped.is_empty() {
+				continue;
+			}
 			let sources: Vec<Source> = (self.mounts.iter())
 				.filter(|(_, mount)| mount.prefix == id && dropped.contains(&mount.read))
 				.map(|(source, _)| *source)
