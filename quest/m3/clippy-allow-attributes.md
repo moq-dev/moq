@@ -26,5 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Static agent guardrails](/quest/m3/agent-guardrails.md) - sibling static Clippy guardrails
 - [Audit code hygiene](/quest/m3/audit-code.md) - recurring lint and suppression audit
