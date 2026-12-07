@@ -25,14 +25,6 @@ export * from "./player.ts";
 export { type Delay, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
 /** Caption and subtitle playback. */
 export * as Text from "./text/index.ts";
-/** One wall-clock timeline several players share, as a camera wall. */
-export {
-	Timeline,
-	type TimelineDelay,
-	type TimelineInput,
-	type TimelineProps,
-	type TimelineState,
-} from "./timeline.ts";
 /** Video rendition selection, decoding, and rendering. */
 export * as Video from "./video/index.ts";
 

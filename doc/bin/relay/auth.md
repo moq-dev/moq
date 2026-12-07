@@ -201,7 +201,9 @@ A native client can instead replace its configured tokens through its
 connection's tokens (`Connection::tokens()`, `session.tokens()` in the
 bindings): the next dial presents them, a live session presents them in band and
 withdraws each old one once its replacement is answered, `answered()` reports
-the relay's verdict, and once a session has connected, a refusal that closes
+the relay's verdict, `watch(&token)` (JavaScript `connection.watch(token)`, not
+yet in the bindings) follows one token's own verdict and grant past it, such as a
+later revocation, and once a session has connected, a refusal that closes
 it is retried with backoff like any other failure, within the retry window,
 presenting whatever tokens are current.
 Older versions refuse in-band tokens.

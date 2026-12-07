@@ -76,6 +76,10 @@ pub(super) mod sealed {
 			Export::cataloged(self)
 		}
 
+		fn draining(&self) -> bool {
+			self.spreading()
+		}
+
 		fn source(&self) -> &crate::Source {
 			Export::source(self)
 		}

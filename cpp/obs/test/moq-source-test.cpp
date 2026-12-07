@@ -1533,8 +1533,9 @@ int main()
 	report("renditions rank like hang");
 
 	// A disabled rendition is never chosen while an enabled one is available, and an
-	// undecodable top rendition (a codec nothing decodes, a layout moq-audio does not decode
-	// it in, or a channel count OBS has no layout for) falls through to the next playable one.
+	// undecodable top rendition (a codec nothing decodes, a profile or layout this platform's
+	// moq-audio does not decode, or a channel count OBS has no layout for) falls through to
+	// the next playable one.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1570,38 +1571,44 @@ int main()
 		disabled_audio.enabled = false;
 		disabled_audio.bitrate = 10000000;
 		catalog.audio.emplace("a", disabled_audio);
+		// FLAC: off Apple platforms nothing decodes it, and AudioToolbox refuses it without the
+		// STREAMINFO description this rendition lacks.
 		auto flac_audio = audio;
 		flac_audio.codec = "flac";
 		flac_audio.bitrate = 6000000;
 		catalog.audio.emplace("flac", flac_audio);
-		// HE-AAC: moq-ffi takes any AAC, but moq-audio decodes only AAC-LC.
+#if !defined(__APPLE__)
+		// HE-AAC by name with no AudioSpecificConfig: AudioToolbox synthesizes one on Apple
+		// platforms, and elsewhere no decoder opens it.
 		auto he_aac_audio = audio;
 		he_aac_audio.codec = "mp4a.40.5";
 		he_aac_audio.description.reset();
 		he_aac_audio.bitrate = 5500000;
 		catalog.audio.emplace("he-aac", he_aac_audio);
+#endif
 		// A recognized codec with a malformed description is also a setup refusal.
 		auto malformed_audio = audio;
 		malformed_audio.description = std::vector<uint8_t>{};
 		malformed_audio.bitrate = 5600000;
 		catalog.audio.emplace("malformed", malformed_audio);
-		// AAC-LC by name, but its description declares SBR, which moq-audio refuses.
-		auto sbr_audio = audio;
-		sbr_audio.codec = "mp4a.40.2";
-		sbr_audio.description = std::vector<uint8_t>{0x12, 0x10, 0x56, 0xe5, 0x98};
-		sbr_audio.bitrate = 5400000;
-		catalog.audio.emplace("sbr", sbr_audio);
+		// AAC-LC by name, but its description declares AAC Main, which moq-audio refuses.
+		auto main_aac_audio = audio;
+		main_aac_audio.codec = "mp4a.40.2";
+		main_aac_audio.description = std::vector<uint8_t>{0x09, 0x90};
+		main_aac_audio.bitrate = 5400000;
+		catalog.audio.emplace("main-aac", main_aac_audio);
 		// Two bytes can still be malformed: this ASC promises a missing explicit sample rate.
 		auto truncated_aac_audio = audio;
 		truncated_aac_audio.codec = "mp4a.40.2";
 		truncated_aac_audio.description = std::vector<uint8_t>{0x17, 0x90};
 		truncated_aac_audio.bitrate = 5450000;
 		catalog.audio.emplace("truncated-aac", truncated_aac_audio);
-		// 5.1 AAC-LC: OBS has the layout, but moq-audio decodes AAC only in mono or stereo.
+		// Seven-channel AAC-LC: OBS places it on 7.1, but with no description and no
+		// channelConfiguration for seven channels, no decoder opens it.
 		auto surround_aac_audio = audio;
 		surround_aac_audio.codec = "mp4a.40.2";
 		surround_aac_audio.description.reset();
-		surround_aac_audio.channel_count = 6;
+		surround_aac_audio.channel_count = 7;
 		surround_aac_audio.bitrate = 5200000;
 		catalog.audio.emplace("surround-aac", surround_aac_audio);
 		auto unplaceable_audio = audio;
@@ -1738,8 +1745,8 @@ int main()
 		report(failure == 2 ? "failed video candidate preserves playback" : "video waits for decoded output");
 	}
 
-	// An audio replacement whose packets moq-audio refuses is dropped, and the current
-	// audio keeps playing.
+	// An audio replacement whose packets moq-audio refuses never takes over, and one that
+	// fails is dropped; the current audio keeps playing through both.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1772,19 +1779,37 @@ int main()
 			g_candidate = {candidate, false};
 			return true;
 		}));
-		// Each cut opens a group, so each retry starts later than the last.
+		// moq-audio drops each refused packet and reads on, so the candidate neither fails
+		// nor decodes. Each cut opens a group, so each packet starts later than the last.
 		uint64_t bad_us = 1'000'000'000;
+		const int before = g_output_audio;
 		CHECK(publisher.WriteUntil([&] {
 			TestOk(replacement->write_frame(moq::Frame{BAD_OPUS, Micros(bad_us)}), "replacement frame");
 			TestOk(replacement->cut(), "replacement audio cut");
 			bad_us += 20'000;
-			std::lock_guard<std::mutex> lock(g_candidate_mutex);
-			return g_candidate.failed && candidate.expired();
+			return g_output_audio >= before + 3;
 		}));
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(!g_candidate.failed);
+		}
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto playing = active.lock();
 			CHECK(playing && ctx->connection->audio == playing);
+			auto pending = candidate.lock();
+			CHECK(pending && ctx->connection->pending_audio == pending && !pending->decoding);
+			// A candidate failure, which no publisher input reaches once refused packets are dropped.
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"candidate failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, pending, failed, out));
+			CHECK(!ctx->connection->pending_audio);
+			CHECK(ctx->connection->audio == playing);
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_candidate_mutex);
+			CHECK(g_candidate.failed);
 		}
 		const int audio = g_output_audio;
 		CHECK(publisher.WriteUntil([&] { return g_output_audio >= audio + 3; }));
@@ -1793,8 +1818,9 @@ int main()
 	}
 	report("failed audio candidate preserves playback");
 
-	// A packet moq-audio refuses on the active audio track stops only that track; the
-	// pending replacement still takes over without another catalog update.
+	// A packet moq-audio refuses on the active audio track is dropped, and the track plays
+	// on. A failure of the active track stops only that track; the pending replacement still
+	// takes over without another catalog update.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1817,16 +1843,36 @@ int main()
 			pending = ctx->connection->pending_audio;
 			return pending != nullptr;
 		}));
+		std::shared_ptr<Track> active;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			active = ctx->connection->audio;
+		}
+		CHECK(active != nullptr);
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
+		// The track plays on past the dropped packet, from frames after it.
+		const int before = g_output_audio;
+		uint64_t active_us = 900'020'000;
 		CHECK(WaitFor([&] {
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			return !ctx->connection->audio;
+			TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(active_us)}),
+			       "active frame");
+			TestOk(publisher.audio->cut(), "active audio cut");
+			active_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			return g_output_audio >= before + 3;
 		}));
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->audio == active);
+			obs_source_audio out = {};
+			moq::expected<std::optional<moq::AudioRead>> failed =
+				moq::unexpected(moq::Error(moq::Error::kInternal{"track failed"}));
+			CHECK(!moq_source_on_audio_read(ctx, ctx->connection, active, failed, out));
+			CHECK(!ctx->connection->audio);
 			CHECK(ctx->connection->pending_audio == pending);
 		}
+		active.reset();
 		pending.reset();
 		uint64_t timestamp_us = 1'000'000'000;
 		CHECK(WaitFor([&] {

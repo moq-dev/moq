@@ -631,7 +631,7 @@ mod tests {
 		let accept = tokio::spawn(async move {
 			let request = server.accept().await.unwrap();
 			let identity = request.peer_identity();
-			let sni = request.server_name().map(str::to_owned);
+			let sni = request.link().server_name.clone();
 			assert_eq!(request.authority(), sni.as_deref());
 			let session = request.ok().await.unwrap();
 			(server, identity, sni, session)

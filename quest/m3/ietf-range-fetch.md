@@ -103,7 +103,7 @@ one-group refusal.
   cleanly with `NOT_SUPPORTED`.
 - Proxying a range also needs `ietf/subscriber.rs` to accept
   `FetchObject::EndOfRange`, which it now refuses. An answer built from the
-  cache follows [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s
+  cache follows [ietf-live-fetch-cap](https://github.com/moq-dev/moq/pull/10816)'s
   live-group rule: implicit-`Largest` filters cap at `Largest Object` on origin
   and `lite` upstreams; explicit whole-group or past-edge ranges never cap an
   open live final group in place (on drafts 18/20/22 stop before it via
@@ -129,11 +129,13 @@ one-group refusal.
   group at a time", and "Refused, not fatal".
 - When this lands, move the cross-relay drill's transport-link subscriber to
   lite-07 (its TODO in `rs/moq-relay/tests/drills.rs`, from
-  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601)) and test
-  `moq-transport` range proxying through a relay connected to a `moq-transport`
-  edge publisher (not a `cluster.connect` relay-to-relay `moq-transport` link,
-  which [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) disallows
-  in `0.23` wire phase).
+  [moq-dev/moq#10601](https://github.com/moq-dev/moq/issues/10601); if
+  [drop-moq-cluster](/quest/m3/kixel-net/drop-moq-cluster.md) lands first, it
+  replaces any remaining `PeerLink::Transport` cluster drill with a lite or
+  Kixel peer drill) and test `moq-transport` range proxying through a relay
+  connected to a `moq-transport` edge publisher (not a `cluster.connect`
+  relay-to-relay `moq-transport` link, which `drop-moq-cluster` disallows in
+  `0.23` wire phase).
 
 Test on each upstream source (lite-07, moq-transport drafts 18, 20, 22, and 23,
 lite-05/06) and downstream protocol: a range over cached groups and proven
@@ -164,10 +166,6 @@ Public API: none. Wire: none (existing messages only).
 
 - [#8577](https://github.com/moq-dev/moq/issues/8577) - a Standalone FETCH that spans more than one group is refused
 - [#10611](https://github.com/moq-dev/moq/issues/10611) - a lite-07 range behind a moq-transport peer link gets `not found` for groups the origin holds
-
-## Required
-
-- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and `poll_settle` refusal rule before range proxying lifts the `moq-transport`-upstream refusal
 
 ## Related
 

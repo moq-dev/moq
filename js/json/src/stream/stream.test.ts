@@ -40,11 +40,11 @@ test("compressed roundtrip in order", async () => {
 	expect(await drain(track.subscribe())).toEqual(Array.from({ length: 20 }, (_, n) => n));
 });
 
-test("a record whose worst-case slice outgrows the frame cap is refused, leaving the track open", async () => {
+test("a record past the frame cap is refused, leaving the track open", async () => {
 	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<string>({ track });
-	// 32 MiB of JSON fits the plain cap, but its DEFLATE bound does not.
-	expect(() => producer.append("x".repeat(32 * 1024 * 1024 - 2), key())).toThrow(
+	// One byte of JSON past 32 MiB, with its quotes.
+	expect(() => producer.append("x".repeat(32 * 1024 * 1024 - 1), key())).toThrow(
 		expect.objectContaining({ code: StreamCode.FrameTooLarge }),
 	);
 	producer.append("small", key());

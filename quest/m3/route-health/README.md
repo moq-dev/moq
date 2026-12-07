@@ -82,7 +82,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net
 ✅ supersedes the 2026-11-25/11-26 `ietf.md` decisions above by dropping the planned
 `moq-transport` metadata-only extension (`draft-lcurley-moq-meta`, deleted `ietf.md`);
 `moq-transport` stays edge-only and keeps the payload-and-drop fallback, while multi-hop
-routing and failover run over `kixel-01-wip` or custom `moq-lite-08-wip` routers
+routing and failover run over `kixel-00-wip` or custom `moq-lite-08-wip` routers
 (rejected: maintaining a bespoke IETF extension for metadata-only subscriptions).
 
 New on 2026-11-15, from the prior art this is closest to:

@@ -31,7 +31,7 @@ No open findings. Mutations that must fail: `Evict.cfg` with `ReArm = FALSE` fai
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume.rs`'s `mod test`, one call per step: `received_copy` (route), `routes.serve(copy.consume())` (switch), `write` (landing group), `finish()` (declared end), `abort(..)` (route failing), `drain` or `poll_recv_group` (poll). Pin a path the code follows as a `residual_*` test with its own config marked `\* Open finding:`.
+Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`, one call per step: `received_copy` (route), `routes.serve(copy.consume())` (switch), `write` (landing group), `finish()` (declared end), `abort(..)` (route failing), `drain` or `poll_recv_group` (poll). Pin a path the code follows as a `residual_*` test with its own config marked `\* Open finding:`.
 
 ## Coverage
 
@@ -56,4 +56,4 @@ Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and St
 
 ## Not covered
 
-ResumeReader has one reader, so the shared logical-track `Skips`, its pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `park`, `unpark`, `release`, a dropped reader of a copy the front no longer serves) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `resume.rs` own the rest.
+ResumeReader has one reader, so the shared logical-track `Skips`, its pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `park`, `unpark`, `release`, a dropped reader of a copy the front no longer serves) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `model/resume/test.rs` own the rest.

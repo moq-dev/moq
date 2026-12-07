@@ -70,25 +70,20 @@ impl Demux {
 		&self.shared.counters
 	}
 
-	/// Start diverting the WebRTC media path to a feed, or `None` while another
-	/// feed from this demux is alive.
+	/// Start diverting the WebRTC media path to a feed.
 	///
-	/// A demux has one reader, since a feed sees only the datagrams it pops and
-	/// two would steal each other's. Until a feed exists, and again once it is
-	/// dropped, that traffic is dropped as [`Discard::Unclaimed`].
-	pub fn webrtc(&self) -> Option<WebRtc> {
-		// The queue's lock serializes takers, so two can't both see no reader.
-		let mut queue = self.shared.queue.lock();
-		if self.live.wanted() {
-			return None;
+	/// Until a feed exists, and again once every feed is dropped, that traffic is
+	/// dropped as [`Discard::Unclaimed`]. Feeds share one queue.
+	pub fn webrtc(&self) -> WebRtc {
+		// The first feed starts clean rather than reading what a previous one left.
+		if !self.live.wanted() {
+			self.shared.queue.lock().clear();
 		}
-		// A new feed starts clean rather than reading what a previous one left.
-		queue.clear();
-		Some(WebRtc {
+		WebRtc {
 			live: self.live.consume(),
 			shared: self.shared.clone(),
 			sockets: self.sockets.clone(),
-		})
+		}
 	}
 
 	/// The receive half a listening socket runs, which keeps the feed open until the
@@ -115,18 +110,17 @@ impl Demux {
 	pub(crate) fn attach(&self, endpoint: &Endpoint) {
 		self.sockets.lock().unwrap().push(Answer {
 			slot: endpoint.inner.slot.clone(),
-			local: endpoint.local_addr(),
+			ipv6: endpoint.local_addr().is_ipv6(),
 		});
 	}
 }
 
 /// A listening socket a [`WebRtc`] answers through.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Answer {
 	slot: Arc<Slot>,
-	/// The address it is bound to. An AF_INET6 socket needs an IPv4 destination in its
-	/// mapped form.
-	local: SocketAddr,
+	/// Whether the socket is AF_INET6, so an IPv4 destination needs its mapped form.
+	ipv6: bool,
 }
 
 /// A datagram diverted to the WebRTC media path.
@@ -144,8 +138,7 @@ pub struct Datagram {
 /// The WebRTC media path of a [`Demux`]: ICE, DTLS, and RTP from its
 /// socket, and a way to answer through it.
 ///
-/// Diverting runs while it is alive; drop it to stop, or to let
-/// [`Demux::webrtc`] hand out another.
+/// Diverting runs while any feed is alive; drop it to stop.
 #[derive(Debug)]
 pub struct WebRtc {
 	live: kio::Consumer<()>,
@@ -182,19 +175,12 @@ impl WebRtc {
 	/// ([`kuic_sock::udp::is_unreachable_err`]) comes back, and anything else is logged.
 	#[kio::wrapper]
 	pub fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
-		// Any member of a reuseport group answers from the same port. Copy it out so the
-		// send runs without the lock, which every session's send shares.
-		let socket = self
-			.sockets
-			.lock()
-			.unwrap()
-			.iter()
-			.find(|socket| !socket.slot.is_released())
-			.cloned();
-		let Some(socket) = socket else {
+		// Any member of a reuseport group answers from the same port.
+		let sockets = self.sockets.lock().unwrap();
+		let Some(socket) = sockets.iter().find(|socket| !socket.slot.is_released()) else {
 			return Poll::Ready(Ok(()));
 		};
-		let destination = match (transmit.destination, socket.local.is_ipv6()) {
+		let destination = match (transmit.destination, socket.ipv6) {
 			(SocketAddr::V4(v4), true) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
 			(destination, _) => destination,
 		};
@@ -203,16 +189,6 @@ impl WebRtc {
 			..*transmit
 		};
 		socket.slot.poll_send(&transmit, &mut waiter.context())
-	}
-
-	/// The address the shared port is bound to, or `None` before a listening socket
-	/// is attached or once every one is released. Members of a reuseport group share it.
-	pub fn local_addr(&self) -> Option<SocketAddr> {
-		let sockets = self.sockets.lock().unwrap();
-		sockets
-			.iter()
-			.find(|socket| !socket.slot.is_released())
-			.map(|socket| socket.local)
 	}
 
 	/// Route every datagram from `remote` to this feed, whatever its first byte,
@@ -393,7 +369,7 @@ mod tests {
 	#[test]
 	fn each_class_reaches_its_stack() {
 		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let kept = split(
 			&demux.divert(),
 			&[
@@ -424,7 +400,7 @@ mod tests {
 	#[test]
 	fn a_mixed_batch_keeps_its_stride() {
 		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let kept = split(
 			&demux.divert(),
 			&[(remote(1), &[&[0x40, 1, 1], &[0x80, 2, 2], &[0x41, 3, 3], &[0x42, 4]])],
@@ -437,7 +413,7 @@ mod tests {
 	#[test]
 	fn a_pinned_remote_reaches_webrtc_whatever_it_sends() {
 		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let pin = feed.pin(remote(1));
 		let kept = split(
 			&demux.divert(),
@@ -452,20 +428,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_demux_has_one_feed_at_a_time() {
-		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
-		assert!(demux.webrtc().is_none());
-		assert!(demux.clone().webrtc().is_none(), "clones share the reader");
-
-		// Dropping the reader frees the slot, and the next one reads what arrives.
-		drop(feed);
-		let feed = demux.webrtc().unwrap();
-		split(&demux.divert(), &[(remote(1), &[&[0x80, 1]])]);
-		assert_eq!(drain(&feed), [(remote(1), vec![0x80, 1])]);
-	}
-
-	#[test]
 	fn webrtc_traffic_waits_for_a_feed() {
 		let demux = Demux::default();
 		let divert = demux.divert();
@@ -475,21 +437,21 @@ mod tests {
 		assert!(split(&divert, rtp).is_empty());
 		assert_eq!(demux.counters().get(Discard::Unclaimed), 1);
 
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		split(&divert, rtp);
 		drop(feed);
 		split(&divert, rtp);
 		assert_eq!(demux.counters().get(Discard::Unclaimed), 2);
 
 		// A new feed starts clean, without the datagram the dropped one left.
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		assert!(drain(&feed).is_empty());
 	}
 
 	#[test]
 	fn a_flooding_source_overflows_alone() {
 		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let divert = demux.divert();
 		let big = [0x80; 1024];
 		// Flood from one source until it is refused, which must happen before the queue fills.
@@ -510,7 +472,7 @@ mod tests {
 	#[test]
 	fn the_feed_ends_with_the_listener() {
 		let demux = Demux::default();
-		let feed = demux.webrtc().unwrap();
+		let feed = demux.webrtc();
 		let divert = demux.divert();
 		split(&divert, &[(remote(1), &[&[0x80, 0]])]);
 		drop(demux);
