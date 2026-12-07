@@ -34,9 +34,9 @@ export class Effect {
 	close(): void;
 	get closed(): Promise<void>;
 	computed<T>(fn: (effect: Effect) => T): Computed<T>;
-	event<T extends EventTargetLike, K extends string>(target: T, type: K, listener: (event: EventOf<T, K>) => void, options?: boolean | EventOptions): void;
+	event<T extends EventTargetLike, K extends string>(target: T, type: K, listener: (event: EventOf<T, K>) => void, options?: EventOptions | boolean): void;
 	get<T>(signal: Getter<T>): T;
-	getAll<S extends readonly Getter<unknown>[]>(signals: [...S]): { [K in keyof S]: Exclude<GetterType<S[K]>, false | 0 | "" | null | undefined> } | undefined;
+	getAll<S extends readonly Getter<unknown>[]>(signals: [...S]): undefined | { [K in keyof S]: Exclude<GetterType<S[K]>, "" | 0 | false | null | undefined> };
 	interval(fn: () => void, period: Duration): void;
 	proxy<T>(dst: Setter<T>, src: Getter<T>): void;
 	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined>;
@@ -59,7 +59,7 @@ export interface EventOptions {
 }
 
 export interface EventTargetLike {
-	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
+	addEventListener(type: string, listener: never, options?: EventOptions | boolean): void;
 }
 
 export interface GetPromise<T> extends Getter<T | undefined>, PromiseLike<T> {}
@@ -72,7 +72,7 @@ export interface Getter<T> {
 	watch(fn: Subscriber<T>): Dispose;
 }
 
-export type GetterInit<T> = T | Getter<T>;
+export type GetterInit<T> = Getter<T> | T;
 
 export type GetterType<G> = G extends Getter<infer T> ? T : never;
 
@@ -88,7 +88,7 @@ export class Once<T extends NonNullable<unknown> | null> implements GetPromise<T
 	peek(): T | undefined;
 	set(value: T): void;
 	subscribe(fn: (value: T | undefined) => void): Dispose;
-	then<R1 = T, R2 = never>(onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null, onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null): PromiseLike<R1 | R2>;
+	then<R1 = T, R2 = never>(onFulfilled?: ((value: T) => PromiseLike<R1> | R1) | null, onRejected?: ((reason: unknown) => PromiseLike<R2> | R2) | null): PromiseLike<R1 | R2>;
 	watch(fn: (value: T | undefined) => void): Dispose;
 }
 
@@ -107,7 +107,7 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 	readonly [SIGNAL_BRAND]: true;
 	changed(): Promise<T>;
 	changed(fn: Subscriber<T>): Dispose;
-	static from<T>(value: T | Signal<T>): Signal<T>;
+	static from<T>(value: Signal<T> | T): Signal<T>;
 	mutate<R>(fn: (value: T) => R): R;
 	peek(): T;
 	static race<T extends readonly unknown[]>(...sigs: { [K in keyof T]: Getter<T[K]> }): GetPromise<Awaited<T[number]>>;
