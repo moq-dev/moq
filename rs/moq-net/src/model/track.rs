@@ -4314,6 +4314,7 @@ impl TrackState {
 			state.downgrade(),
 		);
 		let mut new = state.write().ok().expect("a new track is open");
+		new.fills.lock().share_refly(cache.refly_flag());
 		new.drops_bill = cache.extra();
 		new.arrivals_bill = cache.extra();
 		new.subscriptions.lock().account = Some(cache.clone());
@@ -7985,9 +7986,23 @@ pub struct Requests {
 	fills: kio::Shared<FillState>,
 	// The handler generation it serves, which a renewal retires (see `FillState::retire`).
 	generation: u64,
+	// Whether it fills only whole groups; see [`Self::whole_groups`].
+	whole: bool,
 }
 
 impl Requests {
+	/// Mark this handle as filling only whole groups, as a relay does over a wire with no
+	/// request for part of one: it refuses every flight, so the track's cache keeps what a
+	/// live group's readers took rather than shed it for a flight to bring back.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn whole_groups(mut self) -> Self {
+		if !self.whole {
+			self.whole = true;
+			self.fills.lock().whole_handler(self.generation);
+		}
+		self
+	}
+
 	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
 	/// fill may have installed provisional info, which is no publisher's to write under.
 	fn writer(&self) -> Result<Writer<'_>> {
@@ -8013,6 +8028,7 @@ impl Requests {
 			state,
 			fills,
 			generation,
+			whole: false,
 		}
 	}
 
@@ -8126,12 +8142,13 @@ impl Requests {
 impl Clone for Requests {
 	fn clone(&self) -> Self {
 		// Count each live handle (mirrors `broadcast::Requests`).
-		self.fills.lock().join_handler(self.generation);
+		self.fills.lock().join_handler(self.generation, self.whole);
 		Self {
 			name: self.name.clone(),
 			state: self.state.clone(),
 			fills: self.fills.clone(),
 			generation: self.generation,
+			whole: self.whole,
 		}
 	}
 }
@@ -8152,7 +8169,7 @@ impl Drop for Requests {
 		// both locks to drop.
 		let _hold = kio::hold();
 		let Ok(mut state) = TrackState::modify(&self.state) else {
-			self.fills.lock().remove_handler(self.generation);
+			self.fills.lock().remove_handler(self.generation, self.whole);
 			return;
 		};
 		let mut fills = self.fills.lock();
@@ -8161,7 +8178,7 @@ impl Drop for Requests {
 		if fills.generation() != self.generation {
 			return;
 		}
-		fills.remove_handler(self.generation);
+		fills.remove_handler(self.generation, self.whole);
 		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
 		if !skipped {
@@ -17656,6 +17673,7 @@ impl Request {
 			state: state.clone(),
 			fills,
 			generation,
+			whole: false,
 		};
 		let request = Self {
 			renewed: true,

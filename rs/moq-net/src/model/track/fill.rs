@@ -13,7 +13,10 @@
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque, btree_map},
 	ops,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	task::Poll,
 	time::Duration,
 };
@@ -28,6 +31,12 @@ use crate::{Error, Result, StreamError, group, util::SendCell};
 pub(in crate::model) struct FillState {
 	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
+	// How many of `handlers` fill only whole groups: a relay over a wire with no request for
+	// part of one, which refuses every flight.
+	whole: usize,
+	// Whether a handler can fill part of a live group, so the cache may shed what its readers
+	// took and refly it on demand; shared with the track's cache account.
+	refly: Arc<AtomicBool>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
@@ -496,14 +505,43 @@ impl FillState {
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
+		self.sync_refly();
 		self.generation
 	}
 
-	/// Count in a clone of a handler of `generation`, unless a renewal retired it.
-	pub(super) fn join_handler(&mut self, generation: u64) {
+	/// Count in a clone of a handler of `generation`, filling only whole groups when `whole`,
+	/// unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64, whole: bool) {
 		if generation == self.generation {
 			self.handlers += 1;
+			self.whole += usize::from(whole);
+			self.sync_refly();
 		}
+	}
+
+	/// Count a handler of `generation` as filling only whole groups, unless a renewal retired it.
+	pub(super) fn whole_handler(&mut self, generation: u64) {
+		if generation == self.generation {
+			self.whole += 1;
+			self.sync_refly();
+		}
+	}
+
+	/// Whether a handler can fill part of a live group: an origin's own, or a relay's over a
+	/// wire that asks for part of one. What the cache sheds of a live group is then a
+	/// performance choice, never a loss.
+	pub(super) fn reflyable(&self) -> bool {
+		self.has_handlers() && self.handlers > self.whole
+	}
+
+	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
+	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
+		self.refly = flag;
+		self.sync_refly();
+	}
+
+	fn sync_refly(&self) {
+		self.refly.store(self.reflyable(), Ordering::Relaxed);
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -519,17 +557,21 @@ impl FillState {
 	pub(super) fn retire(&mut self) -> u64 {
 		self.generation += 1;
 		self.handlers = 1;
+		self.whole = 0;
+		self.sync_refly();
 		self.generation
 	}
 
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
 	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
 	/// handler. One a renewal retired was already counted out.
-	pub(super) fn remove_handler(&mut self, generation: u64) {
+	pub(super) fn remove_handler(&mut self, generation: u64, whole: bool) {
 		if generation != self.generation {
 			return;
 		}
 		self.handlers -= 1;
+		self.whole -= usize::from(whole);
+		self.sync_refly();
 		if self.handlers > 0 {
 			return;
 		}
@@ -547,6 +589,7 @@ impl FillState {
 	/// gone.
 	pub(super) fn release(&mut self) {
 		self.released = true;
+		self.sync_refly();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}

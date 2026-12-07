@@ -1294,6 +1294,10 @@ pub(super) struct Track {
 	// What the track's cursors admit, which a group's paced writer asks without the track
 	// lock.
 	admits: track::Admits,
+
+	// Whether a fill handler can refly part of a live group, kept by the track's fills: what
+	// the cache sheds of one is then a performance choice, which it makes more freely.
+	refly: Arc<AtomicBool>,
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1483,6 +1487,7 @@ impl Track {
 			encoder: Mutex::default(),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
+			refly: Arc::default(),
 		});
 		if track.swept {
 			track.pool.register(&track);
@@ -1493,6 +1498,17 @@ impl Track {
 	/// What the track's cursors admit.
 	pub(super) fn admits(&self) -> &track::Admits {
 		&self.admits
+	}
+
+	/// The flag the track's fills keep [`Self::reflyable`] in.
+	pub(super) fn refly_flag(&self) -> Arc<AtomicBool> {
+		self.refly.clone()
+	}
+
+	/// Whether a fill handler can refly part of a live group: an origin's own, or a relay's
+	/// over a wire that asks for part of one.
+	pub(super) fn reflyable(&self) -> bool {
+		self.refly.load(Ordering::Relaxed)
 	}
 
 	/// The pool this track caches into.

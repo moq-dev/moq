@@ -4529,7 +4529,8 @@ impl SubscribeOnce {
 				let request = request.request_start(plan.start);
 				// Serves cache misses with a group FETCH. Registered before accepting, so a
 				// miss queued meanwhile waits for it rather than failing for want of a handler.
-				let dynamic = request.requests();
+				// No moq-transport request names part of a live group, so it refuses every flight.
+				let dynamic = request.requests().whole_groups();
 				let copy = request.stage(info);
 				let track = track::Producer::clone(&copy);
 				staged = Some(copy);
@@ -5771,7 +5772,8 @@ impl LearnTrackStatus {
 			messages: super::request_stream::Messages::new(this.session.clone()),
 			step: LearnStep::Open {
 				asked: Asked {
-					dynamic: request.requests(),
+					// No moq-transport request names part of a live group.
+					dynamic: request.requests().whole_groups(),
 					request,
 				},
 				open: Default::default(),

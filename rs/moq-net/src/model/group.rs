@@ -2890,8 +2890,8 @@ impl Producer {
 	}
 
 	/// Resolves once a reader holds the group and the next frame, described by `frame`, fits
-	/// within 16 MB past the end of the last frame its fastest reader took, so a local writer
-	/// runs no further ahead than the live tail keeps behind that reader.
+	/// within 2 MiB ([`super::pace::LOCAL`]) past the end of the last frame its fastest reader
+	/// took, so a local writer buffers little that nobody has read.
 	///
 	/// Ready once the group is closed, so the next write surfaces why. A reader that took
 	/// every committed frame is waiting on the writer, so it never holds the writer back, even
@@ -2900,7 +2900,7 @@ impl Producer {
 	/// its front instead.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_ready(&self, waiter: &kio::Waiter, frame: &frame::Info) -> Poll<()> {
-		ready!(self.poll_paced(waiter, frame.size, super::pace::AHEAD));
+		ready!(self.poll_paced(waiter, frame.size, super::pace::LOCAL));
 		// A closed group reports `Closed`, which is ready too.
 		self.handle.state.poll_wanted_changed(waiter, false).map(|_| ())
 	}
@@ -2908,7 +2908,7 @@ impl Producer {
 	/// Poll until the writer may take more from upstream, `partial` bytes into a frame
 	/// it has not committed: until it is at most `window` bytes past the end of the last
 	/// frame its fastest reader took. Ingest passes its stream's receive credit (see
-	/// [`super::pace::window`]); a local writer passes [`super::pace::AHEAD`].
+	/// [`super::pace::window`]); a local writer passes [`super::pace::LOCAL`].
 	///
 	/// Ready at once while no reader is owed the group (see [`Handle::poll_unowed`]), so a
 	/// group nobody watches keeps writing and sheds its front, and once it is closed, so the
@@ -3914,7 +3914,7 @@ impl Handle {
 				compressed: self.track.compressed() && !self.alive.meta,
 				cache: self.cache.clone(),
 				alive: self.alive.clone(),
-				refreshed: self.cache.pool().now(),
+				reading: self.alive.pace.join(0, self.cache.pool().now()),
 			},
 			// Untagged: a tagged track attaches the egress meter via `with_meter`
 			// when it hands the consumer to a subscriber/fetch.
@@ -4339,7 +4339,10 @@ struct Cursor {
 	// the group's access stamp, and report the frames taken to its pace.
 	cache: Arc<cache::Track>,
 	alive: Arc<Alive>,
-	refreshed: u64,
+	// Where this cursor reads next, as its copy's pace sees it: frames below every cursor's
+	// are shed first under memory pressure. Synced at each refill, so it trails `index` by at
+	// most a batch it already holds. Also keeps the tick its reads last stamped the group at.
+	reading: super::pace::Reading,
 }
 
 impl Clone for Cursor {
@@ -4357,7 +4360,7 @@ impl Clone for Cursor {
 			compressed: self.compressed,
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
-			refreshed: self.refreshed,
+			reading: self.alive.pace.join(self.index, self.reading.refreshed()),
 		}
 	}
 }
@@ -4785,6 +4788,7 @@ impl Consumer {
 			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_track(&replacement.copy));
 			self.cursor = replacement.group.cursor;
 			self.cursor.index = index;
+			self.cursor.reading.at(index);
 			self.cursor.end = end;
 			self.cursor.raw = raw;
 			self.adopted = true;
@@ -5285,6 +5289,7 @@ impl Consumer {
 		let skip = pending + (self.cursor.index - start);
 		self.adopt_copy(copy);
 		self.cursor.index = start;
+		self.cursor.reading.at(start);
 		self.set_ride(Some(Ride::aboard(true, skip)));
 		Poll::Ready(Ok(()))
 	}
@@ -5480,6 +5485,7 @@ impl Consumer {
 		Idle::disarm(&mut self.idle);
 		self.cursor = copy.cursor;
 		self.cursor.index = index;
+		self.cursor.reading.at(index);
 		self.cursor.end = end;
 		self.cursor.raw = raw;
 		drop_finishing(&mut self.carry);
@@ -5669,10 +5675,12 @@ impl Consumer {
 				let copy = ready!(self.poll_successor_at(waiter, drained))?;
 				let mut next = self.clone();
 				next.cursor.index = drained;
+				next.cursor.reading.at(drained);
 				match copy {
 					Some(copy) => {
 						next.adopt_copy(copy);
 						next.cursor.index = drained;
+						next.cursor.reading.at(drained);
 					}
 					// Nothing replaced the copy, so the frames past the prefetch come on a
 					// flight, as they would for the reader once it drains that far.
@@ -5754,9 +5762,9 @@ impl Cursor {
 	fn refresh_if_stale(&mut self) {
 		self.alive.access.touch();
 		let tick = self.cache.pool().now();
-		if tick != self.refreshed {
+		if tick != self.reading.refreshed() {
 			self.state.read().charge.refresh();
-			self.refreshed = tick;
+			self.reading.refresh(tick);
 		}
 	}
 
@@ -5784,6 +5792,7 @@ impl Cursor {
 			return;
 		}
 		self.index = index;
+		self.reading.at(index);
 		// The batch was drained from below the new cursor, so it can't be reused.
 		self.prefetch = Prefetch::default();
 		self.partial = false;
@@ -5795,6 +5804,7 @@ impl Cursor {
 			return;
 		}
 		self.index = index;
+		self.reading.at(index);
 		self.prefetch = Prefetch::default();
 		// The frame handed out partly is given up below the skip, so a failure tears nothing.
 		self.partial = false;
@@ -5880,6 +5890,7 @@ impl Cursor {
 		};
 
 		self.index += 1;
+		self.reading.at(self.index);
 		// A header reader has no in-flight payload to lose if this copy fails.
 		self.partial = !HEADER && matches!(source, frame::Source::Partial(_));
 		// A direct read (not prefetched): count the frame here; the frame::Consumer
@@ -5914,6 +5925,8 @@ impl Cursor {
 		// come from the shared state then, not from a batch drained under the old cap.
 		let budget = self.end.map_or(usize::MAX, |end| end.saturating_sub(index));
 
+		// Every frame below the batch was handed out: a shed may take them.
+		self.reading.at(index);
 		// The batch is drained: refill it from the log without the lock, unless a plain
 		// read of a compressed group has to inflate under it.
 		if (!self.compressed || self.raw)
@@ -5965,7 +5978,7 @@ impl Cursor {
 		}
 
 		// The refill already updated the eviction rank under the group lock.
-		self.refreshed = self.cache.pool().now();
+		self.reading.refresh(self.cache.pool().now());
 
 		// A fresh batch was just filled (empty only on a clean end). Count the whole
 		// batch once here, under no lock, so the drained pops that follow stay free.

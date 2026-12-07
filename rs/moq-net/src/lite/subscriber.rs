@@ -5803,7 +5803,7 @@ impl TrackServeRun {
 			TrackRunState::Info {
 				// Registered before accepting: `accept` releases the request's own fetch gate,
 				// and a cache-miss fetch queued in the gap would be drained as NotFound.
-				dynamic: request.requests(),
+				dynamic: fill_handler(&serve, &request),
 				request: Some(request),
 				info: TrackInfoFetch::new(&serve),
 				pipelined: None,
@@ -6721,7 +6721,7 @@ impl ServeLoop {
 	fn new(serve: &TrackServe, request: track::Request, info: track::Info) -> Self {
 		// Register the fetch handler before accepting: `accept` releases the request's own
 		// fetch gate, and a cache-miss fetch queued in the gap would be drained as NotFound.
-		let dynamic = request.requests();
+		let dynamic = fill_handler(serve, &request);
 		Self::adopt(serve, request, info, dynamic, kio::Tasks::new())
 	}
 
@@ -7732,6 +7732,17 @@ type FetchInfo = crate::util::Later<track::Info>;
 /// Why the TRACK_INFO a fetch was sent alongside failed, once it has.
 fn info_failed(info: &FetchInfo) -> Option<Error> {
 	info.peek()?.err()
+}
+
+/// The handler serving `request`'s cache misses upstream. A wire with no request for part of
+/// a group refuses every flight, which the cache learns here, so it keeps a live group's taken
+/// frames for the readers a flight would otherwise bring them to.
+fn fill_handler(serve: &TrackServe, request: &track::Request) -> track::Requests {
+	let requests = request.requests();
+	match serve.subscriber.version.has_ranges() {
+		true => requests,
+		false => requests.whole_groups(),
+	}
 }
 
 /// Whether `fill` asks for more than one whole group.
