@@ -220,6 +220,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-demo-relay-free" = rec {
+      packageId = "moq-demo-relay-free";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-demo-relay-free";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-e2ee" = rec {
       packageId = "moq-e2ee";
       build = internal.buildRustCrateWithFeatures {
@@ -19394,6 +19404,91 @@ rec {
           "cpu"
           "provider"
         ];
+      };
+      "moq-demo-relay-free" = rec {
+        crateName = "moq-demo-relay-free";
+        version = "0.1.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "moq-demo-relay-free";
+            path = "src/main.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../demo/relay-free;
+        };
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "axum";
+            packageId = "axum";
+            usesDefaultFeatures = false;
+            features = [
+              "form"
+              "http1"
+              "json"
+              "matched-path"
+              "original-uri"
+              "query"
+              "tokio"
+              "tracing"
+            ];
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-video";
+            packageId = "moq-video";
+            usesDefaultFeatures = false;
+            features = [ "openh264" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [
+              "derive"
+              "derive"
+            ];
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "net"
+              "rt-multi-thread"
+              "sync"
+            ];
+          }
+        ];
+
       };
       "moq-e2ee" = rec {
         crateName = "moq-e2ee";

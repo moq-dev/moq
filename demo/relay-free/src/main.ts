@@ -30,7 +30,7 @@ function remember<T>(samples: Map<number, T>, key: number, value: T) {
 }
 
 function showTime(id: string, value?: number | null) {
-	document.querySelector<HTMLElement>(`#${id}`)!.textContent = value == null ? "—" : `${value.toFixed(1)} ms`;
+	document.querySelector<HTMLElement>(`#${id}`)!.textContent = value == null ? "-" : `${value.toFixed(1)} ms`;
 }
 
 const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
@@ -114,7 +114,7 @@ async function main() {
 				}
 				const video = sample.value.video;
 				if (video) {
-					const generated = video.generatedFps?.toFixed(1) ?? "—";
+					const generated = video.generatedFps?.toFixed(1) ?? "-";
 					videoInfo.textContent = `${video.width} × ${video.height} · ${video.targetFps} fps target · ${generated} fps generated`;
 					videoInfo.hidden = false;
 				}
