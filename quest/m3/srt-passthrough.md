@@ -18,10 +18,6 @@ Implementation guidance:
 
 Public API: additive passthrough mode on `moq-srt` ingest/egress config and `--passthrough` on `moq import srt` / `moq export srt`. Wire: none.
 
-## Required
-
-- [Harden TS passthrough memory, stall shedding, warm stitch, and follower priming](/quest/m3/ts-passthrough-hardening.md) - adds `Release::discontinuity()` and hardens `Passthrough`/`Release`
-
 ## Related
 
 - [The SRT stack lives in kodecs as kodecs-srt](/quest/m3/srt-fork.md) - underlying SRT transport stack
