@@ -168,7 +168,6 @@ export type PlayerInput = {
 		container: Signals.Getter<HTMLElement | undefined>;
 		target: Signals.Getter<string | undefined>;
 	};
-	timeline: Signals.Getter<Timeline | undefined>;
 	video: {
 		backend: Signals.Getter<Video.Backend>;
 		canvas: Signals.Getter<Video.Canvas | undefined>;
@@ -198,11 +197,9 @@ export class Sync {
 }
 
 export type SyncInput = {
-	clock: Signals.Getter<Hang.Catalog.Clock | null | undefined>;
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;
-	timeline: Signals.Getter<Timeline | undefined>;
 };
 
 export type SyncOutput = {
@@ -210,7 +207,6 @@ export type SyncOutput = {
 	delay: Signals.Getter<Clock.Duration>;
 	instant: Signals.Getter<boolean>;
 	maxDelay: Signals.Getter<Clock.Duration>;
-	timeline: Signals.Getter<TimelineState>;
 	timestamp: Signals.Getter<Clock.Duration | undefined>;
 };
 
@@ -251,30 +247,6 @@ export namespace Text {
 	export type SourceProps = Signals.Inputs<Text.SourceInput>;
 	export function renderable(config: Hang.Catalog.TextConfig): boolean;
 }
-
-export class Timeline {
-	constructor(props?: TimelineProps);
-	close(): void;
-	readonly in: Signals.Readonlys<TimelineInput>;
-}
-
-export type TimelineDelay = Clock.Duration | "auto";
-
-export type TimelineInput = {
-	cap: Signals.Getter<Clock.Duration>;
-	delay: Signals.Getter<TimelineDelay>;
-};
-
-export type TimelineProps = Signals.Inputs<TimelineInput>;
-
-export type TimelineState = {
-	error?: Error;
-	kind: "apart";
-} | {
-	kind: "joined";
-} | {
-	kind: "none";
-};
 
 export namespace Video {
 	export type Backend = "2d" | "auto" | "webgpu";

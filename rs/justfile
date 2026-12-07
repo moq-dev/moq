@@ -174,6 +174,8 @@ macos-test:
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
+    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references.
+    run just rs test -p moq-audio --lib -E 'test(/^decode::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
     # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
     run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
@@ -479,6 +481,14 @@ miri-seeds seeds="8":
 tsan:
     bash sh/rs/tsan.sh
 
+# Prove moq-net's Kani harnesses (`#[cfg(kani)] mod proofs`): the varint codecs, the
+# `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
+# body, each for every input up to its stated bound. Needs `cargo install --locked
+# kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
+# finishing in minutes is narrowed, never given a longer timeout.
+kani:
+    cargo kani -p moq-net --features fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+
 # Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
 sweep:
     for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
@@ -519,6 +529,11 @@ rung-disable:
 # flake's pinned nightly. The gate's rs lint phase runs it when moq-net is selected; Nightly runs it too.
 send-depth:
     bash sh/rs/send-depth.sh
+
+# Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
+# build's MIR. The gate's rs lint phase runs it when kuic is selected.
+frame-drop:
+    bash sh/rs/frame-drop.sh
 
 # Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
 [positional-arguments]

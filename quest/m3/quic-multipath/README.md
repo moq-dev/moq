@@ -235,7 +235,6 @@ XL piece).
 
 The remaining children, in merge order (their `Required` links say what
 waits for what):
-[the receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md),
 [the path route](/quest/m3/quic-multipath/path-route.md),
 [number spaces](/quest/m3/quic-multipath/number-spaces.md) and
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)

@@ -59,3 +59,4 @@ implements the [agent draft](/drafts/draft-lcurley-moq-agent.md).
 ## Required
 
 - [Implement the moq-agent Rust crate](/quest/m3/agent/rust.md) - the Rust peer for cross-language interop tests
+- [Players cut an unfinished audio track](/quest/0.22.x-later/player-unfinished-audio.md) - Watch cuts interrupted speech on barge-in

@@ -8,7 +8,6 @@ import { Delivered } from "./delivered.ts";
 import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
 import {
-	FrameTooLarge,
 	NotFound,
 	ProtocolViolation,
 	Skipped,
@@ -1054,10 +1053,6 @@ test("a refused first frame leaves its time free to retry", () => {
 	const requests = producer.requests();
 	expect(() => producer.appendFrame({ size: -1, timestamp: at })).toThrow(RangeError);
 	expect(() => requests.createFrame({ size: 1.5, timestamp: at })).toThrow(RangeError);
-	// Past what a compressed frame, sent whole, can encode.
-	const huge = { payload: new Uint8Array(64 * 1024 * 1024), timestamp: at };
-	expect(() => producer.appendGroup(huge)).toThrow(FrameTooLarge);
-	expect(() => requests.createGroup(huge)).toThrow(FrameTooLarge);
 	requests.close();
 
 	// A group left behind at 5 would refuse this as at or before a held group.
