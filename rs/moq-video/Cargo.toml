@@ -111,7 +111,7 @@ pipewire = ["capture", "dep:pipewire", "dep:ashpd"]
 anyhow = { workspace = true }
 # Casting the color-conversion uniform to the bytes wgpu wants, without an
 # unsafe reinterpret of our own. Already in the graph via wgpu.
-bytemuck = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
 bytes = { workspace = true }
 # CPU I420 resize (SIMD per-plane convolution), the software fallback for
 # Frame::resize; CUDA and macOS pixel-buffer frames resize on the GPU instead.

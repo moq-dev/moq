@@ -135,8 +135,10 @@ int carla_bridge_source_fail(CarlaBridgeSource *source, const char *message);
 int carla_bridge_source_cancel(CarlaBridgeSource *source, uint32_t slot);
 
 /*
- * Stop the camera and free `source`. Blocks until the GPU has finished with
- * every slot, after which the images and semaphores may be destroyed.
+ * Stop the camera and free `source`. Blocks until the encoders have finished
+ * with every slot. The producer's own last copy into a slot may still be in
+ * flight, such as one no encoder took: wait for each slot's last `ready`
+ * signal before destroying its image and semaphore.
  */
 void carla_bridge_source_close(CarlaBridgeSource *source);
 

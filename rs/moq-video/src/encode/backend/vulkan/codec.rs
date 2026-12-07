@@ -102,7 +102,7 @@ impl Limits {
 				vui.flags.set_bitstream_restriction_flag(1);
 				let mut sps = std_video!(StdVideoH264SequenceParameterSet {
 					profile_idc: H264,
-					level_idc: caps.max_level_idc,
+					level_idc: Level::h264(coded, config).min(caps.max_level_idc),
 					chroma_format_idc: StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
 					pic_order_cnt_type: StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_0,
 					log2_max_frame_num_minus4: 12,
@@ -139,7 +139,7 @@ impl Limits {
 			Self::H265(caps) => {
 				let mut profile = std_video!(StdVideoH265ProfileTierLevel {
 					general_profile_idc: H265,
-					general_level_idc: caps.max_level_idc
+					general_level_idc: Level::h265(coded, config).min(caps.max_level_idc)
 				});
 				profile.flags.set_general_progressive_source_flag(1);
 				profile.flags.set_general_frame_only_constraint_flag(1);
@@ -203,6 +203,83 @@ impl Limits {
 	}
 }
 
+/// What a stream needs from its level: the larger coded dimension, the picture
+/// size and rate, and the bitrate, in the codec's own units.
+struct Level([u64; 4]);
+
+/// H.264 Table A-1 (Main profile) in Standard Video enum order: the largest
+/// dimension in macroblocks (sqrt(8 * MaxFS)), MaxFS, MaxMBPS, and MaxBR.
+const H264_LEVELS: [[u64; 4]; 19] = [
+	[28, 99, 1_485, 64_000],
+	[56, 396, 3_000, 192_000],
+	[56, 396, 6_000, 384_000],
+	[56, 396, 11_880, 768_000],
+	[56, 396, 11_880, 2_000_000],
+	[79, 792, 19_800, 4_000_000],
+	[113, 1_620, 20_250, 4_000_000],
+	[113, 1_620, 40_500, 10_000_000],
+	[169, 3_600, 108_000, 14_000_000],
+	[202, 5_120, 216_000, 20_000_000],
+	[256, 8_192, 245_760, 20_000_000],
+	[256, 8_192, 245_760, 50_000_000],
+	[263, 8_704, 522_240, 50_000_000],
+	[420, 22_080, 589_824, 135_000_000],
+	[543, 36_864, 983_040, 240_000_000],
+	[543, 36_864, 2_073_600, 240_000_000],
+	[1_055, 139_264, 4_177_920, 240_000_000],
+	[1_055, 139_264, 8_355_840, 480_000_000],
+	[1_055, 139_264, 16_711_680, 800_000_000],
+];
+
+/// H.265 Table A.8 (Main tier) in Standard Video enum order: the largest
+/// dimension in luma samples (sqrt(8 * MaxLumaPs)), MaxLumaPs, MaxLumaSr, and
+/// MaxBR.
+const H265_LEVELS: [[u64; 4]; 13] = [
+	[543, 36_864, 552_960, 128_000],
+	[991, 122_880, 3_686_400, 1_500_000],
+	[1_402, 245_760, 7_372_800, 3_000_000],
+	[2_103, 552_960, 16_588_800, 6_000_000],
+	[2_804, 983_040, 33_177_600, 10_000_000],
+	[4_222, 2_228_224, 66_846_720, 12_000_000],
+	[4_222, 2_228_224, 133_693_440, 20_000_000],
+	[8_444, 8_912_896, 267_386_880, 25_000_000],
+	[8_444, 8_912_896, 534_773_760, 40_000_000],
+	[8_444, 8_912_896, 1_069_547_520, 60_000_000],
+	[16_888, 35_651_584, 1_069_547_520, 60_000_000],
+	[16_888, 35_651_584, 2_139_095_040, 120_000_000],
+	[16_888, 35_651_584, 4_278_190_080, 240_000_000],
+];
+
+impl Level {
+	/// In macroblocks, since the coded size is a whole number of them.
+	fn h264(coded: vk::Extent2D, config: &Config) -> StdVideoH264LevelIdc {
+		let (width, height) = (u64::from(coded.width / 16), u64::from(coded.height / 16));
+		Self::need(width, height, config).lowest(&H264_LEVELS)
+	}
+
+	fn h265(coded: vk::Extent2D, config: &Config) -> StdVideoH265LevelIdc {
+		Self::need(u64::from(coded.width), u64::from(coded.height), config).lowest(&H265_LEVELS)
+	}
+
+	fn need(width: u64, height: u64, config: &Config) -> Self {
+		let size = width * height;
+		let rate = (size as f64 * config.framerate.as_f64()).ceil() as u64;
+		Self([width.max(height), size, rate, config.resolved_bitrate().as_bps()])
+	}
+
+	/// The lowest level covering the stream, or the highest when none does, so
+	/// a small rendition never claims a level its decoders may refuse. The
+	/// bitrate is the configured one, which callers set to the highest they
+	/// will ask for.
+	fn lowest(&self, levels: &[[u64; 4]]) -> u32 {
+		let level = levels
+			.iter()
+			.position(|limits| limits.iter().zip(self.0).all(|(limit, need)| need <= *limit))
+			.unwrap_or(levels.len() - 1);
+		level as u32
+	}
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Rate {
 	pub(super) bitrate: u64,
@@ -232,7 +309,7 @@ impl Rate {
 					.use_max_qp(true)
 					.max_qp(qp(self.qp.1));
 				let layers = [layer.push_next(&mut limits)];
-				let gop = vk::VideoEncodeH264RateControlInfoKHR::default()
+				let mut gop = vk::VideoEncodeH264RateControlInfoKHR::default()
 					.flags(
 						vk::VideoEncodeH264RateControlFlagsKHR::REGULAR_GOP
 							| vk::VideoEncodeH264RateControlFlagsKHR::REFERENCE_PATTERN_FLAT,
@@ -241,7 +318,10 @@ impl Rate {
 					.idr_period(self.gop)
 					.temporal_layer_count(1);
 				let mut info = info.layers(&layers);
-				info.p_next = std::ptr::from_ref(&gop).cast();
+				// A sibling in the begin and control chains, not an extension of the
+				// rate control info, so it is linked by hand. Mutable, because the
+				// caller's `push_next` writes its tail.
+				info.p_next = std::ptr::from_mut(&mut gop).cast_const().cast();
 				with(&mut info);
 			}
 			Codec::H265 => {
@@ -252,7 +332,7 @@ impl Rate {
 					.use_max_qp(true)
 					.max_qp(qp(self.qp.1));
 				let layers = [layer.push_next(&mut limits)];
-				let gop = vk::VideoEncodeH265RateControlInfoKHR::default()
+				let mut gop = vk::VideoEncodeH265RateControlInfoKHR::default()
 					.flags(
 						vk::VideoEncodeH265RateControlFlagsKHR::REGULAR_GOP
 							| vk::VideoEncodeH265RateControlFlagsKHR::REFERENCE_PATTERN_FLAT,
@@ -261,7 +341,10 @@ impl Rate {
 					.idr_period(self.gop)
 					.sub_layer_count(1);
 				let mut info = info.layers(&layers);
-				info.p_next = std::ptr::from_ref(&gop).cast();
+				// A sibling in the begin and control chains, not an extension of the
+				// rate control info, so it is linked by hand. Mutable, because the
+				// caller's `push_next` writes its tail.
+				info.p_next = std::ptr::from_mut(&mut gop).cast_const().cast();
 				with(&mut info);
 			}
 		}
@@ -393,5 +476,42 @@ impl Order {
 				picture.encode(self, previous, &mut setup, dpb.as_mut(), &mut codec);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::FrameRate;
+
+	fn config(width: u32, height: u32, fps: u32, mbps: Option<u64>) -> Config {
+		let mut config = Config::new(width, height, FrameRate::new(fps, 1).unwrap());
+		config.bitrate = mbps.map(|mbps| moq_net::bandwidth::Rate::from_bps(mbps * 1_000_000));
+		config
+	}
+
+	fn coded(width: u32, height: u32) -> vk::Extent2D {
+		vk::Extent2D { width, height }
+	}
+
+	/// The answers worked by hand from H.264 Table A-1 and H.265 Table A.8.
+	#[test]
+	fn the_lowest_level_covers_size_rate_and_bitrate() {
+		let h264 = |width, height, fps, mbps| Level::h264(coded(width, height), &config(width, height, fps, mbps));
+		assert_eq!(h264(1920, 1088, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0);
+		assert_eq!(h264(640, 368, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_3_0);
+		assert_eq!(h264(1920, 1088, 60, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_2);
+		// Bitrate alone raises it: 1080p30 at 30 Mbps exceeds 4.0's 20 Mbps.
+		assert_eq!(h264(1920, 1088, 30, Some(30)), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_1);
+		// So does one long side: 2048x64 fits 4.0's frame size but not 3.2's width.
+		assert_eq!(h264(4096, 64, 30, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_4_0);
+		// Nothing covers it, so the highest.
+		assert_eq!(h264(8192, 8192, 120, None), StdVideoH264LevelIdc_STD_VIDEO_H264_LEVEL_IDC_6_2);
+
+		let h265 = |width, height, fps, mbps| Level::h265(coded(width, height), &config(width, height, fps, mbps));
+		assert_eq!(h265(1920, 1088, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0);
+		assert_eq!(h265(640, 368, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1);
+		assert_eq!(h265(3840, 2160, 30, None), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0);
+		assert_eq!(h265(1920, 1088, 30, Some(15)), StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1);
 	}
 }

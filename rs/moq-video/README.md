@@ -104,8 +104,8 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
 H.265), so the matching `moq_mux::codec` importer handles framing and catalog

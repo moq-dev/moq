@@ -12,10 +12,20 @@ var<immediate> conversion: Conversion;
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
 
+// A downscale averages a grid of bilinear taps, each covering two source
+// texels per axis, so no source texel is skipped.
 fn pixel(x: u32, y: u32) -> vec3<f32> {
-    let position = min(vec2(x, y), conversion.visible - 1u);
-    let uv = (vec2<f32>(position) + 0.5) / vec2<f32>(conversion.visible);
-    return textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+    let position = vec2<f32>(min(vec2(x, y), conversion.visible - 1u));
+    let visible = vec2<f32>(conversion.visible);
+    let taps = max(vec2<u32>(ceil(vec2<f32>(textureDimensions(source)) / visible / 2.0)), vec2(1u));
+    var sum = vec3(0.0);
+    for (var i = 0u; i < taps.x; i++) {
+        for (var j = 0u; j < taps.y; j++) {
+            let uv = (position + (vec2<f32>(vec2(i, j)) + 0.5) / vec2<f32>(taps)) / visible;
+            sum += textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+        }
+    }
+    return sum / f32(taps.x * taps.y);
 }
 
 fn quantize(weights: vec4<f32>, rgb: vec3<f32>) -> u32 {

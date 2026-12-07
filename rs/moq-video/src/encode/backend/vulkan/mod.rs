@@ -73,19 +73,13 @@ impl Encoder {
 		}))
 	}
 
-	fn read(&mut self, wait: bool) -> Result<Option<Encoded>, Error> {
+	/// Wait for the oldest submitted job and read it.
+	fn read(&mut self) -> Result<Option<Encoded>, Error> {
 		self.stream.active()?;
-		let Some(&index) = self.pending.front() else {
+		let Some(index) = self.pending.pop_front() else {
 			return Ok(None);
 		};
-		let job = &mut self.jobs[index];
-		let result = (|| {
-			if !wait && !job.is_ready()? {
-				return Ok(None);
-			}
-			self.pending.pop_front();
-			job.read(&self.session.headers).map(Some)
-		})();
+		let result = self.jobs[index].read(&self.session.headers).map(Some);
 		if result.is_err() {
 			// Later P-pictures may reference this failed reconstruction.
 			self.stream = Stream::Failed;
@@ -121,7 +115,7 @@ impl super::Backend for Encoder {
 			return Err(unsupported("this encoder requires an external Vulkan image"));
 		};
 		if self.pending.len() == DEPTH
-			&& let Some(oldest) = self.read(true)?
+			&& let Some(oldest) = self.read()?
 		{
 			self.ready.push_back(oldest);
 		}
@@ -211,15 +205,17 @@ impl super::Backend for Encoder {
 		Ok(())
 	}
 
+	// Blocks on the picture `encode` just submitted, so its packet comes out
+	// with it, as the confirmed low-latency preset claims.
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
 		if let Some(encoded) = self.ready.pop_front() {
 			return Ok(Some(encoded));
 		}
-		self.read(false)
+		self.read()
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
-		while let Some(encoded) = self.read(true)? {
+		while let Some(encoded) = self.read()? {
 			self.ready.push_back(encoded);
 		}
 		Ok(())
@@ -336,13 +332,6 @@ impl Job {
 		}
 		self.phase = Phase::Idle;
 		Ok(())
-	}
-
-	fn is_ready(&self) -> Result<bool, Error> {
-		// SAFETY: pending jobs own a fence for their submitted video work.
-		check("poll encode fence", unsafe {
-			self.device.raw.get_fence_status(self.fence)
-		})
 	}
 
 	fn read(&mut self, headers: &[u8]) -> Result<Encoded, Error> {

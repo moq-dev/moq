@@ -58,8 +58,9 @@ allows it, frames stay on the GPU between capture, decode, encode, and render.
 Opt-in features: `capture`, `pipewire` (Linux portal capture and PipeWire
 cameras; links libpipewire), and `vpx` (links libvpx). `vaapi` (Intel and AMD on
 Linux), `v4l2` (ARM SoC codecs such as a Raspberry Pi's), `nvidia`, and
-`vulkan-video` are enabled by default. On Linux, `render::Exporter` can use
-Vulkan Video to scale and encode H.264 or H.265 on an AMD GPU with RADV.
+`vulkan-video` are enabled by default. On Linux, with the `render` feature,
+`render::export::Exporter` can use Vulkan Video to scale and encode H.264 or
+H.265 on an AMD GPU with RADV.
 The driver must expose both Vulkan Video encode extensions.
 
 Every config that opens hardware (`encode::Config`, `decode::Config`,

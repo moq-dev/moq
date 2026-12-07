@@ -69,6 +69,9 @@ struct Target {
 	semaphore: vk::Semaphore,
 	/// The last timeline value handed out.
 	value: u64,
+	/// Whether a submitted copy released the image to `VK_QUEUE_FAMILY_EXTERNAL`,
+	/// so the next copy acquires it back first.
+	released: bool,
 }
 
 impl Drop for Target {
@@ -275,12 +278,16 @@ impl Export {
 				ash_contract::ownership(target.image, self.family, vk::QUEUE_FAMILY_EXTERNAL)
 					.src_access_mask(vk::AccessFlags::SHADER_WRITE),
 				vk::PipelineStageFlags::COMPUTE_SHADER,
-				vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+				// Chains into the next copy's acquire when a dropped copy gives its
+				// slot straight back, with no consumer in between.
+				vk::PipelineStageFlags::COMPUTE_SHADER,
 			)?;
-			// The completion observed the consumer's timeline signal. Put the
-			// acquire before the copy's command buffer, including the first
-			// image barrier wgpu inserts based on its tracked layout.
-			let acquire = (target.value != 0)
+			// Either a completion observed the consumer's timeline signal, or
+			// the release was this queue's own. Put the acquire before the copy's
+			// command buffer, including the first image barrier wgpu inserts
+			// based on its tracked layout.
+			let acquire = target
+				.released
 				.then(|| {
 					let mut acquire = self.device.create_command_encoder(&Default::default());
 					ownership(
@@ -288,7 +295,7 @@ impl Export {
 						&self.raw,
 						ash_contract::ownership(target.image, vk::QUEUE_FAMILY_EXTERNAL, self.family)
 							.dst_access_mask(vk::AccessFlags::SHADER_WRITE),
-						vk::PipelineStageFlags::TOP_OF_PIPE,
+						vk::PipelineStageFlags::COMPUTE_SHADER,
 						vk::PipelineStageFlags::COMPUTE_SHADER,
 					)?;
 					Ok::<_, Error>(acquire.finish())
@@ -303,6 +310,8 @@ impl Export {
 				return Err(error);
 			}
 		};
+		let mut slot = slot;
+		slot.owner_mut().released = true;
 
 		Ok(Some(Copy {
 			slot: Some(slot),
@@ -493,6 +502,7 @@ impl Export {
 			raw: self.raw.clone(),
 			semaphore,
 			value: 0,
+			released: false,
 		};
 
 		let image = Image {
@@ -578,10 +588,10 @@ impl Copy {
 
 impl Drop for Copy {
 	fn drop(&mut self) {
-		// The copy released ownership. Without a consumer the slot cannot be
-		// acquired back. wgpu retains the image until the submission finishes.
-		if self.slot.is_some() {
-			self.pool.lock().unwrap().allocated -= 1;
+		// Never published, so no consumer can read it: the next copy into it
+		// queues behind this one and acquires it back from the release.
+		if let Some(slot) = self.slot.take() {
+			self.pool.lock().unwrap().free.push(slot);
 		}
 	}
 }
@@ -946,6 +956,8 @@ async fn radv_exporter_prefers_vulkan_to_vaapi() {
 	let mut timestamps = Vec::new();
 	for index in 0..8 {
 		let timestamp = Timestamp::from_micros(index * 16_667).unwrap();
+		// A copy dropped before it is handed over gives its slot straight back.
+		drop(exporter.copy(&red, timestamp).unwrap().unwrap());
 		let frame = exporter.copy(&red, timestamp).unwrap().unwrap().wait().unwrap();
 		assert!(matches!(frame.surface, Surface::Vulkan(_)));
 		encoder.encode(&frame).unwrap();
@@ -953,6 +965,8 @@ async fn radv_exporter_prefers_vulkan_to_vaapi() {
 		while let Some(packet) = encoder.receive().unwrap() {
 			timestamps.push(packet.timestamp);
 		}
+		// Each packet comes out with its own frame, as the preset claims.
+		assert_eq!(timestamps.len(), index as usize + 1);
 		let super::Slots::Vulkan(export) = &exporter.slots else {
 			unreachable!()
 		};

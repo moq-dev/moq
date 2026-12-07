@@ -525,7 +525,8 @@ impl<'a> Camera<'a> {
 impl Drop for Camera<'_> {
 	fn drop(&mut self) {
 		// The plugin's teardown order: close the source, which returns once the
-		// GPU is done with every slot, then free the images.
+		// encoders are done with every slot, wait for this producer's own
+		// copies, then free the images.
 		drop(self.source.take());
 		let device = &self.gpu.device;
 		unsafe {

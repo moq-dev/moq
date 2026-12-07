@@ -64,7 +64,7 @@ pub enum Backend {
 	/// Software only (OpenH264 for H.264 when its feature is enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
 	Named(String),
 }
 

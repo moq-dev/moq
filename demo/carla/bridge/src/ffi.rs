@@ -129,7 +129,8 @@ pub unsafe extern "C" fn carla_bridge_source_open(
 /// # Safety
 /// `source` is a live source; the descriptors are owned by the caller and
 /// consumed by this call whatever it returns. They export the image and
-/// timeline semaphore the header describes, kept alive until the source closes.
+/// timeline semaphore the header describes, kept alive until the source closes
+/// and the producer's own last copy into the slot has finished.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn carla_bridge_source_import(
 	source_: *mut CarlaBridgeSource,
