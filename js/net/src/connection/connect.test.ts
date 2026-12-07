@@ -1,4 +1,4 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, type Manual } from "@moq/clock/test";
 import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmux";
@@ -13,10 +13,9 @@ import { type ConnectProps, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
-// Everything but the URL, per branch: `Omit` over the union would merge them.
-type Options<T = ConnectProps> = T extends unknown ? Omit<T, "url"> : never;
+type Options = Omit<ConnectProps, "url">;
 // The options of a dial, which takes no supplied transport.
-type DialOptions = Extract<Options, { transport?: undefined }>;
+type DialOptions = Omit<Options, "transport">;
 
 function connect(url: URL, props: Options = {}) {
 	return connectSession({ url, ...props });
@@ -506,19 +505,23 @@ test("versions reject empty, duplicate, unsupported and ALPN spellings", async (
 	}
 });
 
-test("a supplied transport takes none of the dial's options", () => {
-	const transport = {} as WebTransport;
-	const props: ConnectProps[] = [
-		// @ts-expect-error The URL is never dialed, so it has nowhere to carry the credential.
-		{ url, transport, urlAuth: true },
-		// @ts-expect-error The transport already negotiated its version.
-		{ url, transport, versions: ["moq-lite-06"] },
-		// @ts-expect-error Nothing dials WebTransport.
-		{ url, transport, webtransport: { enabled: false } },
-		// @ts-expect-error Nothing dials the WebSocket fallback.
-		{ url, transport, websocket: { enabled: false } },
-	];
-	expect(props).toHaveLength(4);
+test("the removed per-transport protocols fail loudly", async () => {
+	for (const props of [{ webtransport: { protocols: [ALPN_06] } }, { websocket: { protocols: [ALPN_06] } }]) {
+		await expect(connect(url, props as Options)).rejects.toThrow("protocols was removed");
+	}
+});
+
+test("a supplied transport warns that it ignores the dial's transport options", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => warn.mockRestore());
+	const pair = createMockTransportPair(ALPN_06);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client, websocket: { enabled: false } }),
+	]);
+	expect(warn).toHaveBeenCalledWith("webtransport and websocket options are ignored with a supplied transport");
+	client.abort();
+	server.abort();
 });
 
 test("a supplied transport refuses a spread credential or version list at runtime", async () => {

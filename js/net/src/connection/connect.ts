@@ -14,7 +14,7 @@ import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
 import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
-import { forwardAnnounced } from "./forward.ts";
+import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps, VERSIONS } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
@@ -98,6 +98,8 @@ export interface WebSocketProps {
  * format moq servers report via their certificate fingerprints), decoded automatically.
  */
 export interface CertificateHash {
+	/** @deprecated SHA-256 is the only algorithm, so this is ignored; omit it. */
+	algorithm?: "sha-256";
 	/** The SHA-256 certificate hash: raw bytes or a hex string. */
 	value: BufferSource | string;
 }
@@ -190,6 +192,10 @@ export function normalizeVersions(props?: {
 	webtransport?: WebTransportProps;
 	websocket?: WebSocketProps;
 }): string[] | undefined {
+	if (props?.webtransport && "protocols" in props.webtransport)
+		throw new TypeError("webtransport.protocols was removed; set versions instead");
+	if (props?.websocket && "protocols" in props.websocket)
+		throw new TypeError("websocket.protocols was removed; set versions instead");
 	for (const key of ["maxStreams", "receiveWindow", "streamReceiveWindow"] as const) {
 		const value = props?.websocket?.[key];
 		if (value !== undefined && !(Number.isSafeInteger(value) && value > 0))
@@ -209,7 +215,7 @@ export function normalizeVersions(props?: {
  * Options for {@link Connection.connect}: dial `url`, or run the MoQ handshake over a supplied
  * `transport`, which takes none of the dial's options.
  */
-export type ConnectProps = {
+export interface ConnectProps {
 	/** The relay URL. */
 	url: URL;
 
@@ -293,57 +299,52 @@ export type ConnectProps = {
 	 * established has no effect. Set `timeout` for a deadline.
 	 */
 	signal?: AbortSignal;
-} & (
-	| {
-			/**
-			 * Protocol versions to offer on every transport, most preferred first, spelled like
-			 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
-			 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still
-			 * want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
-			 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
-			 */
-			versions?: readonly string[];
 
-			/** WebTransport options. */
-			webtransport?: WebTransportProps;
+	/**
+	 * Protocol versions to offer on every transport, most preferred first, spelled like
+	 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
+	 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still
+	 * want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
+	 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
+	 */
+	versions?: readonly string[];
 
-			/** WebSocket (fallback) options. */
-			websocket?: WebSocketProps;
+	/** WebTransport options. */
+	webtransport?: WebTransportProps;
 
-			/**
-			 * Carry the connection credential, the first of `tokens`, in the URL's
-			 * `auth` query parameter instead of SETUP and `jwt`. For a relay that reads a credential of
-			 * its own from the URL and takes a SETUP token or `jwt` to be its own kind. The peer's
-			 * verdict on it is judged like any connection credential, and a credential in a `Signal` of
-			 * tokens is replaced for each dial without changing the URL. Replacing it on a live session
-			 * takes a redial: the new credential rides no AUTH stream, so `answered()` waits for it.
-			 *
-			 * An `auth` parameter the URL already has is replaced. A URL's own `jwt` still wins: then
-			 * every token rides AUTH.
-			 */
-			urlAuth?: boolean;
+	/** WebSocket (fallback) options. */
+	websocket?: WebSocketProps;
 
-			transport?: never;
-	  }
-	| {
-			/**
-			 * Use a pre-existing WebTransport session instead of connecting; skips the
-			 * WebTransport/WebSocket race. The publisher acquires the session's datagram
-			 * writer lock (`datagrams.writable.getWriter()`) for the session's lifetime,
-			 * so the caller must not hold it. Aborting via `signal`, or
-			 * `timeout` passing, closes this session, so don't share one
-			 * you intend to reuse afterwards.
-			 */
-			transport: WebTransport;
-			versions?: never;
-			webtransport?: never;
-			websocket?: never;
-			urlAuth?: never;
-	  }
-);
+	/**
+	 * Carry the connection credential, the first of `tokens`, in the URL's
+	 * `auth` query parameter instead of SETUP and `jwt`. For a relay that reads a credential of
+	 * its own from the URL and takes a SETUP token or `jwt` to be its own kind. The peer's
+	 * verdict on it is judged like any connection credential, and a credential in a `Signal` of
+	 * tokens is replaced for each dial without changing the URL. Replacing it on a live session
+	 * takes a redial: the new credential rides no AUTH stream, so `answered()` waits for it.
+	 *
+	 * An `auth` parameter the URL already has is replaced. A URL's own `jwt` still wins: then
+	 * every token rides AUTH.
+	 */
+	urlAuth?: boolean;
+
+	/**
+	 * Use a pre-existing WebTransport session instead of connecting; skips the
+	 * WebTransport/WebSocket race. The publisher acquires the session's datagram
+	 * writer lock (`datagrams.writable.getWriter()`) for the session's lifetime,
+	 * so the caller must not hold it. Aborting via `signal`, or
+	 * `timeout` passing, closes this session, so don't share one
+	 * you intend to reuse afterwards.
+	 *
+	 * The dial's options don't apply to it: `versions` and `urlAuth` reject, and
+	 * `webtransport` and `websocket` are ignored with a warning (deprecated; a future
+	 * release rejects them too).
+	 */
+	transport?: WebTransport;
+}
 
 /** The options of a {@link connect} that dials. */
-type DialProps = Extract<ConnectProps, { transport?: undefined }>;
+type DialProps = Omit<ConnectProps, "transport">;
 
 /**
  * Servers (host and port) the WebSocket fallback dials where WebSocket won the last race, so the
@@ -380,12 +381,16 @@ export function connect(props: ConnectProps): Promise<Session> {
  * @internal
  */
 export async function establish({ url, ...props }: ConnectProps, reached?: Reached): Promise<Session> {
+	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	const offered = offer(normalizeVersions(props));
-	// The union forbids these beside a transport, but a spread of a wider options object still
-	// carries them at runtime: the URL is never dialed, so `urlAuth` would drop the credential,
-	// and the supplied session already negotiated past any `versions`.
+	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
+	// session already negotiated past any `versions`.
 	if (props.transport && props.versions) throw new TypeError("versions cannot reconfigure a supplied transport");
 	if (props.transport && props.urlAuth) throw new TypeError("urlAuth cannot reach a supplied transport");
+	// Deprecated: a supplied transport never dials, so these were always ignored. Reject them at
+	// the next breaking release, as `versions` and `urlAuth` already are.
+	if (props.transport && (props.webtransport || props.websocket))
+		console.warn("webtransport and websocket options are ignored with a supplied transport");
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
 	signal.throwIfAborted();

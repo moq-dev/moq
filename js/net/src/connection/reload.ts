@@ -13,6 +13,7 @@ import { webTransportDialed } from "./browser.ts";
 import { type ConnectProps, establish, normalizeVersions, Reached, reachable } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
+import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Session } from "./session.ts";
@@ -110,8 +111,8 @@ export type Backoff = {
  * @internal
  */
 export type ReloadProps = Omit<
-	Extract<ConnectProps, { transport?: undefined }>,
-	"url" | "signal" | "implementation" | "tokens" | "viewers"
+	ConnectProps,
+	"url" | "signal" | "implementation" | "tokens" | "viewers" | "transport"
 > & {
 	/**
 	 * See the connect `tokens` option; pass a `Signal` to replace them before they expire, or
@@ -388,6 +389,7 @@ export class Reload {
 	// equality, but replacing one with an equivalent instance should not reconnect.
 	#url: Getter<string | undefined>;
 	constructor(props?: ReloadProps) {
+		if (props && "discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 		this.url = Signal.from(props?.url);
 		this.enabled = Signal.from(props?.enabled ?? true);
 		const tokens = props?.tokens ?? [];

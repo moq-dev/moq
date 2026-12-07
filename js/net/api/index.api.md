@@ -159,9 +159,10 @@ export namespace Connection {
 		timeout?: Clock.Duration | null;
 	};
 	export interface CertificateHash {
+		algorithm?: "sha-256";
 		value: BufferSource | string;
 	}
-	export type ConnectProps = {
+	export interface ConnectProps {
 		auth?: Auth.Handle;
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
@@ -170,21 +171,14 @@ export namespace Connection {
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
 		tokens?: readonly string[];
+		transport?: WebTransport;
 		url: URL;
-		viewers?: Bandwidth.Viewers;
-	} & ({
-		transport?: never;
 		urlAuth?: boolean;
 		versions?: readonly string[];
+		viewers?: Bandwidth.Viewers;
 		websocket?: Connection.WebSocketProps;
 		webtransport?: Connection.WebTransportProps;
-	} | {
-		transport: WebTransport;
-		urlAuth?: never;
-		versions?: never;
-		websocket?: never;
-		webtransport?: never;
-	});
+	}
 	export class Dial {
 		fail(err: Error): void;
 		readonly failure?: Error;

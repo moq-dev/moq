@@ -2,33 +2,6 @@
 
 How to update your code for each breaking change, newest first.
 
-## 0.22 -> 0.23
-
-### A supplied `transport` takes none of the dial's options
-
-`ConnectProps` is now a union: pass either a dial's options (`versions`, `webtransport`, `websocket`, `urlAuth`) or a supplied `transport`, never both.
-All four are now type errors; `versions` and `urlAuth` also still reject at runtime, while `webtransport` and `websocket` were silently ignored before.
-Drop them when you hand over a session you opened yourself, which already negotiated its subprotocol.
-
-```ts
-// Before
-await Connection.connect({ url, transport, websocket: { enabled: false } });
-
-// After
-await Connection.connect({ url, transport });
-```
-
-A helper typed `Omit<ConnectProps, "url">` merges the two branches; omit per branch instead (`ConnectProps extends infer P ? (P extends unknown ? Omit<P, "url"> : never) : never`).
-An `interface ... extends Connection.ConnectProps` no longer compiles; write an intersection (`type MyProps = Connection.ConnectProps & { ... }`).
-
-### `CertificateHash.algorithm` is gone
-
-SHA-256 was its only value, so `serverCertificateHashes` entries are just `{ value }`. Delete `algorithm: "sha-256"`.
-
-### Options removed in 0.22 are no longer rejected
-
-`discovery`, `webtransport.protocols`, and `websocket.protocols` stopped throwing a `TypeError` and are now ignored like any other unknown key. TypeScript still rejects them; plain JavaScript callers should finish the 0.22 migration below first.
-
 ## 0.4 -> 0.22
 
 ### One `Origin.Route` handle owns what you publish ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292))

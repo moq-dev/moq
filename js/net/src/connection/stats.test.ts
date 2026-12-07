@@ -9,10 +9,7 @@ import { type AcceptProps, accept as acceptSession, type ConnectProps, connect a
 import { Reload } from "./reload.ts";
 import { canEstimate, estimates, type TransportStats, transportStats } from "./stats.ts";
 
-// Everything but the URL, per branch: `Omit` over the union would merge them.
-type Options<T = ConnectProps> = T extends unknown ? Omit<T, "url"> : never;
-
-function connect(url: URL, props: Options = {}) {
+function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
 	return connectSession({ url, ...props });
 }
 

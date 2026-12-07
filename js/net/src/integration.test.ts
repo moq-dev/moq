@@ -42,10 +42,7 @@ function publish(origin: OriginProducer, path: Path.Valid) {
 
 const url = new URL("https://localhost:4443/test");
 
-// Everything but the URL, per branch: `Omit` over the union would merge them.
-type Options<T = ConnectProps> = T extends unknown ? Omit<T, "url"> : never;
-
-function connect(url: URL, props: Options = {}): Promise<Session> {
+function connect(url: URL, props: Omit<ConnectProps, "url"> = {}): Promise<Session> {
 	return connectSession({ url, ...props });
 }
 
