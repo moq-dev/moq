@@ -1176,11 +1176,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// Whether a request `peer` sent may follow `origin`'s claim of `broadcast` from here:
-	/// never one that reached this node over a marked link when `peer`'s is marked too, as
-	/// `peer` is never told of it.
+	/// never one that reached this node over a marked link when `peer`'s is marked too, nor
+	/// one that entered elsewhere when `peer` reads the local view, as `peer` is never told
+	/// of either.
 	pub fn admits(&self, peer: N, origin: NodeName, broadcast: &Broadcast<I>) -> bool {
-		let marked = self.peers.get(&peer).is_some_and(|peer| peer.port.upstream);
-		!(marked && self.crossed_mark(origin, broadcast))
+		let Some(port) = self.peers.get(&peer).map(|peer| &peer.port) else {
+			return true;
+		};
+		let entered = self.is_self(origin) && self.sources.get(broadcast).is_some_and(|source| source.local);
+		!(port.upstream && self.crossed_mark(origin, broadcast)) && !(port.view_local && !entered)
 	}
 
 	/// How many routes and claims `peer` holds of what this node sent it: what a neighbour

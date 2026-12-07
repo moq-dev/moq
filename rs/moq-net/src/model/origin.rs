@@ -8364,6 +8364,9 @@ impl Consumer {
 	/// in-process producers, as opposed to what its cluster peers forward. An embedder
 	/// that records, republishes, or meters each broadcast once, on the node that
 	/// ingests it, reads this view.
+	///
+	/// A session answering its peer from this view shows it only part of the tree, so it
+	/// exchanges claims with the peer and never routes, even between cluster peers.
 	pub fn local(mut self) -> Self {
 		self.horizon.local = true;
 		self
