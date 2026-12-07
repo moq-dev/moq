@@ -4,7 +4,7 @@
 // The release build (`package.ts`) and the API report's baseline (`api.ts`) share it, so a
 // baseline renders the declarations a release ships.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { specifiers } from "./deps.ts";
@@ -24,8 +24,15 @@ function files(dir: string): string[] {
 /**
  * Emit the declarations of each private workspace package in `devDependencies` that the
  * declarations in `dist` import, for the package in `dir`, and point those imports at them.
+ * `strict` fails on a type error; a baseline renders an already-checked commit, whose type errors
+ * still emit, so it passes false.
  */
-export function bundleDeclarations(dir: string, dist: string, devDependencies: Record<string, string> = {}) {
+export function bundleDeclarations(
+	dir: string,
+	dist: string,
+	devDependencies: Record<string, string> = {},
+	strict = true,
+) {
 	for (const [name, version] of Object.entries(devDependencies)) {
 		if (!version.startsWith("workspace:")) continue;
 		const source = workspaceDir(dir, name);
@@ -40,7 +47,8 @@ export function bundleDeclarations(dir: string, dist: string, devDependencies: R
 		const out = join(dist, "bundled", relative(resolve(dir, ".."), source));
 		console.log(`📎 Bundling the declarations of ${name} into ${relative(dirname(dist), out)}...`);
 		const tsc = ["x", "--no-install", "tsc", "-p", join(source, "tsconfig.build.json"), "--outDir", out];
-		execFileSync(process.execPath, tsc, { cwd: dir, stdio: "inherit" });
+		if (strict) execFileSync(process.execPath, tsc, { cwd: dir, stdio: "inherit" });
+		else spawnSync(process.execPath, tsc, { cwd: dir, stdio: "inherit" });
 		const literal = new RegExp(`(["'])${name}(/[^"']*)?\\1`, "g");
 		for (const file of importers) {
 			const body = readFileSync(file, "utf8").replace(literal, (_, quote: string, subpath = "") => {
