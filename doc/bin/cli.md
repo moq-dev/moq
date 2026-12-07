@@ -336,9 +336,12 @@ a switch to another output and, unlike macOS and Windows, includes what `moq`
 itself plays. `--app-audio` takes the id `moq devices` lists for an application
 with a playback stream open: a Flatpak's app id, otherwise its executable's
 path. Every stream the application and the processes it started play is mixed
-in, including streams opened after capture starts, and capture ends when the
-application exits. Both need the `pipewire` feature and a session manager such
-as WirePlumber.
+in, including streams opened after capture starts. Unlike Windows, which
+refuses an application with a second copy running, Linux mixes every running
+copy (each sandbox of a Flatpak, or each process running the executable) and
+ends the capture when the last one exits. Wine and Proton run every Windows
+program through one preloader executable, so all of them share one id. Both
+need the `pipewire` feature and a session manager such as WirePlumber.
 
 Requires the `capture` feature, plus `openh264` on a host without a hardware
 encoder. On Linux the microphone needs the ALSA

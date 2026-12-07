@@ -67,11 +67,16 @@ pub enum Source {
 	System,
 
 	/// One application's audio, by the id [`apps`] reports, including the
-	/// processes it started. Opening fails with [`Error::Device`] unless exactly
-	/// one instance of the application is running, and capture ends when that
-	/// instance exits. Every stream the instance plays is mixed in, including
-	/// those it opens after capture starts. Windows, and Linux with the
-	/// `pipewire` feature, where a Flatpak instance counts as one application.
+	/// processes it started. Every stream it plays is mixed in, including those
+	/// it opens after capture starts. Windows, and Linux with the `pipewire`
+	/// feature.
+	///
+	/// On Windows, opening fails with [`Error::Device`] unless exactly one copy
+	/// of the application is running, and capture ends when that copy exits. On
+	/// Linux, every running copy (every sandbox of a Flatpak app, or every
+	/// process running the executable) is mixed into one capture, which ends when
+	/// the last of them exits. Wine and Proton run every Windows program through
+	/// one preloader executable, so all of them share one id.
 	App(String),
 }
 
@@ -663,11 +668,11 @@ impl App {
 	}
 }
 
-/// List the applications whose audio [`Source::App`] can capture: those with a
-/// running process that has opened an audio output, quiet or not, and exactly
-/// one running instance, so each opens. On Linux, an application is listed
-/// while it has a playback stream open. Windows, and Linux with the `pipewire`
-/// feature.
+/// List the applications whose audio [`Source::App`] can capture. On Windows,
+/// those with a running process that has opened an audio output, quiet or not,
+/// and exactly one running copy, so each opens. On Linux, with the `pipewire`
+/// feature, those with a playback stream open, each id once however many
+/// copies run.
 pub async fn apps() -> Result<Vec<App>, Error> {
 	#[cfg(target_os = "windows")]
 	{

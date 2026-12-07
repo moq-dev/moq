@@ -8,11 +8,13 @@
 //! An application has no node to target: each stream it opens is a playback
 //! node of its own, linked to whichever sink the session manager picked. So
 //! this links each of those nodes' output ports into the capture stream
-//! itself, and PipeWire mixes everything linked to one port. A registry
+//! itself, and PipeWire mixes everything linked to one port. Every running copy
+//! of the application counts, so several copies are mixed together. A registry
 //! listener links each stream the application opens later and forgets those it
-//! closes, and a pidfd ends the capture when the application exits. Our
-//! stream asks for a driver and to process while nothing is linked, so it
-//! delivers silence rather than stalling while the application plays nothing.
+//! closes. A pidfd on each of its processes wakes the loop when one exits, and
+//! the capture ends once none remain. Our stream asks for a driver and to
+//! process while nothing is linked, so it delivers silence rather than stalling
+//! while the application plays nothing.
 //!
 //! A dedicated thread runs the PipeWire main loop and forwards each buffer
 //! over the bounded channel the other loopback backends use. Dropping the
@@ -31,7 +33,7 @@ use pipewire as pw;
 use pw::spa;
 use tokio::sync::oneshot;
 
-use super::linux::{self, Instance, Owner, Side};
+use super::linux::{self, Application, Owner, Side};
 use super::{App, Layout, Samples, channel};
 use crate::Error;
 
@@ -93,11 +95,15 @@ impl Capture {
 		let source = match &target {
 			Target::System => Source::System,
 			Target::App(id) => {
-				let instance = linux::resolve(id)?;
+				let app = Application::new(id);
+				let exits = pidfds(&app)?;
+				if exits.is_empty() {
+					return Err(Error::Device(format!("application {id:?} is not running")));
+				}
 				Source::App {
 					id: id.clone(),
-					exit: pidfd(instance.pid())?,
-					instance,
+					app,
+					exits,
 				}
 			}
 		};
@@ -209,20 +215,38 @@ impl Drop for Worker {
 	}
 }
 
-/// A pidfd for `pid`, readable once the process exits.
-fn pidfd(pid: u32) -> Result<OwnedFd, Error> {
+/// A pidfd for each running process of `app`, each readable once its process
+/// exits. Empty when the application is not running.
+fn pidfds(app: &Application) -> Result<Vec<OwnedFd>, Error> {
+	let mut fds = Vec::new();
+	for pid in app.processes()? {
+		// A process that exited since the scan is skipped, as is one whose id
+		// went to another process before its pidfd opened.
+		if let Some(fd) = pidfd(pid)?
+			&& app.runs(pid)
+		{
+			fds.push(fd);
+		}
+	}
+	Ok(fds)
+}
+
+/// A pidfd for `pid`, readable once the process exits, or `None` when no such
+/// process runs.
+fn pidfd(pid: u32) -> Result<Option<OwnedFd>, Error> {
 	let pid = libc::pid_t::try_from(pid).map_err(|_| Error::Device(format!("process {pid} is not a Linux pid")))?;
 	// SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
 	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
 	if fd < 0 {
-		return Err(Error::Device(format!(
-			"process {pid} is not running: {}",
-			std::io::Error::last_os_error()
-		)));
+		let error = std::io::Error::last_os_error();
+		return match error.raw_os_error() {
+			Some(libc::ESRCH) => Ok(None),
+			_ => Err(Error::Capture(format!("pidfd_open for process {pid}: {error}"))),
+		};
 	}
 	let fd = i32::try_from(fd).map_err(|_| Error::Capture("pidfd_open returned an invalid descriptor".into()))?;
 	// SAFETY: the syscall just returned this descriptor, and nothing else owns it.
-	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+	Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 /// What the loop thread captures, resolved before it starts.
@@ -230,10 +254,29 @@ enum Source {
 	System,
 	App {
 		id: String,
-		instance: Instance,
-		/// Readable once the instance exits.
-		exit: OwnedFd,
+		app: Application,
+		/// One per running process, each readable once it exits.
+		exits: Vec<OwnedFd>,
 	},
+}
+
+/// Why the main loop stopped running.
+enum Stop {
+	/// The capture was dropped.
+	Quit,
+	/// One of the application's processes exited, so look for the rest.
+	Exited,
+	/// The stream failed or was disconnected.
+	Failed(Error),
+}
+
+/// Record why the loop stops. A quit or failure outranks an exit, which only
+/// asks for another look at the application's processes.
+fn halt(stop: &RefCell<Option<Stop>>, why: Stop) {
+	let mut stop = stop.borrow_mut();
+	if matches!(*stop, None | Some(Stop::Exited)) {
+		*stop = Some(why);
+	}
 }
 
 fn err(ctx: &str, e: impl std::fmt::Display) -> Error {
@@ -252,11 +295,13 @@ fn run(
 	let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| err("PipeWire main loop", e))?;
 	let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| err("PipeWire context", e))?;
 	let core = context.connect_rc(None).map_err(|e| err("connect to PipeWire", e))?;
-	let terminal: Rc<RefCell<Option<Error>>> = Rc::default();
+	let stop: Rc<RefCell<Option<Stop>>> = Rc::default();
 
 	let _quit = quit.attach(mainloop.loop_(), {
 		let mainloop = mainloop.downgrade();
+		let stop = stop.clone();
 		move |()| {
+			halt(&stop, Stop::Quit);
 			if let Some(mainloop) = mainloop.upgrade() {
 				mainloop.quit();
 			}
@@ -299,14 +344,14 @@ fn run(
 		.add_local_listener::<()>()
 		.state_changed({
 			let mainloop = mainloop.downgrade();
-			let terminal = terminal.clone();
+			let stop = stop.clone();
 			move |_, _, _, state| {
 				let ended = match state {
 					pw::stream::StreamState::Error(message) => err("PipeWire stream failed", message),
 					pw::stream::StreamState::Unconnected => Error::Capture("PipeWire disconnected the capture".into()),
 					_ => return,
 				};
-				terminal.borrow_mut().get_or_insert(ended);
+				halt(&stop, Stop::Failed(ended));
 				if let Some(mainloop) = mainloop.upgrade() {
 					mainloop.quit();
 				}
@@ -347,36 +392,54 @@ fn run(
 		.connect(spa::utils::Direction::Input, None, flags, &mut params)
 		.map_err(|e| err("connect PipeWire stream", e))?;
 
-	// An application's streams are followed through the registry, and its exit
-	// ends the capture.
+	// An application's streams are followed through the registry, and the exit
+	// of its last process ends the capture.
 	let registry = core.get_registry_rc().map_err(|e| err("PipeWire registry", e))?;
-	let (follow, exit) = match source {
+	let (follow, mut processes) = match source {
 		Source::System => (None, None),
-		Source::App { id, instance, exit } => {
-			let ended = {
-				let mainloop = mainloop.downgrade();
-				let terminal = terminal.clone();
-				let message = format!("application {id:?} exited");
-				move |_: &mut OwnedFd| {
-					terminal
-						.borrow_mut()
-						.get_or_insert_with(|| Error::Capture(message.clone()));
-					if let Some(mainloop) = mainloop.upgrade() {
-						mainloop.quit();
-					}
-				}
-			};
-			let follow = Follow::new(id, instance, core.clone(), registry.clone(), stream.clone());
-			(Some(follow), Some((exit, ended)))
+		Source::App { id, app, exits } => {
+			let follow = Follow::new(id.clone(), app.clone(), core.clone(), registry.clone(), stream.clone());
+			(Some(follow), Some((id, app, exits)))
 		}
 	};
 	let _registry = follow.as_ref().map(|follow| follow.listen(&registry));
-	let _exit = exit.map(|(fd, ended)| mainloop.loop_().add_io(fd, spa::support::system::IoFlags::IN, ended));
+	let exited = || {
+		let mainloop = mainloop.downgrade();
+		let stop = stop.clone();
+		move |_: &mut OwnedFd| {
+			halt(&stop, Stop::Exited);
+			if let Some(mainloop) = mainloop.upgrade() {
+				mainloop.quit();
+			}
+		}
+	};
 
-	mainloop.run();
-	// Read why the loop ended before tearing down, which reports our own
-	// disconnect as a state change.
-	let ended = terminal.borrow_mut().take();
+	let ended = loop {
+		// Watched only for this run: a source can't be dropped from its own
+		// callback, so the loop stops and the processes are looked up afresh.
+		let exits = processes.as_mut().map(|(_, _, exits)| std::mem::take(exits));
+		let _watch: Vec<_> = exits
+			.into_iter()
+			.flatten()
+			.map(|fd| mainloop.loop_().add_io(fd, spa::support::system::IoFlags::IN, exited()))
+			.collect();
+		mainloop.run();
+		// Read why the loop stopped before tearing down, which reports our own
+		// disconnect as a state change.
+		match stop.borrow_mut().take() {
+			Some(Stop::Exited) => {}
+			Some(Stop::Quit) | None => break None,
+			Some(Stop::Failed(err)) => break Some(err),
+		}
+		let Some((id, app, exits)) = processes.as_mut() else {
+			break None;
+		};
+		match pidfds(app) {
+			Ok(live) if live.is_empty() => break Some(Error::Capture(format!("application {id:?} exited"))),
+			Ok(live) => *exits = live,
+			Err(err) => break Some(err),
+		}
+	};
 	let _ = stream.disconnect();
 	drop(follow);
 	match ended {
@@ -429,8 +492,8 @@ struct Port {
 	channel: String,
 }
 
-/// Links every playback stream of one application instance into the capture
-/// stream, as those streams come and go. All on the loop thread.
+/// Links every playback stream of one application into the capture stream, as
+/// those streams come and go. All on the loop thread.
 struct Follow {
 	inner: Rc<RefCell<Graph>>,
 }
@@ -438,15 +501,15 @@ struct Follow {
 /// What the registry has said so far.
 struct Graph {
 	id: String,
-	instance: Instance,
+	app: Application,
 	core: pw::core::CoreRc,
 	registry: pw::registry::RegistryRc,
 	stream: pw::stream::StreamRc,
 	/// Playback stream nodes, by id, with the client that opened each.
 	nodes: HashMap<u32, u32>,
-	/// Clients bound to read their owner, by id. `None` until the info arrives,
-	/// and for a client with no owner the properties name.
-	clients: HashMap<u32, (Option<Owner>, pw::client::Client, pw::client::ClientListener)>,
+	/// Clients bound to read their owner, by id, and whether the application
+	/// owns each. `false` until the info arrives.
+	clients: HashMap<u32, (bool, pw::client::Client, pw::client::ClientListener)>,
 	ports: HashMap<u32, Port>,
 	/// The links we made, by output and input port.
 	links: HashMap<(u32, u32), pw::link::Link>,
@@ -457,7 +520,7 @@ struct Graph {
 impl Follow {
 	fn new(
 		id: String,
-		instance: Instance,
+		app: Application,
 		core: pw::core::CoreRc,
 		registry: pw::registry::RegistryRc,
 		stream: pw::stream::StreamRc,
@@ -465,7 +528,7 @@ impl Follow {
 		Self {
 			inner: Rc::new(RefCell::new(Graph {
 				id,
-				instance,
+				app,
 				core,
 				registry,
 				stream,
@@ -529,7 +592,7 @@ impl Graph {
 	}
 
 	/// Bind a client to read its full properties: only those name the process
-	/// or Flatpak instance behind it.
+	/// or Flatpak app behind it.
 	fn bind_client(this: &Rc<RefCell<Self>>, global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>) {
 		let client: pw::client::Client = match this.borrow().registry.bind(global) {
 			Ok(client) => client,
@@ -545,15 +608,17 @@ impl Graph {
 			.info(move |info| {
 				let Some(props) = info.props() else { return };
 				let Some(graph) = graph.upgrade() else { return };
+				// Read once: a process tree only changes by exits, which end its streams.
 				let owner = Owner::from_props(|key| props.get(key));
 				let mut graph = graph.borrow_mut();
+				let member = owner.is_some_and(|owner| graph.app.owns(&owner));
 				if let Some(entry) = graph.clients.get_mut(&id) {
-					entry.0 = owner;
+					entry.0 = member;
 				}
 				graph.relink();
 			})
 			.register();
-		this.borrow_mut().clients.insert(id, (None, client, listener));
+		this.borrow_mut().clients.insert(id, (false, client, listener));
 	}
 
 	fn removed(&mut self, id: u32) {
@@ -566,15 +631,12 @@ impl Graph {
 		}
 	}
 
-	/// Whether playback node `node` belongs to the instance we follow.
+	/// Whether playback node `node` belongs to the application we follow.
 	fn member(&self, node: u32) -> bool {
-		let Some(client) = self.nodes.get(&node) else {
-			return false;
-		};
-		match self.clients.get(client) {
-			Some((Some(owner), ..)) => self.instance.owns(owner),
-			_ => false,
-		}
+		self.nodes
+			.get(&node)
+			.and_then(|client| self.clients.get(client))
+			.is_some_and(|(member, ..)| *member)
 	}
 
 	/// Link every output port of a followed node to the matching inputs of ours.
@@ -631,8 +693,8 @@ impl Graph {
 	}
 }
 
-/// List the applications with a playback stream open and exactly one running
-/// instance, the ones [`Target::App`] can open.
+/// List the applications with a playback stream open, each once however many
+/// copies of it run.
 pub(super) async fn apps() -> Result<Vec<App>, Error> {
 	let (tx, rx) = oneshot::channel();
 	std::thread::Builder::new()
@@ -653,11 +715,6 @@ pub(super) async fn apps() -> Result<Vec<App>, Error> {
 		// A process that exited since its stream was listed is not capturable.
 		let Some(id) = owner.identity() else { continue };
 		if apps.iter().any(|app| app.id == id) {
-			continue;
-		}
-		// Listed only when opening the id finds exactly one instance.
-		if let Err(err) = linux::resolve(&id) {
-			tracing::debug!(error = %err, "skipping an application whose audio can't be opened");
 			continue;
 		}
 		apps.push(App {
@@ -844,16 +901,16 @@ mod tests {
 			copy.to_str().unwrap().to_string()
 		}
 
-		/// Write `seconds` of a full-scale-half 440 Hz stereo tone as raw `f32`.
-		fn tone(&self, seconds: f32) -> String {
+		/// Write `seconds` of a half-scale stereo tone at `hz` as raw `f32`.
+		fn tone(&self, seconds: f32, hz: f32) -> String {
 			let frames = (48_000.0 * seconds) as usize;
 			let mut bytes = Vec::with_capacity(frames * 8);
 			for frame in 0..frames {
-				let value = (std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0).sin() * 0.5;
+				let value = (std::f32::consts::TAU * hz * frame as f32 / 48_000.0).sin() * 0.5;
 				bytes.extend_from_slice(&value.to_le_bytes());
 				bytes.extend_from_slice(&value.to_le_bytes());
 			}
-			let path = self.0.join(format!("tone-{seconds}.raw"));
+			let path = self.0.join(format!("tone-{seconds}-{hz}.raw"));
 			std::fs::write(&path, bytes).unwrap();
 			path.to_str().unwrap().to_string()
 		}
@@ -935,6 +992,43 @@ mod tests {
 		listen(capture, duration).await.loud
 	}
 
+	/// The mean square of `duration` of capture.
+	async fn power(capture: &mut Capture, duration: Duration) -> f32 {
+		let layout = capture.layout();
+		let wanted = (duration.as_secs_f32() * layout.sample_rate as f32) as usize * layout.channels as usize;
+		let (mut sum, mut count) = (0.0, 0);
+		while count < wanted {
+			let samples = capture.read().await.unwrap().expect("capture stopped");
+			sum += samples.data.iter().map(|sample| sample * sample).sum::<f32>();
+			count += samples.data.len();
+		}
+		sum / count as f32
+	}
+
+	/// Read until the capture ends, returning why.
+	async fn ended(capture: &mut Capture) -> Error {
+		loop {
+			match capture.read().await {
+				Ok(Some(_)) => continue,
+				Ok(None) => panic!("capture ended without saying why"),
+				Err(err) => return err,
+			}
+		}
+	}
+
+	/// Wait until `apps` lists `id`, returning how many entries it has.
+	async fn listed(id: &str) -> Vec<App> {
+		let deadline = Instant::now().saturating_add(Duration::from_secs(10));
+		loop {
+			let listed: Vec<App> = apps().await.unwrap().into_iter().filter(|app| app.id == id).collect();
+			if !listed.is_empty() {
+				return listed;
+			}
+			assert!(Instant::now() < deadline, "{id} was never listed");
+			kio::clock::sleep(Duration::from_millis(100)).await;
+		}
+	}
+
 	/// An application playing is listed by its executable, captured from its
 	/// stream, and ends the capture when it exits.
 	#[tokio::test]
@@ -942,7 +1036,7 @@ mod tests {
 	async fn an_application_is_listed_captured_and_ends_with_it() {
 		let scratch = Scratch::new("listed");
 		let player = scratch.copy("pw-cat");
-		let tone = scratch.tone(30.0);
+		let tone = scratch.tone(30.0, 440.0);
 		let mut child = Child::spawn(
 			std::process::Command::new(&player)
 				.args(["--playback"])
@@ -951,15 +1045,7 @@ mod tests {
 		);
 
 		// The player's stream appears once it has connected.
-		let deadline = Instant::now().saturating_add(Duration::from_secs(10));
-		let app = loop {
-			let listed = apps().await.unwrap();
-			if let Some(app) = listed.into_iter().find(|app| app.id == player) {
-				break app;
-			}
-			assert!(Instant::now() < deadline, "{player} was never listed");
-			kio::clock::sleep(Duration::from_millis(100)).await;
-		};
+		let app = listed(&player).await.remove(0);
 		assert_eq!(app.name, "moq-test-pw-cat");
 
 		let mut capture = Capture::open(Target::App(app.id), None, None).await.unwrap();
@@ -967,14 +1053,56 @@ mod tests {
 		assert!(heard > Duration::from_millis(500), "heard only {heard:?} of the tone");
 
 		child.kill();
-		let ended = loop {
-			match capture.read().await {
-				Ok(Some(_)) => continue,
-				Ok(None) => panic!("capture ended without saying why"),
-				Err(err) => break err,
-			}
+		let why = ended(&mut capture).await;
+		assert!(why.to_string().contains("exited"), "{why}");
+	}
+
+	/// Two separate copies of one executable are one application: listed once,
+	/// mixed together, and captured until the last of them exits.
+	#[tokio::test]
+	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
+	async fn every_copy_of_an_application_is_mixed_until_the_last_exits() {
+		let scratch = Scratch::new("copies");
+		let player = scratch.copy("pw-cat");
+		let play = |tone: &str| {
+			Child::spawn(
+				std::process::Command::new(&player)
+					.args(["--playback"])
+					.args(PLAY.split(' '))
+					.arg(tone),
+			)
 		};
-		assert!(ended.to_string().contains("exited"), "{ended}");
+		// Separate process groups, so neither started the other. Tones at
+		// different pitches add their power when mixed.
+		let mut first = play(&scratch.tone(30.0, 440.0));
+		let mut second = play(&scratch.tone(30.0, 660.0));
+
+		assert_eq!(listed(&player).await.len(), 1, "one entry for every copy");
+		let mut capture = Capture::open(Target::App(player.clone()), None, None).await.unwrap();
+
+		// One half-scale tone has a mean square of 1/8, and both together 1/4.
+		let deadline = Instant::now().saturating_add(Duration::from_secs(10));
+		loop {
+			let power = power(&mut capture, Duration::from_millis(500)).await;
+			if power > 0.19 {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"never heard both copies (mean square {power})"
+			);
+		}
+
+		first.kill();
+		let heard = audible(&mut capture, Duration::from_secs(1)).await;
+		assert!(
+			heard > Duration::from_millis(500),
+			"the second copy went quiet: {heard:?}"
+		);
+
+		second.kill();
+		let why = ended(&mut capture).await;
+		assert!(why.to_string().contains("exited"), "{why}");
 	}
 
 	/// System audio is the default output's monitor: a player the session
@@ -983,7 +1111,7 @@ mod tests {
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn system_audio_hears_the_default_output() {
 		let scratch = Scratch::new("system");
-		let tone = scratch.tone(30.0);
+		let tone = scratch.tone(30.0, 440.0);
 		let _child = Child::spawn(
 			std::process::Command::new("pw-cat")
 				.args([
@@ -1028,7 +1156,7 @@ mod tests {
 	async fn a_capture_follows_streams_the_application_opens_later() {
 		let scratch = Scratch::new("follow");
 		let shell = scratch.copy("sh");
-		let tone = scratch.tone(0.4);
+		let tone = scratch.tone(0.4, 440.0);
 		// Quiet for the open, then a fresh player, and so a fresh stream, for each
 		// 0.4 s tone, with a pause between them.
 		let script = format!("sleep 1; while :; do pw-cat --playback {PLAY} {tone} || exit 1; sleep 0.2; done");
