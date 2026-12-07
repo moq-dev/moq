@@ -184,6 +184,25 @@ objc2-video-toolbox = "0.3.2"
 # hardware buffer behind a decoded frame.
 ndk = { version = "0.9", optional = true, default-features = false, features = ["media", "api-level-26"] }
 
+# AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
+[target.'cfg(target_os="ios")'.dependencies]
+block2 = { workspace = true, optional = true }
+dispatch2 = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+# RPScreenRecorder, capturing this app's own screen in process. Its capture
+# call and sample types sit in the `RPBroadcastExtension` feature.
+objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "RPBroadcastExtension",
+    "RPError",
+    "RPScreenRecorder",
+] }
+
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
 # xdg-desktop-portal ScreenCast and Camera negotiation for the `pipewire` feature
@@ -251,25 +270,6 @@ pipewire = { version = "0.10", optional = true }
 # portal and callers can select a stable monitor or window id.
 x11rb = { workspace = true, optional = true, features = ["shm"] }
 zune-jpeg = { version = "0.5", optional = true }
-
-# AVFoundation camera and ReplayKit screen capture on iOS, behind `capture`.
-[target.'cfg(target_os="ios")'.dependencies]
-block2 = { workspace = true, optional = true }
-dispatch2 = { workspace = true, optional = true }
-objc2 = { workspace = true, optional = true }
-objc2-av-foundation = { workspace = true, optional = true }
-objc2-foundation = { workspace = true, optional = true }
-# RPScreenRecorder, capturing this app's own screen in process. Its capture
-# call and sample types sit in the `RPBroadcastExtension` feature.
-objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "block2",
-    "objc2-core-foundation",
-    "objc2-core-media",
-    "RPBroadcastExtension",
-    "RPError",
-    "RPScreenRecorder",
-] }
 
 # AVFoundation and ScreenCaptureKit capture, macOS only.
 [target.'cfg(target_os="macos")'.dependencies]
