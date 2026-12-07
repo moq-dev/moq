@@ -20,5 +20,5 @@ This epic has no work of its own beyond its four child quests and completes when
 
 ## Related
 
-- [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - orthogonal compile-time split of `moq-net` tests
+- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - orthogonal compile-time split of `moq-net` tests
 - [Audit test coverage](/quest/m3/audit-tests.md) - tracks coverage baselines after pruning

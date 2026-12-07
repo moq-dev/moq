@@ -214,7 +214,8 @@ moq ... play --video off --metrics play.ndjson   # log what the speaker played
 ```
 
 Decodes H.264, H.265, and AV1 video with the platform hardware decoder where
-available, and Opus, PCM, and AAC-LC audio in software. The opt-in `openh264`
+available, and Opus, PCM, and AAC-LC audio in software. On macOS, AudioToolbox
+decodes AAC instead, HE-AAC and multichannel included, and adds AC-3, E-AC-3, MP3, and FLAC audio. The opt-in `openh264`
 feature adds software H.264, which a host without a hardware decoder needs, and
 the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
 libvpx. The log

@@ -219,6 +219,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }
@@ -248,6 +249,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }

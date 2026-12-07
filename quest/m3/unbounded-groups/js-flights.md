@@ -21,7 +21,7 @@ Guidance:
   - When a reader hits a shed or `Evicted` frame (or an evicted partial frame), try boarding an admitting copy (live copy or active flight further along, within dynamic `ADMIT`) before requesting a new flight from the track's fill handler.
   - On each frame boundary while aboard a flight, check handover to any copy further along that admits the reader, dropping the old flight once all riders leave.
   - Coalesce pending flight requests within a nearby frame window (consistent with [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md)), start compressed flights at frame 0 and skip ahead to the rider's frame, and map `Old` flight refusals to `StreamError::Old` while other refusals leave `Evicted` (triggering refresh where opted in).
-  - Over `moq-lite-07`, answer flight fills with one-shot bounded `SUBSCRIBE` starting at `Position { group, frame }` + immediate `FIN`, matching Rust's `SubFillRun` (`rs/moq-net/src/lite/subscriber.rs:17472`).
+  - Over `moq-lite-07`, answer flight fills with one-shot bounded `SUBSCRIBE` starting at `Position { group, frame }` + immediate `FIN`, matching Rust's `SubFillRun` (`rs/moq-net/src/lite/subscriber.rs:7823`).
 
 Public API: none. Wire: none.
 

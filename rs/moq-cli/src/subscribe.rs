@@ -520,7 +520,7 @@ impl Subscribe {
 		// length-prefixed ones are rewritten to Annex-B; AAC
 		// is re-framed as ADTS. `fragment_duration` does not apply to TS. The catalog stream
 		// selects the `mpegts` catalog extension so undecoded elementary streams
-		// (SCTE-35, teletext, DVB AC-3, ...) are re-emitted verbatim on their PIDs.
+		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
 		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay);
 		if let Some(mux_rate) = self.args.mux_rate {

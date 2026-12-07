@@ -260,6 +260,35 @@ class ReportTest(unittest.TestCase):
             ],
         )
 
+    def test_video_quality_records_each_rows_grade(self):
+        (self.root / "rows.json").write_text(
+            json.dumps(
+                {
+                    "rows": {
+                        "encode/openh264/zoom": {"vmaf_mean": 76.05, "vmaf_min": 68.64, "pop_ratio": 12.6},
+                        "transcode/openh264/zoom/240p": {"vmaf_mean": 39.7, "vmaf_min": 34.2, "pop_ratio": 1.28},
+                    }
+                }
+            )
+        )
+        entries = report.video_quality(self.root)
+        self.assertEqual(
+            entries[:3],
+            [
+                {"name": "video-quality/encode/openh264/zoom/pop_ratio", "unit": "x", "value": 12.6},
+                {"name": "video-quality/encode/openh264/zoom/vmaf_mean", "unit": "vmaf", "value": 76.05},
+                {"name": "video-quality/encode/openh264/zoom/vmaf_min", "unit": "vmaf", "value": 68.64},
+            ],
+        )
+        # A row's three columns are one Kixel Quest benchmark, VMAF bigger and pops smaller is better.
+        metrics = json.loads(report.kixel(entries, {}))
+        self.assertEqual(
+            metrics["samples"][0]["metrics"]["video-quality/encode/openh264/zoom"],
+            {"pop_ratio": {"value": 12.6}, "vmaf_mean": {"value": 76.05}, "vmaf_min": {"value": 68.64}},
+        )
+        self.assertIn("vmaf", report.BIGGER)
+        self.assertIn("x", report.SMALLER)
+
     def swole(self, label, benchmarks, base=None):
         """Write a label's swole `--report` with {name: (base_ns, head_ns, (value, lower, upper))}."""
         report = {"schema_version": 1, "mode": "bench", "fingerprint": "x86_64-1a2b3c4d5e6f", "host": []}

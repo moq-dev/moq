@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-BIGGER = {"MB/s", "MiB/s", "B/s", "ops/s", "frames/s", "frames"}
+BIGGER = {"MB/s", "MiB/s", "B/s", "ops/s", "frames/s", "frames", "vmaf"}
 SMALLER = {
     "ns",
     "us",
@@ -224,6 +224,11 @@ def measurement_unit(column):
         return "frames"
     if column == "evicted_streams":
         return "streams"
+    # The video-quality rows' grade: a VMAF score, and the worst GoP boundary's pop ratio.
+    if column in ("vmaf_mean", "vmaf_min"):
+        return "vmaf"
+    if column == "pop_ratio":
+        return "x"
     if column == "mib_per_s" or column.endswith("_mib_per_s"):
         return "MiB/s"
     if column.endswith("_packets"):
@@ -308,6 +313,18 @@ def sizes(directory):
         [
             {"name": f"size/{key}", "unit": "bytes", "value": value(size)}
             for key, size in sorted(report["bytes"].items())
+        ]
+    )
+
+
+def video_quality(directory):
+    """Each video-quality row's mean and minimum VMAF and worst pop ratio, from run.py's rows.json."""
+    rows = json.loads((directory / "rows.json").read_text())["rows"]
+    return checked(
+        [
+            {"name": f"video-quality/{row}/{column}", "unit": measurement_unit(column), "value": value(number)}
+            for row, numbers in sorted(rows.items())
+            for column, number in sorted(numbers.items())
         ]
     )
 
@@ -700,7 +717,7 @@ def index(directory, commit=None, paired_path=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("rust", "rust-test", "js", "size", "prepare", "nightly-metrics"):
+    for command in ("rust", "rust-test", "js", "size", "video-quality", "prepare", "nightly-metrics"):
         sub = commands.add_parser(command)
         sub.add_argument("directory", type=Path)
         sub.add_argument("output", type=Path)
@@ -730,6 +747,8 @@ def main():
         write(args.output, javascript(args.directory))
     elif args.command == "size":
         write(args.output, sizes(args.directory))
+    elif args.command == "video-quality":
+        write(args.output, video_quality(args.directory))
     elif args.command == "prepare":
         prepare(args.directory, args.output)
     elif args.command == "nightly-metrics":
