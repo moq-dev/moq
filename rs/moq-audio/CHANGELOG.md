@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
