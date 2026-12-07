@@ -20,8 +20,10 @@ phase: `just api-diff --deny` reads two `moq-hls` changes as breaks against
 third `subtitles` argument. Its `moq-mux` and CLI additions went with it,
 since they only feed those exporters.
 
-Re-land by reverting the revert once the API phase opens, then merging
-`main`. That PR's body holds the design and every decision it settled (cue
+Re-land once the API phase opens by reverting the revert's `rs/` and `doc/`
+changes only, then merging `main`. Its quest edits stay: the follow-ups that
+now require this quest drop that link instead of returning to
+[stpp](/quest/m3/transcribe/export.md), which waits on mp4-atom. That PR's body holds the design and every decision it settled (cue
 conversion in `moq_mux::container::text::Decoder`, the `wvtt` and `S_TEXT`
 writers, HLS `GROUP-ID="subs"` renditions and DASH `text/vtt` segments, and
 which edge cases were deferred). It is breaking, so the PR title takes `!`
