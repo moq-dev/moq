@@ -1132,11 +1132,15 @@ const PROBE_IMPULSE = 1_500;
 const PROBE_TAIL = 8_192;
 // The least a decoded impulse peaks at to be told apart from codec noise.
 const PROBE_PEAK = 0.1;
+// The least bitrate per channel the probe encodes at. Priming depends on the encoder and its
+// application, never its bitrate, but a low bitrate smears the impulse: Opus at 8 kbps puts the
+// peak 3-5 samples late and near PROBE_PEAK, and Chrome's voice mode at 6 kbps 567 samples late.
+const PROBE_BITRATE = 64_000;
 
 /**
  * Measure the codec delay `config` adds by encoding an impulse and finding it in the decoded output,
- * since it differs by browser, OS, and version. The decoder trims nothing: Opus gets no description,
- * so no pre-skip, and an AudioSpecificConfig has no field for priming. Undefined once superseded.
+ * since it differs by browser, OS, and version. The decoder trims nothing: an Opus description has
+ * its pre-skip zeroed, and an AudioSpecificConfig has no field for priming. Undefined once superseded.
  */
 async function probe(effect: Effect, config: AudioEncoderConfig, resolved: Resolved): Promise<Probed | undefined> {
 	const aborted = effect.abort;
@@ -1184,7 +1188,7 @@ async function probe(effect: Effect, config: AudioEncoderConfig, resolved: Resol
 		if (decoder.state !== "closed") decoder.close();
 	});
 
-	encoder.configure(config);
+	encoder.configure({ ...config, bitrate: Math.max(config.bitrate ?? 0, PROBE_BITRATE * channels) });
 	const frame = Math.round(rate * frameDuration(resolved).asSecs());
 	const total = Math.ceil((PROBE_IMPULSE + PROBE_TAIL) / frame) * frame;
 	for (let start = 0; start < total; start += frame) {
@@ -1213,12 +1217,20 @@ async function probe(effect: Effect, config: AudioEncoderConfig, resolved: Resol
 	encoder.close();
 
 	const opus = config.codec === "opus";
-	const description = resolved.catalog.description;
+	// Opus gets the emitted OpusHead, whose channel mapping a multichannel decoder needs, with its
+	// pre-skip zeroed so nothing trims the priming being measured.
+	const head = opus ? emitted?.slice() : undefined;
+	head?.fill(0, 10, 12);
+	const description = opus
+		? head
+		: resolved.catalog.description !== undefined
+			? Catalog.Hex.toBytes(resolved.catalog.description)
+			: undefined;
 	decoder.configure({
 		codec: config.codec,
 		sampleRate: rate,
 		numberOfChannels: channels,
-		...(!opus && description !== undefined ? { description: Catalog.Hex.toBytes(description) } : {}),
+		...(description !== undefined ? { description } : {}),
 	});
 	for (const chunk of chunks) decoder.decode(chunk);
 	await effect.race([decoder.flush()]);

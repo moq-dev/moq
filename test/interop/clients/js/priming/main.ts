@@ -42,12 +42,14 @@ const GAP = 48_000;
  * Encode an impulse with `codec`, decode it as a viewer does, and report where its peak lands. With
  * `gap`, the impulse follows a jump in the capture clock, which the encoder carries across without
  * restarting, and the viewer decodes from the jump with a fresh decoder, as it restarts on a gap.
+ * `bitrate` overrides the codec's default.
  */
 export async function run(
 	mime: "opus" | "aac",
 	sampleRate: number,
 	channelCount: number,
 	gap = false,
+	bitrate?: number,
 ): Promise<Result> {
 	const codecString = mime === "opus" ? "opus" : "mp4a.40.2";
 	const support = await AudioEncoder.isConfigSupported({
@@ -113,7 +115,7 @@ export async function run(
 		} as never,
 		capture: capture as never,
 		enabled: true,
-		config: { codec: mime satisfies Codec },
+		config: { codec: (bitrate === undefined ? mime : { mime, bitrate }) satisfies Codec },
 	});
 	try {
 		const catalog = await new Promise<Catalog.AudioConfig>((resolve, reject) => {
