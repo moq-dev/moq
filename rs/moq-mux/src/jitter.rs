@@ -403,11 +403,12 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 	}
 
 	/// Project a section's position on the current clock, including the first section of
-	/// a sparse track. No projection is available while changing clocks.
+	/// a sparse track. None while a clock is chosen; a hold a late frame opened keeps the clock
+	/// it holds.
 	pub(crate) fn placement(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
 		let engine = self.reading(key);
 		let clock = engine.clock?;
-		if engine.acquire.is_some()
+		if engine.choosing()
 			|| engine
 				.tracks
 				.get(key)
@@ -1245,6 +1246,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		(self.acquire.as_ref()).is_some_and(|acquire| matches!(acquire.opened, Opened::Lag(_)))
 	}
 
+	/// Whether a clock is being chosen: an acquisition is under way that a late frame did not
+	/// open, so which clock its frames land on is not known yet.
+	fn choosing(&self) -> bool {
+		self.acquire.is_some() && !self.provisional()
+	}
+
 	/// The frame a frame of `key` is judged lagging from: its track's last before the step
 	/// suspected on it, or its last.
 	fn before(&self, key: &K) -> Option<Before> {
@@ -1607,15 +1614,22 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		if !due {
 			return Ok(());
 		}
-		// A floor falling due while a step is still suspected would span it, with the phase
-		// extrapolated past the floors seen; a spike in arrival cleared by then does not.
+		// A floor falling due while a step is suspected would span it, with the phase
+		// extrapolated past the floors seen, so it is discarded; a spike in arrival cleared by
+		// then does not. One suspected for less than a delay of its track's media may be such a
+		// spike still clearing, as the head of a burst a source sends each group in (fMP4 with a
+		// fragment per group) lags the burst before it until the rest of the burst catches up, so
+		// the floor waits for it: a floor always due on a burst's head would never be fitted.
 		if suspected {
-			self.steer.floor = None;
 			// The resync is behind once a floor falls due on its clock, whether or not it is fitted.
 			self.clock = Some(Clock {
 				resynced: false,
 				..clock
 			});
+			let young = (self.steer.suspect.values()).all(|suspect| suspect.latest - suspect.since <= delay);
+			if !young {
+				self.steer.floor = None;
+			}
 			return Ok(());
 		}
 		// Re-anchor where this frame decodes, so the new drift starts from there.
@@ -1800,8 +1814,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// clock is chosen; a hold a late frame opened keeps the clock it holds.
 	pub(crate) fn projected(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
 		let track = self.tracks.get(key)?;
-		let choosing = (self.acquire.as_ref()).is_some_and(|acquire| !matches!(acquire.opened, Opened::Lag(_)));
-		if choosing || track.restart != restart {
+		if self.choosing() || track.restart != restart {
 			return None;
 		}
 		self.at(track.generation, decode)
@@ -2686,11 +2699,12 @@ mod tests {
 		Arrival { restart, ..arrival }
 	}
 
-	/// Every frame due by now, in order, with its generation.
+	/// Every frame due by now, in order, with its generation. Panics on a poll error.
 	fn released(buffer: &mut Buffer<u16, &'static str>) -> Vec<(&'static str, u64)> {
 		let waiter = kio::Waiter::noop();
 		let mut out = Vec::new();
-		while let Poll::Ready(Ok(ready)) = buffer.poll_next(&waiter) {
+		while let Poll::Ready(next) = buffer.poll_next(&waiter) {
+			let ready = next.expect("no poll error");
 			out.push((ready.item, ready.generation));
 		}
 		out
@@ -2701,9 +2715,11 @@ mod tests {
 		released(buffer).into_iter().map(|(item, _)| item).collect()
 	}
 
-	/// Let go of every frame due by now.
+	/// Let go of every frame due by now. Panics on a poll error.
 	fn drain(buffer: &mut Buffer<u16, &'static str>, waiter: &kio::Waiter) {
-		while buffer.poll_next(waiter).is_ready() {}
+		while let Poll::Ready(next) = buffer.poll_next(waiter) {
+			next.expect("no poll error");
+		}
 	}
 
 	/// A fill reads each track's available backlog before acquisition selects a clock.
@@ -4072,6 +4088,26 @@ mod tests {
 		}
 	}
 
+	/// A source that sends each group whole once it is encoded, as fMP4 with one fragment per
+	/// GOP, has each group's first frame reach us a group behind the last one before it. That is
+	/// its steady arrival, not a step: the clock still follows the source's rate, and nothing drops.
+	#[tokio::test(start_paused = true)]
+	async fn a_bursty_source_is_steered() {
+		for gop in [1.0, 1.5] {
+			for ppm in [25.0, -25.0] {
+				// Each group goes out on the source's clock as the next one starts.
+				let rate = 1.0 + ppm * 1e-6;
+				let burst = |_, sent: f64| ((sent / rate / gop).floor() + 1.0) * gop * rate - sent;
+				let run = stepped(ppm, RATE_WINDOW * 1.5, burst, |_, _| 0.0).await;
+				let case = format!("a {gop} s group per burst, {ppm} ppm");
+				let held = LAGGED + Duration::from_secs_f64(gop);
+				assert_recovered(&run, held, 10.0, 0, 0, &case);
+				let drift = run.drift.expect("a measurement") * 1e6;
+				assert!((drift + ppm).abs() < 1.0, "{case}: measured {drift} ppm");
+			}
+		}
+	}
+
 	/// A 1.1 s stall that then drains 10 % faster than the media lags no frame past its
 	/// deadline: the output goes out unbroken on the clock it had.
 	#[tokio::test(start_paused = true)]
@@ -4920,8 +4956,8 @@ mod tests {
 			"a 500 ms window at 20 ms/frame plus one lookahead per track: {peak}"
 		);
 	}
-	/// A hold a late frame opens keeps projecting on the clock it holds, which still releases
-	/// what made its deadline.
+	/// A hold a late frame opens keeps projecting and placing on the clock it holds, which still
+	/// releases what made its deadline.
 	#[kio::test]
 	async fn a_lag_hold_projects_on_the_clock_it_holds() {
 		let start = kio::clock::now();
@@ -4941,6 +4977,8 @@ mod tests {
 		let decode = Decode::from_nanos(10_100_000_000);
 		assert!(buffer.projected(&1, 0, decode).is_some());
 		assert_eq!(buffer.projected(&1, 0, decode), buffer.at(0, decode));
+		// A late section, as a SCTE-35 splice, is still placed on that clock for its floor.
+		assert_eq!(buffer.placement(&1, 0, decode), buffer.at(0, decode));
 	}
 
 	/// A track that crosses a restart after another track opened a generation on it compares
