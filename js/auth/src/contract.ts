@@ -9,7 +9,15 @@
 
 import { Prefix } from "@moq/net/prefix";
 import * as z from "zod/mini";
-import { paths, UnixSecondsSchema, WireAccessSchema, writtenAccess } from "./wire.ts";
+import * as Path from "./path.ts";
+import {
+	paths,
+	UnixSecondsSchema,
+	WireAccessSchema,
+	WirePublishSchema,
+	writtenAccess,
+	writtenPublish,
+} from "./wire.ts";
 
 // A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
 const PathSchema = z.string().check(
@@ -24,6 +32,21 @@ const PathSchema = z.string().check(
 		},
 		{ message: "invalid path" },
 	),
+);
+
+// A refusal's root, attribution only: read normalized, and as absent when no path can spell it, so
+// a server copying a legacy token's root never costs the reason, as `moq_auth::Refusal` reads it.
+const RefusalRootSchema = z.pipe(
+	z.string(),
+	z.transform((root): string | undefined => {
+		const normalized = Path.normalize(root);
+		try {
+			Path.validate(normalized);
+			return normalized;
+		} catch {
+			return undefined;
+		}
+	}),
 );
 
 // A relay renders the tier as a metrics label; empty is the default tier.
@@ -42,6 +65,23 @@ export type Transport = z.infer<typeof TransportSchema>;
 
 // TEMPORARY MIGRATION: a grant's role, read through the alias and spelled as a release before 0.22 reads it.
 const WrittenAccessSchema = z.pipe(WireAccessSchema, z.transform(writtenAccess));
+
+/**
+ * What an auth server's grant lets a session publish: prefixes, or an object of a `path` list
+ * and, each optional, a bitrate cap `rate` and `exclude_hidden`, prefixes beneath which the
+ * session publishes no hidden (`.`-led) path even through a covering `path`. Grant-only: a
+ * token's claims stay a plain role, since a relay applies no hidden exclusion there.
+ *
+ * A relay before 0.22 reads only the list and refuses the object, so send a cap or
+ * `exclude_hidden` only to a relay whose request names a `relay` that reads it. Parsing writes
+ * the list form unless capped or excluding, as the Rust crate does, though it keeps each list's
+ * members as given where Rust reduces them to a sorted set.
+ *
+ * Mirrors `moq_auth::Publish` in the Rust crate.
+ */
+export const PublishSchema = z.pipe(WirePublishSchema, z.transform(writtenPublish));
+/** A value parsed by {@link PublishSchema}. */
+export type Publish = z.infer<typeof PublishSchema>;
 
 /** How a cluster peer (another relay) links to this one. */
 export const LinkSchema = z.enum(["peer", "upstream"]);
@@ -69,7 +109,7 @@ export const PeerSchema = z.object({
 	 * Absent from a relay that predates it: read that as the leaf alone. */
 	chain: z.optional(z.array(z.string())),
 	/** The certificate's notAfter, as unix seconds. */
-	expires: z.optional(z.int()),
+	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
 });
@@ -185,7 +225,7 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
-		duration: z.number(),
+		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
 	}),
@@ -216,8 +256,8 @@ export type Request = z.infer<typeof RequestSchema>;
 export const GrantSchema = z.pipe(
 	z
 		.strictObject({
-			/** What the session may publish, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
-			publish: z.optional(WrittenAccessSchema),
+			/** What the session may publish, relative to the root; see {@link PublishSchema}. */
+			publish: z.optional(PublishSchema),
 			/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
 			subscribe: z.optional(WrittenAccessSchema),
 			/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
@@ -273,8 +313,8 @@ function linked<T extends { link?: Link; peer?: boolean }>({ link, peer, ...rest
 export const RefusalSchema = z.object({
 	/** Unknown reason strings read as `refused`. */
 	reason: z.pipe(z.string(), z.catch(z.enum(["refused", "forbidden", "expired", "malformed"]), "refused")),
-	/** A root named by a verified credential, never an unverified request path. */
-	root: z.optional(PathSchema),
+	/** A root named by a verified credential, never an unverified request path; read normalized, absent when no path can spell it. */
+	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
 });

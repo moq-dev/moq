@@ -1,7 +1,8 @@
 /**
- * The `<moq-watch>` custom element: a broadcast player driven by HTML attributes.
+ * The `<moq-watch>` custom element: a broadcast player driven by HTML attributes, and
+ * `<moq-sync>`, which plays every `<moq-watch>` inside it in step.
  *
- * Side-effectful: importing this registers the element.
+ * Side-effectful: importing this registers both elements.
  *
  * @module
  */
@@ -9,18 +10,19 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
-import { Derived, Effect, Signal } from "@moq/signals";
-import type * as Audio from "./audio";
-import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast";
-import { formatDuration, parseDuration } from "./duration";
-import { checkName, Echo } from "./echo";
-import { Player } from "./player";
-import { type Delay, STRETCH, type Sync } from "./sync";
-import type * as Text from "./text";
-import type * as Video from "./video";
+import { Derived, Effect, type Getter, Signal } from "@moq/signals";
+import type * as Audio from "./audio/index.ts";
+import { type Broadcast, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
+import { formatDuration, parseDuration } from "./duration.ts";
+import { checkName, Echo } from "./echo.ts";
+import { Player } from "./player.ts";
+import { DELAY_MAX, type Delay, STRETCH, type Sync } from "./sync.ts";
+import type * as Text from "./text/index.ts";
+import { Timeline, type TimelineDelay } from "./timeline.ts";
+import type * as Video from "./video/index.ts";
 
-function invalidAttribute(name: string, value: unknown, expected: string): Error {
-	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
+function invalidAttribute(name: string, value: unknown, expected: string, element = "moq-watch"): Error {
+	return new Error(`${element}: invalid ${name}="${value}", expected ${expected}`);
 }
 
 function parseUrl(value: string | null): URL | undefined {
@@ -62,10 +64,6 @@ const OBSERVED = [
 	"video-priority",
 	"audio-priority",
 	"follow",
-	// Renamed to `follow`, observed only to refuse it.
-	"announced",
-	// Renamed to `lookahead`, observed only to refuse it.
-	"buffer",
 	"delay",
 	"lookahead",
 	"stretch",
@@ -275,21 +273,26 @@ export default class MoqWatch extends HTMLElement {
 	#captionsOverlay = new Signal<HTMLElement | undefined>(undefined);
 	#captionsOverlayEl?: HTMLDivElement;
 
+	// The enclosing `<moq-sync>`'s timeline, while connected inside one.
+	#timeline = new Signal<Timeline | undefined>(undefined);
+
 	// Whether the element is connected to a document.
 	#connected = false;
 	// The attributes holding a refused value, which suspend the element until corrected.
 	#invalid = new Signal<ReadonlySet<string>>(new Set());
 	// Whether to connect and play: `#update` gates it on the element's state, and the page may turn it off.
 	#enabled = new Enabled();
-	#reflecting = false;
 
 	/**
-	 * Effects owned by this element; media resources are suspended while disconnected.
-	 *
-	 * Public because the element is the top of the tree: it's where an application hangs its own
-	 * reactivity. The components underneath keep theirs private, so `close()` is the only handle.
+	 * Use this effect for subscriptions that should survive removing and reattaching the element.
+	 * The connection and media handles keep their identity across mounts. When discarding the
+	 * element permanently, call {@link close} to release its resources.
 	 */
 	readonly signals = new Effect();
+	#unmount?: () => void;
+	#closed = false;
+	// Each mirrored attribute's value as the property currently formats it.
+	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
 	constructor() {
 		super();
@@ -306,6 +309,7 @@ export default class MoqWatch extends HTMLElement {
 			follow: this.#follow,
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
+			timeline: this.#timeline,
 			...this.controls,
 			video: {
 				...this.controls.video,
@@ -333,6 +337,7 @@ export default class MoqWatch extends HTMLElement {
 			enabled: this.#enabled,
 			name: this.#echo,
 			probe: this.connection.probe,
+			sample: this.connection.sample,
 			sources: [this.#player.video, this.#player.audio],
 		});
 		this.signals.cleanup(() => echo.close());
@@ -344,6 +349,37 @@ export default class MoqWatch extends HTMLElement {
 		this.text = this.#player.text;
 		this.textRenderer = this.#player.textRenderer;
 		this.sync = this.#player.sync;
+
+		this.signals.cleanup(() => this.#mirrors.clear());
+		this.#mirror("url", this.connection.url, (value) => value?.toString());
+		this.#mirror("versions", this.connection.versions, (value) => value?.join(","));
+		this.#mirror("name", this.#name, (value) => value.toString());
+		this.#mirror("muted", this.controls.audio.muted, (value) => (value ? "" : undefined));
+		this.#mirror("paused", this.controls.paused, (value) => (value ? "" : undefined));
+		this.#mirror("volume", this.controls.audio.volume, (value) => value.toString());
+		this.#mirror("visible", this.controls.video.visible, (value) => value);
+		this.#mirror("backend", this.controls.video.backend, (value) => value);
+		this.#mirror("video-priority", this.controls.video.priority, (value) => value.toString());
+		this.#mirror("audio-priority", this.controls.audio.priority, (value) => value.toString());
+		this.#mirror("follow", this.#follow, (value) => (value ? "" : "false"));
+		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
+		this.#mirror("captions", this.controls.text.target, (value) => value);
+		this.#mirror("echo", this.#echo, (value) => value);
+		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
+		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
+		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
+
+		// Styleable state, not a setting: never observed, so it needs no reflection guard. A `<moq-sync>`
+		// that refused this element's own delay or lookahead says why.
+		this.signals.run((effect) => {
+			const timeline = effect.get(this.sync.out.timeline);
+			this.toggleAttribute("out-of-sync", timeline.kind === "apart");
+			if (timeline.kind === "apart" && timeline.error) reportError(timeline.error);
+		});
+	}
+
+	#mount(scope: Effect) {
+		for (const name of this.#mirrors.keys()) this.#reconcile(name);
 
 		// Watch to see if the canvas element is added or removed.
 		const setCanvas = () => {
@@ -360,55 +396,18 @@ export default class MoqWatch extends HTMLElement {
 
 		const observer = new MutationObserver(setCanvas);
 		observer.observe(this, { childList: true, subtree: true });
-		this.signals.cleanup(() => observer.disconnect());
+		scope.cleanup(() => observer.disconnect());
 		setCanvas();
+		scope.cleanup(() => this.#canvas.set(undefined));
 
 		// A canvas that lost its GPU never hands out another context, so swap in a fresh copy. The
 		// observer above picks it up, which clears the error and selects a renderer again.
-		this.signals.run((effect) => {
+		scope.run((effect) => {
 			if (effect.get(this.renderer.out.error)?.name !== "InvalidStateError") return;
 			// Peek: rerunning on the swap itself would replace the fresh canvas before the error clears.
 			const canvas = this.#canvas.peek();
 			canvas?.replaceWith(canvas.cloneNode());
 		});
-
-		// Reflect state without replaying its setters through attributeChangedCallback.
-		this.signals.run((effect) => this.#reflect(effect, "url", effect.get(this.connection.url)?.toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "versions", effect.get(this.connection.versions)?.join(",")),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "name", effect.get(this.#name).toString()));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "muted", effect.get(this.controls.audio.muted) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "paused", effect.get(this.controls.paused) ? "" : undefined),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "volume", effect.get(this.controls.audio.volume).toString()),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "visible", effect.get(this.controls.video.visible)));
-		this.signals.run((effect) => this.#reflect(effect, "backend", effect.get(this.controls.video.backend)));
-		this.signals.run((effect) =>
-			this.#reflect(effect, "video-priority", effect.get(this.controls.video.priority).toString()),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "audio-priority", effect.get(this.controls.audio.priority).toString()),
-		);
-		this.signals.run((effect) => this.#reflect(effect, "follow", effect.get(this.#follow) ? "" : "false"));
-		this.signals.run((effect) => this.#reflect(effect, "catalog-format", effect.get(this.#catalogFormat)));
-		this.signals.run((effect) => this.#reflect(effect, "captions", effect.get(this.controls.text.target)));
-		this.signals.run((effect) => this.#reflect(effect, "echo", effect.get(this.#echo)));
-		this.signals.run((effect) => {
-			const delay = effect.get(this.controls.delay);
-			this.#reflect(effect, "delay", delay instanceof Duration ? formatDuration(delay) : delay);
-		});
-		this.signals.run((effect) =>
-			this.#reflect(effect, "lookahead", formatDuration(effect.get(this.controls.lookahead))),
-		);
-		this.signals.run((effect) =>
-			this.#reflect(effect, "stretch", formatDuration(effect.get(this.controls.stretch))),
-		);
 
 		// Track the element's rendered size and feed it into the rendition picker,
 		// scaled by devicePixelRatio so high-DPI screens still get sharp renditions.
@@ -428,7 +427,7 @@ export default class MoqWatch extends HTMLElement {
 			updateDimensions(entry.contentRect.width, entry.contentRect.height);
 		});
 		resizeObserver.observe(this);
-		this.signals.cleanup(() => resizeObserver.disconnect());
+		scope.cleanup(() => resizeObserver.disconnect());
 
 		// Seed with the current size in case the observer doesn't fire immediately
 		// (e.g. the element is still 0x0 when we attach).
@@ -440,7 +439,12 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
+		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
+		connectedWatches.add(this);
+		this.#timeline.set(enclosingSync(this)?.timeline);
 		this.#update();
 		this.style.display = "block";
 		this.style.position = "relative";
@@ -459,16 +463,36 @@ export default class MoqWatch extends HTMLElement {
 		}
 	}
 
+	/**
+	 * Look for the enclosing `<moq-sync>` again, as when a component renders the slot this element is
+	 * assigned to only after it connected.
+	 * @internal
+	 */
+	relink(): void {
+		if (this.#connected) this.#timeline.set(enclosingSync(this)?.timeline);
+	}
+
 	/** Called by the browser when the element leaves its document. */
 	disconnectedCallback() {
-		// Stop everything but don't actually cleanup just in case we get added back to the DOM.
+		this.#unmount?.();
+		this.#unmount = undefined;
 		this.#connected = false;
+		connectedWatches.delete(this);
+		this.#timeline.set(undefined);
 		this.#update();
 	}
 
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
-		if (this.#reflecting || oldValue === newValue) return;
+		if (oldValue === newValue) return;
+		// Our own reflection, or a value the property already holds. Reflecting drains the element's
+		// queued callbacks (such as other attributes during upgrade), so this compares values rather
+		// than skipping every callback while a reflection runs.
+		const current = this.#mirrors.get(name);
+		if (current && (current() ?? null) === newValue) {
+			this.#accept(name);
+			return;
+		}
 		try {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
@@ -481,12 +505,6 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
-			else if (name === "announced" && newValue !== null)
-				throw new Error("moq-watch: `announced` was renamed to `follow`");
-			else if (name === "announced") this.#accept("announced");
-			else if (name === "buffer" && newValue !== null)
-				throw new Error("moq-watch: `buffer` was renamed to `lookahead`");
-			else if (name === "buffer") this.#accept("buffer");
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -504,31 +522,39 @@ export default class MoqWatch extends HTMLElement {
 		}
 	}
 
-	#accept(name: string) {
-		if (!this.#invalid.peek().has(name)) return;
-		this.#invalid.update((previous) => {
-			const next = new Set(previous);
-			next.delete(name);
-			return next;
-		});
-		this.#update();
+	#accept(name: (typeof OBSERVED)[number]) {
+		if (this.#invalid.peek().has(name)) {
+			this.#invalid.update((previous) => {
+				const next = new Set(previous);
+				next.delete(name);
+				return next;
+			});
+			this.#update();
+		}
+		this.#reconcile(name);
+		// A later write in this task can cancel the change, and the signal then notifies nobody.
+		queueMicrotask(() => this.#reconcile(name));
+	}
+
+	#reconcile(name: (typeof OBSERVED)[number]) {
+		const current = this.#mirrors.get(name);
+		if (current) this.#reflect(name, current());
 	}
 
 	#update() {
 		this.#enabled.run(this.#connected && this.#invalid.peek().size === 0);
 	}
 
-	#reflect(effect: Effect, name: (typeof OBSERVED)[number], value: string | undefined) {
-		// Keep refused markup observable until corrected. An echo must never reconfigure a File
-		// source or another control whose serialized value omits some of its state.
-		if (effect.get(this.#invalid).size) return;
-		this.#reflecting = true;
-		try {
-			if (value === undefined) this.removeAttribute(name);
-			else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
-		} finally {
-			this.#reflecting = false;
-		}
+	#mirror<T>(name: (typeof OBSERVED)[number], signal: Getter<T>, format: (value: T) => string | undefined) {
+		// Subscribe only to changes. Writing defaults here would mutate a custom element during construction.
+		this.#mirrors.set(name, () => format(signal.peek()));
+		this.signals.cleanup(signal.subscribe(() => this.#reconcile(name)));
+	}
+
+	#reflect(name: (typeof OBSERVED)[number], value: string | undefined) {
+		if (this.#invalid.peek().has(name)) return;
+		if (value === undefined) this.removeAttribute(name);
+		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
 
 	/** The relay URL, mirrored by the `url` attribute. */
@@ -664,9 +690,9 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set delay(value: Delay) {
-		if (!(value instanceof Duration) && value !== "auto" && value !== "instant")
+		if (!Duration.is(value) && value !== "auto" && value !== "instant")
 			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
-		this.controls.delay.set(parseDelay(value instanceof Duration ? formatDuration(value) : value));
+		this.controls.delay.set(value);
 		this.#accept("delay");
 	}
 
@@ -685,8 +711,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set lookahead(value: Duration) {
-		if (!(value instanceof Duration)) throw invalidAttribute("lookahead", value, "a Duration");
-		this.controls.lookahead.set(parseLookahead(formatDuration(value)));
+		if (!Duration.is(value)) throw invalidAttribute("lookahead", value, "a Duration");
+		this.controls.lookahead.set(value);
 		this.#accept("lookahead");
 	}
 
@@ -703,8 +729,8 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	set stretch(value: Duration) {
-		if (!(value instanceof Duration)) throw invalidAttribute("stretch", value, "a Duration");
-		this.controls.stretch.set(parseStretch(formatDuration(value)));
+		if (!Duration.is(value)) throw invalidAttribute("stretch", value, "a Duration");
+		this.controls.stretch.set(value);
 		this.#accept("stretch");
 	}
 
@@ -769,12 +795,241 @@ export default class MoqWatch extends HTMLElement {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");
 	}
+
+	/** Release the connection, decoders, and feedback for good; the element plays nothing afterward. */
+	close(): void {
+		this.#closed = true;
+		this.signals.close();
+	}
 }
 
+/** The attributes `<moq-sync>` observes. */
+const SYNC_OBSERVED = ["delay", "cap"] as const;
+
+// Parse a `<moq-sync>` delay: as `<moq-watch>`'s, except "instant", which a shared timeline can't honor.
+function parseGroupDelay(value: string | null): TimelineDelay {
+	if (value === null) return "auto";
+	const trimmed = value.trim();
+	if (trimmed === "auto") return trimmed;
+	const parsed = parseDuration(trimmed);
+	if (parsed !== undefined) return parsed;
+	throw invalidAttribute("delay", value, '"auto" or a duration like "300ms"', "moq-sync");
+}
+
+// Parse the `cap` attribute: a duration above zero and at most 10 s, or the default when absent.
+function parseCap(value: string | null): Duration {
+	if (value === null) return DELAY_MAX;
+	const parsed = parseDuration(value);
+	if (parsed !== undefined) return checkCap(parsed, value);
+	throw invalidAttribute("cap", value, CAP_EXPECTED, "moq-sync");
+}
+
+const CAP_EXPECTED = `a duration above zero and at most ${formatDuration(DELAY_MAX)}, like "5s"`;
+
+// A cap past the longest delay a lone player holds would have members hold more than one could.
+function checkCap(cap: Duration, value: unknown): Duration {
+	if (cap.isZero() || cap.gt(DELAY_MAX)) throw invalidAttribute("cap", value, CAP_EXPECTED, "moq-sync");
+	return cap;
+}
+
+// The `<moq-sync>` holding `element` in the flat tree, as rendered: through the slot a component
+// assigns it to, and past the shadow root of any component in between, as a `<camera-tile>` that
+// renders its `<moq-watch>` in its own shadow DOM.
+function enclosingSync(element: Element): MoqSync | undefined {
+	let node = element;
+	for (;;) {
+		const root = node.getRootNode();
+		// A shadow root is never the node itself; a detached `<a href>` is its own root, with a string `host`.
+		const shadow = root !== node && "host" in root ? (root as ShadowRoot) : undefined;
+		const parent = node.assignedSlot ?? node.parentElement ?? shadow?.host ?? null;
+		if (!parent) return undefined;
+		if (parent instanceof MoqSync) return parent;
+		node = parent;
+	}
+}
+
+// Every connected `<moq-watch>`, which look for their group again whenever the flat tree may have
+// moved them into or out of one without disconnecting them: a slot inside a `<moq-sync>` reassigned,
+// or a `<moq-sync>` added or removed around them. Walking only a slot's assigned elements would miss
+// a `<moq-watch>` in a slotted component's shadow root, and one whose slot left the group.
+const connectedWatches = new Set<MoqWatch>();
+
+function relinkAll(): void {
+	for (const watch of connectedWatches) watch.relink();
+}
+
+// `<moq-sync>`'s default style, one constructed sheet per document, which needs no inline-style
+// permission under a strict CSP.
+const syncStyles = new WeakMap<Document, CSSStyleSheet>();
+
+/**
+ * The `<moq-sync>` element: plays every `<moq-watch>` inside it in step, showing the same capture
+ * instant, aligned through each broadcast's catalog `sync.clock`. A member that can't keep up
+ * within the `cap` plays alone and carries an `out-of-sync` attribute until it fits again. Lays out
+ * as its children alone (`display: contents`) by default, so it can wrap the cells of a CSS grid;
+ * the page's own CSS overrides that, as to make it the grid.
+ */
+export class MoqSync extends HTMLElement {
+	/** The attributes the browser reports changes to. */
+	static observedAttributes: typeof SYNC_OBSERVED = SYNC_OBSERVED;
+
+	/** The group's settings, which its members' own `delay` gives way to. */
+	readonly controls = {
+		delay: new Signal<TimelineDelay>("auto"),
+		cap: new Signal<Duration>(DELAY_MAX),
+	};
+
+	#timeline = this.#open();
+	// Whether `close()` ended `#timeline`, which a later connect then replaces.
+	#closed = false;
+
+	/**
+	 * The timeline every enclosed `<moq-watch>` joins: a fresh one once connected again after
+	 * `close()`, so a script holding one re-reads it then.
+	 */
+	get timeline(): Timeline {
+		return this.#timeline;
+	}
+
+	#open(): Timeline {
+		return new Timeline({ delay: this.controls.delay, cap: this.controls.cap });
+	}
+
+	// Reflects the controls back to their attributes, whoever writes them, from the first connect on.
+	#signals?: Effect;
+
+	constructor() {
+		super();
+		// Its children render through a slot in its own shadow root, whose `:host` default any rule the
+		// page sets on `<moq-sync>` beats, whatever its specificity or cascade layer.
+		const shadow = this.attachShadow({ mode: "open" });
+		shadow.append(document.createElement("slot"));
+		// A slot whose assignment changes inside this group, its own or a component's rendered within
+		// it, as a component rendering after its children connected: every `<moq-watch>` looks for its
+		// group again (see `connectedWatches`).
+		this.addEventListener("slotchange", relinkAll);
+		shadow.addEventListener("slotchange", relinkAll);
+		const view = this.ownerDocument.defaultView as (Window & typeof globalThis) | null;
+		if (!view) return;
+		let sheet = syncStyles.get(this.ownerDocument);
+		if (!sheet) {
+			sheet = new view.CSSStyleSheet();
+			sheet.replaceSync(":host { display: contents; }");
+			syncStyles.set(this.ownerDocument, sheet);
+		}
+		shadow.adoptedStyleSheets = [sheet];
+	}
+
+	/** Called by the browser when the element joins a document. */
+	connectedCallback() {
+		// Mounted again after `close()`, as a framework's cleanup and remount: a closed clock syncs no one.
+		if (this.#closed) {
+			this.#closed = false;
+			this.#timeline = this.#open();
+		}
+		// A `<moq-sync>` rendered around players already connected, as a component's new template, and
+		// the players of a group opened again.
+		relinkAll();
+		if (this.#signals) return;
+		this.#signals = new Effect();
+		this.#signals.run((effect) => {
+			const delay = effect.get(this.controls.delay);
+			this.#reflect(effect, "delay", Duration.is(delay) ? formatDuration(delay) : delay);
+		});
+		this.#signals.run((effect) => this.#reflect(effect, "cap", formatDuration(effect.get(this.controls.cap))));
+	}
+
+	/** Called by the browser when the element leaves its document: the players it held play alone. */
+	disconnectedCallback() {
+		relinkAll();
+	}
+
+	/**
+	 * Release the group's clock and effects, as when a page discards a camera wall for good: its
+	 * members then play alone. Removing the element alone keeps them, in case it is added back;
+	 * connecting it again after `close()` opens a fresh group its players join.
+	 */
+	close(): void {
+		this.#signals?.close();
+		this.#signals = undefined;
+		this.#timeline.close();
+		this.#closed = true;
+	}
+
+	/** Called by the browser when an observed attribute changes. */
+	attributeChangedCallback(name: (typeof SYNC_OBSERVED)[number], oldValue: string | null, newValue: string | null) {
+		if (this.#reflecting || oldValue === newValue) return;
+		try {
+			if (name === "delay") this.controls.delay.set(parseGroupDelay(newValue));
+			else if (name === "cap") this.controls.cap.set(parseCap(newValue));
+			else {
+				const exhaustive: never = name;
+				throw new Error(`Invalid attribute: ${exhaustive}`);
+			}
+			this.#accept(name, true);
+		} catch (err) {
+			// Keep the refused markup visible until it is corrected, as `<moq-watch>` does.
+			this.#accept(name, false);
+			throw err;
+		}
+	}
+
+	/** How far the group trails its members' live edge: `"auto"` holds each member's own measured target. */
+	get delay(): TimelineDelay {
+		return this.controls.delay.peek();
+	}
+
+	set delay(value: TimelineDelay) {
+		if (!Duration.is(value) && typeof value !== "string")
+			throw invalidAttribute("delay", value, '"auto" or a Duration', "moq-sync");
+		this.controls.delay.set(parseGroupDelay(Duration.is(value) ? formatDuration(value) : value));
+		// A valid value written as a property corrects a refused attribute too.
+		this.#accept("delay", true);
+	}
+
+	/** The most a member may trail its own earliest arrival to stay in step (default and most: 10 s). */
+	get cap(): Duration {
+		return this.controls.cap.peek();
+	}
+
+	set cap(value: Duration) {
+		if (!Duration.is(value)) throw invalidAttribute("cap", value, "a Duration", "moq-sync");
+		this.controls.cap.set(checkCap(value, formatDuration(value)));
+		this.#accept("cap", true);
+	}
+
+	// Write a property's value back to its attribute, so the markup never shows a stale value that
+	// setting it again would then skip as unchanged.
+	#reflecting = false;
+	// The attributes holding a refused value, which reflection leaves alone until a valid value
+	// replaces it, which then reflects at once, even when that value was already in force.
+	#refused = new Signal<ReadonlySet<(typeof SYNC_OBSERVED)[number]>>(new Set());
+	#accept(name: (typeof SYNC_OBSERVED)[number], valid: boolean): void {
+		const refused = this.#refused.peek();
+		if (refused.has(name) !== valid) return;
+		const next = new Set(refused);
+		if (valid) next.delete(name);
+		else next.add(name);
+		this.#refused.set(next);
+	}
+	#reflect(effect: Effect, name: (typeof SYNC_OBSERVED)[number], value: string): void {
+		if (effect.get(this.#refused).has(name)) return;
+		this.#reflecting = true;
+		try {
+			if (this.getAttribute(name) !== value) this.setAttribute(name, value);
+		} finally {
+			this.#reflecting = false;
+		}
+	}
+}
+
+// Defined first, so a `<moq-watch>` already inside one finds it upgraded.
+customElements.define("moq-sync", MoqSync);
 customElements.define("moq-watch", MoqWatch);
 
 declare global {
 	interface HTMLElementTagNameMap {
+		"moq-sync": MoqSync;
 		"moq-watch": MoqWatch;
 	}
 }

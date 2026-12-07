@@ -230,11 +230,11 @@ void CheckSubscriberDecodes(const char *preset, size_t channels)
 	CHECK(rendition.codec == "opus");
 	CHECK(rendition.channel_count == channels);
 
-	moq::AudioDecoderOutput output{moq::AudioSampleFormat::kF32};
+	moq::AudioDecoderOutput output{moq::AudioSampleFormat::f32()};
 	output.channels = static_cast<uint32_t>(channels);
 	// The packets are written faster than real time, so let none be skipped as stale.
 	output.delay = moq::Delay{std::chrono::seconds(0), std::chrono::seconds(10)};
-	auto audio = TestOk(moq::AudioConsumer::subscribe(consumer, name, rendition, output).get(), "audio consumer");
+	auto audio = TestOk(moq::AudioConsumer::subscribe(consumer, {name, rendition, output}).get(), "audio consumer");
 
 	const int count = 50;
 	const int64_t start = 3 * RATE;

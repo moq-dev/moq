@@ -21,10 +21,8 @@ import { Front } from "../resume.ts";
 import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
 import { topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
-import { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcast, ownClaim } from "./announce.ts";
-import { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe as ProbeMessage } from "./probe.ts";
 import { Publisher } from "./publisher.ts";
@@ -34,6 +32,7 @@ import {
 	decodeSubscribeResponseMaybe,
 	Subscribe,
 	type SubscribeEnd,
+	type SubscribeResponse,
 	SubscribeUpdate,
 	type WireRange,
 } from "./subscribe.ts";
@@ -41,9 +40,10 @@ import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import {
 	ALPN_05,
 	ALPN_06,
-	ALPN_07_WIP,
+	ALPN_07,
 	hasLengthFirst,
 	hasRanges,
+	hasSkip,
 	keepsSubscribeOpen,
 	Version,
 	versionName,
@@ -216,11 +216,11 @@ test.each([Version.DRAFT_06])("a republish restarts the advertisement (version %
 	pair.server.close();
 });
 
-// Delivers `sequences` in the given order, finishes the track (with `error`, if given), and
+// Delivers `sequences` in the given order, finishes the track, and
 // returns the SUBSCRIBE_END the publisher put on the wire.
-async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05, error?: Error): Promise<SubscribeEnd> {
+async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05): Promise<SubscribeEnd> {
 	using clock = manual();
-	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07_WIP : ALPN_05);
+	const pair = createMockTransportPair(version === Version.DRAFT_07 ? ALPN_07 : ALPN_05);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 
@@ -246,8 +246,7 @@ async function subscribeEnd(keys: number[], version: Version = Version.DRAFT_05,
 		// arrives late opens no stream at all, so there is nothing firmer to wait on.
 		await clock.advance(Duration.ZERO);
 	}
-	if (error) track.fail(error);
-	else track.finish();
+	track.finish();
 	track.close();
 
 	try {
@@ -385,57 +384,6 @@ test("lite draft-05: a subscribe update re-ranks the whole subscription", async 
 	expect(orders).toEqual([sendOrder({ priority: 9, position: 1 }), sendOrder({ priority: 9, position: 0 })]);
 });
 
-// A group can outlive the priority it opened with, so an update has to reach the stream that
-// is already on the wire. Otherwise (say) an active-speaker change waits for the next group.
-test("lite draft-05: a subscribe update re-ranks a group already on the wire", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN_05);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop(), origin.consume());
-
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_05 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_05);
-	if (!server) throw new Error("publisher never accepted the subscribe stream");
-
-	const msg = replaySubscribe({
-		id: 0n,
-		broadcast: Path.from("test"),
-		track: "video",
-		priority: 1,
-	});
-	void publisher.runSubscribe(msg, server);
-
-	// Leave the group open, so its stream is still being served when the update lands.
-	const group = hooks.createEmpty(track, 4n);
-	group.writeFrame(textFrame("hello"));
-
-	const opened = pair.client.incomingUnidirectionalStreams.getReader();
-	await servingNextGroup(opened);
-	opened.releaseLock();
-
-	// The only group in flight, so it is the one to send next.
-	const stream = pair.server.sendStreams.uni[0];
-	expect(stream.sendOrder).toBe(sendOrder({ priority: 1 }));
-
-	try {
-		await replayUpdate({ priority: 9 }).encode(client.writer, Version.DRAFT_05);
-		while (topPolicy(track.subscription.peek())?.priority !== 9) await track.subscription.changed();
-
-		// The publisher re-ranks from that same signal, so let everything it queued run rather
-		// than depend on the dispatch order between its subscriber and this one.
-		await clock.advance(Duration.ZERO);
-
-		expect(stream.sendOrder).toBe(sendOrder({ priority: 9 }));
-	} finally {
-		group.finish();
-		publisher.close();
-		client.close();
-	}
-});
-
 // Opening a stream can block on transport capacity, and a subscription listener only sees
 // later changes, so an update landing in that window would otherwise be lost until the next one.
 test("lite draft-05: a subscribe update during the stream open still ranks the group", async () => {
@@ -547,114 +495,6 @@ test("lite draft-05: many concurrent groups share one subscription listener", as
 	}
 });
 
-// A send order only schedules the local end, so the subscriber's FETCH stream ranks its own
-// request; without this the response competes with the group streams at the default order.
-test("lite draft-05: the fetch response ranks the publisher's own writes", async () => {
-	const pair = createMockTransportPair(ALPN_05);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop(), origin.consume());
-
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-
-	const group = hooks.createEmpty(track, 7n);
-	group.writeFrame(textFrame("hello"));
-	group.finish();
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_05 });
-
-	// Accept by hand rather than via Stream.accept, so the test keeps the writable the
-	// publisher ranks (a real WebTransportSendStream takes the same assignment).
-	const incoming = pair.server.incomingBidirectionalStreams.getReader();
-	const accepted = await incoming.read();
-	incoming.releaseLock();
-	if (accepted.done) throw new Error("publisher never saw the fetch stream");
-	const server = new Stream({ ...accepted.value, version: Version.DRAFT_05 });
-
-	const msg = new Fetch({ broadcast: Path.from("test"), track: "video", priority: 3, group: 7n });
-	try {
-		await publisher.runFetch(msg, server);
-
-		expect((accepted.value.writable as { sendOrder?: number }).sendOrder).toBe(sendOrder({ priority: 3 }));
-	} finally {
-		publisher.close();
-		client.close();
-	}
-});
-
-test.each([0, 5, 6, 7])("a fetched cached tail keeps absolute indices from %s", async (startFrame) => {
-	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = hooks.receiveGroup(track, { start: 0n, offset: 5 });
-	for (const value of ["a", "b"]) group.writeFrame(textFrame(value));
-	group.finish();
-	const client = await Stream.open(pair.client, { version });
-	const server = await Stream.accept(pair.server, version);
-	if (!server) throw new Error("publisher never saw the fetch stream");
-	try {
-		await publisher.runFetch(
-			new Fetch({
-				broadcast: Path.from("test"),
-				track: "video",
-				priority: 0,
-				group: 0n,
-				startFrame,
-			}),
-			server,
-		);
-		if (startFrame === 0) {
-			await expect(client.reader.done()).rejects.toThrow();
-		} else {
-			const payloads: string[] = [];
-			while (!(await client.reader.done())) {
-				// Lite-07 leads with the size plus one, then the zigzag timestamp delta.
-				const size = (await client.reader.u53()) - 1;
-				await client.reader.u62();
-				payloads.push(new TextDecoder().decode(await client.reader.read(size)));
-			}
-			expect(payloads).toEqual(["a", "b"].slice(startFrame - 5));
-		}
-	} finally {
-		publisher.close();
-		client.close();
-		broadcast.close();
-		origin.close();
-	}
-});
-
-// A timed track's frames go out on lite-06 with their own timestamps rather than this hop's send time.
-test("lite draft-06: a timed track's fetched frames carry their own timestamp", async () => {
-	const pair = createMockTransportPair(ALPN_06);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_06, randomHop(), origin.consume());
-
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MICRO }));
-
-	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame(textFrame("hello", Timestamp.fromMillis(36_000_000)));
-	group.finish();
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_06 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_06);
-	if (!server) throw new Error("publisher never saw the fetch stream");
-
-	const msg = new Fetch({ broadcast: Path.from("test"), track: "video", priority: 0, group: 0n });
-	try {
-		await publisher.runFetch(msg, server);
-
-		// The first frame's zigzag delta is against 0, in the microseconds TRACK_INFO declares.
-		expect(await client.reader.u62()).toBe(36_000_000_000n << 1n);
-	} finally {
-		publisher.close();
-		client.close();
-	}
-});
-
 // Replays `rs/moq-net/fixtures/stamps.json`, which moq-net replays too: lite-05/06 stamp a
 // scale-less frame at 0, never a clock or its key, and its Group Stream matches byte for byte in
 // both languages.
@@ -713,41 +553,43 @@ const IDLE_MS = Duration.millis(500);
 // loop's armed `recvGroup` without a test guessing at a delay.
 const flush = () => yieldNow();
 
-function lastGroups(ranges: ReturnType<typeof spyOn>) {
-	return ranges.mock.calls.at(-1)?.[0];
-}
-
 // Wraps a writable so its writes park until `release()`, giving a test a window inside
 // whatever the publisher is writing while its other loops keep running. `parked` settles on
 // the first write attempt, held or not. Passing an error to `release` fails the held write
 // instead, which is how a test drives the publisher's error teardown from a known point.
 function gateWrites(target: WritableStream<Uint8Array>, hold: boolean) {
 	const writer = target.getWriter();
-
-	let release!: (err?: Error) => void;
-	const released = new Promise<void>((resolve, reject) => {
-		release = (err) => (err ? reject(err) : resolve());
-	});
-	// Nobody awaits this until a write parks on it, so a rejection would look unhandled.
-	released.catch(() => void 0);
-	if (!hold) release();
-
-	let parking!: () => void;
-	const parked = new Promise<void>((resolve) => {
-		parking = resolve;
-	});
+	let released = Promise.withResolvers<void>();
+	let parked = Promise.withResolvers<void>();
+	if (!hold) released.resolve();
 
 	const writable = new WritableStream<Uint8Array>({
 		async write(chunk) {
-			parking();
-			await released;
+			parked.resolve();
+			await released.promise;
 			await writer.write(chunk);
 		},
 		close: () => writer.close(),
 		abort: (err) => writer.abort(err),
 	});
 
-	return { writable, parked, release };
+	return {
+		writable,
+		get parked() {
+			return parked.promise;
+		},
+		hold() {
+			released = Promise.withResolvers<void>();
+			parked = Promise.withResolvers<void>();
+			return parked.promise;
+		},
+		release(err?: Error) {
+			// A release may fail before the first write tries to await it.
+			released.promise.catch(() => void 0);
+			if (err) released.reject(err);
+			else released.resolve();
+		},
+	};
 }
 
 /** How {@link reliableStreams} acknowledges and finishes, and the resets it logged. */
@@ -963,6 +805,7 @@ async function servedSubscription(
 		},
 		serving,
 		parked: gate.parked,
+		hold: gate.hold,
 		release: gate.release,
 		// Resolve a pending track with the publisher's request for it, answering with `held`
 		// and, when `reported`, an upstream's report of a newer largest group.
@@ -1025,44 +868,33 @@ async function servedSubscription(
 		// The next group stream the publisher opened, drained, or undefined once the session ends.
 		async servedGroup(): Promise<Served | undefined> {
 			const next = await opened.read();
-			if (next.done) return undefined;
-
+			return next.done ? undefined : readServed(next.value, version, options.meta);
+		},
+		// The plain sizes a lite-07 metadata Group Stream declared before it ended or reset, and its reset
+		// error, if any, for a stream the publisher gives up on mid-group.
+		async servedMetaSizes(): Promise<{ sizes: number[]; reset?: unknown }> {
+			const next = await opened.read();
+			if (next.done) throw new Error("the publisher opened no group stream");
 			const reader = new Reader(next.value, undefined, version);
-			await reader.u53(); // stream type
-			const header = await GroupMessage.decode(reader, version);
-
-			const payloads: string[] = [];
-			// A metadata subscription's frames carry their plain sizes, and no payload.
 			const sizes: number[] = [];
-			const times: bigint[] = [];
-			let end: bigint | undefined;
-			let endDelta: bigint | undefined;
-			// Lite-07 omits frame 0's delta, counts a later stream's first from the group's start, and
-			// GROUP_END from the last frame.
-			const lengthFirst = hasLengthFirst(version);
-			let ts = lengthFirst ? header.key : 0n;
-			let implicit = lengthFirst && header.frameStart === 0;
-			while (!(await reader.done())) {
-				// Each frame is a zigzag timestamp delta, then a length-prefixed payload. Lite-07
-				// leads with the size plus one instead, where 0 is GROUP_END and its End delta, and
-				// carries the timestamp deltas unsigned.
-				const length = lengthFirst ? (await reader.u53()) - 1 : undefined;
-				if (length === -1) {
-					endDelta = await reader.u62();
-					end = ts + endDelta;
-					continue;
+			try {
+				await reader.u53(); // stream type
+				const header = await GroupMessage.decode(reader, version);
+				let implicit = header.frameStart === 0;
+				while (!(await reader.done())) {
+					const size = (await reader.u53()) - 1;
+					if (size === -1) {
+						await reader.u62();
+						continue;
+					}
+					if (!implicit) await reader.u62();
+					implicit = false;
+					sizes.push(size);
 				}
-				const raw = implicit ? 0n : await reader.u62();
-				ts += lengthFirst ? raw : (raw >> 1n) ^ -(raw & 1n);
-				implicit = false;
-				times.push(ts);
-				const size = length ?? (await reader.u53());
-				if (options.meta) sizes.push(size);
-				else payloads.push(new TextDecoder().decode(await reader.read(size)));
+				return { sizes };
+			} catch (reset: unknown) {
+				return { sizes, reset };
 			}
-			const served = { key: header.key, frameStart: header.frameStart, payloads };
-			if (options.meta) return { ...served, sizes, times, end, endDelta };
-			return lengthFirst ? { ...served, times, end, endDelta } : served;
 		},
 		// Stop the next group stream the publisher opened with `code`, before reading any of it,
 		// as a subscriber that discards a stream unread does.
@@ -1161,8 +993,6 @@ test.each([
 		const resp = await decodeSubscribeResponse(sub.client.reader, version);
 		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 		expect([resp.drop.start, resp.drop.end]).toEqual([0n, 1n]);
-		// Before lite-07 a drop's code is the application's.
-		if (version === Version.DRAFT_07) expect(resp.drop.error).toBe(Number(StreamCode.TooFarBehind));
 		// Responses arrive in order, and nothing serves the group again.
 		sub.track.finish();
 		const after = await decodeSubscribeResponse(sub.client.reader, version);
@@ -1280,14 +1110,22 @@ test("lite draft-05: a late-arriving older group is still served", async () => {
 	}
 });
 
-// The SUBSCRIBE_DROP ranges a subscribe stream carried up to its FIN (excluding lite-07 SKIP).
+// What a response gives up, as `[kind, start, end]`, or undefined for any other response.
+function given(resp: SubscribeResponse): ["drop" | "skip" | "old", bigint, bigint] | undefined {
+	if ("drop" in resp) return ["drop", resp.drop.start, resp.drop.end];
+	if ("skip" in resp) return ["skip", resp.skip.start, resp.skip.end];
+	if ("old" in resp) return ["old", resp.old.start, resp.old.end];
+	return undefined;
+}
+
+// The SUBSCRIBE_DROP and SUBSCRIBE_OLD ranges a subscribe stream carried up to its FIN.
 async function drops(reader: Reader, version: Version): Promise<[bigint, bigint][]> {
 	const ranges: [bigint, bigint][] = [];
 	for (;;) {
 		const resp = await decodeSubscribeResponseMaybe(reader, version);
 		if (!resp) return ranges;
-		if ("drop" in resp && !(version === Version.DRAFT_07 && resp.drop.error === StreamCode.Skip))
-			ranges.push([resp.drop.start, resp.drop.end]);
+		const hole = given(resp);
+		if (hole && hole[0] !== "skip") ranges.push([hole[1], hole[2]]);
 	}
 }
 
@@ -1316,10 +1154,8 @@ test("lite draft-06: a cut group is dropped early, once", async () => {
 	}
 });
 
-// Lite-07 names why with a stream error code: an aborted group holds no code of its own, so it is
-// NOT_FOUND. Earlier versions carry an application code there, so 0.
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
-	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group ${version === Version.DRAFT_07 ? "not found" : "with no code"}`, async () => {
+	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
 		try {
 			sub.serve(0n);
@@ -1329,19 +1165,15 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			hooks.createEmpty(sub.track, 1n).abort();
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-				1n,
-				2n,
-				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
-			]);
+			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
 		} finally {
 			await sub.close();
 		}
 	});
 
 	// A subscriber may stop a group stream before reading which group it carried, so the drop
-	// is its only account of it. Mirrors the Rust `a_stopped_group_stream_is_dropped_with_its_stop_code`.
-	test(`lite ${version}: a stopped group stream is dropped with ${version === Version.DRAFT_07 ? "its stop code" : "no code"}`, async () => {
+	// is its only account of it. Mirrors the Rust `a_stopped_group_stream_is_dropped`.
+	test(`lite ${version}: a stopped group stream is dropped`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });
 		try {
 			// Left open, so only the stop ends its stream.
@@ -1351,11 +1183,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			for (;;) {
 				const resp = await decodeSubscribeResponse(sub.client.reader, version);
 				if (!("drop" in resp)) continue;
-				expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-					0n,
-					1n,
-					version === Version.DRAFT_07 ? StreamCode.Evicted : 0,
-				]);
+				expect([resp.drop.start, resp.drop.end]).toEqual([0n, 1n]);
 				break;
 			}
 		} finally {
@@ -1373,11 +1201,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			hooks.dropTrackGroups(sub.track, 1n, 3n, { reason: "drop" });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
-				1n,
-				3n,
-				version === Version.DRAFT_07 ? StreamCode.NotFound : 0,
-			]);
+			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 3n]);
 		} finally {
 			await sub.close();
 		}
@@ -1404,10 +1228,8 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			for (;;) {
 				const next = await decodeSubscribeResponseMaybe(sub.client.reader, version);
 				if (!next) break;
-				if ("drop" in next) {
-					const kind = version === Version.DRAFT_07 && next.drop.error === StreamCode.Skip ? "skip" : "drop";
-					holes.push([kind, next.drop.start, next.drop.end]);
-				}
+				const hole = given(next);
+				if (hole) holes.push(hole);
 				if ("end" in next && keepsSubscribeOpen(version)) break;
 			}
 			expect(holes).toEqual([]);
@@ -1431,8 +1253,8 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			// Judged under a budget at least as wide as the join's max, so the verdict covers it.
 			hooks.dropTrackGroups(sub.track, 1n, 2n, staleHole(60_000));
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
-			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
+			// Lite-07 names it stale under that budget; earlier versions drop it.
+			expect(given(resp)).toEqual([hasSkip(version) ? "old" : "drop", 1n, 2n]);
 
 			sub.serve(1n);
 			sub.serve(2n);
@@ -1459,29 +1281,25 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 				if (declared) hooks.skipTrackGroups(sub.track, 2n, 6n);
 				sub.track.finish();
 				sub.track.close();
-				const codes: number[] = [];
+				const codes: string[] = [];
 				const skips: bigint[][] = [];
 				for (;;) {
 					const resp = await decodeSubscribeResponseMaybe(sub.client.reader, version);
 					if (!resp) break;
-					if ("drop" in resp) {
-						if (version === Version.DRAFT_07 && resp.drop.error === StreamCode.Skip) {
-							skips.push([resp.drop.start, resp.drop.end]);
-						} else {
-							codes.push(resp.drop.error);
-						}
-					}
+					const hole = given(resp);
+					if (hole?.[0] === "skip") skips.push([hole[1], hole[2]]);
+					else if (hole) codes.push(hole[0]);
 					// Lite-07 keeps the stream open past SUBSCRIBE_END, after the sweep's drops.
 					if ("end" in resp && keepsSubscribeOpen(version)) break;
 				}
 				if (version !== Version.DRAFT_07) {
-					expect([codes, skips]).toEqual([[0], []]);
+					expect([codes, skips]).toEqual([["drop"], []]);
 				} else if (declared) {
 					// Lite-07's time 2 lies before every held group, so the range reaches back to
 					// group 0: groups 0 and 1, never declared, go out as a drop.
-					expect([codes, skips]).toEqual([[StreamCode.NotFound], [[2n, 5n]]]);
+					expect([codes, skips]).toEqual([["drop"], [[2n, 5n]]]);
 				} else {
-					expect([codes, skips]).toEqual([[StreamCode.NotFound], []]);
+					expect([codes, skips]).toEqual([["drop"], []]);
 				}
 			} finally {
 				await sub.close();
@@ -1490,17 +1308,16 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 	}
 }
 
-// The SUBSCRIBE_DROP ranges a lite-07 subscribe stream carried, split into skips (SKIP) and drops,
-// in order, up to SUBSCRIBE_END, or the first `count` of them.
+// The skips, drops, and stale verdicts a lite-07 subscribe stream carried, in order, up to
+// SUBSCRIBE_END, or the first `count` of them.
 async function holesToFinish(reader: Reader, count = Number.POSITIVE_INFINITY): Promise<[string, bigint, bigint][]> {
 	const holes: [string, bigint, bigint][] = [];
 	for (;;) {
 		if (holes.length >= count) return holes;
 		const resp = await decodeSubscribeResponseMaybe(reader, Version.DRAFT_07);
 		if (!resp || "end" in resp) return holes;
-		if ("drop" in resp) {
-			holes.push([resp.drop.error === StreamCode.Skip ? "skip" : "drop", resp.drop.start, resp.drop.end]);
-		}
+		const hole = given(resp);
+		if (hole) holes.push(hole);
 	}
 }
 
@@ -1544,6 +1361,43 @@ for (const compression of [undefined, "deflate"] as const) {
 		}
 	});
 }
+
+// The delay budget can give up on a group whose DEFLATE payload stalls while its next header is ready:
+// a metadata subscription still sends that header before the stream resets. Mirrors the Rust
+// `lite07_meta_serves_an_open_deflate_header_before_judging_the_stall`.
+test("lite-07 serves an open DEFLATE header before judging the stall", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const budget = 1_000;
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [within(budget)],
+		meta: true,
+		compression: "deflate",
+	});
+	try {
+		const old = sub.track.appendGroup(textFrame("head", Timestamp.fromMillis(0)));
+		const served = sub.servedMetaSizes();
+		await flush();
+		const edge = hooks.createEmpty(sub.track, BigInt(budget));
+		const next = edge.createFrame({ size: 1, timestamp: Timestamp.fromMillis(budget) });
+		await clock.advance(Duration.millis(budget - 1));
+		// In one turn, the old group opens its next frame and the budget gives it up.
+		const expiring = clock.advance(Duration.millis(1));
+		const open = old.createFrame({ size: 1, timestamp: Timestamp.fromMillis(1) });
+		await expiring;
+		const { sizes, reset } = await served;
+		expect(sizes).toEqual([4, 1]);
+		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
+		for (const frame of [open, next]) {
+			frame.write(new Uint8Array(1));
+			frame.finish();
+		}
+	} finally {
+		await sub.close();
+		installed.close();
+	}
+});
 
 // Lite-07 carries unsigned timestamp deltas, and a GROUP_END's End counts from the last frame.
 test("lite-07 GROUP_END counts from the last frame", async () => {
@@ -1891,15 +1745,14 @@ test("lite-07 skips a huge run at once", async () => {
 		hooks.skipTrackGroups(sub.track, 1n, FAR);
 		sub.track.finish();
 		sub.track.close();
-		const codes: number[] = [];
+		const codes: string[] = [];
 		const skips: bigint[][] = [];
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(sub.client.reader, Version.DRAFT_07);
 			if (!resp) break;
-			if ("drop" in resp) {
-				if (resp.drop.error === StreamCode.Skip) skips.push([resp.drop.start, resp.drop.end]);
-				else codes.push(resp.drop.error);
-			}
+			const hole = given(resp);
+			if (hole?.[0] === "skip") skips.push([hole[1], hole[2]]);
+			else if (hole) codes.push(hole[0]);
 			if ("end" in resp) break;
 		}
 		expect([codes, skips]).toEqual([[], [[1n, FAR]]]);
@@ -1975,23 +1828,21 @@ test.each([
 		await reset;
 		expect(toStreamCode(fromTransport(reason))).toBe(StreamCode.Old);
 		const resp = await decodeSubscribeResponse(sub.client.reader, version);
-		if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([resp.drop.start, resp.drop.end]).toEqual([1n, 2n]);
+		expect(given(resp)).toEqual(["drop", 1n, 2n]);
 	} finally {
 		await sub.close();
 		installed.close();
 	}
 });
 
-// The drops and skips on a lite-07 subscribe stream up to its SUBSCRIBE_END.
+// The drops, skips, and stale verdicts on a lite-07 subscribe stream up to its SUBSCRIBE_END.
 async function holesToEnd(reader: Reader): Promise<unknown[]> {
 	const holes: unknown[] = [];
 	for (;;) {
 		const next = await decodeSubscribeResponseMaybe(reader, Version.DRAFT_07);
 		if (!next) return holes;
-		if ("drop" in next) {
-			holes.push([next.drop.error === StreamCode.Skip ? "skip" : "drop", next.drop.start, next.drop.end]);
-		}
+		const hole = given(next);
+		if (hole) holes.push(hole);
 		if ("end" in next) return holes;
 	}
 }
@@ -2045,7 +1896,7 @@ test.each([
 		expect(await sub.servedSequence()).toBe(3n);
 		sub.track.finish();
 		sub.track.close();
-		expect(await holesToEnd(sub.client.reader)).toEqual([["drop", 1n, 2n]]);
+		expect(await holesToEnd(sub.client.reader)).toEqual([["old", 1n, 2n]]);
 	} finally {
 		await sub.close();
 		installed.close();
@@ -2124,7 +1975,7 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		await flush();
 		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
-			drop: { start: 2n, end: 3n, error: StreamCode.Skip },
+			skip: { start: 2n, end: 3n },
 		});
 	} finally {
 		await sub.close();
@@ -2397,8 +2248,8 @@ test("lite draft-07: drops wait for the first SUBSCRIBE_START", async () => {
 		if (!("start" in first)) throw new Error(`expected SUBSCRIBE_START, got ${Object.keys(first)}`);
 		expect(first.start.id).toBe(0n);
 		const second = await decodeSubscribeResponse(sub.client.reader, version);
-		if (!("drop" in second)) throw new Error(`expected SUBSCRIBE_DROP, got ${Object.keys(second)}`);
-		expect([second.drop.start, second.drop.end, second.drop.error]).toEqual([0n, 2n, StreamCode.Skip]);
+		if (!("skip" in second)) throw new Error(`expected SUBSCRIBE_SKIP, got ${Object.keys(second)}`);
+		expect([second.skip.start, second.skip.end]).toEqual([0n, 2n]);
 	} finally {
 		await sub.close();
 	}
@@ -2744,10 +2595,14 @@ test("lite draft-07: a finished track answers a live range and its withheld drop
 // An unjudged OLD drop held, while delivery is unresolved or for the first SUBSCRIBE_START, names no
 // wider a max age than the narrowest the subscription asked while it was held: a widening since never
 // judged it. Mirrors the Rust `lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age`.
+const heldOldCases = [
+	[100, 1000, { old: { start: 1n, end: 2n, maxAge: 100 } }],
+	[NO_MAX_DELAY, 100, { drop: { start: 1n, end: 2n } }],
+] as const;
 for (const resolved of [true, false]) {
-	test(`lite draft-07: a held unjudged drop keeps the narrowest max age (resolved ${resolved})`, async () => {
+	test.each(heldOldCases)(`lite-07: held OLD %s (resolved ${resolved})`, async (max, nextMax, verdict) => {
 		const version = Version.DRAFT_07;
-		const sub = await servedSubscription({ version, ranges: [{ start: { live: { min: 0, max: 100 } } }] });
+		const sub = await servedSubscription({ version, ranges: [{ start: { live: { min: 0, max } } }] });
 		try {
 			hooks.receiveTrack(sub.track);
 			// Resolved, the drop waits for the first START, which the unknown edge holds back; unresolved,
@@ -2763,21 +2618,143 @@ for (const resolved of [true, false]) {
 			await new SubscribeUpdate({
 				priority: 0,
 				ranges: [],
-				retune: [[0n, { priority: 0, order: "descending", max: 1000 }]],
+				retune: [[0n, { priority: 0, order: "descending", max: nextMax }]],
 			}).encode(sub.client.writer, version);
 			while (sub.track.subscription.peek() === before) await sub.track.subscription.changed();
 			if (!resolved) hooks.startTrack(sub.track, { start: 0n });
 			sub.track.finishAt({ group: 2n, frame: 0 });
 			const start = await next.done;
 			if (!("start" in start)) throw new Error(`expected SUBSCRIBE_START, got ${Object.keys(start)}`);
-			const drop = await decodeSubscribeResponse(sub.client.reader, version);
-			if (!("drop" in drop)) throw new Error(`expected SUBSCRIBE_DROP, got ${Object.keys(drop)}`);
-			expect([drop.drop.start, drop.drop.end, drop.drop.maxAge]).toEqual([1n, 2n, 100]);
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject(verdict);
 		} finally {
 			await sub.close();
 		}
 	});
 }
+
+test.each([false, true])("lite draft-07: a queued OLD keeps its Max Age (started %s)", async (started) => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, ranges: [within(100)] });
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.startTrack(sub.track, { start: 0n });
+		if (started) {
+			sub.serve(0n);
+			hooks.answerEdge(sub.track);
+			expect(await sub.servedSequence()).toBe(0n);
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");
+		}
+
+		const reset = sub.stall(true);
+		const group = hooks.createEmpty(sub.track, 1n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(1)));
+		expect(await sub.servedHeader()).toBe(1n);
+
+		// Park the response loop while the group stream and the update reader keep running.
+		const parked = sub.hold();
+		if (started) hooks.dropTrackGroups(sub.track, 2n, 3n, { reason: "drop" });
+		else hooks.answerEdge(sub.track);
+		await parked;
+		hooks.abortGroup(group, new StreamError(StreamCode.Old));
+		expect(toStreamCode(fromTransport(await reset))).toBe(StreamCode.Old);
+		await settle();
+
+		const before = sub.track.subscription.peek();
+		await new SubscribeUpdate({
+			priority: 0,
+			ranges: [],
+			retune: [[0n, { priority: 0, order: "descending", max: 1000 }]],
+		}).encode(sub.client.writer, version);
+		while (sub.track.subscription.peek() === before) await sub.track.subscription.changed();
+
+		sub.release();
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty(started ? "drop" : "start");
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			old: { start: 1n, end: 2n, maxAge: 100 },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
+const heldOutcomes = ["unjudged OLD", "judged OLD", "GROUP_END cut"] as const;
+test.each(heldOutcomes)("lite-07: a held OLD keeps the shared Max Age (%s)", async (outcome) => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const cut = outcome === "GROUP_END cut";
+	const sub = await servedSubscription({ version, ranges: [within(1000)], reliable: cut });
+	const retune = async (max: number) => {
+		const before = sub.track.subscription.peek();
+		await new SubscribeUpdate({
+			priority: 0,
+			ranges: [],
+			retune: [[0n, { priority: 0, order: "descending", max }]],
+		}).encode(sub.client.writer, version);
+		while (sub.track.subscription.peek() === before) await sub.track.subscription.changed();
+	};
+	const open = async (key: bigint) => {
+		const reset = sub.stall(true);
+		const group = hooks.createEmpty(sub.track, key);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+		expect(await sub.servedHeader()).toBe(key);
+		return { group, reset };
+	};
+	const fail = async ({ group, reset }: Awaited<ReturnType<typeof open>>) => {
+		hooks.abortGroup(group, new StreamError(StreamCode.Old));
+		expect(toStreamCode(fromTransport(await reset))).toBe(StreamCode.Old);
+		await settle();
+	};
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.startTrack(sub.track, { start: 0n });
+		const first = await open(1n);
+		const second = cut ? undefined : await open(2n);
+		if (cut) {
+			// Leave the FIN after GROUP_END unacknowledged so the reset cuts the span.
+			sub.reliable.fin = false;
+			const group = hooks.createEmpty(sub.track, 2n);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(2)));
+			group.finishAt(4n);
+			expect(await sub.servedHeader()).toBe(2n);
+			await settle();
+			sub.reliable.fin = true;
+		}
+		const parked = sub.hold();
+		hooks.answerEdge(sub.track);
+		await parked;
+		await fail(first);
+		await retune(100);
+		if (outcome === "unjudged OLD") {
+			await fail(defined(second));
+		} else {
+			sub.serve(cut ? 4n : 3n);
+			await clock.advance(Duration.millis(100));
+			if (!cut) expect(toStreamCode(fromTransport(await defined(second).reset))).toBe(StreamCode.Old);
+			await settle();
+			if (cut) {
+				expect(sub.reliable.resets).toEqual([
+					{ code: StreamCode.Old },
+					{ offset: await headerSize(version, 2n), code: StreamCode.Old },
+				]);
+			}
+		}
+		await retune(1000);
+		sub.release();
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("start");
+		if (cut) {
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+				skip: { start: 3n, end: 4n },
+			});
+		}
+		for (const start of cut ? [1n] : [1n, 2n]) {
+			expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+				old: { start, end: start + 1n, maxAge: 100 },
+			});
+		}
+	} finally {
+		await sub.close();
+	}
+});
 
 // A relay's group stream can beat the upstream START on its own stream. Resolving from that
 // group would give up the backlog the START still promises, so the START waits for it, holding the
@@ -2886,10 +2863,9 @@ for (const skipped of ["skipped", "stale"] as const) {
 	});
 }
 
-// A group stale under the track's own max age is named below a lite-07 START all the same: no
-// budget reaches past that bound, so a relay reading from the oldest group would otherwise wait on
-// it forever. Mirrors the Rust `lite07_names_history_stale_under_the_bound_below_the_start`.
-test("lite draft-07: a group stale under the max age is named below the start", async () => {
+// A group stale under the track's own max age is dropped below a lite-07 START: the subscriber
+// asked for history, so it gave no Max Age that could have judged the group.
+test("lite draft-07: a history group expired under Publisher Max Age is dropped below START", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_07, ranges: [{}], maxAge: Duration.millis(0) });
 	try {
 		hooks.receiveTrack(sub.track);
@@ -2903,8 +2879,7 @@ test("lite draft-07: a group stale under the max age is named below the start", 
 		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
 		expect(response.start.start).toBe(6n);
 		const dropped = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_07);
-		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end]).toEqual([5n, 6n]);
+		expect(given(dropped)).toEqual(["drop", 5n, 6n]);
 	} finally {
 		await sub.close();
 	}
@@ -3048,65 +3023,6 @@ test("lite draft-06: an omitted group start still serves a group below the first
 	}
 });
 
-// A group pop is the linearization point. Once the publisher reaches the SUBSCRIBE_START write,
-// the group and its range have already been decided, so an update queued during the write applies
-// to the next pop rather than reaching backward into this one.
-test("lite draft-05: a group popped before a cap update is still served", async () => {
-	const sub = await servedSubscription({ startGroup: 1n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(1n);
-		await sub.parked;
-		ranges.mockClear();
-
-		await replayUpdate({ priority: 0, endGroup: 0n }).encode(sub.client.writer, Version.DRAFT_05);
-		await flush();
-		// The full update is visible, but the parked serving loop still owns its local cursor.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-		expect(await sub.servedSequence()).toBe(1n);
-		while (ranges.mock.calls.length === 0) await flush();
-		// Dropping the named floor re-pins to the latest group, as an unfloored SUBSCRIBE does.
-		expect(lastGroups(ranges)).toEqual({ start: { included: 1n } });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
-		await sub.close();
-	}
-});
-
-// No next read is armed while a subscription response is blocked. A buffered control therefore
-// applies before the next buffered group is popped, matching the Rust publisher's control-first
-// poll order.
-test("lite draft-06: a queued floor update applies before the next group pop", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-
-		await replayUpdate({ priority: 0, startGroup: 2n }).encode(sub.client.writer, Version.DRAFT_06);
-		sub.serve(2n);
-		await flush();
-		// Draft-06 group 0 is a floor, so the first group does not raise the cursor.
-		// The queued update is still waiting on the parked write.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-
-		// Group 0, already popped, is still within the update's max age, so it is served.
-		expect(await sub.servedSequence()).toBe(0n);
-		expect(await sub.servedSequence()).toBe(2n);
-		expect(lastGroups(ranges)).toEqual({ start: { included: 2n }, end: undefined });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
-		await sub.close();
-	}
-});
-
 // SUBSCRIBE_START pins the floor to the first served group. A later update can still
 // widen it, serving the cached groups below the old floor.
 test("lite draft-06: a widening update lowers the serving floor", async () => {
@@ -3124,40 +3040,6 @@ test("lite draft-06: a widening update lowers the serving floor", async () => {
 		const served = [await sub.servedSequence(), await sub.servedSequence()];
 		expect(served.sort()).toEqual([5n, 6n]);
 	} finally {
-		await sub.close();
-	}
-});
-
-// The queued update raises the floor within the next buffered group. Control-first polling
-// applies the new frame start before popping the group, so excluded frames never reach the wire.
-test("lite draft-06: a queued frame floor applies before the next group pop", async () => {
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		frames: ["a", "b", "c"],
-		gated: true,
-	});
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-	try {
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-
-		await replayUpdate({ priority: 0, startGroup: 1n, startFrame: 2 }).encode(sub.client.writer, Version.DRAFT_06);
-		await flush();
-		// Draft-06 group 0 is a floor, so serving the first group does not move the cursor.
-		// The queued update is still waiting on the parked write.
-		expect(ranges).not.toHaveBeenCalled();
-
-		sub.release();
-
-		// Group 0, already popped, is still within the update's max age, so it is served whole.
-		expect(await sub.servedGroup()).toEqual({ key: 0n, frameStart: 0, payloads: ["a", "b", "c"] });
-		expect(await sub.servedGroup()).toEqual({ key: 1n, frameStart: 2, payloads: ["c"] });
-		expect(lastGroups(ranges)).toEqual({ start: { included: 1n }, end: undefined });
-	} finally {
-		ranges.mockRestore();
-		sub.release();
 		await sub.close();
 	}
 });
@@ -3303,108 +3185,13 @@ test("lite draft-06: a popped group keeps its frame bounds across a queued updat
 	}
 });
 
-// Updates are full-state, so a burst buffered while the serving loop is parked only needs its
-// newest member. Keeping one pending update bounds memory without serving under stale bounds.
-test("lite draft-06: a burst of updates coalesces before the next group pop", async () => {
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		endGroup: 1n,
-		endFrame: 2,
-		frames: ["a", "b", "c"],
-		gated: true,
-	});
-	try {
-		// Group 0 parks the loop inside its SUBSCRIBE_START write; group 1 buffers behind it.
-		sub.serve(0n);
-		await sub.parked;
-		sub.serve(1n);
-		const ranges = spyOn(TrackSubscriber.prototype, "withRange");
-
-		try {
-			// Two updates land back to back, the second superseding the first.
-			await replayUpdate({ priority: 0, endGroup: 1n, endFrame: 1 }).encode(sub.client.writer, Version.DRAFT_06);
-			await replayUpdate({ priority: 0, endGroup: 1n, endFrame: 0 }).encode(sub.client.writer, Version.DRAFT_06);
-			await flush();
-
-			sub.release();
-
-			// Group 0 was popped before either update and is not the end group either way.
-			expect(await sub.servedGroup()).toEqual({
-				key: 0n,
-				frameStart: 0,
-				payloads: ["a", "b", "c"],
-			});
-			// Group 1 is popped under the latest state, with no application of the older one.
-			expect(await sub.servedGroup()).toEqual({ key: 1n, frameStart: 0, payloads: ["a"] });
-			expect(ranges).toHaveBeenCalledTimes(1);
-			// Draft-06 encodes a floor of group 0 as no floor, which assigns 0.
-			expect(lastGroups(ranges)).toEqual({ start: { included: 0n } });
-		} finally {
-			ranges.mockRestore();
-		}
-	} finally {
-		await sub.close();
-	}
-});
-
-// Applying one update can itself race the decoder's next message. The serving loop yields a task
-// before another pop so the decoder can finish the already-delivered update and tighten the cap.
-test("lite draft-06: a newer update wins before a buffered group backlog drains", async () => {
-	using clock = manual();
-	const sub = await servedSubscription({
-		version: Version.DRAFT_06,
-		startGroup: 0n,
-		gated: true,
-	});
-	// Encoded up front, so the second update arrives whole the way a peer's would.
-	const capped = await Writer.collect(Version.DRAFT_06, (w) =>
-		replayUpdate({ priority: 0, endGroup: 1n }).encode(w, Version.DRAFT_06),
-	);
-	let second!: Promise<void>;
-	const withRange = TrackSubscriber.prototype.withRange;
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange").mockImplementation(function (
-		this: TrackSubscriber,
-		groups,
-	) {
-		second ??= sub.client.writer.write(capped);
-		return withRange.call(this, groups);
-	});
-
-	try {
-		// Group 0 parks the loop. Groups 1 and 2 are both readable when it wakes.
-		sub.serve(0n);
-		await sub.parked;
-		ranges.mockClear();
-		sub.serve(1n);
-		sub.serve(2n);
-
-		// The first update wakes the serving loop. Applying it starts the second update,
-		// which caps the subscription before group 2.
-		await replayUpdate({ priority: 0, endGroup: 2n }).encode(sub.client.writer, Version.DRAFT_06);
-		await flush();
-		sub.release();
-
-		expect(await sub.servedSequence()).toBe(0n);
-		expect(await sub.servedSequence()).toBe(1n);
-		await second;
-		expect(await sub.opensGroup(clock)).toBe(false);
-		expect(ranges).toHaveBeenCalledTimes(2);
-	} finally {
-		ranges.mockRestore();
-		await sub.close();
-	}
-});
-
 // Scheduling affects streams already in flight, so it cannot wait behind a response write.
-// The full update remains atomic to observers, while the local range cursor stays serialized.
+// The full update remains atomic to observers.
 test("lite draft-06: scheduling updates apply while SUBSCRIBE_START is blocked", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, gated: true });
-	const ranges = spyOn(TrackSubscriber.prototype, "withRange");
 	try {
 		sub.serve(0n);
 		await sub.parked;
-		ranges.mockClear();
 
 		await replayUpdate({ priority: 9, endGroup: 5n }).encode(sub.client.writer, Version.DRAFT_06);
 		await flush();
@@ -3418,14 +3205,10 @@ test("lite draft-06: scheduling updates apply while SUBSCRIBE_START is blocked",
 				ranges: [{ end: 5n }],
 			}),
 		);
-		expect(ranges).not.toHaveBeenCalled();
 
 		sub.release();
 		expect(await sub.servedSequence()).toBe(0n);
-		while (ranges.mock.calls.length === 0) await flush();
-		expect(lastGroups(ranges)).toEqual({ start: { included: 0n } });
 	} finally {
-		ranges.mockRestore();
 		sub.release();
 		await sub.close();
 	}
@@ -3512,13 +3295,6 @@ test("lite draft-05: subscribe end is 0 when no groups were produced", async () 
 	expect((await subscribeEnd([])).group).toBe(0n);
 });
 
-// Lite-07 forwards an errored end's error with its boundary, so the subscriber keeps the history.
-test("lite draft-07: subscribe end carries the track's error", async () => {
-	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
-	expect([end.group, end.error]).toEqual([2n, 71]);
-	expect((await subscribeEnd([0, 1], Version.DRAFT_07)).error).toBeUndefined();
-});
-
 // The boundary clears every produced group even when a sequence was skipped.
 test("lite draft-07: subscribe end names the final boundary", async () => {
 	const end = await subscribeEnd([0, 2], Version.DRAFT_07);
@@ -3532,7 +3308,7 @@ test("lite draft-07: an empty track ends at zero", async () => {
 
 // finishAt declares the boundary while lower groups are still being produced.
 test("lite draft-07: subscribe end precedes groups below a declared finish", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3573,68 +3349,10 @@ test("lite draft-07: subscribe end precedes groups below a declared finish", asy
 	}
 });
 
-// Before lite-07 an errored end goes out only as the reset at that end: a clean SUBSCRIBE_END
-// sent early could let the subscriber settle before the reset arrives.
-test("lite draft-06: an errored end is not declared early", async () => {
-	using clock = manual();
-	const pair = createMockTransportPair(ALPN_06);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_06, randomHop(), origin.consume());
-	const broadcast = publish(origin, Path.from("test"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_06 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_06);
-	if (!server) throw new Error("publisher never accepted the subscribe stream");
-	void publisher.runSubscribe(
-		new Subscribe({ id: 0n, broadcast: Path.from("test"), track: "video", priority: 0 }),
-		server,
-	);
-
-	try {
-		const first = hooks.createEmpty(track, 0n);
-		first.writeFrame(textFrame("hello", Timestamp.fromMillis(0)));
-		first.finish();
-		// An errored end past the live edge, which only a received copy forwards: group 1 is still
-		// to come below it.
-		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
-
-		const start = await decodeSubscribeResponse(client.reader, Version.DRAFT_06);
-		expect("start" in start).toBe(true);
-		const pending = decodeSubscribeResponse(client.reader, Version.DRAFT_06);
-		expect(await settlesWithin(pending, clock, Duration.millis(20))).toBe(false);
-
-		const second = hooks.createEmpty(track, 1n);
-		second.writeFrame(textFrame("hello", Timestamp.fromMillis(1)));
-		second.finish();
-		await expect(pending).rejects.toBeDefined();
-	} finally {
-		publisher.close();
-		client.close();
-	}
-});
-
-// A subscription capped short of an errored end is owed no error, so its boundary still goes out.
-test("lite draft-06: a subscription capped short of an errored end gets its boundary", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
-	try {
-		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
-		sub.track.fail(new StreamError(StreamCode.app(7)));
-		for (;;) {
-			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("end" in resp)) continue;
-			expect(resp.end.group).toBe(4n);
-			break;
-		}
-	} finally {
-		await sub.close();
-	}
-});
-
 // Serves one group with its stream open held until `open(ok)`, and returns the pending
 // SUBSCRIBE_END plus the call that lets the open succeed or fail.
 async function heldOpenEnd() {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3705,7 +3423,7 @@ test("lite draft-07: subscribe end precedes a failed stream open", async () => {
 		expect(resp.end.group).toBe(1n);
 		const dropped = await held.next();
 		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end, dropped.drop.error]).toEqual([0n, 1n, 0]);
+		expect([dropped.drop.start, dropped.drop.end]).toEqual([0n, 1n]);
 	} finally {
 		held.close();
 	}
@@ -3713,7 +3431,7 @@ test("lite draft-07: subscribe end precedes a failed stream open", async () => {
 
 // A stream that fails after its FIN may have lost its header, so the group is still dropped.
 test("lite draft-07: a group whose close fails is dropped", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3750,7 +3468,7 @@ test("lite draft-07: a group whose close fails is dropped", async () => {
 		if (!("end" in end)) throw new Error("expected SUBSCRIBE_END");
 		const dropped = await decodeSubscribeResponse(client.reader, Version.DRAFT_07);
 		if (!("drop" in dropped)) throw new Error("expected SUBSCRIBE_DROP");
-		expect([dropped.drop.start, dropped.drop.end, dropped.drop.error]).toEqual([0n, 1n, 0]);
+		expect([dropped.drop.start, dropped.drop.end]).toEqual([0n, 1n]);
 	} finally {
 		publisher.close();
 		client.close();
@@ -3758,7 +3476,7 @@ test("lite draft-07: a group whose close fails is dropped", async () => {
 });
 
 test("blocked DROP responses stop opening later groups", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("test"));
@@ -3841,6 +3559,46 @@ type Served = {
 	endDelta?: bigint;
 };
 
+/** Drain one group stream, returning its header, frames and end; `meta` reads sizes in place of payloads. */
+async function readServed(stream: ReadableStream<Uint8Array>, version: Version, meta = false): Promise<Served> {
+	const reader = new Reader(stream, undefined, version);
+	await reader.u53(); // stream type
+	const header = await GroupMessage.decode(reader, version);
+
+	const payloads: string[] = [];
+	// A metadata subscription's frames carry their plain sizes, and no payload.
+	const sizes: number[] = [];
+	const times: bigint[] = [];
+	let end: bigint | undefined;
+	let endDelta: bigint | undefined;
+	// Lite-07 omits frame 0's delta, counts a later stream's first from the group's start, and
+	// GROUP_END from the last frame.
+	const lengthFirst = hasLengthFirst(version);
+	let ts = lengthFirst ? header.key : 0n;
+	let implicit = lengthFirst && header.frameStart === 0;
+	while (!(await reader.done())) {
+		// Each frame is a zigzag timestamp delta, then a length-prefixed payload. Lite-07
+		// leads with the size plus one instead, where 0 is GROUP_END and its End delta, and
+		// carries the timestamp deltas unsigned.
+		const length = lengthFirst ? (await reader.u53()) - 1 : undefined;
+		if (length === -1) {
+			endDelta = await reader.u62();
+			end = ts + endDelta;
+			continue;
+		}
+		const raw = implicit ? 0n : await reader.u62();
+		ts += lengthFirst ? raw : (raw >> 1n) ^ -(raw & 1n);
+		implicit = false;
+		times.push(ts);
+		const size = length ?? (await reader.u53());
+		if (meta) sizes.push(size);
+		else payloads.push(new TextDecoder().decode(await reader.read(size)));
+	}
+	const served = { key: header.key, frameStart: header.frameStart, payloads };
+	if (meta) return { ...served, sizes, times, end, endDelta };
+	return lengthFirst ? { ...served, times, end, endDelta } : served;
+}
+
 /**
  * Serves `groups` (frame payloads per group, keyed by sequence) under `bounds`, and
  * reports every group stream that reached the wire plus the resolved
@@ -3904,17 +3662,7 @@ async function serve(
 			const next = await read;
 			if (next.done) break;
 
-			const stream = new Reader(next.value, undefined, Version.DRAFT_06);
-			await stream.u53(); // stream type
-			const header = await GroupMessage.decode(stream, Version.DRAFT_06);
-
-			const payloads: string[] = [];
-			while (!(await stream.done())) {
-				// Each frame is a zigzag timestamp delta, then a length-prefixed payload.
-				await stream.u62();
-				payloads.push(new TextDecoder().decode(await stream.read(await stream.u53())));
-			}
-			served.push({ key: header.key, frameStart: header.frameStart, payloads });
+			served.push(await readServed(next.value, Version.DRAFT_06));
 		}
 
 		let start: bigint | undefined;
@@ -4210,10 +3958,19 @@ test("lite draft-05: a group waiting for a stream slot survives the track finish
 // millisecond. The varint encoder converts with `BigInt`, which throws on a fraction,
 // and `runProbe`'s catch would then close the probe stream for the rest of the
 // session. Drive the real loop so removing the rounding fails this test.
-test("runProbe rounds a fractional smoothedRtt instead of killing the stream", async () => {
+// `estimatedSendRate` is a double as well, so it may be fractional, NaN, or infinite.
+const PROBE_RATES: [string, number, number | undefined][] = [
+	["a whole", 1_000_000, 1_000_000],
+	["a fractional", 1_000_000.6, 1_000_001],
+	["a zero", 0, 1],
+	["a NaN", Number.NaN, undefined],
+	["an infinite", Number.POSITIVE_INFINITY, undefined],
+	["a negative", -5, undefined],
+];
+test.each(PROBE_RATES)("runProbe rounds a fractional smoothedRtt and sanitizes %s send rate", async (_, rate, want) => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN_05, {
-		stats: { estimatedSendRate: 1_000_000, smoothedRtt: 12.34 },
+		stats: { estimatedSendRate: rate, smoothedRtt: 12.34 },
 	});
 	const publisher = new Publisher(pair.server, Version.DRAFT_05, randomHop());
 
@@ -4230,7 +3987,7 @@ test("runProbe rounds a fractional smoothedRtt instead of killing the stream", a
 		const probe = await clock.drive(ProbeMessage.decodeMaybe(client.reader, Version.DRAFT_05));
 		expect(probe).toBeDefined();
 		expect(probe?.rtt).toBe(12);
-		expect(probe?.bitrate).toBe(1_000_000);
+		expect(probe?.bitrate).toBe(want);
 	} finally {
 		client.close();
 		await probing;
@@ -4958,237 +4715,6 @@ test("lite draft-06: a grant that shrinks while the broadcast resolves resets th
 	}
 });
 
-// A fetch holds its grant watch until the last frame: a group can stay open as long as its
-// track, so a check at accept alone would keep serving after a shrink.
-test("lite draft-06: a grant that shrinks mid-fetch resets the fetch", async () => {
-	const pair = createMockTransportPair(ALPN_06);
-	const origin = new OriginProducer();
-	const grant = new Signal<Grant | undefined>(grantOf("live"));
-	const publisher = new Publisher(pair.server, Version.DRAFT_06, randomHop(), origin.consume(), {
-		grant,
-		ready: Promise.resolve(),
-	});
-
-	const broadcast = publish(origin, Path.from("live"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	// Left open, so the fetch is still serving when the grant shrinks.
-	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame(textFrame("first"));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_06 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_06);
-	if (!server) throw new Error("publisher never accepted the fetch stream");
-
-	const resets = spyOn(Writer.prototype, "reset");
-	try {
-		const msg = new Fetch({ broadcast: Path.from("live"), track: "video", priority: 0, group: 0n });
-		const serving = publisher.runFetch(msg, server);
-		// The first frame is on the wire before the grant shrinks.
-		await client.reader.u8();
-
-		grant.set(grantOf("other"));
-		await serving;
-
-		expect(unauthorizedResets(resets)).toContain("unauthorized: live");
-	} finally {
-		resets.mockRestore();
-		group.finish();
-		publisher.close();
-		client.close();
-		broadcast.close();
-		origin.close();
-	}
-});
-
-// A FIN would tell the requester the prefix it got is the whole group.
-test("lite draft-07: a fetch whose max age gives up partway resets as too old", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
-	const broadcast = publish(origin, Path.from("live"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }));
-	const frame = (ms: number) => ({ payload: new TextEncoder().encode("x"), timestamp: Timestamp.fromMillis(ms) });
-	// Left open, so the fetch is still serving when the track runs on.
-	const open = hooks.createEmpty(track, 0n);
-	open.writeFrame(frame(0));
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
-	const server = await Stream.accept(pair.server, Version.DRAFT_07);
-	if (!server) throw new Error("publisher never accepted the fetch stream");
-
-	const resets = spyOn(Writer.prototype, "reset");
-	try {
-		const msg = new Fetch({
-			broadcast: Path.from("live"),
-			track: "video",
-			priority: 0,
-			group: 0n,
-		});
-		const serving = publisher.runFetch(msg, server);
-		// The first frame is on the wire before the track runs a second past its successor.
-		await client.reader.u8();
-		for (const ms of [1000, 2000]) {
-			const group = hooks.createEmpty(track, BigInt(ms / 1000));
-			group.writeFrame(frame(ms));
-			group.finish();
-		}
-		await serving;
-
-		expect(resets.mock.calls.map(([reason]) => toStreamCode(reason as Error))).toContain(StreamCode.Old);
-	} finally {
-		resets.mockRestore();
-		open.finish();
-		publisher.close();
-		client.close();
-		broadcast.close();
-		origin.close();
-	}
-});
-
-// A fetch sent whole whose FIN the requester has yet to acknowledge still holds the connection, so
-// it resets as too old once the publisher's max age gives the group up, as the Rust `FetchServe` does.
-test("lite draft-07: a fetch sent whole resets as too old when it goes stale unacknowledged", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const origin = new OriginProducer();
-	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
-	const broadcast = publish(origin, Path.from("live"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }));
-	const frame = (ms: number) => ({ payload: new TextEncoder().encode("x"), timestamp: Timestamp.fromMillis(ms) });
-	const whole = hooks.createEmpty(track, 0n);
-	whole.writeFrame(frame(0));
-	whole.finish();
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
-	const incoming = pair.server.incomingBidirectionalStreams.getReader();
-	const accepted = await incoming.read();
-	incoming.releaseLock();
-	if (accepted.done) throw new Error("publisher never accepted the fetch stream");
-	// The FIN is never acknowledged: the close stays pending until the stream resets.
-	const inner = accepted.value.writable.getWriter();
-	let reset: unknown;
-	const { promise: closing, resolve: closed } = Promise.withResolvers<void>();
-	const writable = new WritableStream<Uint8Array>({
-		start(controller) {
-			controller.signal.addEventListener("abort", () => {
-				reset = controller.signal.reason;
-				void inner.abort(controller.signal.reason);
-			});
-		},
-		write: (chunk) => inner.write(chunk),
-		close: () => {
-			closed();
-			return new Promise(() => undefined);
-		},
-	});
-	const server = new Stream({ readable: accepted.value.readable, writable, version: Version.DRAFT_07 });
-
-	try {
-		const msg = new Fetch({
-			broadcast: Path.from("live"),
-			track: "video",
-			priority: 0,
-			group: 0n,
-		});
-		const serving = publisher.runFetch(msg, server);
-		// The whole group and its FIN go out before any successor arrives.
-		await closing;
-		expect(reset).toBeUndefined();
-
-		// Then the track runs a second past its successor, with the FIN still unacknowledged.
-		for (const ms of [1000, 2000]) {
-			const group = hooks.createEmpty(track, BigInt(ms / 1000));
-			group.writeFrame(frame(ms));
-			group.finish();
-		}
-		await serving;
-		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
-	} finally {
-		publisher.close();
-		client.close();
-		broadcast.close();
-		origin.close();
-	}
-});
-
-// A relay serving a FETCH for a broadcast it consumes over the wire judges the reply by the
-// publisher's max age too, against a copy of the track a live reader subscribed, as a Rust relay
-// judges the fetch it landed in that copy's cache.
-test("lite draft-07: a relayed fetch sent whole resets as too old when it goes stale unacknowledged", async () => {
-	// Upstream: the broadcast's origin, consumed by the relay over a session.
-	const upstream = createMockTransportPair(ALPN_07_WIP);
-	const source = new OriginProducer();
-	const broadcast = publish(source, Path.from("live"));
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.millis(500) }));
-	const frame = (ms: number) => ({ payload: new TextEncoder().encode("x"), timestamp: Timestamp.fromMillis(ms) });
-	track.appendGroup(frame(0)).finish();
-	const url = new URL("https://localhost:4443/test");
-	const [session, upstreamServer] = await Promise.all([
-		connectSession({ url, transport: upstream.client }),
-		acceptSession({ transport: upstream.server, url, publish: source.consume() }),
-	]);
-	const front = new Front();
-	front.serve(wireOf(session).consume(Path.from("live")));
-
-	// Downstream: the relay's publisher, answering with the front.
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const origin = new OriginProducer();
-	const dynamic = origin.claim(Path.from("live"));
-	void (async () => {
-		for await (const request of dynamic.requested()) request.serve(front.consumer);
-	})();
-	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
-
-	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
-	const incoming = pair.server.incomingBidirectionalStreams.getReader();
-	const accepted = await incoming.read();
-	incoming.releaseLock();
-	if (accepted.done) throw new Error("publisher never accepted the fetch stream");
-	// The FIN is never acknowledged: the close stays pending until the stream resets.
-	const inner = accepted.value.writable.getWriter();
-	let reset: unknown;
-	const { promise: closing, resolve: closed } = Promise.withResolvers<void>();
-	const writable = new WritableStream<Uint8Array>({
-		start(controller) {
-			controller.signal.addEventListener("abort", () => {
-				reset = controller.signal.reason;
-				void inner.abort(controller.signal.reason);
-			});
-		},
-		write: (chunk) => inner.write(chunk),
-		close: () => {
-			closed();
-			return new Promise(() => undefined);
-		},
-	});
-	const server = new Stream({ readable: accepted.value.readable, writable, version: Version.DRAFT_07 });
-
-	// Another downstream reader, whose own max is far wider, keeps a copy subscribed.
-	const live = front.consumer.track("video").subscribe(withMax({ delay: { max: Duration.millis(3_600_000) } }));
-	try {
-		const msg = new Fetch({ broadcast: Path.from("live"), track: "video", priority: 0, group: 0n });
-		const serving = publisher.runFetch(msg, server);
-		// The whole group and its FIN go out before any successor arrives.
-		await closing;
-		expect(reset).toBeUndefined();
-
-		// Then the track runs a second past its successor upstream, with the FIN still unacknowledged.
-		for (const ms of [1000, 2000]) track.appendGroup(frame(ms)).finish();
-		await serving;
-		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
-	} finally {
-		live.close();
-		publisher.close();
-		client.close();
-		dynamic.close();
-		front.consumer.close();
-		session.close();
-		upstreamServer.close();
-		broadcast.close();
-		source.close();
-		origin.close();
-	}
-});
-
 // A relay answers a downstream TRACK from the copy it holds, and that TRACK keeps the copy, and so its
 // upstream subscription, after the copy's last reader leaves, as a Rust `Resolving` counts as its
 // track's demand while held: the SUBSCRIBE that follows the TRACK then joins the copy rather than
@@ -5196,7 +4722,7 @@ test("lite draft-07: a relayed fetch sent whole resets as too old when it goes s
 test("lite draft-07: a relay keeps its copy's upstream subscription while a downstream TRACK holds it", async () => {
 	using clock = manual();
 	// Upstream: the broadcast's origin, consumed by the relay over a session.
-	const upstream = createMockTransportPair(ALPN_07_WIP);
+	const upstream = createMockTransportPair(ALPN_07);
 	const source = new OriginProducer();
 	const broadcast = publish(source, Path.from("live"));
 	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
@@ -5209,7 +4735,7 @@ test("lite draft-07: a relay keeps its copy's upstream subscription while a down
 	front.serve(wireOf(session).consume(Path.from("live")));
 
 	// Downstream: the relay's publisher, answering with the front.
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const dynamic = origin.claim(Path.from("live"));
 	void (async () => {
@@ -5257,7 +4783,7 @@ async function until(getter: Getter<boolean>, value: boolean): Promise<void> {
 test.each([0, 1])("lite draft-07 reports the cached largest position when starting at time %s", async (start) => {
 	const startGroup = BigInt(start);
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const broadcast = publish(origin, Path.from("quiet"));
@@ -5299,17 +4825,19 @@ test.each([0, 1])("lite draft-07 reports the cached largest position when starti
 // A relay that holds only the first group of a backlog answers with the largest its source
 // reported, so a live joiner downstream starts at the newest group rather than the oldest one
 // the budget serves, and says whether the source reported that group ended.
-test.each([false, true])(
-	"lite draft-07 reports the source's largest position past what a relay holds, ended %p",
-	async (ended) => {
+test.each(["open", "ended", "skipped"])(
+	"lite draft-07 reports the source's %s largest position past what a relay holds",
+	async (state) => {
 		const version = Version.DRAFT_07;
-		const pair = createMockTransportPair(ALPN_07_WIP);
+		const pair = createMockTransportPair(ALPN_07);
 		const origin = new OriginProducer();
 		const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 		const broadcast = publish(origin, Path.from("relayed"));
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 		// The source answered with group 4 as its largest; only group 0 has landed.
+		const ended = state === "ended";
 		hooks.reportedLargest(track, { group: 4n, frame: 0 }, ended);
+		if (state === "skipped") hooks.skipTrackGroups(track, 4n, 5n);
 		const group = hooks.createEmpty(track, 0n);
 		group.writeFrame(textFrame("oldest"));
 		group.finish();
@@ -5317,7 +4845,7 @@ test.each([false, true])(
 		const server = await Stream.accept(pair.server, version);
 		if (!server) throw new Error("missing subscribe stream");
 		const running = publisher.runSubscribe(
-			replaySubscribe({ id: 0n, broadcast: Path.from("relayed"), track: "video", priority: 0 }),
+			replaySubscribe({ id: 0n, broadcast: Path.from("relayed"), track: "video", priority: 0, startGroup: 0n }),
 			server,
 		);
 		try {
@@ -5413,7 +4941,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 
 test("lite-07 SYNCED survives an initial removal and continuous earlier-prefix churn", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const removed = publish(origin, Path.from("z/removed"));
 	const retained = publish(origin, Path.from("z/retained"));
@@ -5642,7 +5170,7 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06]) {
 // `prefix` with the first ANNOUNCE_REQUEST.
 function routedAnswer(origin: OriginProducer, grant?: Signal<Grant | undefined>, prefix = Path.empty()) {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const auth = grant && { grant, ready: Promise.resolve() };
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume(), auth);
 	const readers = new Readers(pair.client, version);
@@ -6386,7 +5914,7 @@ test("a lite-07 request naming a node is served here", async () => {
 // `position_zero_and_exact_group_match`.
 test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
@@ -6486,11 +6014,12 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(whole.frames).toEqual(["f0", "f1", "f2", "f3"]);
 		expect(whole.sawGroupEnd).toBe(true);
 		expect(wholeResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(wholeResponses.some((r) => "drop" in r)).toBe(false);
+		expect(wholeResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 2) Exact Position(500, 0) inside group 0's span [0, 1000) must NOT fall back to group 0.
 		const missResponses = await oneShot(1n, { absolute: 500n, frame: 0 }, { absolute: 501n, frame: 0 });
-		expect(missResponses.some((r) => "drop" in r)).toBe(true);
+		// No group starts there: a key inside a whole group's span is skipped.
+		expect(missResponses.some((r) => "skip" in r)).toBe(true);
 
 		// 3) Frame slice [Position(0, 1), Position(0, 3)) delivers f1, f2 and closes with bare FIN (NO GROUP_END).
 		const sliceGroup = readGroup();
@@ -6501,7 +6030,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(slice.frames).toEqual(["f1", "f2"]);
 		expect(slice.sawGroupEnd).toBe(false);
 		expect(sliceResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(sliceResponses.some((r) => "drop" in r)).toBe(false);
+		expect(sliceResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 3b) Group finished at exact Position End [Position(0, 0), Position(0, 4)) STILL emits GROUP_END + FIN.
 		const exactEndGroup = readGroup();
@@ -6511,7 +6040,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(exactEnd.frames).toEqual(["f0", "f1", "f2", "f3"]);
 		expect(exactEnd.sawGroupEnd).toBe(true);
 		expect(exactEndResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
-		expect(exactEndResponses.some((r) => "drop" in r)).toBe(false);
+		expect(exactEndResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 4) A FIN arriving after the SUBSCRIBE, as when the write and close land in separate STREAM
 		// frames, gets the same responses as one in the SUBSCRIBE's packet.
@@ -6535,7 +6064,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		expect(live.sawGroupEnd).toBe(true);
 		const pastResponses = await past;
 		expect(pastResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
-		expect(pastResponses.some((r) => "drop" in r)).toBe(false);
+		expect(pastResponses.some((r) => given(r) !== undefined)).toBe(false);
 
 		// 6) With a fill handler open, the track's own publisher asks it for a Position past the
 		// live edge at once rather than wait. Mirrors the Rust `TrackState::fills_fetches`.
@@ -6666,7 +6195,7 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 	// the group is not found, so a bounded SUBSCRIBE of it is too, rather than wait on a group the
 	// producer moved past.
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
@@ -6737,11 +6266,7 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		for (let i = 0; i < 5; i++) await yieldNow();
 		write(4n);
 		const drop = (await skipped.responses).find((resp) => "drop" in resp);
-		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end, drop.drop.error] : undefined).toEqual([
-			3n,
-			4n,
-			StreamCode.NotFound,
-		]);
+		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end] : undefined).toEqual([3n, 4n]);
 
 		// 2) A fill asked and still unanswered when the last handler closes brings its group to a later
 		// fetch too.
@@ -6779,7 +6304,7 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 	// alone, so a publisher gating work on `Demand.wanted`, such as an idle encoder, never sees it. One
 	// past the newest group waits for live production, which it then asks for.
 	const version = Version.DRAFT_07;
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const route = origin.route(Path.from("room"));
 	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));

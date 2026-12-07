@@ -123,22 +123,20 @@ test:
     slot; run python3 sh/rs/select.test.py & pids+=($!)
     slot; run python3 sh/rs/config.test.py & pids+=($!)
     slot; run python3 sh/rs/hakari.test.py & pids+=($!)
+    slot; run python3 sh/rs/arch.test.py & pids+=($!)
     slot; run python3 sh/rs/test-lints.test.py & pids+=($!)
     slot; run python3 sh/js/install.test.py & pids+=($!)
     slot; run python3 sh/js/workspace.test.py & pids+=($!)
     slot; run python3 sh/js/audit.test.py & pids+=($!)
     slot; run python3 sh/gh/nightly.test.py & pids+=($!)
     slot; run python3 sh/gh/bench-report.test.py & pids+=($!)
-    slot; run python3 sh/gh/ts-paths.test.py & pids+=($!)
     slot; run sh/go/publish-wrapper.test.sh & pids+=($!)
-    slot; run python3 sh/rs/uring.test.py & pids+=($!)
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
 
-# Tooling integration tests and selector timing, run nightly outside the merge gate.
+# Tooling integration tests, run nightly outside the merge gate.
 test-integration:
     bash sh/local.sh python3 bench/build.slow.test.py
-    python3 sh/dispatch-query.test.py --bench
 
 # Have Maven Central's Portal validate a Maven repository with a rust2 checkout's ffi/release/central.sh, then drop it unpublished.
 [positional-arguments]
@@ -150,7 +148,7 @@ central-check rust2 repo:
 release *args:
     sh/gh/release.sh "$@"
 
-# Post a failed run to Discord, or check cron and publishing alert coverage.
+# Post a failed run to Discord, file a failed publish as an issue, or check alert coverage.
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"

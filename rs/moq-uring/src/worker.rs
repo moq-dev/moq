@@ -78,8 +78,7 @@ pub struct Config {
 	/// [`Handle::metrics`]. Pass one in to hold a copy on the thread that
 	/// spawned the worker, which is how an ops surface scrapes a worker it
 	/// cannot otherwise reach. A [`Metrics`] clone shares one set of counters,
-	/// so give each worker its own. Cloning this config starts a fresh set for
-	/// the cloned worker.
+	/// so give each worker its own.
 	pub metrics: Metrics,
 	/// The most passes over its woken tasks one turn runs before it submits:
 	/// [`PASSES`], which only tests change.
@@ -97,17 +96,6 @@ impl Default for Config {
 		Self {
 			metrics: Metrics::default(),
 			passes: PASSES,
-		}
-	}
-}
-
-impl Clone for Config {
-	fn clone(&self) -> Self {
-		// A cloned construction plan targets a new worker, so its counters must
-		// not be folded into the source worker's per-worker series.
-		Self {
-			metrics: Metrics::default(),
-			passes: self.passes,
 		}
 	}
 }
@@ -941,16 +929,6 @@ mod tests {
 	}
 
 	#[test]
-	fn cloned_config_has_fresh_metrics() {
-		let config = Config::default();
-		let clone = config.clone();
-		assert!(!std::sync::Arc::ptr_eq(
-			config.metrics.counters(),
-			clone.metrics.counters()
-		));
-	}
-
-	#[test]
 	fn a_parked_turn_enters_once() {
 		let Some(mut worker) = worker() else { return };
 		let key = worker.shared.insert(Op::Cancel);
@@ -1032,7 +1010,7 @@ mod tests {
 		let snapshot = worker.handle().metrics().snapshot();
 		assert_eq!(snapshot.sq_full_enters, 1);
 		assert_eq!(snapshot.enters, 1);
-		assert_eq!(snapshot.sqes.sum, u64::from(SQ_ENTRIES));
+		assert_eq!(snapshot.sqes.sum(), u64::from(SQ_ENTRIES));
 		assert_eq!(snapshot.sqes.count(), snapshot.enters);
 		assert_eq!(snapshot.cqes.count(), snapshot.enters);
 	}

@@ -99,7 +99,7 @@ impl Record {
 	/// The lowest pending run's first part nothing reported already, now reported, with why;
 	/// the rest of that run waits its turn.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn next_pending(&mut self) -> Option<(Range<u64>, Hole)> {
+	pub fn next_pending(&mut self, withdrawable: bool) -> Option<(Range<u64>, Hole)> {
 		while let Some((range, pending)) = self
 			.pending
 			.iter()
@@ -107,7 +107,7 @@ impl Record {
 			.map(|(range, pending)| (range.clone(), pending.clone()))
 		{
 			self.pending.remove(range.clone());
-			if let Some(gap) = self.report(range.clone(), &pending.hole, false) {
+			if let Some(gap) = self.report(range.clone(), &pending.hole, withdrawable) {
 				if gap.end < range.end {
 					self.pending.insert(gap.end..range.end, pending.clone());
 				}

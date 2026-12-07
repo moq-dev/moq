@@ -105,7 +105,7 @@ impl RateFilter {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use unix::TcpStats;
+pub(crate) use unix::TcpStats;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use unix::unsent_bound;
 
@@ -127,7 +127,7 @@ mod unix {
 	/// Reports nothing for a non-TCP socket (a Unix socket, say): the `getsockopt`
 	/// simply fails and every metric reads `None`.
 	#[derive(Debug)]
-	pub struct TcpStats {
+	pub(crate) struct TcpStats {
 		fd: OwnedFd,
 		/// Delivery-rate samples, filtered so app-limited ones cannot lower the estimate.
 		#[cfg(target_os = "linux")]
@@ -140,21 +140,13 @@ mod unix {
 
 	impl TcpStats {
 		/// Duplicate `socket`'s descriptor and read statistics from the copy.
-		pub fn new<S: AsFd>(socket: &S) -> io::Result<Self> {
-			Ok(Self::from_fd(socket.as_fd().try_clone_to_owned()?))
-		}
-
-		/// Take ownership of an already-duplicated descriptor.
-		///
-		/// Use this when the socket itself has been moved somewhere unreachable (a
-		/// type-erased HTTP upgrade, for identity) and only the descriptor was kept.
-		pub fn from_fd(fd: OwnedFd) -> Self {
-			Self {
-				fd,
+		pub(crate) fn new<S: AsFd>(socket: &S) -> io::Result<Self> {
+			Ok(Self {
+				fd: socket.as_fd().try_clone_to_owned()?,
 				#[cfg(target_os = "linux")]
 				rate: Default::default(),
 				window: AtomicU32::new(0),
-			}
+			})
 		}
 
 		fn borrow(&self) -> BorrowedFd<'_> {

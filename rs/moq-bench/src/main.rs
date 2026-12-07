@@ -30,7 +30,7 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 
 	anyhow::ensure!(
-		config.client.url.is_some(),
+		config.client.target.url.is_some(),
 		"--connect is required (or set it in the TOML file)"
 	);
 
@@ -70,7 +70,7 @@ async fn generate(config: Config) -> anyhow::Result<()> {
 
 	tracing::info!(
 		connections = count,
-		url = %moq_tokio::RedactedUrl::new(config.client.url.as_ref().unwrap()),
+		url = %moq_tokio::RedactedUrl::new(config.client.target.url.as_ref().unwrap()),
 		"starting benchmark"
 	);
 

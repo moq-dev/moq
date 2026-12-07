@@ -48,7 +48,7 @@ use crate::support::mock::create_mock_session_pair;
 use crate::support::schedule::{self, Schedule};
 use crate::support::{self, AppendNext, Rng};
 
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 /// The only track each broadcast carries, holding one frame.
 const TRACK: &str = "t";

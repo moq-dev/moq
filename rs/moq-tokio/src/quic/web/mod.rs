@@ -33,12 +33,14 @@
 
 // External
 mod error;
+mod message;
 pub mod recv;
 pub mod send;
 mod server;
 mod session;
 
 pub use error::*;
+pub use message::*;
 pub use server::*;
 pub use session::*;
 

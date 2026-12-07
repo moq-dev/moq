@@ -16,7 +16,7 @@ Amended 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): â
 - A rendition that declares no depth keeps today's inference, including #7491's rule.
 - Keep #7491's tests (`tfdt` never steps back across sub-GOP fragments, ffprobe reads every fragment) and add a variable-rate B-frame case with a stall longer than the cadence, whose decode times follow the presentation slots across the stall. `DeclaredClock` derives DTS from observed PTS slots and declared depth without wire DTS, so a gap that only the encoder's own decode times would show is out of reach and not a goal.
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764):
 the exporters break exact timestamp ties four ways. fMP4 gives a frame the
 cadence ([moq-dev/moq#8470](https://github.com/moq-dev/moq/pull/8470)),
 `DecodeClock` nudges the DTS, FLV bumps it, and `DeclaredClock` refuses an

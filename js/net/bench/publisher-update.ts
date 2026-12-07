@@ -12,7 +12,7 @@
 import { randomHop } from "../src/hop.ts";
 import { Publisher } from "../src/lite/publisher.ts";
 import { Subscribe, SubscribeUpdate, type WireRange } from "../src/lite/subscribe.ts";
-import { ALPN_07_WIP, Version } from "../src/lite/version.ts";
+import { ALPN_07, Version } from "../src/lite/version.ts";
 import { createMockTransportPair } from "../src/mock.ts";
 import { Producer as OriginProducer } from "../src/origin.ts";
 import * as Path from "../src/path.ts";
@@ -39,7 +39,7 @@ async function run(ranges: number, edited: number | "steer", updates: number): P
 	const broadcast = origin.route(Path.from("bench")).broadcast;
 	const track = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
 	if (!track) throw new Error("the track already exists");
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const publisher = new Publisher(pair.server, Version.DRAFT_07, randomHop(), origin.consume());
 	const client = await Stream.open(pair.client, { version: Version.DRAFT_07 });
 	const server = await Stream.accept(pair.server, Version.DRAFT_07);

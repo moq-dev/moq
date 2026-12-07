@@ -34,6 +34,7 @@ pub(crate) struct Buffer<K, T> {
 
 enum Handoff<K, T> {
 	Pending(Pending<K, T>),
+	Rejected,
 	Committed(Committed<K, T>),
 }
 
@@ -92,6 +93,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		match self.handoff.as_deref()? {
 			Handoff::Pending(pending) => Some(&pending.engine),
 			Handoff::Committed(_) => Some(&self.active),
+			Handoff::Rejected => None,
 		}
 	}
 
@@ -151,7 +153,21 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		{
 			return Err(Error::Retired);
 		}
-		self.writing(&key).push(key, arrival)
+		if let Some(handoff) = self.handoff.as_deref_mut()
+			&& let Handoff::Pending(pending) = handoff
+			&& pending.keys.contains(&key)
+		{
+			let result = pending.engine.push(key, arrival);
+			if result.is_err() {
+				*handoff = Handoff::Rejected;
+			}
+			return result;
+		}
+		self.active.push(key, arrival)
+	}
+	/// Whether the acquiring publisher's own clock refused a frame.
+	pub fn pending_failed(&self) -> bool {
+		matches!(self.handoff.as_deref(), Some(Handoff::Rejected))
 	}
 	pub fn full<Q: Ord + ?Sized>(&mut self, key: &Q, waiter: &kio::Waiter) -> bool
 	where
@@ -233,6 +249,20 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			Some(Handoff::Pending(pending)) => std::mem::take(&mut pending.held).into_values().collect(),
 			_ => Vec::new(),
 		}
+	}
+
+	/// Reissue a preview held behind a gate that has since opened.
+	pub fn resume_pending(&mut self) -> Option<Ready<K, T>> {
+		let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() else {
+			return None;
+		};
+		let key = pending
+			.held
+			.values()
+			.min_by_key(|ready| (std::cmp::Reverse(ready.generation), ready.decode))?
+			.track
+			.clone();
+		pending.held.remove(&key)
 	}
 
 	/// The new program is emittable. The old program's queued tail is dropped: the switch
@@ -366,6 +396,22 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			.or_else(|| self.active.at(generation, decode))
 	}
 
+	/// Project a section's position on the current clock, including the first section of
+	/// a sparse track. No projection is available while changing clocks.
+	pub(crate) fn placement(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let engine = self.reading(key);
+		let clock = engine.clock?;
+		if engine.acquire.is_some()
+			|| engine
+				.tracks
+				.get(key)
+				.is_some_and(|track| track.restart != restart || track.generation != clock.generation)
+		{
+			return None;
+		}
+		engine.deadline(&clock, decode)
+	}
+
 	#[cfg(test)]
 	pub fn len(&self) -> usize {
 		self.active.len()
@@ -424,6 +470,8 @@ pub(crate) struct Arrival<T> {
 	/// When it was read: the latest it could have arrived, which its freshness is judged on,
 	/// so frames read together do not look fresher than they are.
 	pub read: Instant,
+	/// A run without a media rate keeps its own arrival budget and cannot steer the clock.
+	pub deadline_floor: Option<Instant>,
 	/// When the frame decodes, nondecreasing within a track.
 	pub decode: Decode,
 	/// How many times the source had restarted its timeline when the frame was read.
@@ -898,10 +946,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(Push::Queued);
 		};
 		if let Some(previous) = self.lagging(&key, &arrival) {
-			let deadline = self.deadline(&previous, arrival.decode);
+			let deadline = self.deadline(&previous, arrival.decode).max(arrival.deadline_floor);
 			return Ok(self.queue(key, arrival, previous.generation, deadline, false));
 		}
-		let deadline = self.deadline(&clock, arrival.decode);
+		let deadline = self.deadline(&clock, arrival.decode).max(arrival.deadline_floor);
 		// A track still on an earlier generation, crossing no restart, that the previous clock
 		// refused and the current one does not land is on the old timeline: it is late, and
 		// says nothing about the current clock.
@@ -917,7 +965,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			return Ok(self.queue(key, arrival, generation, None, false));
 		}
 		let shed = deadline.zip(self.shed).is_some_and(|(deadline, shed)| deadline < shed);
-		if self.released.is_some() && !self.delay.is_zero() && !shed {
+		if self.released.is_some() && !self.delay.is_zero() && !shed && arrival.deadline_floor.is_none() {
 			self.steer(&key, deadline, &arrival)?;
 		}
 		Ok(self.queue(key, arrival, clock.generation, deadline, false))
@@ -1075,7 +1123,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// A held frame's deadline on `clock`, and whether it was due before it was read, when
 	/// `acquiring`.
 	fn judge(&self, clock: &Clock, frame: &Arrival<T>, acquiring: bool) -> (Option<Instant>, bool) {
-		let deadline = self.deadline(clock, frame.decode);
+		let deadline = self.deadline(clock, frame.decode).max(frame.deadline_floor);
 		(
 			deadline,
 			acquiring && deadline.is_none_or(|deadline| deadline < frame.read),
@@ -1263,14 +1311,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				series.pop_front();
 			}
 		};
-		self.steer.phase.push_back((at, phase));
+		sample(&mut self.steer.phase, (at, phase));
 		window(&mut self.steer.phase);
 		for (key, &(track, decode)) in &floor.tracks {
-			self.steer
-				.tracks
-				.entry(key.clone())
-				.or_default()
-				.push_back((decode, track));
+			sample(self.steer.tracks.entry(key.clone()).or_default(), (decode, track));
 		}
 		self.steer.tracks.values_mut().for_each(window);
 		self.steer.tracks.retain(|_, series| !series.is_empty());
@@ -1337,6 +1381,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.flatten()
 			.find(|clock| clock.generation == generation)?;
 		self.deadline(&clock, decode)
+	}
+
+	/// Project a deadline without admitting the frame or steering the clock.
+	pub(crate) fn projected(&self, key: &K, restart: u64, decode: Decode) -> Option<Instant> {
+		let track = self.tracks.get(key)?;
+		if self.acquire.is_some() || track.restart != restart {
+			return None;
+		}
+		self.at(track.generation, decode)
 	}
 
 	/// When a frame decoding at `decode` goes out on `clock`, if any instant holds it.
@@ -1717,12 +1770,31 @@ fn since(from: Instant, to: Instant) -> i128 {
 	}
 }
 
-/// The upper envelope of `points`, sorted by time: the slope of its edge over their mean
+/// Keep the window in decode order for expiry and the hull. A change in which track sets
+/// the floor can put its next sample before the previous one.
+fn sample(series: &mut VecDeque<(f64, f64)>, point: (f64, f64)) {
+	if series.back().is_none_or(|&(x, _)| x <= point.0) {
+		series.push_back(point);
+	} else {
+		let index = series.partition_point(|&(x, _)| x <= point.0);
+		series.insert(index, point);
+	}
+}
+
+/// The upper envelope of the decode-ordered samples: the slope of its edge over their mean
 /// time, and where that edge's line is at `now`. A point below the envelope, as queueing
 /// leaves the floor, moves neither unless it lasts past the mean.
 fn envelope(points: &VecDeque<(f64, f64)>, now: f64) -> Option<(f64, f64)> {
-	let mut hull: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+	let mut hull = Vec::with_capacity(points.len());
 	for &(x, y) in points {
+		if let Some(&(last, height)) = hull.last()
+			&& x == last
+		{
+			if y <= height {
+				continue;
+			}
+			hull.pop();
+		}
 		while let [.., (x1, y1), (x2, y2)] = hull[..]
 			&& (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1)
 		{
@@ -1751,6 +1823,15 @@ mod tests {
 	use super::*;
 
 	const DELAY: Duration = Duration::from_millis(100);
+
+	#[test]
+	fn envelope_keeps_the_upper_floor_when_sample_times_cross() {
+		let mut points = VecDeque::new();
+		for point in [(0.0, 0.0), (3.0, 3.0), (1.0, 2.0), (1.0, -1.0)] {
+			sample(&mut points, point);
+		}
+		assert_eq!(envelope(&points, 3.0), Some((0.5, 3.0)));
+	}
 
 	/// A pending publisher cannot clobber active expected tracks or automatic clock jumps.
 	#[kio::test]
@@ -1798,6 +1879,31 @@ mod tests {
 			panic!("A restart ready");
 		};
 		assert_eq!((next.item, next.generation), ("A restart", 1));
+	}
+
+	#[kio::test]
+	async fn a_drifting_pending_clock_can_be_discarded_independently() {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let mut buffer = Buffer::new(Duration::from_millis(500));
+		buffer.start([1], [1]);
+		for frame in 0..3600 {
+			let decode = frame * 500;
+			let at = start.saturating_add(Duration::from_micros(decode * 1001));
+			clock.advance(at);
+			if buffer.push(1, arrival(at, decode, "replacement")).is_err() {
+				break;
+			}
+			while buffer.poll_pending(&kio::Waiter::noop()).is_ready() {}
+		}
+		assert!(buffer.pending_failed());
+		assert!(buffer.poll_pending(&kio::Waiter::noop()).is_pending());
+		buffer.cancel();
+		assert!(!buffer.pending_failed());
+		buffer.push(0, arrival(clock.now(), 0, "active")).unwrap();
+		clock.advance(clock.now().saturating_add(Duration::from_millis(500)));
+		assert_eq!(due(&mut buffer), ["active"]);
 	}
 
 	/// A caller can hold B's first issued item, cancel before adoption, and resume A on its clock.
@@ -1988,6 +2094,7 @@ mod tests {
 			let frame = Arrival {
 				arrived: now,
 				read: now,
+				deadline_floor: None,
 				decode: ms(u64::from(key) * 100_000 + (now - start).as_millis() as u64)
 					.try_into()
 					.unwrap(),
@@ -2126,6 +2233,7 @@ mod tests {
 		Arrival {
 			arrived,
 			read: arrived,
+			deadline_floor: None,
 			decode: ms(decode).try_into().unwrap(),
 			restart: 0,
 			sync: true,
@@ -2930,6 +3038,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3143,6 +3252,7 @@ mod tests {
 			let frame = Arrival {
 				arrived,
 				read: arrived,
+				deadline_floor: None,
 				decode: Timestamp::from_micros(decode.as_micros() as u64)
 					.unwrap()
 					.try_into()
@@ -3285,6 +3395,7 @@ mod tests {
 				let frame = Arrival {
 					arrived,
 					read: arrived,
+					deadline_floor: None,
 					decode: Timestamp::from_micros((decode * 1e6).round() as u64)
 						.unwrap()
 						.try_into()

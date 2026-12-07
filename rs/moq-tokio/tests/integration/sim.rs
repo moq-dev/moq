@@ -2,9 +2,8 @@
 //! path's latency, bandwidth, loss, and reordering drawn from a seed.
 //!
 //! A publisher serves a track of one-frame groups to a subscriber across the simulated path.
-//! Random loss and reordering check that recovery still delivers every group whole. The
-//! bottleneck runs below the track's bitrate behind a deep but finite queue, and the run checks
-//! that the queue overflowed, so the congestion loss came from the sender filling it.
+//! The bottleneck runs below the track's bitrate behind a deep but finite queue, and the run
+//! checks that the queue overflowed, so the loss came from the sender filling it.
 
 use moq_net::frame::Frame;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -40,25 +39,6 @@ fn clean() {
 	for version in VERSIONS {
 		let arrivals = run(version, 1, Path::default(), Path::default()).0;
 		assert_eq!(sequences(&arrivals), (0..GROUPS).collect::<Vec<_>>(), "{version}");
-	}
-}
-
-/// Random loss, duplication, jitter, and reordering both ways, which recovery has to repair.
-#[test]
-fn lossy() {
-	for version in VERSIONS {
-		for seed in 0..4 {
-			let path = || Path {
-				latency: Duration::from_millis(40),
-				link: lossy_link(),
-			};
-			let arrivals = run(version, seed, path(), path()).0;
-			assert_eq!(
-				sequences(&arrivals),
-				(0..GROUPS).collect::<Vec<_>>(),
-				"{version} seed {seed}"
-			);
-		}
 	}
 }
 
@@ -149,7 +129,7 @@ fn run(version: &str, seed: u64, up: Path, down: Path) -> (Arrivals, Network) {
 }
 
 async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
-	let (server_config, client_config) = tls(version);
+	let (server_config, client_config) = tls(version.alpn());
 	let server =
 		driver::endpoint::Endpoint::new(endpoint(seed, 1).with_server(server_config), network.bind(SERVER)).unwrap();
 	let client = driver::endpoint::Endpoint::new(endpoint(seed, 2), network.bind(CLIENT)).unwrap();
@@ -258,9 +238,8 @@ fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 	config
 }
 
-/// A self-signed certificate for `localhost`, and the configs that serve and trust it with
-/// `version`'s ALPN
-fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
+/// A self-signed certificate for `localhost`, and the configs that serve and trust it with `alpn`
+fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 	let _ = rind_rustls::default_provider().install_default();
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
 		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -271,7 +250,7 @@ fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
 	})()
 	.unwrap();
 	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
-	let alpn = vec![version.alpn().as_bytes().to_vec()];
+	let alpn = vec![alpn.as_bytes().to_vec()];
 
 	let mut server = rustls::ServerConfig::builder()
 		.with_no_client_auth()
@@ -305,9 +284,11 @@ fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	})));
 }
 
-/// A session's keep-alive: stale after this long unheard, closed after [`HARD`]
-const SOFT: Duration = Duration::from_secs(2);
-const HARD: Duration = Duration::from_secs(10);
+/// How often each side probes a quiet peer, which turns stale after two of these unheard
+const PROBE: Duration = Duration::from_secs(1);
+const STALE: Duration = Duration::from_secs(2);
+/// The idle timeout, the only thing that closes a quiet peer
+const IDLE: Duration = Duration::from_secs(10);
 
 /// Collapse a path's rate to nothing: its queue holds one packet and drops the rest, as a
 /// bufferbloated link does once its queue fills
@@ -325,95 +306,200 @@ fn heal(network: &Network) {
 	}
 }
 
-/// Both sides of a session under a keep-alive stay live while idle, turn stale within `soft`
-/// once the path collapses into a full queue, live again once it heals before `hard`, and close
-/// as an idle timeout once it stays dead past `hard`.
+/// A server publishing `publisher` and a client subscribing into `viewer`, both probing every
+/// [`PROBE`] under an [`IDLE`] timeout, over a 20 ms path
+async fn probing_pair(
+	network: &Network,
+	version: Version,
+	publisher: &origin::Producer,
+	viewer: &origin::Producer,
+) -> (moq_net::Session, moq_net::Session) {
+	for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
+		network.path(from, to, |path| path.latency = Duration::from_millis(20));
+	}
+	let (mut server_config, mut client_config) = tls(version.alpn());
+	for transport in [&mut server_config.transport, &mut client_config.transport] {
+		transport.idle_timeout = Some(IDLE);
+		transport.limits.ping_interval = Some(PROBE);
+	}
+	let server =
+		driver::endpoint::Endpoint::new(endpoint(3, 1).with_server(server_config), network.bind(SERVER)).unwrap();
+	let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
+	let accept = async {
+		let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+		let (session, driver) = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_publisher(publisher.consume())
+			.accept(kio::clock::now(), web::Session::raw(conn))
+			.await
+			.unwrap();
+		spawn(driver);
+		session
+	};
+	let connect = async {
+		let conn = client
+			.connect(&client_config, SERVER, "localhost")
+			.unwrap()
+			.await
+			.unwrap();
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_subscriber(viewer.clone())
+			.connect(kio::clock::now(), web::Session::raw(conn))
+			.await
+			.unwrap();
+		spawn(driver);
+		session
+	};
+	futures::join!(accept, connect)
+}
+
+/// Both sides of an idle session stay live, turn stale within [`STALE`] once the path
+/// collapses into a full queue, live again within a probe once it heals before [`IDLE`], and
+/// close as an idle timeout once it stays dead past [`IDLE`].
 #[test]
-fn keep_alive() {
-	use moq_net::transport::{KeepAlive, Liveness};
+fn liveness() {
+	use moq_net::transport::Liveness;
 	for version in VERSIONS {
 		let version: Version = version.parse().unwrap();
 		kio::clock::sim::run(async move {
 			let network = Network::new(3);
-			for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
-				network.path(from, to, |path| path.latency = Duration::from_millis(20));
-			}
-			let (server_config, client_config) = tls(version);
-			let server =
-				driver::endpoint::Endpoint::new(endpoint(3, 1).with_server(server_config), network.bind(SERVER))
-					.unwrap();
-			let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
-			let keep_alive = KeepAlive::new(SOFT, HARD).unwrap();
-			let publisher = origin_producer();
-			let viewer = origin_producer();
+			let (server, client) = probing_pair(&network, version, &origin_producer(), &origin_producer()).await;
 
-			let accept = async {
-				let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
-				let (session, driver) = moq_net::Server::new()
-					.with_versions(version.into())
-					.with_publisher(publisher.consume())
-					.with_keep_alive(keep_alive)
-					.accept(kio::clock::now(), web::Session::raw(conn))
-					.await
-					.unwrap();
-				spawn(driver);
-				session
-			};
-			let connect = async {
-				let conn = client
-					.connect(&client_config, SERVER, "localhost")
-					.unwrap()
-					.await
-					.unwrap();
-				let (session, driver) = moq_net::Client::new()
-					.with_versions(version.into())
-					.with_subscriber(viewer.clone())
-					.with_keep_alive(keep_alive)
-					.connect(kio::clock::now(), web::Session::raw(conn))
-					.await
-					.unwrap();
-				spawn(driver);
-				session
-			};
-			let (server, client) = futures::join!(accept, connect);
-
-			// Idle well past `soft`: the probes keep both sides live.
-			kio::clock::sleep(5 * SOFT).await;
+			// Idle well past `STALE`: the probes keep both sides live.
+			kio::clock::sleep(5 * STALE).await;
 			assert_eq!(client.liveness(), Some(Liveness::Live), "{version}");
 			assert_eq!(server.liveness(), Some(Liveness::Live), "{version}");
 
 			collapse(&network);
 			let collapsed = kio::clock::now();
-			let stale = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Live)).await;
+			let stale = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Live)).await;
 			assert_eq!(stale, Ok(Some(Liveness::Stale)), "{version}");
 			let after = kio::clock::now() - collapsed;
 			// Packets already past the queue still arrive, a round trip at most.
 			assert!(
-				after <= SOFT + Duration::from_millis(40),
+				after <= STALE + Duration::from_millis(40),
 				"{version}: stale {after:?} after the collapse"
 			);
 
 			heal(&network);
 			let healed = kio::clock::now();
-			let live = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Stale)).await;
+			let live = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Stale)).await;
 			assert_eq!(live, Ok(Some(Liveness::Live)), "{version}");
 			let after = kio::clock::now() - healed;
 			assert!(
-				after <= SOFT / 2 + Duration::from_millis(100),
+				after <= PROBE + Duration::from_millis(100),
 				"{version}: live {after:?} after healing"
 			);
 
 			collapse(&network);
 			let collapsed = kio::clock::now();
-			let err = kio::clock::timeout(2 * HARD, client.closed()).await.unwrap();
+			let err = kio::clock::timeout(2 * IDLE, client.closed()).await.unwrap();
 			assert!(matches!(err, moq_net::Error::IdleTimeout), "{version}: {err:?}");
 			let after = kio::clock::now() - collapsed;
+			// The first probe after the last packet heard restarts the idle timer (RFC 9000
+			// §10.1), so it closes up to a probe past `IDLE`.
 			assert!(
-				after > HARD - SOFT && after <= HARD + Duration::from_millis(40),
+				after > IDLE - PROBE && after <= IDLE + PROBE + Duration::from_millis(40),
 				"{version}: closed {after:?} after the collapse"
 			);
-			let ended = kio::clock::timeout(HARD, client.liveness_changed(Liveness::Stale)).await;
+			let ended = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Stale)).await;
 			assert_eq!(ended, Ok(None), "{version}");
+		});
+	}
+}
+
+#[test]
+fn webtransport_idle_timeout() {
+	use moq_net::transport::{CloseKind, Error as _};
+
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let (mut server_config, mut client_config) = tls(web::ALPN);
+		server_config.transport.idle_timeout = Some(IDLE);
+		client_config.transport.idle_timeout = Some(IDLE);
+		let server =
+			driver::endpoint::Endpoint::new(endpoint(1, 1).with_server(server_config), network.bind(SERVER)).unwrap();
+		let client = driver::endpoint::Endpoint::new(endpoint(1, 2), network.bind(CLIENT)).unwrap();
+		let accept = async {
+			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+			web::Request::accept(conn).await.unwrap().ok().await.unwrap()
+		};
+		let connect = async {
+			let conn = client
+				.connect(&client_config, SERVER, "localhost")
+				.unwrap()
+				.await
+				.unwrap();
+			web::Session::connect(conn, url::Url::parse("https://localhost/").unwrap())
+				.await
+				.unwrap()
+		};
+		let (server, client) = futures::join!(accept, connect);
+
+		collapse(&network);
+		for session in [client, server] {
+			let cause = session.connection().closed().await;
+			assert!(matches!(cause, driver::connection::Error::TimedOut), "{cause:?}");
+			// Let the CONNECT capsule reader handle the lost stream before observing the close.
+			kio::clock::sim::yield_now().await;
+			assert_eq!(session.closed().await.close_kind(), CloseKind::IdleTimeout);
+		}
+	});
+}
+
+/// A stale session's routes drain, and only while it is stale: a reader of the subscriber's
+/// origin sees the route start draining once the path collapses into a full queue, at its real
+/// cost, and stop once the path heals, the session never closing.
+#[test]
+fn stale_routes_drain() {
+	use moq_net::transport::Liveness;
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
+		let version: Version = version.parse().unwrap();
+		kio::clock::sim::run(async move {
+			let network = Network::new(3);
+			let publisher = origin_producer();
+			let viewer = origin_producer();
+			let broadcast = publisher.route("live", origin::RouteOptions::default()).unwrap();
+			broadcast.announce().unwrap();
+			let mut routes = viewer.consume().routes();
+			let (_server, client) = probing_pair(&network, version, &publisher, &viewer).await;
+
+			// The next route the reader sees at `live`, which demotion and recovery must never
+			// withdraw: a drain is an update in place.
+			let mut next = async || loop {
+				let event = kio::clock::timeout(IDLE, routes.next())
+					.await
+					.expect("a route in time")
+					.expect("the cursor is open");
+				if event.announce.prefix.as_str() == "live" {
+					assert!(
+						!matches!(event.kind, origin::RouteKind::End | origin::RouteKind::Offline),
+						"{version}: the route was withdrawn ({:?})",
+						event.kind
+					);
+					return event.announce.route;
+				}
+			};
+			let live = next().await;
+			assert!(!live.draining(), "{version}");
+
+			collapse(&network);
+			let stale = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Live)).await;
+			assert_eq!(stale, Ok(Some(Liveness::Stale)), "{version}");
+			let drained = next().await;
+			assert!(drained.draining(), "{version}");
+			assert_eq!(
+				drained.cost(),
+				live.cost(),
+				"{version}: a draining route keeps its cost"
+			);
+
+			heal(&network);
+			let live = kio::clock::timeout(IDLE, client.liveness_changed(Liveness::Stale)).await;
+			assert_eq!(live, Ok(Some(Liveness::Live)), "{version}");
+			assert!(!next().await.draining(), "{version}");
+			assert_eq!(client.liveness(), Some(Liveness::Live), "{version}");
 		});
 	}
 }

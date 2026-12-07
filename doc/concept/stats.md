@@ -9,9 +9,9 @@ A relay publishes its traffic counters as ordinary MoQ broadcasts, so any
 subscriber can read them: a dashboard, a billing meter, an aggregator in
 another region. This page is the wire contract for those broadcasts, enough to
 read them in any language. [`moq-stats`](https://docs.rs/moq-stats) is the Rust
-producer and consumer, [`@moq/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
-the JavaScript consumer (node discovery, typed frames, and bucket runs followed
-through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
+producer and consumer, [`js/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
+an unpublished JavaScript consumer (node discovery, typed frames, and bucket runs
+followed through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
 section turns it on.
 
 ## Media reports
@@ -29,8 +29,10 @@ The shared schemas are `hang::{stats, echo}::Snapshot` and
 Container-specific sections can sit beside `transport` and `renditions`.
 Counters are cumulative; readers derive rates over an interval and treat a
 replacement or decrease as a reset. Bitrate, latency, RTT, estimated rate,
-and sample age are gauges. Loss is cumulative lost bytes and packets,
-with unavailable transport measurements absent. Missing rendition counters
+and sample age are gauges. Loss is cumulative lost bytes and packets, and
+`sentBytes` is the bytes the connection sent across every broadcast it
+carries, `uptime` is the reporter's monotonic clock in milliseconds, with
+unavailable transport measurements absent. Missing rendition counters
 mean zero, and JavaScript preserves omission. A known-zero gauge or transport
 measurement stays explicit, so it remains distinct from unavailable.
 
@@ -41,8 +43,13 @@ bytes it writes to each rendition, and video keyframes; an export counts what
 it reads and records its newest arrival. In the browser, `<moq-publish stats>`
 and `echo-path` do the same for the [publisher](/lib/js/publish#stats-and-feedback),
 and `<moq-watch echo>` reports what its [player](/lib/js/watch#feedback)
-received, decoded, and played, with only the PROBE round-trip time as its
-transport. See the
+received, decoded, and played. Both reporters include uptime, PROBE RTT when
+available, and any loss counters their browser’s WebTransport implementation
+exposes. No shipping browser exposes WebTransport sent bytes or loss counters
+today, so a browser publisher's `loss` and `headroom` grade
+[`unknown`](#health). A publisher's `rate` is its transport's send estimate,
+beside its sent bytes; a viewer's is the peer's PROBE estimate of what it
+receives. See the
 [hang draft](/draft/moq-hang#media-stats) for track framing, field units, and
 the feedback convention.
 
@@ -128,7 +135,10 @@ consecutive reports: `publisher` takes a pair of `stats` snapshots, `viewer` a
 pair of `.echo` snapshots. Each report names the broadcast it was read from
 (its path and identity), which observed every number in it; the caller states the
 interval between the two and how long ago the newer one arrived, as a `Duration`
-in both languages. Both languages compute the same result from the shared
+in both languages. `Sample::with_uptime` and `withUptime` take the interval from the
+two reports' `transport.uptime`s instead, which the time between arrivals cannot
+replace: a congested report arrives late and in a burst. A report without an
+uptime, or one that did not advance, has nothing to diff against. Both languages compute the same result from the shared
 fixtures in `rs/hang/fixtures/health.json`.
 
 The result holds the deltas over the interval (frames, bytes, and bitrate per
@@ -147,8 +157,8 @@ Container sections such as `mpegts` are not read.
 | Input | Role | Value | Degraded | Unhealthy |
 | --- | --- | --- | --- | --- |
 | `rtt` | both | Round-trip time, ms. | 300 | 800 |
-| `loss` | publisher | Transport bytes lost per media byte sent. | 0.02 | 0.1 |
-| `headroom` | publisher | Estimated `rate` over the media bitrate sent. | below 1.5 | below 1 |
+| `loss` | publisher | Transport bytes lost per byte the connection sent. | 0.02 | 0.1 |
+| `headroom` | publisher | Estimated `rate` over the bitrate the connection sent. | below 1.5 | below 1 |
 | `skipped` | publisher | Frames skipped, as a share of frames sent or skipped. | 0.01 | 0.05 |
 | `late` | viewer | Late frames per frame received. | 0.01 | 0.05 |
 | `errors` | viewer | Decode errors per frame received. | 0.01 | 0.05 |
@@ -156,12 +166,20 @@ Container sections such as `mpegts` are not read.
 
 These are defaults the caller can override, as is the five-second stale limit.
 A viewer's loss counters describe its own uplink, so they are reported but not
-graded. Loss and headroom divide the connection's transport counters by the
-report's own media, so they hold when the broadcast is the only one its
-connection publishes. The transport limits were measured on one paced TS feed
-through a shaped link over five-second intervals. The rendition limits are not
-measured against real traffic, and no CLI viewer reports `late`, `errors`, or
-`stalled`.
+graded. Loss and headroom divide the connection's loss and rate by the change in its
+`sentBytes`, so they hold however many broadcasts it carries; a report without
+`sentBytes`, or one whose previous transport sample is stale, leaves both
+`unknown`. The counters span the interval between the two reports, widened by
+the earlier report's transport `age` and narrowed by the later's: native QUIC
+counters are cached samples that the session refreshes after a read, so a reader
+polling once a second reads samples about a second old, which `age` reports.
+Native QUIC counts overhead and retransmissions in `sentBytes` and a
+browser's WebTransport does not. The transport limits were measured on one paced TS feed
+through a shaped link over five-second intervals, dividing by media bytes. In a browser test with 30 fps video targeting 1.5 Mb/s,
+a 1 Mb/s uplink with 40 ms one-way delay and a 100 ms queue yielded 17% and
+3% late frames in successive five-second windows. On loopback both
+intervals had zero late frames. The CLI viewer does not report `late`,
+`errors`, or `stalled`.
 
 A publisher whose link falls below its media rate sends no report at all,
 since its report track sits below every media track. Its health goes stale
@@ -430,7 +448,7 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `announced_bytes` | The broadcast name's length, summed over each announce and unannounce. Not part of `bytes`. |
 | `broadcasts_started` / `broadcasts_ended` | On egress (`publisher`), a session's first subscription to the broadcast and its last one closing. Started minus ended is the viewer count. Ingress (`subscriber`) leaves both at zero: it does not count viewers. |
 | `subscriptions_started` / `subscriptions_ended` | Track subscriptions opened and closed. |
-| `fetches` | Group fetches requested, including ones that found nothing: a `FETCH`, or a `moq-lite-07-wip` subscription naming every group it reads, which counts in neither `subscriptions_started` nor the viewer count. Their payload counts in `bytes`, `frames`, and `groups`. |
+| `fetches` | Group fetches requested, including ones that found nothing: a `FETCH`, or a `moq-lite-07` subscription naming every group it reads, which counts in neither `subscriptions_started` nor the viewer count. Their payload counts in `bytes`, `frames`, and `groups`. |
 | `bytes` / `frames` / `groups` | Payload delivered. `bytes` includes datagram payloads. |
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |

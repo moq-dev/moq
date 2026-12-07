@@ -217,6 +217,49 @@ describe("Renderer", () => {
 		});
 	}
 
+	it("owns a frame across animation, redraw and cancellation", async () => {
+		const released: number[] = [];
+		let next = 0;
+		function owned(): VideoFrame {
+			const id = ++next;
+			return {
+				...frame(),
+				clone() {
+					if (released.includes(id)) throw new Error("clone after close");
+					return owned();
+				},
+				close() {
+					released.push(id);
+				},
+			} as VideoFrame;
+		}
+		const original = owned();
+		const source = new Signal(original);
+		const display = new Signal({ width: 20, height: 20 });
+		const renderer = new Renderer({
+			canvas: new FakeCanvas() as unknown as HTMLCanvasElement,
+			backend: "2d",
+			frame: source,
+			display,
+		});
+		try {
+			await settle();
+			original.close();
+			paint();
+			display.set({ width: 30, height: 30 });
+			await settle();
+			paint();
+			const latest = owned();
+			source.set(latest);
+			await settle();
+			latest.close();
+		} finally {
+			renderer.close();
+		}
+		expect(paint()).toBe(0);
+		expect(released.sort()).toEqual(Array.from({ length: next }, (_, i) => i + 1).sort());
+	});
+
 	it("picks WebGPU where it can import a VideoFrame", async () => {
 		gpu.adapters = [{}];
 		const canvas = new FakeCanvas();

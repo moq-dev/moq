@@ -1,6 +1,5 @@
 //! The track-free half of stream consuming: frame payloads in, records out.
 
-use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
@@ -14,7 +13,7 @@ use crate::Result;
 /// [`Encoder`](super::Encoder).
 pub struct Decoder<T> {
 	/// Reused key buffers for refusing a record that repeats a key.
-	check: RefCell<crate::strict::Scratch>,
+	check: crate::strict::Scratch,
 	_marker: PhantomData<fn() -> T>,
 }
 
@@ -22,7 +21,7 @@ impl<T> Decoder<T> {
 	/// Create a decoder.
 	pub fn new(_config: Config) -> Self {
 		Self {
-			check: RefCell::default(),
+			check: Default::default(),
 			_marker: PhantomData,
 		}
 	}
@@ -31,7 +30,7 @@ impl<T> Decoder<T> {
 impl<T: DeserializeOwned> Decoder<T> {
 	/// Decode the next frame payload back into a record.
 	pub fn decode(&mut self, payload: &[u8]) -> Result<T> {
-		crate::strict::check(payload, &self.check)?;
+		crate::strict::check(payload, &mut self.check)?;
 		Ok(serde_json::from_slice(payload)?)
 	}
 }
@@ -49,8 +48,7 @@ mod test {
 		for n in 0..20 {
 			let value = json!({ "group": n, "pts": n * 2_000 });
 			let record = encoder.encode(&value).unwrap();
-			assert_eq!(decoder.decode(record.payload()).unwrap(), value);
-			record.commit();
+			assert_eq!(decoder.decode(&record).unwrap(), value);
 		}
 	}
 
@@ -70,13 +68,12 @@ mod test {
 	/// A record carries no shared state, so a dropped one leaves a gap in the log rather than an
 	/// undecodable stream, and the encoder keeps going.
 	#[test]
-	fn an_uncommitted_record_does_not_stop_the_encoder() {
+	fn a_dropped_record_does_not_stop_the_encoder() {
 		let mut encoder = Encoder::<Value>::new(Config::default());
 		drop(encoder.encode(&json!({ "n": 0 })).unwrap());
 
 		let record = encoder.encode(&json!({ "n": 1 })).expect("records are independent");
 		let mut decoder = Decoder::<Value>::new(Config::default());
-		assert_eq!(decoder.decode(record.payload()).unwrap(), json!({ "n": 1 }));
-		record.commit();
+		assert_eq!(decoder.decode(&record).unwrap(), json!({ "n": 1 }));
 	}
 }

@@ -48,9 +48,8 @@ pub enum Error {
 	#[error("invalid OpusHead channel mapping table")]
 	InvalidMappingTable,
 
-	/// A channel mapping family the operation cannot carry: family 0 given to
-	/// [`Mapping::new`], which has no table, or a container with no room for
-	/// the mapping, such as family 3's demixing matrix in an fMP4 `dOps`.
+	/// A channel mapping family [`Mapping::new`] refuses: family 0, which has no
+	/// table, or family 3, whose demixing matrix stands where the table goes.
 	#[error("unsupported channel mapping family {0}")]
 	UnsupportedMappingFamily(u8),
 }
@@ -352,6 +351,21 @@ mod tests {
 				),
 				"{channels} channels in family {family}"
 			);
+		}
+	}
+
+	/// A family 3 head holds a demixing matrix where the table goes; reading it as a
+	/// table would import projected ambisonics as plain channels.
+	#[test]
+	fn parse_refuses_mapping_family_three() {
+		// A whole matrix's leading bytes, and one cut short.
+		for tail in [&[2, 2, 0, 1, 2, 3][..], &[2, 2, 0]] {
+			let mut bytes = head(1, 4, 0, 3);
+			bytes.extend_from_slice(tail);
+			assert!(matches!(
+				Config::parse(&mut bytes.as_slice()),
+				Err(Error::UnsupportedMappingFamily(3))
+			));
 		}
 	}
 

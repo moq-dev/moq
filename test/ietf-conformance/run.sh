@@ -57,7 +57,7 @@ start_relay() {
 level = "info"
 [listen]
 bind = "127.0.0.1:$port"
-version = ["moq-transport-$version", "moq-lite-07-wip"]
+version = ["moq-transport-$version", "moq-lite-07"]
 tls.cert = ["$HARNESS_RUN/cert.pem"]
 tls.key = ["$HARNESS_RUN/key.pem"]
 [web.http]
@@ -70,7 +70,7 @@ EOF
 [cluster]
 connect = ["https://127.0.0.1:$seed/"]
 [connect]
-version = ["moq-lite-07-wip"]
+version = ["moq-lite-07"]
 [connect.tls]
 root = ["$HARNESS_RUN/cert.pem"]
 EOF

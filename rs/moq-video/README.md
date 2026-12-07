@@ -39,19 +39,48 @@ Per-platform, picked at compile time:
   access is available (build 20348+) and granted.
 
 `capture::cameras()` lists AVFoundation, V4L2, or Media Foundation cameras with
-identifiers accepted by `capture::Source::Camera`. With the `pipewire` feature,
+identifiers accepted by `capture::Source::Camera`, and each camera's
+`CameraKind` (built in, external, phone, or virtual) where the
+system says. With the `pipewire` feature,
 a Linux webcam that PipeWire fronts lists as `pipewire:<node name>` rather than
 `/dev/videoN`, because PipeWire lets several clients share it, and the default
-camera is PipeWire's when it lists one, else `/dev/video0`. `capture::displays()` does
-the same for macOS, Windows, and X11 displays. `capture::windows()` lists macOS,
-Windows, and X11 windows. Wayland display selection stays in the desktop portal
-picker, which does not expose a stable display identifier; ask it with
-`capture::Source::Portal`.
+camera is PipeWire's when it lists one, else `/dev/video0`.
 
-Windows `display:N` selectors are enumeration indices, not persistent monitor
-identities. Switching from Desktop Duplication to WGC can change which monitor
-a saved selector names. Run `moq devices` again and reselect the intended display
-after upgrading.
+`capture::desktop()` lists what a picker shows in one call on macOS, Windows,
+and X11: the displays, the windows, and the apps that own them. Each app has an
+identity that survives a restart (the bundle identifier on macOS, the
+application user model id or executable path on Windows, the `WM_CLASS` class
+on X11) and a name, and `capture::icon(app, size)` fetches its icon as RGBA
+pixels. Each window carries a placement per display it shows on, in that
+display's pixels. Display ids name a display for as long as it stays connected,
+and across reconnects where the system can tell it apart: its display UUID on
+macOS, its graphics adapter's device path and connector (target id) on Windows,
+which hold while the monitor sleeps and across reboots, and
+`x11:<RandR monitor name>` on X11.
+
+`capture::Watch::desktop` and `capture::Watch::cameras` follow those lists,
+waking with the whole list on each change and keeping each item's id while it
+stays listed. Windows and X11 hear of every change from the system; on macOS,
+`WindowEvents::Accessibility` does too when the process holds that permission,
+and `WindowEvents::Relist` lists once a second instead.
+
+On a Wayland session, `capture::desktop()`, `capture::icon`, and
+`capture::Watch::desktop` return `Error::Unsupported`, even with XWayland
+running: the desktop portal picker owns displays and windows there and exposes
+no stable identifier, so ask it with `capture::Source::Portal`. Cameras list and
+watch as they do elsewhere.
+
+### Pictures
+
+A picker's preview is an ordinary capture opened small and slow: a thumbnail
+`Config::width` and `Config::height`, a `Config::framerate` of 1, and
+`Output::Cpu`. Measured in-process for one display at one picture per second:
+
+| Desktop | Display | Picture | CPU |
+|---|---|---|---|
+| macOS (ScreenCaptureKit scales it) | 1920x1080 | 320x180 | 0.05% of a core |
+| Windows (debug build) | 2560x1440 | 320x180 | 0.57% of a core |
+| X11 (server's copy not counted; release build) | 1920x1080 | 320x180 | 1.1% of a core |
 
 Embedded applications can consume raw capture without creating a MoQ
 broadcast:
@@ -75,23 +104,26 @@ drops rather than latency. `read` ends with `None` when the source stopped for
 a benign reason, such as a window resize, so reopen to follow it. Permission
 denial and a source disappearing are terminal, reported as
 `Error::PermissionDenied` and `Error::SourceUnavailable`.
-On Windows, opening an already minimized window returns `Error::SourceUnavailable`.
-After capture starts, receiving no usable first frame within five seconds also
-returns `Error::SourceUnavailable` and releases the capture session.
-An established capture pauses while the window is minimized. Unchanged Windows
-content repeats the last owned GPU texture at the configured frame rate, with
-advancing presentation timestamps, so a static share remains live.
+On Windows, opening a minimized or hidden window returns `Error::SourceUnavailable`,
+as does one that becomes so before its first frame. After capture starts,
+receiving no usable first frame within five seconds also returns
+`Error::SourceUnavailable` and releases the capture session.
+An established capture pauses while the window is minimized or hidden, and
+fails with `Error::SourceUnavailable` once the window is destroyed. Unchanged
+Windows content repeats the last owned GPU texture every 250 ms (or every frame
+interval, if longer), with advancing presentation timestamps, so a static share
+remains live.
 
-On a Windows desktop, `just rs test -p moq-video --features capture --run-ignored only -E 'test(wgc_)'` runs the opt-in WGC hardware exercises.
-Set `MOQ_WGC_WINDOW=window:HWND` to a visible, odd-sized window from
-`moq devices` first. These tests capture each monitor and the selected window
-with cursor capture on and off, reopen sessions, verify owned NV12 pixels after
-pool reuse, and check SD/HD conversion and encoder color descriptions. They
-require a GPU video processor and a hardware H.264 encoder; unsupported
-hardware fails rather than silently skipping the exercise. Cursor appearance,
-resize/close/minimize behavior, hybrid-GPU monitors, and border permissions
-still need visual checks. The conversion workload prints submission time and
-batch completion time including one final readback, not end-to-end latency.
+On a Windows desktop, `just rs wgc` runs the opt-in WGC hardware exercises.
+They capture each monitor and their own test windows: cursor on and off, an
+odd-sized window, SD/HD color through Media Foundation and openh264 to decoded
+pixels, resize, close, minimize (including during startup), and still-window
+pacing. They open windows and move the mouse, so leave the desktop alone while
+they run. They require a GPU video processor and a hardware H.264 encoder;
+unsupported hardware fails rather than silently skipping the exercise.
+Multi-monitor and hybrid-GPU machines and the Windows 10 border still need a
+manual run. The conversion workload prints submission time and batch completion
+time including one final readback, not end-to-end latency.
 
 ## Encode
 
@@ -152,7 +184,7 @@ build has no software encoder. `openh264` adds the software H.264 fallback, the
 only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
-(`moq-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
+(`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
 no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only

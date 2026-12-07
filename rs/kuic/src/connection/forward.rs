@@ -183,10 +183,7 @@ impl Connection {
 	/// This does not ensure delivery of outstanding data. It is the application's responsibility to
 	/// call this only when all important communications have been completed, e.g. by calling
 	/// [`send::Stream::finish`] on outstanding streams and waiting for
-	/// [`send::Stream::poll_stopped`].
-	///
-	/// If [`Streams::send_streams`] returns 0, all outstanding stream data has been
-	/// delivered. There may still be data from the peer that has not been received.
+	/// [`send::Stream::poll_stopped`]. There may still be data from the peer to receive.
 	///
 	/// A connection not already closed reports [`Error::LocallyClosed`] with `error_code` and
 	/// `reason` from [`poll_closed`](Self::poll_closed), and fails every other wait.
@@ -294,9 +291,18 @@ impl Connection {
 		route!(&self.inner, c => c.rtt())
 	}
 
-	/// Current state of this connection's congestion controller, for debugging purposes
-	pub fn congestion_state(&self) -> &dyn Controller {
+	/// The connection's congestion controller
+	#[cfg(test)]
+	pub(crate) fn congestion_state(&self) -> &dyn congestion::Controller {
 		route!(&self.inner, c => c.congestion_state())
+	}
+
+	/// Whether the congestion controller probes for bandwidth, so
+	/// [`set_probe_target`](Self::set_probe_target) has any effect
+	///
+	/// Unrelated to [`Self::probes`], which reports liveness probing of a quiet peer.
+	pub fn bandwidth_probes(&self) -> bool {
+		route!(&self.inner, c => c.bandwidth_probes())
 	}
 
 	/// Probe the path's bandwidth up to `bytes_per_second` while the application sends less
@@ -311,7 +317,7 @@ impl Connection {
 	/// target. Duplicates count against congestion control,
 	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An
 	/// attempt that misses the target sits out a few seconds before retrying it, and a changed
-	/// target is retried at once. A controller that never probes ([`Controller::probes`])
+	/// target is retried at once. A controller that never probes ([`Self::bandwidth_probes`])
 	/// ignores the target, and zero, the default, never probes.
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))
@@ -371,23 +377,23 @@ impl Connection {
 
 	/// The most receive credit one stream may hold: the largest per-stream window ever in force,
 	/// since credit already granted outlives a shrink; see [`Limits::stream_receive_window`]
-	pub fn stream_receive_window(&self) -> u64 {
+	pub fn stream_receive_window(&self) -> std::num::NonZeroU64 {
 		route!(&self.inner, c => c.stream_receive_window())
 	}
 
-	/// Start `keep_alive` at `now`, replacing any running, measured from when the peer was last
-	/// heard
+	/// Whether the connection probes a quiet peer and reports it stale ([`Self::is_stale`]): QUIC
+	/// always does, and QMux does on the drafts that carry `QX_PING` (01 and later)
 	///
-	/// It replaces the PING [`transport::Config::ping_interval`] derives: a PING goes out each
-	/// half of `soft` the peer stays unheard and nothing else ack-eliciting went out, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`Error::TimedOut`] once `hard` does. Errors, changing nothing, on a
-	/// `hard` longer than the negotiated idle timeout, which stays in force as a backstop.
-	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		route!(&mut self.inner, c => c.set_keep_alive(now, keep_alive))
+	/// A probe goes out once the peer has been unheard for the probe interval, the configured
+	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
+	/// derived from that timeout ([`transport::ping_interval`]). The peer turns stale once unheard
+	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
+	/// closes it.
+	pub fn probes(&self) -> bool {
+		route!(&self.inner, c => c.probes())
 	}
 
-	/// Whether a [`KeepAlive`] found the peer unheard for its `soft` limit
+	/// Whether the peer went unheard for twice the probe interval; see [`Self::probes`]
 	pub fn is_stale(&self) -> bool {
 		route!(&self.inner, c => c.is_stale())
 	}

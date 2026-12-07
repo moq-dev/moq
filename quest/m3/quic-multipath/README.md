@@ -68,7 +68,7 @@ Recommended, open to review:
 - `Path` in moq-net is a broadcast's name. Inside kuic, `path` keeps
   QUIC's meaning; moq-tokio's public API namespaces the network path so the
   two cannot be confused.
-- With [liveness knobs](/quest/m1/liveness-knobs.md), liveness is per path: a path
+- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), liveness is per path: a path
   unheard past the `Stale` threshold stops carrying traffic, and the session turns
   Stale only when every path has.
 - Every path must reach the relay, and the worker, that holds the
@@ -138,7 +138,8 @@ and an outside review of both):
   inlining and instruction cache, so
   [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
 - **Measurement.** ✅ for now, the baseline below (rejected: the frozen
-  `e88299b48` baseline; instruction counts alone).
+  `e88299b48` baseline; instruction counts alone). That baseline is now
+  [the kuic performance rule](/rs/kuic/AGENTS.md); see [Measuring a kuic change](#measuring-a-kuic-change).
 
 Decided 2026-11-30 (maintainer, at
 [that PR's pick round](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247)):
@@ -159,72 +160,86 @@ What that means for a deployment:
   many-path route. That is the bonded publisher between links, not the
   viewers a relay fans out to.
 
-### Measuring a kuic change, for now
+### Measuring a kuic change
 
-Every child of this epic that changes kuic reports these against its
-merge-base with `main`, on a host kept quiet for it, holding the benchmark
-lock (`bench/lock.sh`). Measured while planning, on the maintainer's `g14`
-(Ryzen AI 9 HX 370); [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010)
-has the numbers behind each rule. This section is interim: the rule
-[moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021) proposes
-supersedes it when it lands, and whichever of the two PRs lands second
-replaces this section with a pointer to `rs/kuic/AGENTS.md`.
+Every child of this epic that changes kuic follows the Performance rule in
+`rs/kuic/AGENTS.md`, with the procedure in
+[the kuic-perf epic](/quest/m3/kuic-perf/README.md). A connection that
+negotiated multipath is compared at the head against the one-path rows, on
+its own budget. In addition:
 
-- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` bypasses
-  `mbx` for both builds. Count every row registered with the counter in kuic's
-  `receive`, `streams`, `sent_packets`, and `endpoint` targets, including
-  the warmed rows, the handshake, and `connection_blocked`. No row
-  is more than 1% over for a connection that did not negotiate multipath.
-  A row a PR adds has no count at its merge-base. Where the merge-base
-  can run the workload, as it can a one-path connection on real TLS, count
-  it on both sides by applying the PR's bench-only commits to the
-  merge-base. A workload only the head can run, such as a negotiated
-  connection, is compared at the head against the one-path rows, on its
-  own budget. The rows that run no connection code (`schedule/*`,
-  `sent_packets/*`) are the control: a change there means an inline
-  attribute or a layout change reached a bench it was not aimed at.
-- **Hardware counters.** `perf stat` on user-space events over native runs
-  of the same benches (`--profile-time` on the bench binaries; swole's
-  `bench` mode reads the counters itself, but only for benches on its own
-  harness, which [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)
-  moves kuic's to), base and current interleaved, at least 10 repetitions,
-  median and spread reported:
-  - Pin every run to the same Zen 5 core (CPUs 0 to 3 on `g14`; 4 to 11 are
-    Zen 5c cores with half the L3), its sibling idle.
-  - At most five events a pass on `g14`: five of its six counters are free
-    while the NMI watchdog holds one, and one event more multiplexes them
-    all. `perf stat` shows it as a running share under 100%.
-  - Count the instruction cache as `ic_cache_fill_l2` plus
-    `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
-    and differ by up to 13% on `L1-icache-load-misses`.
-  - Run each side from several copies of its binary as the A/A. Two copies
-    of one binary differed by up to 1.5% in cycles per instruction while
-    planning, the same way on every run, so repetitions alone understate the
-    noise; on [the route seam](https://github.com/moq-dev/moq/pull/10049)
-    they differed by up to 9%, and refills by up to 12%, from where the
-    binary's pages landed. Compare copies of both the base and the head.
-  - Cycles and instruction-cache refills per 1,000 instructions stay within
-    that A/A noise. `stalled-cycles-frontend` (8% between copies),
-    `branch-misses`, `L1-icache-load-misses`, and `iTLB-load-misses` (a few
-    per hundred million instructions here) are reported, not gated.
-  - A row outside the noise is attributed before anything is tuned: one
-    build moved a row's cycles per instruction by 5% with fewer
-    instructions and fewer refills than the base.
-  Callgrind's simulated cache misses are a diagnostic only.
-- **Code size.** `.text` of the bench binaries and of the send and receive
-  paths' functions (`cargo bloat`), before and after.
-- **Wall clock.** `just bench <merge-base> quic`: the paired thread-CPU
-  rounds of kuic's benches and the relay workloads over QUIC, within noise.
-  The relay check is one-path traffic on both sides, since a merge-base
-  cannot negotiate what its head adds.
-  [Paths on Linux](/quest/m3/quic-multipath/paths-linux.md), the first
-  quest whose binaries can negotiate, adds a workload that mixes one-path
-  and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
-  also measures a handshake and a packet seal and open with real TLS, since
-  kuic's benches run on `fuzz::Plaintext`.
+  also counts `endpoint_tls/handshake` and `endpoint_tls/one_rtt`, the only
+  kuic rows on real TLS (the rest run `fuzz::Plaintext`). Both are exact
+  run to run, since swole pins `getrandom` and the harness seeds every
+  endpoint, but a change that draws randomness differently still moves
+  them through key material, heap history, and where ACKs fall: by up to
+  0.2% on `handshake` for TLS randomness, and across 16 endpoint seeds by
+  up to 0.23% on `handshake` and 0.9% on `one_rtt`. Attribute such a move
+  before counting it as cost.
 
-The remaining children run in order:
+Decided 2026-12-01 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7333769005), after an
+outside review proposed the split): the protocol lands as a stack of smaller
+PRs, so multipath arrives stable and secure even if it takes longer.
+
+- ✅ Seven prerequisite quests ahead of
+  [the protocol](/quest/m3/quic-multipath/core.md), each rebuilt fresh from
+  `main` with PR 9897's head `540565525` as the reference, not cherry-picked
+  (rejected: splitting out only the crypto, frame, and endpoint pieces;
+  keeping one PR). PR 9897 stays the final PR and keeps only the many-path
+  route, the path state machine, the public API, and their tests.
+- ✅ The one-path hot-path splits land ahead of the protocol, so its 1%
+  check measures what the many-path route really costs the one-path route
+  (rejected: leaving them in PR 9897, where their 2% to 3% savings hide
+  that cost).
+- ✅ Every piece and the final PR get an independent adversarial review by a
+  second frontier model (gemini-4-neon at its highest effort, run through
+  T3's Antigravity provider until `quest review` can seat it), beside the
+  counted `/quest-review`. The PR fixes or declines each finding in one line
+  under `## Outside review` before it is marked ready (rejected: only the
+  security-sensitive pieces; the counted review alone).
+
+Every piece meets the measurement above with multipath off, adds no public
+API that PR 9897 does not already settle, and sends the same bytes as
+`main` unless its quest says otherwise. Code a piece adds ahead of its
+caller is either used by that piece's own tests or deferred to the PR that
+calls it.
+
+Decided 2026-12-04 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551#issuecomment-7406366936)):
+✅ per-path packet protection absorbs path-nonce, the piece that was to bump
+rind-rustls to its per-path release. Per-path state, and so the protocol, wait
+on it (rejected: a separate bump PR,
+[moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465), now closed).
+
+Decided 2026-12-05 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)): ✅ that
+release, rind-rustls 0.23.5, needs rind 0.5, and fat LTO can't link two rinds,
+so a separate PR moved every crate to rind 0.5 and str0m 0.26
+([moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)); per-path
+packet protection keeps only kuic's code. This supersedes the bump half of the
+decision above (rejected: carrying the whole bump in per-path packet
+protection; per-version assembly labels in rind, so two rinds link side by
+side).
+
+Decided 2026-12-06 (maintainer, on
+[moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787), from an
+outside analysis of the XL per-path state quest): ✅ it splits into four pieces: the receive fix it
+carried lands first on its own, then the path route, then number spaces and
+connection IDs with ack frequency in parallel. That order rewrites about 20
+lines twice. The receive fix had moved into per-path state on 2026-12-03
+only because that quest rewrote `process_payload`; it shares about five
+lines with the refactor (rejected: one XL piece; the receive fix plus one
+XL piece).
+
+The remaining children, in merge order (their `Required` links say what
+waits for what):
+[the receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md),
+[the path route](/quest/m3/quic-multipath/path-route.md),
+[number spaces](/quest/m3/quic-multipath/number-spaces.md) and
+[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)
+(in parallel),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

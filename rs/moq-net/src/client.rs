@@ -5,8 +5,7 @@ use crate::driver::Transport;
 use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
-	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
-	ALPN_LITE_07_WIP, Consume, Error, NEGOTIATED, Session, Version, Versions,
+	ALPN_LITE, Consume, Error, Session, Version, Versions,
 	coding::{self, Encode, Stream},
 	ietf, lite, setup, stats,
 };
@@ -21,14 +20,13 @@ pub struct Client {
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
 	cost: Option<u64>,
-	peer_node: Option<std::num::NonZeroU64>,
+	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
 	extensions: setup::Extensions,
 	auth: Option<crate::auth::Handle>,
 	allocator: Option<crate::bandwidth::Allocator>,
 	viewers: Option<crate::bandwidth::Viewers>,
 	implementation: Option<String>,
-	keep_alive: Option<crate::transport::KeepAlive>,
 }
 
 impl Client {
@@ -98,16 +96,6 @@ impl Client {
 	/// The registry the next session sends the target of.
 	fn viewers(&self) -> crate::bandwidth::Viewers {
 		self.viewers.clone().unwrap_or_default()
-	}
-
-	/// Probe a quiet peer and report it [`Stale`](crate::transport::Liveness::Stale) through
-	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
-	///
-	/// Each session's connect fails with [`Error::KeepAlive`] on a transport that refuses it.
-	/// Without one, a session keeps the transport's own keep-alive and never reports staleness.
-	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
-		self
 	}
 
 	/// Restrict which protocol versions to offer, in preference order.
@@ -211,8 +199,8 @@ impl Client {
 	/// Offer the `ietf` extension on moq-lite-07, so a hop between relays carries the
 	/// moq-transport state of a track a moq-transport publisher made. Off by default.
 	///
-	/// Behind the `relay` feature: moq-relay's door for its own links, not an API.
-	#[cfg(feature = "relay")]
+	/// The private `_relay` feature enables this for moq-relay's own links.
+	#[cfg(feature = "_relay")]
 	pub fn with_ietf(mut self, ietf: bool) -> Self {
 		self.extensions.ietf = ietf;
 		self
@@ -264,11 +252,15 @@ impl Client {
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-dial default.
 	///
-	/// A dialed session whose peer declares no Node ID gets a random one for that
-	/// connection, the same way an accepted session does. That keeps a route
-	/// learned from the peer off the session that learned it, and keeps a
-	/// SUBSCRIBE that arrives on it from being routed back to it. An identity the
-	/// peer declares on the wire still wins.
+	/// Every dialed session assigns its peer a Node ID, a random one for that connection
+	/// unless pinned here, the same way an accepted session does. It keeps a route learned
+	/// from the peer off the session that learned it, and keeps a SUBSCRIBE that arrives
+	/// on it from being routed back to it; an identity the peer declares on the wire still
+	/// wins for that. The session reports the assigned id from [`Session::peer_node`], and
+	/// so does [`origin::RouteInfo::peer_node`] on every version for each route the session
+	/// lands, when the subscriber origin is a [`origin::Link::Peer`] or
+	/// [`origin::Link::Upstream`] handle. On the default [`origin::Link::Local`] origin the
+	/// session's routes count as entering here and report `None`.
 	///
 	/// Pass an id only for a peer whose identity the caller has actually
 	/// established. Two dials given the same node are treated as one endpoint:
@@ -277,18 +269,18 @@ impl Client {
 	/// really are one peer reconnecting or running redundant links, and a bug
 	/// otherwise. Derive it from the authenticated identity, never from something
 	/// coarser like the remote address.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: crate::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self
 	}
 
-	/// The hop this connection attributes the peer to when the peer declares none.
+	/// The node id this connection assigns the peer.
 	///
 	/// A caller-supplied id is stable across dials of this client. Otherwise each
 	/// connection gets a fresh one, matching the per-session default an accepted
 	/// session already has.
-	fn assigned_hop(&self) -> crate::Hop {
-		self.peer_node.map_or_else(crate::Hop::random, crate::Hop::from)
+	fn assigned_node(&self) -> crate::NodeId {
+		self.peer_node.unwrap_or_else(crate::NodeId::random)
 	}
 
 	/// The new session's side of its auth handle: the one from [`with_auth`](Self::with_auth),
@@ -325,15 +317,17 @@ impl Client {
 	}
 
 	/// Start a lite session on an already-negotiated version: build our SETUP,
-	/// wire the origins, and return the session and its driver.
+	/// wire the origins, and return the session and its driver. `setup_stream` is the
+	/// negotiation stream a lite-01/02 session continues on.
 	fn start_lite(
 		&self,
 		runtime: Deadlines,
 		session: Transport,
 		version: lite::Version,
-		peer_node: crate::Hop,
+		peer_node: crate::NodeId,
+		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.origins(peer_node);
+		let (publish, subscribe) = self.origins(peer_node.into());
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -368,10 +362,10 @@ impl Client {
 			limits: self.limits,
 			viewers: viewers.clone(),
 			session: session.clone(),
-			setup_stream: None,
+			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
 			subscribe,
-			peer_node: Some(peer_node),
+			peer_node,
 			version,
 			our_setup,
 			peer_setup: None,
@@ -385,6 +379,7 @@ impl Client {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -426,22 +421,33 @@ impl Client {
 	/// Start the session the transport's ALPN picks, or begin negotiating moq-lite on a bidi
 	/// SETUP when it picks none.
 	fn start(&self, runtime: Deadlines, session: Transport) -> Result<Connect, Error> {
-		if let Some(keep_alive) = self.keep_alive {
-			session.set_keep_alive(keep_alive).map_err(Error::KeepAlive)?;
+		let peer_node = self.assigned_node();
+
+		let version = match session.protocol() {
+			// No ALPN, or `moql`: negotiate moq-lite in a bidi SETUP.
+			Some(ALPN_LITE) | None => {
+				return Ok(Connect::Open {
+					negotiation: Negotiation {
+						runtime,
+						session,
+						peer_node,
+						supported: self.versions.lite().ok_or(Error::Version)?,
+					},
+					open: Default::default(),
+				});
+			}
+			Some(alpn) => Version::pinned(alpn).ok_or_else(|| Error::UnknownAlpn(alpn.to_string()))?,
+		};
+		if !self.versions.contains(&version) {
+			return Err(Error::Version);
 		}
-		let peer_node = self.assigned_hop();
-		let (publish, subscribe) = self.origins(peer_node);
 
-		let supported = match session.protocol() {
-			Some(alpn @ (ALPN_23 | ALPN_22 | ALPN_20 | ALPN_18)) => {
-				let draft = match alpn {
-					ALPN_23 => ietf::Version::Draft23,
-					ALPN_22 => ietf::Version::Draft22,
-					ALPN_20 => ietf::Version::Draft20,
-					_ => ietf::Version::Draft18,
-				};
-
-				let v = self.versions.select(Version::ietf(draft)).ok_or(Error::Version)?;
+		match version.0 {
+			crate::Draft::Lite(version) => self
+				.start_lite(runtime, session, version, peer_node, None)
+				.map(|started| Connect::Started(Box::new(started))),
+			crate::Draft::Ietf(draft) => {
+				let (publish, subscribe) = self.origins(peer_node.into());
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
@@ -456,7 +462,7 @@ impl Client {
 					client: true,
 					publish,
 					subscribe,
-					peer_node: Some(peer_node),
+					peer_node,
 					cost: self.cost,
 					version: draft,
 					path: self.setup_path(session.address()),
@@ -471,14 +477,15 @@ impl Client {
 					peer_implementation: peer_implementation.clone(),
 				})?;
 
-				tracing::debug!(version = ?v, "connected");
-				return Ok(Connect::Started(Box::new(Session::new(
+				tracing::debug!(?version, "connected");
+				Ok(Connect::Started(Box::new(Session::new(
 					runtime,
 					session,
-					v,
+					version,
 					None,
 					crate::driver::Protocol::Ietf(protocol),
 					crate::session::Handles {
+						peer_node,
 						stats: self.stats.clone(),
 						goaway,
 						auth,
@@ -490,109 +497,9 @@ impl Client {
 						peer_implementation,
 						datagrams_unrouted: None,
 					},
-				))));
+				))))
 			}
-			Some(alpn @ (ALPN_LITE_05 | ALPN_LITE_06 | ALPN_LITE_07_WIP)) => {
-				let version = match alpn {
-					ALPN_LITE_07_WIP => lite::Version::Lite07,
-					ALPN_LITE_06 => lite::Version::Lite06,
-					_ => lite::Version::Lite05,
-				};
-				self.versions.select(Version::lite(version)).ok_or(Error::Version)?;
-				return self
-					.start_lite(runtime, session, version, peer_node)
-					.map(|started| Connect::Started(Box::new(started)));
-			}
-			Some(ALPN_LITE_04) => {
-				self.versions
-					.select(Version::lite(lite::Version::Lite04))
-					.ok_or(Error::Version)?;
-				return self
-					.start_lite(runtime, session, lite::Version::Lite04, peer_node)
-					.map(|started| Connect::Started(Box::new(started)));
-			}
-			Some(ALPN_LITE_03) => {
-				self.versions
-					.select(Version::lite(lite::Version::Lite03))
-					.ok_or(Error::Version)?;
-				return self
-					.start_lite(runtime, session, lite::Version::Lite03, peer_node)
-					.map(|started| Connect::Started(Box::new(started)));
-			}
-			// No ALPN, or `moql`: negotiate moq-lite in a bidi SETUP.
-			Some(ALPN_LITE) | None => self.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
-			Some(p) => return Err(Error::UnknownAlpn(p.to_string())),
-		};
-
-		Ok(Connect::Open {
-			negotiation: Negotiation {
-				runtime,
-				session,
-				peer_node,
-				publish,
-				subscribe,
-				supported,
-			},
-			open: Default::default(),
-		})
-	}
-
-	/// Start a lite-01/02 session on the negotiation stream the server's SETUP picked it on.
-	fn start_negotiated(
-		&self,
-		negotiation: Negotiation,
-		stream: Stream<Transport, Version>,
-		version: lite::Version,
-	) -> Result<(Session, crate::Driver), Error> {
-		let Negotiation {
-			runtime,
-			session,
-			peer_node,
-			publish,
-			subscribe,
-			..
-		} = negotiation;
-		let stream = stream.with_version(version);
-		// One registry, which the subscriber sends and the session hands out.
-		let viewers = self.viewers();
-		let start = lite::start(lite::Config {
-			runtime: runtime.clone(),
-			stats: self.stats.clone(),
-			client: true,
-			limits: self.limits,
-			viewers: viewers.clone(),
-			session: session.clone(),
-			setup_stream: Some(stream),
-			publish,
-			subscribe,
-			peer_node: Some(peer_node),
-			version,
-			// Lite 01/02 continue on the bidi SETUP stream and have no Setup Stream.
-			our_setup: lite::Setup::default(),
-			peer_setup: None,
-			// Lite 01/02 carry no AUTH.
-			auth: self.link(version.has_auth(), false)?,
-		})?;
-
-		Ok(Session::new(
-			runtime,
-			session,
-			Version::lite(version),
-			start.recv_bandwidth,
-			crate::driver::Protocol::Lite(Box::new(start.driver)),
-			crate::session::Handles {
-				stats: self.stats.clone(),
-				goaway: start.goaway,
-				auth: start.auth,
-				credential: start.credential,
-				estimate: Some(start.estimate),
-				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
-				viewers,
-				peer_implementation: start.peer_implementation,
-				datagrams_unrouted: start.datagrams_unrouted,
-			},
-		))
+		}
 	}
 }
 
@@ -600,9 +507,7 @@ impl Client {
 struct Negotiation {
 	runtime: Deadlines,
 	session: Transport,
-	peer_node: crate::Hop,
-	publish: Option<origin::Consumer>,
-	subscribe: Option<origin::Producer>,
+	peer_node: crate::NodeId,
 	/// The versions offered in the client SETUP.
 	supported: Versions,
 }
@@ -702,7 +607,13 @@ impl Connect {
 						unreachable!("matched above");
 					};
 					if !Version::lite(version).hands_off() {
-						return Poll::Ready(client.start_negotiated(negotiation, stream, version));
+						let Negotiation {
+							runtime,
+							session,
+							peer_node,
+							..
+						} = negotiation;
+						return Poll::Ready(client.start_lite(runtime, session, version, peer_node, Some(stream)));
 					}
 					*self = Self::HandOff {
 						negotiation,
@@ -728,7 +639,7 @@ impl Connect {
 						peer_node,
 						..
 					} = negotiation;
-					return Poll::Ready(client.start_lite(runtime, session, version, peer_node));
+					return Poll::Ready(client.start_lite(runtime, session, version, peer_node, None));
 				}
 				Self::Done => panic!("handshake polled after it resolved"),
 			}
@@ -747,8 +658,8 @@ mod tests {
 
 	use std::task::Poll;
 
-	use crate::SessionError;
 	use crate::coding::{Decode, Encode};
+	use crate::{ALPN_LITE_04, SessionError};
 	use bytes::{BufMut, Bytes};
 
 	#[derive(Debug, Clone, Default)]
@@ -1294,7 +1205,7 @@ mod tests {
 		let (session, mut driver) =
 			futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
 		task.close(SessionError::ProtocolViolation.to_code(), "malformed");
-		session.abort(Error::App(7));
+		session.abort(Error::Stream(crate::StreamError::App(7)));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let err = futures::executor::block_on(session.closed());

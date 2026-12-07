@@ -40,6 +40,9 @@ typealias ServerTls = uniffi.moq.MoqServerTls
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 typealias QuicConfig = uniffi.moq.MoqQuicConfig
 
+/** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
+typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
+
 /**
  * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
  * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
@@ -102,7 +105,8 @@ typealias Following = uniffi.moq.MoqFollowing
 typealias Announce = uniffi.moq.MoqAnnounce
 
 /**
- * What an [AnnounceConsumer] yields: [AnnounceEventPresent] or [AnnounceEventAbsent].
+ * What an [AnnounceConsumer] yields: [AnnounceEventPresent], [AnnounceEventAbsent], or
+ * [AnnounceEventUnknown].
  *
  * Another publisher identity taking a path over keeps it present: hold a [Following] to see the
  * broadcast change.
@@ -119,6 +123,9 @@ typealias AnnounceEventPresent = uniffi.moq.MoqAnnounceEvent.Present
  * carries its last route.
  */
 typealias AnnounceEventAbsent = uniffi.moq.MoqAnnounceEvent.Absent
+
+/** A kind of event this version cannot name yet; skip it. */
+typealias AnnounceEventUnknown = uniffi.moq.MoqAnnounceEvent.Unknown
 
 // Broadcast / track / group producers and consumers.
 /** The write side of a broadcast: publish tracks into it. */
@@ -195,10 +202,12 @@ typealias Timestamp = uniffi.moq.MoqTimestamp
  */
 typealias Identity = uniffi.moq.MoqIdentity
 
+/** A continuous stream and its publisher epoch. */
+typealias StableIdentity = uniffi.moq.MoqStableIdentity
+
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable identity.
+ * wins), and an optional [StableIdentity] (null mints a fresh identity for the route).
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 
@@ -281,15 +290,17 @@ typealias Allocator = uniffi.moq.MoqAllocator
 /** An owned bandwidth estimate; release it to stop receive PROBE demand. */
 typealias BandwidthConsumer = uniffi.moq.MoqBandwidthConsumer
 
-/** One track's standing claim on an [Allocator]. */
+/**
+ * One track's standing claim on an [Allocator]; `cancel()` lets go of it while the handle lives.
+ */
 typealias Reservation = uniffi.moq.MoqReservation
 
 /** Divides one connection's receive estimate among the broadcasts watched over it. */
 typealias Viewers = uniffi.moq.MoqViewers
 
 /**
- * One watched broadcast's standing claim on [Viewers]; holding it requests PROBE, closing it
- * releases the claim.
+ * One watched broadcast's standing claim on [Viewers]; holding it requests PROBE, and `close()` or
+ * `cancel()` releases the claim.
  */
 typealias Viewer = uniffi.moq.MoqViewer
 
@@ -333,6 +344,9 @@ typealias ConnectionPhaseMigrating = uniffi.moq.MoqConnectionPhase.Migrating
 
 /** The connection has stopped for good; carries the terminal error, if any. */
 typealias ConnectionPhaseClosed = uniffi.moq.MoqConnectionPhase.Closed
+
+/** A phase this version cannot name yet. */
+typealias ConnectionPhaseUnknown = uniffi.moq.MoqConnectionPhase.Unknown
 
 /** One coherent connection lifecycle snapshot. */
 typealias ConnectionState = uniffi.moq.MoqConnectionState

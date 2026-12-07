@@ -1,7 +1,7 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { File as FileSource } from "./file";
+import { File as FileSource } from "./file.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 
@@ -50,6 +50,20 @@ test.each(["close", "clear", "disable"])("%s during media import does not start 
 	} finally {
 		source.close();
 		canRead.mockRestore();
+	}
+});
+
+test("exposes a decode error until the file is cleared", async () => {
+	const source = new FileSource({ file: new File(["invalid"], "broken.mp4") });
+	try {
+		let state = source.out.state.peek();
+		while (state.kind !== "ended") state = await source.out.state.changed();
+		expect(state).toMatchObject({ kind: "ended", reason: "error" });
+		source.file.set(undefined);
+		await settle();
+		expect(source.out.state.peek()).toEqual({ kind: "off" });
+	} finally {
+		source.close();
 	}
 });
 

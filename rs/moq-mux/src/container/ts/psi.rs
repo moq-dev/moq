@@ -206,6 +206,11 @@ pub(super) struct Pmt {
 }
 
 impl Pmt {
+	/// An explicit program filters tables sharing a PID. A single-program import follows the PAT's PID.
+	pub fn matches(&self, program: Option<u16>) -> bool {
+		program.is_none_or(|number| number == self.program_number)
+	}
+
 	/// Parse one CRC-checked PMT section. `None` for a table not yet in force, one that
 	/// claims more than one section (a PMT never does), or one whose lengths overrun it.
 	pub fn parse(section: &[u8]) -> Option<Self> {

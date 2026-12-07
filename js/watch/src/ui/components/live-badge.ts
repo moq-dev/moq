@@ -1,7 +1,7 @@
 import type { Effect } from "@moq/signals";
 import { formatMillis } from "@moq/ui";
-import type MoqWatch from "../../element";
-import type { UiState } from "../state";
+import type MoqWatch from "../../element.ts";
+import type { UiState } from "../state.ts";
 
 type Variant = "live" | "loading" | "connecting" | "error";
 

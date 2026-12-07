@@ -157,6 +157,11 @@ rust() {
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
         features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
+        # Temporary: moq-mux 0.22.0's `fuzz` reads files its tarball lacks, so that baseline can't
+        # build with it (moq-dev/moq#10897). Delete once moq-mux 0.22.1 is published.
+        if [[ $name == moq-mux && $version == 0.22.0 ]]; then
+            features=$(jq -c 'map(select(. != "fuzz"))' <<<"$features")
+        fi
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
         if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
@@ -247,6 +252,9 @@ js() {
     uv run --no-project python sh/js/install.py frozen >&2
     # Not local: the trap runs after a failure has unwound this function's locals.
     checkout=$out/js/checkout
+    # A run killed before its trap leaves the worktree registered, as on a
+    # persistent runner, which would refuse this add.
+    git worktree prune
     git worktree add --detach "$checkout" "$base" >&2
     trap 'git worktree remove --force "$checkout"' EXIT
     (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2

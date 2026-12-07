@@ -1,6 +1,8 @@
 # `@moq/watch`
 
 ```ts
+import { Catalog } from "@moq/msf";
+
 export namespace Audio {
 	export class Decoder {
 		constructor(props: Audio.DecoderProps);
@@ -83,6 +85,7 @@ export namespace Audio {
 		underruns: number;
 	}
 	export type Target = {
+		lang?: string;
 		name?: string;
 	};
 }
@@ -165,6 +168,7 @@ export type PlayerInput = {
 		container: Signals.Getter<HTMLElement | undefined>;
 		target: Signals.Getter<string | undefined>;
 	};
+	timeline: Signals.Getter<Timeline | undefined>;
 	video: {
 		backend: Signals.Getter<Video.Backend>;
 		canvas: Signals.Getter<Video.Canvas | undefined>;
@@ -194,9 +198,11 @@ export class Sync {
 }
 
 export type SyncInput = {
+	clock: Signals.Getter<Hang.Catalog.Clock | null | undefined>;
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
 	stretch: Signals.Getter<Clock.Duration>;
+	timeline: Signals.Getter<Timeline | undefined>;
 };
 
 export type SyncOutput = {
@@ -204,6 +210,7 @@ export type SyncOutput = {
 	delay: Signals.Getter<Clock.Duration>;
 	instant: Signals.Getter<boolean>;
 	maxDelay: Signals.Getter<Clock.Duration>;
+	timeline: Signals.Getter<TimelineState>;
 	timestamp: Signals.Getter<Clock.Duration | undefined>;
 };
 
@@ -245,9 +252,33 @@ export namespace Text {
 	export function renderable(config: Hang.Catalog.TextConfig): boolean;
 }
 
+export class Timeline {
+	constructor(props?: TimelineProps);
+	close(): void;
+	readonly in: Signals.Readonlys<TimelineInput>;
+}
+
+export type TimelineDelay = "auto" | Clock.Duration;
+
+export type TimelineInput = {
+	cap: Signals.Getter<Clock.Duration>;
+	delay: Signals.Getter<TimelineDelay>;
+};
+
+export type TimelineProps = Signals.Inputs<TimelineInput>;
+
+export type TimelineState = {
+	kind: "none";
+} | {
+	kind: "joined";
+} | {
+	error?: Error;
+	kind: "apart";
+};
+
 export namespace Video {
-	export { Backend } from "@moq/video";
-	export { Canvas } from "@moq/video";
+	export type Backend = "auto" | "webgpu" | "2d";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;
@@ -338,4 +369,6 @@ export namespace Video {
 }
 
 export function assets(url: string | URL): void;
+
+export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

@@ -110,6 +110,7 @@
 	color: var(--accent);
 }
 
+/* biome-ignore lint/style/noDescendingSpecificity: Existing rule order is intentional; newly flagged by Biome 2.6.9. */
 .control:disabled {
 	opacity: 0.4;
 	cursor: default;
@@ -131,7 +132,13 @@
 		border-color 120ms var(--ease);
 }
 
-.chip:hover {
+/* Inside a <moq-sync>, whose delay applies, the presets set nothing. */
+.chip:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.chip:hover:not(:disabled) {
 	background-color: var(--color-white-alpha-20);
 	color: var(--color-white);
 }

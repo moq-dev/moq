@@ -36,7 +36,7 @@ a lite-07 subscriber already asks again, on a request of its own, for an OLD
 drop a wider reader still wants (`stale_budget` in
 `rs/moq-net/src/lite/subscriber.rs`); a drop to make room can take the same
 path. Updated 2026-11-24 (maintainer, /quest-plan of the subscribe/fetch
-audit): on lite-07, `FETCH` is removed and `SUBSCRIBE_DROP(OLD)` carries its
+audit): on lite-07, `FETCH` is removed and `SUBSCRIBE_OLD` carries its
 judged `Max Age` (replacing `stale_budget`), so re-requesting a preempted
 (`TOO_FAR_BEHIND`) group uses a one-shot bounded `SUBSCRIBE`
 with immediate subscriber `FIN` rather than wire `FETCH`. Decided 2026-11-29
