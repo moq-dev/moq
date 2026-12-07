@@ -149,6 +149,11 @@ impl GoingAway {
 		!self.peer.swap(true, Ordering::AcqRel)
 	}
 
+	/// Whether the peer's GOAWAY was recorded.
+	pub fn is_peer(&self) -> bool {
+		self.peer.load(Ordering::Acquire)
+	}
+
 	/// Whether either side sent a GOAWAY.
 	pub fn is_set(&self) -> bool {
 		self.peer.load(Ordering::Acquire) || self.sent.load(Ordering::Acquire)
