@@ -30,7 +30,7 @@ learns up front that the system's picker owns windows and displays, so every
 window and display listing call is `Unsupported`, even with XWayland running.
 
 Not part of this: capturing an app off macOS, which
-Windows and [Linux](/quest/m3/capture-linux.md) capture parity decided against, microphones, and
+Windows and Linux capture parity decided against, microphones, and
 the picker itself.
 
 ## Plan
@@ -70,8 +70,8 @@ Settled in the interview:
 - Where the system owns the picker, listing is unsupported and says why.
   xdg-desktop-portal's ScreenCast shows its own picker and hands back a
   stream: no call lists windows or displays or names one by an id that
-  outlives the session. [Linux capture parity](/quest/m3/capture-linux.md)
-  owns the picked source and its restore token.
+  outlives the session. Linux capture parity (moq-cli's stored portal
+  grant) owns the picked source and its restore token.
 
 What today's code gets wrong for this, found while planning:
 
@@ -208,4 +208,3 @@ other 0.22 additive re-lands in
 ## Related
 
 - [macOS capture listing futures are Send](/quest/m3/capture-shareable-send.md) - the ScreenCaptureKit listing this rewrites; whatever replaces it stays `Send`
-- [Linux capture parity](/quest/m3/capture-linux.md) - the portal-picked source that stands in for a list on Wayland, and app capture on Linux

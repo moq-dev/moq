@@ -18303,6 +18303,12 @@ rec {
             packageId = "kodecs-opus";
           }
           {
+            name = "libc";
+            packageId = "libc";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -18368,6 +18374,12 @@ rec {
               "SCStream"
               "SCShareableContent"
             ];
+          }
+          {
+            name = "pipewire";
+            packageId = "pipewire";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "rand";
@@ -18502,7 +18514,11 @@ rec {
             "windows/Win32_System_Variant"
             "dep:windows-core"
           ];
-          "pipewire" = [ "cpal?/pipewire" ];
+          "pipewire" = [
+            "cpal?/pipewire"
+            "dep:pipewire"
+            "dep:libc"
+          ];
           "playback" = [
             "dep:cpal"
             "dep:tokio"

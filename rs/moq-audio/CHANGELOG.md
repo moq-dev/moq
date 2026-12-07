@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `capture::Source::System`, `capture::Source::App`, and `capture::apps` work on Linux with the `pipewire` feature. System audio records the default output's monitor, following the user to another output; unlike macOS and Windows it includes this process. An application is named by its Flatpak app id or its executable's path, every playback stream it and the processes it started open is mixed in as they come and go, and capture ends when it exits. The `pipewire` feature now also links the `pipewire` crate, which cpal's PipeWire host already did.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
