@@ -215,6 +215,15 @@ pub(super) struct Notifications {
 	demand: bool,
 }
 
+impl std::ops::BitOrAssign for Notifications {
+	fn bitor_assign(&mut self, other: Self) {
+		self.track |= other.track;
+		self.status |= other.status;
+		self.error |= other.error;
+		self.demand |= other.demand;
+	}
+}
+
 /// The GObject implementation backing a named `moqsink` request pad.
 #[derive(Default)]
 pub struct MoqSinkPadImp {

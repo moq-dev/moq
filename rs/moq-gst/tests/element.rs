@@ -193,8 +193,8 @@ fn eos_in_paused_finalizes_but_holds_the_message() {
 }
 
 // One EOS per publication, not one per entry to PLAYING. Re-posting exists for a player that pauses at
-// the end of a file and resumes without seeking; here the publication is already consumed and the only
-// way back is a cycle through READY, so a second announcement would say nothing new.
+// the end of a file and resumes without seeking; here the publication is already consumed and only a
+// resumed stream opens another, so a second announcement would say nothing new.
 #[test]
 fn the_eos_is_posted_once_per_publication() {
 	init();
@@ -261,54 +261,33 @@ fn a_lingering_sink_holds_the_eos_until_the_pipeline_stops() {
 	assert_eq!(posted_eos(&seen), 0, "the stopped run owes no EOS");
 }
 
-// After the publication ends, a buffer that got past the pad's own EOS flag (a flush clears it) must
-// report the end rather than be dropped as if it had been published.
+// GStreamer resumes data flow at FLUSH_STOP after EOS, as a seek back into a finished file does. The
+// usual restart sequence (flush, a fresh segment, data, with no new CAPS) publishes again, and the new
+// publication ends with its own EOS.
 #[test]
-fn a_buffer_after_the_end_reports_eos_instead_of_ok() {
+fn a_flush_after_the_end_publishes_and_ends_again() {
 	init();
 	let sink = publisher();
-	let pad = sink.request_pad_simple("sink_0").expect("request sink_0");
-	sink.set_state(gst::State::Playing).expect("start playing");
-	assert!(send_caps(&pad));
-	let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
-	segment.set_start(gst::ClockTime::ZERO);
-	assert!(pad.send_event(gst::event::Segment::new(&segment)));
+	let seen = recording_bus(&sink);
+	let pad = play_one_frame(&sink);
 	assert!(pad.send_event(gst::event::Eos::new()));
+	assert_eq!(posted_eos(&seen), 1);
+	assert_eq!(status_of(&sink, "sink_0"), "ended");
 
-	// FLUSH_STOP clears the pad's EOS in the core, so the buffer reaches the chain function.
 	assert!(pad.send_event(gst::event::FlushStart::new()));
 	assert!(pad.send_event(gst::event::FlushStop::new(true)));
 	assert_eq!(
-		pad.chain(h264_keyframe()),
-		Err(gst::FlowError::Eos),
-		"the publication ended, so the buffer is refused rather than silently dropped"
+		status_of(&sink, "sink_0"),
+		"active",
+		"the sticky caps rebuilt the producer in the new publication"
 	);
-	let _ = sink.set_state(gst::State::Null);
-}
-
-// A SEGMENT after the end must not cost the pad its link. Losing it answered the next buffer with
-// Flushing, which reads as "this pad is going away" rather than "the publication is over".
-#[test]
-fn a_segment_after_the_end_keeps_the_terminal_result() {
-	init();
-	let sink = publisher();
-	let pad = sink.request_pad_simple("sink_0").expect("request sink_0");
-	sink.set_state(gst::State::Playing).expect("start playing");
-	assert!(send_caps(&pad));
 	let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
 	segment.set_start(gst::ClockTime::ZERO);
 	assert!(pad.send_event(gst::event::Segment::new(&segment)));
-	assert!(pad.send_event(gst::event::Eos::new()));
+	assert_eq!(pad.chain(h264_keyframe()), Ok(gst::FlowSuccess::Ok));
 
-	// The usual restart sequence: flush, then a fresh segment, then data.
-	assert!(pad.send_event(gst::event::FlushStart::new()));
-	assert!(pad.send_event(gst::event::FlushStop::new(true)));
-	assert!(pad.send_event(gst::event::Segment::new(&segment)));
-	assert_eq!(
-		pad.chain(h264_keyframe()),
-		Err(gst::FlowError::Eos),
-		"the publication ended, and a new segment does not change that"
-	);
+	assert!(pad.send_event(gst::event::Eos::new()));
+	assert_eq!(posted_eos(&seen), 2, "the new publication posts its own EOS");
 	let _ = sink.set_state(gst::State::Null);
 }
 
@@ -380,7 +359,7 @@ fn leaving_playing_holds_a_later_eos_until_the_next_entry() {
 	let _ = sink.set_state(gst::State::Null);
 }
 
-// The publication does not reopen: recovery is a cycle through READY, not a late pad.
+// A late pad does not reopen a finished publication: a resumed stream or a cycle through READY does.
 #[test]
 fn a_pad_requested_after_the_end_is_refused() {
 	init();
@@ -922,20 +901,22 @@ fn unsupported_caps_mark_the_pad_unless_the_publication_is_terminal() {
 	);
 	let _ = sink.set_state(gst::State::Null);
 
+	// A new stream after the end opens the next publication, which is open again. The terminal case,
+	// CAPS reaching a finished publication, is one GStreamer's own EOS check stops first, so the unit
+	// tests drive it.
 	let sink = publisher();
 	let pad = request_unrestricted_sink_pad(&sink);
 	sink.set_state(gst::State::Playing).expect("start playing");
 	assert!(send_caps(&pad));
 	assert!(pad.send_event(gst::event::Eos::new()));
 	assert_eq!(status_of(&sink, "sink_0"), "ended");
-	assert!(pad.send_event(gst::event::StreamStart::new("terminal")));
+	assert!(pad.send_event(gst::event::StreamStart::new("restarted")));
 	assert!(!pad.send_event(gst::event::Caps::new(&unsupported_caps())));
 	assert_eq!(
 		status_of(&sink, "sink_0"),
-		"ended",
-		"late CAPS do not rewrite a terminal pad"
+		"error",
+		"the restarted publication records the pad error"
 	);
-	assert_eq!(track_error_of(&sink, "sink_0"), None);
 	let _ = sink.set_state(gst::State::Null);
 }
 
@@ -984,10 +965,9 @@ fn a_pad_without_caps_stays_pending() {
 	let _ = sink.set_state(gst::State::Null);
 }
 
-// A CAPS event that reaches no catalog built no producer and rejected nothing, so it must not move
-// the status. Renegotiating after EOS is the reachable form of that: the catalog is already gone.
+// A new stream after the end opens the next publication, and its CAPS negotiate there.
 #[test]
-fn caps_with_no_catalog_left_does_not_move_the_status() {
+fn caps_after_a_new_stream_negotiate_in_the_next_publication() {
 	init();
 	let sink = publisher();
 	let pad = sink.request_pad_simple("sink_0").expect("request sink_0");
@@ -1003,14 +983,10 @@ fn caps_with_no_catalog_left_does_not_move_the_status() {
 		.field("width", 1280i32)
 		.build();
 	// STREAM_START first: the EOS flag makes the pad refuse serialized events, so without it the CAPS
-	// event never reaches the handler and the assertion below would pass on inertia.
+	// event never reaches the handler.
 	assert!(pad.send_event(gst::event::StreamStart::new("restart")));
 	assert!(pad.send_event(gst::event::Caps::new(&renegotiated)));
-	assert_eq!(
-		status_of(&sink, "sink_0"),
-		"ended",
-		"no catalog means no outcome to report, not a failure"
-	);
+	assert_eq!(status_of(&sink, "sink_0"), "active");
 	assert_eq!(track_error_of(&sink, "sink_0"), None);
 	let _ = sink.set_state(gst::State::Null);
 }
