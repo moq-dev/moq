@@ -2,6 +2,12 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `Versions::filter` and `Versions::select` are gone
+
+Use `versions.contains(&version)` in place of `select(version)`, and iterate the set (`versions.iter().filter(..)`) in place of `filter`.
+
 ## 0.3 -> 0.22
 
 ### The `async` feature is opt-in ([#7607](https://github.com/moq-dev/moq/pull/7607))
