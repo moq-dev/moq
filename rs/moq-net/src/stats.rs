@@ -83,7 +83,7 @@
 //!   row; a readout sums them. Sent bytes count as egress `bytes` do: once acknowledged.
 //! * `transmitted_bytes` ([`Presence`]): cumulative payload bytes sent, each counted once it
 //!   first went out on the wire rather than once acknowledged
-//!   ([`SendStream::sent`](crate::transport::poll::SendStream::sent)). Payload on a stream reset
+//!   ([`SendStream::unsent`](crate::transport::poll::SendStream::unsent)). Payload on a stream reset
 //!   before its acknowledgment still counts, payload still queued in the transport does not, and
 //!   a retransmit counts nothing, so `wire_tx - transmitted_bytes` is transport overhead alone:
 //!   framing, acknowledgments, control, and retransmits. It is `None` on a readout that sums a
