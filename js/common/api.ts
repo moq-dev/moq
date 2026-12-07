@@ -849,15 +849,33 @@ function modifiers(item: Reflection): string {
 	return `${flags.isProtected ? "protected " : ""}${flags.isStatic ? "static " : ""}${flags.isAbstract ? "abstract " : ""}${flags.isReadonly ? "readonly " : ""}`;
 }
 
-// An object variant of a union sorts by its required literal properties, its discriminator such as
-// `kind: "joined"`, so a field added to one variant leaves it in place.
-function unionKey(member: SomeType): string | undefined {
-	if (member.type !== "reflection") return undefined;
-	const literals = (member.declaration.children ?? [])
-		.filter((child) => child.type?.type === "literal" && !child.flags.isOptional)
-		.map((child) => `${child.name}: ${print(child.type, "")}`)
-		.sort();
-	return literals.length ? `{ ${literals.join("; ")} }` : undefined;
+// A union's members, printed and sorted. An object variant sorts first by its discriminator, the
+// required literal properties every object variant has (such as `kind: "gap"`), so a field added to
+// one variant leaves it in place; then by its text, as every other member does.
+function sortUnion(types: SomeType[], indent: string): string[] {
+	const literals = (member: SomeType) =>
+		member.type === "reflection"
+			? (member.declaration.children ?? []).filter(
+					(child) => child.type?.type === "literal" && !child.flags.isOptional,
+				)
+			: [];
+	const objects = types.filter((member) => member.type === "reflection").map(literals);
+	const shared = new Set(
+		(objects[0] ?? [])
+			.map((child) => child.name)
+			.filter((name) => objects.every((children) => children.some((child) => child.name === name))),
+	);
+	const members = types.map((member) => {
+		const text = print(member, indent, "union");
+		const discriminator = literals(member)
+			.filter((child) => shared.has(child.name))
+			.map((child) => `${child.name}: ${print(child.type, "")}`)
+			.sort()
+			.join("; ");
+		return { key: discriminator ? `{ ${discriminator} }` : text, text };
+	});
+	const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+	return members.sort((a, b) => order(a.key, b.key) || order(a.text, b.text)).map((member) => member.text);
 }
 
 // Where a type is printed, for the parentheses TypeScript's precedence needs there.
@@ -889,17 +907,7 @@ function print(type: SomeType | undefined, indent: string, at: Position = "top")
 			// TypeScript orders a union's members by when the checker first created each type, which
 			// depends on what the program loaded first, so the same union reads differently from a
 			// built package and from a baseline's declarations. Sort them: the order means nothing.
-			return wrap(
-				type.types
-					.map((member) => {
-						const text = print(member, indent, "union");
-						return { key: unionKey(member) ?? text, text };
-					})
-					.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-					.map((member) => member.text)
-					.join(" | "),
-				["intersection", "operand"],
-			);
+			return wrap(sortUnion(type.types, indent).join(" | "), ["intersection", "operand"]);
 		case "intrinsic":
 			return type.name;
 		case "unknown":

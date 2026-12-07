@@ -256,10 +256,12 @@ export interface List extends Array<List | string> {}
 `);
 });
 
-test("a union sorts its members, and an object variant by its discriminator", async () => {
+test("a union sorts its members, an object variant by its shared discriminator, then by text", async () => {
 	const directory = fixture({
 		"dist/index.d.ts": `/** A state. */
 export type State = { discontinuity?: boolean; kind: "group" } | { kind: "gap" };
+/** Variants sharing a discriminator, one with another literal. */
+export type Tie = { a: "x"; kind: "c"; y: string } | { kind: "c"; x: number } | { kind: "b" };
 /** A name. */
 export type Name = "show" | "details";
 `,
@@ -272,6 +274,17 @@ export type State = {
 } | {
 	discontinuity?: boolean;
 	kind: "group";
+};
+
+export type Tie = {
+	kind: "b";
+} | {
+	a: "x";
+	kind: "c";
+	y: string;
+} | {
+	kind: "c";
+	x: number;
 };
 `);
 });
