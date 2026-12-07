@@ -804,7 +804,7 @@ Validity checks read a manual clock, so every run decides alike. Set
 `VERIFY_CASE` with `VERIFY_ITERATIONS=n` to skip Criterion and run one case exactly
 `n` times, printing its allocations per iteration. Under `perf stat`, the
 instruction difference between `n` and 0 iterations, divided by `n`, is that case's
-deterministic cost on a loaded host. It runs nightly in the `rust-extra` group.
+deterministic cost on a loaded host. It runs nightly in the `rust-standalone` group.
 
 ## Nightly trends
 
@@ -905,7 +905,7 @@ the table requires no new renderer or data branch. A source's `paired.json`, as
 ### Paired comparison
 
 Each Nightly's Rust bench groups (`rust-bench`, `rust-shared`, `rust-relay`,
-`rust-extra` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
+`rust-extra`, `rust-standalone` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
 own, on the same runner, so night-to-night runner variance drops out. That
 night kept its bench executables as an artifact, which serve as the base
 instead of a rebuild: the Rust cache cannot hold a linked executable, and
