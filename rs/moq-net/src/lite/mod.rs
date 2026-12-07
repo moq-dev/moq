@@ -39,6 +39,8 @@ mod probe;
 mod publisher;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use publisher::RequestBench;
 #[cfg(feature = "async")]
 pub(crate) mod replay;
 #[cfg(feature = "async")]

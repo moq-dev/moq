@@ -117,7 +117,8 @@ impl ClaimBench {
 		self.pump();
 	}
 
-	/// The path of claim `n`: about `bytes` bytes, in segments of at most 64.
+	/// The path of claim `n`: about `bytes` bytes, in segments of at most 160, so the longest
+	/// path stays within the depth limit.
 	fn path(&self, n: u64) -> Path {
 		let head = match self.shape {
 			ClaimShape::Shared => "claims".to_string(),
@@ -125,7 +126,7 @@ impl ClaimBench {
 		};
 		let mut path = head;
 		while path.len() + 1 < self.bytes {
-			let room = (self.bytes - path.len() - 1).min(64);
+			let room = (self.bytes - path.len() - 1).min(160);
 			path.push('/');
 			path.extend(std::iter::repeat_n('x', room));
 		}
