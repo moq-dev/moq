@@ -1187,6 +1187,24 @@ struct Slot {
 	head: Option<Box<group::Handle>>,
 }
 
+/// Whether `window` reads group `key` through bounded ranges alone: an open range reading it
+/// waits on the live feed, which judges the group by its successor instead.
+fn reads_bounded(window: &subscription::Window, key: u64) -> bool {
+	if window.end().is_some() {
+		return true;
+	}
+	let mut covered = false;
+	for (range, groups) in window.reads() {
+		if groups.contains(&key) {
+			if range.end.is_none() {
+				return false;
+			}
+			covered = true;
+		}
+	}
+	covered
+}
+
 impl Slot {
 	/// Whether the live feed's group still holds this slot.
 	fn is_live(&self) -> bool {
@@ -2180,6 +2198,7 @@ impl TrackState {
 		};
 		self.anchors == Anchors::Wire
 			&& slot.arrived < opened
+			&& slot.finished_whole()
 			&& !self.fed.feeds_from(key)
 			&& self.aged(slot.arrived, bound)
 			&& self.ended_at(key).is_none()
@@ -2190,15 +2209,17 @@ impl TrackState {
 
 	/// Let group `key` go if [`Self::unfed_expired`] still holds, a live one as lost to the
 	/// cache, as an eviction does, but without failing it: a reader holding it reads on.
-	fn expire_unfed(&mut self, key: u64, opened: crate::clock::Instant) {
+	/// Returns whether it did.
+	fn expire_unfed(&mut self, key: u64, opened: crate::clock::Instant) -> bool {
 		if !self.unfed_expired(key, opened) {
-			return;
+			return false;
 		}
 		let slot = self.lookup.get(&key).expect("a cached group");
 		if slot.visible {
 			self.lose(key, slot.cache_size());
 		}
 		self.let_go(key);
+		true
 	}
 
 	/// The account leading to the track to take [`Self::expire_unfed`] on, once it is due: its
@@ -2208,18 +2229,20 @@ impl TrackState {
 	}
 
 	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
-	/// due. Call with no lock held: reaching the track takes its lock.
-	fn expire(cache: Option<Arc<cache::Track>>, key: u64, opened: crate::clock::Instant) {
+	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
+	/// left the cache, which a closed track's never does: nothing could ask for it again.
+	fn expire(cache: Option<Arc<cache::Track>>, key: u64, opened: crate::clock::Instant) -> bool {
 		let Some(track) = cache.and_then(|cache| cache.track()) else {
-			return;
+			return false;
 		};
 		let Ok(mut track) = track.write() else {
-			return;
+			return false;
 		};
-		track.expire_unfed(key, opened);
+		let expired = track.expire_unfed(key, opened);
 		let deferred = track.deferred();
 		drop(track);
 		deferred.wake();
+		expired
 	}
 
 	/// Record live group `key`, which the cache let go of, for the groups below it: the
@@ -15257,6 +15280,8 @@ impl Subscriber {
 				// Taken once for the whole read: taking it again may retire it for a fresh one,
 				// dropping what the read registered on so far.
 				let parked = idle.waiter();
+				// A group this read found due but could not let go.
+				let mut kept = None;
 				let polled = loop {
 					let peeked = match ordered {
 						true => cursor.poll_peek_next(parked),
@@ -15286,16 +15311,19 @@ impl Subscriber {
 						Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
 						Poll::Ready(Ok(Some(peeked))) => peeked,
 					};
-					// A bounded window reads a group held from before it asked only while the max
+					// A bounded range reads a group held from before it asked only while the max
 					// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
-					// finds a miss and asks upstream, as it would had the cache never held it.
-					if cursor.filter.window.end().is_some() {
-						let key = peeked.group.start;
+					// finds a miss and asks upstream, as it would had the cache never held it. One
+					// that stays, as on a closed copy, is served as held.
+					let key = peeked.group.start;
+					if kept != Some(key) && reads_bounded(&cursor.filter.window, key) {
 						let opened = cursor.subscription.opened();
 						let due = cursor.state.read().expiring(key, opened);
 						if due.is_some() {
 							drop(peeked);
-							TrackState::expire(due, key, opened);
+							if !TrackState::expire(due, key, opened) {
+								kept = Some(key);
+							}
 							continue;
 						}
 					}

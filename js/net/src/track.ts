@@ -857,7 +857,7 @@ class TrackState {
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
-	// When the producer registered this sink: a cached group that arrived since may be the answer
+	// When this sink's ranges were last given: a cached group that arrived since may be the answer
 	// to its read, so {@link Producer} never expires it for this sink.
 	opened?: Instant;
 	// Bumped when a wire subscription declares or resolves where its live feed starts, so a
@@ -1706,13 +1706,17 @@ export class Producer {
 		const maxAge = info?.maxAge;
 		const key = entry.group.start;
 		if (!this.#wire || !this.#proven || !maxAge || !entry.arrived.lt(opened)) return false;
+		// A group still arriving is the publisher's to finish, which serves it meanwhile.
+		if (entry.group.closed.peek() !== null) return false;
 		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
 		const wholeEnd = hooks.groupWholeEnd(entry.group);
 		if (info.timescale !== null && wholeEnd !== undefined && wholeEnd > key) return false;
 		if (this.#departed.some((gone) => gone.start > key)) return false;
 		const keys = this.#keys;
 		for (let i = keyIndex(keys, key + 1n); i < keys.length; i++) {
-			if (!(this.#cached.get(keys[i])?.group.closed.peek() instanceof Error)) return false;
+			// Only a live group succeeds it: a fetched one says nothing of where the feed is.
+			const above = this.#cached.get(keys[i]);
+			if (above && !above.fetched && !(above.group.closed.peek() instanceof Error)) return false;
 		}
 		return true;
 	}
@@ -1728,10 +1732,12 @@ export class Producer {
 
 	// Mirror cached group `entry` into `sink`, unless a bounded read finds it expired unfed (see
 	// {@link #unfedExpired}): then the cache lets it go, leaving readers already holding it to read
-	// on, and `sink` misses it, asking upstream as any miss does.
+	// on, and `sink` misses it, asking upstream as any miss does. Any bounded range counts, as a
+	// range's end is a time a key does not place: an open range a group lies in is fed live by
+	// then, which spares it.
 	#offer(entry: CachedGroup, sink: TrackState): void {
 		const ranges = sink.update.peek()?.ranges ?? [];
-		const bounded = sink.fetch || (ranges.length > 0 && ranges.every((range) => range.end !== undefined));
+		const bounded = sink.fetch || ranges.some((range) => range.end !== undefined);
 		if (bounded && sink.opened && this.#unfedExpired(entry, sink.opened)) this.#letGo(entry, false);
 		else this.#mirror(entry, sink);
 	}
@@ -2727,7 +2733,11 @@ export class Producer {
 	// same before and after the info lands.
 	#join(sink: TrackState): void {
 		this.#moved(sink, { after: sink.update.given(), gone: [], came: sink.update.held() }, true);
-		sink.update.onChange = (change) => this.#moved(sink, change);
+		sink.update.onChange = (change) => {
+			// New ranges ask afresh: a group held from before they were given is judged by them.
+			if (change.came.length > 0 || change.gone.length > 0) sink.opened = now();
+			this.#moved(sink, change);
+		};
 		this.#subscribed();
 	}
 

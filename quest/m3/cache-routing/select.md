@@ -499,7 +499,7 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   rank change, route change, parent lost its upstream, and query answer once
   it lands), moves, and adverts and rank updates sent and held, through the
   relay's existing metrics.
-- The root `AGENTS.md` says a cache only makes things faster. That
+- The root `AGENTS.md` says caching must never break stream correctness. That
   covers answers to requests; this changes which neighbour a request goes
   to. Bring a rewording to the maintainer if the two contradict.
 
