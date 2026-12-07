@@ -9364,8 +9364,9 @@ impl Consumer {
 	/// For a consumer in this process that still needs cached groups it has read past, such as
 	/// a segmenter whose playlist lists a segment, or a recorder that has yet to write a group
 	/// out. Groups cached later, even within `groups`, are not pinned, and idle expiry still
-	/// reclaims a pinned group nobody touches for the cache's idle window, so a consumer that
-	/// stalls holding a pin holds no memory past it.
+	/// reclaims a pinned group nobody touches for the cache's idle window, as it would unpinned:
+	/// a stalled pin keeps only what idle expiry spares anyway, such as a live track's latest
+	/// group, which still spends the pin budget.
 	/// The pin protects only this process's cache: on a relay, the copy serving the track
 	/// when it was taken.
 	///

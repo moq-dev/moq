@@ -51,8 +51,8 @@
 //! while they fit the capacity beside everything else the pool spares. And a consumer in this
 //! process can [`Pin`] cached groups it still needs (a segmenter's listed segments, a
 //! recorder's unwritten groups), within the pool's pin budget ([`Config::with_pins`]), for as
-//! long as it holds the pin. Since a pin never stops idle expiry, a consumer that stalls
-//! holding one loses its groups once nothing touches them for the pool's idle window.
+//! long as it holds the pin. A pin never stops idle expiry, so a consumer that stalls holding
+//! one keeps only what idle expiry spares anyway, such as a live track's latest group.
 //!
 //! A bare pool is inert by default ([`Pool::unbounded`]): publishers and subscribers
 //! that never set a capacity or expiry pay only a couple of atomic counters, and

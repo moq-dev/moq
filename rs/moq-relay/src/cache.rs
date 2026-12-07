@@ -111,7 +111,7 @@ pub struct Config {
 	///
 	/// A pin holds groups a consumer still needs until the consumer drops it, and a pin past
 	/// this budget is refused. Pins never stop idle expiry (`duration`), so a stalled consumer
-	/// holds nothing past that window. Pinned bytes are a bounded overshoot past the target:
+	/// keeps only what idle expiry spares anyway, such as a live track's latest group. Pinned bytes are a bounded overshoot past the target:
 	/// a shrink evicts everything else and waits for pins to drop.
 	#[usage(long = "cache-pins", env = "MOQ_CACHE_PINS", setting = "cache.pins")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
