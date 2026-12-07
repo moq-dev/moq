@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::time::Duration;
 
 use mpeg2ts::ts::TsPacket;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::export::PCR_INTERVAL;
 
@@ -241,12 +241,18 @@ pub(super) struct Si {
 	pub period: Duration,
 }
 
-/// One version of an SI table: its sections' packets, unflagged, and each section's header,
-/// which tells a copy of it going out.
+/// The header that tells a section of one version of an SI table: through its last section
+/// number, which covers its table ID, extension, version and section number.
+fn head(section: &[u8]) -> &[u8] {
+	&section[..section.len().min(8)]
+}
+
+/// One version of an SI table: its sections' packets, unflagged, and each section's
+/// [`head`], which tells a copy of it going out.
 #[derive(Default)]
 struct SiVersion {
 	packets: Vec<u8>,
-	heads: Vec<Vec<u8>>,
+	heads: FxHashSet<Vec<u8>>,
 }
 
 impl SiVersion {
@@ -256,10 +262,7 @@ impl SiVersion {
 			.0
 			.iter()
 			.filter(|packet| packet[1] & 0x40 != 0)
-			.map(|packet| {
-				let section = section(packet);
-				section[..section.len().min(8)].to_vec()
-			})
+			.map(|packet| head(section(packet)).to_vec())
 			.filter(|head| !head.is_empty())
 			.collect();
 		Self { packets, heads }
@@ -267,17 +270,22 @@ impl SiVersion {
 
 	/// Whether `section` begins one of its sections.
 	fn begins(&self, section: &[u8]) -> bool {
-		self.heads.iter().any(|head| section.starts_with(head))
+		self.heads.contains(head(section))
 	}
 
-	/// Whether `section` begins one of its sections that `prior` lacks, so it goes out only once
-	/// this version is in force: a revision of one sub-table leaves the others' headers as they
-	/// were. A version differing from `prior` in no header differs nowhere a reader looks.
-	fn revises(&self, prior: Option<&SiVersion>, section: &[u8]) -> bool {
-		let fresh = |head: &&Vec<u8>| prior.is_none_or(|prior| !prior.heads.contains(head));
-		match self.heads.iter().any(|head| fresh(&head)) {
-			true => self.heads.iter().filter(fresh).any(|head| section.starts_with(head)),
-			false => self.begins(section),
+	/// The heads of its sections that `prior` lacks, which go out only once it is in force: a
+	/// revision of one sub-table leaves the others' as they were. A version differing from
+	/// `prior` in no head differs nowhere a reader looks, so any of its heads tells it.
+	fn fresh(&self, prior: Option<&SiVersion>) -> FxHashSet<Vec<u8>> {
+		let fresh: FxHashSet<Vec<u8>> = self
+			.heads
+			.iter()
+			.filter(|head| prior.is_none_or(|prior| !prior.heads.contains(*head)))
+			.cloned()
+			.collect();
+		match fresh.is_empty() {
+			true => self.heads.clone(),
+			false => fresh,
 		}
 	}
 }
@@ -286,25 +294,55 @@ impl SiVersion {
 enum SiState {
 	/// No copy of the version as it stands, `next`, has gone out ahead of the media it was
 	/// muxed with, so the grid repeats none: a copy would announce it early. Copies of the
-	/// version set before it, `prior`, may still be on their way.
-	Pending { next: SiVersion, prior: Option<SiVersion> },
+	/// version set before it, `prior`, may still be on their way. A section with one of the
+	/// `fresh` heads is a copy of `next`.
+	Pending {
+		next: SiVersion,
+		prior: Option<SiVersion>,
+		fresh: FxHashSet<Vec<u8>>,
+	},
 	/// The version in force, which the grid repeats, and the slot its last copy went out in.
 	Heard { wire: SiVersion, heard: u128 },
 	/// The grid repeats the version in force until the copy of revision `next` that the media
-	/// lead goes out.
+	/// lead goes out: a section with one of the `fresh` heads.
 	Revising {
 		wire: SiVersion,
 		heard: u128,
 		next: SiVersion,
+		fresh: FxHashSet<Vec<u8>>,
 	},
+}
+
+impl SiState {
+	/// Staged to put `next` in force once a copy of it goes out after `prior`.
+	fn pending(next: SiVersion, prior: Option<SiVersion>) -> Self {
+		let fresh = next.fresh(prior.as_ref());
+		Self::Pending { next, prior, fresh }
+	}
+
+	/// `next` revising `wire`, in force since slot `heard`.
+	fn revising(wire: SiVersion, heard: u128, next: SiVersion) -> Self {
+		let fresh = next.fresh(Some(&wire));
+		Self::Revising {
+			wire,
+			heard,
+			next,
+			fresh,
+		}
+	}
+
+	/// Whether `section` begins a copy of a revision still to go out.
+	fn revises(&self, section: &[u8]) -> bool {
+		match self {
+			Self::Pending { fresh, .. } | Self::Revising { fresh, .. } => fresh.contains(head(section)),
+			Self::Heard { .. } => false,
+		}
+	}
 }
 
 impl Default for SiState {
 	fn default() -> Self {
-		Self::Pending {
-			next: SiVersion::default(),
-			prior: None,
-		}
+		Self::pending(SiVersion::default(), None)
 	}
 }
 
@@ -344,36 +382,43 @@ impl SiRepeat {
 		self.latest().begins(section) || self.wire().is_some_and(|(wire, _)| wire.begins(section))
 	}
 
+	/// Set the table as `packets` state it, a revision of the version in force once any went out.
+	fn set(&mut self, packets: Vec<u8>) {
+		if self.latest().packets == packets {
+			return;
+		}
+		let next = SiVersion::new(packets);
+		self.state = match std::mem::take(&mut self.state) {
+			SiState::Pending { next: prior, .. } => SiState::pending(next, Some(prior)),
+			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } if wire.packets == next.packets => {
+				SiState::Heard { wire, heard }
+			}
+			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } => {
+				SiState::revising(wire, heard, next)
+			}
+		};
+	}
+
 	/// Note a copy whose section begins with `section` laid in slot `index`. Returns whether it
 	/// puts a revision in force.
 	fn hear(&mut self, index: u128, section: &[u8]) -> bool {
-		let state = std::mem::take(&mut self.state);
-		let (state, revised) = match state {
-			SiState::Pending { next, prior } if next.revises(prior.as_ref(), section) => (
-				SiState::Heard {
-					wire: next,
-					heard: index,
-				},
-				false,
-			),
+		let (state, revised) = match std::mem::take(&mut self.state) {
+			SiState::Pending { next, fresh, .. } | SiState::Revising { next, fresh, .. }
+				if fresh.contains(head(section)) =>
+			{
+				(
+					SiState::Heard {
+						wire: next,
+						heard: index,
+					},
+					true,
+				)
+			}
 			SiState::Pending {
 				next,
 				prior: Some(prior),
-			} if prior.begins(section) => (
-				SiState::Revising {
-					wire: prior,
-					heard: index,
-					next,
-				},
-				false,
-			),
-			SiState::Revising { wire, next, .. } if next.revises(Some(&wire), section) => (
-				SiState::Heard {
-					wire: next,
-					heard: index,
-				},
-				true,
-			),
+				..
+			} if prior.begins(section) => (SiState::revising(prior, index, next), false),
 			SiState::Heard { wire, heard } if wire.begins(section) => (
 				SiState::Heard {
 					wire,
@@ -381,11 +426,17 @@ impl SiRepeat {
 				},
 				false,
 			),
-			SiState::Revising { wire, heard, next } if wire.begins(section) => (
+			SiState::Revising {
+				wire,
+				heard,
+				next,
+				fresh,
+			} if wire.begins(section) => (
 				SiState::Revising {
 					wire,
 					heard: heard.max(index),
 					next,
+					fresh,
 				},
 				false,
 			),
@@ -1198,33 +1249,16 @@ impl Schedule {
 	/// lead goes out, the grid repeats the version in force.
 	pub fn set_si(&mut self, key: SiKey, si: Si) {
 		let Si { packets, period } = si;
-		let Some(entry) = self.si.get_mut(&key) else {
-			let state = SiState::Pending {
-				next: SiVersion::new(packets),
-				prior: None,
-			};
-			self.si.insert(key, SiRepeat { period, state });
-			return;
-		};
-		entry.period = period;
-		if entry.latest().packets == packets {
-			return;
-		}
-		let state = std::mem::take(&mut entry.state);
-		entry.state = match state {
-			SiState::Pending { next, .. } => SiState::Pending {
-				next: SiVersion::new(packets),
-				prior: Some(next),
-			},
-			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } if wire.packets == packets => {
-				SiState::Heard { wire, heard }
+		match self.si.get_mut(&key) {
+			Some(entry) => {
+				entry.period = period;
+				entry.set(packets);
 			}
-			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } => SiState::Revising {
-				wire,
-				heard,
-				next: SiVersion::new(packets),
-			},
-		};
+			None => {
+				let state = SiState::pending(SiVersion::new(packets), None);
+				self.si.insert(key, SiRepeat { period, state });
+			}
+		}
 	}
 
 	/// Change how often the SI table `key` repeats, if the grid repeats it. A zero period leaves
@@ -1543,7 +1577,7 @@ impl Schedule {
 					next
 				}
 			};
-			entry.state = SiState::Pending { next, prior: None };
+			entry.state = SiState::pending(next, None);
 		}
 		self.held = None;
 		self.revising = true;
@@ -1877,17 +1911,14 @@ impl Schedule {
 			.si
 			.iter()
 			.filter(|(key, entry)| {
-				let SiState::Revising { wire, next, .. } = &entry.state else {
-					return false;
-				};
-				self.units.iter().any(|unit| {
-					self.release(unit) <= index && unit.leads(key.0, |section| next.revises(Some(wire), section))
-				})
+				matches!(entry.state, SiState::Revising { .. })
+					&& self.units.iter().any(|unit| {
+						self.release(unit) <= index && unit.leads(key.0, |section| entry.state.revises(section))
+					})
 			})
 			.map(|(key, _)| *key)
 			.collect();
-		self.units
-			.retain(|unit| unit.sent > 0 || unit.si.is_none_or(|key| !revised.contains(&key)));
+		self.supersede(&revised);
 		if self.opening || !self.units.iter().any(Unit::is_media) {
 			return;
 		}
@@ -1919,6 +1950,34 @@ impl Schedule {
 		}
 	}
 
+	/// Cut the grid's copies of the SI tables `revised` short at the end of any section part-way
+	/// on the wire, dropping those with none, so the version a revision replaces never follows it.
+	fn supersede(&mut self, revised: &[SiKey]) {
+		if revised.is_empty() {
+			return;
+		}
+		for i in 0..self.units.len() {
+			let unit = &self.units[i];
+			if unit.si.is_none_or(|key| !revised.contains(&key)) {
+				continue;
+			}
+			let rest = &unit.packets.as_chunks::<{ TsPacket::SIZE }>().0[unit.sent..];
+			let end = unit.sent
+				+ rest
+					.iter()
+					.position(|packet| packet[1] & 0x40 != 0)
+					.unwrap_or(rest.len());
+			if end < unit.count() {
+				let mut packets = std::mem::take(&mut self.units[i].packets);
+				packets.truncate(end * TsPacket::SIZE);
+				self.units[i].runs = self.runs(&packets);
+				self.units[i].packets = packets;
+			}
+		}
+		self.units
+			.retain(|unit| unit.remaining() > 0 || unit.si.is_none_or(|key| !revised.contains(&key)));
+	}
+
 	/// Note each SI table a copy of which begins in `packets`, laid in slot `index`: it covers
 	/// its period, and a revision's copy puts it in force for the grid to repeat, dropping any
 	/// copy of the version it replaces still to begin.
@@ -1938,8 +1997,7 @@ impl Schedule {
 				}
 			}
 		}
-		self.units
-			.retain(|unit| unit.sent > 0 || unit.si.is_none_or(|key| !revised.contains(&key)));
+		self.supersede(&revised);
 	}
 
 	/// Whether unit `i`'s next packet, on SI `pid`, must wait for a section another unit has
