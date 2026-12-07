@@ -16,12 +16,8 @@ use crate::{Error, Result};
 pub use super::Config;
 
 /// Take the shared publishing state, recovering if a prior guard panicked while holding it.
-///
-/// A panic under this lock is an in-flight edit being unwound. That edit is discarded (see
-/// [`Guard`]'s `Drop`) and the last value that reached the wire is still consistent, so poisoning
-/// would only turn the next `modify`/`update` into a panic during cleanup.
 fn take<T>(inner: &Mutex<Inner<T>>) -> MutexGuard<'_, Inner<T>> {
-	inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+	crate::state::lock(inner)
 }
 
 /// Publishes a JSON value over a track, choosing snapshots and deltas automatically.

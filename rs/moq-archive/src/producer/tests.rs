@@ -1169,3 +1169,21 @@ async fn an_exclusive_producer_records_and_resumes_without_conditional_create() 
 	);
 	assert!(complete(&view).await);
 }
+
+/// A broadcast whose TRACKS is refused, even as not found, fails the recording rather than
+/// returning as if there were nothing to record.
+#[tokio::test(start_paused = true)]
+async fn a_refused_listing_fails_the_recording() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let lister = broadcast.requests().lister().unwrap();
+	let task = spawn(&store, &broadcast, config());
+	settle().await;
+	lister.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+	let result = kio::clock::timeout(Duration::from_secs(1000), task)
+		.await
+		.expect("the producer ends with its listing")
+		.unwrap();
+	assert!(result.is_err(), "{result:?}");
+	assert!(!complete(&store).await);
+}

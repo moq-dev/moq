@@ -46,14 +46,14 @@ impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().track.inner.subscribe()
+		crate::state::lock(&self.inner).track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	///
 	/// Weak, so holding it neither keeps the track open nor contends with publishing.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().track.inner.demand()
+		crate::state::lock(&self.inner).track.inner.demand()
 	}
 }
 
@@ -90,7 +90,7 @@ impl<T: Serialize> Producer<T> {
 	/// Returns the encoded size of the frame written.
 	pub fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().append(value, at)
+		crate::state::lock(&self.inner).append(value, at)
 	}
 
 	/// Finish the track, closing the group, and return the [`Finished`] log.
@@ -99,7 +99,7 @@ impl<T: Serialize> Producer<T> {
 	/// failed append already ended can't finish, so it fails with that append's cause.
 	pub fn finish(self) -> Result<Finished<T>> {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().finish()?;
+		crate::state::lock(&self.inner).finish()?;
 		Ok(Finished {
 			inner: self.inner,
 			_marker: PhantomData,
@@ -127,12 +127,12 @@ impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		self.inner.lock().unwrap().track.inner.subscribe()
+		crate::state::lock(&self.inner).track.inner.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.lock().unwrap().track.inner.demand()
+		crate::state::lock(&self.inner).track.inner.demand()
 	}
 }
 
@@ -288,6 +288,33 @@ mod tests {
 			late.poll_recv_group(&kio::Waiter::noop()),
 			std::task::Poll::Ready(Err(_))
 		));
+	}
+
+	/// A `Serialize` impl that panics under the lock leaves the log as it was: a later append, from
+	/// this clone or another, carries on rather than panicking on a poisoned lock.
+	#[test]
+	fn a_panicking_record_leaves_the_log_appendable() {
+		struct Record(bool);
+		impl Serialize for Record {
+			fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+				assert!(self.0, "a record that panics while serializing");
+				serializer.serialize_bool(true)
+			}
+		}
+
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut producer = Producer::<Record>::new(track, Config::default());
+		producer.append(&Record(true), moq_net::Timestamp::unscaled(0)).unwrap();
+		let mut clone = producer.clone();
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let _ = producer.append(&Record(false), moq_net::Timestamp::unscaled(1));
+		}));
+		assert!(panicked.is_err());
+		assert!(producer.inner.is_poisoned());
+		clone.append(&Record(true), moq_net::Timestamp::unscaled(2)).unwrap();
 	}
 
 	/// A first record that fails to encode releases the track while the producer is locked, and the
