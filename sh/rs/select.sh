@@ -163,14 +163,17 @@ id_names() {
 
 names=$(id_names <<<"$packages")
 
-# True when the selection includes a crate matching the pattern.
+# True when the selection includes a crate whose whole name matches the
+# pattern. `grep -w` would not do: `-` ends a word, so `moq-net` would match
+# `moq-net-tests`.
 wants() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$names"
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${names// /$'\n'}"
 }
 
-# True when the diff directly seeded a crate matching the pattern (or selected ALL).
+# True when the diff directly seeded a crate whose whole name matches the
+# pattern (or selected ALL).
 seeded() {
-    [[ "$packages" == ALL ]] || grep -qwE "$1" <<<"$seed_names"
+    [[ "$packages" == ALL ]] || grep -qxE "$1" <<<"${seed_names// /$'\n'}"
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,
