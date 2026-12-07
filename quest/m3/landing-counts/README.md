@@ -2,7 +2,7 @@
 
 ## Goal
 
-Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as an m0 quest. Rises that offset within one range are not caught. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. A release check has a batch count the candidate's `main` landings that no batch has counted yet, so nothing ships uncounted.
+Each six-hour Nightly batch range of Rust landings on `main` gets exact swole instruction counts from a batch suite, comparing the range's head against its base. A net rise over 1% across the range is bisected to the PR that landed it and filed as a `0-urgent` quest. Rises that offset within one range are not caught. Anything in `0-urgent` blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. A release check has a batch count the candidate's `main` landings that no batch has counted yet, so nothing ships uncounted.
 
 Non-goals:
 
@@ -38,13 +38,13 @@ Why, from the evaluation done the same day:
 
 This README's own work, after the children:
 
-- Confirm end to end on real batches. Check that one regressing landing produced an m0 quest naming its PR, with swole's table and the functions that moved, and that a release candidate was held until that quest was deleted. Use a landing that happens to regress if one occurs; otherwise land a scratch change that adds a loop to one counted bench, then revert it.
+- Confirm end to end on real batches. Check that one regressing landing produced a `0-urgent` quest naming its PR, with swole's table and the functions that moved, and that a release candidate was held until that quest was deleted. Use a landing that happens to regress if one occurs; otherwise land a scratch change that adds a loop to one counted bench, then revert it.
 - Describe the flow in `bench/README.md`'s "Instruction counts" and "Kixel Quest" sections. The PR author's own `just rs instructions compare origin/main` stays the way to see a cost before landing.
 
 Public API: none. Wire: none.
 
 ## Related
 
-- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) - files a red Nightly batch suite into the first milestone in `comparePaths` order (`quest/0-urgent/red/`) naming its failing tests and range (updated by [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391), which dropped `m0-gate.md`)
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper

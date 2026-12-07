@@ -406,8 +406,9 @@ pub fn seeds() -> Vec<Seed> {
 			add(0, &[hang.as_bytes(), br#"{"user":{"name":"bunny"}}"#]);
 		}
 	}
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-clock.json")]);
-	add(0, &[include_bytes!("../../hang/fixtures/catalog-stats-echo.json")]);
+	// Copies of hang's fixtures: the published crate only holds files beneath its own root.
+	add(0, &[include_bytes!("../fixtures/catalog-clock.json")]);
+	add(0, &[include_bytes!("../fixtures/catalog-stats-echo.json")]);
 
 	let crashed = crashed_recording();
 	for selector in [0, 1] {
@@ -530,6 +531,18 @@ fn cmaf_fixtures() -> Vec<CmafFixture> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn catalog_fixtures_match_hang() {
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-clock.json"),
+			include_bytes!("../../hang/fixtures/catalog-clock.json")
+		);
+		assert_eq!(
+			include_bytes!("../fixtures/catalog-stats-echo.json"),
+			include_bytes!("../../hang/fixtures/catalog-stats-echo.json")
+		);
+	}
 
 	fn target(name: &str) -> Target {
 		TARGETS

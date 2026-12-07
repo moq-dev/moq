@@ -446,6 +446,9 @@ export class Parameters {
 					await w.write(value);
 					break;
 				}
+				case "namespace":
+					// Decoded into `namespacePrefix`, never sent; a raw entry would go out without a value.
+					throw new Error(`cannot encode namespace message parameter: ${key.toString()}`);
 			}
 		}
 	}
