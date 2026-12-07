@@ -25,6 +25,14 @@ fn environment_proxy_is_ignored() {
 	if !env.isolate() {
 		return;
 	}
+	// The child inherited the parent's choice, so read the port back rather than picking again.
+	let port: u16 = std::env::var("HTTP_PROXY")
+		.unwrap()
+		.rsplit(':')
+		.next()
+		.unwrap()
+		.parse()
+		.unwrap();
 
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
