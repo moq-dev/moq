@@ -221,7 +221,12 @@ async fn a_lone_unprotected_adts_candidate_keeps_its_pid() {
 		90_000 + 3_840,
 		&[&[0x00][..], &lone, &frame, &frame, &frame].concat(),
 	);
-	pes(&mut mux, AUDIO_PID, 90_000 + 4 * 3_840, &[frame.as_slice(), &frame].concat());
+	pes(
+		&mut mux,
+		AUDIO_PID,
+		90_000 + 4 * 3_840,
+		&[frame.as_slice(), &frame].concat(),
+	);
 
 	let imported = import(&mux.bytes());
 	assert_eq!(imported.stats(AUDIO_PID).refused, 0);
