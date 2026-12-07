@@ -10,9 +10,13 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
 
 - ✅ Turn the recurring unmocked `kio::clock::wall()` failure mode from the ablation into an automated test guard rather than prose (rejected: relying on `REVIEW.md` or `AGENTS.md` reminders).
 
+Decided 2026-12-07 (maintainer, [moq-dev/moq#10995](https://github.com/moq-dev/moq/pull/10995#issuecomment-7499479292)):
+
+- ✅ Land the guard dormant and split the remaining work per root cause, each group below its own independently landable PR (rejected: fixing all 1191 caught tests in the guard's PR).
+
 Landed: `kio` exits a test process on a host wall read when `KIO_DENY_HOST_WALL=1` is set (the `runtime_wall()` unpaused fallback, `Clock::current()` captured on the host, and a bare `Deadlines` queue; paused Tokio, `Manual`, `Sim`, and `host_time()` pass; also without the `runtime` feature). `rs/justfile` does not set it yet.
 
-Remaining: set `KIO_DENY_HOST_WALL=1` beside `KIO_DENY_HOST_TIMERS=1` in `rs/justfile` (and clear it wherever a test clears `KIO_DENY_HOST_TIMERS` from a spawned process), after fixing at the root every test it catches. A 2026-12-07 run caught 1191 tests; grouped by the first non-`kio` frame:
+Remaining: set `KIO_DENY_HOST_WALL=1` beside `KIO_DENY_HOST_TIMERS=1` in `rs/justfile` (and clear it wherever a test clears `KIO_DENY_HOST_TIMERS` from a spawned process), in the PR that fixes the last group. Fix each test at the root. A 2026-12-07 run caught 1191 tests; grouped by the first non-`kio` frame:
 
 - `moq_mux::clock::Timeline::start` (581, via `moq_mux::Clock::new()`/`arrival()` sampling the host wall in plain `#[test]`s across `moq-mux`, `moq-hls`, `moq-transcode`, `moq-video`, `moq-audio`, `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-cli`), plus `moq_mux::clock::host_wall` (3): run them on a mocked clock or replace `fake_host_wall`'s thread-local with one.
 - `kuic::connection::Conn::populate_packet` (388) and `kuic::endpoint::Endpoint::retry` (11): the sans-io connection and endpoint stamp NEW_TOKEN and Retry tokens with `kio::clock::wall()` while the `Pair` harness drives explicit instants and installs no wall clock; `kuic::bloom_token_log` tests (4) call `Wall::now()`.
