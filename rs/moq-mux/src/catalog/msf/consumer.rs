@@ -184,7 +184,10 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
 			moq_msf::Role::Unknown(_)
-				if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8" | "transcript")) =>
+				if matches!(
+					track.codec.as_deref(),
+					Some("vtt" | "ttml" | "utf8" | "transcript" | "cea608")
+				) =>
 			{
 				let mut config = text_config_from_msf(track, &mut init_cache)?;
 				config.broadcast = broadcast;
@@ -731,6 +734,18 @@ mod test {
 				let error = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap_err();
 				assert!(matches!(error, crate::Error::Msf(Error::UnsupportedPackaging { .. })));
 			}
+		}
+	}
+
+	/// A track with a custom role is text when its codec names a text format, `cea608` included.
+	#[test]
+	fn a_custom_role_with_a_text_codec_is_text() {
+		for (codec, format) in [("utf8", TextFormat::Utf8), ("cea608", TextFormat::Cea608)] {
+			let mut track = moq_msf::Track::new("text", moq_msf::Packaging::Legacy);
+			track.role = Some(moq_msf::Role::Unknown("commentary".into()));
+			track.codec = Some(codec.into());
+			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap();
+			assert_eq!(catalog.text.renditions["text"].format, format);
 		}
 	}
 

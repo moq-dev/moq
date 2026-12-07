@@ -99,6 +99,38 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	deferred: Deferred,
 }
 
+/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
+/// while the SEI stays in the video.
+struct Captioned {
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+}
+
+/// The NAL length size, shape, and declared reorder depth of a track whose SEI can carry CEA-608
+/// captions.
+fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec, Option<u8>)> {
+	use crate::codec::cea608::Codec;
+	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
+		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
+			let reorder = avcc
+				.sequence_parameter_sets
+				.iter()
+				.filter_map(|sps| (Codec::H264.reorder)(sps))
+				.max();
+			Some((avcc.length_size as usize, Codec::H264, reorder))
+		}
+		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
+			let reorder = (hvcc.arrays.iter())
+				.filter(|array| array.nal_unit_type == 33)
+				.flat_map(|array| &array.nalus)
+				.filter_map(|sps| (Codec::H265.reorder)(sps))
+				.max();
+			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
+		}
+		_ => None,
+	}
+}
+
 /// The catalog entry for one passthrough track, whichever section it lives in.
 ///
 /// Both arms own the private catalog entry, so publishing what the estimator measured and retiring
@@ -149,6 +181,9 @@ struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
 	span: Option<(Timestamp, Timestamp)>,
 
 	output: Output<E>,
+
+	/// The CEA-608 captions in an H.264 or H.265 track's SEI.
+	captions: Option<Box<Captioned>>,
 }
 
 /// Where a track's samples are published.
@@ -728,6 +763,22 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
 
+			let captions =
+				(kind == Kind::Video)
+					.then(|| captioned(trak))
+					.flatten()
+					.map(|(length_size, codec, reorder)| {
+						Box::new(Captioned {
+							scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+							captions: {
+								let mut captions =
+									crate::container::captions::Captions::new(self.catalog.clone(), codec);
+								captions.declare(reorder);
+								captions
+							},
+						})
+					});
+
 			self.tracks.insert(
 				track_id,
 				Fmp4Track {
@@ -742,6 +793,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					segment: None,
 					span: None,
 					output,
+					captions,
 				},
 			);
 		}
@@ -1187,6 +1239,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 										producer.burst(span.try_into()?)?;
 									}
 								}, _ => unreachable!());
+							}
+						}
+					}
+					if let Some(captioned) = &mut track.captions {
+						captioned.scanner.push(&data[..count]);
+						if complete {
+							let access = captioned.scanner.finish();
+							let sample = &pending.run.samples[*sample_index];
+							let offset = pending.placement.offset;
+							// The video already placed this sample on the catalog clock.
+							if let Ok(pts) = offset.apply(sample.timestamp) {
+								// A sample decoding when it presents still has a decode time to wait on; one
+								// before the clock's zero leaves only the presentation time.
+								let decode = match sample.decode() {
+									Some(decode) => offset.apply(decode).ok(),
+									None if sample.pts == sample.dts => Some(pts),
+									None => None,
+								};
+								captioned.captions.push(pts, decode, sample.sync, access);
 							}
 						}
 					}
@@ -1816,6 +1887,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.end();
+			}
 			result =
 				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
 		}
@@ -1849,6 +1923,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.text.values_mut() {
 			track.rejoin();
 			track.producer.cut(None)?;
+		}
+		for captioned in self.tracks.values_mut().filter_map(|track| track.captions.as_mut()) {
+			captioned.captions.rejoin();
 		}
 		for track in self.tracks.values_mut() {
 			// The next group opens on a sync sample, so video drops the samples before one.
@@ -1896,6 +1973,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		for track in self.tracks.values_mut() {
 			track.last_decode_time = None;
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.discontinuity();
+			}
 		}
 	}
 
