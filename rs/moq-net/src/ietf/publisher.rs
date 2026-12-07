@@ -1854,11 +1854,14 @@ impl Serving {
 					}
 					ResolvedStep::Properties { .. } => {
 						let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
-						let ResolvedStep::Properties {
-							track: serve,
-							cache,
-							edge,
-						} = std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						let ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::Properties {
+								track: serve,
+								cache,
+								edge,
+							},
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
 						};
@@ -1899,28 +1902,36 @@ impl Serving {
 								properties,
 							},
 						)?;
-						resolved.step = ResolvedStep::SubscribeOk { track: serve, fill };
+						self.step = ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::SubscribeOk { track: serve, fill },
+						});
 					}
 					ResolvedStep::SubscribeOk { .. } => {
 						ready!(stream.writer.poll_flush(waiter))?;
-						let ResolvedStep::SubscribeOk { track, fill } =
-							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						let ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::SubscribeOk { track, fill },
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
 						};
 						match request.msg.forward {
 							true => {
-								resolved.step = ResolvedStep::Forward {
-									track,
-									run: RunSubscription::new(fill),
-									_track: None,
-								}
+								self.step = ServingStep::Resolved(Resolved {
+									broadcast,
+									step: ResolvedStep::Forward {
+										track,
+										run: RunSubscription::new(fill),
+										_track: None,
+									},
+								});
 							}
 							// Unstarted, the fill would still hold the track it serves from.
 							false => {
 								drop(fill);
 								if let Some(subscribed) =
-									resolved.forwarded(track, request, Some(Served::Paused(false)))?
+									self.forwarded(broadcast, track, request, Some(Served::Paused(false)))?
 								{
 									return Poll::Ready(Ok(subscribed));
 								}
@@ -1937,12 +1948,14 @@ impl Serving {
 							&mut request.messages,
 							&mut request.updates,
 						));
-						let ResolvedStep::Forward { track, .. } =
-							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						let ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::Forward { track, .. },
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
 						};
-						if let Some(subscribed) = resolved.forwarded(track, request, served)? {
+						if let Some(subscribed) = self.forwarded(broadcast, track, request, served)? {
 							return Poll::Ready(Ok(subscribed));
 						}
 					}
@@ -1961,6 +1974,7 @@ impl Serving {
 							&mut request.updates,
 						));
 						if let Err(served) = resumed {
+							self.step = ServingStep::Done;
 							let served = served.unwrap_or(Served::Track(Ok(())));
 							return Poll::Ready(Ok(Subscribed::Served(served, request.opened())));
 						}
@@ -1988,16 +2002,21 @@ impl Serving {
 					}
 					ResolvedStep::Resumed { .. } => {
 						ready!(stream.writer.poll_flush(waiter))?;
-						let ResolvedStep::Resumed { track, cache } =
-							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						let ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::Resumed { track, cache },
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
 						else {
 							unreachable!("matched above");
 						};
-						resolved.step = ResolvedStep::Forward {
-							track,
-							run: RunSubscription::new(None),
-							_track: Some(cache),
-						};
+						self.step = ServingStep::Resolved(Resolved {
+							broadcast,
+							step: ResolvedStep::Forward {
+								track,
+								run: RunSubscription::new(None),
+								_track: Some(cache),
+							},
+						});
 					}
 					ResolvedStep::EndOfTrack { track, marker, .. } => {
 						let written = match marker.poll(waiter, track) {
@@ -2031,6 +2050,57 @@ impl Serving {
 		}
 	}
 
+	/// Go on from forwarding, which ended as `served` says (`None` when cancelled): pause, or
+	/// end the subscription.
+	fn forwarded(
+		&mut self,
+		broadcast: crate::broadcast::Consumer,
+		mut serve: TrackServe,
+		request: &mut SubscribeRequest,
+		served: Option<Served>,
+	) -> Result<Option<Subscribed>, Error> {
+		// A pause drops the subscription, and its demand with it; a resume subscribes again
+		// as a new SUBSCRIBE would, so nothing carries across but the request.
+		if let Some(Served::Paused(answer)) = served {
+			// What an update changed while forwarding outlives the pause.
+			let applied = serve.track.subscription();
+			let msg = &mut request.msg;
+			msg.subscriber_priority = super::priority::to_wire(applied.policy().priority);
+			msg.filter = serve.filter;
+			serve.close_groups();
+			request.publisher.pause_join(request.join.as_ref());
+			drop(serve);
+			let step = match answer {
+				true => {
+					let stream = &mut request.stream;
+					Publisher::buffer_request_ok(&mut stream.writer, None)?;
+					ResolvedStep::Pausing
+				}
+				false => ResolvedStep::Paused(WaitResume::new()),
+			};
+			self.step = ServingStep::Resolved(Resolved { broadcast, step });
+			return Ok(None);
+		}
+
+		let completed = served.is_some();
+		let served = served.unwrap_or(Served::Track(Ok(())));
+		if completed && matches!(served, Served::Track(Ok(()))) {
+			request.track_ended = true;
+			if let Some(end) = serve.end() {
+				self.step = ServingStep::Resolved(Resolved {
+					broadcast,
+					step: ResolvedStep::EndOfTrack {
+						track: serve,
+						served,
+						marker: EndOfTrack::new(end),
+					},
+				});
+				return Ok(None);
+			}
+		}
+		Ok(Some(Self::ended(serve, served)))
+	}
+
 	/// Fail the update resuming the subscription with `err`, flushing its answer next. Its
 	/// Retry Interval is `retry` when an upstream refusal asked for one.
 	fn resume_failed(
@@ -2051,54 +2121,6 @@ impl Serving {
 		// fill stream closed when its [`RunSubscription`] dropped it.
 		serve.close_groups();
 		Subscribed::Served(served, serve.opened())
-	}
-}
-
-impl Resolved {
-	/// Go on from forwarding, which ended as `served` says (`None` when cancelled): pause, or
-	/// end the subscription.
-	fn forwarded(
-		&mut self,
-		mut serve: TrackServe,
-		request: &mut SubscribeRequest,
-		served: Option<Served>,
-	) -> Result<Option<Subscribed>, Error> {
-		// A pause drops the subscription, and its demand with it; a resume subscribes again
-		// as a new SUBSCRIBE would, so nothing carries across but the request.
-		if let Some(Served::Paused(answer)) = served {
-			// What an update changed while forwarding outlives the pause.
-			let applied = serve.track.subscription();
-			let msg = &mut request.msg;
-			msg.subscriber_priority = super::priority::to_wire(applied.policy().priority);
-			msg.filter = serve.filter;
-			serve.close_groups();
-			request.publisher.pause_join(request.join.as_ref());
-			drop(serve);
-			self.step = match answer {
-				true => {
-					let stream = &mut request.stream;
-					Publisher::buffer_request_ok(&mut stream.writer, None)?;
-					ResolvedStep::Pausing
-				}
-				false => ResolvedStep::Paused(WaitResume::new()),
-			};
-			return Ok(None);
-		}
-
-		let completed = served.is_some();
-		let served = served.unwrap_or(Served::Track(Ok(())));
-		if completed && matches!(served, Served::Track(Ok(()))) {
-			request.track_ended = true;
-			if let Some(end) = serve.end() {
-				self.step = ResolvedStep::EndOfTrack {
-					track: serve,
-					served,
-					marker: EndOfTrack::new(end),
-				};
-				return Ok(None);
-			}
-		}
-		Ok(Some(Serving::ended(serve, served)))
 	}
 }
 

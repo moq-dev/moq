@@ -23,5 +23,3 @@ pub mod demux;
 pub mod fd;
 pub mod shard;
 pub mod udp;
-#[cfg(feature = "web")]
-pub mod web;
