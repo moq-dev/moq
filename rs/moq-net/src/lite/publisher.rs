@@ -14192,17 +14192,21 @@ mod serve_group_test {
 		assert_eq!(join.run.owed(), served..start);
 	}
 
-	/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start and
-	/// end, served a random number of steps between them, name exactly what a brute-force model
-	/// owes: every drop goes out within the ranges asked for when it does, and once served, every
-	/// key the ranges ask for between where delivery starts and where it first started is told.
+	/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start, end,
+	/// and budget, served a random number of steps between them, name exactly what a brute-force
+	/// model owes: every drop goes out within the ranges asked for when it does and names no cached
+	/// group, which a wider budget may still serve, and once served, every key the ranges ask for
+	/// between where delivery starts and where it first started is told.
 	#[kio::test]
 	async fn what_a_lowered_start_owes_matches_a_model() {
 		use rand::{RngExt, SeedableRng};
-		// Within the ranges asked for. A group served before they moved off it goes out as a drop
-		// once its stream is cut, which is no verdict on history.
+		// Within the ranges asked for, over gaps alone. A group served before they moved off it goes
+		// out as a drop once its stream is cut, which is no verdict on history.
 		let within = |low: u64, high: u64, start: Option<u64>, end: Option<u64>| {
-			(low == high && low.is_multiple_of(20)) || (start.unwrap_or(0) <= low && end.is_none_or(|end| high <= end))
+			(low == high && low.is_multiple_of(20))
+				|| (start.unwrap_or(0) <= low
+					&& end.is_none_or(|end| high <= end)
+					&& !(low..=high).any(|key| key.is_multiple_of(20)))
 		};
 		for routed in [false, true] {
 			let mut rng = rand::rngs::StdRng::seed_from_u64(0x6f776564);
@@ -14211,20 +14215,22 @@ mod serve_group_test {
 				let first = join.start;
 				let mut seen = join.drops().await.len();
 				let (mut start, mut end): (Option<u64>, Option<u64>) = (None, None);
+				let mut max = 100;
 				let mut trace = Vec::new();
 				for _ in 0..8 {
 					let floor = start.unwrap_or(0);
-					match rng.random_range(0..4) {
+					match rng.random_range(0..5) {
 						0 => start = Some(rng.random_range(0..floor.max(1))),
 						1 => start = Some(rng.random_range(floor..first)),
 						2 => end = Some(rng.random_range(start.unwrap_or(0)..first)),
-						_ => end = None,
+						3 => end = None,
+						_ => max = [50, 100, 200, 400][rng.random_range(0..4)],
 					}
 					if end.is_some_and(|end| end < start.unwrap_or(0)) {
 						end = start;
 					}
-					trace.push((start, end));
-					join.restate(start, end, 100);
+					trace.push((start, end, max));
+					join.restate(start, end, max);
 					let steps = rng.random_range(0..40);
 					for _ in 0..steps {
 						// Each step its own poll, as the session's would be.
