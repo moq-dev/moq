@@ -163,12 +163,12 @@ export namespace Window {
 		get window(): T[];
 	}
 	export type Event<T> = {
+		pop: Window.Span;
+	} | {
 		push: {
 			index: number;
 			value: T;
 		};
-	} | {
-		pop: Window.Span;
 	} | {
 		skip: Window.Span;
 	};
