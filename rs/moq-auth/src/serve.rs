@@ -40,7 +40,9 @@ pub enum Keys {
 	/// Keys the embedding process parsed itself, selected by the token's `kid` as a
 	/// set's are. A process that also verifies tokens elsewhere checks them all against
 	/// the same keys. Nothing is read from disk: to rotate them, pass a policy holding
-	/// the new set to [`Server::update`].
+	/// the new set to [`Server::update`]. A [`KeySet`] never repeats a `kid`, whether
+	/// built with [`KeySet::new`] or parsed, so the set a token verifies against is
+	/// the one a file holding the same keys would give.
 	Loaded(Arc<KeySet>),
 }
 

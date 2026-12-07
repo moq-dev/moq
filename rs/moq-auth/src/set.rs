@@ -192,6 +192,16 @@ mod tests {
 		assert_eq!(set.keys().len(), 3);
 	}
 
+	/// A parsed set runs the same check, so a key set handed over in memory and one
+	/// read from a file refuse a repeated `kid` alike.
+	#[test]
+	fn parsing_refuses_a_duplicate_kid() {
+		let key = r#"{"kty":"oct","k":"2AJvfDJMVfWe9WMRPJP-4zCGN8F62LOy3dUr--rogR8","alg":"HS256","key_ops":["verify","sign"],"kid":"1"}"#;
+		let json = format!(r#"{{"keys":[{key},{key}]}}"#);
+		let err = KeySet::from_str(&json).unwrap_err();
+		assert!(err.to_string().contains("duplicate kid 1"), "{err}");
+	}
+
 	#[test]
 	fn test_keyset_from_str_valid() {
 		let json = r#"{"keys":[{"kty":"oct","k":"2AJvfDJMVfWe9WMRPJP-4zCGN8F62LOy3dUr--rogR8","alg":"HS256","key_ops":["verify","sign"],"kid":"1"}]}"#;
