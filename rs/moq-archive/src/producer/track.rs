@@ -252,8 +252,9 @@ impl<S: ObjectStore> Track<S> {
 						.next
 						.filter(|next| next.group == start)
 						.map_or(0, |next| next.frame);
+					// Version 2 can't store the run, so it isn't looked for.
 					self.skipped = match stored {
-						0 => skipped(&ordered, self.next, start),
+						0 if self.shared.config.version >= 3 => skipped(&ordered, self.next, start),
 						_ => 0,
 					};
 					let group = Box::new(group.with_range(stored..));

@@ -1629,6 +1629,17 @@ async fn holes_read_alike_live_and_historical() {
 			expected,
 			"historical, version {version}"
 		);
+		// A fetch of each key ends the same way, from a fresh archive or the one already read.
+		let (fresh, _run) = serve(&archive.store).await;
+		for broadcast in [&fresh, &historical] {
+			for (key, verdict) in &expected {
+				let fetched = fetch(broadcast, "t", *key).await;
+				match verdict {
+					Skipped => assert!(matches!(fetched, Err(moq_net::Error::Skipped)), "{key}: {fetched:?}"),
+					NotFound => not_found(fetched),
+				}
+			}
+		}
 
 		// Below the oldest object, only the skip run it records is accounted for.
 		archive.track("oldest", 0, false).await;

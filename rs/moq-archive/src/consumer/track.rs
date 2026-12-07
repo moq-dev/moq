@@ -323,7 +323,10 @@ impl Fill {
 	/// `to` is the next stored group, which records `skipped` keys below it.
 	fn hole(&self, from: u64, to: u64, skipped: u64) {
 		let (lost, skipped) = hole(from, to, skipped);
-		self.requests.skip_groups(skipped);
+		// The track records the skip for later readers; a fetch waiting on this fill is
+		// answered directly.
+		self.requests.skip_groups(skipped.clone());
+		self.refuse_groups(skipped, moq_net::Error::Skipped);
 		self.drop_groups(lost);
 	}
 }
@@ -818,18 +821,26 @@ async fn hole_before<S: ObjectStore>(
 		let index = index.lock().unwrap();
 		(index.at(after), index.timed())
 	};
-	let skipped = match holding {
+	let loaded = match holding {
 		// A continuation carries no skip run.
-		Some((start, path)) if start == after && after.1 == 0 => match load(shared, index, start, &path, timed).await {
-			Ok(object) => object.entries.first().map_or(0, |entry| entry.skipped),
-			// Pruned since it was listed: nothing accounts for any of it.
-			Err(Read::Missing) => 0,
-			Err(Read::Failed) => {
-				fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
-				return;
+		Some((start, path)) if start == after && after.1 == 0 => {
+			let load = load(shared, index, start, &path, timed);
+			match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(load)).await {
+				// Every reader narrowed past it.
+				Either::Left(_) => return,
+				Either::Right((loaded, _)) => loaded,
 			}
-		},
-		_ => 0,
+		}
+		_ => return fill.hole(from, after.0, 0),
+	};
+	let skipped = match loaded {
+		Ok(object) => object.entries.first().map_or(0, |entry| entry.skipped),
+		// Pruned since it was listed: nothing accounts for any of it.
+		Err(Read::Missing) => 0,
+		Err(Read::Failed) => {
+			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
+			return;
+		}
 	};
 	fill.hole(from, after.0, skipped);
 }
