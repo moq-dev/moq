@@ -383,8 +383,7 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 and profile. Under `--enforce` a run fails on a breach, a budgeted key the run left
 unmeasured, a void row, or a row with no budget. Tightening a ceiling is a visible diff; loosening
 one needs a reason in review. The file's `note` says how the current ceilings were measured: the
-browser rows come from several nightly runs, not a developer machine; the native rows are provisional,
-from a developer machine, until the nightly runner has measured them.
+browser and native rows come from seven clean scheduled nightly runs, not a developer machine.
 
 The nightly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
 only, until an intermittent two-second device stall that voids about one AAC native row in seven is
@@ -399,7 +398,8 @@ now measures in the same PR, so run `just test audio-quality --replays --enforce
 The grade follows the player's model: audio rests on the shared clock, trails it through a stall,
 and catches up after. So every row budgets the steady-state lag (`av_lag_ms` p50) and the audio the
 player dropped (`trimmed_ms`, `player_skips`), while lag through a stall (`av_lag_ms` p95) and
-underruns are ceilings with measured headroom, never zero. When a change moves a replay row, a
+underruns are ceilings with measured headroom, never zero. Every browser and native row also budgets
+how long audio takes to return to the clock after a disturbance (`recover_ms` max). When a change moves a replay row, a
 steady-state lag that rises or audio the player trimmed is a regression to fix rather than budget;
 a p95 lag that rises through a stall, or an underrun count that moves, is re-measured in.
 
