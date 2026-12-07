@@ -85,6 +85,13 @@ impl Pins {
 		self.release(keys)
 	}
 
+	/// Drop every pin, returning the keys they held.
+	pub fn clear(&mut self) -> Vec<Key> {
+		self.pins.clear();
+		self.earliest = None;
+		std::mem::take(&mut self.counts).into_keys().collect()
+	}
+
 	fn release(&mut self, keys: Vec<Key>) -> Vec<Key> {
 		let mut released = Vec::new();
 		for key in keys {

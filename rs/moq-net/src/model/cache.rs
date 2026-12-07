@@ -151,7 +151,9 @@ impl Config {
 	///
 	/// A pin that would take the pool past this budget is refused. Pinned groups that grow
 	/// afterwards (an open group still being written) can carry it past the budget until
-	/// their pins drop or lapse. Neither live edges nor floors count here.
+	/// their pins drop or lapse. Live edges and floors cost it nothing themselves, though a pin
+	/// over one spends it like any other. A pin past its retention stops spending it by the
+	/// next pin taken anywhere in the pool.
 	pub fn with_pins(mut self, budget: impl Into<Option<u64>>) -> Self {
 		self.pins = budget.into();
 		self
@@ -213,10 +215,14 @@ struct Inner {
 	// and consumer pins. Signed: a footprint that flips while one of its bytes is mid-update
 	// pins it an instant early or late, which may dip this below zero.
 	pinned: AtomicI64,
-	// The part of `pinned` consumer pins hold, which their budget bounds. Signed as `pinned` is.
+	// Bytes consumer pins hold, which their budget bounds, all within `pinned` whatever else
+	// keeps them. Signed as `pinned` is.
 	pins: AtomicI64,
 	// What consumer pins may hold in all; `None` is unbounded.
 	pin_budget: Option<u64>,
+	// Each track's pin deadlines, by tick, which the next pin lapses once due (see
+	// [`Pool::lapse_pins`]), so a lapsed pin stops spending the budget without a timer.
+	pin_deadlines: Mutex<BTreeMap<(u64, Id), Weak<Track>>>,
 	// The recent groups a local track keeps past pressure; zero keeps none.
 	floor: Duration,
 	// The part of `used` the floors of sessions with no live-edge budget hold, apart from
@@ -305,6 +311,7 @@ impl Pool {
 				pinned: AtomicI64::new(0),
 				pins: AtomicI64::new(0),
 				pin_budget: config.pins,
+				pin_deadlines: Mutex::default(),
 				floor: config.floor,
 				floating: AtomicI64::new(0),
 				fill_held: AtomicI64::new(0),
@@ -373,21 +380,28 @@ impl Pool {
 		self.inner.fill_held.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
 
-	/// Count `n` bytes into, or out of, the counters for `class`.
+	/// Count `n` bytes into, or out of, the counter for `class`.
 	fn count(&self, class: Class, n: u64, add: bool) {
-		let counters: &[&AtomicI64] = match class {
-			Class::Pinned => &[&self.inner.pinned],
-			Class::Pin => &[&self.inner.pinned, &self.inner.pins],
-			Class::Floor => &[&self.inner.floating],
-			Class::Held => &[&self.inner.fill_held],
+		let counter = match class {
+			Class::Pinned => &self.inner.pinned,
+			Class::Floor => &self.inner.floating,
+			Class::Held => &self.inner.fill_held,
 			Class::Free => return,
 		};
-		for counter in counters {
-			match add {
-				true => counter.fetch_add(n.cast_signed(), Ordering::Relaxed),
-				false => counter.fetch_sub(n.cast_signed(), Ordering::Relaxed),
-			};
-		}
+		Self::bump(counter, n, add);
+	}
+
+	/// Count `n` bytes a consumer pin holds into, or out of, the pin budget, whatever class
+	/// they count in: a pin over a live edge or a floor still spends it.
+	fn count_pins(&self, n: u64, add: bool) {
+		Self::bump(&self.inner.pins, n, add);
+	}
+
+	fn bump(counter: &AtomicI64, n: u64, add: bool) {
+		match add {
+			true => counter.fetch_add(n.cast_signed(), Ordering::Relaxed),
+			false => counter.fetch_sub(n.cast_signed(), Ordering::Relaxed),
+		};
 	}
 
 	/// Whether the floors of sessions with no live-edge budget fit the capacity beside what
@@ -411,6 +425,23 @@ impl Pool {
 				fits.then(|| pins.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed()))
 			})
 			.is_ok()
+	}
+
+	/// Lapse every pin in the pool whose retention passed, so it stops spending the pin budget
+	/// before a new pin reads it, however quiet the pool. Each pin's deadline is visited once.
+	/// Takes track locks: call with none held.
+	pub(super) fn lapse_pins(&self) {
+		let now = self.now();
+		let due = {
+			let mut deadlines = self.inner.pin_deadlines.lock().unwrap_or_else(PoisonError::into_inner);
+			let later = deadlines.split_off(&(now.saturating_add(1), Id(0)));
+			std::mem::replace(&mut *deadlines, later)
+		};
+		for track in due.into_values() {
+			if let Some(track) = track.upgrade() {
+				track.lapse_pins();
+			}
+		}
 	}
 
 	/// Release a reservation [`Self::reserve_pins`] made.
@@ -1730,6 +1761,26 @@ impl Track {
 		self.edges.bounded() || self.pool.floors_fit()
 	}
 
+	/// Have [`Pool::lapse_pins`] visit the track once its tick reaches `deadline`.
+	pub(super) fn pin_due(self: &Arc<Self>, deadline: u64) {
+		self.pool
+			.inner
+			.pin_deadlines
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.insert((deadline, self.id), Arc::downgrade(self));
+	}
+
+	/// Drop the track's pins whose retention passed. Takes the track lock: call with none
+	/// held.
+	fn lapse_pins(&self) {
+		if let Some(state) = self.state.upgrade()
+			&& let Ok(mut state) = state.write()
+		{
+			state.lapse_pins(self.pool.now());
+		}
+	}
+
 	/// Give up the track's floor, its session past its budget. Takes the track lock: call
 	/// with none held.
 	fn release_floor(&self) {
@@ -1885,6 +1936,7 @@ impl Track {
 			track: Some(self.clone()),
 			bytes: ENTRY_OVERHEAD,
 			access,
+			demoted: false,
 			counted: false,
 			footprint: Arc::new(Footprint {
 				content: AtomicU64::new(0),
@@ -2217,11 +2269,9 @@ impl Mark {
 /// Which of the [`Pool`]'s counters a byte counts in, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
-	/// A live edge's, or the floor of a session whose budget bounds it: no eviction reclaims
-	/// it while its track lives.
+	/// A live edge's, a consumer pin's, or the floor of a session whose budget bounds it: no
+	/// eviction reclaims it while its track lives.
 	Pinned,
-	/// A consumer pin's, which no eviction reclaims either, within the pin budget.
-	Pin,
 	/// The floor of a session with no budget, spared only while such floors fit.
 	Floor,
 	/// A group a fill holds for a reader, spared only while the holds fit.
@@ -2242,18 +2292,17 @@ enum Part {
 impl Part {
 	/// Which counter bytes of this part counted under `flags` fall in, for a track whose session
 	/// has a budget when `bounded`: a live edge's fixed bytes and a whole one's content are
-	/// pinned, as is a budgeted floor, then a consumer's pin, an unbudgeted floor, and a fill's
-	/// hold, in that order.
+	/// pinned, as are a consumer's pin and a budgeted floor, then an unbudgeted floor and a
+	/// fill's hold, in that order. The pin budget counts pinned bytes apart (see
+	/// [`Pool::count_pins`]).
 	fn class(self, flags: u64, bounded: bool) -> Class {
 		let edge = match self {
 			Self::Content => flags & (EDGE | FINAL) == EDGE | FINAL,
 			Self::Fixed => flags & EDGE != 0,
 		};
 		let floor = flags & FLOOR != 0;
-		if edge || (floor && bounded) {
+		if edge || flags & PIN != 0 || (floor && bounded) {
 			Class::Pinned
-		} else if flags & PIN != 0 {
-			Class::Pin
 		} else if floor {
 			Class::Floor
 		} else if flags & HELD != 0 {
@@ -2312,6 +2361,9 @@ impl Footprint {
 				true => track.edges.add(n),
 				false => track.edges.sub(n),
 			}
+		}
+		if flags & PIN != 0 {
+			track.pool.count_pins(n, add);
 		}
 		track.pool.count(part.class(flags, track.edges.bounded()), n, add);
 	}
@@ -2379,6 +2431,11 @@ impl Footprint {
 		match (part.billed(prior), part.billed(now)) {
 			(false, true) => track.edges.add(bytes),
 			(true, false) => track.edges.sub(bytes),
+			_ => {}
+		}
+		match (prior & PIN != 0, now & PIN != 0) {
+			(false, true) => track.pool.count_pins(bytes, true),
+			(true, false) => track.pool.count_pins(bytes, false),
 			_ => {}
 		}
 		let bounded = track.edges.bounded();
@@ -2503,9 +2560,16 @@ pub(super) struct Charge {
 	// The group's last-access stamp, shared with the handles that read it during a
 	// track scan. Only ever written here, under the group's state lock.
 	access: Arc<Access>,
-	// Whether `access` is currently a sample in the pool's access mean, i.e. the
-	// group is in the evictable population. A plain bool: it is only read while
-	// updating the mean, which the owning state's lock already serializes.
+	// Whether the group entered the evictable population: demoted from the live edge, or
+	// inserted behind it.
+	demoted: bool,
+	// Whether `access` is currently a sample in the pool's access mean: the group is in the
+	// evictable population and pressure does not always spare it (a consumer pin, or a floor
+	// its session's budget bounds), so old kept groups never drag the mean below every group
+	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
+	// only while it fits, and evicted against the mean like any other group past that. A plain bool: it only changes through
+	// `&mut self` and is only read while updating the mean, which the owning state's lock
+	// already serializes.
 	counted: bool,
 	// Every byte the group bills, its extras' included, and whether they bill its session's
 	// live edges.
@@ -2664,13 +2728,28 @@ impl Charge {
 	/// or inserted behind it), sampling its access time into the pool's mean.
 	/// Idempotent.
 	pub(super) fn demote(&mut self) {
-		if let Some(track) = &self.track
-			&& !self.counted
-		{
-			track.pool.access_insert(self.accessed());
-			self.counted = true;
+		if self.track.is_some() {
+			self.demoted = true;
+			self.resample();
 		}
 		self.leave_edge();
+	}
+
+	/// Sample the group into the pool's access mean while it is evictable and pressure does not
+	/// always spare it, or take the sample out.
+	fn resample(&mut self) {
+		let Some(track) = &self.track else {
+			return;
+		};
+		let marks = self.marks();
+		let kept = marks & Mark::Pinned.bit() != 0 || (marks & Mark::Floor.bit() != 0 && track.edges.bounded());
+		let counted = self.demoted && !kept;
+		match (self.counted, counted) {
+			(false, true) => track.pool.access_insert(self.accessed()),
+			(true, false) => track.pool.access_remove(self.accessed()),
+			_ => {}
+		}
+		self.counted = counted;
 	}
 
 	/// Stop billing the session, as the group leaves the cache, without entering the
@@ -2687,7 +2766,7 @@ impl Charge {
 	/// demoted.
 	pub(super) fn promote(&mut self) {
 		if let Some(track) = &self.track
-			&& !self.counted
+			&& !self.demoted
 		{
 			self.footprint.promote(track);
 			self.footprint.slot.store(true, Ordering::Relaxed);
@@ -2696,9 +2775,21 @@ impl Charge {
 
 	/// Count every byte the group bills as `mark` says, or stop: held while a fill holds it for
 	/// a reader, pinned by a consumer, or in its track's floor, each of which eviction and
-	/// shedding pass over (see [`Part::class`]). Frames a sibling copy wrote first bill that
-	/// copy, so update its [`Siblings`] after.
-	pub(super) fn mark(&self, mark: Mark, on: bool) {
+	/// shedding pass over (see [`Part::class`]). A pinned group, or one in a floor its session's
+	/// budget bounds, also leaves the pool's access mean while marked. Frames a sibling copy wrote first bill that copy, so
+	/// update its [`Siblings`] after.
+	pub(super) fn mark(&mut self, mark: Mark, on: bool) {
+		self.flag(mark, on);
+		self.resample();
+	}
+
+	/// [`Self::mark`] a fill's hold through a shared guard, which wakes no reader: a held
+	/// group stays in the access mean, so no sample moves.
+	pub(super) fn hold(&self, held: bool) {
+		self.flag(Mark::Held, held);
+	}
+
+	fn flag(&self, mark: Mark, on: bool) {
 		match on {
 			true => self.marks.fetch_or(mark.bit(), Ordering::Relaxed),
 			false => self.marks.fetch_and(!mark.bit(), Ordering::Relaxed),
@@ -2773,6 +2864,8 @@ impl Charge {
 	/// sample. Idempotent; used when the group aborts and clears its frames.
 	pub(super) fn clear(&mut self) {
 		self.leave_edge();
+		// Out of the evictable population first, so clearing the marks samples nothing back.
+		self.demoted = false;
 		for mark in Mark::ALL {
 			self.mark(mark, false);
 		}
@@ -2782,10 +2875,6 @@ impl Charge {
 			self.content = 0;
 			track.pool.sub(self.bytes);
 			self.bytes = 0;
-			if self.counted {
-				track.pool.access_remove(self.accessed());
-				self.counted = false;
-			}
 		}
 	}
 }

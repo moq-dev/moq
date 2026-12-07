@@ -4130,6 +4130,7 @@ impl TrackState {
 			self.mark_kept(key, cache::Mark::Pinned, true);
 		}
 		pool.unreserve_pins(size);
+		self.cache.pin_due(deadline);
 		Some(id)
 	}
 
@@ -4141,7 +4142,7 @@ impl TrackState {
 	}
 
 	/// Drop the pins whose retention passed by the pool's tick `now`.
-	fn lapse_pins(&mut self, now: u64) {
+	pub(super) fn lapse_pins(&mut self, now: u64) {
 		for key in self.pins.lapse(now) {
 			self.mark_kept(key, cache::Mark::Pinned, false);
 		}
@@ -4217,9 +4218,13 @@ impl TrackState {
 			slot.cache_demote();
 			self.evict.push_back((latest, slot.stamp));
 		}
-		// An ended track keeps no floor: nothing would release it once the producer is gone,
-		// and it would keep billing the session's live-edge budget.
+		// An ended track keeps no floor and no pin: nothing would release the floor once the
+		// producer is gone, and it would keep billing the session's live-edge budget, while a
+		// pin's drop finds the track closed and its lapse needs a write the track never takes.
 		self.release_floor();
+		for key in self.pins.clear() {
+			self.mark_kept(key, cache::Mark::Pinned, false);
+		}
 	}
 
 	/// End the track abruptly with `err`: abort the open groups nobody will finish, keep the
@@ -4892,10 +4897,15 @@ impl TrackState {
 		// No cold group left to pay with: shed the front of the groups that could not go
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A finished live edge is pinned instead: it no longer grows, and a new reader starts
-		// from it.
-		let latest = self
-			.latest_group
-			.filter(|latest| self.protects(*latest) && !self.fill_held(*latest));
+		// from it. A consumer's pin keeps a growing one whole too, as it keeps any group.
+		let latest = self.latest_group.filter(|latest| {
+			self.protects(*latest)
+				&& !self.fill_held(*latest)
+				&& self
+					.lookup
+					.get(latest)
+					.is_none_or(|slot| !self.kept(*latest, slot.stamp))
+		});
 		fresh.extend(latest);
 		for key in fresh {
 			if self.debt == 0 || paid >= cap {
@@ -9378,6 +9388,8 @@ impl Consumer {
 			return serving.pin(bounds);
 		}
 		let account = self.with_state(|state| Some(state?.read().cache.clone()))?;
+		// Pins lapsed anywhere in the pool stop spending the budget before this one reads it.
+		account.pool().lapse_pins();
 		let state = account.track()?;
 		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
 		Some(cache::Pin::new(account, id))

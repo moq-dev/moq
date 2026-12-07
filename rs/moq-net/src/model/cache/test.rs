@@ -344,7 +344,7 @@ fn a_held_sibling_holds_the_shared_content() {
 	siblings.update(&evicted);
 	let held = track.charge();
 	siblings.update(&held);
-	held.mark(Mark::Held, true);
+	held.hold(true);
 	siblings.update(&held);
 	assert_eq!(
 		pool.held(),
@@ -355,7 +355,7 @@ fn a_held_sibling_holds_the_shared_content() {
 	assert!(!pool.holds_fit(), "nor fits a capacity of nothing");
 	assert_eq!(pool.excess(), Some(pool.used()));
 
-	held.mark(Mark::Held, false);
+	held.hold(false);
 	siblings.update(&held);
 	assert_eq!(pool.held(), 0);
 	drop((shared, evicted, held));
@@ -657,9 +657,11 @@ fn resize() {
 }
 
 /// Whatever order bytes, edges, finishes, and marks come in, each byte counts in exactly the
-/// counter its group's flags name (computed here from scratch), its session bills exactly a
-/// floor's every byte and a live edge's content, and everything returns to zero once the
-/// groups go: checked against both a budgeted session and one without a budget.
+/// counter its group's flags name (computed here from scratch), the pin budget counts exactly
+/// the pinned bytes whatever their class, its session bills exactly a floor's every byte and a
+/// live edge's content, the access mean samples exactly the demoted groups no pin or budgeted
+/// floor keeps, and everything returns to zero once the groups go: checked against both a budgeted
+/// session and one without a budget.
 #[test]
 fn marks_count_every_byte_in_one_class() {
 	use rand::{RngExt, SeedableRng};
@@ -691,7 +693,7 @@ fn marks_count_every_byte_in_one_class() {
 					2 => {
 						charge.promote();
 						// Promoting a demoted group is a no-op.
-						*edge |= !charge.counted;
+						*edge |= !charge.demoted;
 					}
 					3 => {
 						charge.demote();
@@ -718,6 +720,7 @@ fn marks_count_every_byte_in_one_class() {
 
 				// The model: each group's bytes in the class its flags name.
 				let (mut kept, mut pins, mut floating, mut held, mut billed) = (0, 0, 0, 0, 0);
+				let mut sampled = 0;
 				for (charge, edge, whole, marks) in &groups {
 					let mut flags = 0;
 					if *edge {
@@ -731,15 +734,17 @@ fn marks_count_every_byte_in_one_class() {
 							flags |= mark.flag();
 						}
 					}
+					if charge.demoted && flags & PIN == 0 && !(bounded && flags & FLOOR != 0) {
+						sampled += 1;
+					}
 					let content = charge.content;
 					let fixed = charge.bytes - content;
 					for (part, bytes) in [(Part::Content, content), (Part::Fixed, fixed)] {
+						if flags & PIN != 0 {
+							pins += bytes;
+						}
 						match part.class(flags, bounded) {
 							Class::Pinned => kept += bytes,
-							Class::Pin => {
-								kept += bytes;
-								pins += bytes;
-							}
 							Class::Floor => floating += bytes,
 							Class::Held => held += bytes,
 							Class::Free => {}
@@ -753,6 +758,7 @@ fn marks_count_every_byte_in_one_class() {
 				assert_eq!(pool.pins(), pins, "seed {seed}");
 				assert_eq!(pool.floating(), floating, "seed {seed}");
 				assert_eq!(pool.held(), held, "seed {seed}");
+				assert_eq!(pool.inner.access_count.load(Ordering::Relaxed), sampled, "seed {seed}");
 				assert_eq!(edges.used(), if bounded { billed } else { 0 }, "seed {seed}");
 			}
 			drop(groups);

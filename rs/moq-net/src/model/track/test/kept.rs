@@ -385,3 +385,133 @@ fn an_ended_track_gives_up_its_floor() {
 	assert_eq!(broadcast.edges.used(), 0, "the floor went with the track");
 	drop(consumer);
 }
+
+/// Old pinned groups stay out of the pool's access mean, so they never drag it below every
+/// group pressure may take: a shrink still evicts the fresher unpinned groups around them.
+#[test]
+fn old_pins_never_stall_a_shrink() {
+	let pool = kept_pool(None, Duration::ZERO);
+	let mut old = track_producer_pooled("old", pool.clone());
+	for _ in 0..5 {
+		finished_group(&mut old, 10_000);
+	}
+	let pin = old.consume().pin(..4).expect("an unbounded budget fits it");
+	pool.step(Duration::from_secs(10));
+
+	let mut fresh = track_producer_pooled("fresh", pool.clone());
+	paced(&mut fresh, &pool, 4);
+	pool.resize(0);
+	assert_eq!(
+		cached(&fresh, 0..4),
+		vec![3],
+		"the old pins left the fresh groups evictable"
+	);
+	assert_eq!(cached(&old, 0..5), (0..5).collect::<Vec<_>>(), "the pins and edge stay");
+	drop(pin);
+}
+
+/// A pin spends the pin budget whatever else keeps its groups: one over the live edge or a
+/// floor counts like any other, so the budget cannot be bypassed and later exceeded once
+/// those groups leave the edge or the floor.
+#[test]
+fn a_pin_over_a_live_edge_or_floor_spends_the_budget() {
+	let pool = kept_pool(Some(GROUP + GROUP / 2), FLOOR);
+	let broadcast = session_broadcast(&pool, Some(1 << 30), origin::Link::Local);
+	let mut producer = Producer::new(broadcast, "video", Info::timed());
+	paced(&mut producer, &pool, 4);
+	assert_eq!(producer.state.read().floor_len(), 3);
+	let consumer = producer.consume();
+
+	let edge = consumer.pin(3..4).expect("one group fits");
+	assert!(pool.pins() >= GROUP, "the live edge's pin counts: {}", pool.pins());
+	assert!(consumer.pin(2..3).is_none(), "a second group is past the budget");
+	drop(edge);
+	assert_eq!(pool.pins(), 0);
+
+	let floored = consumer.pin(2..3).expect("room once the edge's pin dropped");
+	assert!(pool.pins() >= GROUP, "the floored group's pin counts: {}", pool.pins());
+	assert!(consumer.pin(3..4).is_none(), "the live edge is past the budget now");
+	drop(floored);
+	assert_eq!(pool.pins(), 0);
+}
+
+/// A lapsed pin stops spending the budget once a pin anywhere in the pool reads it, with no
+/// write, shrink, or sweep since: a quiet pool does not keep a stalled consumer's budget.
+#[test]
+fn a_lapsed_pin_frees_the_budget_on_a_quiet_pool() {
+	let pool = kept_pool(Some(2 * GROUP + GROUP / 2), Duration::ZERO);
+	let broadcast = Arc::new(broadcast::Info {
+		pool: pool.clone(),
+		..Default::default()
+	});
+	let mut lapsing = Producer::new(broadcast, "lapsing", Info::timed().with_max_age(Duration::from_secs(2)));
+	let mut other = track_producer_pooled("other", pool.clone());
+	for _ in 0..3 {
+		finished_group(&mut lapsing, 10_000);
+		finished_group(&mut other, 10_000);
+	}
+	let stalled = lapsing.consume().pin(0..2).expect("two groups fit");
+	assert!(other.consume().pin(0..1).is_none(), "the budget is full");
+
+	pool.step(Duration::from_secs(2));
+	let pin = other
+		.consume()
+		.pin(0..1)
+		.expect("the lapsed pin no longer spends the budget");
+	assert!(pool.pins() < 2 * GROUP, "only the new pin counts: {}", pool.pins());
+	drop((stalled, pin));
+	assert_eq!(pool.pins(), 0);
+}
+
+/// A track that ends gives up its pins as it does its floor: their drop finds the track
+/// closed, so nothing else would release them.
+#[test]
+fn an_ended_track_gives_up_its_pins() {
+	let pool = kept_pool(None, Duration::ZERO);
+	let mut producer = track_producer_pooled("video", pool.clone());
+	for _ in 0..4 {
+		finished_group(&mut producer, 10_000);
+	}
+	let consumer = producer.consume();
+	let pin = consumer.pin(0..2).expect("an unbounded budget fits it");
+	assert!(pool.pins() >= 2 * GROUP);
+
+	drop(producer);
+	assert_eq!(pool.pins(), 0, "the pins went with the track");
+	assert!(consumer.pin(0..2).is_none(), "an ended track takes no pin");
+	drop(pin);
+	assert_eq!(pool.pins(), 0);
+}
+
+/// A consumer's pin keeps a growing live edge whole under write pressure, as it does any
+/// group: the debt its frames take on, paid as the next group arrives, sheds none of them.
+#[test]
+#[cfg(feature = "async")]
+fn a_pinned_growing_live_edge_keeps_its_frames() {
+	let pool = cache::Pool::new(cache::Config::default().with_capacity(10 * GROUP));
+	let mut other = track_producer_pooled("other", pool.clone());
+	for _ in 0..12 {
+		finished_group(&mut other, 10_000);
+	}
+	assert!(pool.used() >= 9 * GROUP, "the other track fills the pool");
+
+	let producer = track_producer_pooled("video", pool.clone());
+	let mut group = producer.append_next().unwrap();
+	let frame = || Frame::new(Timestamp::ZERO, bytes::Bytes::from(vec![0u8; 10_000]));
+	group.write_frame(frame()).unwrap();
+	let pin = producer.consume().pin(..).expect("an unbounded budget fits it");
+	for _ in 0..3 {
+		group.write_frame(frame()).unwrap();
+	}
+	// The next group pays the debt those frames took on before the edge moves past them.
+	let next = producer.append_next().unwrap();
+
+	let mut edge = producer.consume().peek_group(0).expect("the live edge stays");
+	for _ in 0..4 {
+		assert!(
+			matches!(edge.read_frame().now_or_never(), Some(Ok(Some(_)))),
+			"the pinned live edge kept every frame"
+		);
+	}
+	drop((pin, group, next));
+}
