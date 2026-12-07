@@ -470,7 +470,7 @@ impl Relay {
 	/// QUIC: a stream-only relay, or one on the io_uring workers, which do not
 	/// split the port yet.
 	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
-		self.demux.take().and_then(|demux| demux.webrtc())
+		self.demux.take().map(|demux| demux.webrtc())
 	}
 
 	/// The RTMP and RTMPS connections the public web listeners classify, for the

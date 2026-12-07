@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Serve WHIP and WHEP on a QUIC listener's shared port](https://github.com/moq-dev/moq/pull/10317) - `Server::feed` path (`Transmit.src_ip`)
+- [Serve WHIP and WHEP on a QUIC listener's shared port](/quest/m3/one-port/rtc-feed.md) - `Server::feed` path (`Transmit.src_ip`)
 
 ## Closes
 
