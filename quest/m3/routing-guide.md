@@ -35,7 +35,3 @@ implemented help. Cross-link `doc/bin/relay/cluster.md` and identity guidance
 without duplicating reference material. Route health adds its section in m3.
 
 Public API/wire: documentation only, reflecting completed implementations.
-
-## Required
-
-- [Outbound federation](/quest/m3/cluster-routing/federation.md) - tested operator configuration
