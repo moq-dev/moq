@@ -2577,6 +2577,9 @@ impl Producer {
 	/// relay carrying its traffic to other upstreams, such as an edge's link to a core
 	/// or a drone's link to its CDN: a [`Consumer`] taken from it hides every route an
 	/// upstream handle announced.
+	///
+	/// A client publishing from a non-[`Link::Local`] handle leaves a broadcast outside
+	/// its grant off the session instead of closing it.
 	pub fn with_link(mut self, link: Link) -> Self {
 		self.link = link;
 		self
@@ -8101,6 +8104,9 @@ pub struct Consumer {
 	// Whether this origin forwards; see [`Config::proxy`].
 	proxy: bool,
 
+	// The link of the producer this consumer was taken from; see [`Producer::with_link`].
+	link: Link,
+
 	// The cache policy remote fronts inherit, mirroring what
 	// `route` gives a local front.
 	pool: cache::Pool,
@@ -8133,6 +8139,7 @@ impl Consumer {
 			covering: false,
 			interested: true,
 			proxy: producer.proxy,
+			link: producer.link,
 			pool: producer.pool.clone(),
 			cache_duration: producer.cache_duration,
 			tasks: producer.tasks.downgrade(),
@@ -8224,6 +8231,7 @@ impl Consumer {
 			covering: true,
 			interested: false,
 			proxy: false,
+			link: Link::Local,
 			pool: self.pool.clone(),
 			cache_duration: self.cache_duration,
 			tasks: self.tasks.clone(),
@@ -8280,6 +8288,13 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn local_view(&self) -> bool {
 		self.horizon.local
+	}
+
+	/// The link the producer this handle was taken from is given to; see
+	/// [`Producer::with_link`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn link(&self) -> Link {
+		self.link
 	}
 
 	/// Whether the reader of this handle is an upstream peer, which is never sent a
