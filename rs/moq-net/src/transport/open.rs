@@ -289,22 +289,21 @@ impl Open {
 	) -> Poll<Result<T, E>> {
 		let rank = Rank::of(options);
 		let mut line = lines.line(dir);
+		// Asked at most once a poll: an open that found no credit before joining waits its turn.
+		let mut open = Some(open);
 		let key = match self.place.take() {
-			// Nobody is waiting: take credit if there is any, and join the line only without it.
-			None if line.waiting.is_empty() => {
-				if let Poll::Ready(res) = open(waiter) {
-					return Poll::Ready(took_turn(res, lines, options));
+			None => {
+				// Nobody is waiting: take credit if there is any, and join the line only without it.
+				if line.waiting.is_empty()
+					&& let Some(open) = open.take()
+				{
+					if let Poll::Ready(res) = open(waiter) {
+						return Poll::Ready(took_turn(res, lines, options));
+					}
+					Line::start(lines);
 				}
-				Line::start(lines);
-				let key = line.join(rank);
-				line.waiting.get_mut(&key).expect("just joined").register(waiter);
-				self.place = Some((lines.clone(), dir, key));
-				if dir == Dir::Uni {
-					lines.make_room(&mut line);
-				}
-				return Poll::Pending;
+				line.join(rank)
 			}
-			None => line.join(rank),
 			// A rank that moved while waiting moves the open's place, keeping its arrival.
 			Some((_, _, key)) if key.rank.0 != rank => {
 				let was_head = line.head() == Some(key);
@@ -327,13 +326,11 @@ impl Open {
 			.get_mut(&key)
 			.expect("an open's place stays in line")
 			.register(waiter);
-		if line.head() != Some(key) {
-			if dir == Dir::Uni {
-				lines.make_room(&mut line);
-			}
-			return Poll::Pending;
-		}
-		let Poll::Ready(res) = open(waiter) else {
+		let res = match open {
+			Some(open) if line.head() == Some(key) => open(waiter),
+			_ => Poll::Pending,
+		};
+		let Poll::Ready(res) = res else {
 			if dir == Dir::Uni {
 				lines.make_room(&mut line);
 			}
