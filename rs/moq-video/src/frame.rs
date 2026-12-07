@@ -1378,8 +1378,8 @@ pub mod android {
 	// last one dropped deletes it wherever it is. The NDK serializes every
 	// `AImageReader` entry point (acquire, delete, the listener setters) on the
 	// reader's own mutex (AOSP `media/ndk/NdkImageReader.cpp`), and the `ndk`
-	// wrapper's other `&self` methods only read fields fixed at creation (size,
-	// format, window). The listeners it stores are
+	// wrapper's other `&self` methods (checked against `ndk` 0.9) only read fields
+	// fixed at creation (size, format, window). The listeners it stores are
 	// `Send`, are unreachable through `&ImageReader`, and are invoked only by the
 	// reader's callback thread.
 	unsafe impl Send for Reader {}
@@ -1411,11 +1411,12 @@ pub mod android {
 	/// as it lives, and the decoder stalls once the queue is empty. Draw and drop
 	/// rather than holding a backlog.
 	pub struct HardwareBuffer {
-		/// The reader owns the queue each image is a slot in, and deleting it
-		/// invalidates images already acquired from it, so a frame outliving its
-		/// decoder has to keep the reader alive too.
-		_reader: Arc<Reader>,
+		/// Declared before `_reader` so it is dropped first: deleting the reader
+		/// invalidates images still acquired from it.
 		image: Image,
+		/// The reader owns the queue each image is a slot in, so a frame outliving
+		/// its decoder has to keep the reader alive too.
+		_reader: Arc<Reader>,
 		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
 		buffer: NonNull<c_void>,
 		pub(crate) left: u32,

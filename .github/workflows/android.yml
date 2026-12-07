@@ -74,7 +74,7 @@ jobs:
           cargo hakari disable
           cargo update --workspace
 
-      - name: Check
+      - name: Lint and build
         run: just rs android
 
   emulator:
