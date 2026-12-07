@@ -16707,6 +16707,11 @@ rec {
             packageId = "arc-swap";
           }
           {
+            name = "bytes";
+            packageId = "bytes";
+            optional = true;
+          }
+          {
             name = "core_affinity";
             packageId = "core_affinity";
           }
@@ -16716,8 +16721,19 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "kuic";
+            packageId = "kuic";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "libc";
             packageId = "libc";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            optional = true;
           }
           {
             name = "socket2";
@@ -16788,8 +16804,16 @@ rec {
           }
         ];
         features = {
+          "web" = [
+            "dep:bytes"
+            "dep:kuic"
+            "dep:moq-net"
+          ];
         };
-        resolvedDefaultFeatures = [ "fuzz" ];
+        resolvedDefaultFeatures = [
+          "fuzz"
+          "web"
+        ];
       };
       "kuic-sock-fuzz" = rec {
         crateName = "kuic-sock-fuzz";
@@ -21792,6 +21816,7 @@ rec {
           {
             name = "kuic-sock";
             packageId = "kuic-sock";
+            features = [ "web" ];
           }
           {
             name = "libc";
@@ -22501,6 +22526,7 @@ rec {
             "dep:moq-crypto"
             "dep:kuic"
             "dep:rustls"
+            "kuic-sock/web"
           ];
         };
         resolvedDefaultFeatures = [

@@ -1052,6 +1052,26 @@ impl Handles {
 	}
 }
 
+impl kuic_sock::web::Close for Handles {
+	type Error = Error;
+
+	fn encode_stream_code(&self, code: u32) -> VarInt {
+		Handles::encode_stream_code(self, code)
+	}
+
+	fn decode_stream_code(&self, code: VarInt) -> Option<u32> {
+		Handles::decode_stream_code(self, code)
+	}
+
+	fn poll_session_gone(&self, waiter: &kio::Waiter, code: VarInt) -> Option<Poll<Error>> {
+		Handles::poll_session_gone(self, waiter, code)
+	}
+
+	fn map_error(&self, err: Error) -> Error {
+		Handles::map(self, err)
+	}
+}
+
 impl Drop for Handles {
 	fn drop(&mut self) {
 		close(&self.conn, self.web.as_ref(), 0, "dropped");
@@ -1059,7 +1079,7 @@ impl Drop for Handles {
 }
 
 /// The HTTP/3 code a closed session's streams are reset and stopped with.
-const WT_SESSION_GONE: u64 = 0x170d7b68;
+use kuic_sock::web::WT_SESSION_GONE;
 
 /// An HTTP/3 code as a QUIC varint.
 fn http3_code(code: u64) -> VarInt {

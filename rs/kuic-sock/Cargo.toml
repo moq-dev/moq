@@ -16,12 +16,17 @@ categories = ["network-programming"]
 # Exposes the `fuzz/` harness's target body and seeds through the `udp::fuzz` module, on 64-bit
 # Linux. Off by default.
 fuzz = []
+# Shared WebTransport stream wrappers for native QUIC runtimes (`moq-tokio`, `moq-uring`).
+web = ["dep:bytes", "dep:kuic", "dep:moq-net"]
 
 [dependencies]
 arc-swap = "1.9"
+bytes = { workspace = true, optional = true }
 core_affinity = "0.8"
 kio = { workspace = true, features = ["async"] }
+kuic = { workspace = true, optional = true }
 libc = { workspace = true }
+moq-net = { workspace = true, optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 tracing = "0.1"

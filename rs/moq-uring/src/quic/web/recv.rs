@@ -1,148 +1,88 @@
 //! Incoming WebTransport streams, their leases, and errors.
 
-use std::{
-	rc::Rc,
-	task::{Poll, ready},
-};
+use std::{rc::Rc, task::Poll};
 
 use bytes::{BufMut, Bytes};
+use kuic_sock::web::recv as shared;
 
 use super::Handles;
 use crate::quic::driver::recv;
+
+/// An error when reading from [`crate::quic::web::recv::Stream`]. Similar to [`crate::quic::recv::Error`].
+pub type Error = shared::Error<super::Error>;
+
+/// The driver's receive lease, which retains flow-control credit until released.
+pub use crate::quic::recv::Lease;
 
 /// A stream that can be used to receive bytes. See [`crate::quic::recv::Stream`].
 ///
 /// Dropping it before the end stops it with code 0, or WT_SESSION_GONE once the session closed.
 #[derive(Debug)]
-pub struct Stream {
-	/// Taken when moq-net stops through its mutable poll trait.
-	inner: Option<recv::Stream>,
-	close: Rc<Handles>,
-	id: crate::quic::stream::Id,
-}
+pub struct Stream(shared::Stream<recv::Stream, Rc<Handles>>);
 
 impl Stream {
 	pub(super) fn new(stream: recv::Stream, close: &Rc<Handles>) -> Self {
-		Self {
-			id: stream.id(),
-			inner: Some(stream),
-			close: close.clone(),
-		}
-	}
-
-	fn inner(&mut self) -> Result<&mut recv::Stream, Error> {
-		self.inner.as_mut().ok_or(Error::ClosedStream)
+		Self(shared::Stream::new(stream, close.clone()))
 	}
 
 	/// Lease the stream's unreleased bytes. See [`recv::Stream::poll_lease`].
 	pub fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<recv::Lease<'_>, Error>> {
-		let close = &self.close;
-		match &mut self.inner {
-			Some(inner) => match inner.poll_lease(waiter, want) {
-				Poll::Ready(Ok(lease)) => Poll::Ready(Ok(lease)),
-				Poll::Ready(Err(e)) => poll_error(close, waiter, e).map(Err),
-				Poll::Pending => Poll::Pending,
-			},
-			None => Poll::Ready(Err(Error::ClosedStream)),
-		}
+		self.0.poll_lease(waiter, want)
 	}
 
 	/// Poll until the peer resets the stream, the receiver evicts it, or the session closes,
 	/// without reading it; pending for good once every byte was read. See
 	/// [`recv::Stream::received_reset`].
 	pub fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
-		let close = &self.close;
-		let Some(inner) = &mut self.inner else {
-			return Poll::Ready(Error::ClosedStream);
-		};
-		match ready!(inner.poll_received_reset(waiter)) {
-			Ok(None) => Poll::Pending,
-			Ok(Some(code)) => poll_error(close, waiter, recv::Error::Reset(code)),
-			Err(err) => poll_error(close, waiter, err),
-		}
+		self.0.poll_reset(waiter)
 	}
 
 	/// Rank this stream for eviction. See [`recv::Stream::set_priority`].
 	pub fn set_priority(&mut self, priority: i64) {
-		if let Some(inner) = &mut self.inner {
-			inner.set_priority(priority);
-		}
+		self.0.set_priority(priority);
 	}
 
 	/// Let the peer send at most `window` bytes past what the reader took, returning the
 	/// connection credit the stream may hold, none once stopped. See
 	/// [`recv::Stream::set_window`].
 	pub fn set_window(&mut self, window: u64) -> u64 {
-		self.inner.as_mut().map_or(0, |inner| inner.set_window(window))
-	}
-
-	/// Tell the other end to stop sending data with the given error code. See
-	/// [`recv::Stream::stop`]. This is a u32 with WebTransport since it shares the error
-	/// space with HTTP/3. A raw QUIC session sends the code as is. Does nothing once stopped.
-	fn stop_mut(&mut self, code: u32) {
-		if let Some(inner) = self.inner.take() {
-			inner.stop(self.close.encode_stream_code(code));
-		}
+		self.0.set_window(window)
 	}
 
 	/// Stop receiving and tell the peer why.
-	pub fn stop(mut self, code: u32) {
-		self.stop_mut(code);
+	pub fn stop(self, code: u32) {
+		self.0.stop(code);
 	}
 
 	/// Resolves once the stream ends after its bytes are read, the peer resets it, or the session closes.
 	#[kio::wrapper]
 	pub fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let close = &self.close;
-		let Some(inner) = &mut self.inner else {
-			return Poll::Ready(Ok(()));
-		};
-		match ready!(inner.poll_closed(waiter)) {
-			Ok(None) => Poll::Ready(Ok(())),
-			Ok(Some(code)) => poll_error(close, waiter, recv::Error::Reset(code)).map(Err),
-			Err(err) => poll_error(close, waiter, err).map(Err),
-		}
+		self.0.poll_closed(waiter)
 	}
 
 	/// Poll for some bytes without retaining the destination buffer.
-	pub fn poll_read(&mut self, waiter: &kio::Waiter, mut buf: &mut [u8]) -> Poll<Result<Option<usize>, Error>> {
-		let close = self.close.clone();
-		match ready!(self.inner()?.poll_read_buf(waiter, &mut buf)) {
-			Ok(n) => Poll::Ready(Ok(n)),
-			Err(err) => poll_error(&close, waiter, err).map(Err),
-		}
+	pub fn poll_read(&mut self, waiter: &kio::Waiter, buf: &mut [u8]) -> Poll<Result<Option<usize>, Error>> {
+		self.0.poll_read(waiter, buf)
 	}
 
 	/// Read some data into `buf` and return the amount read. See [`recv::Stream::read`].
 	pub async fn read(&mut self, buf: &mut impl BufMut) -> Result<Option<usize>, Error> {
-		match self.inner()?.read(buf).await {
-			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
-		}
+		self.0.read(buf).await
 	}
 
 	/// Fill the entire buffer with data. See [`recv::Stream::read_exact`].
 	pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
-		match self.inner()?.read_exact(buf).await {
-			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
-		}
+		self.0.read_exact(buf).await
 	}
 
 	/// Read a chunk of data from the stream. See [`recv::Stream::read_chunk`].
 	pub async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Error> {
-		match self.inner()?.read_chunk(max).await {
-			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
-		}
+		self.0.read_chunk(max).await
 	}
 
 	/// Read until the end of the stream or the limit is hit. See [`recv::Stream::read_to_end`].
 	pub async fn read_to_end(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
-		match self.inner()?.read_to_end(limit).await {
-			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
-		}
+		self.0.read_to_end(limit).await
 	}
 
 	/// Block until the stream has been reset and return the error code. See
@@ -151,17 +91,7 @@ impl Stream {
 	/// Returns the stream's reset code, or fails with its session error or
 	/// [`Error::Evicted`] once the receiver evicted it to free a stuck window.
 	pub async fn received_reset(&mut self) -> Result<Option<u32>, Error> {
-		let Some(inner) = &mut self.inner else {
-			return Ok(None);
-		};
-		match inner.received_reset().await {
-			Ok(None) => Ok(None),
-			Ok(Some(code)) => match error(&self.close, recv::Error::Reset(code)).await {
-				Error::Reset(code) => Ok(Some(code)),
-				err => Err(err),
-			},
-			Err(err) => Err(error(&self.close, err).await),
-		}
+		self.0.received_reset().await
 	}
 
 	/// Return the underlying QUIC stream ID.
@@ -173,62 +103,92 @@ impl Stream {
 	/// > The [crate::quic::stream::Id::index] might not increment by 1 like expected when using raw QUIC.
 	/// > This is why the Javascript WebTransport API does not expose the Stream ID.
 	pub fn id(&self) -> crate::quic::stream::Id {
-		self.id
-	}
-}
-
-/// Decode the peer's reset code, and report a session error, or a reset for a session
-/// that is gone, as the session's close reason, pending until that reason is known.
-fn poll_error(close: &Handles, waiter: &kio::Waiter, e: recv::Error) -> Poll<Error> {
-	Poll::Ready(match e {
-		recv::Error::Reset(code) => match close.decode_stream_code(code) {
-			Some(code) => Error::Reset(code),
-			None => match close.poll_session_gone(waiter, code) {
-				Some(err) => return err.map(Error::Session),
-				None => Error::InvalidReset(code),
-			},
-		},
-		e => match Error::from(e) {
-			Error::Session(e) => Error::Session(close.map(e)),
-			e => e,
-		},
-	})
-}
-
-/// [`poll_error`] as a future.
-async fn error(close: &Handles, e: recv::Error) -> Error {
-	kio::wait(|waiter| poll_error(close, waiter, e.clone())).await
-}
-
-impl Drop for Stream {
-	fn drop(&mut self) {
-		// Chosen at drop, since the session may have closed since the stream opened. The
-		// driver's raw 0 is outside the HTTP/3 range, so a WebTransport peer can't decode it.
-		if let Some(inner) = &mut self.inner {
-			inner.set_drop_stop(self.close.encode_stream_code(0));
-		}
+		self.0.id()
 	}
 }
 
 impl moq_net::transport::poll::RecvStream for Stream {
 	type Error = Error;
 	type Lease<'a> = recv::Lease<'a>;
+
+	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
+		self.0.poll_lease(waiter, want)
+	}
+	fn set_priority(&mut self, priority: i64) {
+		self.0.set_priority(priority);
+	}
+	fn set_window(&mut self, window: u64) -> Option<u64> {
+		Some(self.0.set_window(window))
+	}
+	fn stop(&mut self, code: u32) {
+		self.0.stop_mut(code);
+	}
+	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
+		self.0.poll_reset(waiter)
+	}
+}
+
+impl shared::DriverStream for recv::Stream {
+	type Error = recv::Error;
+	type Lease<'a> = recv::Lease<'a>;
+
+	fn id(&self) -> kuic::stream::Id {
+		Self::id(self)
+	}
 	fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
 		Self::poll_lease(self, waiter, want)
+	}
+	fn poll_received_reset(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<kuic::VarInt>, Self::Error>> {
+		Self::poll_received_reset(self, waiter)
+	}
+	fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<kuic::VarInt>, Self::Error>> {
+		Self::poll_closed(self, waiter)
+	}
+	fn poll_read_buf(
+		&mut self,
+		waiter: &kio::Waiter,
+		buf: &mut impl BufMut,
+	) -> Poll<Result<Option<usize>, Self::Error>> {
+		Self::poll_read_buf(self, waiter, buf)
+	}
+	fn read(&mut self, buf: &mut impl BufMut) -> impl std::future::Future<Output = Result<Option<usize>, Self::Error>> {
+		Self::read(self, buf)
+	}
+	fn read_exact(&mut self, buf: &mut [u8]) -> impl std::future::Future<Output = Result<(), Self::Error>> {
+		Self::read_exact(self, buf)
+	}
+	fn read_chunk(&mut self, max: usize) -> impl std::future::Future<Output = Result<Option<Bytes>, Self::Error>> {
+		Self::read_chunk(self, max)
+	}
+	fn read_to_end(&mut self, limit: usize) -> impl std::future::Future<Output = Result<Vec<u8>, Self::Error>> {
+		Self::read_to_end(self, limit)
+	}
+	fn received_reset(&mut self) -> impl std::future::Future<Output = Result<Option<kuic::VarInt>, Self::Error>> {
+		Self::received_reset(self)
 	}
 	fn set_priority(&mut self, priority: i64) {
 		Self::set_priority(self, priority);
 	}
-	fn set_window(&mut self, window: u64) -> Option<u64> {
-		Some(Self::set_window(self, window))
+	fn set_window(&mut self, window: u64) -> u64 {
+		Self::set_window(self, window)
 	}
-	fn stop(&mut self, code: u32) {
-		Self::stop_mut(self, code);
+	fn stop(self, code: kuic::VarInt) {
+		Self::stop(self, code);
 	}
-	fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Self::Error> {
-		Self::poll_reset(self, waiter)
+	fn set_drop_stop(&mut self, code: kuic::VarInt) {
+		Self::set_drop_stop(self, code);
+	}
+	fn as_reset(err: &Self::Error) -> Option<kuic::VarInt> {
+		match err {
+			recv::Error::Reset(code) => Some(*code),
+			_ => None,
+		}
+	}
+	fn reset_error(code: kuic::VarInt) -> Self::Error {
+		recv::Error::Reset(code)
 	}
 }
+
 impl moq_net::transport::poll::Lease for recv::Lease<'_> {
 	fn is_fin(&self) -> bool {
 		Self::is_fin(self)
@@ -242,44 +202,6 @@ impl moq_net::transport::poll::Lease for recv::Lease<'_> {
 	fn set_window(&mut self, window: u64) {
 		Self::set_window(self, window);
 	}
-}
-
-/// An error when reading from [`crate::quic::web::recv::Stream`]. Similar to [`crate::quic::recv::Error`].
-#[derive(Clone, thiserror::Error, Debug)]
-#[non_exhaustive]
-pub enum Error {
-	/// The session carrying the stream failed.
-	#[error("session error: {0}")]
-	Session(#[from] super::Error),
-
-	/// The peer reset this stream with its application code.
-	#[error("RESET_STREAM: {0}")]
-	Reset(u32),
-
-	/// The peer reset the stream with a code outside the WebTransport registry.
-	#[error("invalid RESET_STREAM: {0}")]
-	InvalidReset(crate::quic::VarInt),
-
-	/// The stream was already stopped.
-	#[error("stream already closed")]
-	ClosedStream,
-
-	/// The connection's receive window was stuck and this stream was discarded to free it.
-	#[error("evicted")]
-	Evicted,
-
-	/// The stream finished before [`read_exact`](crate::quic::web::recv::Stream::read_exact)
-	/// filled its buffer, after this many bytes.
-	#[error("finished early")]
-	FinishedEarly(usize),
-
-	/// The stream is longer than [`read_to_end`](crate::quic::web::recv::Stream::read_to_end)'s limit.
-	#[error("too long")]
-	TooLong,
-
-	/// A lease wanted more than the connection receive window can hold.
-	#[error("want exceeds the receive window")]
-	TooLarge,
 }
 
 impl From<crate::quic::recv::Error> for Error {
@@ -298,30 +220,3 @@ impl From<crate::quic::recv::Error> for Error {
 		}
 	}
 }
-
-impl moq_net::transport::Error for Error {
-	fn close_kind(&self) -> moq_net::transport::CloseKind {
-		match self {
-			Self::Evicted => moq_net::transport::CloseKind::Evicted,
-			Self::Session(e) => e.close_kind(),
-			_ => moq_net::transport::CloseKind::Transport,
-		}
-	}
-	fn session_error(&self) -> Option<(u32, String)> {
-		if let Error::Session(e) = self {
-			return e.session_error();
-		}
-
-		None
-	}
-
-	fn stream_error(&self) -> Option<u32> {
-		match self {
-			Error::Reset(code) => Some(*code),
-			_ => None,
-		}
-	}
-}
-
-/// The driver's receive lease, which retains flow-control credit until released.
-pub use crate::quic::recv::Lease;

@@ -1620,19 +1620,12 @@ type Failed = (Error, Option<Duration>);
 /// An admitted SUBSCRIBE's serve, which ends however its authority does: dropping it
 /// releases everything it holds upstream.
 struct Serving {
-	resuming: bool,
-	datagrams: Option<crate::datagram::Consumer>,
-	/// Why subscribing to the track failed.
-	stream_error: Option<Failed>,
 	/// The filter the SUBSCRIBE asked for, which every saved join boundary follows.
 	///
 	/// Draft-22 replaced joining FETCH with subscription fills. Older drafts save the same
 	/// boundary used by the subscription so the two streams never overlap, again on every
 	/// resume.
 	filter: Filter,
-	broadcast: Option<crate::broadcast::Consumer>,
-	/// The subscription being served, `None` while paused.
-	track: Option<TrackServe>,
 	step: ServingStep,
 }
 
@@ -1643,22 +1636,44 @@ struct Serving {
 enum ServingStep {
 	/// Resolving the broadcast.
 	Resolve(Resolve),
-	/// Subscribing to the track.
+	/// Broadcast resolved; each phase carries the handles valid in that phase.
+	Resolved(Resolved),
+	Done,
+}
+
+/// A resolved broadcast and the subscription lifecycle running against it.
+struct Resolved {
+	broadcast: crate::broadcast::Consumer,
+	step: ResolvedStep,
+}
+
+#[allow(
+	clippy::large_enum_variant,
+	reason = "a state machine's enum is its storage: one per subscription, boxed in its request; an allow, since the size gap varies by target"
+)]
+enum ResolvedStep {
+	/// Subscribing to the track (initial SUBSCRIBE or resuming after pause).
 	Subscribe {
 		track: Result<track::Consumer, Error>,
 		subscribe: SubscribeTrack,
+		datagrams: Option<crate::datagram::Consumer>,
+		/// Why subscribing to the track failed.
+		stream_error: Option<Failed>,
+		resuming: bool,
 	},
 	/// Waiting on the peer's SETUP for whether SUBSCRIBE_OK's properties may compress.
 	Properties {
+		track: TrackServe,
 		/// A fill reads the group cache through its own consumer, independent of the
 		/// subscription's cursor.
 		cache: track::Consumer,
 		edge: LiveEdge,
 	},
 	/// Flushing SUBSCRIBE_OK, then starting the fill it promised, if any.
-	SubscribeOk(Option<Fill>),
+	SubscribeOk { track: TrackServe, fill: Option<Fill> },
 	/// Forwarding. A resumed subscription holds the track it resubscribed to.
 	Forward {
+		track: TrackServe,
 		run: RunSubscription,
 		_track: Option<track::Consumer>,
 	},
@@ -1669,28 +1684,23 @@ enum ServingStep {
 	/// Flushing the error that fails the resuming update.
 	ResumeFailed(Error),
 	/// Flushing the REQUEST_OK answering the resuming update.
-	Resumed(track::Consumer),
+	Resumed { track: TrackServe, cache: track::Consumer },
 	/// Sending the END_OF_TRACK a subscription that ran to the track's end still owes:
 	/// PUBLISH_DONE carries no end location, so the marker is what tells the subscriber
 	/// where the track ended. One cancelled while the marker waits for stream credit
 	/// abandons it.
 	EndOfTrack {
+		track: TrackServe,
 		served: Served,
 		marker: EndOfTrack,
 	},
-	Done,
 }
 
 impl Serving {
 	fn new(publisher: &Publisher, msg: &ietf::Subscribe<'_>) -> Self {
 		let fin_cancels = super::request_stream::fin_cancels(publisher.version);
 		Self {
-			resuming: false,
-			datagrams: None,
-			stream_error: None,
 			filter: msg.filter,
-			broadcast: None,
-			track: None,
 			// We just received a subscribe for this exact namespace, so the peer must have
 			// already seen the announcement. The immediate lookup resolves it at once, or
 			// falls back to the route covering it (an `origin::Route`), if any.
@@ -1724,309 +1734,301 @@ impl Serving {
 						Err(err) => return Poll::Ready(Ok(refused(err, request.msg.rendezvous, false, None))),
 						Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
 					};
-					self.datagrams = serving_datagrams(request, &broadcast);
+					let datagrams = serving_datagrams(request, &broadcast);
 					let track = broadcast.track(&request.msg.track_name);
-					self.broadcast = Some(broadcast);
-					self.step = ServingStep::Subscribe {
-						track,
-						subscribe: SubscribeTrack::new(),
-					};
-				}
-				ServingStep::Subscribe { track, subscribe } => {
-					let result = if self.stream_error.is_some() {
-						Poll::Pending
-					} else {
-						match track {
-							Ok(track) => subscribe.poll(waiter, &request.publisher, stream, track, &request.msg),
-							Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
-						}
-					};
-					let mut selected = match result {
-						Poll::Ready(Some(Ok(found))) => Some(found),
-						Poll::Ready(Some(Err(err))) => {
-							self.stream_error = Some(err);
-							None
-						}
-						Poll::Ready(None) => {
-							return Poll::Ready(Ok(if self.resuming {
-								Subscribed::Served(Served::Track(Ok(())), request.opened())
-							} else {
-								Subscribed::Withdrawn
-							}));
-						}
-						Poll::Pending => None,
-					};
-					let broadcast = self.broadcast.as_ref().expect("resolved");
-					let datagram_only =
-						broadcast.has_local_datagrams() && !broadcast.publishes_track(&request.msg.track_name);
-					if !datagram_only && self.stream_error.is_some() {
-						self.datagrams = None;
-					}
-					if selected.is_none()
-						&& datagram_only && let Some(datagrams) = &self.datagrams
-					{
-						match datagrams.poll_info(waiter) {
-							Poll::Ready(Ok(info)) => {
-								let local = crate::broadcast::Producer::new(crate::broadcast::Info::default());
-								let producer = local
-									.create_track(
-										request.msg.track_name.as_ref(),
-										track::Info::default()
-											.with_timescale(info.timescale)
-											.with_priority(info.priority),
-									)
-									.expect("a fresh broadcast holds no track");
-								let cache = producer.consume();
-								let mut serve = TrackServe::new(
-									request.publisher.session.clone(),
-									producer.subscribe(serving_subscription(request.msg.subscriber_priority)),
-									request.msg.request_id,
-									version,
-									ServeRange::default(),
-								);
-								serve.datagram_track = Some(producer);
-								*track = Ok(cache);
-								selected = Some((serve, LiveEdge::default()));
-							}
-							Poll::Ready(Err(_)) => self.datagrams = None,
-							Poll::Pending => {}
-						}
-					}
-					let Some((mut serve, edge)) = selected else {
-						if self.datagrams.is_none()
-							&& let Some((err, retry)) = &self.stream_error
-						{
-							if self.resuming {
-								self.step = Self::resume_failed(request, err.clone(), *retry)?;
-								continue;
-							}
-							return Poll::Ready(Ok(refused(err.clone(), request.msg.rendezvous, true, *retry)));
-						}
-						return Poll::Pending;
-					};
-					let cache = track.as_ref().expect("stream or datagram kind resolved").clone();
-					let datagrams = self
-						.datagrams
-						.take()
-						.or_else(|| broadcast.datagrams_live(&request.msg.track_name));
-					// A source that keeps the kinds apart carries a datagram beside a stream track
-					// of its name only as another track, which this draft keys the same way, so
-					// the stream track alone answers a name that has one.
-					if let Some(datagrams) = datagrams
-						&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
-					{
-						serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
-					}
-					if self.resuming {
-						serve.opened = request.acked.clone().expect("acked before serving");
-						Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-						request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
-						self.track = Some(serve);
-						self.step = ServingStep::Resumed(cache);
-					} else {
-						self.track = Some(serve);
-						self.step = ServingStep::Properties { cache, edge };
-					}
-				}
-				ServingStep::Properties { edge, .. } => {
-					let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
-					let edge = *edge;
-					let ServingStep::Properties { cache, .. } = std::mem::replace(&mut self.step, ServingStep::Done)
-					else {
-						unreachable!("matched above");
-					};
-					let serve = self.track.as_mut().expect("subscribed above");
-					let properties =
-						match track_properties(serve.track.info(), request.msg.properties_wanted, version, flate) {
-							Ok(properties) => properties,
-							Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
-						};
-					request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
-
-					// The fill (when one was requested) runs alongside on its own fetch stream;
-					// its failures reset that stream and never touch the subscription. Every
-					// subscription a resume makes counts toward the same PUBLISH_DONE.
-					let fill = request
-						.msg
-						.fill
-						.filter(|_| request.msg.forward && Filter::is_draft20(version))
-						.map(|fill| Fill {
-							run: RunFill::new(
-								fill_range(fill, request.msg.filter, edge.largest),
-								cache,
-								serve.ranking.request_id,
-							),
-							ranking: serve.ranking.clone(),
-							opened: serve.opened.clone(),
-						});
-
-					// Buffered whole before its first wait, so however the subscription is
-					// dropped from here, the request can still end on the wire.
-					request.acked = Some(serve.opened.clone());
-					let stream = &mut request.stream;
-					stream.writer.buffer_message(
-						ietf::SubscribeOk::ID,
-						&ietf::SubscribeOk {
-							track_alias: request.msg.request_id.0,
-							// The subscription floor and FETCH/FILL cap use this same snapshot.
-							largest: edge.largest,
-							properties,
+					self.step = ServingStep::Resolved(Resolved {
+						broadcast,
+						step: ResolvedStep::Subscribe {
+							track,
+							subscribe: SubscribeTrack::new(),
+							datagrams,
+							stream_error: None,
+							resuming: false,
 						},
-					)?;
-					self.step = ServingStep::SubscribeOk(fill);
+					});
 				}
-				ServingStep::SubscribeOk(fill) => {
-					ready!(stream.writer.poll_flush(waiter))?;
-					let fill = fill.take();
-					match request.msg.forward {
-						true => {
-							self.step = ServingStep::Forward {
-								run: RunSubscription::new(fill),
-								_track: None,
+				ServingStep::Resolved(resolved) => match &mut resolved.step {
+					ResolvedStep::Subscribe {
+						track,
+						subscribe,
+						datagrams,
+						stream_error,
+						resuming,
+					} => {
+						let resuming = *resuming;
+						let mut selected = if stream_error.is_some() {
+							None
+						} else {
+							let result = match track {
+								Ok(track) => subscribe
+									.poll(waiter, &request.publisher, stream, track, &request.msg)
+									.map(|res| res.map(|res| res.map(|(serve, edge)| (serve, edge, track.clone())))),
+								Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
+							};
+							match result {
+								Poll::Ready(Some(Ok(found))) => Some(found),
+								Poll::Ready(Some(Err(err))) => {
+									*stream_error = Some(err);
+									None
+								}
+								Poll::Ready(None) => {
+									return Poll::Ready(Ok(if resuming {
+										Subscribed::Served(Served::Track(Ok(())), request.opened())
+									} else {
+										Subscribed::Withdrawn
+									}));
+								}
+								Poll::Pending => None,
+							}
+						};
+						let broadcast = &resolved.broadcast;
+						let datagram_only =
+							broadcast.has_local_datagrams() && !broadcast.publishes_track(&request.msg.track_name);
+						if !datagram_only && stream_error.is_some() {
+							*datagrams = None;
+						}
+						if selected.is_none()
+							&& datagram_only && let Some(dg) = datagrams.as_ref()
+						{
+							match dg.poll_info(waiter) {
+								Poll::Ready(Ok(info)) => {
+									let local = crate::broadcast::Producer::new(crate::broadcast::Info::default());
+									let producer = local
+										.create_track(
+											request.msg.track_name.as_ref(),
+											track::Info::default()
+												.with_timescale(info.timescale)
+												.with_priority(info.priority),
+										)
+										.expect("a fresh broadcast holds no track");
+									let cache = producer.consume();
+									let mut serve = TrackServe::new(
+										request.publisher.session.clone(),
+										producer.subscribe(serving_subscription(request.msg.subscriber_priority)),
+										request.msg.request_id,
+										version,
+										ServeRange::default(),
+									);
+									serve.datagram_track = Some(producer);
+									selected = Some((serve, LiveEdge::default(), cache));
+								}
+								Poll::Ready(Err(_)) => *datagrams = None,
+								Poll::Pending => {}
 							}
 						}
-						// Unstarted, the fill would still hold the track it serves from.
-						false => {
-							drop(fill);
-							if let Some(subscribed) = self.forwarded(request, Some(Served::Paused(false)))? {
-								return Poll::Ready(Ok(subscribed));
+						let Some((mut serve, edge, cache)) = selected else {
+							if datagrams.is_none()
+								&& let Some((err, retry)) = stream_error
+							{
+								if resuming {
+									resolved.step = Self::resume_failed(request, err.clone(), *retry)?;
+									continue;
+								}
+								return Poll::Ready(Ok(refused(err.clone(), request.msg.rendezvous, true, *retry)));
+							}
+							return Poll::Pending;
+						};
+						let datagrams = datagrams
+							.take()
+							.or_else(|| broadcast.datagrams_live(&request.msg.track_name));
+						// A source that keeps the kinds apart carries a datagram beside a stream track
+						// of its name only as another track, which this draft keys the same way, so
+						// the stream track alone answers a name that has one.
+						if let Some(datagrams) = datagrams
+							&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
+						{
+							serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
+						}
+						if resuming {
+							serve.opened = request.acked.clone().expect("acked before serving");
+							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
+							request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+							resolved.step = ResolvedStep::Resumed { track: serve, cache };
+						} else {
+							resolved.step = ResolvedStep::Properties {
+								track: serve,
+								cache,
+								edge,
+							};
+						}
+					}
+					ResolvedStep::Properties { .. } => {
+						let flate = ready!(request.publisher.peer_setup.poll_get(waiter)).flate;
+						let ResolvedStep::Properties {
+							track: serve,
+							cache,
+							edge,
+						} = std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						else {
+							unreachable!("matched above");
+						};
+						let properties =
+							match track_properties(serve.track.info(), request.msg.properties_wanted, version, flate) {
+								Ok(properties) => properties,
+								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
+							};
+						request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+
+						// The fill (when one was requested) runs alongside on its own fetch stream;
+						// its failures reset that stream and never touch the subscription. Every
+						// subscription a resume makes counts toward the same PUBLISH_DONE.
+						let fill = request
+							.msg
+							.fill
+							.filter(|_| request.msg.forward && Filter::is_draft20(version))
+							.map(|fill| Fill {
+								run: RunFill::new(
+									fill_range(fill, request.msg.filter, edge.largest),
+									cache,
+									serve.ranking.request_id,
+								),
+								ranking: serve.ranking.clone(),
+								opened: serve.opened.clone(),
+							});
+
+						// Buffered whole before its first wait, so however the subscription is
+						// dropped from here, the request can still end on the wire.
+						request.acked = Some(serve.opened.clone());
+						let stream = &mut request.stream;
+						stream.writer.buffer_message(
+							ietf::SubscribeOk::ID,
+							&ietf::SubscribeOk {
+								track_alias: request.msg.request_id.0,
+								// The subscription floor and FETCH/FILL cap use this same snapshot.
+								largest: edge.largest,
+								properties,
+							},
+						)?;
+						resolved.step = ResolvedStep::SubscribeOk { track: serve, fill };
+					}
+					ResolvedStep::SubscribeOk { .. } => {
+						ready!(stream.writer.poll_flush(waiter))?;
+						let ResolvedStep::SubscribeOk { track, fill } =
+							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						else {
+							unreachable!("matched above");
+						};
+						match request.msg.forward {
+							true => {
+								resolved.step = ResolvedStep::Forward {
+									track,
+									run: RunSubscription::new(fill),
+									_track: None,
+								}
+							}
+							// Unstarted, the fill would still hold the track it serves from.
+							false => {
+								drop(fill);
+								if let Some(subscribed) =
+									resolved.forwarded(track, request, Some(Served::Paused(false)))?
+								{
+									return Poll::Ready(Ok(subscribed));
+								}
 							}
 						}
 					}
-				}
-				ServingStep::Forward { run, .. } => {
-					let serve = self.track.as_mut().expect("forwarding");
-					let served = ready!(run.poll(
-						waiter,
-						&request.publisher,
-						stream,
-						serve,
-						&mut request.request_finished,
-						&mut request.messages,
-						&mut request.updates,
-					));
-					self.step = ServingStep::Done;
-					if let Some(subscribed) = self.forwarded(request, served)? {
-						return Poll::Ready(Ok(subscribed));
-					}
-				}
-				ServingStep::Pausing => {
-					ready!(stream.writer.poll_flush(waiter))?;
-					self.step = ServingStep::Paused(WaitResume::new());
-				}
-				ServingStep::Paused(paused) => {
-					let resumed = ready!(paused.poll(
-						waiter,
-						&request.publisher,
-						stream,
-						&mut request.request_finished,
-						&mut request.messages,
-						&mut request.msg,
-						&mut request.updates,
-					));
-					if let Err(served) = resumed {
-						let served = served.unwrap_or(Served::Track(Ok(())));
-						return Poll::Ready(Ok(Subscribed::Served(served, request.opened())));
-					}
-					let broadcast = self.broadcast.as_ref().expect("resolved before serving");
-					self.resuming = true;
-					self.stream_error = None;
-					self.datagrams = serving_datagrams(request, broadcast);
-					self.step = ServingStep::Subscribe {
-						track: broadcast.track(&request.msg.track_name),
-						subscribe: SubscribeTrack::new(),
-					};
-				}
-				ServingStep::ResumeFailed(_) => {
-					ready!(stream.writer.poll_flush(waiter))?;
-					let ServingStep::ResumeFailed(err) = std::mem::replace(&mut self.step, ServingStep::Done) else {
-						unreachable!("matched above");
-					};
-					return Poll::Ready(Ok(Subscribed::Served(Served::UpdateFailed(err), request.opened())));
-				}
-				ServingStep::Resumed(_) => {
-					ready!(stream.writer.poll_flush(waiter))?;
-					let ServingStep::Resumed(track) = std::mem::replace(&mut self.step, ServingStep::Done) else {
-						unreachable!("matched above");
-					};
-					self.step = ServingStep::Forward {
-						run: RunSubscription::new(None),
-						_track: Some(track),
-					};
-				}
-				ServingStep::EndOfTrack { marker, .. } => {
-					let serve = self.track.as_mut().expect("served to its end");
-					let written = match marker.poll(waiter, serve) {
-						Poll::Ready(res) => res,
-						Poll::Pending => {
-							ready!(request.publisher.poll_ended_cancel(
-								stream,
-								&mut request.request_finished,
-								&mut request.messages,
-								waiter,
-							));
-							Err(Error::Stream(StreamError::Cancel))
+					ResolvedStep::Forward { track, run, .. } => {
+						let served = ready!(run.poll(
+							waiter,
+							&request.publisher,
+							stream,
+							track,
+							&mut request.request_finished,
+							&mut request.messages,
+							&mut request.updates,
+						));
+						let ResolvedStep::Forward { track, .. } =
+							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						else {
+							unreachable!("matched above");
+						};
+						if let Some(subscribed) = resolved.forwarded(track, request, served)? {
+							return Poll::Ready(Ok(subscribed));
 						}
-					};
-					// A failure only costs the subscriber the early boundary.
-					if let Err(err) = written {
-						tracing::debug!(%err, id = %serve.request_id, "end of track failed");
 					}
-					let ServingStep::EndOfTrack { served, .. } = std::mem::replace(&mut self.step, ServingStep::Done)
-					else {
-						unreachable!("matched above");
-					};
-					return Poll::Ready(Ok(self.ended(served)));
-				}
+					ResolvedStep::Pausing => {
+						ready!(stream.writer.poll_flush(waiter))?;
+						resolved.step = ResolvedStep::Paused(WaitResume::new());
+					}
+					ResolvedStep::Paused(paused) => {
+						let resumed = ready!(paused.poll(
+							waiter,
+							&request.publisher,
+							stream,
+							&mut request.request_finished,
+							&mut request.messages,
+							&mut request.msg,
+							&mut request.updates,
+						));
+						if let Err(served) = resumed {
+							let served = served.unwrap_or(Served::Track(Ok(())));
+							return Poll::Ready(Ok(Subscribed::Served(served, request.opened())));
+						}
+						let broadcast = &resolved.broadcast;
+						let datagrams = serving_datagrams(request, broadcast);
+						let track = broadcast.track(&request.msg.track_name);
+						resolved.step = ResolvedStep::Subscribe {
+							track,
+							subscribe: SubscribeTrack::new(),
+							datagrams,
+							stream_error: None,
+							resuming: true,
+						};
+					}
+					ResolvedStep::ResumeFailed(_) => {
+						ready!(stream.writer.poll_flush(waiter))?;
+						let ServingStep::Resolved(Resolved {
+							step: ResolvedStep::ResumeFailed(err),
+							..
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
+						else {
+							unreachable!("matched above");
+						};
+						return Poll::Ready(Ok(Subscribed::Served(Served::UpdateFailed(err), request.opened())));
+					}
+					ResolvedStep::Resumed { .. } => {
+						ready!(stream.writer.poll_flush(waiter))?;
+						let ResolvedStep::Resumed { track, cache } =
+							std::mem::replace(&mut resolved.step, ResolvedStep::Pausing)
+						else {
+							unreachable!("matched above");
+						};
+						resolved.step = ResolvedStep::Forward {
+							track,
+							run: RunSubscription::new(None),
+							_track: Some(cache),
+						};
+					}
+					ResolvedStep::EndOfTrack { track, marker, .. } => {
+						let written = match marker.poll(waiter, track) {
+							Poll::Ready(res) => res,
+							Poll::Pending => {
+								ready!(request.publisher.poll_ended_cancel(
+									stream,
+									&mut request.request_finished,
+									&mut request.messages,
+									waiter,
+								));
+								Err(Error::Stream(StreamError::Cancel))
+							}
+						};
+						// A failure only costs the subscriber the early boundary.
+						if let Err(err) = written {
+							tracing::debug!(%err, id = %track.request_id, "end of track failed");
+						}
+						let ServingStep::Resolved(Resolved {
+							step: ResolvedStep::EndOfTrack { track, served, .. },
+							..
+						}) = std::mem::replace(&mut self.step, ServingStep::Done)
+						else {
+							unreachable!("matched above");
+						};
+						return Poll::Ready(Ok(Self::ended(track, served)));
+					}
+				},
 				ServingStep::Done => panic!("polled after it resolved"),
 			}
 		}
-	}
-
-	/// Go on from forwarding, which ended as `served` says (`None` when cancelled): pause, or
-	/// end the subscription.
-	fn forwarded(
-		&mut self,
-		request: &mut SubscribeRequest,
-		served: Option<Served>,
-	) -> Result<Option<Subscribed>, Error> {
-		// A pause drops the subscription, and its demand with it; a resume subscribes again
-		// as a new SUBSCRIBE would, so nothing carries across but the request.
-		if let Some(Served::Paused(answer)) = served {
-			let serve = self.track.take().expect("forwarding");
-			// What an update changed while forwarding outlives the pause.
-			let applied = serve.track.subscription();
-			let msg = &mut request.msg;
-			msg.subscriber_priority = super::priority::to_wire(applied.policy().priority);
-			msg.filter = serve.filter;
-			let mut serve = serve;
-			serve.close_groups();
-			request.publisher.pause_join(request.join.as_ref());
-			drop(serve);
-			self.step = match answer {
-				true => {
-					let stream = &mut request.stream;
-					Publisher::buffer_request_ok(&mut stream.writer, None)?;
-					ServingStep::Pausing
-				}
-				false => ServingStep::Paused(WaitResume::new()),
-			};
-			return Ok(None);
-		}
-
-		let completed = served.is_some();
-		let served = served.unwrap_or(Served::Track(Ok(())));
-		if completed && matches!(served, Served::Track(Ok(()))) {
-			request.track_ended = true;
-			if let Some(end) = self.track.as_ref().expect("forwarding").end() {
-				self.step = ServingStep::EndOfTrack {
-					served,
-					marker: EndOfTrack::new(end),
-				};
-				return Ok(None);
-			}
-		}
-		Ok(Some(self.ended(served)))
 	}
 
 	/// Fail the update resuming the subscription with `err`, flushing its answer next. Its
@@ -2035,21 +2037,68 @@ impl Serving {
 		request: &mut SubscribeRequest,
 		err: Error,
 		retry: Option<Duration>,
-	) -> Result<ServingStep, Error> {
+	) -> Result<ResolvedStep, Error> {
 		let error = subscribe_refusal(&err, "resume failed", request.publisher.version, retry);
 		let stream = &mut request.stream;
 		stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-		Ok(ServingStep::ResumeFailed(err))
+		Ok(ResolvedStep::ResumeFailed(err))
 	}
 
 	/// The subscription ended as `served` says.
-	fn ended(&mut self, served: Served) -> Subscribed {
+	fn ended(mut serve: TrackServe, served: Served) -> Subscribed {
 		// PUBLISH_DONE must follow the close of every data stream. A subscription that
 		// completed has drained its groups; one that ended early resets the rest here. The
 		// fill stream closed when its [`RunSubscription`] dropped it.
-		let serve = self.track.as_mut().expect("forwarding");
 		serve.close_groups();
 		Subscribed::Served(served, serve.opened())
+	}
+}
+
+impl Resolved {
+	/// Go on from forwarding, which ended as `served` says (`None` when cancelled): pause, or
+	/// end the subscription.
+	fn forwarded(
+		&mut self,
+		mut serve: TrackServe,
+		request: &mut SubscribeRequest,
+		served: Option<Served>,
+	) -> Result<Option<Subscribed>, Error> {
+		// A pause drops the subscription, and its demand with it; a resume subscribes again
+		// as a new SUBSCRIBE would, so nothing carries across but the request.
+		if let Some(Served::Paused(answer)) = served {
+			// What an update changed while forwarding outlives the pause.
+			let applied = serve.track.subscription();
+			let msg = &mut request.msg;
+			msg.subscriber_priority = super::priority::to_wire(applied.policy().priority);
+			msg.filter = serve.filter;
+			serve.close_groups();
+			request.publisher.pause_join(request.join.as_ref());
+			drop(serve);
+			self.step = match answer {
+				true => {
+					let stream = &mut request.stream;
+					Publisher::buffer_request_ok(&mut stream.writer, None)?;
+					ResolvedStep::Pausing
+				}
+				false => ResolvedStep::Paused(WaitResume::new()),
+			};
+			return Ok(None);
+		}
+
+		let completed = served.is_some();
+		let served = served.unwrap_or(Served::Track(Ok(())));
+		if completed && matches!(served, Served::Track(Ok(()))) {
+			request.track_ended = true;
+			if let Some(end) = serve.end() {
+				self.step = ResolvedStep::EndOfTrack {
+					track: serve,
+					served,
+					marker: EndOfTrack::new(end),
+				};
+				return Ok(None);
+			}
+		}
+		Ok(Some(Serving::ended(serve, served)))
 	}
 }
 

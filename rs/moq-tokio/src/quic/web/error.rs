@@ -97,7 +97,7 @@ impl Error {
 }
 
 /// The HTTP/3 code a closed session's streams are reset and stopped with.
-pub(crate) const WT_SESSION_GONE: u64 = 0x170d7b68;
+pub(crate) use kuic_sock::web::WT_SESSION_GONE;
 
 /// Why a session closed, shared by the session and its streams. The first close wins.
 ///
@@ -224,6 +224,26 @@ impl CloseReason {
 			Some(code) => Error::Closed(code, reason),
 			None => Error::Http3 { code, reason },
 		}
+	}
+}
+
+impl kuic_sock::web::Close for CloseReason {
+	type Error = Error;
+
+	fn encode_stream_code(&self, code: u32) -> kuic::VarInt {
+		CloseReason::encode_stream_code(self, code)
+	}
+
+	fn decode_stream_code(&self, code: kuic::VarInt) -> Option<u32> {
+		CloseReason::decode_stream_code(self, code)
+	}
+
+	fn poll_session_gone(&self, waiter: &kio::Waiter, code: kuic::VarInt) -> Option<Poll<Error>> {
+		CloseReason::poll_session_gone(self, waiter, code)
+	}
+
+	fn map_error(&self, err: Error) -> Error {
+		CloseReason::map(self, err)
 	}
 }
 
