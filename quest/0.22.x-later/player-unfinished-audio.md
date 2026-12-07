@@ -52,32 +52,44 @@ and Gemini 4 Neon, which agreed):
 - ✅ Split the player change out of the spec PR and redesign Watch's ring
   ownership (rejected: another local patch on the existing shape).
 
-Starting point: the player paths at
-[c9f9943915](https://github.com/moq-dev/moq/commit/c9f9943915eae2d377c27f2ff871eebac45b7996)
-(`js/watch/src/audio`, `rs/moq-cli/src/play/media.rs`,
-`rs/moq-audio/src/decode/consumer.rs`, `rs/libmoq/src/audio.rs`). Its 371
-Watch audio tests and 330 moq-cli tests (`just rs test -p moq-cli --features
-play`) are the safety net; keep them passing, rewriting a test only where it
-pinned the old internals. That head also makes `moq_audio::decode::Consumer::read`
-count a packet the codec refuses in `Stats::errors` and report it as
-`Read::Gap`, so every `Err` it returns is terminal (a behavior change for
-`moq-audio`, the FFI and libmoq readers; carry its migration note).
+Starting point: port the player paths at
+[c9f9943915](https://github.com/moq-dev/moq/commit/c9f9943915eae2d377c27f2ff871eebac45b7996),
+kept on the `archive/player-unfinished-audio` branch (`js/watch/src/audio`,
+`rs/moq-cli/src/play/media.rs`, `rs/moq-audio/src/decode/consumer.rs`,
+`rs/libmoq/src/audio.rs`), onto `main`, which has moved since (for example
+`moq-audio`'s decoders). Its tests (371 Watch audio tests and 330 moq-cli tests
+under `just rs test -p moq-cli --features play` at that head) are the safety
+net; keep them passing, rewriting a test only where it pinned the old
+internals. That head also makes `moq_audio::decode::Consumer::read` count a
+packet the codec refuses in `Stats::errors` and report it as `Read::Gap`, so
+every `Err` it returns is terminal. That is patch-safe: a caller that logged a
+per-packet error and kept reading still works and sees a gap instead, so note
+it in the changelog with no `MIGRATE.md` entry. It reaches the FFI and libmoq
+readers too.
 
 Watch design:
 
 - Replace `Handover` (`js/watch/src/audio/handover.ts`), `AudioBuffer`'s
   `#declared`, and the decoder's `#discardUnfinished` with one pure module
   that owns the shared ring's state, with no signals, timers, or I/O:
-  - `RingState`: `{ kind: "empty" }` | `{ kind: "owned", writer, end? }` |
-    `{ kind: "bridging", rendition }` | `{ kind: "draining", end }`. `owned`
-    names the attempt whose audio the ring holds and any end it declared;
-    `bridging` holds a predecessor's tail while a successor attempt has not
-    yet placed its first frame; `draining` plays a declared end out with no
-    writer.
+  - `RingState`: `empty` | `owned` | `bridging` | `draining`. `owned` names
+    the attempt whose audio the ring holds and any end it declared; `bridging`
+    holds a predecessor's tail while a successor attempt has not yet placed its
+    first frame; `draining` plays a declared end out after its writer closed.
+    Each variant carries what its transitions need, so a disable, cut, or
+    drain is computed from the state alone: the owning attempt, each end as
+    `{ at, cause: "media" | "finish" }` (a disable keeps queued audio only up
+    to a media end), and in `bridging` both the predecessor (its attempt and
+    end) and the successor's lease, so the predecessor can still finish or end
+    unfinished while bridging.
   - A per-attempt `Writer` lease: `{ kind: "pending", end? }` |
     `{ kind: "placed" }` | `{ kind: "closed" }`. A pending successor's end
     stays on its own lease, never on the ring, until its first frame places
     it.
+  - Model the graph each attempt plays on: a successor of another sample rate
+    or channel count gets its own graph while the predecessor's committed
+    tail plays out on the retained one, so the machine tracks which attempt
+    each graph holds and `close graph` names the graph it closes.
   - Transitions are functions of `(state, event) -> (state, effects)` where
     effects are explicit (`cut`, `truncate(at)`, `drain(end)`, `close graph`).
 - Separate attempt cuts (one subscription ended unfinished, was disabled, or
@@ -88,14 +100,20 @@ Watch design:
   `Delivery.drained` signal) into one phase union.
 - Add an exhaustive transition test that enumerates every reachable sequence
   of events up to a bounded depth over the state machine, asserting the
-  invariants: a cut never removes audio another attempt placed, a successor
-  never overwrites its predecessor's declared end, and every state reaches
-  `empty` or `draining` once all writers close. This is the independent
+  invariants: a cut never removes audio or closes a graph another attempt
+  placed, a successor never overwrites its predecessor's declared end, and
+  every state reaches `empty` or `draining` once all writers close. Include
+  cross-shape successors in the enumerated events. This is the independent
   second verification beside the decoder tests.
 
-moq-cli: keep its structure (`Retirement`, per-rendition sinks); only add a
+moq-cli: keep its structure (`Retirement`, per-rendition sinks); add a
 comment stating the shared rule (track end decides, disable cuts, removal
-drains, remap switches) and pointing at the hang draft section.
+drains, remap switches) and pointing at the hang draft section. Fix, with the
+smallest change that keeps that structure, one gap in the starting point: once
+`play_audio` returns a cleanly finished tail, `play_broadcast` drains its sink
+in a detached `tails` task that a later disable of that rendition never
+reaches, so up to the sink's buffered depth keeps playing after the disable
+that the maintainer decided cuts it. Add a test for it.
 
 Regression tests (each fails on c9f9943915 or on the first naive port):
 
