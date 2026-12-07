@@ -121,9 +121,10 @@ pub(crate) struct Samples {
 	/// Known number of interleaved input samples lost before this buffer.
 	dropped_samples: u64,
 
-	/// When the first sample was captured, or `None` when the host did not report
-	/// a usable capture time and the buffer should be stamped at arrival.
-	pub captured: Option<Instant>,
+	/// When the first sample was captured. A source without a usable host capture time stamps
+	/// the buffer when it receives it, not when the fan-out reads it, so a buffer held while a
+	/// publication is muted still reads as captured before the unmute.
+	pub captured: Instant,
 
 	/// Returns the allocation to the microphone callback after every downstream
 	/// borrower is done with it. `None` for non-cpal capture sources.
@@ -131,21 +132,22 @@ pub(crate) struct Samples {
 }
 
 impl Samples {
-	/// Samples whose allocation belongs to the ordinary async path.
-	#[cfg(any(test, target_os = "macos"))]
+	/// Test samples stamped now, as a source without host capture times stamps a buffer when it
+	/// receives it.
+	#[cfg(test)]
 	pub(crate) fn plain(data: Vec<f32>, gap: bool, dropped_samples: u64) -> Self {
 		Self {
 			data,
 			gap,
 			dropped_samples,
-			captured: None,
+			captured: Instant::now(),
 			recycle: None,
 		}
 	}
 
 	/// Samples from the ordinary async path that carry their capture time.
-	#[cfg(target_os = "windows")]
-	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Option<Instant>) -> Self {
+	#[cfg(any(target_os = "windows", target_os = "macos"))]
+	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Instant) -> Self {
 		Self {
 			data,
 			gap,
@@ -160,7 +162,7 @@ impl Samples {
 		data: Vec<f32>,
 		gap: bool,
 		dropped_samples: u64,
-		captured: Option<Instant>,
+		captured: Instant,
 		recycle: ringbuf::HeapProd<Vec<f32>>,
 	) -> Self {
 		Self {
@@ -354,7 +356,7 @@ impl Producer {
 					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
 						data: samples.data.as_slice().into(),
-						captured: samples.captured.unwrap_or_else(Instant::now),
+						captured: samples.captured,
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
@@ -853,11 +855,11 @@ struct StreamClock {
 impl StreamClock {
 	/// The instant the callback's first sample was captured, for a callback running at `now`.
 	///
-	/// `None` when the host timestamp cannot name one: the capture mark is after the
-	/// callback, or the delay is not a device buffer. The caller then stamps arrival.
-	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant) -> Option<Instant> {
+	/// `now` itself when the host timestamp cannot name one: the capture mark is after the
+	/// callback, or the delay is not a device buffer.
+	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant) -> Instant {
 		let timestamp = info.timestamp();
-		self.place(timestamp.callback, timestamp.capture, now)
+		self.place(timestamp.callback, timestamp.capture, now).unwrap_or(now)
 	}
 
 	fn place(&mut self, callback: cpal::StreamInstant, capture: cpal::StreamInstant, now: Instant) -> Option<Instant> {
@@ -996,7 +998,7 @@ mod tests {
 		drop(old_reader);
 
 		fail(&old_errors, "stale");
-		new_samples.write_f32(&[1.0], None);
+		new_samples.write_f32(&[1.0], Instant::now());
 		let samples = new_reader.read().await.unwrap().unwrap();
 		assert_eq!(samples.data, vec![1.0]);
 	}
@@ -1031,10 +1033,10 @@ mod tests {
 	#[tokio::test]
 	async fn a_survived_overrun_marks_the_next_buffer_as_a_gap() {
 		let (mut samples, errors, mut reader) = reader();
-		samples.write_f32(&[1.0], None);
+		samples.write_f32(&[1.0], Instant::now());
 		stream_err(&errors, &samples.gap(), cpal::Error::new(cpal::ErrorKind::Xrun));
-		samples.write_f32(&[2.0], None);
-		samples.write_f32(&[3.0], None);
+		samples.write_f32(&[2.0], Instant::now());
+		samples.write_f32(&[3.0], Instant::now());
 
 		let gaps: Vec<bool> = [
 			reader.read().await.unwrap().unwrap(),

@@ -93,7 +93,9 @@ pub(super) enum Target {
 /// One packet read from the loopback device.
 struct Packet {
 	samples: Vec<f32>,
-	captured: Option<Instant>,
+	/// When the first sample was captured, or when the packet was read from the device if
+	/// Windows gave no usable stamp.
+	captured: Instant,
 	/// Windows reported a glitch before this packet.
 	gap: bool,
 }
@@ -387,10 +389,13 @@ impl Stream {
 			}
 			// Both clocks are read together, before the copy, so a preemption while
 			// copying can't skew the stamp.
+			// Without a usable stamp the packet is stamped here, not when the fan-out reads it.
+			let now = Instant::now();
 			let captured = match flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 {
-				0 => clock.place(qpc, Instant::now()),
+				0 => clock.place(qpc, now),
 				_ => None,
-			};
+			}
+			.unwrap_or(now);
 			let len = frames as usize * channels;
 			let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
 				vec![0.0; len]

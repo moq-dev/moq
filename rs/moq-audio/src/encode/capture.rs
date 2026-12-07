@@ -687,7 +687,7 @@ mod tests {
 		value: f32,
 	) {
 		let mut block = Samples::plain(vec![value; 1920], false, 0);
-		block.captured = Some(epoch.saturating_add(at));
+		block.captured = epoch.saturating_add(at);
 		samples.try_push(Ok(block)).unwrap();
 		observer.read().await.unwrap();
 	}
@@ -878,7 +878,7 @@ mod tests {
 					let captured = epoch.saturating_add(Duration::from_millis([100, 200, 220][index]));
 					let value = (index + 1) as f32 / 8.0;
 					let mut block = Samples::plain(vec![value; 1920], gap, 0);
-					block.captured = Some(captured);
+					block.captured = captured;
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
 					assert_eq!(observed.captured, captured);
@@ -910,7 +910,7 @@ mod tests {
 				drop(bus_run);
 				let captured = epoch.saturating_add(Duration::from_millis(240));
 				let mut block = Samples::plain(vec![0.625; 1920], false, 0);
-				block.captured = Some(captured);
+				block.captured = captured;
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
 				assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), 240_000);
@@ -982,7 +982,7 @@ mod tests {
 					let encode_task = tokio::spawn(driver.run());
 					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
 					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
-					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+					block.captured = epoch.saturating_add(Duration::from_millis(100));
 					samples.try_push(Ok(block)).unwrap();
 					observer.read().await.unwrap();
 					retained(&publication).await;
@@ -1030,7 +1030,7 @@ mod tests {
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
 				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
-				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+				block.captured = epoch.saturating_add(Duration::from_millis(100));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
 				retained(&publication).await;
@@ -1071,7 +1071,7 @@ mod tests {
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
 				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
-				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+				block.captured = epoch.saturating_add(Duration::from_millis(100));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
 				retained(&publication).await;
@@ -1191,7 +1191,7 @@ mod tests {
 				tokio::time::advance(ms(1_000)).await;
 				let block = |at, value| {
 					let mut block = Samples::plain(vec![value; 1920], false, 0);
-					block.captured = Some(epoch.saturating_add(at));
+					block.captured = epoch.saturating_add(at);
 					Ok(block)
 				};
 				for at in [140, 160] {
@@ -1200,6 +1200,59 @@ mod tests {
 				publication.set_muted(false);
 				let resumed = Instant::now().saturating_duration_since(epoch);
 				samples.try_push(block(resumed, 0.75)).unwrap();
+				for _ in 0..3 {
+					observer.read().await.unwrap();
+				}
+
+				let (ends, frame) = next_frame(&mut track).await;
+				assert!(
+					values(&frame).iter().all(|value| *value == 0.75),
+					"muted audio was published"
+				);
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, resumed.as_micros()));
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	/// A source without host capture times, such as system audio, stamps each buffer as it hands
+	/// it over: one queued while muted and read after the unmute is still not published.
+	#[tokio::test(start_paused = true)]
+	async fn untimestamped_audio_queued_while_muted_is_not_published() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+				let block = |value| Ok(Samples::plain(vec![value; 1920], false, 0));
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				next_frame(&mut track).await;
+				publication.set_muted(true);
+				// Handed over while muted, but still queued when the unmute lands.
+				let held = [block(0.5), block(0.5)];
+				tokio::time::advance(ms(1_000)).await;
+				for block in held {
+					samples.try_push(block).unwrap();
+				}
+				publication.set_muted(false);
+				let resumed = Instant::now().saturating_duration_since(epoch);
+				samples.try_push(block(0.75)).unwrap();
 				for _ in 0..3 {
 					observer.read().await.unwrap();
 				}
@@ -1480,19 +1533,19 @@ mod tests {
 					let mut track = subscribe(&broadcast, Duration::ZERO).await;
 					let now = Instant::now();
 					let (captured, expected) = match placement {
-						0 => (Some(now.saturating_sub(Duration::from_millis(40))), 960_000),
-						1 => (Some(epoch.saturating_sub(Duration::from_millis(10))), 0),
-						2 => (Some(now.saturating_add(Duration::from_secs(1))), 1_000_000),
-						_ => (None, 1_000_000),
+						0 => (now.saturating_sub(Duration::from_millis(40)), 960_000),
+						1 => (epoch.saturating_sub(Duration::from_millis(10)), 0),
+						2 => (now.saturating_add(Duration::from_secs(1)), 1_000_000),
+						_ => (now, 1_000_000),
 					};
 					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = captured;
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
-					assert_eq!(observed.captured, captured.unwrap_or(now));
+					assert_eq!(observed.captured, captured);
 					assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), expected);
 					let mut block = Samples::plain(vec![0.5; 1920], true, 0);
-					block.captured = Some(now);
+					block.captured = now;
 					samples.try_push(Ok(block)).unwrap();
 					assert!(observer.read().await.unwrap().gap);
 					let next = packet(&mut track).await;

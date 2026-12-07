@@ -64,7 +64,7 @@ pub(super) fn channel(
 		dropped: dropped.clone(),
 		channels,
 		sample_rate,
-		capture: None,
+		capture: Instant::now(),
 		#[cfg(all(feature = "capture", feature = "playback"))]
 		aec,
 	};
@@ -110,7 +110,7 @@ struct Filled {
 	data: Vec<f32>,
 	gap: bool,
 	dropped_samples: u64,
-	captured: Option<Instant>,
+	captured: Instant,
 	slot: usize,
 	recycle: HeapProd<Vec<f32>>,
 }
@@ -144,8 +144,8 @@ pub(super) struct Writer {
 	dropped: Arc<AtomicU64>,
 	channels: usize,
 	sample_rate: u32,
-	/// Capture instant of the next chunk's first sample. `None` stamps arrival.
-	capture: Option<Instant>,
+	/// Capture instant of the next chunk's first sample.
+	capture: Instant,
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	aec: Option<crate::aec::Attachment>,
 }
@@ -160,19 +160,19 @@ impl Writer {
 	///
 	/// `captured` is the instant of `input`'s first sample. Each chunk keeps its
 	/// own, so a split callback does not stamp every piece at the first one.
-	pub(super) fn write_f32(&mut self, input: &[f32], captured: Option<Instant>) {
+	pub(super) fn write_f32(&mut self, input: &[f32], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| sample);
 	}
 
 	/// Convert native signed samples into preallocated buffers.
-	pub(super) fn write_i16(&mut self, input: &[i16], captured: Option<Instant>) {
+	pub(super) fn write_i16(&mut self, input: &[i16], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| sample as f32 / 32768.0);
 	}
 
 	/// Convert native unsigned samples into preallocated buffers.
-	pub(super) fn write_u16(&mut self, input: &[u16], captured: Option<Instant>) {
+	pub(super) fn write_u16(&mut self, input: &[u16], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| (sample as f32 - 32768.0) / 32768.0);
 	}
@@ -271,16 +271,15 @@ impl Writer {
 
 	/// Move the next chunk's capture instant forward by `samples` interleaved samples.
 	fn advance_capture(&mut self, samples: usize) {
-		let Some(captured) = self.capture else {
-			return;
-		};
 		if self.channels == 0 || self.sample_rate == 0 {
 			return;
 		}
 		let frames = (samples / self.channels) as u128;
 		let micros = frames.saturating_mul(1_000_000) / u128::from(self.sample_rate);
 		let micros = u64::try_from(micros).unwrap_or(u64::MAX);
-		self.capture = captured.checked_add(Duration::from_micros(micros));
+		if let Some(next) = self.capture.checked_add(Duration::from_micros(micros)) {
+			self.capture = next;
+		}
 	}
 
 	fn drop_one(&mut self, samples: usize) {
@@ -376,9 +375,9 @@ mod tests {
 		let i16s = vec![8192i16; 960 * 2];
 		let u16s = vec![40960u16; 960 * 2];
 
-		assert_eq!(activity(|| writer.write_f32(&f32s, None)), 0);
-		assert_eq!(activity(|| writer.write_i16(&i16s, None)), 0);
-		assert_eq!(activity(|| writer.write_u16(&u16s, None)), 0);
+		assert_eq!(activity(|| writer.write_f32(&f32s, Instant::now())), 0);
+		assert_eq!(activity(|| writer.write_i16(&i16s, Instant::now())), 0);
+		assert_eq!(activity(|| writer.write_u16(&u16s, Instant::now())), 0);
 	}
 
 	#[tokio::test]
@@ -387,7 +386,7 @@ mod tests {
 		let input = vec![0.25f32; 480];
 
 		for _ in 0..128 {
-			assert_eq!(activity(|| writer.write_f32(&input, None)), 0);
+			assert_eq!(activity(|| writer.write_f32(&input, Instant::now())), 0);
 			drop(reader.recv().await.unwrap());
 		}
 	}
@@ -400,7 +399,7 @@ mod tests {
 		let thread = std::thread::spawn(move || {
 			let activity = activity(|| {
 				for _ in 0..DEPTH * 4 {
-					writer.write_f32(&input, None);
+					writer.write_f32(&input, Instant::now());
 				}
 			});
 			done.send(activity).unwrap();
@@ -415,12 +414,12 @@ mod tests {
 		let (mut writer, mut reader) = create(1);
 		let input = vec![0.5; 480];
 
-		writer.write_f32(&input, None);
+		writer.write_f32(&input, Instant::now());
 		let released = reader.recv().await.unwrap();
 		let address = released.data.as_ptr();
 		drop(released);
 
-		writer.write_f32(&input, None);
+		writer.write_f32(&input, Instant::now());
 		let reused = reader.recv().await.unwrap();
 		assert_eq!(reused.data.as_ptr(), address);
 	}
@@ -431,15 +430,15 @@ mod tests {
 		let backlog = vec![0.5; 480];
 
 		for _ in 0..DEPTH {
-			writer.write_f32(&backlog, None);
+			writer.write_f32(&backlog, Instant::now());
 		}
-		writer.write_f32(&[0.75; 480], None);
+		writer.write_f32(&[0.75; 480], Instant::now());
 
 		let first = reader.recv().await.unwrap();
 		assert!(!first.gap);
 		assert_eq!(first.data[0], 0.5);
 		drop(first);
-		writer.write_f32(&[1.0; 480], None);
+		writer.write_f32(&[1.0; 480], Instant::now());
 
 		for _ in 1..DEPTH {
 			let backlog = reader.recv().await.unwrap();
@@ -456,15 +455,15 @@ mod tests {
 	async fn overflow_discards_partial_aec_frames() {
 		let (mut writer, mut reader, aec) = create_with_aec(1);
 
-		writer.write_f32(&[0.5; 512], None);
+		writer.write_f32(&[0.5; 512], Instant::now());
 		for _ in 1..DEPTH {
-			writer.write_f32(&[0.5; 480], None);
+			writer.write_f32(&[0.5; 480], Instant::now());
 		}
 		assert_eq!(aec.pending_samples(), 32);
 
-		writer.write_f32(&[0.75; 512], None);
+		writer.write_f32(&[0.75; 512], Instant::now());
 		drop(reader.recv().await.unwrap());
-		writer.write_f32(&[1.0; 448], None);
+		writer.write_f32(&[1.0; 448], Instant::now());
 
 		assert_eq!(
 			aec.pending_samples(),
@@ -478,7 +477,7 @@ mod tests {
 		let (mut writer, _reader) = create(2);
 		let input = vec![0.25f32; (CHUNK_FRAMES * 2) + 960];
 
-		assert_eq!(activity(|| writer.write_f32(&input, None)), 0);
+		assert_eq!(activity(|| writer.write_f32(&input, Instant::now())), 0);
 	}
 
 	/// A callback larger than one pool buffer is several reads. Each read's first
@@ -489,12 +488,12 @@ mod tests {
 		let captured = Instant::now();
 		let frames = CHUNK_FRAMES * 2 + 2;
 		let input = vec![0.25f32; frames * 2];
-		writer.write_f32(&input, Some(captured));
+		writer.write_f32(&input, captured);
 
 		let step = Duration::from_micros(1_000_000 * CHUNK_FRAMES as u64 / 48_000);
 		for index in 0..3 {
 			let samples = reader.recv().await.unwrap();
-			assert_eq!(samples.captured, Some(captured.saturating_add(step * (index as u32))));
+			assert_eq!(samples.captured, captured.saturating_add(step * (index as u32)));
 		}
 	}
 }

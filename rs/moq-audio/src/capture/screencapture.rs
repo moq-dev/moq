@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use moq_net::clock::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -53,6 +54,9 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 struct Buffer {
 	samples: Vec<f32>,
 	channels: u32,
+	/// When the handler received it. Stamped here rather than when read, so a buffer
+	/// still queued when a publication unmutes reads as captured before the unmute.
+	received: Instant,
 }
 
 /// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
@@ -60,7 +64,7 @@ pub(crate) struct SystemAudio {
 	rx: channel::Receiver<Buffer>,
 	/// The first buffer, captured during [`open`](Self::open) so a missing screen
 	/// recording grant is an error rather than a silent hang.
-	pending: Option<Vec<f32>>,
+	pending: Option<Buffer>,
 	layout: Layout,
 	_guard: StreamGuard,
 }
@@ -161,7 +165,7 @@ impl SystemAudio {
 
 		Ok(Self {
 			rx,
-			pending: Some(pending.samples),
+			pending: Some(pending),
 			layout,
 			_guard: guard,
 		})
@@ -175,13 +179,18 @@ impl SystemAudio {
 	/// Await the next buffer, or `None` once the stream stops. Cancel-safe: drop
 	/// the future to stop reading.
 	pub(super) async fn read(&mut self) -> Option<Samples> {
-		if let Some(data) = self.pending.take() {
-			return Some(Samples::plain(data, false, 0));
+		if let Some(buffer) = self.pending.take() {
+			return Some(Samples::timed(buffer.samples, false, 0, buffer.received));
 		}
 
 		let buffer = self.rx.recv().await?;
 		let dropped = self.rx.gap();
-		Some(Samples::plain(buffer.samples, dropped.is_some(), dropped.unwrap_or(0)))
+		Some(Samples::timed(
+			buffer.samples,
+			dropped.is_some(),
+			dropped.unwrap_or(0),
+			buffer.received,
+		))
 	}
 }
 
@@ -206,6 +215,7 @@ impl Drop for StreamGuard {
 /// channel. Opus wants them interleaved, so weave them here. Returns `None` if
 /// the buffer isn't the float layout we asked for.
 fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
+	let received = Instant::now();
 	// The bytes are read as `f32` below, so refuse anything the format
 	// description doesn't say is native-endian 32-bit float.
 	let format = unsafe { sample_buffer.format_description() }?;
@@ -277,6 +287,7 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 		return Some(Buffer {
 			samples: planes[0].to_vec(),
 			channels: only.mNumberChannels,
+			received,
 		});
 	}
 
@@ -290,6 +301,7 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	Some(Buffer {
 		samples: out,
 		channels: planes.len() as u32,
+		received,
 	})
 }
 
