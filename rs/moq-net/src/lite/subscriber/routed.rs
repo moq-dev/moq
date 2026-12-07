@@ -26,6 +26,11 @@ use crate::{
 
 use super::{AnnouncedRoute, Subscriber};
 
+#[cfg(feature = "fuzz")]
+mod bench;
+#[cfg(feature = "fuzz")]
+pub use bench::{ClaimBench, ClaimShape};
+
 /// A prefix this session asked the peer for, by its Prefix ID.
 struct Asked {
 	/// Absolute.

@@ -48,6 +48,8 @@ mod stream;
 mod subscribe;
 #[cfg(feature = "async")]
 mod subscriber;
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use subscriber::{ClaimBench, ClaimShape};
 #[cfg(all(test, feature = "async"))]
 pub(crate) mod test_transport;
 mod track;
