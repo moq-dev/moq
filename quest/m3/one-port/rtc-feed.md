@@ -113,5 +113,5 @@ wait below.
 
 ## Waiting
 
-- Maintainer (action): open the API phase before this re-lands. Check: `version.json` reads
-  `"minor": "0.22"` and `"phase"` is `"api"` or `"wire"`.
+- Maintainer (action): open the API or wire phase before this re-lands. Check: `version.json`'s
+  `"phase"` is `"api"` or `"wire"`.
