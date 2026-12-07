@@ -507,16 +507,21 @@ pub fn supervise(
 					lease.close_session(&err, session_bytes(&session));
 					break Err(err.into());
 				}
-				why = lease.ended() => {
-					if lease.reconnects(&why) {
-						// The session keeps its grant until the peer leaves or the deadline
-						// closes it, as a shutdown drain does, even past the grant's expiry.
-						tracing::info!("lease asks the session to reconnect; draining session");
-						serving.reconnect(&session).await;
-					} else {
-						tracing::info!(%why, "lease ended, closing session");
-						session.abort(crate::auth::error(&why));
-					}
+				ended = lease.outcome() => {
+					let why = match ended {
+						auth::Ended::Drain => {
+							// The session keeps its grant until the peer leaves or the deadline
+							// closes it, as a shutdown drain does, even past the grant's expiry.
+							tracing::info!("lease asks the session to reconnect; draining session");
+							serving.reconnect(&session).await;
+							moq_auth::lease::Reason::Reconnect
+						}
+						auth::Ended::Close(why) => {
+							tracing::info!(%why, "lease ended, closing session");
+							session.abort(crate::auth::error(&why));
+							why
+						}
+					};
 					lease.close(why, session_bytes(&session));
 					break Ok(());
 				}

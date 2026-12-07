@@ -528,13 +528,20 @@ re-checks, updates, and revokes on its own clock. Revoking a connection's
 lease with `lease::Reason::Reconnect` asks the session to move to a fresh one
 instead, such as when a bound on its lifetime is reached or its credential must
 be presented again, and `revoke` returns `Reconnect` as the lease's end unless
-the session closed it first, in which case it returns the session's reason. The
-relay sends a GOAWAY pointing back at itself and keeps serving the session on
-its current grant, as a shutdown drains it, until the client leaves or the
-drain deadline passes: `drain_timeout` from the revocation, or the deadline of
-a shutdown already under way. The grant's `expires` does not cut that drain
-short. Revoking an in-band credential's lease with `Reconnect` withdraws only
-that credential, as any other reason does. Otherwise the relay closes the
+the session closed it first, in which case it returns the session's reason.
+While the connection credential is still in the session, the relay sends a
+GOAWAY pointing back at itself and keeps serving the session on its current
+grant, in-band credentials included, as a shutdown drains it, until the client
+leaves or the drain deadline passes: `drain_timeout` from the revocation, or
+the deadline of a shutdown already under way. At a zero `drain_timeout` the
+GOAWAY leaves no time to act on it and the session closes at once with
+`GoawayTimeout`. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
+to the same deadline and then closed, as in a shutdown drain. The grant's
+`expires` does not cut that drain short. Once the connection credential has
+left the session, for example because its grant expired while in-band
+credentials kept the session open, a later `Reconnect` drains nothing.
+Revoking an in-band credential's lease with `Reconnect` withdraws only that
+credential, as any other reason does. Otherwise the relay closes the
 session at the grant's `expires`, and a connection whose admission is still
 unanswered at its `listen.timeout` handshake deadline is closed; a token
 presented in band is refused after ten seconds. `Admission::attached()` marks a token presented

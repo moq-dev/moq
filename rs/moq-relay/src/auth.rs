@@ -493,10 +493,28 @@ impl Lease {
 	///
 	/// Once the relay answers the session's AUTH requests itself, each of
 	/// these ends only that credential's grant; the lease ends when no credential remains.
+	/// The exception is the connection lease revoked with [`lease::Reason::Reconnect`]:
+	/// it ends the lease at once, with that reason, while attachments are still live,
+	/// and [`supervise`](crate::supervise) drains the session rather than closing it.
 	pub async fn ended(&mut self) -> lease::Reason {
+		self.outcome().await.reason()
+	}
+
+	/// Waits for the lease to stop covering the session, as [`ended`](Self::ended)
+	/// does, and says whether the session drains for a reconnect or closes.
+	pub(crate) async fn outcome(&mut self) -> Ended {
 		if let Some(refresh) = &mut self.refresh {
 			return refresh.ended().await;
 		}
+		// A gateway's only credential is the connection lease.
+		match self.gateway_ended().await {
+			lease::Reason::Reconnect => Ended::Drain,
+			reason => Ended::Close(reason),
+		}
+	}
+
+	/// [`ended`](Self::ended) for a lease without in-band credentials.
+	async fn gateway_ended(&mut self) -> lease::Reason {
 		loop {
 			let expire = async {
 				match self.expires {
@@ -577,19 +595,6 @@ impl Lease {
 		}
 	}
 
-	/// Whether `reason`, from [`ended`](Self::ended), asks the session to drain: the
-	/// connection lease revoked with [`lease::Reason::Reconnect`]. An in-band credential
-	/// revoked with it is only withdrawn, like any other revocation, and so is one
-	/// that ends with it after the connection lease already left the session.
-	pub(crate) fn reconnects(&self, reason: &lease::Reason) -> bool {
-		*reason == lease::Reason::Reconnect
-			&& match &self.refresh {
-				Some(refresh) => refresh.reconnecting(),
-				// A gateway's only credential is the connection lease.
-				None => true,
-			}
-	}
-
 	/// Resolve once the lease has ended and the decider heard; see
 	/// [`moq_auth::lease::Consumer::reported`]. Take it before [`close`](Self::close).
 	pub(crate) fn reported(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -617,7 +622,7 @@ impl Lease {
 			Some(refresh) => {
 				// The session has closed by now, withdrawing every grant it was issued.
 				// That is the effect of `reason`, not a verdict that overrides it.
-				if let Some(ended) = refresh.ended().now_or_never()
+				if let Some(ended) = refresh.ended().now_or_never().map(Ended::reason)
 					&& ended != lease::Reason::Dropped
 				{
 					reason = ended;
@@ -625,6 +630,29 @@ impl Lease {
 				self.consumer.close(reason.clone(), bytes);
 				reason
 			}
+		}
+	}
+}
+
+/// How a lease stopped covering its session.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Ended {
+	/// The connection lease was revoked with [`lease::Reason::Reconnect`]: the session
+	/// drains as a shutdown would, keeping every grant until it leaves or the drain
+	/// deadline closes it. An in-band credential revoked with it is only withdrawn, like
+	/// any other revocation, and so is one that ends with it after the connection lease
+	/// already left the session.
+	Drain,
+	/// The lease ended for this reason and the session closes with it.
+	Close(lease::Reason),
+}
+
+impl Ended {
+	/// Returns the reason the lease reports, [`lease::Reason::Reconnect`] for a drain.
+	pub(crate) fn reason(self) -> lease::Reason {
+		match self {
+			Self::Drain => lease::Reason::Reconnect,
+			Self::Close(reason) => reason,
 		}
 	}
 }

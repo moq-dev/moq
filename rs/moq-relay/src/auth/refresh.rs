@@ -7,7 +7,7 @@ use futures::{
 };
 use moq_net::{SessionError, auth, setup::Role};
 
-use super::{Caps, Grant, Granted, Pacer, Source, caps, lease};
+use super::{Caps, Ended, Grant, Granted, Pacer, Source, caps, lease};
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
@@ -48,9 +48,6 @@ pub(super) struct Refresh {
 	pacer: Option<Pacer>,
 	/// The caps of the union of every live credential, which the connection holds.
 	caps: Caps,
-	/// Whether [`ended`](Self::ended) returned because the connection lease asked for
-	/// a reconnect, rather than because its last credential ended with one.
-	reconnecting: bool,
 }
 
 type Verified = (auth::Request, Result<lease::Consumer, super::Error>);
@@ -163,7 +160,6 @@ impl Refresh {
 			next: 0,
 			pacer: lease.pacer.clone(),
 			caps,
-			reconnecting: false,
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
 		if !this.valid(&initial.grant) {
@@ -213,12 +209,6 @@ impl Refresh {
 		);
 		self.withdrawals.push(watch);
 		credential.watches.withdrawal = Some(handle);
-	}
-
-	/// Whether the connection lease asked the session to reconnect, which
-	/// [`ended`](Self::ended) then returned as [`lease::Reason::Reconnect`].
-	pub(super) fn reconnecting(&self) -> bool {
-		self.reconnecting
 	}
 
 	/// The caps the connection is held to.
@@ -432,7 +422,9 @@ impl Refresh {
 		}
 	}
 
-	pub(super) async fn ended(&mut self) -> lease::Reason {
+	/// Waits for the session to stop being covered: the connection lease asked it to
+	/// drain for a reconnect, or its last credential ended with the returned reason.
+	pub(super) async fn ended(&mut self) -> Ended {
 		loop {
 			enum Event {
 				Request(Option<auth::Request>),
@@ -519,8 +511,7 @@ impl Refresh {
 				Event::Changed(id, Change::Ended(lease::Reason::Reconnect), _)
 					if self.credentials.get(&id).is_some_and(|credential| credential.initial) =>
 				{
-					self.reconnecting = true;
-					return lease::Reason::Reconnect;
+					return Ended::Drain;
 				}
 				Event::Changed(id, change, _) => {
 					let credential = self.credentials.remove(&id).expect("observed credential");
@@ -543,7 +534,7 @@ impl Refresh {
 					}
 					self.authorize();
 					if self.credentials.is_empty() {
-						return reason;
+						return Ended::Close(reason);
 					}
 				}
 			}
