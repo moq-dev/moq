@@ -770,11 +770,11 @@ export class Producer {
 		if (this.#meta) throw new Error("a metadata group holds no payload");
 		// A frame written whole is the writer's own buffer, at any size, compressed or not. A
 		// received slice is held to what its declared plain size allows.
+		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
+			throw new ProtocolViolation("unexpected inflated frame size");
 		if (inflated !== undefined && !acceptable(frame.payload.byteLength, inflated)) throw new FrameTooLarge();
 		frame = this.#rescale(frame);
 		const commits = this.#admit(frame);
-		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
-			throw new ProtocolViolation("unexpected inflated frame size");
 
 		const created = now();
 		frame = new Landed(frame, created);

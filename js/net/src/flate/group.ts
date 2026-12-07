@@ -139,6 +139,7 @@ export class Compression {
 			entry.plain = undefined;
 		}
 		this.#base = base;
+		if (this.#finished && this.#decoded === this.#next) this.#decoder = undefined;
 	}
 
 	/** Release cached content on an abort, failing every mirror's late read. */
