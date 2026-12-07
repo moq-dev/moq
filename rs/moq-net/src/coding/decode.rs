@@ -261,7 +261,11 @@ impl<'a> Decoder<'a> {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
 		let start = self.buf;
-		let len = usize::try_from(self.varint()?).map_err(|_| DecodeError::BoundsExceeded)?;
+		let len = usize::try_from(self.varint()?).map_err(|_| {
+			// A length past `usize` (32-bit targets) fails like any other read: consuming nothing.
+			self.buf = start;
+			DecodeError::BoundsExceeded
+		})?;
 		self.slice(len).inspect_err(|_| self.buf = start)
 	}
 
@@ -365,10 +369,11 @@ mod proofs {
 		let read = r.bytes();
 		match read {
 			Ok(body) => {
-				let prefix = before.remaining() - r.remaining() - body.len();
-				let (len, _) = varint::read(before.buf, before.form()).unwrap();
+				// The body starts right after the length prefix, and nothing else is consumed.
+				let (len, rest) = varint::read(before.buf, before.form()).unwrap();
 				assert_eq!(len, body.len() as u64);
-				assert_eq!(body, &before.buf[prefix..prefix + body.len()]);
+				assert_eq!(body, &rest[..body.len()]);
+				assert_eq!(r.remaining(), rest.len() - body.len());
 			}
 			Err(err) => check(&before, &r, Err(err), None),
 		}

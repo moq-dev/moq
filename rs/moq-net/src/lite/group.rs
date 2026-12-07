@@ -208,6 +208,7 @@ mod proofs {
 	#[kani::proof]
 	fn decode_never_overflows() {
 		let mut clock = Clock::new(any_version(), kani::any(), kani::any());
+		clock.prev = kani::any();
 		let _ = clock.end(kani::any());
 		let _ = clock.decode_delta(kani::any());
 		let _ = clock.end(kani::any());
@@ -238,6 +239,7 @@ mod proofs {
 	/// Every delta between two timestamps within the 2^61 - 1 bound fits a QUIC varint, so a
 	/// relay can forward any timestamp onto lite-05/06's zigzag deltas, the first from 0.
 	#[kani::proof]
+	#[kani::unwind(3)]
 	fn bounded_timestamps_fit_quic_deltas() {
 		let bounded = |value: &u64| crate::Timestamp::new(*value, crate::Timescale::MICRO).is_ok();
 		let prev: u64 = kani::any_where(bounded);
