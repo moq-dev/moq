@@ -2992,9 +2992,10 @@ export class Producer {
 		return largest;
 	}
 
-	// See `hooks.cachedOwed`. Unlike the Rust `owed_from`, a key below where the feed began, or past
-	// the end its subscription asks, is owed nothing even while a fill waits on it: a standby reports
-	// the live edge alone, which such a feed never asked for.
+	// See `hooks.cachedOwed`. Unlike the Rust `owed_from`, a key below where the feed began, or one
+	// its feed does not cover, is owed nothing even while a fill waits on it: a standby reports the
+	// live edge alone, which such a feed never asked for. Until its publisher declares the feed, the
+	// end its subscription asks bounds it.
 	#owedFrom(key: bigint, from: number): number | undefined {
 		if (this.#state.drops.at(key)) return undefined;
 		const entry = this.#cached.get(key);
@@ -3002,9 +3003,14 @@ export class Producer {
 			if (entry.group.closed.peek() !== undefined) return undefined;
 			return Math.max(from, hooks.groupFrameCount(entry.group));
 		}
-		const requested = this.#wire ? this.#requested.peek() : undefined;
-		const end = requested && rangesEnd(wireHeld(requested).ranges);
-		if (end !== undefined && key >= end) return undefined;
+		const feed = this.#wire?.served?.feed;
+		if (feed) {
+			if (intersect(feed, key, key + 1n).length === 0) return undefined;
+		} else {
+			const requested = this.#wire ? this.#requested.peek() : undefined;
+			const end = requested && rangesEnd(wireHeld(requested).ranges);
+			if (end !== undefined && key >= end) return undefined;
+		}
 		const lowest = this.#arrivals.lowest();
 		if (lowest !== undefined && key < lowest) return undefined;
 		// Arrived and since let go, or a gap the live feed gave up on.
