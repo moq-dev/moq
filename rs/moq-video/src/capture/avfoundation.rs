@@ -577,7 +577,9 @@ async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
 
 		return match kio::clock::timeout(ACCESS_TIMEOUT, rx).await {
 			Ok(Ok(true)) => Ok(()),
-			Ok(Ok(false)) => Err(Error::PermissionDenied(format!("camera access; enable it in {SETTINGS}"))),
+			Ok(Ok(false)) => Err(Error::PermissionDenied(format!(
+				"camera access; enable it in {SETTINGS}"
+			))),
 			Ok(Err(_)) => Err(Error::PermissionDenied(
 				"camera-permission prompt dismissed without a decision".to_string(),
 			)),
@@ -1033,9 +1035,12 @@ mod tests {
 		assert_eq!(preset_for(360, &presets), Some("540"));
 		assert_eq!(preset_for(720, &presets), Some("720"));
 		assert_eq!(preset_for(721, &presets), Some("1080"));
-		assert_eq!(preset_for(2160, &presets), Some("1080"), "the largest the session takes");
+		assert_eq!(
+			preset_for(2160, &presets),
+			Some("1080"),
+			"the largest the session takes"
+		);
 		assert_eq!(preset_for::<&str>(720, &[]), None);
-
 	}
 
 	/// Interruptions are recoverable, so they must leave the channel alone: the

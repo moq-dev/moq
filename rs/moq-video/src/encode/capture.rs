@@ -2726,7 +2726,13 @@ mod tests {
 			let mut source = Streams::new([stream]);
 			let mut capturing = catalog.clone();
 			let state = starting();
-			let mut run = std::pin::pin!(capture_loop(&mut producers, &mut source, &options, &mut capturing, &state));
+			let mut run = std::pin::pin!(capture_loop(
+				&mut producers,
+				&mut source,
+				&options,
+				&mut capturing,
+				&state
+			));
 			let mut micros = 0;
 			let mut accepted = Vec::new();
 			let mut until_accepted = async |want: u64| {

@@ -156,7 +156,8 @@ fn start(
 		// SAFETY: both blocks take the declared arguments, and the recorder
 		// copies them.
 		unsafe {
-			RPScreenRecorder::sharedRecorder().startCaptureWithHandler_completionHandler(Some(&captured), Some(&completed));
+			RPScreenRecorder::sharedRecorder()
+				.startCaptureWithHandler_completionHandler(Some(&captured), Some(&completed));
 		}
 	});
 	rx
@@ -315,7 +316,8 @@ mod tests {
 	#[test]
 	fn an_error_from_another_domain_is_no_recording_code() {
 		let domain = objc2_foundation::NSString::from_str("SomeOtherDomain");
-		let error = unsafe { NSError::errorWithDomain_code_userInfo(&domain, RPRecordingErrorCode::UserDeclined.0, None) };
+		let error =
+			unsafe { NSError::errorWithDomain_code_userInfo(&domain, RPRecordingErrorCode::UserDeclined.0, None) };
 		assert_eq!(recording_code(&error), None);
 		assert!(matches!(start_error(&error), Error::SourceUnavailable(_)));
 	}

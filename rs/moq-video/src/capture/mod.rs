@@ -958,7 +958,6 @@ mod tests {
 
 	#[test]
 	fn source_labels_add_the_source_kind() {
-
 		assert_eq!(Source::Camera(None).label(), "camera");
 		assert_eq!(Source::Camera(Some("camera-id".into())).label(), "camera:camera-id");
 		assert_eq!(Source::Display(DisplaySelection::default()).label(), "display");

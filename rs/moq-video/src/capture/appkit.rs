@@ -26,9 +26,7 @@ use objc2_core_graphics::{
 	CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGImageAlphaInfo,
 	kCGColorSpaceSRGB,
 };
-use objc2_foundation::{
-	NSBundle, NSPoint, NSRect, NSSize, NSString,
-};
+use objc2_foundation::{NSBundle, NSPoint, NSRect, NSSize, NSString};
 
 use super::screencapture;
 use super::watch::{Pace, Publisher};
