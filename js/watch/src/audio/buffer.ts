@@ -287,12 +287,6 @@ export class Backpressure {
  * The decoder's side of the audio ring. Decoded PCM is transferred to the render worklet over its
  * port, and the worklet reports its playhead back in periodic state messages.
  */
-/**
- * What declared an end on the ring: the publisher's media end, or the end of the audio written when
- * the publisher finished the track.
- */
-export type EndCause = "media" | "finish";
-
 export class AudioBuffer {
 	readonly rate: number;
 	readonly channels: number;
@@ -345,10 +339,8 @@ export class AudioBuffer {
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
 	#backpressure: Backpressure;
-	// The end declared since the last reset, which the next audio follows.
-	#declared?: EndCause;
-	// Where the newest PCM written since the last reset ends, in microseconds.
-	#written?: number;
+	// Whether an end was declared since the last reset, which the next audio follows.
+	#declared = false;
 	// Where the latest declared end stands, until a reset that is not the next utterance. Audio before
 	// it is a finite tail, which the ring plays out however far it trails the clock.
 	#tail?: number;
@@ -566,7 +558,6 @@ export class AudioBuffer {
 	insert(timestamp: number, data: Float32Array[]): void {
 		const end = timestamp + ((data[0]?.length ?? 0) / this.rate) * 1_000_000;
 		this.#backpressure.inserted(timestamp, end);
-		this.#written = Math.max(this.#written ?? end, end);
 		const msg: Data = { type: "data", data, timestamp };
 		// Transfer the ArrayBuffers to avoid a copy: the caller loses access to them.
 		this.#worklet.port.postMessage(
@@ -618,7 +609,6 @@ export class AudioBuffer {
 	truncate(timestamp: number): void {
 		this.#backpressure.truncated(timestamp);
 		if (this.#tail !== undefined) this.#tail = Math.min(this.#tail, timestamp);
-		if (this.#written !== undefined) this.#written = Math.min(this.#written, timestamp);
 		const msg: Truncate = { type: "truncate", timestamp };
 		this.#worklet.port.postMessage(msg);
 		if (this.#declared) this.next();
@@ -629,33 +619,11 @@ export class AudioBuffer {
 	 * the decoded audio short of it, so running dry there plays comfort noise rather than counting as
 	 * an underrun, until the next audio plays.
 	 */
-	end(timestamp: number, cause: EndCause = "media"): void {
-		// A finish adds no audio past an end the media already declared, which still covers the ring.
-		if (this.#declared !== "media") this.#declared = cause;
+	end(timestamp: number): void {
+		this.#declared = true;
 		this.#tail = timestamp;
 		const msg: End = { type: "end", timestamp };
 		this.#worklet.port.postMessage(msg);
-	}
-
-	/** Where the newest PCM written since the last reset ends, in microseconds. */
-	get written(): number | undefined {
-		return this.#written;
-	}
-
-	/** What declared an end for the PCM still on this ring, if anything did. */
-	get declared(): EndCause | undefined {
-		return this.#declared;
-	}
-
-	/** Whether the playhead at `timestamp` reached the end declared for the PCM on this ring. */
-	played(timestamp: number): boolean {
-		if (!this.#declared || this.#tail === undefined) return false;
-		if (this.#written === undefined) return true;
-		// The playhead stops where the audio does, and frames are placed contiguously rather than at
-		// their stamps, so it can stop up to the ring's timestamp jitter, a millisecond and two
-		// samples, short of the stamped end.
-		const end = Math.min(this.#tail, this.#written);
-		return timestamp >= end - 1_000 - (2 * 1_000_000) / this.rate;
 	}
 
 	/** Flush buffered samples and re-stall, ready to anchor the next utterance (buffered mode). */
@@ -673,11 +641,8 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		this.#declared = undefined;
-		if (!next) {
-			this.#tail = undefined;
-			this.#written = undefined;
-		}
+		this.#declared = false;
+		if (!next) this.#tail = undefined;
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",

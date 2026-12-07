@@ -310,12 +310,6 @@ export class AudioRingBuffer {
 	 * track wrote beyond them would otherwise still play once the successor runs out.
 	 */
 	truncate(timestamp: number): void {
-		// A replacement taking over a ring that played out to its declared end starts at its own
-		// timestamp. One that only underran keeps its anchor.
-		if (this.length <= 0 && this.#silent) {
-			this.next();
-			return;
-		}
 		const target = Math.round((timestamp / 1_000_000) * this.rate);
 		if (target < this.#writeIndex) {
 			// What the stretch holds runs the read index ahead of the playhead. Return it so the successor

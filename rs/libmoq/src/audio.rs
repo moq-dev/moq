@@ -364,7 +364,13 @@ impl Audio {
 					// A read this binding predates carries nothing its callback can report.
 					Ok(Some(_)) => continue,
 					Ok(None) => return Ok(()),
-					// The decoder reports a packet it refused as a gap, so an error ends the track.
+					// One packet the codec rejected is that packet's problem: the
+					// decoder stays usable, so drop it and keep the subscription rather
+					// than ending the caller's stream over a single bad frame.
+					Err(moq_audio::Error::Decode(err)) => {
+						tracing::warn!(%err, "dropping an audio frame");
+						continue;
+					}
 					Err(err) => return Err(err.into()),
 				},
 			};
@@ -706,8 +712,8 @@ pub extern "C" fn moq_encode_audio_finish(producer: u32) -> i32 {
 ///
 /// `output->start` picks where it starts on a track that already holds groups.
 ///
-/// A packet the codec cannot decode is skipped and reads as a gap rather than
-/// ending the subscription, so a single bad frame costs that frame and not the stream.
+/// A packet the codec cannot decode is logged and skipped rather than ending
+/// the subscription, so a single bad frame costs that frame and not the stream.
 ///
 /// # Safety
 /// - `output` must point to a valid [`moq_audio_decoder_output`].

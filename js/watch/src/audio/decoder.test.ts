@@ -284,8 +284,6 @@ function feed() {
 	const closed = new WeakSet<Container.Consumer>();
 	const queue: (Read | Error)[] = [];
 	const finished = new WeakSet<Container.Consumer>();
-	// Consumers whose track ended unfinished, each throwing once it read everything queued.
-	const aborted = new WeakMap<Container.Consumer, Error>();
 	let waiter:
 		| { consumer: Container.Consumer; resolve: (read: Read | undefined) => void; reject: (err: Error) => void }
 		| undefined;
@@ -296,8 +294,6 @@ function feed() {
 		const read = queue.shift();
 		if (read instanceof Error) return Promise.reject(read);
 		if (read || finished.has(this)) return Promise.resolve(read);
-		const abort = aborted.get(this);
-		if (abort) return Promise.reject(abort);
 		return new Promise<Read | undefined>((resolve, reject) => {
 			waiter = { consumer: this, resolve, reject };
 		});
@@ -326,17 +322,9 @@ function feed() {
 		waiter?.resolve(undefined);
 		waiter = undefined;
 	};
-	// End the current consumer's track unfinished, without leaving the error queued for the next one.
-	const abort = (err: Error) => {
-		const current = waiter;
-		waiter = undefined;
-		if (current) current.reject(err);
-		else if (currentConsumer) aborted.set(currentConsumer, err);
-	};
 	return {
 		push,
 		finish,
-		abort,
 		reading: () => waiter !== undefined,
 		// Network arrivals can advance while next() is held behind decoder backpressure.
 		buffered: (ranges: Container.BufferedRanges) => {
@@ -349,7 +337,7 @@ function feed() {
 async function play(initial: Delay, buffered = false, cmaf = false) {
 	// These cases test timeline handover after the optional decoder has loaded.
 	if (cmaf) await import("@moq/hang/cmaf");
-	const { push, finish, abort, reading, buffered: queued } = feed();
+	const { push, finish, reading, buffered: queued } = feed();
 	const truncate = spyOn(AudioRingBuffer.prototype, "truncate");
 	const reset = spyOn(AudioRingBuffer.prototype, "reset");
 	const insert = spyOn(AudioRingBuffer.prototype, "write");
@@ -436,18 +424,6 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 			producer.removeTrack("audio");
 			track = publish();
 		},
-		finishTrack: () => {
-			track.finish();
-			finish();
-		},
-		// Drop the track's producer without finishing it, as a barge-in does, which resets the
-		// subscription reading it, and publish a fresh one for the next subscription.
-		abandon: () => {
-			track.close();
-			producer.removeTrack("audio");
-			track = publish();
-			abort(new Moq.Errors.Stream(Moq.StreamCode.Cancel));
-		},
 		queued,
 		enabled,
 		decoding,
@@ -477,39 +453,6 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		track: () => source.out.track.peek(),
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
-		// Publish a catalog of these renditions, each the config with its patch applied.
-		renditions: (patches: Record<string, Record<string, unknown>>) =>
-			catalog.set({
-				audio: {
-					renditions: Object.fromEntries(
-						Object.entries(patches).map(([id, patch]) => [
-							id,
-							Catalog.AudioConfigSchema.parse({ ...audio, ...patch }),
-						]),
-					),
-				},
-			}),
-		// Point the `audio` rendition at a fresh track while the old one keeps publishing.
-		move: () => {
-			defined(
-				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
-			);
-			catalog.set({
-				audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, track: "audio-2" }) } },
-			});
-		},
-		// Publish the next audio on a fresh track, under `id` and with `patch` applied to the config.
-		successor: (id = "audio-2", patch: Record<string, unknown> = {}) => {
-			producer.removeTrack("audio");
-			track = defined(
-				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
-			);
-			catalog.set({
-				audio: {
-					renditions: { [id]: Catalog.AudioConfigSchema.parse({ ...audio, ...patch, track: "audio-2" }) },
-				},
-			});
-		},
 		// Serve another broadcast from the next subscription, its timeline starting over.
 		replace: () => {
 			consumer.close();
@@ -967,15 +910,6 @@ function drain(ring: FakeWorklet): number {
 	}
 }
 
-// Play a ring one quantum at a time, letting the decode loop catch up, until `done` holds.
-async function playUntil(ring: FakeWorklet, done: () => boolean): Promise<void> {
-	const output = [new Float32Array(128), new Float32Array(128)];
-	while (!done()) {
-		if (ring.read(output) === 0) throw new Error("the ring ran dry first");
-		await yieldNow();
-	}
-}
-
 // Like `drain`, but letting the decode loop catch up between quanta, as a paced buffered decode needs.
 async function playOut(ring: FakeWorklet): Promise<number> {
 	const output = [new Float32Array(128), new Float32Array(128)];
@@ -990,7 +924,7 @@ async function playOut(ring: FakeWorklet): Promise<number> {
 }
 
 describe("Decoder across a rendition's absence", () => {
-	it("discards an unfinished rendition's tail and keeps the graph for its return", async () => {
+	it("plays the tail, suspends once drained, and resumes on return", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(12);
@@ -999,16 +933,17 @@ describe("Decoder across a rendition's absence", () => {
 			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
 			expect(ring.stalled).toBe(false);
 
-			playback.abandon();
 			playback.remove();
 			await waitFor(playback.track, (value) => value === undefined);
-			await waitFor(playback.resets, (value) => value > 0);
 
+			// The ring still holds the tail, so the graph keeps playing it.
 			expect(contexts).toHaveLength(1);
 			const [context] = contexts;
-			expect(drain(ring)).toBe(0);
+			expect(context.calls).toEqual({ suspend: 0, resume: 0, close: 0 });
+
+			expect(drain(ring)).toBeGreaterThan(0);
 			expect(playback.truncates()).toBe(0);
-			expect(playback.resets()).toBe(1);
+			expect(playback.resets()).toBe(0);
 			await waitFor(
 				() => context.state,
 				(value) => value === "suspended",
@@ -1031,422 +966,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(context.calls.close).toBe(0);
 			expect(playback.subscriptions()).toBe(2);
 			expect(playback.rings()).toEqual([ring]);
-			expect(playback.inserted().slice(before)).toEqual(timestamps);
-		} finally {
-			playback.close();
-		}
-	});
-
-	it.each([false, true])("drains a finished track withdrawn with coalescing=%s", async (coalesced) => {
-		const playback = await play(Duration.millis(100), true);
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			for (let i = 0; i < 12; i++) playback.push(frame());
-			await playback.caughtUp();
-			const last = frameTimestamp;
-			expect(audioInputs).not.toContain(last);
-			playback.finishTrack();
-			// The FIN reaches the subscription before the catalog update.
-			await yieldNow();
-			if (coalesced) playback.successor();
-			else playback.remove();
-			await waitFor(playback.track, (value) => value === (coalesced ? "audio-2" : undefined));
-			await yieldNow();
-			expect(playback.resets()).toBe(0);
-			expect(playback.codecs()).toBe(1);
-			expect(await playOut(ring)).toBeGreaterThan(0);
-			expect(playback.inserted()).toContain(last);
-			expect(ring.end).toBe(last + 20_000);
-			if (coalesced) {
-				await waitFor(playback.codecs, (value) => value === 2);
-				const before = playback.inserted().length;
-				// A buffered subscription needs to run past the 100ms floor before decoding.
-				const timestamps = await playback.play(7);
-				await waitFor(
-					() => playback.inserted().length,
-					(value) => value > before,
-				);
-				expect(playback.inserted()[before]).toBe(timestamps[0]);
-			}
-		} finally {
-			playback.close();
-		}
-	});
-
-	// Pointing a rendition at another track is a switch, not a withdrawal.
-	it("plays the old track's tail until the same rendition's new track takes over", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.successor("audio");
-			await waitFor(playback.subscriptions, (value) => value >= 2);
-			expect(playback.track()).toBe("audio");
-			expect(playback.resets()).toBe(0);
-			expect(drain(ring)).toBeGreaterThan(0);
-
-			// The new track takes over the same ring at its first frame.
-			const timestamps = await playback.play(6);
-			expect(playback.truncates()).toBe(1);
-			expect(playback.inserted().slice(-timestamps.length)).toEqual(timestamps);
-			expect(playback.rings()).toEqual([ring]);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A clean finish declares where its audio ends, so a successor needing another graph starts beside
-	// the old one rather than cutting the tail it still plays.
-	it("plays a finished tail on its own graph while a reshaped successor starts", async () => {
-		const playback = await play(Duration.millis(100), true);
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			for (let i = 0; i < 12; i++) playback.push(frame());
-			await playback.caughtUp();
-			const last = frameTimestamp;
-			playback.finishTrack();
-			await yieldNow();
-			playback.successor("audio-2", { numberOfChannels: 1 });
-			// The decode loop flushes the finished track into the ring as it plays.
-			await playUntil(ring, () => contexts.length === 2);
-			const [old, next] = contexts;
-			expect(old.calls.close).toBe(0);
-			expect(playback.context.peek()).toBe(next as unknown as AudioContext);
-			expect(playback.resets()).toBe(0);
-
-			expect(await playOut(ring)).toBeGreaterThan(0);
-			expect(playback.inserted()).toContain(last);
-			expect(ring.end).toBe(last + 20_000);
-			// Released once its tail has played.
-			await waitFor(
-				() => old.calls.close,
-				(value) => value === 1,
-			);
-			expect(next.calls.close).toBe(0);
-
-			const timestamps = await playback.play(7);
-			await waitFor(
-				() => playback.rings().length,
-				(value) => value === 2,
-			);
-			const fresh = defined(playback.rings()[1]);
-			expect(fresh.context).toBe(next);
-			expect(fresh.ring?.channels).toBe(1);
-			expect(playback.inserted()).toContain(timestamps[0]);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A tail without a declared end ends where it was written, so its graph is released once it plays
-	// out even if the successor never sends audio.
-	it("releases a reshaped tail's graph once it plays out, with the successor still silent", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.successor("audio", { numberOfChannels: 1 });
-			await waitFor(
-				() => contexts.length,
-				(value) => value === 2,
-			);
-			const [old, next] = contexts;
-			expect(old.calls.close).toBe(0);
-			expect(await playOut(ring)).toBeGreaterThan(0);
-			await waitFor(
-				() => old.calls.close,
-				(value) => value === 1,
-			);
-			expect(next.calls.close).toBe(0);
-			expect(playback.resets()).toBe(0);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A short utterance abandoned below a buffered target never fills the decode gate, so its cut must
-	// not wait for room to place what it holds.
-	it("cuts a short abandoned utterance in buffered playback and opens the successor", async () => {
-		const playback = await play(Duration.millis(2000), true);
-		try {
-			await playback.play(3);
-			playback.abandon();
-			playback.successor();
-			await waitFor(playback.codecs, (value) => value === 2);
-			expect(playback.track()).toBe("audio-2");
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A second group releases the held head into admission, which holds the loop short of the read that
-	// would report the track's end, so the loop must hear the unfinished end there.
-	it("cuts an utterance abandoned while admission holds its head in buffered playback", async () => {
-		const playback = await play(Duration.millis(2000), true);
-		try {
-			await playback.play(3);
-			const next = frame();
-			next.group = 1n;
-			playback.push(next);
-			await playback.caughtUp();
-			expect(playback.codecs()).toBe(1);
-			playback.abandon();
-			playback.successor();
-			await waitFor(playback.codecs, (value) => value === 2);
-			expect(playback.track()).toBe("audio-2");
-		} finally {
-			playback.close();
-		}
-	});
-
-	// Removing the rendition during a declared pause idles the graph, but the reader it keeps can still
-	// deliver a final clip, which must wake the graph though the ring still reports the pause's silence.
-	it("resumes a graph idled during a pause when the removed rendition's reader delivers another clip", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			const end = frameTimestamp + 20_000;
-			playback.push({ kind: "end", group: 0n, end: Duration.micros(end) });
-			await playback.caughtUp();
-			expect(drain(ring)).toBeGreaterThan(0);
-			await yieldNow();
-			expect(ring.ring?.silent).toBe(true);
-
-			playback.remove();
-			const [context] = contexts;
-			await waitFor(
-				() => context.state,
-				(value) => value === "suspended",
-			);
-
-			frameTimestamp = end + 100_000;
-			const clip = frame();
-			clip.group = 1n;
-			playback.push(clip);
-			await waitFor(
-				() => context.state,
-				(value) => value === "running",
-			);
-			expect(playback.inserted()).toContain(clip.frame.timestamp.asMicros());
-		} finally {
-			playback.close();
-		}
-	});
-
-	// The ring still carries the outgoing track's declared end when the successor's held head is
-	// abandoned, but that head followed the end, so it is dropped rather than played.
-	it("drops a successor's held head abandoned after its predecessor's declared end", async () => {
-		const playback = await play(Duration.millis(100), true);
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
-			// Admission releases the rest of the utterance, and then its end, as the ring plays.
-			await playUntil(ring, () => ring.end !== undefined);
-			playback.successor("audio");
-			await waitFor(playback.subscriptions, (value) => value === 2);
-			const held = [frame(), frame()];
-			for (const read of held) {
-				playback.push(read);
-				await playback.caughtUp();
-			}
-			playback.abandon();
-			// The predecessor's tail up to its declared end still plays, and the head never does.
-			await yieldNow();
-			expect(playback.resets()).toBe(0);
-			expect(await playOut(ring)).toBeGreaterThan(0);
-			playback.successor();
-			await waitFor(playback.codecs, (value) => value === 3);
-			for (const read of held) expect(audioInputs).not.toContain(read.frame.timestamp.asMicros());
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A rendition removed and then restored on another track, while the reader it kept still reads the
-	// old one, switches to the new track rather than staying on the old reader.
-	it("switches to the new track a removed rendition is restored on", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			playback.remove();
-			await waitFor(playback.track, (value) => value === undefined);
-			playback.move();
-			await waitFor(playback.codecs, (value) => value === 2);
-			expect(playback.track()).toBe("audio");
-		} finally {
-			playback.close();
-		}
-	});
-
-	// The source publishes a restored rendition's ID before its config, so the reader it kept waits
-	// for the playback identity rather than cutting what it queued in between.
-	it("keeps the reader of the only rendition removed and restored under the same ID", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.remove();
-			await waitFor(playback.track, (value) => value === undefined);
-			playback.restore();
-			await waitFor(playback.track, (value) => value === "audio");
-			await yieldNow();
-
-			expect(playback.resets()).toBe(0);
-			expect(playback.codecs()).toBe(1);
-			expect(drain(ring)).toBeGreaterThan(0);
-			const before = playback.inserted().length;
-			const timestamps = await playback.play(6);
-			expect(playback.inserted().slice(before)).toEqual(timestamps);
-			expect(playback.codecs()).toBe(1);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// A predecessor's declared end still on the ring keeps no part of an abandoned successor playing:
-	// the successor's head admission held is dropped and its reader ends, so the next turn opens.
-	it("ends a successor abandoned while admission holds its head after a predecessor's declared end", async () => {
-		const playback = await play(Duration.millis(2000), true);
-		try {
-			// Joined during a declared pause: the old track's end arrives without any of its audio.
-			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
-			await playback.caughtUp();
-			await waitFor(
-				() => playback.rings()[0]?.end ?? worklets[0]?.end,
-				(value) => value !== undefined,
-			);
-			playback.successor("audio");
-			await waitFor(playback.subscriptions, (value) => value === 2);
-			const first = frame();
-			const second = frame();
-			second.group = 1n;
-			playback.push(first);
-			await playback.caughtUp();
-			playback.push(second);
-			await playback.caughtUp();
-			playback.abandon();
-			playback.successor();
-			await waitFor(playback.codecs, (value) => value === 3);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// Closing the decoder releases a graph still playing a tail.
-	it("releases a graph playing a tail when the decoder closes", async () => {
-		const playback = await play(Duration.millis(100), true);
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			for (let i = 0; i < 12; i++) playback.push(frame());
-			await playback.caughtUp();
-			playback.finishTrack();
-			await yieldNow();
-			playback.successor("audio-2", { numberOfChannels: 1 });
-			await playUntil(ring, () => contexts.length === 2);
-			expect(contexts[0].calls.close).toBe(0);
-		} finally {
-			playback.close();
-		}
-		expect(contexts.map((context) => context.calls.close)).toEqual([1, 1]);
-	});
-
-	// A barge-in's successor is a new rendition, so its support probe runs before the selection moves.
-	it("cuts an abandoned track's audio while the successor's support probe is pending", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			audioSupport = () => new Promise(() => {});
-			playback.abandon();
-			playback.successor();
-			await waitFor(playback.resets, (value) => value > 0);
-			expect(playback.track()).toBe("audio");
-			expect(drain(ring)).toBe(0);
-		} finally {
-			playback.close();
-		}
-	});
-
-	it("cuts an abandoned track's audio when the catalog coalesces straight to the successor", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-
-			expect(playback.sync.out.reference.peek()).toBeDefined();
-			playback.abandon();
-			playback.successor();
-			await waitFor(playback.track, (value) => value === "audio-2");
-			await waitFor(playback.resets, (value) => value > 0);
-			expect(drain(ring)).toBe(0);
-			expect(playback.sync.out.reference.peek()).toBeUndefined();
-
-			const before = playback.inserted().length;
-			const timestamps = await playback.play(12);
-			expect(playback.inserted().slice(before)).toEqual(timestamps);
-			expect(drain(ring)).toBeGreaterThan(0);
-			expect(playback.rings()).toEqual([ring]);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// The catalog alone cuts nothing: only the track's own end decides between draining and cutting.
-	it("plays on through a removal and a restore while the successor's support probe is pending", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			audioSupport = () => new Promise(() => {});
-			playback.renditions({ "audio-2": { track: "audio-2" } });
-			await yieldNow();
-			expect(playback.track()).toBe("audio");
-			playback.renditions({ audio: {}, "audio-2": { track: "audio-2" } });
-			await yieldNow();
-
-			// Nothing it queued was cut, and the same reader carries on.
-			expect(drain(ring)).toBeGreaterThan(0);
-			const before = playback.inserted().length;
-			const timestamps = await playback.play(6);
-			expect(playback.inserted().slice(before)).toEqual(timestamps);
-			expect(playback.resets()).toBe(0);
-			expect(playback.codecs()).toBe(1);
-		} finally {
-			playback.close();
-		}
-	});
-
-	it("stops a rendition disabled while a support probe is pending, and reopens it once re-enabled", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			audioSupport = () => new Promise(() => {});
-			playback.renditions({ audio: { enabled: false }, "audio-2": { track: "audio-2" } });
-			await waitFor(playback.resets, (value) => value > 0);
-			expect(playback.track()).toBe("audio");
-			expect(drain(ring)).toBe(0);
-
-			playback.renditions({ audio: {}, "audio-2": { track: "audio-2" } });
-			await waitFor(playback.codecs, (value) => value === 2);
-			const before = playback.inserted().length;
-			const timestamps = await playback.play(6);
 			expect(playback.inserted().slice(before)).toEqual(timestamps);
 		} finally {
 			playback.close();
@@ -1490,60 +1009,15 @@ describe("Decoder across a rendition's absence", () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(12);
-			const [ring] = playback.rings();
 			playback.disable();
 			await waitFor(playback.track, (value) => value === undefined);
-			await waitFor(playback.resets, (value) => value > 0);
 			expect(playback.track()).toBeUndefined();
-			expect(drain(ring)).toBe(0);
 
 			playback.restore();
 			await waitFor(playback.track, (value) => value === "audio");
 			expect(playback.track()).toBe("audio");
 			await playback.play(6);
 			expect(playback.subscriptions()).toBe(2);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// Disabling stops a rendition at once: only removal lets a clean finish drain, as in moq-cli.
-	it("cuts a cleanly finished track's tail when its rendition is disabled", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.finishTrack();
-			await waitFor(
-				() => ring.end,
-				(value) => value !== undefined,
-			);
-			playback.disable();
-			await waitFor(playback.track, (value) => value === undefined);
-			await waitFor(playback.resets, (value) => value > 0);
-			expect(drain(ring)).toBe(0);
-		} finally {
-			playback.close();
-		}
-	});
-
-	// The publisher declared where the audio ends, so a disable plays it out to there.
-	it("plays a disabled rendition's audio out to an explicit media end", async () => {
-		const playback = await play(Duration.millis(100));
-		try {
-			await playback.play(12);
-			const [ring] = playback.rings();
-			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
-			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
-			await playback.caughtUp();
-			playback.finishTrack();
-			await yieldNow();
-			playback.disable();
-			await waitFor(playback.track, (value) => value === undefined);
-			await yieldNow();
-			expect(playback.resets()).toBe(0);
-			expect(drain(ring)).toBeGreaterThan(0);
 		} finally {
 			playback.close();
 		}
@@ -1813,11 +1287,10 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	it("rebuilds the graph on a new channel count, playing the old one until the new audio starts", async () => {
+	it("rebuilds the graph on a new channel count", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play();
-			const [ring] = playback.rings();
 			playback.restore({ numberOfChannels: 1 });
 			await waitFor(
 				() => contexts.length,
@@ -1825,16 +1298,7 @@ describe("Decoder across a rendition's absence", () => {
 			);
 
 			expect(contexts).toHaveLength(2);
-			expect(contexts[0].calls.close).toBe(0);
-			// The new audio's first frame ends the old graph's tail where it starts.
-			const timestamps = await playback.play();
-			expect(ring.end).toBe(timestamps[0]);
-			expect(drain(ring)).toBeGreaterThan(0);
-			await waitFor(
-				() => contexts[0].calls.close,
-				(value) => value === 1,
-			);
-			expect(contexts[1].calls.close).toBe(0);
+			expect(contexts[0].calls.close).toBe(1);
 		} finally {
 			playback.close();
 		}
@@ -1991,7 +1455,6 @@ describe("Decoder stalls", () => {
 	it("counts nothing once the rendition leaves the catalog", async () => {
 		expect(
 			await stopAfterPlaying(async (playback) => {
-				playback.abandon();
 				playback.remove();
 				await waitFor(playback.track, (value) => value === undefined);
 			}),
@@ -2284,8 +1747,6 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		},
 		// Remove the rendition from the catalog.
 		remove: () => catalog.set({}),
-		// Drop the track's producer without finishing it.
-		abandon: () => track.close(),
 		// Publish every frame due through `until`, rendering 20ms per tick.
 		async run(until: number) {
 			for (let t = frame * FRAME; t <= until; t += FRAME) {
@@ -2473,7 +1934,7 @@ describe("Decoder across a rename or a pause", () => {
 		}
 	});
 
-	it("stops holding the delay once a removed rendition's track ends", async () => {
+	it("stops holding the delay once the rendition is removed", async () => {
 		const playback = await livePlayback(12);
 		try {
 			await playback.run(20_000);
@@ -2481,7 +1942,6 @@ describe("Decoder across a rename or a pause", () => {
 			expect(warm.asMillis()).toBeGreaterThan(200);
 
 			playback.remove();
-			playback.abandon();
 			await waitFor(playback.sync.out.delay, (value) => value.lt(warm));
 
 			expect(playback.sync.out.delay.peek().lt(warm)).toBe(true);
@@ -2557,7 +2017,6 @@ it("waits for video support before allowing audio-only startup", async () => {
 	const source = new VideoSource({
 		broadcast: {
 			out: {
-				active: new Signal(undefined),
 				catalog: new Signal({
 					video: {
 						renditions: {
@@ -2683,7 +2142,6 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 		broadcast: {
 			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
 			out: {
-				active: new Signal(undefined),
 				catalog: new Signal({
 					audio: {
 						renditions: {
