@@ -103,7 +103,8 @@ use super::{Error, Event, Id, Item, Key, MAX_COST, MAX_HOPS, Metric, Rev, Shown}
 /// How a forwarding node names itself on a path: its Relay ID, which names one run of a
 /// relay's process, so a restarted relay is a new node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct NodeName {
+pub struct NodeName {
+	/// Unique non-zero relay identifier for this run.
 	pub relay: Id,
 	/// The node's marked identity, which it announces what crossed a marked link under:
 	/// the same process, holding no session of its own.
@@ -120,20 +121,22 @@ impl NodeName {
 /// One node on a route's path, and the session it learned the route on. The forwarding
 /// node a route leads to names itself with session 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Hop {
+pub struct Hop {
+	/// Forwarding node at this hop.
 	pub node: NodeName,
+	/// Session number on which `node` learned the route (`0` at the origin).
 	pub session: u64,
 }
 
 /// A route's rank, lower first: draining, then the lowest priority, then the cost.
-pub(crate) type Rank = (bool, Reverse<i8>, Metric);
+pub type Rank = (bool, Reverse<i8>, Metric);
 
 /// How claims of one precedence order, as [`claim_order`] keys them.
-pub(crate) type ClaimOrder = (Rank, bool, usize, NodeName);
+pub type ClaimOrder = (Rank, bool, usize, NodeName);
 
 /// What a route says.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Offer {
+pub struct Offer {
 	/// Every node it crossed, the forwarding node it leads to first and the sender last.
 	pub path: Arc<[Hop]>,
 	/// A node on its path sent GOAWAY: it ranks below every route that avoids one.
@@ -147,14 +150,15 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
-	pub(crate) fn rank(&self) -> Rank {
+	/// Preference rank of this route offer (lower compares better).
+	pub fn rank(&self) -> Rank {
 		(self.draining, Reverse(self.priority), self.cost)
 	}
 
 	/// The route node `me` offers to its own identity `origin`, itself or its marked one,
 	/// over a link it marked when `upstream`. The marked identity's route leads through
 	/// `me`, as if learned on a marked link, so it is never sent over another.
-	pub(crate) fn own(me: NodeName, origin: NodeName, upstream: bool) -> Option<Self> {
+	pub fn own(me: NodeName, origin: NodeName, upstream: bool) -> Option<Self> {
 		let hop = Hop { node: me, session: 0 };
 		let path: Arc<[Hop]> = match origin.marked {
 			true => Arc::new([
@@ -179,7 +183,7 @@ impl Offer {
 	/// This route, as node `me` holds it over its session `session`, sent on to routing
 	/// neighbour `to` over a link `me` marked when `upstream`: never to a relay already on
 	/// its path, or from one marked link to another.
-	pub(crate) fn onward(&self, me: NodeName, session: u64, to: NodeName, upstream: bool) -> Option<Self> {
+	pub fn onward(&self, me: NodeName, session: u64, to: NodeName, upstream: bool) -> Option<Self> {
 		if names(&self.path, to.relay) || (self.marked && upstream) {
 			return None;
 		}
@@ -190,7 +194,7 @@ impl Offer {
 
 /// Everything a node holds that decides whether it uses a route a neighbour offers, and
 /// how it ranks it.
-pub(crate) struct Here<'a> {
+pub struct Here<'a> {
 	/// Per pair of relays, the highest session known closed.
 	pub closed: &'a BTreeMap<(Id, Id), u64>,
 	/// Closed sessions a live heard route still names.
@@ -222,7 +226,7 @@ impl Here<'_> {
 /// How a candidate route orders, lower first: rank, then one with no marked link on its
 /// path, which more neighbours may be sent, the next hop in use (`current`), the shorter
 /// path, the neighbour's Node ID, and its session.
-pub(crate) fn order<N: Key>(best: &Best<N>, current: Option<N>) -> Order<N> {
+pub fn order<N: Key>(best: &Best<N>, current: Option<N>) -> Order<N> {
 	let (draining, priority, cost) = best.offer.rank();
 	(
 		draining,
@@ -278,7 +282,7 @@ fn pairs(path: &[Hop]) -> impl Iterator<Item = ((Id, Id), u64)> + '_ {
 
 /// The pair of relays `hop`'s session joins, as the floor files it, and the session's
 /// number.
-pub(crate) fn floor_of(hop: Hop, far: NodeName) -> ((Id, Id), u64) {
+pub fn floor_of(hop: Hop, far: NodeName) -> ((Id, Id), u64) {
 	((hop.node.relay, far.relay), hop.session)
 }
 
@@ -292,7 +296,7 @@ fn hops_of(node: NodeName) -> std::ops::RangeInclusive<Hop> {
 
 /// A claim as a forwarding node announces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Claim<A> {
+pub struct Claim<A> {
 	/// What the publisher says of it, such as its Epoch.
 	pub item: A,
 	/// From the announcing node to the publisher: 0 for its own endpoint.
@@ -319,7 +323,8 @@ impl<A: Item> Claim<A> {
 		(self.draining, Reverse(self.priority), self.cost)
 	}
 
-	pub(crate) fn lowered(&self, by: u64) -> Self {
+	/// Return a copy of this claim presented `by` segments below its own prefix.
+	pub fn lowered(&self, by: u64) -> Self {
 		Self {
 			item: self.item.lowered(by),
 			..self.clone()
@@ -340,7 +345,7 @@ impl<A: Item> Claim<A> {
 
 	/// This claim, announced by another node of this node's routing domain, as it stands
 	/// here over `route`, this node's route to that node.
-	pub(crate) fn over(&self, route: &Offer) -> Self {
+	pub fn over(&self, route: &Offer) -> Self {
 		let ((draining, Reverse(priority), cost), marked) = self.joined(route);
 		Self {
 			draining,
@@ -355,7 +360,7 @@ impl<A: Item> Claim<A> {
 	/// when `upstream`: the chain names `me` as the claim leaves its routing domain, unless
 	/// it does not `forward`. `None` where it is told to no one: one that crossed a marked
 	/// link goes over no other, and one that would reach the longest path goes nowhere.
-	pub(crate) fn exported(&self, me: Id, forwards: bool, upstream: bool) -> Option<Self> {
+	pub fn exported(&self, me: Id, forwards: bool, upstream: bool) -> Option<Self> {
 		if upstream && self.marked {
 			return None;
 		}
@@ -368,7 +373,7 @@ impl<A: Item> Claim<A> {
 	/// link, marked if `port` is, and its chain naming `me` as it enters `me`'s routing
 	/// domain. `None` where `me` refuses it: the chain, with `me` appended, names a relay
 	/// twice or reaches the longest path.
-	pub(crate) fn adopted(&self, me: Id, forwards: bool, port: &Port) -> Option<Self> {
+	pub fn adopted(&self, me: Id, forwards: bool, port: &Port) -> Option<Self> {
 		if !takes(&self.chain, me, forwards) {
 			return None;
 		}
@@ -406,9 +411,9 @@ fn stamp(chain: &mut Vec<Id>, me: Id, forwards: bool) {
 /// joined with `route`, the route to its announcer `origin`, or none for the node's own;
 /// then one no marked link reached, which more neighbours may be told, as a route is
 /// chosen; the fewer relays that took it on its way here; and the claimant. It reads only
-/// the route's rank and mark, which [`Ways`] records, so a route change that moves the
-/// closest claim is logged ([`Router::relog`]).
-pub(crate) fn claim_order<A: Item>(claim: &Claim<A>, route: Option<&Offer>, origin: NodeName) -> ClaimOrder {
+/// the route's rank and mark, which `Ways` records, so a route change that moves the
+/// closest claim is logged (`Router::relog`).
+pub fn claim_order<A: Item>(claim: &Claim<A>, route: Option<&Offer>, origin: NodeName) -> ClaimOrder {
 	let (rank, marked) = match route {
 		Some(route) => claim.joined(route),
 		None => (claim.rank(), claim.marked),
@@ -422,12 +427,12 @@ pub(crate) fn claim_order<A: Item>(claim: &Claim<A>, route: Option<&Offer>, orig
 /// Which claims of one Identity at one path may serve it, lower first: the one closest to
 /// its own path, then the newest epoch. A route's rank chooses only among claims that tie
 /// here, so an older run never stands in for a newer one that lost its route.
-pub(crate) fn precedence<A: Item>(item: &A) -> Precedence {
+pub fn precedence<A: Item>(item: &A) -> Precedence {
 	(item.above(), Reverse(item.epoch()))
 }
 
 /// What a claim of one Identity leads its rank with ([`precedence`]): lower first.
-pub(crate) type Precedence = (u64, Reverse<u64>);
+pub type Precedence = (u64, Reverse<u64>);
 
 /// The [`precedence`] of a claim filed `by` segments above the path a request names, as
 /// it stands there: its Above counts from that path, so the claims of one prefix tie
@@ -486,14 +491,15 @@ enum Holder<N> {
 }
 
 /// A broadcast: a path, and the Identity a claim there serves.
-pub(crate) type Broadcast<I> = (Path, I);
+pub type Broadcast<I> = (Path, I);
 
 /// Claims by broadcast.
-pub(crate) type Claims<I, A> = BTreeMap<Broadcast<I>, Claim<A>>;
+pub type Claims<I, A> = BTreeMap<Broadcast<I>, Claim<A>>;
 
 /// A change to one claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Change<A> {
+pub enum Change<A> {
+	/// The claim is live with these attributes.
 	Live(Claim<A>),
 	/// The publisher withdrew it.
 	Ended,
@@ -504,29 +510,50 @@ pub(crate) enum Change<A> {
 /// An edit of the prefixes a node asks a neighbour for: the live ones it removes, then the
 /// ones it adds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Edit {
+pub struct Edit {
+	/// Prefixes to stop watching.
 	pub remove: Vec<Path>,
+	/// Prefixes to start watching.
 	pub add: Vec<Path>,
 }
 
 /// A message on the announce stream, either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Msg<I, A> {
+pub enum Msg<I, A> {
 	/// A route to forwarding node `origin`, or its end.
-	Route { origin: NodeName, offer: Option<Offer> },
+	Route {
+		/// Forwarding node the route leads to.
+		origin: NodeName,
+		/// New route offer, or `None` to withdraw it.
+		offer: Option<Offer>,
+	},
 	/// Changes to `origin`'s claims, complete as of its revision `floor`.
 	Claims {
+		/// Forwarding node owning these claims.
 		origin: NodeName,
+		/// Claim updates in this batch.
 		changes: Vec<(Broadcast<I>, Change<A>)>,
+		/// Revision floor certified by this batch.
 		floor: Rev,
 	},
 	/// The session `hop` names closed, which ends every route its sender offered through
 	/// it. `far` is the node at its other end.
-	Dead { hop: Hop, far: NodeName },
+	Dead {
+		/// Closed hop (node and session number).
+		hop: Hop,
+		/// Peer node at the far end of the closed session.
+		far: NodeName,
+	},
 	/// `node` sent GOAWAY.
-	Drain { node: NodeName },
+	Drain {
+		/// Draining node.
+		node: NodeName,
+	},
 	/// Claims with no route: an endpoint's own, or the closest claims across a scoped grant.
-	Announce { changes: Vec<(Broadcast<I>, Change<A>)> },
+	Announce {
+		/// Announced claim changes.
+		changes: Vec<(Broadcast<I>, Change<A>)>,
+	},
 	/// ANNOUNCE_REQUEST: an edit of what the sender asks for.
 	Ask(Edit),
 	/// The sender's oldest unanswered edit takes effect here, for both sides.
@@ -537,7 +564,7 @@ pub(crate) enum Msg<I, A> {
 
 /// What a neighbour is to this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
 	/// A forwarding node trusted with the whole tree, named so: routes are exchanged.
 	Routing(NodeName),
 	/// A forwarding node across a scoped grant covering these prefixes: claims are
@@ -549,7 +576,7 @@ pub(crate) enum Role {
 
 /// One side's configuration of a link.
 #[derive(Clone, Debug)]
-pub(crate) struct Port {
+pub struct Port {
 	/// Strictly positive to a forwarding node, so extending a route never leaves it as
 	/// cheap.
 	pub cost: Metric,
@@ -565,12 +592,13 @@ pub(crate) struct Port {
 	/// It reads the origin's local view: told only this node's own claims that a `local`
 	/// neighbour gave it, never another node's.
 	pub view_local: bool,
+	/// Neighbour role on this link.
 	pub role: Role,
 }
 
 /// Where a request for a broadcast goes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Next<N> {
+pub enum Next<N> {
 	/// Toward the forwarding node the request names.
 	Via(N),
 	/// To the endpoint or scoped neighbour whose claim this node announces.
@@ -578,11 +606,11 @@ pub(crate) enum Next<N> {
 }
 
 /// The hop delay the bake-off simulated: one round of deliveries.
-pub(crate) const HOP: Duration = Duration::from_millis(25);
+pub const HOP: Duration = Duration::from_millis(25);
 
 /// How long a reader shows a claim unavailable before offline: the longest path a route
 /// may take, times a hop's delay, since a reroute settles within that.
-pub(crate) const fn debounce(hop: Duration) -> Duration {
+pub const fn debounce(hop: Duration) -> Duration {
 	hop.saturating_mul(MAX_HOPS as u32)
 }
 
@@ -720,13 +748,15 @@ impl Loose {
 
 /// The route this node uses, as it stands here: the heard offer with the link added.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Best<N> {
+pub struct Best<N> {
+	/// Next-hop neighbour key.
 	pub via: N,
+	/// Route offer learned from `via`.
 	pub offer: Offer,
 }
 
 /// How candidate routes order, lower first, as [`order`] keys them.
-pub(crate) type Order<N> = (bool, Reverse<i8>, Metric, bool, bool, usize, NodeName, N);
+pub type Order<N> = (bool, Reverse<i8>, Metric, bool, bool, usize, NodeName, N);
 
 /// What a forwarding node's usable routes give the ways to its claims ([`Router::ways`]):
 /// each one's next hop, rank, and mark, and the next hop of the one in use.
@@ -738,7 +768,7 @@ struct Ways<N> {
 
 /// What changed at a router since its caller last asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Changes<I> {
+pub struct Changes<I> {
 	/// The forwarding nodes whose selected route changed.
 	pub routes: BTreeSet<NodeName>,
 	/// The broadcasts whose claims, or what the reader shows of them, may have changed.
@@ -759,7 +789,7 @@ impl<I> Default for Changes<I> {
 
 /// One claim a request for a broadcast may follow from a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Way<N, A> {
+pub struct Way<N, A> {
 	/// The forwarding node that announces the claim.
 	pub origin: NodeName,
 	/// Where a request following it goes next.
@@ -774,7 +804,7 @@ pub(crate) struct Way<N, A> {
 /// What a router retains, for budgets and leak checks.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Kept {
+pub struct Kept {
 	/// Routes heard, one per neighbour offering a forwarding node.
 	pub routes: usize,
 	/// Routes selected, one per forwarding node.
@@ -800,7 +830,7 @@ pub(crate) struct Kept {
 /// One node's router: `N` keys its neighbours, `I` is the Identity a claim serves, and
 /// `A` what else a publisher says of a claim.
 #[derive(Clone)]
-pub(crate) struct Router<N, I, A> {
+pub struct Router<N, I, A> {
 	me: NodeName,
 	/// The Node ID it announces the claims it took over a marked link under: `me` with the
 	/// Marked bit, whose route is marked from the start, so no such claim ever crosses
@@ -1805,7 +1835,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// Every route to `origin` a neighbour offers that this node may use, as it would
 	/// hold it: priced and ranked over the link it came on.
-	pub(crate) fn usable(&self, origin: NodeName) -> Vec<Best<N>> {
+	pub fn usable(&self, origin: NodeName) -> Vec<Best<N>> {
 		let here = Here {
 			closed: &self.closed,
 			dead: &self.dead,
@@ -2585,7 +2615,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	// --- Requests ---
 
 	/// The forwarding node a request for `broadcast` names from here: the closest claim of
-	/// its [`tier`](Self::tier), as a neighbour asking for its path is shown. `None` fails it
+	/// its tier (`Self::tier`), as a neighbour asking for its path is shown. `None` fails it
 	/// closed while no claim of the tier is available.
 	pub fn pick(&self, (path, identity): &Broadcast<I>) -> Option<NodeName> {
 		let tier = self.tier(path, identity, ancestors(path).rev());
@@ -2644,7 +2674,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// The filing of `origin`'s claim a request for `broadcast` naming `origin` from `asker`
 	/// follows from here: the deepest of its tier where `origin`'s claim is available and of
-	/// the tier's precedence, or else, for another node, the one [`Self::named`] gives, which
+	/// the tier's precedence, or else, for another node, the one `Self::named` gives, which
 	/// a neighbour may still hold.
 	pub fn filed(&self, origin: NodeName, (path, identity): &Broadcast<I>, asker: Option<N>) -> Option<Path> {
 		let eligible = self.eligible(origin, path, identity);
@@ -2792,7 +2822,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		})
 	}
 
-	/// Every claim of `broadcast` a request may follow from here, as [`Self::closest`]
+	/// Every claim of `broadcast` a request may follow from here, as `Self::closest`
 	/// chooses among them: of the best precedence, available, and reached by a route.
 	pub fn ways(&self, broadcast: &Broadcast<I>) -> Vec<Way<N, A>> {
 		let closest = self.closest(broadcast).map(|(origin, _)| origin);
@@ -3210,6 +3240,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.work.get()
 	}
 
+	/// Count the routing entries currently retained by this node.
 	pub fn kept(&self) -> Kept {
 		let heard = || self.heard.values().flat_map(BTreeMap::values);
 		Kept {

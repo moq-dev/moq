@@ -518,11 +518,8 @@ impl Control {
 					if !self.shared.client && !uri.is_empty() {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let goaway = crate::goaway::Goaway {
-						uri: uri.clone(),
-						// moq-lite has no timeout field on the wire.
-						timeout: None,
-					};
+					// moq-lite has no timeout field on the wire.
+					let goaway = crate::goaway::Goaway::from_parts(uri.clone(), None);
 
 					self.shared.goaway.record(goaway)?;
 					return Poll::Ready(Ok(()));

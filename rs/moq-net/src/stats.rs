@@ -2603,5 +2603,15 @@ impl Drop for Announce {
 	}
 }
 
+impl kixel_net::route::Stats for Session {
+	fn refuse_looped(&self, count: u64) {
+		self.refuse_routes(RouteRefusal::Looped, count);
+	}
+
+	fn route_changed(&self, rewritten: u64) {
+		Session::route_changed(self, rewritten);
+	}
+}
+
 #[cfg(test)]
 mod tests;

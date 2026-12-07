@@ -2,22 +2,17 @@
 //!
 //! A forwarding node routes to other forwarding nodes by path vector, and each one
 //! versions its own claims with a revision, so no stale copy revives a withdrawal a node
-//! already knows ([`relay::Router`]). [`node::Node`] drives it for every lite-07 session of
-//! one origin. See `rs/moq-net/verify/route-algebra/README.md` for the proof.
+//! already knows ([`relay::Router`]). [`node::Node`] drives it for every routing session of
+//! one origin.
 //!
 //! The router does no I/O: the caller feeds it what each neighbour sent and drains its
 //! messages and reader [`Event`]s. Neighbour keys `N` and claim attributes `A` are opaque
 //! to it.
 
-#![cfg_attr(
-	not(feature = "async"),
-	allow(dead_code, reason = "only the async session drives it")
-)]
-
-pub(crate) mod node;
-mod prefix;
-mod reader;
-pub(crate) mod relay;
+pub mod node;
+pub mod prefix;
+pub mod reader;
+pub mod relay;
 
 #[cfg(test)]
 mod tests;
@@ -26,13 +21,21 @@ use std::fmt;
 
 use crate::Path;
 
-pub(crate) use node::Node;
-#[cfg(feature = "async")]
-pub(crate) use prefix::{ancestors, heads, within, within_any, within_set};
-pub(crate) use relay::NodeName;
+pub use node::Node;
+pub use prefix::{ancestors, heads, within, within_any, within_set};
+pub use relay::{NodeName, Router};
+
+/// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
+pub trait Stats: Send + Sync {
+	/// Record `count` route offers refused due to loops.
+	fn refuse_looped(&self, count: u64);
+
+	/// Record `rewritten` broadcasts affected by a route change caused by this session.
+	fn route_changed(&self, rewritten: u64);
+}
 
 /// A claim's attributes as the router carries them down a stream.
-pub(crate) trait Item: Clone + Eq + fmt::Debug {
+pub trait Item: Clone + Eq + fmt::Debug {
 	/// The claim as a stream answering a prefix `by` segments below the claim's own shows
 	/// it. A claim covering the prefix is presented at the prefix itself, which hides how
 	/// much broader it is, so the claim keeps that distance: a claim exactly at a prefix
@@ -75,19 +78,19 @@ macro_rules! opaque {
 opaque!((), u8, u32, u64);
 
 /// A relay's routing identity.
-pub(crate) type Id = u64;
+pub type Id = u64;
 
 /// A route metric: the sum of configured link costs.
-pub(crate) type Metric = u64;
+pub type Metric = u64;
 
-/// The highest cost a claim carries: every sum saturates here, as the draft says.
-pub(crate) const MAX_COST: Metric = crate::origin::Cost::MAX.value();
+/// The highest cost a claim carries: every sum saturates here.
+pub const MAX_COST: Metric = (1 << 62) - 1;
 
 /// A forwarding node's claim revision, advancing on every change to its own claims.
-pub(crate) type Rev = u64;
+pub type Rev = u64;
 
 /// A neighbor key.
-pub(crate) trait Key: Copy + Ord + fmt::Debug {}
+pub trait Key: Copy + Ord + fmt::Debug {}
 
 impl Key for usize {}
 
@@ -95,7 +98,7 @@ impl Key for u64 {}
 
 /// The most nodes a route crosses, its origin included: the longest hop list a
 /// message carries.
-pub(crate) const MAX_HOPS: usize = 32;
+pub const MAX_HOPS: usize = 32;
 
 /// Feed `value`'s `Debug` form to `hasher`: how the exhaustive search fingerprints
 /// router state without a `Hash` impl on every type it holds.
@@ -114,7 +117,8 @@ pub(crate) fn digest(hasher: &mut impl std::hash::Hasher, value: &impl fmt::Debu
 
 /// How a node's reader sees one announced claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Shown<A> {
+pub struct Shown<A> {
+	/// Claim attributes reported by the announcer.
 	pub item: A,
 	/// Whether the node has a usable route to the claim's origin through a
 	/// neighbor certifying it.
@@ -126,7 +130,8 @@ pub(crate) struct Shown<A> {
 
 /// A change a node's announcement reader sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
+	/// A new claim became visible.
 	Start,
 	/// The claim's attributes changed.
 	Update,
@@ -136,55 +141,56 @@ pub(crate) enum Kind {
 	Offline,
 	/// The node stopped watching the claim.
 	Unwatched,
+	/// A previously unavailable claim gained a usable route.
 	Available,
+	/// A previously available claim lost its usable routes.
 	Unavailable,
 }
 
 /// A change the reader sees: `id` is the Identity the claim serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Event<A, K = Id> {
+pub struct Event<A, K = Id> {
+	/// Identity the claim serves.
 	pub id: K,
+	/// Path the claim covers.
 	pub claim: Path,
+	/// Kind of visibility or availability change.
 	pub kind: Kind,
+	/// Current claim attributes.
 	pub item: A,
 }
 
 /// A refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
+	/// Link cost was zero.
 	#[error("zero-cost link")]
 	ZeroCost,
+	/// Neighbor key was not registered on the router.
 	#[error("unknown neighbor")]
 	UnknownNeighbor,
+	/// An interest prefix overlapped another on the same neighbor.
 	#[error("one interest prefix inside another")]
 	Nested,
+	/// An edit named an interest prefix not currently watched.
 	#[error("no such interest prefix")]
 	UnknownPrefix,
+	/// A neighbor key was connected twice.
 	#[error("a neighbor connected twice")]
 	Duplicate,
+	/// A routing neighbor asked for only part of the tree.
 	#[error("a routing neighbor asked for part of the tree")]
 	Partial,
+	/// A claim arrived outside the watched prefixes or before the answer began.
 	#[error("a claim outside what was asked, or anything before the answer began")]
 	Unasked,
+	/// Claims or news arrived for a node the neighbor never offered a route to.
 	#[error("claims or news about no route the neighbor offered")]
 	Unrouted,
+	/// A route path or claim chain violated wire invariants.
 	#[error("a route or chain the rule never builds")]
 	Malformed,
+	/// A message arrived that the neighbor's role cannot send.
 	#[error("a message the neighbor's role never sends")]
 	Role,
-}
-
-impl Error {
-	/// How a session this error closes counts in its stats.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn close(self) -> crate::stats::RouteClose {
-		use crate::stats::RouteClose;
-		match self {
-			Self::Malformed | Self::Nested | Self::UnknownPrefix => RouteClose::Malformed,
-			Self::Role | Self::Partial => RouteClose::Role,
-			Self::Unasked | Self::Unrouted => RouteClose::Unasked,
-			// This node's own inputs: never a peer's, short of a bug here.
-			Self::ZeroCost | Self::UnknownNeighbor | Self::Duplicate => RouteClose::Other,
-		}
-	}
 }

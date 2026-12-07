@@ -3,6 +3,16 @@ use bytes::{Buf, Bytes};
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
+#[derive(Debug, thiserror::Error)]
+#[error("test")]
+struct TestError;
+
+impl super::Error for TestError {
+	fn session_error(&self) -> Option<(u32, String)> {
+		None
+	}
+}
+
 /// Hands back one queued chunk per poll, then blocks, or finishes once told to.
 #[derive(Default)]
 struct Queue {
@@ -12,7 +22,7 @@ struct Queue {
 }
 
 impl Chunks for Queue {
-	type Error = crate::Error;
+	type Error = TestError;
 	fn poll_read_chunk(&mut self, _: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Self::Error>> {
 		match self.chunks.pop_front() {
 			Some(chunk) => {
@@ -129,7 +139,7 @@ trait NowOrNever {
 	fn now_or_never_ready(self) -> Option<Bytes>;
 }
 
-impl<F: Future<Output = Result<Option<Bytes>, crate::Error>>> NowOrNever for F {
+impl<F: Future<Output = Result<Option<Bytes>, TestError>>> NowOrNever for F {
 	fn now_or_never_ready(self) -> Option<Bytes> {
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		match std::pin::pin!(self).poll(&mut cx) {

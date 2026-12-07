@@ -34,7 +34,7 @@ use super::{
 };
 
 /// One session, or one mount a session answers through.
-pub(crate) type Key = u64;
+pub type Key = u64;
 
 /// The keys the origin's own claims are filed under, one per [`Filing`]; sessions are
 /// numbered past them.
@@ -42,7 +42,7 @@ const OWN: std::ops::Range<Key> = 0..4;
 
 /// How the origin files one of its own claims.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Filing {
+pub struct Filing {
 	/// It crossed a marked link before it reached the origin, so a marked neighbour is
 	/// never told it.
 	pub marked: bool,
@@ -60,7 +60,8 @@ impl Filing {
 
 /// What a claim's publisher says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Attr {
+pub struct Attr {
+	/// Publisher run epoch; higher epochs supersede lower ones.
 	pub epoch: u64,
 	/// How many segments the claim's own prefix lacks of the path it is announced at: 0
 	/// for a claim exactly there (see [`Item::lowered`]).
@@ -85,20 +86,21 @@ impl Item for Attr {
 }
 
 /// A claim on the route layer.
-pub(crate) type Claim = relay::Claim<Attr>;
+pub type Claim = relay::Claim<Attr>;
 
 /// A change to a claim on the route layer.
-pub(crate) type Change = relay::Change<Attr>;
+pub type Change = relay::Change<Attr>;
 
 /// A message on a session's announce stream.
-pub(crate) type Msg = relay::Msg<Identity, Attr>;
+pub type Msg = relay::Msg<Identity, Attr>;
 
 /// A broadcast on the route layer.
-pub(crate) type Broadcast = relay::Broadcast<Identity>;
+pub type Broadcast = relay::Broadcast<Identity>;
 
 /// A claim as the origin serves it through one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Served {
+pub struct Served {
+	/// Claim attributes reported by the publisher.
 	pub attr: Attr,
 	/// From this node to the publisher.
 	pub cost: Metric,
@@ -125,27 +127,35 @@ pub(crate) struct Served {
 
 /// A change to what a session serves into the origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Output {
+pub enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
 	Serve {
+		/// Claimant node announcing this path.
 		origin: NodeName,
+		/// Broadcast path being served.
 		path: Path,
+		/// Stream identity for this claim.
 		identity: Identity,
+		/// Route metadata for serving this claim.
 		served: Served,
 	},
 	/// Stop serving it, for the reason `gone` gives.
 	Unserve {
+		/// Claimant node whose claim stopped.
 		origin: NodeName,
+		/// Broadcast path being unserved.
 		path: Path,
+		/// Stream identity for this claim.
 		identity: Identity,
+		/// Reason the claim stopped being served.
 		gone: Gone,
 	},
 }
 
 /// Why a session stops serving a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gone {
+pub enum Gone {
 	/// Another session serves it now.
 	Moved,
 	/// The node let go of it here: every copy the origin holds goes, offline.
@@ -160,18 +170,21 @@ pub(crate) enum Gone {
 
 /// A served claim's place in the origin, which outlives the session that served it until
 /// another session serves the claim or the reader lets it go.
-pub(crate) trait Orphan: Send {
+pub trait Orphan: Send {
 	/// Let go of it, for the reason `gone` gives.
 	fn release(self: Box<Self>, gone: Gone);
 }
 
 /// Where a request a peer sent goes; see [`Node::poll_forward`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Via {
+pub enum Via {
 	/// The origin serves it itself.
 	Here,
 	/// Along the claim the origin serves for `node`.
-	Route { node: NodeName },
+	Route {
+		/// Forwarding node to route toward.
+		node: NodeName,
+	},
 }
 
 /// How many messages a session may leave unread beyond twice what it holds.
@@ -240,7 +253,7 @@ struct State {
 	/// How each of the origin's own claims is filed.
 	own: BTreeMap<Broadcast, Filing>,
 	/// Where each session counts what its peer causes.
-	stats: HashMap<Key, crate::stats::Session>,
+	stats: HashMap<Key, Arc<dyn super::Stats>>,
 	/// What the router changed since the last flush, each changed route with the session
 	/// whose input first changed it.
 	rerouted: BTreeMap<NodeName, Option<Key>>,
@@ -249,7 +262,7 @@ struct State {
 
 /// The node every lite-07 session of one origin shares.
 #[derive(Clone)]
-pub(crate) struct Node {
+pub struct Node {
 	state: Arc<Mutex<State>>,
 	/// When the router's next timer fires, for the task that fires it.
 	timer: kio::Shared<Option<Instant>>,
@@ -305,11 +318,12 @@ impl Drop for Locked<'_> {
 }
 
 /// Whether a node still exists, without keeping it alive.
-#[cfg(test)]
-pub(crate) struct WeakNode(std::sync::Weak<Mutex<State>>);
+#[cfg(any(test, feature = "test-support"))]
+pub struct WeakNode(std::sync::Weak<Mutex<State>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl WeakNode {
+	/// Whether the referenced node still has strong handles.
 	pub fn alive(&self) -> bool {
 		self.0.strong_count() > 0
 	}
@@ -317,7 +331,7 @@ impl WeakNode {
 
 impl Node {
 	/// A handle that does not keep this node alive.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	pub fn downgrade(&self) -> WeakNode {
 		WeakNode(Arc::downgrade(&self.state))
 	}
@@ -502,7 +516,7 @@ impl Node {
 /// One session's key on the node, or a mount's ([`Self::mount`]). Dropping a session's
 /// closes it and every mount of it still held. Dropping a mount's while its session stays
 /// up retires it quietly.
-pub(crate) struct Stream {
+pub struct Stream {
 	node: Node,
 	key: Key,
 	/// The session's own key, for a mount.
@@ -533,7 +547,7 @@ impl Stream {
 	}
 
 	/// Count the route changes the session's peer causes on `stats`.
-	pub fn with_stats(self, stats: crate::stats::Session) -> Self {
+	pub fn with_stats(self, stats: Arc<dyn super::Stats>) -> Self {
 		self.node.lock().stats.insert(self.key, stats);
 		self
 	}
@@ -549,7 +563,7 @@ impl Stream {
 	}
 
 	/// The next message to send the peer already queued, without waiting.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "fuzz", feature = "test-support"))]
 	pub fn try_wire(&self) -> Option<Msg> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().wire.is_empty();
@@ -570,7 +584,7 @@ impl Stream {
 	}
 
 	/// The next change to what the session serves already queued, without waiting.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "fuzz", feature = "test-support"))]
 	pub fn try_serve(&self) -> Option<Output> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().serve.is_empty();
@@ -804,7 +818,7 @@ impl State {
 	fn note(&mut self, cause: Option<Key>) {
 		let changes = self.router.changes();
 		if let Some(stats) = cause.and_then(|cause| self.stats.get(&cause)) {
-			stats.refuse_routes(crate::stats::RouteRefusal::Looped, changes.looped);
+			stats.refuse_looped(changes.looped);
 		}
 		for origin in changes.routes {
 			self.rerouted.entry(origin).or_insert(cause);
@@ -1093,12 +1107,6 @@ impl Slot {
 			served: self.served.clone(),
 		}
 	}
-}
-
-/// The lite-06 hop a relay travels as, so a relay translating a claim for a lite-06
-/// peer recognizes it coming back.
-pub(crate) fn hop(relay: Id) -> Option<crate::Hop> {
-	std::num::NonZeroU64::new(relay).map(crate::Hop::from)
 }
 
 #[cfg(test)]

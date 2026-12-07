@@ -1,3 +1,5 @@
+//! Stream identities that remain stable across routes.
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ pub struct InvalidIdentity(&'static str);
 
 /// The most UTF-8 bytes an identity holds: room for a public key in any common text encoding
 /// (hex, base64url, `did:key`, or a JWK) while bounding what a claim makes a relay hold.
-pub(crate) const MAX_LEN: usize = 256;
+pub const MAX_LEN: usize = 256;
 
 impl Identity {
 	/// A fresh random identity, for a new stream.
@@ -37,16 +39,15 @@ impl Identity {
 	}
 
 	/// A fresh identity a session mints for a route its wire delivered without one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn minted() -> Self {
+	pub fn minted() -> Self {
 		Self {
 			text: random().into(),
 			minted: true,
 		}
 	}
 
-	/// An identity a lite-07 peer carried, keeping whether a session minted it.
-	pub(crate) fn decoded(text: &str, minted: bool) -> Result<Self, InvalidIdentity> {
+	/// An identity decoded off a wire, keeping whether a session minted it.
+	pub fn decoded(text: &str, minted: bool) -> Result<Self, InvalidIdentity> {
 		Ok(Self {
 			minted,
 			..text.parse()?

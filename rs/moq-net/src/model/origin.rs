@@ -474,7 +474,7 @@ impl<'a, V: Copy> Decode<'a, V> for Hops {
 }
 
 /// The highest route cost, shared by every wire version.
-const MAX_COST: u64 = (1 << 62) - 1;
+const MAX_COST: u64 = kixel_net::route::MAX_COST;
 
 /// The static cost of pulling content through a route; lower wins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

@@ -347,11 +347,11 @@ impl Routed {
 			// Said here, since the peer is told only that it broke the protocol.
 			.inspect_err(|err| tracing::warn!(%err, peer = ?routing, "the route layer refused the session"))
 			.map_err(|err| {
-				subscriber.origin.stats().route_closed(err.close());
+				subscriber.origin.stats().route_closed(route::close(err));
 				Error::ProtocolViolation
 			})?
 			.with_clock(subscriber.runtime.clone())
-			.with_stats(subscriber.origin.stats().clone());
+			.with_stats(Arc::new(subscriber.origin.stats().clone()));
 		Ok(Self {
 			me: node.me(),
 			stream: Arc::new(stream),
@@ -983,7 +983,7 @@ impl Routed {
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();
 		for relay in relays {
-			let pushed = route::node::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
+			let pushed = route::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
 			if !pushed {
 				return Err(Some(RouteRefusal::Looped));
 			}
@@ -1058,7 +1058,7 @@ impl Drop for Routed {
 /// The node refuses what no node following the rule sends, closing the session for the
 /// `cause` it notes.
 fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
-	*cause = Some(err.close());
+	*cause = Some(route::close(err));
 	Error::ProtocolViolation
 }
 

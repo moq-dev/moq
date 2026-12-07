@@ -3694,6 +3694,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kixel-net"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bytes",
+ "kio",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "workspace-hack",
+]
+
+[[package]]
 name = "kla"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4699,6 +4713,7 @@ dependencies = [
  "futures",
  "hashbrown 0.17.2",
  "kio",
+ "kixel-net",
  "kla",
  "libc",
  "moq-net",

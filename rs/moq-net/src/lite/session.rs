@@ -280,11 +280,9 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// What the peer's connection credential earns by default: publishing what our
 	// subscribe half accepts, and subscribing to what our publish half serves. A
 	// missing half grants nothing.
-	let peer_grant = crate::auth::Grant {
-		publish: subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		subscribe: publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		expires: None,
-	};
+	let mut peer_grant = crate::auth::Grant::default();
+	peer_grant.publish = subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
+	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
 	// and GROUP streams are accepted regardless of which halves the caller wired.
@@ -751,14 +749,11 @@ impl PresentToken {
 								expires => expires.flatten(),
 							};
 							*answered = true;
-							self.handle.granted(
-								self.id,
-								crate::auth::Grant {
-									publish: ok.publish,
-									subscribe: ok.subscribe,
-									expires,
-								},
-							);
+							let mut grant = crate::auth::Grant::default();
+							grant.publish = ok.publish;
+							grant.subscribe = ok.subscribe;
+							grant.expires = expires;
+							self.handle.granted(self.id, grant);
 							// Each grant recomputes the session's permits, so a peer streaming
 							// them must not hold the session's other tasks.
 							ready!(budget.poll_yield(waiter));
@@ -919,7 +914,7 @@ impl SendGoaway {
 		};
 		stream = stream.with_stats(&self.stats);
 		let msg = super::Goaway {
-			uri: std::borrow::Cow::Borrowed(payload.uri.as_str()),
+			uri: std::borrow::Cow::Borrowed(payload.uri()),
 		};
 		if let Err(err) = stream
 			.writer

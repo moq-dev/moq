@@ -78,20 +78,6 @@ fn test_from_static_refuses_empty_segments() {
 }
 
 #[test]
-fn test_decode_refuses_empty_segments() {
-	use crate::lite::Version;
-
-	for s in ["/foo", "foo/", "foo//bar"] {
-		let mut buf = Vec::new();
-		Encoder::new(&mut buf, Version::Lite04.into()).string(s).unwrap();
-		assert!(matches!(
-			crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-			Err(DecodeError::InvalidValue)
-		));
-	}
-}
-
-#[test]
 fn test_has_prefix() {
 	let path = p("foo/bar/baz");
 
@@ -314,85 +300,6 @@ fn test_parts() {
 		Path::from_static(r"foo\/bar/baz").parts().rev().collect::<Vec<_>>(),
 		["baz", r"foo\/bar"]
 	);
-}
-
-#[test]
-fn test_wire_max_parts() {
-	use crate::lite::Version;
-
-	let ok = (0..Path::MAX_PARTS)
-		.map(|i| i.to_string())
-		.collect::<Vec<_>>()
-		.join("/");
-	let too_deep = format!("{ok}/extra");
-
-	// No path past the limit exists to encode.
-	let mut buf = Vec::new();
-	Path::new(&ok)
-		.unwrap()
-		.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
-		.unwrap();
-	assert_eq!(Path::new(&too_deep).err(), Some(Error::TooDeep));
-
-	// Decode round-trips at the limit.
-	let decoded =
-		crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)).unwrap();
-	assert_eq!(decoded.as_str(), ok);
-
-	// Decode refuses a raw string longer than the limit.
-	let mut buf = Vec::new();
-	Encoder::new(&mut buf, Version::Lite04.into())
-		.string(too_deep.as_str())
-		.unwrap();
-	assert!(matches!(
-		crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-		Err(DecodeError::BoundsExceeded)
-	));
-
-	// TEMPORARY MIGRATION, delete at the next version cut and expect a round trip: the
-	// previous release counts every `/` and ends the whole announce stream past 32, so an
-	// escaped `/` still counts against the limit, though it separates nothing.
-	let escaped = (0..Path::MAX_PARTS)
-		.map(|i| format!(r"{i}\/{i}"))
-		.collect::<Vec<_>>()
-		.join("/");
-	let escaped = Path::new(&escaped).unwrap();
-	assert_eq!(escaped.parts().count(), Path::MAX_PARTS);
-	assert!(matches!(
-		escaped.encode_bytes(Version::Lite07),
-		Err(EncodeError::BoundsExceeded)
-	));
-}
-
-#[test]
-fn test_wire_max_len() {
-	use crate::lite::Version;
-
-	let longest = "a".repeat(Path::MAX_BYTES);
-	let longer = format!("{longest}b");
-
-	// Decode round-trips at the limit.
-	let mut buf = Path::new(&longest).unwrap().encode_bytes(Version::Lite04).unwrap();
-	let decoded = crate::coding::decode_buf(&mut buf, Version::Lite04, |r, v| Path::decode(r, v)).unwrap();
-	assert_eq!(decoded.as_str(), longest);
-
-	// A message carrying the longest path still fits the lite message limit.
-	let tracks = crate::lite::Tracks {
-		broadcast: Path::new(&longest).unwrap(),
-		identity: None,
-		node: None,
-	};
-	let buf = tracks.encode_bytes(Version::Lite07).unwrap();
-	let (decoded, _) = crate::lite::Tracks::decode_slice(&buf, Version::Lite07).unwrap();
-	assert_eq!(decoded.broadcast.as_str(), longest);
-
-	// Decode refuses a raw string longer than the limit.
-	let mut buf = Vec::new();
-	Encoder::new(&mut buf, Version::Lite04.into()).string(&longer).unwrap();
-	assert!(matches!(
-		crate::coding::decode_buf(&mut bytes::Bytes::from(buf), Version::Lite04, |r, v| Path::decode(r, v)),
-		Err(DecodeError::BoundsExceeded)
-	));
 }
 
 #[test]

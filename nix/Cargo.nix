@@ -80,6 +80,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "kixel-net" = rec {
+      packageId = "kixel-net";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "kixel-net";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "kongest" = rec {
       packageId = "kongest";
       build = internal.buildRustCrateWithFeatures {
@@ -16138,6 +16148,82 @@ rec {
         ];
 
       };
+      "kixel-net" = rec {
+        crateName = "kixel-net";
+        version = "0.1.0";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/kixel-net;
+        };
+        libName = "kixel_net";
+        authors = [
+          "Luke Curley"
+        ];
+        dependencies = [
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "macros" ];
+          }
+          {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [
+              "manual"
+              "runtime"
+              "sim"
+            ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+        features = {
+          "async" = [
+            "kio/async"
+            "kio/runtime"
+          ];
+          "fuzz" = [
+            "async"
+            "kio/sim"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "async"
+          "default"
+          "fuzz"
+          "test-support"
+        ];
+      };
       "kla" = rec {
         crateName = "kla";
         version = "0.3.0";
@@ -20604,6 +20690,11 @@ rec {
             features = [ "macros" ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "num_enum";
             packageId = "num_enum";
           }
@@ -20661,6 +20752,12 @@ rec {
             ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "kla";
             packageId = "kla";
           }
@@ -20708,11 +20805,14 @@ rec {
             "dep:futures"
             "kio/async"
             "kio/runtime"
+            "kixel-net/async"
           ];
           "fuzz" = [
             "async"
             "kio/sim"
+            "kixel-net/fuzz"
           ];
+          "test-support" = [ "kixel-net/test-support" ];
         };
         resolvedDefaultFeatures = [
           "_relay"

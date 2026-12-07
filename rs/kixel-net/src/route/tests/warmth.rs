@@ -1666,7 +1666,7 @@ const EXAMPLE: &str = include_str!("warmth.mesh");
 /// committed example. A deployment's graph is private, so pass its file by absolute
 /// path and commit none:
 ///
-/// `MOQ_WARMTH_MESH=/path/to/mesh just rs test -p moq-net --release --run-ignored only --no-capture -E 'test(=route::tests::warmth::benchmark_warmth_mesh)'`
+/// `MOQ_WARMTH_MESH=/path/to/mesh just rs test -p kixel-net --release --run-ignored only --no-capture -E 'test(=route::tests::warmth::benchmark_warmth_mesh)'`
 #[test]
 #[ignore = "a benchmark; run nightly by just test route-bench"]
 fn benchmark_warmth_mesh() {

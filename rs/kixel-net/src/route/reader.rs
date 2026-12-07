@@ -11,7 +11,7 @@ use super::{Event, Id, Kind, Shown};
 
 /// How the reader sees each claim, and the events not yet taken.
 #[derive(Clone, Debug)]
-pub(crate) struct Reader<A, K = Id> {
+pub struct Reader<A, K = Id> {
 	shown: BTreeMap<(K, Path), Shown<A>>,
 	events: Vec<Event<A, K>>,
 }
@@ -26,6 +26,7 @@ impl<A, K> Default for Reader<A, K> {
 }
 
 impl<A: Clone + Eq + std::fmt::Debug, K: Clone + Ord + std::fmt::Debug> Reader<A, K> {
+	/// Every claim currently visible to the reader, keyed by `(id, path)`.
 	pub fn shown(&self) -> &BTreeMap<(K, Path), Shown<A>> {
 		&self.shown
 	}

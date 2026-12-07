@@ -347,7 +347,7 @@ impl Answer {
 	fn ask(&mut self, edit: relay::Edit, marker: Marker) -> Result<(), Error> {
 		let (remove, add) = (edit.remove.clone(), edit.add.clone());
 		self.main.recv(Msg::Ask(edit)).map_err(|err| {
-			self.cause = Some(err.close());
+			self.cause = Some(crate::route::close(err));
 			Error::ProtocolViolation
 		})?;
 		for read in &remove {

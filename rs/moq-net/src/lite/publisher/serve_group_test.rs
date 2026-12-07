@@ -6587,9 +6587,10 @@ async fn cold_and_warm_relays_resolve_the_same_start() {
 		subscriber: &origin::Producer,
 	) -> (crate::Session, crate::Session) {
 		let version = crate::Version::lite(version);
-		let config = crate::transport::memory::Config {
-			protocol: Some(version.alpn().into()),
-			..Default::default()
+		let config = {
+			let mut config = crate::transport::memory::Config::default();
+			config.protocol = Some(version.alpn().into());
+			config
 		};
 		let (client_transport, server_transport) = crate::transport::memory::pair(config);
 		let client = crate::Client::new()
