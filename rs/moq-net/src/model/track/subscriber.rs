@@ -648,7 +648,7 @@ impl Subscriber {
 		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
-		if let Some(folds) = state.arrivals.folds_at(owed, state.arrival_grace()) {
+		if let Some(folds) = state.production.arrivals.folds_at(owed, state.arrival_grace()) {
 			state.cache.watch_wall(folds, waiter);
 		}
 		true
@@ -967,7 +967,10 @@ impl Subscriber {
 		let state = cursor.state.read();
 		// A finite budget skips the cache below its floor at once, so it is not unread.
 		let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-		let floor = cursor.floor().max(budget.floor(state.live_floor)).max(unread.start);
+		let floor = cursor
+			.floor()
+			.max(budget.floor(state.upstream.live_floor))
+			.max(unread.start);
 		let eligible = |key: u64| {
 			key >= floor
 				&& super::super::subscription::before_end(key, unread.end)
@@ -1305,7 +1308,7 @@ impl Subscriber {
 			Inner::Plain(cursor) => {
 				let known = |state: &TrackState| {
 					let ended = state.outcome.is_final() || state.declared().is_some();
-					match state.edge {
+					match state.upstream.edge {
 						EdgeSource::Cache => true,
 						EdgeSource::Answer { answered } => answered || ended,
 						EdgeSource::FirstGroup { .. } => state.largest().is_some() || ended,
@@ -1378,7 +1381,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn places_as_upstream(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.state.read().anchors == Anchors::Wire,
+			Inner::Plain(cursor) => cursor.state.read().upstream.anchors == Anchors::Wire,
 			Inner::Resume(resume, _) => resume.places_as_upstream(waiter),
 		}
 	}
@@ -2123,6 +2126,7 @@ impl Subscriber {
 				.state
 				.read()
 				.drops
+				.map
 				.overlapping(&run)
 				.filter(|(_, hole)| hole.stale_budget().is_some())
 				.map(|(held, _)| held.start.max(run.start)..held.end.min(run.end))
@@ -2147,7 +2151,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn stale_revision(&self) -> u64 {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().stale_revision,
+			Inner::Plain(cursor) => cursor.state.read().drops.stale_revision,
 			Inner::Resume(..) => 0,
 		}
 	}

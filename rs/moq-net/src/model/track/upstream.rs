@@ -1,0 +1,63 @@
+use super::*;
+
+/// Upstream feed state, protocol capabilities, and range-start/join resolution tables for a
+/// copy populated from a remote or session source.
+#[derive(Default)]
+pub(super) struct Upstream {
+	/// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
+	/// track's largest position once it was reported: anything received past that outdates it.
+	pub(super) object_edge: Option<((u64, u64), Position)>,
+	/// The immediate upstream speaks moq-transport, even if it sent no Track Properties.
+	pub(super) moq_transport: bool,
+	/// The narrowest budget any upstream subscription feeding this copy asked, `None` while
+	/// none asked a live join: a group whose stream that upstream reset as too old may have
+	/// been judged under it, so the verdict stands only for a reader no wider.
+	pub(super) judging: Option<Duration>,
+	/// The first key the live feed serves, as the publisher declared it (the wire's
+	/// SUBSCRIBE_START). Lower groups are not waited for, though one may still arrive late
+	/// or be fetched.
+	pub(super) start: FeedStart,
+	/// Whether this is a copy received from a remote publisher, and what its readers' range
+	/// starts resolve against there.
+	pub(super) anchors: Anchors,
+	/// Whether readers ask no fills below `start`: its publisher resolved it from the
+	/// budget, but neither this copy's timestamps nor a fill can judge an older group against
+	/// a reader's budget. A widened budget reaches lower groups through the feed's re-offer.
+	pub(super) fills_from_start: bool,
+	/// Whether readers start a time at the group starting there, held or not: the wire's
+	/// publisher starts one at the first group at or after it, and a copy holding part of the
+	/// track cannot tell which earlier group contains the time.
+	pub(super) starts_at_keys: bool,
+	/// Whether readers place a live join only where the upstream answered a range asking it:
+	/// a lite-07 copy, whose ranges carry each join and whose publisher reports where each
+	/// starts. Another copy measures the live edge from what it holds and its upstream's
+	/// Largest.
+	pub(super) answers_joins: bool,
+	/// Whether the copy's wire names every start: a lite-07 publisher tells each with a group,
+	/// its GROUP_END, a skip, a drop, or the track's end, so no gap is given up for its age.
+	/// Another copy gives up a gap once its grace passes, as nothing else may ever name it.
+	pub(super) proven: bool,
+	/// How readers learn where the live feed is; see [`Subscriber::knows_edge`].
+	pub(super) edge: EdgeSource,
+	/// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the
+	/// time it asked from (0 for the oldest group).
+	pub(super) time_starts: BTreeMap<u64, TimeStart>,
+	/// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges
+	/// asking each live join, by its lag and end.
+	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), JoinAnswer>,
+	/// Counts changes to how a time start is placed other than by groups arriving or drops:
+	/// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
+	pub(super) placing: u64,
+	/// Whether the cache reflects the live feed: readers get nothing from it while it does
+	/// not, since how stale it is cannot be told; fetches still do.
+	pub(super) feed: Feed,
+	/// The groups a subscription upstream feeds this copy. Set only by the session, from its
+	/// own state, never judged from the cache.
+	pub(super) fed: Fed,
+	/// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
+	/// judges it again.
+	pub(super) fed_revision: u64,
+	/// The route's live feed starts past a gap after everything cached, so the cache
+	/// below this group is unjudgeable for readers with a finite delay budget.
+	pub(super) live_floor: Option<u64>,
+}
