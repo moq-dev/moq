@@ -4022,7 +4022,7 @@ where
 		let mut out = Vec::with_capacity(TsPacket::SIZE);
 
 		if cadence {
-			self.program.last_psi = Some(frame.timestamp);
+			served(&mut self.program.last_psi, frame.timestamp);
 		}
 
 		// Clock revisions wait for their stamped position on the revision grid, independent
@@ -4962,6 +4962,16 @@ fn due(timestamp: Timestamp, last: Option<Timestamp>, interval: Duration) -> boo
 	slot(timestamp, interval) > slot(last, interval)
 }
 
+/// Record tables muxed at `timestamp` in `last`, the latest [`due`] slot served. It only moves
+/// forward: a keyframe presented before a frame muxed ahead of it (another track's, or an
+/// earlier picture's) would otherwise hand the slot back, and the next frame crossing into it
+/// again would repeat the tables for nothing.
+fn served(last: &mut Option<Timestamp>, timestamp: Timestamp) {
+	if last.is_none_or(|last| last < timestamp) {
+		*last = Some(timestamp);
+	}
+}
+
 /// Whether a changed SI snapshot may go out: `interval` has elapsed on the media
 /// timeline since the entry last hit the wire.
 ///
@@ -5676,7 +5686,7 @@ mod tests {
 
 	use super::{
 		Buffer, DecodeClock, Dolby, Kind, Laid, PES_OPTIONAL_LEN, PSI_INTERVAL, PesPacket, PesUnit, Psi, Settle,
-		dolby_removals, due, is_complete_section, pes_packets, si_due, slot, unwrap_pts, verbatim_buffer,
+		dolby_removals, due, is_complete_section, pes_packets, served, si_due, slot, unwrap_pts, verbatim_buffer,
 	};
 
 	/// The tables as they stand take the version after the last laid, whatever was set on the
@@ -6306,6 +6316,19 @@ mod tests {
 			}
 			assert!(peaks > 10, "b={b}: fixture must have peaks to join at, got {peaks}");
 		}
+	}
+
+	/// A keyframe presented before the tables last muxed keeps their slot: the frame after it,
+	/// back in that slot, repeats no tables.
+	#[test]
+	fn an_earlier_keyframe_keeps_the_psi_slot_served() {
+		let mut last = None;
+		for at in [0, 520, 480] {
+			served(&mut last, ms(at));
+		}
+		assert_eq!(last.map(|last| last.as_millis().unwrap()), Some(520));
+		assert!(!due(ms(500), last, PSI_INTERVAL));
+		assert!(due(ms(1_000), last, PSI_INTERVAL));
 	}
 
 	#[test]
