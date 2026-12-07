@@ -495,8 +495,13 @@ pub unsafe extern "C" fn moq_track_request_encode_audio(
 		let (input, mut encode) = unsafe { encode_options(input, output)? };
 
 		let bandwidth = unsafe { encode_bandwidth(options)? };
-		if let Some(id) = bandwidth {
-			encode.bandwidth = State::lock().bandwidth.allocator(id)?;
+		{
+			let mut state = State::lock();
+			// A request that can't be served is refused first, so it opens nothing.
+			state.publish.track_request_check(request)?;
+			if let Some(id) = bandwidth {
+				encode.bandwidth = state.bandwidth.allocator(id)?;
+			}
 		}
 		// Opened with the global lock released, as moq_encode_audio does, and before the request
 		// is taken, so a racing close finds it still pending.

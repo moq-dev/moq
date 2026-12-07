@@ -751,8 +751,9 @@ pub unsafe extern "C" fn moq_encode_video(
 		let opened = block_on(moq_video::encode::Opened::new(options))?;
 
 		// Published and registered under one lock, so a racing close either finds the track among
-		// the broadcast's children or comes first and leaves no track to publish on. Declared after
-		// `opened`, so the guard drops first and a failure closes the encoder unlocked.
+		// the broadcast's children or comes first and leaves no track to publish on. A broadcast
+		// gone by now drops the encoder after the guard, unlocked; a publish that fails closes it
+		// under the lock.
 		let mut state = State::lock();
 		let State { publish, video, .. } = &mut *state;
 		let target = publish.target(broadcast)?;
@@ -786,8 +787,13 @@ pub unsafe extern "C" fn moq_track_request_encode_video(
 		let encode = unsafe { Encode::parse(input, output, options)? };
 
 		// Opened with the global lock released, as moq_encode_video does, and before the request is
-		// taken, so a racing close finds it still pending.
-		let encode = encode.resolve(&mut State::lock())?;
+		// taken, so a racing close finds it still pending. A request that can't be served is
+		// refused first, so it opens nothing.
+		let encode = {
+			let mut state = State::lock();
+			state.publish.track_request_check(request)?;
+			encode.resolve(&mut state)?
+		};
 		let Encode {
 			format,
 			size,

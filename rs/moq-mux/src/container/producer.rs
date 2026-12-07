@@ -593,6 +593,7 @@ where
 		Ok(Guard {
 			rendition: rendition.as_mut(),
 			config: Some(config),
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -641,6 +642,8 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 pub struct Guard<'a, R> {
 	rendition: &'a mut dyn Rendition<R>,
 	config: Option<R>,
+	/// Whether the guard opened during an unwind, whose edit is whole and publishes as usual.
+	unwinding: bool,
 }
 
 impl<R> Guard<'_, R> {
@@ -684,8 +687,9 @@ impl<R> Drop for Guard<'_, R> {
 		let Some(config) = self.config.take() else {
 			return;
 		};
-		// The edit may be half done: discard it, as the catalog's own guard does.
-		if std::thread::panicking() {
+		// A panic that began while the guard was held may have torn the edit: discard it, as the
+		// catalog's own guard does.
+		if std::thread::panicking() && !self.unwinding {
 			return;
 		}
 		if let Err(err) = self.rendition.replace_on_drop(config) {

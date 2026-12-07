@@ -2246,7 +2246,11 @@ mod tests {
 	/// The latest buffered frame on bucket `bucket`'s track.
 	async fn read_bucket(broadcast: &moq_net::broadcast::Consumer, bucket: &str) -> crate::BucketFrame {
 		let track = broadcast
-			.track(&crate::listed_bucket_track(broadcast, &moq_net::Path::new(bucket).unwrap()).await)
+			.track(
+				&crate::listed_bucket_track(broadcast, &moq_net::Path::new(bucket).unwrap())
+					.await
+					.expect("listed"),
+			)
 			.expect("track");
 		let mut reader = moq_json::snapshot::Consumer::<crate::BucketFrame>::new(track, Default::default());
 		reader.latest().await.expect("read").expect("frame").value
@@ -2474,7 +2478,9 @@ mod tests {
 		let stats = origin.consume().request(path.as_str(), None).await.expect("resolve");
 		let mut old = subscribe(
 			&stats,
-			&crate::listed_bucket_track(&stats, &moq_net::Path::from_static("")).await,
+			&crate::listed_bucket_track(&stats, &moq_net::Path::from_static(""))
+				.await
+				.expect("listed"),
 		)
 		.await;
 		while try_next_frame(&mut old).is_some() {}
@@ -2916,7 +2922,11 @@ mod tests {
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;
 		let handle = broadcast
-			.track(&crate::listed_bucket_track(&broadcast, &moq_net::Path::from_static("")).await)
+			.track(
+				&crate::listed_bucket_track(&broadcast, &moq_net::Path::from_static(""))
+					.await
+					.expect("listed"),
+			)
 			.expect("track");
 		let mut track = moq_json::snapshot::Consumer::<crate::BucketFrame>::new(handle.clone(), Default::default());
 		handle.info().await.expect("subscribe");
@@ -3805,7 +3815,9 @@ mod tests {
 		let stats = crate::Consumer::new(broadcast.clone());
 		// The listed run's name, and the start of its first group, which nothing comes before.
 		let run = async |broadcast: &moq_net::broadcast::Consumer| {
-			let name = crate::listed_bucket_track(broadcast, &moq_net::Path::from_static("acme")).await;
+			let name = crate::listed_bucket_track(broadcast, &moq_net::Path::from_static("acme"))
+				.await
+				.expect("listed");
 			let mut track = subscribe(broadcast, &name).await;
 			let mut first = None;
 			while let Some(group) = futures::FutureExt::now_or_never(track.next_group()) {

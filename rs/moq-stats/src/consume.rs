@@ -48,12 +48,13 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s current run, found through the broadcast's track
-	/// listing; see [`Self::totals`]. The first read fails with
-	/// [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is listed.
+	/// listing; see [`Self::totals`]. Fails with the listing's error, or with
+	/// [`NotFound`](moq_net::StreamError::NotFound) when the listing has no such bucket.
 	#[cfg(feature = "async")]
 	pub async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
+		let name = crate::listed_bucket_track(&self.broadcast, &bucket.into()).await?;
 		Ok(BucketConsumer {
-			inner: self.subscribe(&crate::listed_bucket_track(&self.broadcast, &bucket.into()).await)?,
+			inner: self.subscribe(&name)?,
 		})
 	}
 
@@ -296,6 +297,10 @@ mod tests {
 			.await
 			.expect("subscribe bucket");
 		let frame = bucket.next().await.expect("read").expect("frame");
+		assert!(
+			consumer.bucket(moq_net::Path::from_static("missing")).await.is_err(),
+			"an unlisted bucket fails at once"
+		);
 		let tier = &frame.tiers[""];
 		assert_eq!(tier.publisher.bytes, 50);
 		assert_eq!(tier.paths["foo/bar"].publisher.bytes, 50);

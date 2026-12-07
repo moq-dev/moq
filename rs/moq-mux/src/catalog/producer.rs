@@ -822,8 +822,9 @@ impl<E: CatalogExt> Producer<E> {
 	/// stale catalog, and the next `modify` returns the error here.
 	/// Call [`Guard::commit`] to get the error back immediately instead.
 	///
-	/// The in-memory catalog is already mutated, so a panic while the guard is held still
-	/// publishes: skipping would leave `snapshot` ahead of the wire with no dirty flag to catch up.
+	/// A panic while the guard is held publishes nothing and puts the catalog back as the guard
+	/// found it, so a torn edit never reaches the wire. A guard opened while already unwinding,
+	/// such as in a cleanup `Drop`, publishes as usual.
 	///
 	/// The `sync.clock` is the producer's [`clock`](Self::clock). Writing a different one re-bases
 	/// the clock on it until something fixes the clock ([`Config::with_clock`], taking
@@ -871,6 +872,7 @@ impl<E: CatalogExt> Producer<E> {
 			updated: false,
 			stamp: Stamp::Unstamped,
 			undo: Undo::Internal,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -1399,7 +1401,8 @@ impl<E: CatalogExt> Producer<E> {
 /// the exception: the edit is undone, so it is logged and the tracks stay open. Call
 /// [`commit`](Self::commit) when the caller can act on the failure itself. A panic while the guard
 /// is held publishes nothing and puts the catalog back as the guard found it, so a torn edit never
-/// reaches the wire. That costs one copy of the catalog on the guard's first edit.
+/// reaches the wire. That costs one copy of the catalog on the guard's first edit. A guard opened
+/// while the thread is already unwinding publishes as usual.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
 	/// Holds back the wakes a publish or a failure (dropping the tracks) causes until `state`
@@ -1411,6 +1414,9 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	stamp: Stamp<E>,
 	/// What an unwinding panic restores.
 	undo: Undo<E>,
+	/// Whether the guard opened during an unwind, as a cleanup `Drop` does: that edit is whole and
+	/// publishes as usual. Only a panic that began while the guard was held tears an edit.
+	unwinding: bool,
 }
 
 /// What a guard puts back if a panic unwinds it mid-edit.
@@ -1733,7 +1739,7 @@ impl Guard<'_, Extra> {
 impl<E: CatalogExt> Drop for Guard<'_, E> {
 	fn drop(&mut self) {
 		self.hold.get_or_insert_with(kio::hold);
-		if std::thread::panicking() {
+		if std::thread::panicking() && !self.unwinding {
 			// The edit may be half done: publish nothing, and put back a caller's edit so the next
 			// publish doesn't carry it either.
 			if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
@@ -2351,6 +2357,38 @@ mod test {
 
 		catalog.mutate(|_| {}, catalog.next_timestamp()).unwrap();
 		assert_eq!(sent(&catalog), Some(0), "nothing left over to publish");
+	}
+
+	/// A guard a cleanup `Drop` opens while a panic unwinds holds a whole edit, so it publishes.
+	#[test]
+	fn an_edit_opened_while_unwinding_publishes() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+
+		struct Cleanup(Producer);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let at = self.0.next_timestamp();
+				self.0.mutate(|c| c.video.renditions.clear(), at).unwrap();
+			}
+		}
+		let cleanup = Cleanup(catalog.clone());
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _cleanup = cleanup;
+			panic!("the task failed");
+		}));
+		assert!(panicked.is_err());
+		assert_eq!(sent(&catalog), Some(1), "the cleanup published");
+		assert!(catalog.snapshot().video.renditions.is_empty());
 	}
 
 	#[test]

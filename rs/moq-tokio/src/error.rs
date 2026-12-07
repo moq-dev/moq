@@ -316,16 +316,18 @@ impl Error {
 	/// A dial that never got an answer, timed out, or ran out of retries asks again
 	/// ([`moq_net::Retry::Same`]), as does a local stop. A configuration this client can't use,
 	/// a URL none of its transports dials, a refused GOAWAY redirect, an HTTP status the server
-	/// settled on (see [`Self::status`]), and an auth rejection never work. A MoQ session error
+	/// settled on (see [`Self::status`]), and an HTTP auth rejection never work. A MoQ session error
 	/// keeps moq-net's own verdict, which answers `Same` for any session close whatever its
 	/// code, so check [`Self::is_auth`] first before reconnecting.
 	pub fn retry(&self) -> moq_net::Retry {
 		use moq_net::Retry;
+		if let Self::MoqNet(err) = self {
+			return err.retry();
+		}
 		if self.connect_error().is_some() || self.status().is_some_and(|status| !status_retryable(status)) {
 			return Retry::Never;
 		}
 		match self {
-			Self::MoqNet(err) => err.retry(),
 			// One transport failing says nothing about the other, so the race asks again
 			// unless both halves never work.
 			Self::TransportRace { quic, websocket } => match (quic.retry(), websocket.retry()) {
@@ -458,6 +460,7 @@ mod tests {
 			(Error::ClientCertScheme("ws".into()), Retry::Never),
 			(Error::Panic, Retry::Never),
 			(Error::MoqNet(moq_net::Error::Closed), Retry::Same),
+			(Error::MoqNet(moq_net::SessionError::Unauthorized.into()), Retry::Same),
 			(Error::MoqNet(moq_net::Error::ProtocolViolation), Retry::Never),
 			(race(Error::ConnectFailed, Error::NoBackend("none")), Retry::Same),
 			(race(Error::PinnedRedirect, Error::NoBackend("none")), Retry::Never),

@@ -427,7 +427,7 @@ impl Producer {
 
 	/// Return a track bound to this broadcast's clock.
 	///
-	/// Every track holds its own place whatever its `kind`, so a second track of one kind
+	/// Every track holds its own place whatever its `kind`, which has no effect, so a second track of one kind
 	/// joins the clock beside the first rather than replacing it.
 	pub fn track(&self, kind: Kind) -> Track {
 		let _ = kind;
