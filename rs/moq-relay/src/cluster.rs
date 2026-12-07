@@ -936,8 +936,9 @@ pub struct Config {
 	pub max_hops: Option<usize>,
 
 	/// Connect to one or more other cluster nodes. Each entry is a full URL, e.g.
-	/// `https://host/?jwt=TOKEN`, or an object with `url`, `cost`,
-	/// `token`, and `upstream`. A bare host or `host:port` is refused; pass the
+	/// `https://host/?jwt=TOKEN`, or an object with `url`, `cost`, `token`,
+	/// `upstream`, `priority`, `root`, `mounts`, `import`, and `export` (see the
+	/// relay cluster docs' Federation section). A bare host or `host:port` is refused; pass the
 	/// full URL instead. Accepts a comma-separated list on the CLI or repeat the
 	/// flag; in config files use a TOML array of URLs and/or objects.
 	///
@@ -2225,14 +2226,17 @@ impl Cluster {
 		grant
 	}
 
-	/// The handles a dial of `target` lands the peer's routes in and offers ours from,
-	/// scoped as a grant would scope the peer dialing in, either `None` when the link
-	/// imports or exports nothing.
+	/// The root a dial of `target` is scoped to, plus the handles it lands the peer's
+	/// routes in and offers ours from, scoped as a grant would scope the peer dialing
+	/// in, either `None` when the link imports or exports nothing.
 	///
 	/// The peer's routes entered the cluster elsewhere, and an upstream peer is never
 	/// offered another upstream's. A peer that predates the hidden opt-in still
 	/// discovers our hidden routes; see [`Self::scope`].
-	fn dialed(&self, target: &DialTarget) -> anyhow::Result<(Option<origin::Producer>, Option<origin::Consumer>)> {
+	fn dialed(
+		&self,
+		target: &DialTarget,
+	) -> anyhow::Result<(Path, Option<origin::Producer>, Option<origin::Consumer>)> {
 		let granted = target.granted()?;
 		let import = match granted.publish.path.is_empty() {
 			true => None,
@@ -2248,7 +2252,7 @@ impl Cluster {
 				Some(origin.consume().with_hidden(true))
 			}
 		};
-		Ok((import, export))
+		Ok((granted.root, import, export))
 	}
 
 	/// Resolve origin handles for an accepted LAN peer, its routes ranked at
@@ -2786,15 +2790,15 @@ impl Cluster {
 			}
 		};
 
-		let (import, export) = self.dialed(target)?;
-		// Cluster dials use their configured stats tier. Cluster peers carry no auth
-		// root, so presence is keyed under the empty root within the cluster tier.
+		let (root, import, export) = self.dialed(target)?;
+		// Cluster dials use their configured stats tier and record under the link's
+		// root, as an accepted peer with the same grant does, with an empty label.
 		// The link is one presence across reconnects: each session it dials records how it
 		// ended, and the last one to end decides whether the link failed.
 		let stats = self
 			.stats
 			.tier(self.cluster_tier())
-			.session(moq_net::stats::SessionInfo::new(Path::empty()));
+			.session(moq_net::stats::SessionInfo::new(Path::empty()).with_root(root));
 		let mut client = client.with_stats(stats).with_limits(self.shared.peer_limits);
 		if let Some(export) = export {
 			client = client.with_publisher(export);

@@ -2899,8 +2899,9 @@ pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 /// each broadcast when it is first announced. A grant that later shrinks withdraws what
 /// it no longer covers without aborting: the union is processed before new
 /// announcements, so a revocation is never mistaken for a new unauthorized
-/// publication. Only the dialing side enforces: a server's publish origin is everything
-/// the peer may read, not what it intends to push.
+/// publication. Only the dialing side enforces, and only from a [`crate::origin::Link::Local`]
+/// handle: a server's publish origin is everything the peer may read, and a cluster
+/// link's is everything its relay holds, not what either intends to push.
 #[derive(Default)]
 pub(crate) struct Enforce {
 	epoch: u64,

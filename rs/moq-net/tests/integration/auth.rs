@@ -625,13 +625,18 @@ async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static st
 			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
 		outside.announce().unwrap();
-		let pair = connect(Options {
+		// The relay accepts anything; only the grant it tells the client is narrow, so
+		// whatever stays out is the client's doing.
+		let mut pair = connect(Options {
 			version: Some(version),
 			client_publish: Some(publisher.clone().with_link(origin::Link::Peer)),
-			server_subscribe: Some(relay.scope("", &prefixes(&["baz"])).unwrap()),
+			server_subscribe: Some(relay.clone()),
+			server_requests: true,
 			..Default::default()
 		})
 		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _issued = requests.next().await.expect("setup token").accept(grant(&["baz"], &[]));
 
 		let inside = publisher
 			.route("baz/ok", moq_net::origin::RouteOptions::hidden())

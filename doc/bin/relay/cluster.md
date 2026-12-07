@@ -201,6 +201,11 @@ content reaches a local relay whose own uplink died through a local peer, and
 its broadcasts leave the same way. The `upstream` mark keeps the CDN's own
 traffic off the local network: nothing learned over one uplink goes out
 another, so two CDN relays never reach each other through the local cluster.
+Only moq-lite-07 carries the `upstream` mark and link [priority](#priority)
+across a relay: a moq-lite-06 or moq-transport link between local relays
+drops both, so CDN traffic may transit the local network and the backup
+uplink's lower priority is lost. Run moq-lite-07 on every link between
+local relays that share uplinks.
 
 ### Peer scope
 
@@ -344,6 +349,7 @@ node = "us-west.local:4443"
 enabled = true
 # secret = "/etc/moq/cluster.key"     # Optional. A file holding 64 hex chars (openssl rand -hex 32).
 # app = "default"                     # DNS-SD subtype; moq-cli shares this name.
+# priority = 0                        # Ranks routes learned from LAN peers; see Priority.
 ```
 
 A LAN peer authenticates with a credential carried in its mDNS record and is

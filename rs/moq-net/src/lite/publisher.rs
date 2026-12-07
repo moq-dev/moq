@@ -57,7 +57,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then does a publication outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
+	/// outside our grant abort.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,

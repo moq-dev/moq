@@ -2559,6 +2559,9 @@ impl Producer {
 	/// relay carrying its traffic to other upstreams, such as an edge's link to a core
 	/// or a drone's link to its CDN: a [`Consumer`] taken from it hides every route an
 	/// upstream handle announced.
+	///
+	/// A client publishing from a non-[`Link::Local`] handle leaves a broadcast outside
+	/// its grant off the session instead of closing it.
 	pub fn with_link(mut self, link: Link) -> Self {
 		self.link = link;
 		self
