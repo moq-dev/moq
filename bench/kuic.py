@@ -225,7 +225,8 @@ def rows(report, touched):
             row.miss = row.moved
         else:
             row.bound = f"≤ {pct(ROW_BOUND)}"
-            row.miss = change(row.base, row.head) > ROW_BOUND
+            # Compared as a difference, so exactly the bound is inside it.
+            row.miss = row.head - row.base > ROW_BOUND * row.base
         result.append(row)
     if not result:
         raise Refused("the count reported no kuic rows")
