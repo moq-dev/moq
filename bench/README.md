@@ -1089,3 +1089,11 @@ OOM kill does too, even inside a Quest scope: each worker watches `local.py`
 through a pidfd and stops once it exits. macOS has no pidfd, so there killing
 `local.py` with SIGKILL frees the lock while its workers keep measuring until
 their own gates exit, an accepted gap. Stop it with Ctrl-C or SIGTERM instead.
+
+## Congestion control
+
+`just bench-cc` compares congestion control across kuic, moq-noq-proto, and
+quinn-proto on a deterministic, zero-random-loss bufferbloat simulator and
+rewrites its committed scorecard. It holds no benchmark lock: it runs on a
+virtual clock, so host load cannot move its numbers. See
+[cc-sim/README.md](cc-sim/README.md).
