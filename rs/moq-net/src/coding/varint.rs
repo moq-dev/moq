@@ -111,7 +111,8 @@ pub(super) fn write(value: u64, form: Form, out: &mut Vec<u8>) -> Result<(), Bou
 // `Encoder::varint`/`Decoder::varint` down: left to LLVM's heuristics it stays a call
 // whose `Result<u64, DecodeError>` goes through memory, which doubles the cost of a varint
 // in a tight loop. The QUIC read is an if-chain rather than a `match` on the tag: the jump
-// table measured ~35% slower on a mixed-length stream.
+// table measured ~35% slower on a mixed-length stream. The reads name every byte rather
+// than bind a `lo @ ..` subslice, which Kani's codegen rejects.
 
 #[inline(always)]
 fn write_quic(value: u64, out: &mut Vec<u8>) -> Result<(), BoundsExceeded> {
@@ -184,8 +185,8 @@ fn read_quic(buf: &[u8]) -> Result<(u64, &[u8]), DecodeError> {
 		let ([a, b, c, d], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
 		Ok((be([a & 0x3f, *b, *c, *d]) as u64, rest))
 	} else {
-		let ([a, b, c, d, lo @ ..], rest) = buf.split_first_chunk::<8>().ok_or(DecodeError::Short)?;
-		Ok((from_halves(be([a & 0x3f, *b, *c, *d]), be(*lo)), rest))
+		let ([a, b, c, d, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+		Ok((from_halves(be([a & 0x3f, *b, *c, *d]), be([*e, *f, *g, *h])), rest))
 	}
 }
 
@@ -212,24 +213,24 @@ fn read_leading_ones(buf: &[u8]) -> Result<(u64, &[u8]), DecodeError> {
 			(be([a & 0x0f, *b, *c, *d]) as u64, rest)
 		}
 		4 => {
-			let ([a, lo @ ..], rest) = buf.split_first_chunk::<5>().ok_or(DecodeError::Short)?;
-			(from_halves((a & 0x07) as u32, be(*lo)), rest)
+			let ([a, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+			(from_halves((a & 0x07) as u32, be([*e, *f, *g, *h])), rest)
 		}
 		5 => {
-			let ([a, b, lo @ ..], rest) = buf.split_first_chunk::<6>().ok_or(DecodeError::Short)?;
-			(from_halves(be([0, 0, a & 0x03, *b]), be(*lo)), rest)
+			let ([a, b, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+			(from_halves(be([0, 0, a & 0x03, *b]), be([*e, *f, *g, *h])), rest)
 		}
 		6 => {
-			let ([a, b, c, lo @ ..], rest) = buf.split_first_chunk::<7>().ok_or(DecodeError::Short)?;
-			(from_halves(be([0, a & 0x01, *b, *c]), be(*lo)), rest)
+			let ([a, b, c, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+			(from_halves(be([0, a & 0x01, *b, *c]), be([*e, *f, *g, *h])), rest)
 		}
 		7 => {
-			let ([_, b, c, d, lo @ ..], rest) = buf.split_first_chunk::<8>().ok_or(DecodeError::Short)?;
-			(from_halves(be([0, *b, *c, *d]), be(*lo)), rest)
+			let ([_, b, c, d, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+			(from_halves(be([0, *b, *c, *d]), be([*e, *f, *g, *h])), rest)
 		}
 		_ => {
-			let ([_, hi @ .., e, f, g, h], rest) = buf.split_first_chunk::<9>().ok_or(DecodeError::Short)?;
-			(from_halves(be(*hi), be([*e, *f, *g, *h])), rest)
+			let ([_, a, b, c, d, e, f, g, h], rest) = buf.split_first_chunk().ok_or(DecodeError::Short)?;
+			(from_halves(be([*a, *b, *c, *d]), be([*e, *f, *g, *h])), rest)
 		}
 	})
 }
@@ -285,6 +286,99 @@ pub(crate) const fn zigzag(signed: i64) -> u64 {
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) const fn unzigzag(value: u64) -> i64 {
 	((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+/// Kani proofs over every input (`just rs kani`): each harness states its unwind bound.
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	fn any_form() -> Form {
+		if kani::any() { Form::Quic } else { Form::LeadingOnes }
+	}
+
+	/// Every value the form carries encodes at [`size`] and decodes back to itself, consuming
+	/// exactly its encoding; every other value fails without writing.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn every_value_round_trips() {
+		let value: u64 = kani::any();
+		let form = any_form();
+		let mut out = Vec::with_capacity(MAX_LEN);
+		match write(value, form, &mut out) {
+			Ok(()) => {
+				assert_eq!(size(value, form), Ok(out.len()));
+				assert!(out.len() <= MAX_LEN);
+				let (decoded, rest) = read(&out, form).unwrap();
+				assert_eq!(decoded, value);
+				assert!(rest.is_empty());
+			}
+			Err(BoundsExceeded) => {
+				assert!(form == Form::Quic && value > MAX_QUIC);
+				assert_eq!(size(value, form), Err(BoundsExceeded));
+				assert!(out.is_empty());
+			}
+		}
+	}
+
+	/// Every byte string up to the longest encoding either needs more input, and says so
+	/// only when the length its first byte names is past the end, or decodes that prefix to a
+	/// value that re-encodes no longer than it was read. Non-minimal encodings are legal, so
+	/// the re-encoding is not always the same bytes.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn every_input_decodes_or_is_short() {
+		let bytes: [u8; MAX_LEN] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= MAX_LEN);
+		let buf = &bytes[..len];
+		let form = any_form();
+
+		let named = match (buf.first(), form) {
+			(None, _) => None,
+			(Some(&first), Form::Quic) => Some(1usize << (first >> 6)),
+			(Some(&first), Form::LeadingOnes) => Some(first.leading_ones() as usize + 1),
+		};
+		match read(buf, form) {
+			Ok((value, rest)) => {
+				let named = named.unwrap();
+				assert_eq!(rest.len(), len - named);
+				// The encoder skips the 7-byte form, so only that one re-encodes longer.
+				let wire = size(value, form).unwrap();
+				assert!(wire <= named || (named, wire) == (7, 8));
+			}
+			Err(DecodeError::Short) => assert!(named.is_none_or(|named| named > len)),
+			Err(_) => panic!("a varint fails only short"),
+		}
+	}
+
+	/// The `Buf` helpers other crates use agree with the codec, and never read past the end.
+	#[kani::proof]
+	#[kani::unwind(10)]
+	fn quic_helpers_match() {
+		let value: u64 = kani::any_where(|&value| value <= MAX_QUIC);
+		let mut out = Vec::with_capacity(8);
+		encode_quic(value, &mut out).unwrap();
+		let mut ours = Vec::with_capacity(8);
+		write(value, Form::Quic, &mut ours).unwrap();
+		assert_eq!(out, ours);
+
+		let bytes: [u8; 8] = kani::any();
+		let len: usize = kani::any_where(|&len| len <= 8);
+		let mut buf = &bytes[..len];
+		match decode_quic(&mut buf) {
+			Ok(value) => assert_eq!(read(&bytes[..len], Form::Quic).unwrap(), (value, buf)),
+			Err(_) => assert_eq!(buf.len(), len),
+		}
+	}
+
+	/// Zigzag is a bijection between `i64` and `u64`.
+	#[kani::proof]
+	fn zigzag_is_a_bijection() {
+		let signed: i64 = kani::any();
+		assert_eq!(unzigzag(zigzag(signed)), signed);
+		let value: u64 = kani::any();
+		assert_eq!(zigzag(unzigzag(value)), value);
+	}
 }
 
 #[cfg(test)]
