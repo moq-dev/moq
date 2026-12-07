@@ -290,19 +290,15 @@ mod guard {
 	///
 	/// A paused clock reads the same until a pause or advance moves it, which cannot happen
 	/// mid-poll on the current-thread runtime pausing needs. A running one, resumed included,
-	/// moves whenever std's does. Without the runtime there is no paused clock.
+	/// moves whenever std's does.
+	#[cfg(feature = "runtime")]
 	fn running() -> bool {
-		#[cfg(feature = "runtime")]
-		{
-			let first = super::host::Instant::now();
-			let std = std::time::Instant::now();
-			while std::time::Instant::now() == std {
-				std::hint::spin_loop();
-			}
-			super::host::Instant::now() > first
+		let first = super::host::Instant::now();
+		let std = std::time::Instant::now();
+		while std::time::Instant::now() == std {
+			std::hint::spin_loop();
 		}
-		#[cfg(not(feature = "runtime"))]
-		true
+		super::host::Instant::now() > first
 	}
 
 	/// Whether a use of the host clock that the environment `denied` fails this process.
@@ -329,6 +325,7 @@ mod guard {
 	}
 
 	/// The ambient wall time was read, which is the host's unless the runtime is paused.
+	#[cfg(feature = "runtime")]
 	pub(super) fn wall_read() {
 		if wall_denied() && running() {
 			wall_exit();
