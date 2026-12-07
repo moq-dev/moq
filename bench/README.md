@@ -441,16 +441,19 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `streams` targets under Callgrind, without `mbx`. A row may cost at most 1%
    more than its base. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
-   touched the source it measures, `Cargo.lock`, the toolchain, or kuic's
-   `Cargo.toml`. Head commits that touch only `rs/*/benches/` are first applied
-   to the base, so rows they add count on both sides; when they do not apply,
-   those rows show as head only and nothing judges them.
+   touched the sources it measures or what builds every bench (`Cargo.lock`,
+   the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
+   `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
+   first applied to the base, so rows they add count on both sides; when they
+   do not apply or do not build there, those rows show as head only and
+   nothing judges them.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each
    binary's `.text`.
 3. **Hardware** (`compare`), when a count or `.text` moved, or with
-   `--hardware`. It holds the benchmark lock. Every run is pinned to one CPU
+   `--hardware`, from a committed head. `compare` holds the benchmark lock from
+   its first build. Every run is pinned to one CPU
    (`--cpu`; by default an isolated CPU if the host sets any aside, else the
    last of the fastest core type, never CPU 0), and its SMT siblings get no
    work. It copies each side's binaries `--copies` times (default 3), so the
@@ -464,17 +467,20 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    Then it times each of those rows and `connection_blocked` with normal
    Criterion runs, base and head alternating, comparing Criterion's thread-CPU
    estimate per iteration. Last, `bench/run.sh --relay <base>` over QUIC runs
-   the paired relay rounds. A figure's A/A is the wider spread between the
-   copies of one side; the head's median over its copies may not exceed the
-   base's by more than that. A relay case misses when every pair finds it
-   slower in CPU per frame.
+   the paired relay rounds, then `bench/run.sh --relay <head>` runs them again
+   with the head's commit on both sides as their A/A. A figure's A/A is the
+   wider spread between the copies of one side; the head's median over its
+   copies may not exceed the base's by more than that. A relay case misses
+   when every pair finds it slower in CPU per frame, by more than its A/A's
+   widest pair.
 4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
    run of its worst row, once a side in Criterion's test mode, lists the
    functions whose instructions moved most. `nm` lists the functions whose size
    moved.
 
 It refuses rather than reports when a build could reuse another tree's
-artifacts (a `RUSTC_WRAPPER`), when either side does not build, when the CPU
+artifacts (a `RUSTC_WRAPPER`), when either side does not build, when a step it
+runs fails, when the CPU
 lacks AMD's refill events, or when `perf` multiplexed an event (free a counter:
 the NMI watchdog holds one). It also refuses when repetitions of one binary
 spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%

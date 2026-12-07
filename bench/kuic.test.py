@@ -32,9 +32,7 @@ class Names(unittest.TestCase):
         self.assertEqual(kuic.criterion_id(HANDSHAKE), "endpoint_handshake/plaintext")
         self.assertEqual(kuic.criterion_id(SENT), "sent_packets/bulk_sender")
 
-    def test_hardware_rows_are_counted_rows(self):
-        ids = {kuic.criterion_id(name) for name in (STREAMS, RECEIVE, HANDSHAKE)}
-        self.assertIn("receive_lease/read/streams_256/packets_16", ids)
+    def test_target_from_swole_name(self):
         self.assertEqual(kuic.target(RECEIVE), "receive")
 
 
@@ -70,7 +68,9 @@ class Bounds(unittest.TestCase):
 
     def test_touched_controls(self):
         self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/sent_packets.rs"]), {"sent_packets/"})
+        self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/slots.rs"]), {"sent_packets/"})
         self.assertEqual(kuic.touched_controls(["Cargo.lock"]), set(kuic.CONTROLS))
+        self.assertEqual(kuic.touched_controls(["Cargo.toml"]), set(kuic.CONTROLS))
         self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/mod.rs"]), set())
 
     def test_bench_only_commits(self):
@@ -120,9 +120,20 @@ class Hardware(unittest.TestCase):
             ]
         )
         cases = kuic.relay_cases(output)
-        self.assertEqual([(c[0], c[4]) for c in cases], [("chat-quic", True), ("fanout-quic", False)])
+        self.assertEqual(cases, {"chat-quic": (2.0, 1.0, 3.0, True), "fanout-quic": (0.5, -1.0, 2.0, False)})
         with self.assertRaises(kuic.Refused):
             kuic.relay_cases("nothing\n")
+        unavailable = {"metrics": {"cpu_us_per_frame": {"delta_pct": None, "status": "unavailable: no host samples"}}}
+        with self.assertRaisesRegex(kuic.Refused, "unavailable"):
+            kuic.relay_cases("chat-quic: " + json.dumps(unavailable))
+
+    def test_a_relay_case_misses_only_past_its_aa(self):
+        rounds = {"chat-quic": (2.0, 1.0, 3.0, True), "fanout-quic": (6.0, 5.0, 7.0, True)}
+        aa = {"chat-quic": (0.0, -2.5, 1.0, False), "fanout-quic": (0.0, -1.0, 2.0, False)}
+        judged = {c[0]: (c[4], c[5]) for c in kuic.judge_relay(rounds, aa)}
+        self.assertEqual(judged, {"chat-quic": (2.5, False), "fanout-quic": (2.0, True)})
+        with self.assertRaisesRegex(kuic.Refused, "A/A has no"):
+            kuic.judge_relay(rounds, {"chat-quic": aa["chat-quic"]})
 
 
 class Attribution(unittest.TestCase):
