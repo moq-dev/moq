@@ -5,8 +5,10 @@
 //! (sample rate, channels); the audio is never decoded.
 //!
 //! Scope: a single independent substream (strmtyp 0 or 2, substreamid 0), the
-//! shape broadcast encoders emit for up to 5.1. Dependent substreams (7.1 and
-//! beyond) and additional substream ids are rejected explicitly.
+//! shape broadcast encoders emit for up to 5.1. A TS import skips dependent
+//! substreams (7.1 and beyond) and additional substream ids, carrying the
+//! independent substream every E-AC-3 decoder plays on its own;
+//! [`parse_header`] rejects them explicitly.
 
 use super::legacy;
 
@@ -15,7 +17,11 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	codec: hang::catalog::AudioCodec::Ec3,
 	sync_byte: 0x0B,
 	min_header_len: 6,
-	parse: parse_header,
+	// Every substream parses, so one beside independent substream 0 is skipped by its length
+	// rather than lost sync.
+	parse: sync_header,
+	carried: begins_unit,
+	refused: None,
 };
 
 const SAMPLE_RATE: [u32; 3] = [48000, 44100, 32000];

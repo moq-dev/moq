@@ -13,6 +13,12 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	sync_byte: 0xFF,
 	min_header_len: 4,
 	parse: parse_header,
+	carried: legacy::every,
+	// 0x03 and 0x04 name MPEG audio of any layer, and broadcasters do send Layer III on them.
+	refused: Some(legacy::Refused {
+		codec: "MP3 (MPEG audio Layer III)",
+		frame_len: super::mp3::frame_len,
+	}),
 };
 
 #[derive(Clone, Copy)]

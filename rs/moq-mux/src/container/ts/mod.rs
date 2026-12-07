@@ -67,6 +67,8 @@ pub use step::Step;
 pub mod stats;
 
 #[cfg(test)]
+mod audio_test;
+#[cfg(test)]
 mod export_test;
 #[cfg(test)]
 mod export_timing_test;

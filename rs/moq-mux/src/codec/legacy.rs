@@ -119,8 +119,27 @@ pub(crate) struct Descriptor {
 	/// First byte of the frame sync word, so a demuxer that lost sync can scan for the
 	/// next candidate instead of parsing at every offset.
 	pub sync_byte: u8,
-	/// Parse one frame header at the start of the slice.
+	/// Parse one frame header at the start of the slice, of any frame the stream may carry.
 	pub parse: fn(&[u8]) -> Result<Header>,
+	/// Whether the frame at the start of the slice, whose header parses, is one the track
+	/// carries, rather than a substream beside it that an import skips.
+	pub carried: fn(&[u8]) -> bool,
+	/// A sibling format the same stream type can carry that the track cannot, which an
+	/// import refuses rather than scan for sync it never finds.
+	pub refused: Option<Refused>,
+}
+
+/// A format a [`Descriptor`]'s stream type can carry that its track cannot.
+pub(crate) struct Refused {
+	/// The format's name, for the refusal.
+	pub codec: &'static str,
+	/// The length of the frame of that format at the start of the slice, if its header parses.
+	pub frame_len: fn(&[u8]) -> Option<usize>,
+}
+
+/// [`Descriptor::carried`] for a codec whose every frame is the track's.
+pub(crate) fn every(_: &[u8]) -> bool {
+	true
 }
 
 /// Catalog config for a legacy audio track. Both fields come from the frame

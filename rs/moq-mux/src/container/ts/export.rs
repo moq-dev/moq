@@ -1089,9 +1089,10 @@ enum Kind {
 	/// MP2, carried verbatim. The sample rate picks the stream type on the way
 	/// out (0x03 vs 0x04).
 	Mp2 { sample_rate: u32 },
-	/// AC-3 (ATSC stream_type 0x81), carried verbatim.
+	/// AC-3 (ATSC stream_type 0x81, or DVB private data 0x06 with its descriptor), carried verbatim.
 	Ac3,
-	/// E-AC-3 (ATSC stream_type 0x87), carried verbatim.
+	/// E-AC-3 (ATSC stream_type 0x87, or DVB private data 0x06 with its descriptor), carried
+	/// verbatim.
 	Eac3,
 	/// An undecoded elementary stream carried as private sections (SCTE-35, ...),
 	/// re-announced in the PMT with its recorded `stream_type`.
@@ -3582,8 +3583,17 @@ where
 					true => t.kind.descriptors(),
 					false => t.descriptors.clone(),
 				};
+				// Dolby audio imported from DVB keeps its DVB descriptor, which names it as
+				// private data rather than under the ATSC stream types.
+				let dvb = descriptors
+					.iter()
+					.any(|d| matches!(d.tag, AC3_DESCRIPTOR | EAC3_DESCRIPTOR));
+				let stream_type = match t.kind {
+					Kind::Ac3 | Kind::Eac3 if dvb => 0x06,
+					_ => t.kind.stream_type(),
+				};
 				Ok(super::psi::Es {
-					stream_type: t.kind.stream_type(),
+					stream_type,
 					pid: Pid::new(t.pid)?,
 					descriptors,
 				})

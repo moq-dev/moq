@@ -12,6 +12,8 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	sync_byte: 0x0B,
 	min_header_len: 7,
 	parse: parse_header,
+	carried: legacy::every,
+	refused: None,
 };
 
 // Bitrates in kbps indexed by frmsizecod >> 1 (A/52 Table 5.18).
