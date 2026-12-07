@@ -29,14 +29,14 @@ Decided in planning (2026-10-20):
   it past that (`doc/concept/audio-jitter.md`), so these
   rows gate how soon audio is back on the clock and its underruns, and budget
   the audio it skips rather than forbid it.
-- Folded in: the native `pulse` rows become enforced. They report only
-  because an intermittent two-second device stall voids about one AAC native
-  row in seven (see `test/audio-quality/README.md`). Reproduce and fix that
-  stall at its cause; do not loosen the void rule to get green.
-  Start by re-measuring: [moq-dev/moq#7138](https://github.com/moq-dev/moq/pull/7138)
-  found that the private PulseAudio null sink processed audio in 2-second
-  blocks and capped them at 50 ms (`norewinds=1` in `test/lib/pulse.py`), which
-  is likely this stall. If the rows stop voiding, enforce them.
+- Folded in: the native `pulse` rows become enforced. No native row voided
+  on the nine scheduled nights from 2026-11-27 to 2026-12-06, after
+  [moq-dev/moq#7138](https://github.com/moq-dev/moq/pull/7138) capped the
+  private PulseAudio null sink's blocks (`norewinds=1` in `test/lib/pulse.py`),
+  the likely cause of the two-second device stall that voided about one AAC
+  native row in seven. What still keeps them report-only is in the
+  recommendations below; fix those at their cause rather than loosening a
+  ceiling or the void rule to get green.
 
 Recommendations:
 
