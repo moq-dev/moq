@@ -185,11 +185,12 @@ test.each([
 });
 
 // A flight its handler refuses as too old fails its rider Old; any other refusal, a drop, or a
-// handler closing unanswered leaves the shed, Evicted, as does a track with no handler.
+// handler closing unanswered leaves the shed, Evicted, as does a track with no handler. Either way
+// the shed stands, so a track opted into refresh asks its publisher for a new group.
 test.each(["old", "refused", "dropped", "unanswered", "none"] as const)(
 	"flights: a flight that never comes fails its rider (%p)",
 	async (kind) => {
-		const { track } = live();
+		const { track } = live({ refresh: { ratio: 0 } });
 		const requests = kind === "none" ? undefined : track.requests();
 		const reader = history(track);
 		const late = defined(await reader.recvGroup());
@@ -202,6 +203,7 @@ test.each(["old", "refused", "dropped", "unanswered", "none"] as const)(
 			fill.close();
 		}
 		await expect(reading).rejects.toMatchObject({ code: kind === "old" ? StreamCode.Old : StreamCode.Evicted });
+		expect(hooks.demandAsked(track.demand()).peek()).toBe(1n);
 		reader.close();
 		requests?.close();
 		track.close();

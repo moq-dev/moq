@@ -951,7 +951,8 @@ export class FillGroups {
 	 * {@link floor} up to the start answers the start with that group. A cached copy missing its
 	 * first frames, which a reader asked whole, is replaced. A reader that fell behind what the
 	 * cached copy still holds asks a fill of its one group too: that group goes to the readers
-	 * waiting on it alone, never into the cache, so write it whole from frame 0 as any other.
+	 * waiting on it alone, never into the cache, so write it whole from frame 0 as any other. It
+	 * ends once its last reader leaves, which a write then reports by throwing.
 	 * Returns `undefined` if the group was already answered or cached whole. Throws a `RangeError`
 	 * outside the fill, and an error if the track is closed.
 	 *

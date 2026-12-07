@@ -401,10 +401,11 @@ export class Producer {
 
 	// Whether a timed frame 0 must sit at the group's key (see `hooks.keyGroup`).
 	#keyed = false;
-	// The bytes ever charged to the tail, and where each buffered frame's began, so a reader's
-	// distance behind the newest write is known at once (see `#boards`).
+	// The bytes ever charged to the tail, and where each buffered frame's began, in step with the
+	// buffered frames, so a reader's distance behind the newest write is known at once (see
+	// `#boards`).
 	#appended = 0;
-	#starts = new WeakMap<Frame, number>();
+	#starts = new Queue<number>();
 	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
 	#meta = false;
 
@@ -435,8 +436,9 @@ export class Producer {
 			state.frames.set(new Queue(frames));
 			state.cacheBytes = frames.reduce((bytes, frame) => bytes + frameBytes(frame), 0);
 			group.#appended = 0;
+			group.#starts = new Queue();
 			for (const frame of frames) {
-				group.#starts.set(frame, group.#appended);
+				group.#starts.push(group.#appended);
 				group.#appended += frameBytes(frame);
 			}
 			for (const mirror of group.#mirrors?.keys() ?? []) {
@@ -677,9 +679,9 @@ export class Producer {
 		const frames = state.frames.peek();
 		const first = compressed ? 0 : from;
 		if (state.index > first || (state.index === first && headShed(frames.first))) return false;
-		const frame = frames.at(from - state.index);
-		if (frame === undefined) return true;
-		return this.#appended - (this.#starts.get(frame) ?? 0) <= ADMIT;
+		const start = this.#starts.at(from - state.index);
+		if (start === undefined) return true;
+		return this.#appended - start <= ADMIT;
 	}
 
 	// A mirror holding what this copy still buffers, teeing in later writes, for a reader boarding
@@ -918,7 +920,7 @@ export class Producer {
 	#append(frame: Frame, commits: (() => void)[] | undefined) {
 		const bytes = frameBytes(frame);
 		this.#state.cacheBytes += bytes;
-		this.#starts.set(frame, this.#appended);
+		this.#starts.push(this.#appended);
 		this.#appended += bytes;
 		this.#state.charge?.touch();
 		appendFrame(this.#state, frame);
@@ -966,6 +968,7 @@ export class Producer {
 	#shift(): void {
 		const state = this.#state;
 		const front = state.frames.peek().shift() as Frame;
+		this.#starts.shift();
 		state.cacheBytes -= frameBytes(front);
 		if (front instanceof Chunked) front.release();
 		state.index++;

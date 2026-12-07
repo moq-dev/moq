@@ -932,6 +932,20 @@ type Wire = {
 	edge?: true;
 };
 
+// End flight `group` once its last rider leaves, so its handler's next write fails and it stops
+// serving: the riders board as the handler accepts it, before this first looks.
+async function abandon(group: GroupProducer): Promise<void> {
+	await Promise.resolve();
+	const demand = group.demand();
+	while (group.closed.peek() === undefined) {
+		if (!demand.wanted.peek()) {
+			hooks.abortGroup(group, new StreamError(StreamCode.Cancel, { message: "no rider left" }));
+			return;
+		}
+		await Signal.race(demand.wanted, group.closed);
+	}
+}
+
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
 // Producer closing its sinks races the Subscriber closing itself (the sink is only removed from
 // #sinks a microtask later, via the closed subscription below).
@@ -1650,6 +1664,7 @@ export class Producer {
 				const flights = this.#flights.get(key) ?? [];
 				flights.push(group);
 				this.#flights.set(key, flights);
+				void abandon(group);
 				return group;
 			},
 			closed: () => this.#state.closed.peek() !== undefined,
@@ -4657,7 +4672,6 @@ export class Subscriber {
 		hooks.groupReads(group, true);
 		hooks.refreshGroup(group);
 		const held: Superseded = {};
-		this.#fly(group);
 		hooks.expireGroup(group, {
 			expired: () => this.#staleAt(group.start, this.#drift(), true, held),
 			// Only the subscription's budget is named, even when the publisher's limit
@@ -8253,6 +8267,7 @@ export class Subscriber {
 			this.#passOwed(start, group.start, drift);
 			this.#pass(groups, index);
 			this.#handOut(group.start, true);
+			this.#fly(group);
 			return { kind: "group", group: this.#guard(group) };
 		}
 
