@@ -18,6 +18,7 @@ use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, segments};
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
 const MP4: &str = "video/mp4";
+const VTT: &str = "text/vtt";
 
 /// How long a rendition lookup waits for the catalog (and its first HLS records) to
 /// populate.
@@ -111,11 +112,11 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
-	let (video, audio) = broadcaster.variants(query);
+	let (video, audio, subtitles) = broadcaster.variants(query);
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8(crate::export::master::render(&video, &audio))
+	m3u8(crate::export::master::render(&video, &audio, &subtitles))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
@@ -182,7 +183,7 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(rendition.init(hash).await, server, "init segment not available");
+	let response = media_result(rendition.init(hash).await, server, MP4, "init segment not available");
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -201,9 +202,14 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
 	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	let content_type = match rendition.kind {
+		Kind::Text => VTT,
+		Kind::Video | Kind::Audio => MP4,
+	};
 	let response = visit.answer(media_result(
 		rendition.segment(id).await,
 		server,
+		content_type,
 		"segment not available",
 	));
 	if rendition.is_lazy() {
@@ -324,15 +330,20 @@ fn mpd(body: String) -> Response {
 	([(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-fn media_result(result: crate::Result<Option<Bytes>>, server: &Server, missing: &'static str) -> Response {
+fn media_result(
+	result: crate::Result<Option<Bytes>>,
+	server: &Server,
+	content_type: &'static str,
+	missing: &'static str,
+) -> Response {
 	match result {
-		Ok(Some(bytes)) => media_bytes(bytes, server),
+		Ok(Some(bytes)) => media_bytes(bytes, server, content_type),
 		Ok(None) => refused(StatusCode::NOT_FOUND, missing),
 		Err(err) => server_error(err),
 	}
 }
 
-fn media_bytes(body: Bytes, server: &Server) -> Response {
+fn media_bytes(body: Bytes, server: &Server, content_type: &'static str) -> Response {
 	// Init/segment bytes never change while their URL is listed, but a run spliced into one
 	// identity without a generation (see `Broadcaster::set_generation`) can repeat the old run's
 	// segment numbers and pts with different media. Cap shared caching at the playlist window -
@@ -341,7 +352,7 @@ fn media_bytes(body: Bytes, server: &Server) -> Response {
 	let max_age = server.inner.config.export.window.as_secs().max(1);
 	(
 		[
-			(header::CONTENT_TYPE, MP4.to_string()),
+			(header::CONTENT_TYPE, content_type.to_string()),
 			(header::CACHE_CONTROL, format!("public, max-age={max_age}")),
 		],
 		body,

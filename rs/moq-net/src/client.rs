@@ -19,6 +19,9 @@ pub struct Client {
 	pub(crate) versions: Versions,
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
+	/// A [`Dials`](crate::reconnect::Dials) signer made `setup_token` for this dial alone, so
+	/// it is presented once, in SETUP, and never on requests.
+	signed: bool,
 	cost: Option<u64>,
 	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
@@ -180,7 +183,15 @@ impl Client {
 	/// [`Token::OUT_OF_BAND`](setup::Token::OUT_OF_BAND) reaches it; another type fails
 	/// the handshake.
 	pub fn with_token(mut self, token: setup::Token) -> Self {
+		self.signed = false;
 		self.setup_token = Some(token);
+		self
+	}
+
+	/// Mark this dial as one a [`Dials`](crate::reconnect::Dials) signer made: its SETUP token,
+	/// if any, is presented once, and requests carry no credential, not even the URL's own.
+	pub(crate) fn signed(mut self) -> Self {
+		self.signed = true;
 		self
 	}
 
@@ -453,6 +464,22 @@ impl Client {
 				// We advertise the request path in our SETUP for URL-less transports.
 				// moq-transport carries no AUTH: a token rides the requests that name it.
 				let auth = self.link(false, true)?;
+				// Each request also carries the session credential, for a peer that reads tokens only
+				// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
+				// An anonymous dial carries none until a token change brings one. A signed dial's
+				// requests carry nothing, whatever its URL holds or a token change brings.
+				match &self.setup_token {
+					_ if self.signed => auth.carry(None, true),
+					Some(token) => auth.carry(Some(token.clone()), false),
+					None => {
+						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
+							kind: setup::Token::OUT_OF_BAND,
+							value: jwt.into_bytes(),
+						});
+						let pinned = jwt.is_some();
+						auth.carry(jwt, pinned);
+					}
+				}
 				let peer_implementation = setup::PeerImplementation::default();
 				let (protocol, goaway) = ietf::start(ietf::Config {
 					runtime: runtime.clone(),
