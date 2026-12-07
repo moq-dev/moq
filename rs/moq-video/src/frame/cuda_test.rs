@@ -433,13 +433,11 @@ async fn vulkan_cuda_three_view_workload() {
 
 		for (slot, hd, small, signal) in &mut views {
 			let (frame, completion) = publish.measure(|| {
-				// SAFETY: this iteration's upload already submitted the release.
-				unsafe {
-					slot.take()
-						.unwrap()
-						.publish(Timeline::new(*signal, *signal + 1).unwrap())
-				}
-				.unwrap()
+				// Slot contract: this iteration's upload already submitted the release.
+				slot.take()
+					.unwrap()
+					.publish(Timeline::new(*signal, *signal + 1).unwrap())
+					.unwrap()
 			});
 
 			let converted = convert

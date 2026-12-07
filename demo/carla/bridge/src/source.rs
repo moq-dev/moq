@@ -198,8 +198,8 @@ impl Source {
 		};
 		// Slot contract: the caller upholds `Slot::new`'s contract, as this function's
 		// requires, and its teardown order stands in for the owner guard.
-		let slot = Slot::new(Handles { memory, timeline }, image, ())
-			.with_context(|| format!("import slot {index}"))?;
+		let slot =
+			Slot::new(Handles { memory, timeline }, image, ()).with_context(|| format!("import slot {index}"))?;
 		slots.states[index] = State::Idle {
 			slot,
 			previous: Previous::Fresh,
