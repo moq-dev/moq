@@ -4783,14 +4783,12 @@ async fn captions_survive_negative_composition_offsets() {
 	}
 }
 
-/// A field-coded SPS declares no reorder depth, so captions wait on decode times. A sample whose
-/// decode time equals its presentation time still has one: it must not fall back to counting
-/// access units, which would release PTS 5 before PTS 4 arrives and drop PTS 4's caption.
-#[tokio::test(start_paused = true)]
-async fn a_zero_composition_offset_keeps_its_decode_time() {
+/// Import one fragment of field-coded H.264 (no declared reorder depth), one captioned sample per
+/// tick, decoded in order and presenting at `presented` ticks plus `delay`, and check every caption
+/// arrives in presentation order, unwrapped and passed through.
+async fn field_coded_captions_keep_every_caption(presented: &[u64], delay: u64) {
 	const NON_SYNC: u32 = 0x0001_0000;
 	const TICK: u64 = 3000;
-	let presented = [0u64, 3, 5, 1, 7, 2, 6, 4];
 	let samples: Vec<_> = (presented.iter().enumerate())
 		.map(|(dts, &pts)| {
 			let keyframe = dts == 0;
@@ -4800,7 +4798,7 @@ async fn a_zero_composition_offset_keeps_its_decode_time() {
 			};
 			let flags = if keyframe { 0 } else { NON_SYNC };
 			(
-				(pts as i64 - dts as i64) * TICK as i64,
+				((pts + delay) as i64 - dts as i64) * TICK as i64,
 				flags,
 				captioned_sample(&[(0, pair)], keyframe),
 			)
@@ -4829,6 +4827,29 @@ async fn a_zero_composition_offset_keeps_its_decode_time() {
 		want.sort();
 		assert_eq!(got, want, "passthrough {passthrough}");
 	}
+}
+
+/// A sample whose decode time equals its presentation time still has one to wait on, so a
+/// steady-state B-pyramid with zero-offset samples keeps every caption.
+#[tokio::test(start_paused = true)]
+async fn a_zero_composition_offset_keeps_its_decode_time() {
+	field_coded_captions_keep_every_caption(&[0, 3, 5, 1, 7, 2, 6, 4], 0).await;
+}
+
+/// In the first B-pyramid (I0 P4 B2 B1 B3), B2 decodes when it presents, before any sample has
+/// shown the lag, so its decode time alone would release it ahead of B1 and drop B1's caption.
+#[tokio::test(start_paused = true)]
+async fn a_zero_offset_b_frame_at_the_start_keeps_the_next_caption() {
+	field_coded_captions_keep_every_caption(&[0, 4, 2, 1, 3], 0).await;
+}
+
+/// Unsigned composition offsets delay every decode time to at most its presentation time, so no
+/// lag shows. PTS 1 decodes three samples after PTS 2, deeper than the stream has reordered so
+/// far: counting access units alone releases PTS 2 first and drops PTS 1's caption, while the
+/// decode times hold PTS 2 until PTS 1 has arrived.
+#[tokio::test(start_paused = true)]
+async fn a_first_deep_reorder_waits_on_decode_times() {
+	field_coded_captions_keep_every_caption(&[0, 2, 3, 4, 1], 3).await;
 }
 
 /// Every H.264 video track's captions publish, not only the first track's: a second track carrying

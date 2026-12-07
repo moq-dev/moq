@@ -5,10 +5,10 @@
 //! time of the access unit carrying them. Access units arrive in decode order, so each waits
 //! until no later one can present before it. When the SPS declares its reorder depth (H.264
 //! `max_num_reorder_frames`, HEVC `sps_max_num_reorder_pics`), that is until more than that many
-//! are held, as a decoder outputs pictures. Otherwise it is until its presentation time, plus the
-//! most any decode time has led its presentation time, passes the latest decode time, or, for a
-//! source that gives none, until as many access units have followed it as the source has ever
-//! reordered across. Groups cut at the video's keyframes in presentation order, each starting at its first pair.
+//! are held, as a decoder outputs pictures. Otherwise it is until as many access units have followed
+//! it as the source has ever reordered across and, when the source gives decode times, until its
+//! presentation time, plus the most any decode time has led its presentation time, passes the
+//! latest decode time. Groups cut at the video's keyframes in presentation order, each starting at its first pair.
 //!
 //! A broadcast carries one track per channel, whichever of its video renditions carry it: the
 //! first to carry a channel publishes it, and when that rendition's captions end or are dropped
@@ -33,7 +33,7 @@ use crate::codec::cea608::{Access, Codec, Demux, Triple};
 /// H.265 reorder at most 16 pictures.
 const MAX_HELD: usize = 32;
 
-/// How many access units a source without decode times is assumed to reorder across before it
+/// How many access units a source declaring no depth is assumed to reorder across before it
 /// shows more.
 const REORDER: u64 = 2;
 
@@ -144,7 +144,7 @@ struct Live {
 	declared: Option<u8>,
 	/// Access units in presentation order.
 	held: VecDeque<Unit>,
-	/// The deepest reordering seen on a source without decode times: the most access units by
+	/// The deepest reordering seen on a source declaring no depth: the most access units by
 	/// which one decodes after another it presents before.
 	reorder: u64,
 	/// The most any decode time led its presentation time, in microseconds, as signed composition
@@ -263,17 +263,19 @@ impl Captions {
 					go
 				})
 			}
-			// Every later access unit decodes at or after this one, so presents no earlier than this
-			// decode time less the lag.
-			(None, Some((decode, _))) => {
-				let lag = live.lag;
-				self.release(|unit| micros(unit.pts).is_none_or(|pts| pts + lag <= decode))
-			}
 			// No later access unit presents before one followed by as many as the deepest reordering.
-			(None, None) => {
+			// With decode times, it must also present no later than the latest decode time less the
+			// lag, which every later access unit presents at or after. Each rule alone loses a caption:
+			// the count before it has seen a stream's full reordering, the lag before it has seen a
+			// signed composition offset (a zero-offset B-frame early in the first pyramid).
+			(None, decode) => {
 				live.reorder = live.reorder.max(depth).min(MAX_HELD as u64);
-				let reorder = live.reorder;
-				self.release(|unit| index - unit.index >= reorder)
+				let (reorder, lag) = (live.reorder, live.lag);
+				let decode = decode.map(|(decode, _)| decode);
+				self.release(|unit| {
+					index - unit.index >= reorder
+						&& decode.is_none_or(|decode| micros(unit.pts).is_none_or(|pts| pts + lag <= decode))
+				})
 			}
 		};
 		self.check(result);
@@ -740,8 +742,9 @@ mod tests {
 	}
 
 	/// With signed composition offsets a B-frame decodes after its presentation time (a B-pyramid
-	/// I0 P8 B4 B2 B1 decoded at 0 to 4), so it waits on the lag as well as the decode time. Past the
-	/// first pyramid, which shows the lag, no caption is dropped.
+	/// I0 P8 B4 B2 B1 decoded at 0 to 4), so it waits on the lag as well as the decode time. In the
+	/// first pyramid, B2 releases on its decode time before B1 shows the lag, so it also waits for
+	/// as many access units as the stream has reordered across, and no caption is dropped.
 	#[tokio::test(start_paused = true)]
 	async fn negative_composition_offsets_keep_every_caption() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -772,9 +775,7 @@ mod tests {
 		let snapshot = catalog.snapshot();
 		let tracks = read_cea608(&consumer, &snapshot.text).await;
 		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
-		// The first pyramid's B1 arrives after B2 was written, before the lag it shows is known.
-		let lost = [10];
-		let mut want: Vec<u64> = written.into_iter().filter(|pts| !lost.contains(pts)).collect();
+		let mut want = written;
 		want.sort();
 		let origin = got[0];
 		assert_eq!(got.iter().map(|at| at - origin).collect::<Vec<_>>(), want);
@@ -954,7 +955,10 @@ mod tests {
 			.unwrap();
 		broken.owners.lock().channels[0].as_mut().unwrap().track.fail();
 
-		broken.push(at(33), Some(at(33)), false, au(&[[0xc8, 0x49]]));
+		// The first write after the failure comes once the starting reorder depth has followed it.
+		for ms in [33, 66, 99] {
+			broken.push(at(ms), Some(at(ms)), false, au(&[[0xc8, 0x49]]));
+		}
 		assert!(matches!(broken.state, State::Left));
 		assert!(broken.owners.lock().channels[0].is_none());
 		let mut reader = crate::container::Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -966,7 +970,7 @@ mod tests {
 		};
 		assert!(ended.is_err(), "the failed track ends unfinished: {ended:?}");
 
-		other.push(at(66), Some(at(66)), true, au(&[[0x94, 0x20]]));
+		other.push(at(132), Some(at(132)), true, au(&[[0x94, 0x20]]));
 		other.flush().unwrap();
 		assert!(other.owns(0));
 		let renditions = catalog.snapshot().text.renditions;
