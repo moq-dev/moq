@@ -1102,7 +1102,7 @@ impl RequestBench {
 		) else {
 			panic!("a memory stream opens at once");
 		};
-		let config = crate::origin::Config::new(std::num::NonZeroU64::new(1).expect("non-zero"));
+		let config = crate::origin::Config::default();
 		let (origin, driver) = crate::origin::Producer::new(config);
 		// Never polled: the answer's work on the table is synchronous.
 		std::mem::forget(driver);

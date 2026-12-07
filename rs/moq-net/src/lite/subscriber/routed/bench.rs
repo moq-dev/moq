@@ -46,8 +46,11 @@ impl ClaimBench {
 	/// Start `claims` claims laid out as `shape`, each at a path of about `bytes` bytes.
 	pub fn new(claims: usize, shape: ClaimShape, bytes: usize) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
-		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(1).expect("non-zero"));
-		config.proxy = true;
+		// A relay's origin, which forwards.
+		let config = crate::origin::Config {
+			proxy: true,
+			..Default::default()
+		};
 		// Never polled: the session's work on the table is synchronous.
 		let (origin, driver) = crate::origin::Producer::new(config);
 		let cursor = origin.consume().routes();
