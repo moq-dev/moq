@@ -1906,7 +1906,10 @@ impl Cluster {
 				.filter(|max| max.get() <= 32)
 				.context("--cluster-max-hops must be from 1 to 32")?;
 		}
+		let mut client_limits = client.resolve()?;
 		if let Some(cache) = cache {
+			// Only clients publish what this relay originates: a peer's copy can be fetched again.
+			client_limits.history = cache.history;
 			origin_config.pool = cache.pool;
 			origin_config.cache_duration = cache.duration;
 			if let Some(governor) = cache.governor {
@@ -1940,7 +1943,7 @@ impl Cluster {
 			origin,
 			stats,
 			shared: Arc::new(Shared {
-				client_limits: client.resolve()?,
+				client_limits,
 				peer_limits: peer.resolve()?,
 				peer_quic: peer.quic,
 				config,

@@ -1350,6 +1350,18 @@ pub struct Limits {
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
 	/// written keeps its newest frame. `None` leaves them unbounded.
 	pub live_edges: Option<u64>,
+
+	/// Recent history of every track we receive from the peer that cache pressure never
+	/// evicts: a floor of the newest groups behind each track's live edge, spanning about this
+	/// long and never longer than the cache retains the track. Zero keeps none.
+	///
+	/// Meant for a peer whose content this process is the origin for, such as a relay's
+	/// publishers, and not for another relay's copy, which a cache can fetch again. The floors
+	/// bill `live_edges`: a session past it first gives up its floors' protection (leaving
+	/// those groups to eviction), and only then sheds a live edge. With `live_edges` unbounded,
+	/// the floors are protected only while what the cache always keeps fits its capacity.
+	/// Idle expiry still reclaims them.
+	pub history: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -1358,6 +1370,7 @@ impl Default for Limits {
 		Self {
 			announces: 100_000,
 			live_edges: None,
+			history: std::time::Duration::ZERO,
 		}
 	}
 }

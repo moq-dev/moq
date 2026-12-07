@@ -2,7 +2,9 @@
 //!
 //! The pool itself lives in [`moq_net::cache`]; this module resolves the relay's
 //! size knobs (absolute bytes, a percentage of memory, or a dynamic headroom
-//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session.
+//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session, plus
+//! what pressure never evicts beside each live edge: the budget in-process consumers
+//! pin within and the history floor kept for every track a client publishes.
 
 use std::time::Duration;
 
@@ -19,6 +21,14 @@ mod psi;
 /// publisher opening tracks is held toward a memory target instead of growing the
 /// cache freely. Only a target: see [`governor`].
 const DEFAULT_HEADROOM: &str = "10%";
+
+/// What in-process consumers may pin past pressure when `pins` is unset: a bounded
+/// overshoot past the target, which a shrink cannot reclaim until their pins drop or lapse.
+const DEFAULT_PINS: &str = "5%";
+
+/// The history floor kept for every track a client publishes when `history` is unset:
+/// a couple of typical groups, enough for a segment or a short rewind to survive pressure.
+const DEFAULT_HISTORY: Duration = Duration::from_secs(5);
 
 /// How often the headroom governor re-samples system memory where no memory pressure
 /// trigger watches this process's own cgroup (any host but Linux with PSI, or a cgroup
@@ -90,6 +100,31 @@ pub struct Config {
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
+
+	/// Bytes in-process consumers (a segmenter, a recorder) may pin past cache pressure in
+	/// all, e.g. "1GiB" or "5%". Defaults to "5%"; "0" refuses every pin, and "none" is
+	/// refused: the budget must be finite.
+	///
+	/// A pin holds groups a consumer still needs for at most the track's retention
+	/// (`duration`, 30s by default, clamped by the track's max age), and a pin past this
+	/// budget is refused. Pinned bytes are a bounded overshoot past the target: a shrink
+	/// evicts everything else and waits for pins to drop or lapse.
+	#[usage(long = "cache-pins", env = "MOQ_CACHE_PINS", setting = "cache.pins")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pins: Option<Size>,
+
+	/// Recent history of every track a client publishes that cache pressure never evicts,
+	/// e.g. "5s". Defaults to "5s"; "0s" keeps none.
+	///
+	/// A floor of each track's newest groups behind its live edge, never longer than the
+	/// track's retention, billed to the publisher's `limits.client.live_edges`: a session
+	/// past that bound gives up its floors' protection before shedding any live edge. With
+	/// `live_edges = "none"`, floors are kept only while everything the cache always keeps
+	/// fits the target. Tracks received from a peer relay keep no floor, since this relay can
+	/// fetch them again. Idle expiry still reclaims them.
+	#[usage(long = "cache-history", env = "MOQ_CACHE_HISTORY", setting = "cache.history")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub history: Option<moq_tokio::cli::Duration>,
 }
 
 /// The relay's resolved cache settings: the shared byte-budget pool plus the
@@ -114,6 +149,10 @@ pub struct Cache {
 	/// stale). `None` imposes no ceiling, leaving each track's own max age in force.
 	pub duration: Option<Duration>,
 
+	/// The history floor kept for every track a client session publishes, which the
+	/// cluster sets as each client session's `moq_net::session::Limits::history`.
+	pub history: Duration,
+
 	/// The headroom governor, not yet running.
 	pub(crate) governor: Option<futures::future::BoxFuture<'static, ()>>,
 }
@@ -136,9 +175,18 @@ impl Config {
 		let headroom = headroom.resolve_nonzero("cache.headroom")?;
 		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
 		let duration = self.duration.map(Into::into);
+		let pins = match self.pins {
+			Some(pins) => pins,
+			None => DEFAULT_PINS.parse().expect("the default pin budget parses"),
+		};
+		let pins = pins
+			.resolve()?
+			.ok_or_else(|| anyhow::anyhow!("cache.pins = none is refused: the pin budget must be finite"))?;
+		let history = self.history.map_or(DEFAULT_HISTORY, Into::into);
 		let config = cache::Config::default()
 			.with_capacity(capacity)
-			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY));
+			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY))
+			.with_pins(pins);
 		let pool = cache::Pool::new(config);
 
 		let mut governed = None;
@@ -161,6 +209,7 @@ impl Config {
 		Ok(Cache {
 			pool,
 			duration,
+			history,
 			governor: governed,
 		})
 	}

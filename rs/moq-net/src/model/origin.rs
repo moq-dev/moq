@@ -2547,11 +2547,12 @@ impl Producer {
 	}
 
 	/// Give this handle budgets of its own, so what one session allocates up front never
-	/// crowds out another's, and its tracks' live edges hold at most `live_edges` bytes.
+	/// crowds out another's, and its tracks' live edges and history floors hold at most the
+	/// session's `live_edges` bytes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
+	pub(crate) fn with_own_budgets(mut self, limits: &crate::session::Limits) -> Self {
 		self.frames = Default::default();
-		self.edges = super::cache::Edges::new(live_edges);
+		self.edges = super::cache::Edges::new(limits.live_edges).with_history(limits.history);
 		self
 	}
 

@@ -344,7 +344,7 @@ fn a_held_sibling_holds_the_shared_content() {
 	siblings.update(&evicted);
 	let held = track.charge();
 	siblings.update(&held);
-	held.hold(true);
+	held.mark(Mark::Held, true);
 	siblings.update(&held);
 	assert_eq!(
 		pool.held(),
@@ -355,7 +355,7 @@ fn a_held_sibling_holds_the_shared_content() {
 	assert!(!pool.holds_fit(), "nor fits a capacity of nothing");
 	assert_eq!(pool.excess(), Some(pool.used()));
 
-	held.hold(false);
+	held.mark(Mark::Held, false);
 	siblings.update(&held);
 	assert_eq!(pool.held(), 0);
 	drop((shared, evicted, held));
