@@ -382,7 +382,7 @@ TREND = 30
 
 
 # Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
-# delete once TREND nightly points have accumulated under the new names (after 2027-01-31).
+# delete once TREND scheduled points have accumulated under the new names.
 MOVED = {
     f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
     for label in ("qmux", "msf", "gst", "auth")
