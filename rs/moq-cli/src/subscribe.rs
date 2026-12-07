@@ -876,9 +876,10 @@ mod tests {
 		})
 		.await
 		.unwrap();
-		// PCRs every 500 packets, a third of a packet in, on the wall clock's place in the wrap.
+		// PCRs every 500 packets, a third of a packet in, on the wall clock's place in the wrap:
+		// 40,608 ticks are 26 packets, so the phase holds whatever the wall clock reads.
 		let wall = kio::clock::wall().saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
-		let start = wall.as_nanos() * 27 / 1_000;
+		let start = wall.as_nanos() * 27 / 1_000 / 40_608 * 40_608;
 		let mut run = Vec::new();
 		for i in 0..5_000u128 {
 			let mut packet = [0xff; 188];
