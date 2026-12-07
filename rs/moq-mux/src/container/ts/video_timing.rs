@@ -17,6 +17,14 @@ struct Rate {
 	denominator: u32,
 }
 
+impl Rate {
+	/// A clock of `numerator / denominator` seconds per POC step; `None` unless both are
+	/// positive, as the VUI requires (E.2.1), so a malformed one signals no clock.
+	fn new(numerator: u64, denominator: u32) -> Option<Self> {
+		(numerator > 0 && denominator > 0).then_some(Self { numerator, denominator })
+	}
+}
+
 #[derive(Clone, Copy)]
 struct Anchor {
 	poc: i64,
@@ -43,6 +51,11 @@ impl Clock {
 		self.hevc = None;
 		self.anchor = None;
 		self.hevc_update = None;
+	}
+
+	/// Whether the clock holds a parser context; one that does not needs the retained parameter sets.
+	pub fn primed(&self) -> bool {
+		self.avc_ctx.is_some() || self.hevc_ctx.is_some()
 	}
 
 	pub fn commit(&mut self) {
@@ -86,6 +99,8 @@ impl Clock {
 			.checked_mul(rate.denominator.into())
 			.and_then(|n| n.checked_add(delta?))
 			.and_then(|n| n.checked_mul(1_000_000))
+			// Division truncates toward zero, so a negative time under a microsecond would read as 0.
+			.filter(|n| *n >= 0)
 			.and_then(|n| u64::try_from(n / denominator).ok())
 			.ok_or_else(|| malformed!("TS video timestamp outside the media clock"))?;
 		Ok(Timestamp::from_micros(micros)?)
@@ -122,10 +137,7 @@ impl Clock {
 					.as_ref()
 					.and_then(|vui| vui.timing)
 					.filter(|timing| self.temporal_poc && timing.fixed_frame_rate)
-					.map(|timing| Rate {
-						numerator: timing.num_units_in_tick.into(),
-						denominator: timing.time_scale,
-					});
+					.and_then(|timing| Rate::new(timing.num_units_in_tick.into(), timing.time_scale));
 				let picture = AvcSlice {
 					idr: header.type_ == kodecs_h264::NaluType::SliceIdr,
 					reference: header.ref_idc != 0,
@@ -259,10 +271,13 @@ fn hevc_picture(ctx: &mut kodecs_h265::Parser, nal: kodecs_h265::Nalu) -> Result
 	let sps = &pps.sps;
 	let vui = &sps.vui_parameters;
 	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)
-		.then(|| Rate {
-			numerator: u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
-			denominator: vui.time_scale,
-		});
+		.then(|| {
+			Rate::new(
+				u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
+				vui.time_scale,
+			)
+		})
+		.flatten();
 	let width = u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4;
 	Ok((i64::from(hdr.pic_order_cnt_lsb), width, rate))
 }
@@ -503,13 +518,31 @@ mod tests {
 		assert_eq!(state.compute(&slice(1, 2, true, false), &sps).unwrap().0, 2);
 	}
 
+	/// A time before the media clock's zero is refused, even one under a microsecond that integer
+	/// division would truncate to 0.
+	#[test]
+	fn inferred_clock_refuses_a_negative_time() {
+		let mut clock = Clock::default();
+		let rate = Rate::new(1, 1_000_000_000);
+		clock
+			.stamp(Some(Timestamp::from_scale(0, 90_000).unwrap()), 1, rate, true)
+			.unwrap();
+		assert!(clock.stamp(None, 0, rate, false).is_err());
+		assert_eq!(clock.stamp(None, 2, rate, false).unwrap().as_micros().unwrap(), 0);
+	}
+
+	/// The VUI requires both terms positive, so a zero signals no clock rather than dividing by it.
+	#[test]
+	fn a_zero_vui_term_signals_no_clock() {
+		assert!(Rate::new(0, 90_000).is_none());
+		assert!(Rate::new(1, 0).is_none());
+		assert!(Rate::new(1, 90_000).is_some());
+	}
+
 	#[test]
 	fn inferred_clock_rounds_only_after_combining_anchor_and_signed_poc_distance() {
 		let mut clock = Clock::default();
-		let rate = Some(Rate {
-			numerator: 1001,
-			denominator: 60_000,
-		});
+		let rate = Rate::new(1001, 60_000);
 		let anchor = Timestamp::from_scale(123_123, 90_000).unwrap();
 		clock.stamp(Some(anchor), 6, rate, true).unwrap();
 		for poc in [2, 7, 12, 60_006] {
@@ -590,7 +623,6 @@ mod tests {
 				pts,
 				reorder: None,
 				end_sequence: false,
-				parameters: false,
 				_retained: super::super::Retained::new(Arc::default()),
 			}
 		};
@@ -655,7 +687,6 @@ mod tests {
 			pts: Some(Timestamp::from_micros(0).unwrap()),
 			reorder: None,
 			end_sequence: false,
-			parameters: false,
 			_retained: super::super::Retained::new(Arc::default()),
 		};
 		let mut clock = Clock::default();

@@ -198,10 +198,10 @@ impl Split {
 				self.current.contains_idr = true;
 				self.current.contains_slice = true;
 			}
-			Some(Avc3NalType::NonIdrSlice)
-			| Some(Avc3NalType::DataPartitionA)
-			| Some(Avc3NalType::DataPartitionB)
-			| Some(Avc3NalType::DataPartitionC) => {
+			// Partitions B and C open with slice_id, not first_mb_in_slice, and always follow the
+			// partition A carrying their slice header (7.4.1.2.4), so they never open a picture.
+			Some(Avc3NalType::DataPartitionB) | Some(Avc3NalType::DataPartitionC) => {}
+			Some(Avc3NalType::NonIdrSlice) | Some(Avc3NalType::DataPartitionA) => {
 				if nal.get(1).ok_or(Error::NalTooShort)? & 0x80 != 0 {
 					self.maybe_start_frame(pts)?;
 				}
@@ -390,6 +390,21 @@ mod tests {
 		assert!(frames[0].keyframe);
 		assert!(frames[0].payload.windows(sps.len()).any(|w| w == sps));
 		assert!(frames[0].payload.windows(pps.len()).any(|w| w == pps));
+	}
+
+	/// Data partitions B and C open with slice_id, so slice_id 0 sets the bit first_mb_in_slice 0
+	/// would: they still belong to the picture their partition A began.
+	#[tokio::test(start_paused = true)]
+	async fn data_partitions_b_and_c_stay_with_their_picture() {
+		let a: &[u8] = &[0x62, 0x80, 0x11];
+		let b: &[u8] = &[0x63, 0x80, 0x22];
+		let c: &[u8] = &[0x64, 0x80, 0x33];
+		let mut split = Split::new();
+		let frames = decode_one(&mut split, &mut annexb(&[a, b, c, a, b, c]), ts());
+		assert_eq!(frames.len(), 2);
+		for frame in &frames {
+			assert_eq!(frame.payload, annexb(&[a, b, c]));
+		}
 	}
 
 	/// In streaming mode an access unit completes only once the next one begins

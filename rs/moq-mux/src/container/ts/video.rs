@@ -19,15 +19,17 @@ pub(super) enum Codec {
 }
 
 impl Codec {
+	/// Whether this NAL ends the coded video sequence the picture clock times. In HEVC only the
+	/// base layer's does: an enhancement layer's EOS (F.7.4.2.4.4) ends that layer alone.
 	fn end(self, nal: &[u8]) -> bool {
 		match self {
 			Self::Avc => matches!(nal[0] & 31, 10 | 11),
-			Self::Hevc => matches!((nal[0] >> 1) & 63, 36 | 37),
+			Self::Hevc => matches!((nal[0] >> 1) & 63, 36 | 37) && crate::codec::h265::is_base_layer(nal),
 		}
 	}
 
 	/// Whether this NAL begins a picture or its leading non-VCL data
-	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4), and whether it is a slice.
+	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4 and F.7.4.2.4.4), and whether it is a slice.
 	fn boundary(self, nal: &[u8]) -> Result<(bool, bool)> {
 		match self {
 			Self::Avc => {
@@ -39,7 +41,12 @@ impl Codec {
 					return Err(crate::Error::from(crate::codec::h264::Error::ForbiddenZeroBit).into());
 				}
 				let kind = header & 31;
-				let slice = matches!(kind, 1..=5);
+				// Data partitions B and C open with slice_id, not first_mb_in_slice, and always
+				// follow the partition A that carries their slice header (7.4.1.2.4).
+				if matches!(kind, 3 | 4) {
+					return Ok((false, false));
+				}
+				let slice = matches!(kind, 1 | 2 | 5);
 				let first = if slice {
 					*nal.get(1)
 						.ok_or(crate::codec::h264::Error::NalTooShort)
@@ -59,6 +66,9 @@ impl Codec {
 					return Err(crate::Error::from(crate::codec::h265::Error::ForbiddenZeroBit).into());
 				}
 				let kind = (header >> 1) & 63;
+				let layer = crate::codec::h265::layer_id(nal)
+					.ok_or(crate::codec::h265::Error::NalTooShort)
+					.map_err(crate::Error::from)?;
 				let slice = kind <= 31;
 				let first = if slice {
 					*nal.get(2)
@@ -68,7 +78,9 @@ impl Codec {
 				} else {
 					matches!(kind, 32..=35 | 39 | 41..=44 | 48..=55)
 				};
-				Ok((first, slice))
+				// A layered stream (MV-HEVC, SHVC) carries each enhancement picture, and the
+				// non-VCL units before it, inside its base picture's access unit.
+				Ok((first && layer == 0, slice))
 			}
 		}
 	}
@@ -85,7 +97,6 @@ pub(super) struct Unit {
 	pub pts: Option<Timestamp>,
 	pub reorder: Option<Timestamp>,
 	end_sequence: bool,
-	parameters: bool,
 	// Charges remain live while the caller parses and publishes this AU.
 	_retained: Retained,
 }
@@ -103,7 +114,6 @@ pub(super) struct Assembly {
 	stamp: Option<(Option<Timestamp>, Option<Timestamp>)>,
 	has_slice: bool,
 	ending: bool,
-	parameters: bool,
 	retained: Option<Retained>,
 	/// No start code has been seen since a join or a break. ISO 13818-1 doesn't align PES to
 	/// NALs, so the first PES after either can open mid-NAL; its bytes before the first start
@@ -123,7 +133,6 @@ impl Assembly {
 			stamp: None,
 			has_slice: false,
 			ending: false,
-			parameters: false,
 			retained: None,
 			acquiring: true,
 		}
@@ -270,10 +279,6 @@ impl Assembly {
 			let (_, slice) = self.codec.boundary(&nal)?;
 			self.has_slice |= slice;
 			self.ending = self.codec.end(&nal);
-			self.parameters |= match self.codec {
-				Codec::Avc => matches!(nal[0] & 31, 7 | 8),
-				Codec::Hevc => matches!((nal[0] >> 1) & 63, 32..=34),
-			};
 			self.current.extend_from_slice(&START_CODE);
 			self.current.extend_from_slice(&nal);
 			self.spend(consumed);
@@ -328,7 +333,6 @@ impl Assembly {
 			pts,
 			reorder,
 			end_sequence: std::mem::take(&mut self.ending),
-			parameters: std::mem::take(&mut self.parameters),
 			_retained: retained,
 		}))
 	}
@@ -347,7 +351,6 @@ impl Assembly {
 		self.stamp = None;
 		self.has_slice = false;
 		self.ending = false;
-		self.parameters = false;
 		self.retained = None;
 		self.acquiring = true;
 	}
@@ -389,7 +392,9 @@ macro_rules! publish {
 		) -> Result<u64> {
 			let mut published = 0;
 			while let Some(unit) = assembly.next(eof)? {
-				let params = unit.parameters.then(|| split.params());
+				// A clock that lost its parser context takes the retained sets, whether or not this
+				// AU carries sets of its own, or it stays untimed until one does.
+				let params = (!assembly.clock.primed()).then(|| split.params());
 				// No provisional timestamp reaches the producer: the AU's own replaces it below.
 				let provisional = unit.pts.unwrap_or(Timestamp::ZERO);
 				let mut frames = split
@@ -518,6 +523,71 @@ mod tests {
 					[START_CODE.as_ref(), &opener].concat()
 				);
 			}
+		}
+	}
+
+	/// An enhancement layer's picture and the non-VCL units before it ride in their base
+	/// picture's AU, as `h265::Split` frames them, and only the base layer's EOS ends it.
+	#[test]
+	fn hevc_enhancement_layers_stay_in_the_base_access_unit() {
+		// nuh_layer_id 1 sets 0x08 of the second header byte.
+		let base = [0x26, 0x01, 0x80, 0xaa];
+		let layered = [
+			vec![0x40, 0x09, 0x01],       // VPS
+			vec![0x42, 0x09, 0x01],       // SPS
+			vec![0x44, 0x09, 0x01],       // PPS
+			vec![0x46, 0x09, 0x50],       // AUD
+			vec![0x4e, 0x09, 0x01],       // prefix SEI
+			vec![0x48, 0x09, 0x01],       // EOS
+			vec![0x26, 0x09, 0x80, 0xbb], // IDR, first slice segment
+		];
+		let next = [0x02, 0x01, 0x80, 0xcc];
+		for nal in layered {
+			let staging = Arc::default();
+			let mut assembly = Assembly::new(Codec::Hevc);
+			let data = [&[0, 0, 1][..], &base, &[0, 0, 1], &nal, &[0, 0, 1], &next].concat();
+			assembly.push(pending(&staging, &data, Some(90_000))).unwrap();
+			let mut units = Vec::new();
+			drain(&mut assembly, true, &mut units);
+			assert_eq!(units.len(), 2, "layer 1 {nal:02x?}");
+			assert_eq!(
+				units[0].data.as_ref(),
+				[START_CODE.as_ref(), &base, &START_CODE, &nal].concat()
+			);
+			assert!(!units[0].end_sequence);
+			assert_eq!(units[1].data.as_ref(), [START_CODE.as_ref(), &next].concat());
+		}
+	}
+
+	/// Data partitions B and C open with slice_id, whose 0 sets the bit first_mb_in_slice 0
+	/// would, yet belong to the picture their partition A began.
+	#[test]
+	fn avc_data_partitions_b_and_c_stay_with_their_picture() {
+		let picture = [
+			&[0, 0, 1, 0x62, 0x80, 0x11][..],
+			&[0, 0, 1, 0x63, 0x80, 0x22],
+			&[0, 0, 1, 0x64, 0x80, 0x33],
+		]
+		.concat();
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		assembly
+			.push(pending(&staging, &[&picture[..], &picture].concat(), Some(90_000)))
+			.unwrap();
+		let mut units = Vec::new();
+		drain(&mut assembly, true, &mut units);
+		assert_eq!(units.len(), 2);
+		let expected = [
+			START_CODE.as_ref(),
+			&[0x62, 0x80, 0x11],
+			&START_CODE,
+			&[0x63, 0x80, 0x22],
+			&START_CODE,
+			&[0x64, 0x80, 0x33],
+		]
+		.concat();
+		for unit in &units {
+			assert_eq!(unit.data.as_ref(), expected);
 		}
 	}
 

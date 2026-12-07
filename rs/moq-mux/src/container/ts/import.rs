@@ -9483,6 +9483,100 @@ pub(super) mod test {
 		}
 	}
 
+	/// A picture whose timing fails to parse drops the clock's parser context. The pictures
+	/// after it carry no parameter sets of their own, so the clock must take the splitter's
+	/// retained ones, or POC timing stays lost until the next inline sets.
+	#[tokio::test(start_paused = true)]
+	async fn video_poc_clock_recovers_parameter_sets_after_a_failed_picture() {
+		use crate::container::ts::fixture;
+		use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
+		use mpeg2ts::ts::TsPacketReader;
+		use std::io::Cursor;
+
+		// Rewrite the trailing slice's PPS id from 0 (`1`) to the undefined 1 (`010`), at bit `at`
+		// past its `header`-byte NAL header.
+		fn undefined_pps(data: &[u8], header: usize, at: usize) -> Vec<u8> {
+			let start = data.windows(3).rposition(|w| w == [0, 0, 1]).unwrap() + 3 + header;
+			let mut bits: Vec<bool> = data[start..]
+				.iter()
+				.flat_map(|byte| (0..8).rev().map(move |i| byte >> i & 1 == 1))
+				.collect();
+			assert!(bits[at], "PPS id 0");
+			bits.splice(at..=at, [false, true, false]);
+			bits.resize(bits.len().div_ceil(8) * 8, false);
+			let mut out = data[..start].to_vec();
+			out.extend(
+				bits.chunks(8)
+					.map(|byte| byte.iter().fold(0u8, |acc, bit| acc << 1 | u8::from(*bit))),
+			);
+			assert!(!out[start..].windows(3).any(|w| w[0] == 0 && w[1] == 0 && w[2] <= 3));
+			out
+		}
+
+		for (kind, fixture, header, at) in [
+			// AVC: first_mb_in_slice `1`, slice_type 5 `00110`, then the PPS id.
+			(StreamType::H264, &include_bytes!("test_data/poc-avc.ts")[..], 1, 6),
+			// HEVC: first_slice_segment_in_pic_flag, then the PPS id.
+			(StreamType::H265, &include_bytes!("test_data/poc-hevc.ts")[..], 2, 1),
+		] {
+			let mut reader = PesPacketReader::new(TsPacketReader::new(Cursor::new(fixture)));
+			let mut pictures = Vec::new();
+			while let Some(pes) = reader.read_pes_packet().unwrap() {
+				pictures.push((pes.header.pts.unwrap().as_u64(), pes.data));
+			}
+			let mut mux = fixture::Mux::default();
+			mux.pat(&[(1, 0x1000)]);
+			let descriptor = if kind == StreamType::H264 {
+				&[0x2a, 2, 0x7e, 0xdf][..]
+			} else {
+				&[]
+			};
+			mux.pmt_with(0x1000, 1, VIDEO, &[(kind as u8, VIDEO, descriptor)], 0);
+			for (n, (pts, data)) in pictures.iter().enumerate() {
+				// Picture 1 cannot be timed by POC; picture 2 re-anchors the clock by PTS, and
+				// the rest are timed by POC alone.
+				let pts = (n <= 2).then_some(*pts);
+				let payload = if n == 1 {
+					undefined_pps(data, header, at)
+				} else {
+					data.to_vec()
+				};
+				let header_len = if pts.is_some() { 8 } else { 3 };
+				let len = header_len + payload.len();
+				let mut pes = vec![
+					0,
+					0,
+					1,
+					0xe0,
+					(len >> 8) as u8,
+					len as u8,
+					0x80,
+					if pts.is_some() { 0x80 } else { 0 },
+					if pts.is_some() { 5 } else { 0 },
+				];
+				if let Some(pts) = pts {
+					pes.extend(pes_timestamp(2, pts));
+				}
+				pes.extend(payload);
+				mux.whole(VIDEO, &pes);
+			}
+			let (consumer, catalog, _import) = import_all(&mux.out).unwrap_or_else(|err| panic!("{kind:?}: {err:#}"));
+			let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+			let frames = read_track(&consumer, &name, crate::container::Kind::Video).await;
+			assert_eq!(
+				frames
+					.iter()
+					.map(|f| f.timestamp.as_micros().unwrap())
+					.collect::<Vec<_>>(),
+				pictures
+					.iter()
+					.map(|(pts, _)| u128::from(*pts) * 1_000_000 / 90_000)
+					.collect::<Vec<_>>(),
+				"{kind:?}"
+			);
+		}
+	}
+
 	/// A PMT listing one PID twice routes it by the later entry, as a newer PMT would.
 	#[tokio::test(start_paused = true)]
 	async fn a_pmt_listing_a_pid_twice_routes_by_the_last_entry() {
