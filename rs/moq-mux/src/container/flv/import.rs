@@ -744,6 +744,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			) if last.as_ref() != record => {
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::avcc_length_size(record);
+				captions
+					.captions
+					.declare((crate::codec::cea608::Codec::H264.record)(record));
 				last
 			}
 			(
@@ -756,6 +759,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			) if last.as_ref() != record => {
 				import.initialize(record)?;
 				captions.length_size = crate::codec::cea608::hvcc_length_size(record);
+				captions
+					.captions
+					.declare((crate::codec::cea608::Codec::H265.record)(record));
 				last
 			}
 			// Unchanged, the importer would only re-detect what its last keyframe already settled.
@@ -784,7 +790,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// stream on the same tracks.
 		let captions = Box::new(Captioned {
 			length_size,
-			captions: crate::container::captions::Captions::new(self.catalog.clone(), codec, (codec.record)(record)),
+			captions: {
+				let mut captions = crate::container::captions::Captions::new(self.catalog.clone(), codec);
+				captions.declare((codec.record)(record));
+				captions
+			},
 		});
 		let track = self.replace_video(track_id)?;
 		// Past the initial reservation, a fresh one still holds an unpublished catalog for this

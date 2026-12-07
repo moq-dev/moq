@@ -722,11 +722,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				captions = captioned.map(|(length_size, codec)| {
 					Box::new(Captioned {
 						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
-						captions: crate::container::captions::Captions::new(
-							self.catalog.clone(),
-							codec,
-							config.reorder,
-						),
+						captions: {
+							let mut captions = crate::container::captions::Captions::new(self.catalog.clone(), codec);
+							captions.declare((codec.record)(record));
+							captions
+						},
 						open: None,
 					})
 				});

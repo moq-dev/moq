@@ -417,8 +417,7 @@ macro_rules! publish {
 					// Captions follow the pictures the video publishes.
 					if super::skip_missing_keyframe(import.decode([frame]))? {
 						published += 1;
-						// A PES without a DTS decodes when it presents.
-						captions.access_unit(&payload, None, pts, Some(decode.unwrap_or(pts)), keyframe);
+						captions.access_unit(&payload, None, pts, decode, keyframe);
 					}
 				}
 				assembly.clock.commit();

@@ -1019,7 +1019,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					captions: Box::new(crate::container::captions::Captions::new(
 						self.catalog.clone(),
 						crate::codec::cea608::Codec::H264,
-						None,
 					)),
 				}
 			}
@@ -1034,7 +1033,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					captions: Box::new(crate::container::captions::Captions::new(
 						self.catalog.clone(),
 						crate::codec::cea608::Codec::H265,
-						None,
 					)),
 				}
 			}

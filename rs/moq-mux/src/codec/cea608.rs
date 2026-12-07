@@ -42,15 +42,15 @@ pub(crate) fn h265_sei(header: u8) -> bool {
 }
 
 /// The NAL shape of a captioned codec: its header length, which first bytes are SEI and SPS, and
-/// the reorder depth an SPS or a decoder configuration record declares.
+/// the reorder depth an SPS or a decoder configuration record bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct Codec {
 	pub header: usize,
 	pub sei: fn(u8) -> bool,
 	pub sps: fn(u8) -> bool,
-	/// The catalog `reorder` an SPS NAL unit declares.
+	/// The reorder depth an SPS NAL unit bounds; see [`depth`].
 	pub reorder: fn(&[u8]) -> Option<u8>,
-	/// The catalog `reorder` an avcC or hvcC record declares.
+	/// The reorder depth an avcC or hvcC record bounds; see [`depth`].
 	pub record: fn(&[u8]) -> Option<u8>,
 }
 
@@ -59,16 +59,27 @@ impl Codec {
 		header: 1,
 		sei: h264_sei,
 		sps: |header| header & 0x1f == 7,
-		reorder: |nal| crate::codec::h264::config_from_sps(nal).ok()?.reorder,
-		record: |record| crate::codec::h264::config_from_avcc(record).ok()?.reorder,
+		reorder: |nal| depth(&crate::codec::h264::config_from_sps(nal).ok()?),
+		record: |record| depth(&crate::codec::h264::config_from_avcc(record).ok()?),
 	};
 	pub const H265: Self = Self {
 		header: 2,
 		sei: h265_sei,
 		sps: |header| (header >> 1) & 0x3f == 33,
-		reorder: |nal| crate::codec::h265::config_from_sps(nal, true).ok()?.reorder,
-		record: |record| crate::codec::h265::config_from_hvcc(record).ok()?.reorder,
+		reorder: |nal| depth(&crate::codec::h265::config_from_sps(nal, true).ok()?),
+		record: |record| depth(&crate::codec::h265::config_from_hvcc(record).ok()?),
 	};
+}
+
+/// The most pictures a frame-coded stream reorders across: what its SPS declares, else what its
+/// level's decoded picture buffer holds, as a decoder infers it (H.264 E.2.1). A field-coded
+/// stream counts its access units in fields, which the declared frames don't bound.
+fn depth(config: &hang::catalog::VideoConfig) -> Option<u8> {
+	if config.interlaced {
+		return None;
+	}
+	let inferred = crate::codec::video::max_reorder(config).min(u8::MAX.into()) as u8;
+	Some(config.reorder.unwrap_or(inferred))
 }
 
 /// What an access unit's SEI and SPS NAL units carry.
@@ -503,6 +514,31 @@ mod tests {
 			scanner.push(byte);
 		}
 		assert_eq!(scanner.finish(), out);
+	}
+
+	/// A frame-coded stream is bounded by its declared depth, else by its level's decoded picture
+	/// buffer; a field-coded one by neither.
+	#[test]
+	fn the_depth_is_declared_or_inferred() {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 40,
+			in_band: false,
+		});
+		config.coded_width = Some(1920);
+		config.coded_height = Some(1088);
+		// Level 4.0 holds 32768 macroblocks, four 1080p frames.
+		assert_eq!(depth(&config), Some(4));
+		config.reorder = Some(2);
+		assert_eq!(depth(&config), Some(2));
+		config.interlaced = true;
+		assert_eq!(depth(&config), None);
+		assert_eq!((Codec::H264.reorder)(crate::codec::h264::fixtures::SPS_FIELD), None);
+		assert_eq!(
+			(Codec::H264.reorder)(crate::codec::h264::fixtures::SPS_PYRAMID),
+			Some(2)
+		);
 	}
 
 	#[test]
