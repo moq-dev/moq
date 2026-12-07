@@ -7,7 +7,7 @@ import { type Instant, now } from "@moq/clock";
 import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Charge } from "./cache.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
-import { Compression, encodable, stored } from "./flate/group.ts";
+import { acceptable, Compression, stored } from "./flate/group.ts";
 import {
 	Chunked,
 	chunkChanged,
@@ -37,7 +37,6 @@ import { rescaleIn } from "./rescale.ts";
 import { floorAt, type Timescale, type Timestamp } from "./time.ts";
 import type { Info as TrackInfo } from "./track.ts";
 import { checkKey, RESERVED } from "./util/key.ts";
-import { MAX_FRAME_BYTES } from "./util/limits.ts";
 import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
@@ -410,9 +409,6 @@ export class Producer {
 			if (compressed && state.index !== 0) throw new ProtocolViolation("compressed group lacks its prefix");
 			if (compressed && Array.from(state.frames.peek()).some((frame) => frame instanceof Chunked))
 				throw new ProtocolViolation("compressed group holds a streamed frame");
-			// A frame written before the track chose compression is encoded and sent whole too.
-			if (compressed && Array.from(state.frames.peek()).some((frame) => !encodable(frame.payload.byteLength)))
-				throw new FrameTooLarge();
 			state.compressed = compressed;
 			if (!compressed) return;
 			const flate = new Compression();
@@ -708,8 +704,6 @@ export class Producer {
 		const frame = { payload: EMPTY, timestamp };
 		const flate = this.#state.flate;
 		if (flate) {
-			// A compressed frame is encoded whole once written, as `writeFrame` does.
-			if (!encodable(size)) throw new FrameTooLarge();
 			const scaled = this.#rescale(frame);
 			const commits = this.#admit(scaled);
 			const pending: OpenFrame = {
@@ -774,16 +768,13 @@ export class Producer {
 
 	#writeFrame(frame: Frame, inflated?: number) {
 		if (this.#meta) throw new Error("a metadata group holds no payload");
-		// A plain frame written whole is the writer's own buffer, at any size. A compressed one
-		// is sent whole, so its slice must fit: a received one as declared, a local one encoded.
-		const size = frame.payload.byteLength;
-		if (this.#state.flate && (inflated === undefined ? !encodable(size) : size > MAX_FRAME_BYTES))
-			throw new FrameTooLarge();
-		if ((inflated ?? 0) > MAX_FRAME_BYTES) throw new FrameTooLarge();
-		frame = this.#rescale(frame);
-		const commits = this.#admit(frame);
+		// A frame written whole is the writer's own buffer, at any size, compressed or not. A
+		// received slice is held to what its declared plain size allows.
 		if (inflated !== undefined && (!this.#state.flate || !Number.isSafeInteger(inflated) || inflated < 0))
 			throw new ProtocolViolation("unexpected inflated frame size");
+		if (inflated !== undefined && !acceptable(frame.payload.byteLength, inflated)) throw new FrameTooLarge();
+		frame = this.#rescale(frame);
+		const commits = this.#admit(frame);
 
 		const created = now();
 		frame = new Landed(frame, created);

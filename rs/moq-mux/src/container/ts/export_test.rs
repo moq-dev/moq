@@ -1756,6 +1756,83 @@ fn ac3_frame(k: u8) -> Vec<u8> {
 	frame
 }
 
+/// DVB AC-3 (private data named by its AC-3 descriptor) imports as a decoded `.ac3` rendition
+/// whose entry keeps the descriptor, so the export re-announces it as DVB private data rather than
+/// under ATSC's 0x81, and a re-import reads back every sync frame.
+#[tokio::test(start_paused = true)]
+async fn dvb_ac3_roundtrips_as_private_data() {
+	const PMT_PID: u16 = 0x20;
+	const AUDIO_PID: u16 = 0x101;
+	let mut mux = super::fixture::Mux::default();
+	mux.pat(&[(1, PMT_PID)])
+		.pmt_with(PMT_PID, 1, AUDIO_PID, &[(0x06, AUDIO_PID, &[0x6a, 0x01, 0x00])], 0);
+	// Three 32 ms frames (1536 samples at 48 kHz) to a PES, each PES behind a PCR.
+	for i in 0..8u64 {
+		let pts = 90_000 + i * 3 * 2_880;
+		mux.packet(AUDIO_PID, super::fixture::Flags::pcr((pts - 9_000) * 300));
+		let payload: Vec<u8> = (0..3).flat_map(|k| ac3_frame((i * 3 + k) as u8)).collect();
+		mux.whole(
+			AUDIO_PID,
+			&pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, pts), 0, &payload),
+		);
+	}
+
+	let import = |data: &[u8]| {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode(data).unwrap();
+		import.finish_in_place().unwrap();
+		(consumer, catalog, import)
+	};
+	let frames = async |consumer: &moq_net::broadcast::Consumer, catalog: &crate::catalog::Producer<tscat::Ext>| {
+		let snapshot = catalog.snapshot();
+		let (name, config) = snapshot.audio.renditions.iter().next().expect("an AC-3 rendition");
+		assert_eq!(config.codec.to_string(), "ac-3");
+		read_frames(consumer, name, Kind::Audio).await
+	};
+
+	let (consumer, catalog, _import) = import(&mux.bytes());
+	let ingested = frames(&consumer, &catalog).await;
+	assert_eq!(ingested.len(), 24, "every sync frame");
+	assert!(
+		ingested
+			.iter()
+			.enumerate()
+			.all(|(k, frame)| *frame == ac3_frame(k as u8))
+	);
+
+	let ts = drain_with(
+		open_ts(
+			crate::source::announced(&consumer).await,
+			crate::catalog::CatalogFormat::Hang,
+			RECORDING_MAX_AGE,
+		)
+		.await
+		.unwrap(),
+	)
+	.await;
+	assert_packet_aligned(&ts);
+	let mut reader = TsPacketReader::new(Cursor::new(ts.as_ref()));
+	let pmt = loop {
+		let packet = reader.read_ts_packet().unwrap().expect("a PMT");
+		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
+			break pmt;
+		}
+	};
+	assert_eq!(pmt.es_info.len(), 1);
+	assert_eq!(pmt.es_info[0].stream_type, StreamType::Mpeg2PacketizedData);
+	assert!(pmt.es_info[0].descriptors.iter().any(|d| d.tag == 0x6a));
+
+	let (consumer, catalog, _import) = import(&ts);
+	assert_eq!(frames(&consumer, &catalog).await, ingested, "every sync frame survives");
+}
+
 /// Full SCTE-35 round-trip: import `bbb.ts` (real H.264 + AAC) into a broadcast
 /// that also carries a `.scte35` cue track, export to TS, re-import, and assert
 /// the splice_info_section came back byte-for-byte. The PMT must advertise the
@@ -11748,7 +11825,8 @@ async fn placed_pes_refuses_an_ambiguous_entry() {
 	assert!(err.to_string().contains("media rendition"), "{err}");
 }
 
-/// DVB AC-3 carried whole keeps every sync frame of a PES in it, unsplit.
+/// DVB AC-3 carried whole, as imports before it was decoded wrote it, keeps every sync frame of a
+/// PES in it, unsplit.
 #[tokio::test(start_paused = true)]
 async fn placed_ac3_pes_keeps_its_sync_frames_together() {
 	let payload: Vec<u8> = (0..3).flat_map(ac3_frame).collect();

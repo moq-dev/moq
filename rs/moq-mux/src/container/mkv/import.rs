@@ -165,6 +165,17 @@ struct MkvTrack {
 	record: Option<Record>,
 	/// Where an audio track's open group closes.
 	join: crate::container::Join,
+	/// The CEA-608 captions an H.264 or H.265 track's SEI carries.
+	captions: Option<Box<Captioned>>,
+}
+
+/// The CEA-608 captions of a video track, read from its frames as they stream in and published as
+/// `cea608` text tracks while the SEI stays in the video.
+struct Captioned {
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+	/// The open frame's presentation time and keyframe flag.
+	open: Option<(Timestamp, bool)>,
 }
 
 struct Record {
@@ -361,7 +372,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	/// [`Cmaf`](hang::catalog::Container::Cmaf) is refused when the first track is declared, since a
 	/// block's payload streams into its frame.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
@@ -690,10 +702,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				TrackKind::Audio => crate::container::Kind::Audio,
 			},
 		)?;
+		let mut captions = None;
 		let (media, record) = match kind {
 			TrackKind::Video => {
 				let mut config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
 				config.container = self.container.clone();
+				let record = codec_private.as_deref().unwrap_or_default();
+				let captioned = match config.codec {
+					VideoCodec::H264(_) => Some((
+						crate::codec::cea608::avcc_length_size(record),
+						crate::codec::cea608::Codec::H264,
+					)),
+					VideoCodec::H265(_) => Some((
+						crate::codec::cea608::hvcc_length_size(record),
+						crate::codec::cea608::Codec::H265,
+					)),
+					_ => None,
+				};
+				captions = captioned.map(|(length_size, codec)| {
+					Box::new(Captioned {
+						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+						captions: {
+							let mut captions = crate::container::captions::Captions::new(self.catalog.clone(), codec);
+							captions.declare((codec.record)(record));
+							captions
+						},
+						open: None,
+					})
+				});
 				match config.codec {
 					VideoCodec::H264(_) | VideoCodec::H265(_) => {
 						let record = Record { config, keyframe: None };
@@ -717,6 +753,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				track: media,
 				record,
 				join: crate::container::Join::default(),
+				captions,
 			},
 		);
 
@@ -924,6 +961,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
 					}
+					if let Some(captioned) = &mut track.captions {
+						// A frame a failed block cut short leaves no captions.
+						captioned.scanner.finish();
+						captioned.open = Some((timestamp, keyframe));
+					}
 					frames.open.insert(frame)
 				}
 			};
@@ -936,6 +978,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				{
 					scan.scan(bytes);
 				}
+				if let Some(captioned) = &mut track.captions {
+					captioned.scanner.push(bytes);
+				}
 			}
 			chunk = rest;
 			if frame.remaining() > 0 {
@@ -943,6 +988,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			let frame = frames.open.take().expect("a frame is open");
 			track.track.commit(frame)?;
+			if let Some(captioned) = &mut track.captions
+				&& let Some((timestamp, keyframe)) = captioned.open.take()
+			{
+				let access = captioned.scanner.finish();
+				captioned.captions.push(timestamp, None, keyframe, access);
+			}
 			if let Some(Record {
 				mut config,
 				keyframe: Some(scan),
@@ -1055,6 +1106,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.tracks.values_mut() {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
 			// is given up, so none is left taking frames.
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.end();
+			}
 			result = result.and(track.track.end());
 		}
 		match &result {
