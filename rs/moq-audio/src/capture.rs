@@ -489,13 +489,13 @@ impl Microphone {
 
 		// The callback runs on cpal's realtime audio thread. Every format writes
 		// into the same preallocated bounded pool.
-		let mut clock = StreamClock::default();
+		let mut clock = StreamClock::new(layout);
 		let stream = match sample_format {
 			cpal::SampleFormat::F32 => {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[f32], info| writer.write_f32(data, clock.capture(info, Instant::now())),
+					move |data: &[f32], info| writer.write_f32(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -504,7 +504,7 @@ impl Microphone {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[i16], info| writer.write_i16(data, clock.capture(info, Instant::now())),
+					move |data: &[i16], info| writer.write_i16(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -513,7 +513,7 @@ impl Microphone {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[u16], info| writer.write_u16(data, clock.capture(info, Instant::now())),
+					move |data: &[u16], info| writer.write_u16(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -850,16 +850,33 @@ const MAX_DRIFT: u32 = 1_000;
 struct StreamClock {
 	/// The estimated instant of the last usable callback, and its stream timestamp.
 	anchor: Option<(Instant, cpal::StreamInstant)>,
+	/// The stream's layout, which sizes a callback the host timestamp cannot place.
+	channels: usize,
+	sample_rate: u32,
 }
 
 impl StreamClock {
-	/// The instant the callback's first sample was captured, for a callback running at `now`.
+	fn new(layout: Layout) -> Self {
+		Self {
+			anchor: None,
+			channels: layout.channels as usize,
+			sample_rate: layout.sample_rate,
+		}
+	}
+
+	/// The instant the first of `samples` interleaved samples was captured, for a callback
+	/// running at `now`.
 	///
-	/// `now` itself when the host timestamp cannot name one: the capture mark is after the
-	/// callback, or the delay is not a device buffer.
-	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant) -> Instant {
+	/// When the host timestamp cannot name one (the capture mark is after the callback, or
+	/// the delay is not a device buffer), the callback is placed to end at `now`, as
+	/// [`unstamped`] places any buffer without a capture time.
+	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant, samples: usize) -> Instant {
 		let timestamp = info.timestamp();
-		self.place(timestamp.callback, timestamp.capture, now).unwrap_or(now)
+		self.place(timestamp.callback, timestamp.capture, now)
+			.unwrap_or_else(|| {
+				let frames = samples.checked_div(self.channels).unwrap_or(0);
+				unstamped(now, None, frames, self.sample_rate)
+			})
 	}
 
 	fn place(&mut self, callback: cpal::StreamInstant, capture: cpal::StreamInstant, now: Instant) -> Option<Instant> {
@@ -875,6 +892,22 @@ impl StreamClock {
 		self.anchor = Some((at, callback));
 		at.checked_sub(delay)
 	}
+}
+
+/// The instant the first of `frames` frames at `sample_rate` was captured, for a buffer that
+/// carries no usable capture time and was read at `read`.
+///
+/// Every sample was captured by the read, so the buffer is placed to end there, or at `next`,
+/// the start of the buffer read after it, when that is earlier. The estimate still runs late
+/// by the buffer's delivery delay, but it never places audio received before an unmute, or
+/// queued behind audio that was, after the unmute.
+fn unstamped(read: Instant, next: Option<Instant>, frames: usize, sample_rate: u32) -> Instant {
+	let end = next.map_or(read, |next| next.min(read));
+	let Some(micros) = (frames as u128 * 1_000_000).checked_div(u128::from(sample_rate)) else {
+		return end;
+	};
+	let length = Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX));
+	end.checked_sub(length).unwrap_or(end)
 }
 
 /// End capture on a fatal stream error. One the stream survives, such as an overrun, may still
@@ -1052,6 +1085,58 @@ mod tests {
 
 	fn stream(millis: u64) -> cpal::StreamInstant {
 		cpal::StreamInstant::from_millis(millis)
+	}
+
+	/// A callback the host timestamp cannot place, even one larger than a pool buffer, ends
+	/// where it arrived, so no piece of it reads as captured after the arrival and an unmute
+	/// after it skips all of it.
+	#[tokio::test]
+	async fn an_unplaceable_callback_ends_where_it_arrived() {
+		let mut clock = StreamClock::new(Layout {
+			sample_rate: 48_000,
+			channels: 1,
+		});
+		// A capture mark after the callback names no capture instant.
+		let info = cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+			callback: stream(10),
+			capture: stream(11),
+		});
+		let (mut writer, _errors, mut reader) = reader();
+		let arrived = Instant::now().saturating_add(Duration::from_secs(1));
+		// Two pool buffers, 170.666 ms at 48 kHz.
+		let input = vec![0.25f32; 8_192];
+		writer.write_f32(&input, clock.capture(&info, arrived, input.len()));
+
+		let first = reader.rx.recv().await.unwrap();
+		let second = reader.rx.recv().await.unwrap();
+		assert_eq!(
+			first.captured,
+			arrived.checked_sub(Duration::from_micros(170_666)).unwrap()
+		);
+		assert_eq!(
+			second.captured,
+			first.captured.saturating_add(Duration::from_micros(85_333))
+		);
+		assert!(
+			second.captured < arrived,
+			"the callback's tail reads as captured after it arrived"
+		);
+	}
+
+	/// A buffer without a capture time ends when it was read, or where the next one starts
+	/// if that is earlier.
+	#[test]
+	fn an_unstamped_buffer_ends_by_its_read_and_the_next_buffer() {
+		let read = Instant::now().saturating_add(Duration::from_secs(1));
+		let ten = Duration::from_millis(10);
+		assert_eq!(unstamped(read, None, 480, 48_000), read.checked_sub(ten).unwrap());
+		let next = read.checked_sub(ten * 5).unwrap();
+		assert_eq!(unstamped(read, Some(next), 480, 48_000), next.checked_sub(ten).unwrap());
+		assert_eq!(
+			unstamped(read, Some(read.saturating_add(ten)), 480, 48_000),
+			read.checked_sub(ten).unwrap()
+		);
+		assert_eq!(unstamped(read, None, 480, 0), read, "a buffer of no rate has no length");
 	}
 
 	#[test]

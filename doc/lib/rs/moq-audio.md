@@ -55,7 +55,10 @@ silent: libopus decides when speech stops, the track declares the end as a
 push-to-talk mute does, and players fill the pause with comfort noise.
 `encode::Publication::set_muted` declares that end on any capture encode: subscribers stay
 subscribed, nothing captured while muted is encoded or retained, the level keeps measuring the
-input, and the unmuted audio resumes at its capture instant. There is no AAC encoder, so an
+input, and the unmuted audio resumes at its capture instant. A source that gives no capture
+time, such as macOS system audio, is placed by when the audio arrived, so the first buffer
+after an unmute can carry up to its delivery delay of audio from just before it. There is no
+AAC encoder, so an
 AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a

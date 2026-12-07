@@ -9,14 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `encode::Publication::set_muted` mutes a capture publication without ending
   its track. The track declares an end, as a voice encode's pause does, so
-  players stay subscribed and fill the pause with comfort noise; nothing
+  players stay subscribed and fill the pause with comfort noise. Nothing
   captured while muted is encoded or retained, even when the capture hands it
   over after the unmute, and the audio after the unmute is stamped at its
-  capture instant. `Publication::level` keeps measuring the
-  input while muted.
+  capture instant. A buffer without a usable host capture time is judged by
+  an estimate that runs late by its delivery delay, so a buffer received after
+  the unmute can open with up to that much audio from before it.
+  `Publication::level` keeps measuring the input while muted.
 - Capture audio without a usable host capture time (macOS system audio, a cpal
   callback whose timestamp can't be placed, a WASAPI timestamp error) is
-  stamped when the source receives it rather than when the encode reads it.
+  placed to end when the source receives it, rather than stamped when the
+  encode reads it. WASAPI packets that queued while the capture thread was
+  late are placed one behind another.
 - `encode::Producer::discontinuity` bounds the open group where its last packet
   ends before the marker, as a voice encode's pause does.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.

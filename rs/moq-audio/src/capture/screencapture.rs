@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 
 use crate::Error;
 
-use super::{Layout, Samples, channel};
+use super::{Layout, Samples, channel, unstamped};
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -54,9 +54,10 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 struct Buffer {
 	samples: Vec<f32>,
 	channels: u32,
-	/// When the handler received it. Stamped here rather than when read, so a buffer
-	/// still queued when a publication unmutes reads as captured before the unmute.
-	received: Instant,
+	/// When its first sample was captured, placed by [`unstamped`] to end when the handler
+	/// received it. Stamped there rather than when read, so a buffer still queued when a
+	/// publication unmutes reads as captured before the unmute.
+	captured: Instant,
 }
 
 /// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
@@ -180,7 +181,7 @@ impl SystemAudio {
 	/// the future to stop reading.
 	pub(super) async fn read(&mut self) -> Option<Samples> {
 		if let Some(buffer) = self.pending.take() {
-			return Some(Samples::timed(buffer.samples, false, 0, buffer.received));
+			return Some(Samples::timed(buffer.samples, false, 0, buffer.captured));
 		}
 
 		let buffer = self.rx.recv().await?;
@@ -189,7 +190,7 @@ impl SystemAudio {
 			buffer.samples,
 			dropped.is_some(),
 			dropped.unwrap_or(0),
-			buffer.received,
+			buffer.captured,
 		))
 	}
 }
@@ -283,11 +284,13 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	// One buffer means it's already interleaved, and that buffer's own
 	// mNumberChannels says how many are woven in; otherwise it's one plane per
 	// channel and we weave them.
+	let sample_rate = asbd.mSampleRate as u32;
 	if let [only] = buffers {
+		let frames = planes[0].len() / (only.mNumberChannels as usize).max(1);
 		return Some(Buffer {
 			samples: planes[0].to_vec(),
 			channels: only.mNumberChannels,
-			received,
+			captured: unstamped(received, None, frames, sample_rate),
 		});
 	}
 
@@ -301,7 +304,7 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	Some(Buffer {
 		samples: out,
 		channels: planes.len() as u32,
-		received,
+		captured: unstamped(received, None, frames, sample_rate),
 	})
 }
 

@@ -230,6 +230,12 @@ impl Publication {
 	/// buffer captured after it, stamped at its capture instant like every other,
 	/// so the audio stays on the clock its video uses across the pause.
 	///
+	/// A buffer is judged by its first sample's capture instant. Where the host gives none
+	/// (macOS system audio, a cpal callback whose timestamp can't be placed, a WASAPI
+	/// timestamp error), the source places the buffer to end when it received it, which runs
+	/// late by the delay between capturing its last sample and receiving it. A buffer received
+	/// after the unmute can then open with up to that much audio captured just before it.
+	///
 	/// The capture keeps reading and [`level`](Self::level) keeps measuring. A mute set before
 	/// the [`Driver`] runs publishes nothing until unmuted.
 	pub fn set_muted(&self, muted: bool) {
@@ -498,7 +504,9 @@ impl Muting {
 	}
 
 	/// Whether a buffer captured at `captured` stays unpublished under the applied mute: one
-	/// captured while muted, or before the last unmute.
+	/// captured while muted, or before the last unmute. A source that places a buffer by when
+	/// it received it gives a `captured` that can run late by the delivery delay, so a buffer
+	/// that passes can open with up to that much audio from before the unmute.
 	fn skips(&self, captured: Instant) -> bool {
 		self.applied.muted || self.applied.unmuted.is_some_and(|unmuted| captured < unmuted)
 	}
