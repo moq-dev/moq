@@ -60,11 +60,14 @@ async fn pins_and_the_floor_serve_a_subscriber_after_pressure() {
 	.expect("publisher connects");
 
 	// A segmenter inside the relay, reading the track from the relay's own origin.
-	let relayed = kio::clock::timeout(TIMEOUT, cluster.origin.consume().follow("cam", None).unwrap().available())
-		.await
-		.expect("the broadcast reaches the relay")
-		.expect("routable")
-		.expect("a broadcast");
+	let relayed = kio::clock::timeout(
+		TIMEOUT,
+		cluster.origin.consume().follow("cam", None).unwrap().available(),
+	)
+	.await
+	.expect("the broadcast reaches the relay")
+	.expect("routable")
+	.expect("a broadcast");
 	let segmenter = relayed.track("video").expect("track handle");
 	let mut reading = kio::clock::timeout(TIMEOUT, segmenter.subscribe(None))
 		.await
@@ -87,7 +90,11 @@ async fn pins_and_the_floor_serve_a_subscriber_after_pressure() {
 			.expect("track open");
 		assert_eq!(group.start, second * 1000);
 		if second == 4 {
-			pin = Some(segmenter.pin(2000..5000).expect("the default pin budget fits a segment"));
+			pin = Some(
+				segmenter
+					.pin(2000..5000)
+					.expect("the default pin budget fits a segment"),
+			);
 		}
 		kio::clock::sleep(Duration::from_secs(1)).await;
 	}
@@ -118,8 +125,7 @@ async fn pins_and_the_floor_serve_a_subscriber_after_pressure() {
 	let mut segment = Range::from(Start::Time(2000));
 	segment.end = Some(4000);
 	// With no staleness bound, since these are history by design.
-	let subscription = Subscription::default()
-		.with_ranges([segment, Range::from(Start::Time(6000))]);
+	let subscription = Subscription::default().with_ranges([segment, Range::from(Start::Time(6000))]);
 	let mut subscriber = kio::clock::timeout(TIMEOUT, remote.track("video").expect("track").subscribe(subscription))
 		.await
 		.expect("subscribing hung")

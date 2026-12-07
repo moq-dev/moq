@@ -457,7 +457,11 @@ mod tests {
 			pins: Some(Size::NONE),
 			..Default::default()
 		};
-		let err = none.init().err().expect("an unbounded pin budget is refused").to_string();
+		let err = none
+			.init()
+			.err()
+			.expect("an unbounded pin budget is refused")
+			.to_string();
 		assert!(err.contains("cache.pins"), "{err}");
 
 		let off = Config {

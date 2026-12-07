@@ -4147,7 +4147,11 @@ impl TrackState {
 			return;
 		};
 		let latest = latest.arrived;
-		if let Some(slot) = self.lookup.get(&demoted).filter(|slot| slot.visible && !slot.is_aborted()) {
+		if let Some(slot) = self
+			.lookup
+			.get(&demoted)
+			.filter(|slot| slot.visible && !slot.is_aborted())
+		{
 			let key = (demoted, slot.stamp);
 			if self.cache.floor_admit(slot.cache_size(), self.floor.listed) {
 				self.floor.listed = true;

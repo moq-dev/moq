@@ -58,7 +58,11 @@ fn a_pin_survives_pressure_until_it_lapses() {
 
 	pool.step(cache::DEFAULT_EXPIRY - Duration::from_secs(1));
 	pool.resize(0);
-	assert_eq!(cached(&producer, 0..8), vec![2, 3, 7], "the pin holds within its retention");
+	assert_eq!(
+		cached(&producer, 0..8),
+		vec![2, 3, 7],
+		"the pin holds within its retention"
+	);
 
 	pool.step(Duration::from_secs(1));
 	pool.resize(0);
@@ -157,8 +161,15 @@ fn the_floor_survives_pressure() {
 	paced(&mut producer, &pool, 10);
 	// Groups arrived a second apart: 4 through 8 span the five seconds behind the edge at 9.
 	assert_eq!(producer.state.read().floor_len(), 5);
-	assert!(pool.pinned() >= 6 * GROUP, "the metric counts the floor: {}", pool.pinned());
-	assert!(broadcast.edges.used() >= 5 * GROUP, "the session's budget bills the floor");
+	assert!(
+		pool.pinned() >= 6 * GROUP,
+		"the metric counts the floor: {}",
+		pool.pinned()
+	);
+	assert!(
+		broadcast.edges.used() >= 5 * GROUP,
+		"the session's budget bills the floor"
+	);
 
 	pool.resize(0);
 	assert_eq!(cached(&producer, 0..10), (4..10).collect::<Vec<_>>());
@@ -225,15 +236,29 @@ fn an_unbudgeted_sessions_floors_go_once_they_no_longer_fit() {
 	}
 	let floors = pool.pinned();
 	pool.resize(floors + 1_000);
-	assert_eq!(cached(&a, 0..8), (2..8).collect::<Vec<_>>(), "the floor fits, so it stays");
+	assert_eq!(
+		cached(&a, 0..8),
+		(2..8).collect::<Vec<_>>(),
+		"the floor fits, so it stays"
+	);
 	assert_eq!(cached(&b, 0..8), (2..8).collect::<Vec<_>>());
 
 	// Below the floors, they are evicted like any other group, as far as the target needs.
 	pool.resize(floors - 1);
-	assert!(pool.pinned() < floors, "the metric no longer counts a floor it would not keep");
-	assert!(cached(&a, 0..8).len() + cached(&b, 0..8).len() < 12, "a floor group went");
+	assert!(
+		pool.pinned() < floors,
+		"the metric no longer counts a floor it would not keep"
+	);
+	assert!(
+		cached(&a, 0..8).len() + cached(&b, 0..8).len() < 12,
+		"a floor group went"
+	);
 	pool.resize(0);
-	assert_eq!(cached(&a, 0..8), vec![7], "past the target the floor goes, the live edge stays");
+	assert_eq!(
+		cached(&a, 0..8),
+		vec![7],
+		"past the target the floor goes, the live edge stays"
+	);
 	assert_eq!(cached(&b, 0..8), vec![7]);
 }
 

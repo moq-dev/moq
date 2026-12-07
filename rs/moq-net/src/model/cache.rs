@@ -335,6 +335,7 @@ impl Pool {
 	}
 
 	/// Bytes consumer pins hold.
+	#[cfg(test)]
 	pub(super) fn pins(&self) -> u64 {
 		self.inner.pins.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
@@ -1015,6 +1016,7 @@ type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
 	pub(crate) fn new(limit: Option<u64>) -> Self {
 		let budget = limit.map(|limit| {
 			Arc::new(EdgesInner {
@@ -1037,6 +1039,7 @@ impl Edges {
 	}
 
 	/// Keep `history` of each track's recent groups as a floor behind its live edge.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
 	pub(crate) fn with_history(mut self, history: Duration) -> Self {
 		self.history = history;
 		self
