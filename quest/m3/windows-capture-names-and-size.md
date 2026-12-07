@@ -25,10 +25,6 @@ Public API: none. Wire: none.
 
 - windows - requires a Windows host to verify DisplayConfig, WGC window filtering, and Media Foundation camera modes
 
-## Required
-
-- [A capture listing a picker can draw](/quest/0.23.0/capture-list.md) - modifies the same Windows listing files (`wgc/native.rs`, `mediafoundation.rs`)
-
 ## Closes
 
 - [#10287](https://github.com/moq-dev/moq/issues/10287)

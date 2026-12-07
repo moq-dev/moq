@@ -24,7 +24,9 @@ Re-land from that PR's diff once the API phase opens: put `unsafe` back on
 both signatures, wrap each call (the wgpu exporter in
 `render/export/vulkan.rs`, the CARLA bridge's `Source::import` and
 `Job::publish`, and the CUDA and Vulkan tests) in `unsafe {}`, and turn their
-`Slot contract:` comments back into `SAFETY:` comments. Restore "The unsafe
+`Slot contract:` comments back into `SAFETY:` comments, and drop "(not yet
+`unsafe`)" from the importer's `SAFETY:` comments in
+`encode/backend/vulkan/import.rs`. Restore "The unsafe
 constructor" in `rs/moq-video/README.md`. It is breaking, so the PR title
 takes `!` and its Impact says how to migrate (wrap the calls in `unsafe` and
 uphold the `# Safety` contract). Tracked with the other 0.22 additive
