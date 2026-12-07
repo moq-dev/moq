@@ -133,8 +133,9 @@ extension Json {
     /// Write side of a JSON stream track (lossless append-log).
     ///
     /// Every `append` is preserved and delivered in order. Released unfinished, it ends its
-    /// track cleanly while nobody reads it; once it appended a record, a reader still reading
-    /// reads `Dropped`.
+    /// track cleanly while nobody reads it. A log has a single incarnation, so don't release and
+    /// recreate one a reader may still want under the same name: keep it while idle, or use a
+    /// fresh name or broadcast.
     public final class StreamProducer<Value: Encodable>: Sendable {
         let ffi: MoqJsonStreamProducer
 
@@ -199,8 +200,9 @@ extension Json {
     ///
     /// The window rolls to new groups that restate the records it retains, so a reader can join at
     /// any point. Not advertised in the broadcast's catalog; a reader names the track. Released
-    /// unfinished, it ends its track cleanly while nobody reads it; once it pushed a record, a
-    /// reader still reading reads `Dropped`.
+    /// unfinished, it ends its track cleanly while nobody reads it. A window has a single
+    /// incarnation, so don't release and recreate one a reader may still want under the same name:
+    /// keep it while idle, or use a fresh name or broadcast.
     public final class WindowProducer<Value: Encodable>: Sendable {
         let ffi: MoqJsonWindowProducer
 
@@ -255,6 +257,8 @@ extension Json {
         /// These records will never be delivered: they were pushed and dropped while this reader
         /// was behind, or fell outside the producer's checkpoint when it joined.
         case skip(Range<UInt64>)
+        /// A kind this version cannot name yet: read past it.
+        case unknown
     }
 
     /// Read side of a JSON window track. Iterating yields each change in order with its
@@ -280,6 +284,7 @@ extension Json {
             case .push(let index, let value): event = .push(index: index, value: try decodeJson(value))
             case .pop(let start, let end): event = .pop(start..<end)
             case .skip(let start, let end): event = .skip(start..<end)
+            case .unknown: event = .unknown
             }
             return Timed(value: event, timestamp: timed.timestamp)
         }

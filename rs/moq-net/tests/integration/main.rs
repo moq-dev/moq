@@ -108,6 +108,7 @@ mod switch_frame_cap;
 mod synced;
 mod time_keyed_start;
 mod time_start_fill;
+mod timestamp_ids;
 mod track_abort_over_session;
 mod track_info_cancel;
 mod track_stream_demand;
@@ -147,7 +148,7 @@ impl WithMax for moq_net::track::Subscription {
 					None => Start::Oldest,
 				},
 				Start::Live { min, .. } => Start::Live { min, max },
-				Start::Time(time) => Start::Time(time),
+				start => start,
 			};
 		}
 		self

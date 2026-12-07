@@ -1,6 +1,5 @@
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
-import * as Util from "@moq/hang/util";
 import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
 import { base64ToBytes } from "./base64.ts";
@@ -107,12 +106,12 @@ function codecAudio(
 	init: Uint8Array | undefined,
 ): { sampleRate: number; numberOfChannels: number } | undefined {
 	if (!init) return undefined;
-	if (Util.Aac.objectType(codec) !== undefined) return Util.Aac.parseConfig(init);
+	if (Catalog.Aac.objectType(codec) !== undefined) return Catalog.Aac.parseConfig(init);
 	if (codec !== "opus") return undefined;
 	try {
 		// Opus decodes at 48 kHz, whatever rate the OpusHead says the source had.
-		const numberOfChannels = Util.Opus.channelCount(init);
-		return numberOfChannels > 0 ? { sampleRate: Util.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
+		const numberOfChannels = Catalog.Opus.channelCount(init);
+		return numberOfChannels > 0 ? { sampleRate: Catalog.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -139,6 +138,7 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
+		lang: track.lang,
 		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
 		numberOfChannels: positive(
 			"channelConfig",
@@ -146,7 +146,7 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		),
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
-		warmup: track.codec === "opus" ? u53(Util.Opus.WARMUP) : undefined,
+		warmup: track.codec === "opus" ? u53(Catalog.Opus.WARMUP) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
 	};

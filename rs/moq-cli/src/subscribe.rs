@@ -520,18 +520,17 @@ impl Subscribe {
 		// length-prefixed ones are rewritten to Annex-B; AAC
 		// is re-framed as ADTS. `fragment_duration` does not apply to TS. The catalog stream
 		// selects the `mpegts` catalog extension so undecoded elementary streams
-		// (SCTE-35, teletext, DVB AC-3, ...) are re-emitted verbatim on their PIDs.
+		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
 		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay);
 		if let Some(mux_rate) = self.args.mux_rate {
-			ts = ts.with_mux_rate(mux_rate);
+			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
 		}
 
 		// A TS byte stream carries no per-frame timing, so delivery time is the only
-		// carrier of each frame's spacing (#2984). The export lays each slice of the PCR
-		// grid out at its time on its own clock, which follows the source's, so each is
-		// written as it comes. The path's announcements carry it across the broadcast's
-		// returns, as they drive a player.
+		// carrier of each run's spacing (#2984). The export paces runs within each PCR
+		// interval, so each is written and flushed as it comes. The path's announcements
+		// carry it across the broadcast's returns, as they drive a player.
 		let mut ts = moq_mux::container::ts::Follower::new(ts)?
 			.with_follow(self.args.follow)
 			.with_stitch(self.args.stitch);

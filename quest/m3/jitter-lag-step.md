@@ -10,8 +10,7 @@ fails on a one-off step it can absorb. Concretely: `moq export ts
 --passthrough --delay 2s` fed a clip with a 1 s or 2.5 s pause, whether the
 export has run 7.5 s or 120 s, carries the rest of the clip and doesn't
 report a drift error. A lag that resync can't explain fails the export
-loudly, so a supervisor restarts it. Out of scope: TS pacing and the PCR
-grid, which [ts-export-pace](/quest/m3/ts-export-pace.md) owns.
+loudly, so a supervisor restarts it. Out of scope: TS pacing and the PCR grid.
 
 ## Plan
 
@@ -109,7 +108,3 @@ Verify with the mock-clock `drift` harness in `jitter.rs`:
 ## Closes
 
 - [#9787](https://github.com/moq-dev/moq/issues/9787) - the export drops every object after a lag step, and a young export fails on one
-
-## Related
-
-- [TS export pacing](/quest/m3/ts-export-pace.md) - changes the same release path; expect merge conflicts only

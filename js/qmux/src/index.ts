@@ -5,7 +5,9 @@ export type { ReceiveStream } from "./recv.ts";
 export type {
 	AcceptOptions,
 	BidirectionalStream,
+	CloseInfo,
 	Config,
+	Datagrams,
 	SendStream,
 	SendStreamOptions,
 	SendStreamStats,

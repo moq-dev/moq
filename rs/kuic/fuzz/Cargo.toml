@@ -62,6 +62,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "endpoint"
+path = "fuzz_targets/endpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_wire"
+path = "fuzz_targets/mux_wire.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 kuic = { workspace = true, features = ["fuzz"] }
 libfuzzer-sys = "0.4"

@@ -81,8 +81,12 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 	let mut config = hang::catalog::VideoConfig::new(AV1 {
 		profile: (av1c[1] >> 5) & 0x07,
 		level: av1c[1] & 0x1f,
-		tier: if ((av1c[2] >> 7) & 0x01) == 1 { 'H' } else { 'M' },
-		bitdepth: bitdepth(twelve_bit, high_bitdepth),
+		tier: if ((av1c[2] >> 7) & 0x01) == 1 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
+		bit_depth: bitdepth(twelve_bit, high_bitdepth),
 		mono_chrome: ((av1c[2] >> 4) & 0x01) == 1,
 		chroma_subsampling_x: ((av1c[2] >> 3) & 0x01) == 1,
 		chroma_subsampling_y: ((av1c[2] >> 2) & 0x01) == 1,
@@ -104,8 +108,12 @@ pub(crate) fn av1_from_av1c(av1c: &mp4_atom::Av1c) -> AV1 {
 	AV1 {
 		profile: av1c.seq_profile,
 		level: av1c.seq_level_idx_0,
-		tier: if av1c.seq_tier_0 { 'H' } else { 'M' },
-		bitdepth: bitdepth(av1c.twelve_bit, av1c.high_bitdepth),
+		tier: if av1c.seq_tier_0 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
+		bit_depth: bitdepth(av1c.twelve_bit, av1c.high_bitdepth),
 		mono_chrome: av1c.monochrome,
 		chroma_subsampling_x: av1c.chroma_subsampling_x,
 		chroma_subsampling_y: av1c.chroma_subsampling_y,
@@ -124,11 +132,11 @@ pub(crate) fn av1_from_av1c(av1c: &mp4_atom::Av1c) -> AV1 {
 /// transfer characteristics, matrix coefficients, full range) have no slot in
 /// av1C; they live in the sequence header OBU instead.
 pub(crate) fn av1c_from_av1(av1: &AV1) -> mp4_atom::Av1c {
-	let (twelve_bit, high_bitdepth) = bitdepth_flags(av1.bitdepth);
+	let (twelve_bit, high_bitdepth) = bitdepth_flags(av1.bit_depth);
 	mp4_atom::Av1c {
 		seq_profile: av1.profile,
 		seq_level_idx_0: av1.level,
-		seq_tier_0: av1.tier == 'H',
+		seq_tier_0: av1.tier == hang::catalog::Tier::High,
 		high_bitdepth,
 		twelve_bit,
 		monochrome: av1.mono_chrome,
@@ -184,8 +192,8 @@ mod tests {
 		let av1 = AV1 {
 			profile: 0,
 			level: 8,
-			tier: 'H',
-			bitdepth: 10,
+			tier: hang::catalog::Tier::High,
+			bit_depth: 10,
 			mono_chrome: false,
 			chroma_subsampling_x: true,
 			chroma_subsampling_y: true,
@@ -210,7 +218,7 @@ mod tests {
 		assert_eq!(back.profile, av1.profile);
 		assert_eq!(back.level, av1.level);
 		assert_eq!(back.tier, av1.tier);
-		assert_eq!(back.bitdepth, av1.bitdepth);
+		assert_eq!(back.bit_depth, av1.bit_depth);
 		assert_eq!(back.mono_chrome, av1.mono_chrome);
 		assert_eq!(back.chroma_subsampling_x, av1.chroma_subsampling_x);
 		assert_eq!(back.chroma_subsampling_y, av1.chroma_subsampling_y);

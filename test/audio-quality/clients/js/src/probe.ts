@@ -63,7 +63,7 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 
 	const signals = new Effect();
 	// Peeking does not request PROBE reports on an audio-only page.
-	signals.subscribe(watch.connection.probe, () => {});
+	signals.watch(watch.connection.probe, () => {});
 
 	// Stall changes are taken as they happen: a re-stall shorter than the sample grid is exactly the
 	// one a 250 ms read would miss, and it is what tells a stall from an underrun.

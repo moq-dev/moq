@@ -267,3 +267,11 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
 });
+
+test("a refusal root reads normalized, and as absent when no path can spell it", () => {
+	expect(RefusalSchema.parse({ reason: "expired", root: "/rooms/123/" }).root).toBe("rooms/123");
+	expect(RefusalSchema.parse({ reason: "expired", root: "rooms/*" }).root).toBe("rooms/*");
+	const unspellable = RefusalSchema.parse({ reason: "expired", root: "a".repeat(4097), tier: "edge" });
+	expect(unspellable).toEqual({ reason: "expired", tier: "edge" });
+	expect(unspellable.root).toBeUndefined();
+});

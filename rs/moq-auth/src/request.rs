@@ -152,6 +152,7 @@ pub(crate) fn random_id() -> String {
 /// moq-transport) or one attached in band.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Token {
 	/// The moq-transport Token Type, naming how [`value`](Self::value) is encoded.
 	pub kind: u64,
@@ -167,6 +168,14 @@ impl std::fmt::Debug for Token {
 }
 
 impl Token {
+	/// A credential of Token Type `kind` holding `value`.
+	pub fn new(kind: u64, value: impl Into<Vec<u8>>) -> Self {
+		Self {
+			kind,
+			value: value.into(),
+		}
+	}
+
 	/// Token Type 0: a format negotiated out of band; `moq auth serve` reads it as a JWT.
 	pub const OUT_OF_BAND: u64 = 0x0;
 	/// Token Type 1: a Common Access Token.
@@ -302,6 +311,7 @@ pub enum Role {
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Peer {
 	/// The first SAN DNS name, else the CN, else the fingerprint, so it is never empty.
 	///
@@ -324,6 +334,20 @@ pub struct Peer {
 	pub expires: Option<Wall>,
 	/// The issuer's distinguished name.
 	pub issuer: String,
+}
+
+impl Peer {
+	/// A peer named `name` whose leaf certificate hashes to `fingerprint`, with no chain,
+	/// expiry, or issuer yet.
+	pub fn new(name: impl Into<String>, fingerprint: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			fingerprint: fingerprint.into(),
+			chain: Vec::new(),
+			expires: None,
+			issuer: String::new(),
+		}
+	}
 }
 
 /// Byte totals for a session, both directions from the relay's point of view.

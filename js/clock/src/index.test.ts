@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 // biome-ignore lint/style/noRestrictedImports: a host task that bypasses the installed Manual clock.
 import { setTimeout as hostTimeout } from "node:timers/promises";
 import {
+	Clock,
 	Duration,
 	Elapsed,
 	type Installed,
@@ -117,6 +118,18 @@ test("wall time round-trips Unix milliseconds exactly", () => {
 	}
 	expect(() => Wall.unixMillis(-1)).toThrow(RangeError);
 	expect(() => Wall.unixMillis(Number.NaN)).toThrow(RangeError);
+});
+
+test("a captured clock keeps reading the clock installed when it was captured", async () => {
+	const first = manual();
+	const captured = Clock.current();
+	const second = manual();
+	await second.advance(Duration.millis(5));
+	expect(ns(captured.now())).toBe(0);
+	await first.advance(Duration.millis(2));
+	expect(ns(captured.now())).toBe(2_000_000);
+	for (const installed of installs.splice(0).reverse()) installed.close();
+	expect(ns(captured.now())).toBe(2_000_000);
 });
 
 test("manual reads and wall corrections share a clock without inventing elapsed time", () => {

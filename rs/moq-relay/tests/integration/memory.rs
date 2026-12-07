@@ -28,13 +28,13 @@ pub async fn connect(
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
 ) -> Result<moq_net::Session, moq_net::Error> {
-	connect_over(client, version, cluster, auth, moq_auth::Transport::Quic, None).await
+	connect_as(client, version, cluster, auth, moq_auth::Transport::Quic, None).await
 }
 
 /// [`connect`], reported to the decider as arriving over `transport`, whose handshake
 /// verified the peer as `identity`.
 #[cfg(feature = "test-support")]
-pub async fn connect_over(
+pub async fn connect_as(
 	client: moq_net::Client,
 	version: moq_net::Version,
 	cluster: &cluster::Cluster,
@@ -42,7 +42,34 @@ pub async fn connect_over(
 	transport: moq_auth::Transport,
 	identity: Option<String>,
 ) -> Result<moq_net::Session, moq_net::Error> {
-	let mut config = memory::Config::default();
+	let config = memory::Config::default();
+	let (session, driver) = dial(client, version, config, cluster, auth, transport, identity).await?;
+	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+	Ok(session)
+}
+
+/// [`connect`] over a link with `config`, returning the client's driver for the caller to run.
+#[cfg(feature = "test-support")]
+pub async fn connect_over(
+	client: moq_net::Client,
+	version: moq_net::Version,
+	config: memory::Config,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+) -> Result<(moq_net::Session, moq_net::Driver), moq_net::Error> {
+	dial(client, version, config, cluster, auth, moq_auth::Transport::Quic, None).await
+}
+
+#[cfg(feature = "test-support")]
+async fn dial(
+	client: moq_net::Client,
+	version: moq_net::Version,
+	mut config: memory::Config,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+	transport: moq_auth::Transport,
+	identity: Option<String>,
+) -> Result<(moq_net::Session, moq_net::Driver), moq_net::Error> {
 	config.protocol = Some(version.alpn().to_string());
 	let (client_link, relay_link) = memory::pair(config);
 
@@ -56,12 +83,10 @@ pub async fn connect_over(
 		Connection::accepted(request, cluster, auth).run().await;
 	}));
 
-	let (session, driver) = client
+	client
 		.with_versions(version.into())
 		.connect(moq_net::clock::Instant::now(), client_link)
-		.await?;
-	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
-	Ok(session)
+		.await
 }
 
 /// An `Auth` granting everything under `public`, `public_publish`, and

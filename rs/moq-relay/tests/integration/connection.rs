@@ -7,7 +7,7 @@ use std::time::Duration;
 use moq_net::stats;
 use moq_relay::sim;
 
-use crate::memory::{self, connect, connect_over, newest};
+use crate::memory::{self, connect, connect_as, newest};
 
 /// Long enough that only a hang reaches it; simulated time skips straight there.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,7 +29,7 @@ async fn an_accepted_sessions_identity_reaches_the_decider() {
 	});
 	let _session = kio::clock::timeout(
 		TIMEOUT,
-		connect_over(
+		connect_as(
 			moq_net::Client::new(),
 			newest(),
 			&cluster,

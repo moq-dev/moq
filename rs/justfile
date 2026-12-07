@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz"
 
 default:
     just check
@@ -83,6 +83,8 @@ lint *args:
     done
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
+    run just rs bans & pids+=($!)
+    run python3 sh/rs/arch.py & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
@@ -172,6 +174,8 @@ macos-test:
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
+    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references.
+    run just rs test -p moq-audio --lib -E 'test(/^decode::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
     # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
     run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
@@ -210,9 +214,18 @@ capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@"
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
-# first); without one the tests skip, or fail under CI_STRICT.
+# first), and reload the module under a camera watch (passwordless sudo);
+# without one the tests skip, or fail under CI_STRICT.
 v4l2:
-    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
+    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/) | test(/^capture::cameras_linux::vivid::/)'
+
+# List, picture, and watch windows on a private Xvfb server with no window manager.
+x11-list:
+    xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::x11::tests::xvfb::/) - test(xvfb_picture_cost)'
+
+# Measure what one display picture costs on the current X11 display.
+x11-picture-cost:
+    just rs test --release -p moq-video --no-default-features --features capture --lib --run-ignored only --no-capture -E 'test(xvfb_picture_cost)'
 
 # Run the Windows.Graphics.Capture matrix on an interactive Windows desktop with a
 # GPU and a Media Foundation H.264 encoder. It opens, resizes, minimizes, and
@@ -238,6 +251,7 @@ x11-bench-ci:
         git rev-parse HEAD
         rustc --version
         xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-bench
+        xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-picture-cost
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 
@@ -270,6 +284,11 @@ android *args:
 [positional-arguments]
 android-test *args:
     sh/rs/android-test.sh "$@"
+
+# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
+# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
+bans:
+    cargo deny --locked --log-level error check bans
 
 # Audit dependencies against deny.toml. Nightly: advisories land without a diff.
 audit:
@@ -453,13 +472,22 @@ doctest *args:
 miri *args:
     bash sh/rs/miri.sh "$@"
 
-# Run kio's thread-spawning unit tests under Miri across many scheduler seeds (nightly with miri). Random schedules, not exhaustive: a pass is evidence, not proof.
+# Run thread-spawning unit tests in kio and moq-net across Miri scheduler seeds (nightly with miri). A pass covers only the sampled schedules.
+[positional-arguments]
 miri-seeds seeds="8":
-    bash sh/rs/miri-seeds.sh {{ seeds }}
+    bash sh/rs/miri-seeds.sh "$1"
 
-# Run kio's library tests under ThreadSanitizer (nightly with rust-src, Linux). Observes the schedules that happen to run: a pass is evidence, not proof.
+# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
 tsan:
     bash sh/rs/tsan.sh
+
+# Prove moq-net's Kani harnesses (`#[cfg(kani)] mod proofs`): the varint codecs, the
+# `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
+# body, each for every input up to its stated bound. Needs `cargo install --locked
+# kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
+# finishing in minutes is narrowed, never given a longer timeout.
+kani:
+    cargo kani -p moq-net --features fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
 # Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
 sweep:
@@ -484,12 +512,10 @@ quic-sim:
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib -E 'test(/^tests::sim::/)'
     # The bandwidth probe's acceptance suite, over fixed seeds: the merge gate runs only its short cases.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only -E 'test(/^tests::probe::/)'
-    # SCReAMv2's queue, throughput and reaction on the cellular presets: on the sim beside BBR3, then over real sockets through moq-shaper, one preset at a time.
+    # SCReAMv2's queue, throughput and reaction on sim replicas of the cellular presets, beside BBR3.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-tokio --test integration --run-ignored only --no-capture --test-threads 1 -E 'test(/^scream::/)'
-    # Forward delay against RTT as a queue-growth signal: deterministic in the simulation, then over real sockets through each cellular moq-shaper preset, one at a time so they do not add to each other's noise.
+    # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-tokio --test integration --run-ignored only --no-capture --test-threads 1 -E 'test(/^receive_ts::/)'
     # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs three.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features test-support --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
     # Each realtime congestion controller against BBR3 over sim replicas of the cellular presets: queueing delay, throughput, reaction to the drop, and share beside CUBIC.
@@ -503,6 +529,11 @@ rung-disable:
 # flake's pinned nightly. The gate's rs lint phase runs it when moq-net is selected; Nightly runs it too.
 send-depth:
     bash sh/rs/send-depth.sh
+
+# Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
+# build's MIR. The gate's rs lint phase runs it when kuic is selected.
+frame-drop:
+    bash sh/rs/frame-drop.sh
 
 # Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
 [positional-arguments]

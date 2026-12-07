@@ -12,7 +12,7 @@ const OPTIONS: { id: SourceType; label: string; svg: string }[] = [
 
 function pick(publish: MoqPublish, source: SourceType) {
 	publish.source = source;
-	publish.invisible = false;
+	publish.visible = "always";
 	// Screen capture rarely wants the microphone; the others do.
 	publish.muted = source === "screen";
 }
@@ -44,11 +44,11 @@ export function center(parent: Effect, publish: MoqPublish): HTMLElement {
 
 	parent.run((effect) => {
 		const source = effect.get(publish.controls.source);
-		const invisible = effect.get(publish.controls.invisible);
+		const hidden = effect.get(publish.controls.video.visible) === "never";
 
 		if (source === undefined) {
 			DOM.render(effect, container, sourcePicker(effect, publish));
-		} else if (invisible) {
+		} else if (hidden) {
 			DOM.render(effect, container, placeholder());
 		}
 	});

@@ -2,8 +2,8 @@ import { Session, SessionCode } from "../error.ts";
 
 /**
  * The largest frame a peer may send, as Rust's `MAX_CACHE_BYTES`: a received frame declaring more
- * is `FrameTooLarge` at its header. It also caps a compressed frame, which is stored and sent
- * whole since the lite-07 header declares a slice's size before its bytes.
+ * is `FrameTooLarge` at its header. A received compressed frame's declared inflated size is held
+ * to it too, and its slice to what DEFLATE makes of that size (`Encoder.bound`).
  * @internal
  */
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;

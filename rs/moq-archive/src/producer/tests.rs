@@ -201,7 +201,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let writer = video.requests();
 	let handler = writer.clone();
 	tokio::spawn(async move {
-		while let Ok(fill) = handler.requested_fill().await {
+		while let Ok(Some(fill)) = handler.requested_fill().await {
 			fill.drop_groups(fill.start().group..fill.end());
 		}
 	});
@@ -737,7 +737,7 @@ async fn markers_wait_for_the_listing_to_end() {
 	assert_eq!(end(&store, "video").await, None);
 	assert!(!complete(&store).await);
 
-	audio.abort(moq_net::Error::App(7)).unwrap();
+	drop(audio);
 	settle().await;
 	assert_eq!(end(&store, "audio").await, None);
 
@@ -747,14 +747,14 @@ async fn markers_wait_for_the_listing_to_end() {
 		end(&store, "video").await,
 		Some(End::Finish(At { group: 1000, frame: 2 }))
 	);
-	// An abort stores no end, and the broadcast still completes.
+	// A drop stores no end, and the broadcast still completes.
 	assert_eq!(end(&store, "audio").await, None);
 	assert!(complete(&store).await);
 }
 
-/// A track that aborts keeps every group it stored, and stores no end.
+/// A track that drops unfinished keeps every group it stored, and stores no end.
 #[tokio::test(start_paused = true)]
-async fn an_aborted_run_stores_no_end() {
+async fn a_dropped_run_stores_no_end() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
@@ -763,7 +763,7 @@ async fn an_aborted_run_stores_no_end() {
 	group(&video, &[(0, "a")]);
 	group(&video, &[(1000, "b")]);
 	settle().await;
-	video.abort(moq_net::Error::App(7)).unwrap();
+	drop(video);
 	settle().await;
 	broadcast.close();
 	finished(task).await;
@@ -798,7 +798,7 @@ async fn a_refused_run_keeps_the_end_it_had() {
 	// Listed again, but gone before the recorder subscribes to it.
 	let video = broadcast.create_track("video", timed()).unwrap();
 	settle().await;
-	video.abort(moq_net::Error::App(3)).unwrap();
+	drop(video);
 	settle().await;
 	store.inner().release();
 	settle().await;
@@ -826,7 +826,7 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 	subscribed(&second).await;
 	group(&second, &[(2000, "c")]);
 	settle().await;
-	second.abort(moq_net::Error::App(3)).unwrap();
+	drop(second);
 	settle().await;
 	broadcast.close();
 	finished(task).await;
@@ -837,7 +837,7 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 		.flat_map(|(_, frames)| frames)
 		.collect();
 	assert_eq!(frames, ["0/a", "1000/b", "2000/c"]);
-	// The last run aborted, so the first run's end no longer stands.
+	// The last run dropped, so the first run's end no longer stands.
 	assert_eq!(end(&store, "video").await, None);
 }
 

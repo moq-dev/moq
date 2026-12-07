@@ -40,6 +40,7 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 	Ok(enumerate_sources()?
 		.into_iter()
 		.map(|source| super::Camera {
+			kind: super::win32::camera_kind(&source.id),
 			id: source.id,
 			name: source.name,
 		})

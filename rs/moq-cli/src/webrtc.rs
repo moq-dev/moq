@@ -2,6 +2,7 @@
 //! - import `--listen` = WHIP server (accept publishes); `--connect` = WHEP client (pull).
 //! - export `--listen` = WHEP server (serve plays); `--connect` = WHIP client (push).
 
+use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 
 use anyhow::Context;
@@ -59,7 +60,7 @@ pub struct Listen {
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
 	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
-	serve(server.publish_router(publisher, target.ingest), "WHIP", listen).await
+	serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen).await
 }
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).
@@ -95,14 +96,15 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 		.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
 		.context("failed to create broadcast")?;
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), target.ingest.catalog())?;
-	let client = moq_webrtc::Client::new(moq_webrtc::client::Config::default())?;
+	let client = moq_webrtc::Client::new()?;
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHEP client pulling");
 	notify_ready();
 
 	let announce = async {
 		let mut updates = catalog.consume()?;
-		// The pull ends the catalog when its session ends, and reports why itself.
+		// Only waits for the first catalog: the pull finishes the catalog when its session ends
+		// cleanly, and either way ends the select below and reports why itself.
 		if let Ok(Some(_)) = updates.next().await {
 			route.announce().context("failed to announce broadcast")?;
 			tracing::info!(%name, "publishing WHEP broadcast");
@@ -126,12 +128,13 @@ pub async fn connect_export(origin: moq_net::origin::Consumer, url: Url, name: S
 		.await
 		.with_context(|| format!("failed to resolve broadcast `{name}`"))?
 		.context("went offline before serving")?;
+	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let source = moq_mux::Source::new(origin, broadcast);
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
 	notify_ready();
 
-	let client = moq_webrtc::Client::new(moq_webrtc::client::Config::default())?;
+	let client = moq_webrtc::Client::new()?;
 	client.publish(url, source).await?;
 	Ok(())
 }
