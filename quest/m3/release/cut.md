@@ -88,6 +88,11 @@ gets the regenerated `nix/Cargo.nix` commit
 the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins
 and requests landing through the main merge queue.
+The first release-plz PR after this cut
+([#10861](https://github.com/moq-dev/moq/pull/10861)) only bumped `kio` and
+`kio-macros`, whose published sources were identical (a path-only dev-dependency
+changed), so it was closed; [#10892](https://github.com/moq-dev/moq/issues/10892)
+tracks making release-plz skip a crate until its published contents change.
 
 This cut carries stats epochs, so it drops
 [#4810](https://github.com/moq-dev/moq/pull/4810)'s release-only wall-clock
