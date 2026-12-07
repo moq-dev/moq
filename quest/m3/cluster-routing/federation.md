@@ -2,32 +2,32 @@
 
 ## Goal
 
-A local relay behind an inbound firewall dials a CDN relay and exchanges all
-authorized broadcast claims and demanded media in both directions. Local
-paths and CDN paths use the shared priority/cost rules, including a local
-cluster with two uplinks, partition, and healing. No bespoke federation router.
+Prove that outbound federation does not duplicate demand and stays bounded
+under churn. A client that keeps its CDN session while consuming over a better
+local connection leaves no unused duplicate subscription at the CDN.
+Origins/broadcasts and peers/readers stay bounded under reconnect and uplink
+churn. No bespoke federation router.
 
 ## Plan
 
-What landed in [moq-dev/moq#10839](https://github.com/moq-dev/moq/pull/10839):
-per-peer `priority`, `root`, `mounts`, `import`, and `export` on dialed peers,
-`cluster.lan.priority`, a cluster link that withholds a broadcast outside the
-peer's grant instead of closing its session, controlled-time federation tests
-in `rs/moq-relay/tests/integration/federation.rs` (both directions over one
-outbound session, two uplinks without CDN transit, partition and healing,
-overlapping grants and link scopes, the one-copy priority recipe with
-failover, a dead uplink through a peer, nested scoped federation, a move
-between claims of one Instance, and a restart under a new Instance), and the
-`doc/bin/relay/cluster.md` federation section.
-
-Remaining, from the reopened 2026-11-15 Plan:
+[moq-dev/moq#10839](https://github.com/moq-dev/moq/pull/10839) shipped
+the federation config (per-peer `priority`, `root`, `mounts`, `import`,
+`export`, and `cluster.lan.priority`) and a cluster link that leaves a
+broadcast outside the peer's grant off the link instead of closing its
+session. It also shipped controlled-time tests in
+`rs/moq-relay/tests/integration/federation.rs` and the
+`doc/bin/relay/cluster.md` federation section. The maintainer deferred the
+two items below to this quest
+([decision](https://github.com/moq-dev/moq/pull/10839#issuecomment-7468791123)):
 
 - A client may retain a CDN session while consuming over a better authorized
   local connection, with no unused duplicate media demand. Prove it with a
   test that counts the CDN's subscriptions for the track, not only the route
-  the client picks.
+  the client picks. This needs a way to count a relay's subscriptions per
+  track.
 - Measure origins/broadcasts and peers/readers independently under reconnect
-  and uplink churn, reusing route-layer fixtures, and run them in CI.
+  and uplink churn, reusing the route-layer fixtures and the federation
+  tests' `sim::Net` setup, and run them in CI.
 
 Public API: report any peer configuration or admission change. Wire: the
 lite-07 draft's Claims and Routing as they ship; any change requires draft
