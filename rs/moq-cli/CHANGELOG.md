@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - updated the following local packages: moq-mux, moq-audio, moq-video, moq-hls, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
 
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0) - 2026-12-06
+
 ### Changed
 
 - `moq --listen` bounds auth admission by the listener's `--listen-timeout` handshake deadline instead of a fixed ten seconds.

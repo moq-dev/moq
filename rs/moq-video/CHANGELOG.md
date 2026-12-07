@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - updated the following local packages: moq-mux
 
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-video-v0.1.25...moq-video-v0.22.0) - 2026-12-06
+
 ### Added
 
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
