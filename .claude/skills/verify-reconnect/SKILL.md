@@ -18,10 +18,10 @@ quest gate just rs tla moq-net/verify/reconnect/Handover.tla -config rs/moq-net/
 
 | Config | States, time |
 | --- | --- |
-| `Handover.cfg` (default) | about 71M, about 12 minutes |
+| `Handover.cfg` (default) | about 71M, about 15 minutes |
 | `RestartHandoff.cfg` | about 11M, about 2 minutes |
 | `Dials.cfg` | about 11M, about 2 minutes |
-| `Calls.cfg` | about 19M, about 3 minutes |
+| `Calls.cfg` | about 19M, about 4 minutes |
 
 All pass at the sync commit.
 
@@ -31,7 +31,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the policy with the helpers in `
 
 ## Coverage
 
-Sync commit: `686f74241399b7ca9d13471a8e973c918915ae81`. Run `git log 686f742413.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `aa350d49e4f93261bd0479e78f2474e10ac0f918`. Run `git log aa350d49e4.. -- rs/moq-net/src/reconnect.rs rs/moq-net/src/reconnect/ rs/moq-tokio/src/connection.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
