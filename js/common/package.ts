@@ -2,9 +2,8 @@
 // This creates a dist/ folder with the correct paths and dependencies for publishing
 // Split from release.ts to allow building packages without publishing
 
-import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { publint } from "publint";
 import { formatMessage } from "publint/utils";
 import { bundleDeclarations, workspaceDir } from "./bundled.ts";
@@ -81,7 +80,9 @@ function rewriteWorkspaceDependency(dependencies?: Record<string, string>) {
 	for (const [name, version] of Object.entries(dependencies)) {
 		if (typeof version === "string" && version.startsWith("workspace:")) {
 			// Read the actual version from the workspace package
-			const workspacePkg = JSON.parse(readFileSync(join(workspaceDir(process.cwd(), name), "package.json"), "utf8"));
+			const workspacePkg = JSON.parse(
+				readFileSync(join(workspaceDir(process.cwd(), name), "package.json"), "utf8"),
+			);
 			if (workspacePkg.private && !pkg.private) {
 				console.error(`${pkg.name} depends on the private ${name}; bundle it from devDependencies instead`);
 				process.exit(1);
