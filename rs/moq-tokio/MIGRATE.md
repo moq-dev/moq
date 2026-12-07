@@ -2,6 +2,24 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `Client::new` and `Server::new` are `Config::init`
+
+Build a client with `client::Config::init()` and a server with `server::Config::init()`; the duplicate constructors are gone.
+
+```rust
+// Before
+let server = moq_tokio::Server::new(config)?;
+
+// After
+let server = config.init()?;
+```
+
+### `server::Request::link` replaces its address accessors
+
+`remote_addr()`, `local_addr()`, `server_name()`, and `alpn()` are gone. Read the same fields off `request.link()`: `link().remote`, `link().local`, `link().server_name`, and `link().alpn`.
+
 ## 0.19 -> 0.22
 
 0.19.38 ran QUIC on noq and kept its QUIC stack private. `quic::driver` and `quic::web` are
