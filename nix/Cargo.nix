@@ -18319,6 +18319,14 @@ rec {
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
+            name = "objc2-core-graphics";
+            packageId = "objc2-core-graphics";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("macos" == target."os" or null);
+            features = [ "CGWindow" ];
+          }
+          {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
             optional = true;
@@ -18465,6 +18473,7 @@ rec {
             "dep:objc2"
             "dep:objc2-av-foundation"
             "dep:objc2-core-audio-types"
+            "dep:objc2-core-graphics"
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"

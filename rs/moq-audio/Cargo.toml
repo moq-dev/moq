@@ -42,6 +42,7 @@ capture = [
     "dep:objc2",
     "dep:objc2-av-foundation",
     "dep:objc2-core-audio-types",
+    "dep:objc2-core-graphics",
     "dep:objc2-core-media",
     "dep:objc2-foundation",
     "dep:objc2-screen-capture-kit",
@@ -127,6 +128,7 @@ dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-av-foundation = { workspace = true, optional = true }
 objc2-core-audio-types = { version = "0.3.2", optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
     "CMSampleBuffer",
     "CMBlockBuffer",
