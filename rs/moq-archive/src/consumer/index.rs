@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use futures::TryStreamExt;
 use moq_net::Timescale;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::layout::{self, End, Name};
 use crate::{Error, Info, Result};
@@ -197,16 +197,21 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 }
 
 /// Confirm that the object starting at `failed`, which a read failed on, is gone, and if so drop
-/// it and every other object the store pruned, by listing the whole directory. Returns whether
-/// it is gone; true without listing when another read dropped it already.
+/// it and every other object the store pruned, by a listing of the whole directory. Returns
+/// whether it is gone; true without listing when another read dropped it already.
 ///
 /// A store scoped to a prefix may refuse a read of a missing key rather than report it missing,
 /// and any read may fail for a while, so the failure itself proves nothing. Only a listing from
 /// the indexed object before it that ends without its key drops it; one that finds it stops
 /// there, keeping it for the next read without listing the whole track. A listing of the key
-/// itself would not do: some stores list under a prefix as a directory, finding nothing.
+/// itself would not do: some stores list under a prefix as a directory, finding nothing. So a
+/// key the store lists but fails to serve, as a listing lagging its deletes would, fails each
+/// read until the listing catches up.
+///
+/// Retention prunes the oldest objects first, so the failed one is usually the oldest indexed,
+/// whose confirming listing covers the whole directory and reconciles it too.
 pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, failed: Start) -> Result<bool> {
-	let (dir, offset, path) = {
+	let (dir, offset, path, origin, through) = {
 		let index = index.lock().unwrap();
 		let Some(path) = index.objects.get(&failed) else {
 			return Ok(true);
@@ -215,25 +220,47 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 			Some((_, before)) => before.clone(),
 			None => index.origin.clone(),
 		};
-		(index.dir.clone(), offset, path.clone())
+		(
+			index.dir.clone(),
+			offset,
+			path.clone(),
+			index.origin.clone(),
+			index.known,
+		)
 	};
 	// Object stores promise no listing order, so only the listing's end shows it gone.
 	let mut listing = store.list_with_offset(Some(&dir), &offset);
+	let mut metas = Vec::new();
 	while let Some(meta) = listing.try_next().await? {
 		if meta.location == path {
 			return Ok(false);
 		}
+		metas.push(meta);
 	}
 
-	let (from, through) = {
-		let mut index = index.lock().unwrap();
-		if index.objects.remove(&failed).is_none() {
-			return Ok(true);
+	let (listed, through) = match offset == origin {
+		true => (Ok(parse(&dir, metas)?.0), through),
+		false => {
+			let through = {
+				let mut index = index.lock().unwrap();
+				if index.objects.remove(&failed).is_none() {
+					return Ok(true);
+				}
+				index.known
+			};
+			(
+				list(store, &dir, &origin, false).await.map(|listed| listed.objects),
+				through,
+			)
 		}
-		(index.origin.clone(), index.known)
 	};
-	let listed = list(store, &dir, &from, false).await?;
-	index.lock().unwrap().reconcile(through, &listed.objects);
+	let mut index = index.lock().unwrap();
+	index.objects.remove(&failed);
+	match listed {
+		Ok(objects) => index.reconcile(through, &objects),
+		// It is gone either way; the next read that finds another gone lists again.
+		Err(err) => tracing::warn!(%dir, %err, "archived track is unavailable to list"),
+	}
 	Ok(true)
 }
 
@@ -243,7 +270,20 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 /// it is sorted here.
 pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Result<Listed> {
 	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
-	let mut listed = Listed::default();
+	let (objects, found) = parse(dir, metas)?;
+	let mut listed = Listed { objects, end: None };
+	if end && let Some(path) = found {
+		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
+		// one stopped without finishing.
+		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
+	}
+	Ok(listed)
+}
+
+/// Sort a listing of a track's directory into its objects, oldest first, and its `end` key,
+/// refusing anything the layout does not name.
+fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Path>)> {
+	let mut objects = Vec::new();
 	let mut found = None;
 	for meta in metas {
 		// A listing is recursive; anything deeper than the track's own entries is foreign.
@@ -257,16 +297,11 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 		match Name::parse(filename)? {
 			Name::Info => {}
 			Name::End => found = Some(meta.location),
-			Name::Object(start) => listed.objects.push(((start.group, start.frame), meta.location)),
+			Name::Object(start) => objects.push(((start.group, start.frame), meta.location)),
 		}
 	}
-	listed.objects.sort();
-	if end && let Some(path) = found {
-		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
-		// one stopped without finishing.
-		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
-	}
-	Ok(listed)
+	objects.sort();
+	Ok((objects, found))
 }
 
 /// A track's `.info`.

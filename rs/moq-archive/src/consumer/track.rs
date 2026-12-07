@@ -326,7 +326,7 @@ async fn look_up<S: ObjectStore>(
 			// The index dropped what the store pruned, at least the object found gone, which no
 			// listing adds back, so the search starts over on what it retains. Each retry drops an
 			// object for good, so only a store pruning what it lists faster than a GET keeps
-			// this going, at one LIST and GET per object it writes.
+			// this going, at a GET and at most two LISTs per object it writes.
 			Search::Pruned => {}
 			Search::Failed => break,
 		}
