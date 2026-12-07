@@ -19,6 +19,9 @@ pub struct Client {
 	pub(crate) versions: Versions,
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
+	/// A [`Dials`](crate::reconnect::Dials) signer made `setup_token` for this dial alone, so
+	/// it is presented once, in SETUP, and never on requests.
+	signed: bool,
 	cost: Option<u64>,
 	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
@@ -180,7 +183,17 @@ impl Client {
 	/// [`Token::OUT_OF_BAND`](setup::Token::OUT_OF_BAND) reaches it; another type fails
 	/// the handshake.
 	pub fn with_token(mut self, token: setup::Token) -> Self {
+		self.signed = false;
 		self.setup_token = Some(token);
+		self
+	}
+
+	/// Present `token` as [`with_token`](Self::with_token) does, as a proof a
+	/// [`Dials`](crate::reconnect::Dials) signer made for this dial alone: SETUP presents it
+	/// once, and requests never carry it.
+	pub(crate) fn with_signed_token(mut self, token: setup::Token) -> Self {
+		self = self.with_token(token);
+		self.signed = true;
 		self
 	}
 
@@ -455,8 +468,10 @@ impl Client {
 				let auth = self.link(false, true)?;
 				// Each request also carries the session credential, for a peer that reads tokens only
 				// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
-				// An anonymous dial carries none until a token change brings one.
+				// An anonymous dial carries none until a token change brings one. A signed proof
+				// is presented once, so its requests carry nothing, whatever a token change brings.
 				match &self.setup_token {
+					Some(_) if self.signed => auth.carry(None, true),
 					Some(token) => auth.carry(Some(token.clone()), false),
 					None => {
 						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {

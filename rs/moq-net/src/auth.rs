@@ -218,6 +218,9 @@ struct Attached {
 	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
 	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
 	issued: BTreeMap<u64, Grant>,
+	/// The newest request-carried token granted, by its place in the order the peer
+	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
+	newest_request: u64,
 	/// The session's scope for the peer: the limit and every issued grant, `None` while the
 	/// limit is.
 	scope: Option<Grant>,
@@ -347,6 +350,7 @@ impl Attached {
 			union: None,
 			replied: false,
 			issued: BTreeMap::new(),
+			newest_request: 0,
 			scope: None,
 			epoch: 0,
 			acceptance: Acceptance::Accepted,
@@ -914,30 +918,45 @@ struct SessionTokens {
 	/// How many survived the last prune: pruning again only once the index doubles keeps a
 	/// new token amortized O(1).
 	survivors: usize,
+	/// The token verifying for requests the scope already covered, which went on without it.
+	/// One at a time: a newer token replaces it, withdrawing it unless a waiting request still
+	/// names it, so a peer rotating tokens never queues work at the acceptor.
+	background: Option<RequestVerdict>,
 }
 
 /// One session token a moq-transport peer's requests carried.
 struct SessionToken {
 	issue: kio::Shared<Issue>,
-	/// The requests naming it until the acceptor takes it, which withdraw it if they all end
-	/// first; once taken, its verdict outlives them.
+	/// The requests naming it until the acceptor answers, which withdraw it if they all end
+	/// first; once answered, its verdict outlives them.
 	lifetime: std::sync::Weak<RequestLifetime>,
 }
 
 impl SessionToken {
 	/// The verdict a request naming the token shares, or `None` when it must verify again:
-	/// the acceptor finished with it, or every request naming it ended before it was taken.
+	/// the acceptor finished with it, or every request naming it ended before its answer.
+	///
+	/// A token a newer one replaced is shared as it stands, its grant outside the scope, so a
+	/// request still carrying it, sent before the rotation, never brings it back.
 	fn shared(&self) -> Option<(kio::Shared<Issue>, Option<std::sync::Arc<RequestLifetime>>)> {
 		let issue = self.issue.read();
-		if issue.done || issue.peer.is_some() {
+		let replaced = issue.scoped.as_ref().is_some_and(Scoped::replaced);
+		if !replaced && (issue.done || issue.peer.is_some()) {
 			return None;
 		}
-		match (self.lifetime.upgrade(), issue.taken) {
-			(Some(lifetime), _) => Some((self.issue.clone(), Some(lifetime))),
-			(None, true) => Some((self.issue.clone(), None)),
+		match self.lifetime.upgrade() {
+			Some(lifetime) => Some((self.issue.clone(), Some(lifetime))),
+			None if answered(&issue) => Some((self.issue.clone(), None)),
 			// Its last request is ending, which withdraws it.
-			(None, false) => None,
+			None => None,
 		}
+	}
+
+	/// Whether the index may forget it: the acceptor finished with it, the peer withdrew it, or
+	/// a newer token replaced it.
+	fn stale(&self) -> bool {
+		let issue = self.issue.read();
+		issue.done || issue.peer.is_some() || issue.scoped.as_ref().is_some_and(Scoped::replaced)
 	}
 }
 
@@ -1197,9 +1216,7 @@ impl Link {
 							hold,
 							..Default::default()
 						}),
-						handle: self.clone(),
-						token: token.clone(),
-						session: false,
+						route: Some((self.clone(), token.clone())),
 					});
 					tokens.insert(token.clone(), std::sync::Arc::downgrade(&lifetime));
 					(lifetime, true)
@@ -1219,10 +1236,10 @@ impl Link {
 
 	/// Verify a session token a moq-transport request carried, once per session while its
 	/// verdict or grant stands. Its grant joins the scope like an AUTH token's and, once the
-	/// acceptor took it, outlives the request, so a later request under it, tokenless or not,
+	/// acceptor answered, outlives the request, so a later request under it, tokenless or not,
 	/// is admitted by the scope, and a newer token renews every request at once. `hold` is the
 	/// request's slot, kept until the acceptor answers; every request naming it ending before
-	/// the acceptor took it withdraws it, as a route token is.
+	/// the acceptor answered withdraws it, as a route token is.
 	pub(crate) fn verify_session(&self, token: crate::setup::Token, hold: Option<Hold>) -> RequestVerdict {
 		let unsupported = || RequestVerdict {
 			issue: None,
@@ -1242,22 +1259,17 @@ impl Link {
 				Some((issue, lifetime)) => (issue, lifetime, false),
 				None => {
 					if tokens.issues.len() >= 2 * tokens.survivors.max(1) {
-						tokens.issues.retain(|_, token| {
-							let issue = token.issue.read();
-							!issue.done && issue.peer.is_none()
-						});
+						tokens.issues.retain(|_, token| !token.stale());
 						tokens.survivors = tokens.issues.len();
 					}
 					let issue = kio::Shared::new(Issue {
 						hold,
-						scoped: Some(Scoped::new(self)),
+						scoped: Some(Scoped::new(self, true)),
 						..Default::default()
 					});
 					let lifetime = std::sync::Arc::new(RequestLifetime {
 						issue: issue.clone(),
-						handle: self.clone(),
-						token: token.clone(),
-						session: true,
+						route: None,
 					});
 					let entry = SessionToken {
 						issue: issue.clone(),
@@ -1276,6 +1288,24 @@ impl Link {
 			_lifetime: lifetime,
 			seen: Default::default(),
 		}
+	}
+
+	/// Verify a session token a request carried that goes on without it: one the scope
+	/// already covers, a renewal of a live request, or a discovery request, which the scope
+	/// filters rather than refuses. A grant joins the scope for every request; a refusal ends
+	/// nothing, so a token only ever adds to what tokenless requests get. Nothing verifies
+	/// where tokens decide nothing ([`token_decides`](Self::token_decides)).
+	pub(crate) fn verify_background(&self, token: crate::setup::Token) {
+		if !self.token_decides(Direction::Publish) {
+			return;
+		}
+		let verdict = self.verify_session(token, None);
+		if verdict.issue.is_none() {
+			return;
+		}
+		let replaced = self.attached.session_tokens.lock().unwrap().background.replace(verdict);
+		// Outside the index's lock: the last lifetime out locks its issue.
+		drop(replaced);
 	}
 
 	/// Decide who answers the peer's tokens: the app if it took the requests,
@@ -1731,10 +1761,14 @@ impl Link {
 			lifetime.issue.lock().peer.get_or_insert(err.clone());
 		}
 		drop(lifetimes);
-		let sessions = std::mem::take(&mut self.attached.session_tokens.lock().unwrap().issues);
+		let (sessions, background) = {
+			let mut tokens = self.attached.session_tokens.lock().unwrap();
+			(std::mem::take(&mut tokens.issues), tokens.background.take())
+		};
 		for token in sessions.values() {
 			token.issue.lock().peer.get_or_insert(err.clone());
 		}
+		drop(background);
 		// Refusing the queued tokens takes the lock again, to drop them from the scope.
 		if let Some(queue) = queue {
 			queue.close();
@@ -2093,12 +2127,15 @@ pub(crate) struct Issue {
 struct Scoped {
 	state: kio::Shared<State>,
 	link: u64,
+	/// Its place in the order the peer presented the session's tokens.
 	id: u64,
+	/// A moq-transport request carried it, so a newer one granted replaces it.
+	request: bool,
 }
 
 impl Scoped {
-	/// A fresh place in `link`'s scope.
-	fn new(link: &Link) -> Self {
+	/// A fresh place in `link`'s scope, after every token the peer presented before it.
+	fn new(link: &Link, request: bool) -> Self {
 		let id = {
 			let mut state = link.state().lock();
 			state.next_issue += 1;
@@ -2108,11 +2145,17 @@ impl Scoped {
 			state: link.state().clone(),
 			link: link.id(),
 			id,
+			request,
 		}
 	}
 
 	/// Record the grant the application issued to the token, or forget it with `None`,
 	/// resizing the scope. A session already gone has no scope left to resize.
+	///
+	/// The scope holds one request-carried token's grant: the newest the peer presented that
+	/// the acceptor granted, as its dialer carries one credential at a time. Granting it
+	/// replaces the one before, and one presented before it is replaced as it is granted, so
+	/// a session rotating tokens holds one.
 	fn issue(&self, grant: Option<Grant>) {
 		let mut guard = self.state.lock();
 		let state = &mut *guard;
@@ -2120,10 +2163,43 @@ impl Scoped {
 			return;
 		};
 		match grant {
-			Some(grant) => link.issued.insert(self.id, grant),
-			None => link.issued.remove(&self.id),
-		};
+			Some(_) if self.request && self.id < link.newest_request => {
+				link.issued.remove(&self.id);
+			}
+			Some(grant) => {
+				if self.request {
+					let replaced = std::mem::replace(&mut link.newest_request, self.id);
+					if replaced != self.id {
+						link.issued.remove(&replaced);
+					}
+				}
+				link.issued.insert(self.id, grant);
+			}
+			None => {
+				link.issued.remove(&self.id);
+			}
+		}
 		link.rescope(state.limit.as_ref());
+	}
+
+	/// Whether a newer request-carried token's grant replaced this one's.
+	fn replaced(&self) -> bool {
+		self.request
+			&& (self.state.read().links.get(&self.link)).is_some_and(|link| link.newest_request > self.id)
+	}
+
+	/// Ready once a newer request-carried token's grant replaced this one's.
+	fn poll_replaced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		if !self.request {
+			return Poll::Pending;
+		}
+		let (link, id) = (self.link, self.id);
+		self.state
+			.poll(waiter, |state| match state.links.get(&link) {
+				Some(link) if link.newest_request > id => Poll::Ready(()),
+				_ => Poll::Pending,
+			})
+			.map(drop)
 	}
 }
 
@@ -2202,7 +2278,7 @@ impl Serving {
 	pub(crate) fn new(handle: Link) -> Self {
 		Self {
 			issue: kio::Shared::new(Issue {
-				scoped: Some(Scoped::new(&handle)),
+				scoped: Some(Scoped::new(&handle, false)),
 				stream: true,
 				..Default::default()
 			}),
@@ -2350,24 +2426,24 @@ pub(crate) struct RequestVerdict {
 }
 
 /// The requests naming one token: the last to end withdraws it. A session token is
-/// withdrawn only while the acceptor has yet to take it, since its grant outlives them.
+/// withdrawn only while the acceptor has yet to answer, since its grant outlives them.
 struct RequestLifetime {
 	issue: kio::Shared<Issue>,
-	handle: Link,
-	token: Bytes,
-	session: bool,
+	/// A route token's session and value, whose index entry the last request removes. `None`
+	/// for a session token, whose index never holds its session's link.
+	route: Option<(Link, Bytes)>,
 }
 
 impl Drop for RequestLifetime {
 	fn drop(&mut self) {
-		if !self.session {
-			let mut tokens = self.handle.attached.request_tokens.lock().unwrap();
-			if tokens.get(&self.token).is_some_and(|token| token.strong_count() == 0) {
-				tokens.remove(&self.token);
+		if let Some((handle, token)) = &self.route {
+			let mut tokens = handle.attached.request_tokens.lock().unwrap();
+			if tokens.get(token).is_some_and(|token| token.strong_count() == 0) {
+				tokens.remove(token);
 			}
 		}
 		let mut issue = self.issue.lock();
-		if self.session && issue.taken {
+		if self.route.is_none() && answered(&issue) {
 			return;
 		}
 		issue.peer.get_or_insert(Error::Stream(crate::StreamError::Cancel));
@@ -2740,16 +2816,25 @@ impl Drop for Issued {
 	}
 }
 
-/// Resolve with why the peer ended the token behind `issue`.
+/// Resolve with why the peer ended the token behind `issue`. A newer request-carried token
+/// replacing it withdrew it.
 fn poll_closed(issue: &kio::Shared<Issue>, waiter: &kio::Waiter) -> Poll<Error> {
-	let issue = ready_or!(issue.poll(waiter, |issue| {
-		if issue.peer.is_some() {
-			Poll::Ready(())
-		} else {
-			Poll::Pending
-		}
-	}));
-	Poll::Ready(issue.peer.clone().expect("checked above"))
+	if let Poll::Ready(issue) = issue.poll(waiter, |issue| match issue.peer {
+		Some(_) => Poll::Ready(()),
+		None => Poll::Pending,
+	}) {
+		return Poll::Ready(issue.peer.clone().expect("checked above"));
+	}
+	let issue = issue.read();
+	match issue.scoped.as_ref().map(|scoped| scoped.poll_replaced(waiter)) {
+		Some(Poll::Ready(())) => Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+		_ => Poll::Pending,
+	}
+}
+
+/// Whether the acceptor answered the token: granted, refused, or done with it.
+fn answered(issue: &Issue) -> bool {
+	issue.latest.is_some() || issue.done
 }
 
 /// Which way media flows, from this side's view.
@@ -2816,17 +2901,38 @@ impl Gate {
 		}
 	}
 
-	/// Admit the acceptor's answer to a session token the request carried, from
-	/// [`verify`](Self::verify): its refusal refuses the request, while its grant has joined
-	/// the scope, which [`allows`](Self::allows) then judges the request by.
-	pub(crate) fn admit(&mut self, answer: std::result::Result<Grant, Refusal>) -> std::result::Result<(), Refusal> {
+	/// Present a session token a request for what we publish carried. A request the scope
+	/// already covers goes on at once, as a tokenless one would, while the token verifies in
+	/// the [background](Link::verify_background): `None`. So does one where tokens decide
+	/// nothing, or whose token nothing can verify, to be judged as a tokenless one. Otherwise
+	/// the request waits on the returned verdict, holding `hold`, then [`admit`](Self::admit)s it.
+	pub(crate) fn present(&self, token: crate::setup::Token, hold: Option<Hold>) -> Option<RequestVerdict> {
 		debug_assert!(
 			matches!(self.direction, Direction::Publish),
-			"only a session token is admitted"
+			"only a request for what we publish carries a session token"
 		);
-		answer?;
+		if !self.token_decides() {
+			return None;
+		}
+		if self.allows() {
+			self.handle.verify_background(token);
+			return None;
+		}
+		let verdict = self.handle.verify_session(token, hold);
+		verdict.issue.is_some().then_some(verdict)
+	}
+
+	/// Judge a request that waited on its session token's verdict, from
+	/// [`present`](Self::present): admitted once the scope covers it, a grant having joined it,
+	/// and otherwise refused with the token's refusal, or as a tokenless request would be.
+	pub(crate) fn admit(&mut self, answer: std::result::Result<Grant, Refusal>) -> std::result::Result<(), Refusal> {
 		self.within_limit = self.handle.within_limit(self.direction, self.path.as_str());
-		Ok(())
+		if self.allows() {
+			return Ok(());
+		}
+		Err(answer.err().unwrap_or_else(|| {
+			Refusal::new(Error::Stream(crate::StreamError::Unauthorized), "not granted")
+		}))
 	}
 
 	/// Replace the session's authority with this request's token alone.
@@ -2887,17 +2993,25 @@ impl Gate {
 		self.handle.token_decides(self.direction)
 	}
 
-	/// Verify an incoming request's token against the local acceptor, holding `hold` while it
-	/// runs. A token on what the peer reads from us is a session token, whose grant joins the
-	/// scope. One on what the peer publishes to us is a route token: once one bound the gate,
-	/// another is verified as that grant's renewal, so a granted replacement takes over rather
-	/// than the old grant ending before it is admitted.
+	/// Verify a route token, on what the peer publishes to us, against the local acceptor,
+	/// holding `hold` while it runs. Once one bound the gate, another is verified as that
+	/// grant's renewal, so a granted replacement takes over rather than the old grant ending
+	/// before it is admitted. A session token goes through [`present`](Self::present) instead.
 	pub(crate) fn verify(&self, token: crate::setup::Token, hold: Option<Hold>) -> RequestVerdict {
-		match (&self.token, self.direction) {
-			(_, Direction::Publish) => self.handle.verify_session(token, hold),
-			(Some(grant), Direction::Subscribe) => grant.verify_renewal_holding(&self.handle, token, hold),
-			(None, Direction::Subscribe) => self.handle.verify_request(token, hold),
+		debug_assert!(
+			matches!(self.direction, Direction::Subscribe),
+			"only what the peer publishes to us carries a route token"
+		);
+		match &self.token {
+			Some(grant) => grant.verify_renewal_holding(&self.handle, token, hold),
+			None => self.handle.verify_request(token, hold),
 		}
+	}
+
+	/// Verify a session token in the [background](Link::verify_background), for a request
+	/// that goes on whatever its verdict.
+	pub(crate) fn renew(&self, token: crate::setup::Token) {
+		self.handle.verify_background(token);
 	}
 
 	/// What the session allows in this gate's direction, once it may have changed since `epoch`.
@@ -3993,7 +4107,7 @@ mod request_token_tests {
 		let mut requests = handle.handle().requests();
 		let mut gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
 		assert!(!gate.allows(), "nothing granted yet");
-		let verdict = gate.verify(token(b"room", 0), None);
+		let verdict = gate.present(token(b"room", 0), None).expect("an uncovered request waits");
 		let issued = requests.next().await.unwrap().accept(subscribe_only("room"));
 		gate.admit(verdict.grant().await).unwrap();
 		assert!(gate.allows(), "the grant joined the scope");
@@ -4020,23 +4134,139 @@ mod request_token_tests {
 		assert_eq!(again.grant().await.unwrap(), subscribe_only("room/alice"));
 	}
 
-	/// A refused session token refuses the request carrying it, even where the scope covers it,
-	/// and leaves the scope as it was.
+	/// A session token only adds to the scope. A request the scope covers goes on without
+	/// waiting, its token verifying in the background, and that token's refusal leaves it and
+	/// the scope as they were; one the scope does not cover waits, and takes the refusal.
 	#[kio::test]
-	async fn a_refused_session_token_refuses_its_request() {
+	async fn a_refused_session_token_refuses_only_what_nothing_covers() {
 		let handle = Link::new(true);
-		handle.handle().authorize(&Grant::all());
+		handle.handle().authorize(&subscribe_only("room"));
 		let mut requests = handle.handle().requests();
-		let mut gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
-		let verdict = gate.verify(token(b"bad", 0), None);
+
+		let covered = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
+		assert!(covered.present(token(b"bad", 0), None).is_none(), "a covered request waited");
 		requests
 			.next()
 			.await
 			.unwrap()
 			.reject(SessionError::Unauthorized, "bad token");
-		let refusal = gate.admit(verdict.grant().await).unwrap_err();
+		assert!(covered.allows(), "the refusal narrowed the scope");
+
+		let mut uncovered = Gate::new(handle.clone(), crate::Path::from_static("other"), Direction::Publish);
+		let verdict = uncovered
+			.present(token(b"bad", 0), None)
+			.expect("an uncovered request waits");
+		requests
+			.next()
+			.await
+			.unwrap()
+			.reject(SessionError::Unauthorized, "bad token");
+		let refusal = uncovered.admit(verdict.grant().await).unwrap_err();
 		assert_eq!(refusal.reason, "bad token");
-		assert!(handle.allows(Direction::Publish, "room/alice"));
+
+		// A grant that still does not cover the request refuses it as a tokenless one.
+		let verdict = uncovered
+			.present(token(b"narrow", 0), None)
+			.expect("an uncovered request waits");
+		let _issued = requests.next().await.unwrap().accept(subscribe_only("room"));
+		let refusal = uncovered.admit(verdict.grant().await).unwrap_err();
+		assert_eq!(refusal.reason, "not granted");
+	}
+
+	/// Where nothing verifies tokens, or tokens decide nothing, a request carrying one is judged
+	/// as a tokenless one: it never waits, and nothing reaches an acceptor.
+	#[kio::test]
+	async fn a_token_nothing_verifies_is_judged_as_none() {
+		// Limited, with no acceptor.
+		let handle = Link::new(true);
+		handle.handle().authorize(&subscribe_only("room"));
+		let gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
+		assert!(gate.present(token(b"jwt", 0), None).is_none());
+		let uncovered = Gate::new(handle.clone(), crate::Path::from_static("other"), Direction::Publish);
+		assert!(uncovered.present(token(b"jwt", 0), None).is_none());
+		assert!(!uncovered.allows());
+
+		// Never limited, with an acceptor: everything is allowed, so the token waits on nothing.
+		let handle = Link::new(true);
+		let mut requests = handle.handle().requests();
+		let gate = Gate::new(handle.clone(), subscribe_path(), Direction::Publish);
+		assert!(gate.present(token(b"jwt", 0), None).is_none());
+		assert!(gate.allows());
+		let _ = requests.next().await.unwrap();
+	}
+
+	/// The scope holds one request-carried token's grant: the newest the peer presented that
+	/// the acceptor granted. Granting it withdraws the one before, and one presented earlier
+	/// but granted later never joins. A request still carrying a replaced token, sent before
+	/// the rotation, shares its verdict rather than bringing it back.
+	#[kio::test]
+	async fn the_newest_request_token_replaces_older_ones() {
+		let handle = Link::new(true);
+		handle.handle().authorize(&Grant::default());
+		let mut requests = handle.handle().requests();
+
+		let first = handle.verify_session(token(b"first", 0), None);
+		let late = handle.verify_session(token(b"late", 0), None);
+		let second = handle.verify_session(token(b"second", 0), None);
+		let first_issued = requests.next().await.unwrap().accept(subscribe_only("room/first"));
+		let late_request = requests.next().await.unwrap();
+		first.grant().await.unwrap();
+		assert!(handle.allows(Direction::Publish, "room/first"));
+
+		let second_issued = requests.next().await.unwrap().accept(subscribe_only("room/second"));
+		second.grant().await.unwrap();
+		assert!(handle.allows(Direction::Publish, "room/second"));
+		assert!(!handle.allows(Direction::Publish, "room/first"), "the older grant stayed");
+		assert!(matches!(
+			first_issued.closed().now_or_never(),
+			Some(Error::Stream(crate::StreamError::Cancel))
+		));
+		first_issued.update(Grant::all());
+		assert!(!handle.allows(Direction::Publish, "room/first"), "a replaced grant came back");
+
+		// Presented before the newest, granted after it.
+		let late_issued = late_request.accept(subscribe_only("room/late"));
+		late.grant().await.unwrap();
+		assert!(!handle.allows(Direction::Publish, "room/late"), "an older token replaced a newer");
+		assert!(late_issued.closed().now_or_never().is_some());
+		assert!(handle.allows(Direction::Publish, "room/second"));
+
+		// A request still carrying the first token is not verified again.
+		drop(first);
+		let again = handle.verify_session(token(b"first", 0), None);
+		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified again");
+		assert!(again.grant().await.is_ok());
+		assert!(handle.allows(Direction::Publish, "room/second"));
+		assert!(!handle.allows(Direction::Publish, "room/first"));
+		drop(second_issued);
+	}
+
+	/// One token verifies in the background at a time: a newer one replaces it, withdrawing it
+	/// even once the acceptor took it, so a peer rotating tokens on requests the scope covers
+	/// never queues work at the acceptor. The newer one's grant joins the scope.
+	#[kio::test]
+	async fn a_newer_background_token_withdraws_the_one_verifying() {
+		let handle = Link::new(true);
+		handle.handle().authorize(&Grant::default());
+		let mut requests = handle.handle().requests();
+
+		handle.verify_background(token(b"first", 0));
+		let first = requests.next().await.unwrap();
+		assert!(first.closed().now_or_never().is_none());
+		handle.verify_background(token(b"second", 0));
+		assert!(matches!(
+			first.closed().now_or_never(),
+			Some(Error::Stream(crate::StreamError::Cancel))
+		));
+		let first = first.accept(subscribe_only("room/first"));
+		assert!(!handle.allows(Direction::Publish, "room/first"), "a withdrawn token joined");
+		drop(first);
+
+		let _second = requests.next().await.unwrap().accept(subscribe_only("room/second"));
+		assert!(handle.allows(Direction::Publish, "room/second"));
+		// The same token again shares its standing verdict.
+		handle.verify_background(token(b"second", 0));
+		assert!(requests.poll_next(&kio::Waiter::noop()).is_pending(), "verified twice");
 	}
 
 	/// The session closing ends every session token it holds, so the acceptor lets go.

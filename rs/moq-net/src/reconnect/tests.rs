@@ -2004,3 +2004,56 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 		Some(Failure::Timeout(TIMEOUT).to_string().as_str())
 	);
 }
+
+/// A dial a signer answered presents its proof once, in SETUP: its moq-transport requests
+/// carry no token, so a decider admitting a proof once never sees it again, and a token change
+/// brings none. A held token rides them instead.
+#[kio::test]
+async fn a_signed_dial_carries_no_token_on_its_requests() {
+	let version: crate::Version = "moq-transport-18".parse().unwrap();
+	for signed in [true, false] {
+		let peer = url("tcp://peer:1/");
+		let mut machine = Reconnect::new(config(INITIAL, None), vec![peer], kio::clock::now()).unwrap();
+		machine = match signed {
+			true => {
+				let dials = Dials::new();
+				answer(&dials, |_| Reply::Sign);
+				machine.with_dials(dials)
+			}
+			false => machine.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()])),
+		};
+		let tokens = machine.tokens.clone().expect("tokens");
+		let Action::Dial(attempt) = next(&mut machine).await else {
+			panic!("signed={signed}: no dial");
+		};
+		let dial = attempt.client(&crate::Client::new().with_versions(version.into()));
+		let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
+			protocol: Some(version.alpn().to_string()),
+			..Default::default()
+		});
+		let serve = crate::Server::new().with_versions(version.into());
+		let (session, _server) = futures::join!(
+			async {
+				let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				session
+			},
+			async {
+				let handshake = serve.handshake(kio::clock::now(), server).await.unwrap();
+				let (session, driver) = handshake.ok().await.unwrap();
+				drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+				session
+			},
+		);
+		let carried = |session: &Session| session.link().carried(&mut 0).map(|token| token.value);
+		match signed {
+			true => assert_eq!(carried(&session), None, "a signed proof rides requests"),
+			false => assert_eq!(carried(&session), Some(b"held".to_vec())),
+		}
+		tokens.set(vec!["changed".parse().unwrap()]);
+		match signed {
+			true => assert_eq!(carried(&session), None, "a token change reached a signed dial's requests"),
+			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
+		}
+	}
+}

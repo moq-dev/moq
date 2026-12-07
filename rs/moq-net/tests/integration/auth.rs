@@ -1414,6 +1414,81 @@ async fn a_moqt_dialer_carries_and_renews_its_session_credential() {
 	}
 }
 
+/// A server that verifies no request tokens still serves a dialer carrying its credential on
+/// every request: one that never takes `requests()`, and one that refuses every token, as a
+/// public relay does. A token only adds to the scope, so a request the scope covers is served
+/// whatever its verdict.
+#[kio::test]
+async fn a_moqt_server_verifying_no_tokens_serves_a_carrying_client() {
+	for version in MOQT_DRAFTS {
+		for refuses in [false, true] {
+			within(async {
+				let publisher = produce_origin(1);
+				let broadcast = publisher
+					.route("room/x", moq_net::origin::RouteOptions::hidden())
+					.unwrap();
+				let published = broadcast.broadcast().create_track("video", timed()).unwrap();
+				broadcast.announce().unwrap();
+				let received = produce_origin(2);
+				let mut pair = connect(Options {
+					version: Some(version),
+					client_token: Some(b"jwt"),
+					client_subscribe: Some(received.clone()),
+					server_publish: Some(publisher),
+					server_requests: refuses,
+					..Default::default()
+				})
+				.await;
+				pair.server.auth().authorize(&Grant::all());
+				let consulted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+				if let Some(mut requests) = pair.requests.take() {
+					let consulted = consulted.clone();
+					drop(kio::clock::sim::spawn(async move {
+						while let Some(request) = requests.next().await {
+							consulted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							request.reject(SessionError::Unsupported, "tokens are not verified in band");
+						}
+					}));
+				}
+				let remote = received
+					.consume()
+					.follow("room/x", None)
+					.unwrap()
+					.available()
+					.await
+					.unwrap()
+					.unwrap();
+				let _group = published
+					.append_group(Frame::new(
+						moq_net::Timestamp::from_millis(0).unwrap(),
+						b"first".as_ref(),
+					))
+					.unwrap();
+				let mut subscription = remote
+					.track("video")
+					.unwrap()
+					.subscribe(moq_net::track::Subscription::default())
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: refused: {err:?}"));
+				subscription
+					.recv_group()
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: {err:?}"))
+					.expect("a group");
+				if refuses {
+					assert!(
+						consulted.load(std::sync::atomic::Ordering::Relaxed) > 0,
+						"{version}: the request carried no token"
+					);
+				}
+				assert_eq!(pair.client_transport.close_reason(), None, "{version}");
+			})
+			.await
+			.expect("timed out");
+		}
+	}
+}
+
 /// A dial whose URL brings its own credential, as a cluster peer's does, carries that on its
 /// requests and keeps it when the tokens change.
 #[kio::test]
