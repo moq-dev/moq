@@ -1,22 +1,24 @@
 //! An [`Encoder`](super::Encoder) that owns the thread it runs on, so any
 //! thread (or task) can drive it.
 //!
-//! Off macOS and iOS the encoder runs on a dedicated OS thread (mirroring the capture
-//! pump): the Windows hardware encoder is a Media
-//! Foundation MFT whose COM handles must be created, driven, and dropped all on
-//! one thread (COM apartments are per-thread), and whose encode call blocks on
-//! MFT events. Driving it inline on a tokio worker would unbalance the
-//! per-thread COM refcount as the future migrates between workers and park a
-//! worker on a stalled MFT. A synchronous caller has the same problem for the
-//! same reason: an FFI object shared between threads opens the apartment on
-//! whichever thread built it and closes it on whichever thread drops it.
-//! Confining the whole encoder lifetime to one thread fixes both; frames are
-//! `Send` there (Windows D3D11 textures and CPU I420 both are), and the thread
-//! moves the packets each call readies into a queue the caller pops.
+//! The encoder runs on a dedicated OS thread (mirroring the capture pump). The
+//! Windows hardware encoder is a Media Foundation MFT whose COM handles must be
+//! created, driven, and dropped all on one thread (COM apartments are
+//! per-thread), and whose encode call blocks on MFT events. Driving it inline on
+//! a tokio worker would unbalance the per-thread COM refcount as the future
+//! migrates between workers and park a worker on a stalled MFT. A synchronous
+//! caller has the same problem for the same reason: an FFI object shared between
+//! threads opens the apartment on whichever thread built it and closes it on
+//! whichever thread drops it. Confining the whole encoder lifetime to one thread
+//! fixes both; frames are `Send` there (Windows D3D11 textures, macOS and iOS
+//! `CVPixelBuffer`s, and CPU I420 all are), and the thread moves the packets
+//! each call readies into a queue the caller pops.
 //!
-//! macOS and iOS keep encoding inline: VideoToolbox has no COM apartment to balance and
-//! doesn't block on an event loop, so a thread would only add a hop, and its
-//! zero-copy `CVPixelBuffer` surface is `!Send` and couldn't cross to one anyway.
+//! macOS and iOS need the thread for the caller's sake rather than the codec's:
+//! VideoToolbox encode and the resize or upload ahead of it cost enough per
+//! picture that several 1080p60 streams encoded inline starve whichever executor
+//! drives them. Dropping the sink there returns without waiting for the codec,
+//! which finishes its current call and tears down on its own thread.
 
 use std::sync::Arc;
 
@@ -24,9 +26,6 @@ use super::Encoded;
 use super::encoder::{Applied, Config};
 use crate::{Error, Frame};
 
-#[cfg(apple)]
-use inline::Inner;
-#[cfg(not(apple))]
 use threaded::Inner;
 
 /// An [`Encoder`](super::Encoder) confined to one thread, driven from anywhere.
@@ -57,11 +56,6 @@ use threaded::Inner;
 ///
 /// Racing an encode against a shutdown signal is fine, since the sink is on its
 /// way out anyway. What does not work is cancelling one and carrying on.
-///
-/// Apple platforms never refuse, because there is no thread to run ahead: the encoder
-/// runs inline, so a dropped future either had not started the call or had
-/// already finished it. Write to the contract above regardless, or the same code
-/// loses frames elsewhere.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -155,7 +149,6 @@ impl Sink {
 	}
 }
 
-#[cfg(not(apple))]
 mod threaded {
 	use std::sync::Arc;
 
@@ -232,9 +225,9 @@ mod threaded {
 			return;
 		}
 
-		// Serve each request in arrival order. The encoder and its COM / MFT
-		// handles are created, used, and dropped only on this thread, which the
-		// encoder drops on once the channel closes.
+		// Serve each request in arrival order. The encoder and its native handles
+		// (COM / MFT, VideoToolbox) are created, used, and dropped only on this
+		// thread, which the encoder drops on once the channel closes.
 		while let Some(req) = requests.blocking_recv() {
 			match req {
 				Request::Encode { frame, resp } => {
@@ -308,66 +301,10 @@ mod threaded {
 	}
 }
 
-#[cfg(apple)]
-mod inline {
-	use std::sync::Arc;
-
-	use super::super::Encoded;
-	use super::super::encoder::{Applied, Config, Encoder};
-	use crate::{Error, Frame};
-
-	/// An [`Encoder`] driven inline on the calling thread (see the module docs).
-	pub struct Inner(Encoder);
-
-	// SAFETY: VideoToolbox and Core Foundation handles may move between threads
-	// when calls remain serialized. `Sink` provides that serialization; the
-	// synchronous `Encoder` remains thread-bound.
-	unsafe impl Send for Inner {}
-
-	impl Inner {
-		pub async fn open(config: &Config) -> Result<Self, Error> {
-			Ok(Self(Encoder::new(config)?))
-		}
-
-		pub fn name(&self) -> &str {
-			self.0.name()
-		}
-
-		pub fn applied(&self) -> Applied {
-			self.0.applied()
-		}
-
-		/// Async only to match the threaded `Inner`; there's no thread to hand this
-		/// to, so it runs inline. The same holds for the calls below.
-		pub async fn cut(&mut self) -> Result<(), Error> {
-			self.0.cut()
-		}
-
-		pub async fn encode(&mut self, frame: Arc<Frame>) -> Result<(), Error> {
-			self.0.encode(&frame)
-		}
-
-		pub fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-			self.0.receive()
-		}
-
-		pub async fn set_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
-			self.0.set_bitrate(bitrate)
-		}
-
-		pub async fn flush(&mut self) -> Result<(), Error> {
-			self.0.flush()
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
-	#[cfg(not(apple))]
 	use std::collections::HashSet;
-	#[cfg(not(apple))]
 	use std::sync::{Arc, Mutex};
-	#[cfg(not(apple))]
 	use std::thread::ThreadId;
 
 	use super::super::backend::probe;
@@ -406,6 +343,7 @@ mod tests {
 		pollster::block_on(sink.encode(gray(1))).unwrap();
 		pollster::block_on(sink.encode(gray(2))).unwrap();
 		drop(sink);
+		crate::worker::join_detached();
 
 		let events: Vec<_> = probe::take()
 			.into_iter()
@@ -436,6 +374,7 @@ mod tests {
 
 		pollster::block_on(sink.encode(gray(0))).unwrap();
 		drop(sink);
+		crate::worker::join_detached();
 		let log = probe::take();
 		assert!(
 			!log.iter().any(|(event, _)| *event == "cut"),
@@ -448,10 +387,6 @@ mod tests {
 	/// ahead of the stream with output nobody received. Carrying on would publish
 	/// a track quietly missing those frames, which is worse than an error: only
 	/// the publisher could ever tell, and only by decoding its own output.
-	///
-	/// Apple platforms are exempt by design: the inline sink encodes on the calling thread,
-	/// so there is nothing to run ahead (see the module docs).
-	#[cfg(not(apple))]
 	#[test]
 	fn a_cancelled_call_poisons_the_sink() {
 		let _probe = probe::exclusive();
@@ -479,6 +414,7 @@ mod tests {
 		assert!(pollster::block_on(sink.flush()).is_err());
 
 		drop(sink);
+		crate::worker::join_detached();
 		let log = probe::take();
 		assert!(
 			log.iter().any(|(event, _)| *event == "encode"),
@@ -495,9 +431,7 @@ mod tests {
 	///
 	/// Asserted on every platform rather than only Windows: the confinement is
 	/// what the bindings now rely on, so it should fail here rather than on a
-	/// machine none of CI has. Apple platforms are exempt by design: the inline sink has
-	/// no thread of its own to confine anything to.
-	#[cfg(not(apple))]
+	/// machine none of CI has.
 	#[test]
 	fn the_codec_stays_on_one_thread_however_it_is_driven() {
 		let _probe = probe::exclusive();
@@ -549,6 +483,7 @@ mod tests {
 				tail.push(frame.timestamp.as_micros().unwrap());
 			}
 			drop(sink);
+			crate::worker::join_detached();
 			(std::thread::current().id(), tail)
 		});
 		let (closer, tail) = closer.join().unwrap();
@@ -570,6 +505,45 @@ mod tests {
 		assert!(
 			!callers.contains(&codec),
 			"the codec ran on a caller's thread rather than its own: {log:?}"
+		);
+	}
+
+	/// Regression: a publisher closed mid-encode drops its sink on whichever
+	/// executor thread ran it. On macOS and iOS that drop returns at once rather
+	/// than waiting out the codec's current call, which would park the binding's
+	/// host executor or a tokio worker behind VideoToolbox.
+	#[cfg(apple)]
+	#[test]
+	fn dropping_mid_call_leaves_the_codec_to_finish_on_its_own() {
+		let _probe = probe::exclusive();
+
+		let mut sink = pollster::block_on(Sink::open(&probe_config())).unwrap();
+		let gate = probe::hold();
+		pollster::block_on(async {
+			let mut encode = Box::pin(sink.encode(gray(0)));
+			assert!(
+				futures::poll!(encode.as_mut()).is_pending(),
+				"the encode should still be waiting on the held codec"
+			);
+		});
+
+		// The codec is held inside the encode, so a dropping thread that joined it
+		// would never come back.
+		let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+		let dropper = std::thread::spawn(move || {
+			drop(sink);
+			let _ = dropped_tx.send(());
+			crate::worker::join_detached();
+		});
+		let dropped = dropped_rx.recv_timeout(std::time::Duration::from_secs(10));
+		drop(gate);
+		dropper.join().unwrap();
+		assert!(dropped.is_ok(), "dropping the sink waited on the codec's call");
+
+		let log = probe::take();
+		assert!(
+			log.iter().any(|(event, _)| *event == "drop"),
+			"the codec never tore down: {log:?}"
 		);
 	}
 }

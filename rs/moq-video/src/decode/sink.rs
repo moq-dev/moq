@@ -21,9 +21,6 @@ use moq_net::Timestamp;
 use super::decoder::Config;
 use crate::{Error, Frame};
 
-#[cfg(apple)]
-use inline::Inner;
-#[cfg(not(apple))]
 use threaded::Inner;
 
 /// A [`Decoder`](super::Decoder) confined to one thread, driven from anywhere.
@@ -48,11 +45,6 @@ use threaded::Inner;
 /// caller. Rather than let the next call carry on against a decoder that has moved,
 /// the sink refuses every call after a
 /// cancelled one. Drop it and open another.
-///
-/// Apple platforms never refuse, because there is no thread to run ahead: the decoder runs
-/// inline, so a dropped future either had not started the call or had already
-/// finished it. Write to the contract above regardless, or the same code loses
-/// frames elsewhere.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -96,7 +88,6 @@ impl Sink {
 	}
 }
 
-#[cfg(not(apple))]
 mod threaded {
 	use bytes::Bytes;
 	use hang::catalog::VideoConfig;
@@ -147,8 +138,8 @@ mod threaded {
 			return;
 		}
 
-		// Serve each request in arrival order. The decoder and its COM / MFT
-		// handles are created, used, and dropped only on this thread.
+		// Serve each request in arrival order. The decoder and its native handles
+		// (COM / MFT, VideoToolbox) are created, used, and dropped only on this thread.
 		while let Some(req) = requests.blocking_recv() {
 			match req {
 				Request::Decode {
@@ -218,51 +209,7 @@ mod threaded {
 	}
 }
 
-#[cfg(apple)]
-mod inline {
-	use bytes::Bytes;
-	use hang::catalog::VideoConfig;
-	use moq_net::Timestamp;
-
-	use super::super::decoder::{Config, Decoder};
-	use crate::{Error, Frame};
-
-	/// A [`Decoder`] driven inline on the calling thread (see the module docs).
-	pub struct Inner(Decoder);
-
-	// SAFETY: VideoToolbox and Core Foundation handles may move between threads
-	// when calls remain serialized. `Sink` provides that serialization; the
-	// synchronous `Decoder` remains thread-bound.
-	unsafe impl Send for Inner {}
-
-	impl Inner {
-		pub async fn open(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
-			Ok(Self(Decoder::new(catalog, config)?))
-		}
-
-		pub fn name(&self) -> &str {
-			self.0.name()
-		}
-
-		/// Async only to match the threaded `Inner`; there's no thread to hand
-		/// this to, so it decodes inline.
-		pub async fn decode(&mut self, payload: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
-			self.0.decode(&payload, timestamp, keyframe)
-		}
-
-		pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
-			self.0.receive()
-		}
-
-		pub async fn flush(&mut self) -> Result<(), Error> {
-			self.0.flush()
-		}
-	}
-}
-
-/// Apple platforms are exempt by design: the inline sink decodes on the calling thread, so
-/// there is no confinement to assert (see the module docs).
-#[cfg(all(test, not(apple)))]
+#[cfg(test)]
 mod tests {
 	use std::collections::HashSet;
 	use std::sync::{Arc, Mutex};
@@ -330,6 +277,7 @@ mod tests {
 		// ...and dropped from yet another.
 		let closer = std::thread::spawn(move || {
 			sink.lock().unwrap().take();
+			crate::worker::join_detached();
 			std::thread::current().id()
 		});
 		callers.push(closer.join().unwrap());
@@ -347,5 +295,37 @@ mod tests {
 			!callers.contains(&codec),
 			"the codec ran on a caller's thread rather than its own: {log:?}"
 		);
+	}
+
+	/// Regression: a reader closed mid-decode drops its sink on whichever
+	/// executor thread ran it. On macOS and iOS that drop returns at once rather
+	/// than waiting out the codec's current call, which would park the binding's
+	/// host executor or a tokio worker behind VideoToolbox.
+	#[cfg(apple)]
+	#[test]
+	fn dropping_mid_call_leaves_the_codec_to_finish_on_its_own() {
+		let mut config = Config::new();
+		config.backend = Backend::Named(probe::BLOCKING_FLUSH_NAME.into());
+		probe::prepare_blocking_flush();
+		let mut sink = pollster::block_on(Sink::open(&probe_catalog(), &config)).unwrap();
+
+		pollster::block_on(async {
+			let mut flush = Box::pin(sink.flush());
+			assert!(futures::poll!(flush.as_mut()).is_pending(), "the flush should be held");
+			probe::flush_entered().await;
+		});
+
+		// The codec is still inside the held flush, so a dropping thread that
+		// joined it would never come back.
+		let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+		let dropper = std::thread::spawn(move || {
+			drop(sink);
+			let _ = dropped_tx.send(());
+			crate::worker::join_detached();
+		});
+		let dropped = dropped_rx.recv_timeout(std::time::Duration::from_secs(10));
+		probe::release_flush();
+		dropper.join().unwrap();
+		assert!(dropped.is_ok(), "dropping the sink waited on the codec's call");
 	}
 }

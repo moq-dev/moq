@@ -2441,7 +2441,6 @@ mod tests {
 
 		/// A rendition whose encoder is slow to open, as a hardware one can be, misses frames
 		/// itself rather than holding back the rendition already encoding.
-		#[cfg(not(apple))]
 		#[tokio::test(start_paused = true)]
 		#[expect(
 			clippy::await_holding_lock,

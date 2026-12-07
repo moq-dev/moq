@@ -7,8 +7,13 @@
 //! driven, and dropped on one thread, and a `!Send`-in-practice handle cannot be
 //! left to migrate between executor workers or FFI callers.
 //!
+//! On macOS and iOS the reason is the caller's executor instead: VideoToolbox
+//! decode, the NV12 download, and encode or resize work run long enough per
+//! picture that several 1080p60 streams inline would starve the binding's host
+//! executor or tokio workers.
+//!
 //! This owns the parts that are easy to get subtly wrong (the open handshake,
-//! the cancellation poison, joining on drop). Each codec supplies its own
+//! the cancellation poison, teardown on drop). Each codec supplies its own
 //! request type and serve loop.
 
 use std::collections::VecDeque;
@@ -163,13 +168,59 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 impl<R, I> Drop for Worker<R, I> {
 	fn drop(&mut self) {
 		// Drop the sender so the thread's `blocking_recv` returns `None` and it
-		// exits, dropping the codec on its own thread; then join so teardown (COM
-		// uninit) completes before we return. A wedged codec blocking the thread
-		// would stall this join, the same tradeoff as the capture pump.
+		// exits, dropping the codec on its own thread.
 		self.tx.take();
-		if let Some(handle) = self.handle.take() {
-			let _ = handle.join();
-		}
+		let Some(handle) = self.handle.take() else {
+			return;
+		};
+		// Off Apple, join so teardown (COM uninit, a hardware session's release)
+		// completes before we return. A wedged codec blocking the thread would
+		// stall this join, the same tradeoff as the capture pump.
+		#[cfg(not(apple))]
+		let _ = handle.join();
+		// On Apple, nothing needs the teardown finished first, and the dropping
+		// thread is usually an executor worker (a reader closed mid-decode), so
+		// let the thread finish whatever call it is in and exit on its own.
+		#[cfg(apple)]
+		detached::push(handle);
+	}
+}
+
+/// Threads a dropped [`Worker`] left to exit on their own.
+#[cfg(apple)]
+mod detached {
+	use std::thread::JoinHandle;
+
+	#[cfg(test)]
+	thread_local! {
+		static DETACHED: std::cell::RefCell<Vec<JoinHandle<()>>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// Kept per dropping thread under test so [`join`](super::join_detached) can wait them out.
+	#[cfg(test)]
+	pub(super) fn push(handle: JoinHandle<()>) {
+		DETACHED.with_borrow_mut(|detached| detached.push(handle));
+	}
+
+	#[cfg(not(test))]
+	pub(super) fn push(handle: JoinHandle<()>) {
+		drop(handle);
+	}
+
+	#[cfg(test)]
+	pub(super) fn take() -> Vec<JoinHandle<()>> {
+		DETACHED.take()
+	}
+}
+
+/// Wait for every codec thread a [`Worker`] dropped on this thread left behind,
+/// so a test reads the codec's teardown deterministically. A no-op off Apple,
+/// where drop already joined.
+#[cfg(test)]
+pub(crate) fn join_detached() {
+	#[cfg(apple)]
+	for handle in detached::take() {
+		let _ = handle.join();
 	}
 }
 
