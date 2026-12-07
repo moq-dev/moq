@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::sim::Path;
 use crate::stack::{Lost, Variant};
-use crate::workload::{self, BulkRun, Frames, MediaRun, SimulcastRun, StepRun, Steps};
+use crate::workload::{self, BulkRun, Frames, MediaRun, Recovery, SimulcastRun, StepRun, Steps};
 
 pub const BEGIN: &str = "<!-- cc-sim results begin -->";
 pub const END: &str = "<!-- cc-sim results end -->";
@@ -96,6 +96,31 @@ fn converge(times: &[Option<Duration>]) -> String {
 	}
 }
 
+/// A simulcast recovery time averaged over the seeds that recovered, naming those that were
+/// already back early or never were
+fn recovery(runs: &[Recovery]) -> String {
+	let times: Vec<f64> = runs
+		.iter()
+		.filter_map(|r| match r {
+			Recovery::After(t) => Some(t.as_secs_f64()),
+			_ => None,
+		})
+		.collect();
+	let others: Vec<String> = [(Recovery::Early, "early"), (Recovery::Never, "stuck")]
+		.into_iter()
+		.filter_map(|(want, label)| match runs.iter().filter(|&&r| r == want).count() {
+			0 => None,
+			n if n == runs.len() => Some(label.into()),
+			n => Some(format!("{n}/{} {label}", runs.len())),
+		})
+		.collect();
+	match (times.is_empty(), others.is_empty()) {
+		(true, _) => others.join(", "),
+		(false, true) => format!("{:.2} s", mean(times.into_iter())),
+		(false, false) => format!("{:.2} s ({})", mean(times.into_iter()), others.join(", ")),
+	}
+}
+
 fn optional(values: &[Option<f64>], format: impl Fn(f64) -> String) -> String {
 	match values.iter().copied().collect::<Option<Vec<f64>>>() {
 		Some(values) => format(mean(values.into_iter())),
@@ -167,7 +192,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### Bulk bufferbloat matrix\n").unwrap();
 	writeln!(
 		w,
-		"A {}-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after {} s of warmup. Each cell: goodput utilization · queueing delay p50/p95/p99 · tail drops over the whole run.\n",
+		"A {}-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after {} s of warmup. Each cell: utilization (the bytes the flow carried through the bottleneck after warmup, over its capacity) · queueing delay p50/p95/p99 · tail drops over the whole run.\n",
 		BULK.as_secs(),
 		workload::WARMUP.as_secs()
 	)
@@ -202,7 +227,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### Capacity step\n").unwrap();
 	writeln!(
 		w,
-		"A bulk upload at 40 ms RTT over a 4x BDP (80 KB) queue stepping 4 -> 1 -> 4 Mbit/s every 10 s. Down: from the drop until the queueing delay, averaged over 500 ms, is back within one RTT. Up: from the rise until 500 ms of goodput reaches 85% of 4 Mbit/s.\n"
+		"A bulk upload at 40 ms RTT over a 4x BDP (80 KB) queue stepping 4 -> 1 -> 4 Mbit/s every 10 s. Down: from the drop until the queueing delay, averaged over 500 ms, is back within one RTT. Up: from the rise until the flow carries 85% of 4 Mbit/s through the bottleneck over 500 ms.\n"
 	)
 	.unwrap();
 	writeln!(w, "| Stack | Down | Up | Delay p95 (ms) |\n|---|---|---|---|").unwrap();
@@ -234,7 +259,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### Coexistence with a CUBIC upload\n").unwrap();
 	writeln!(
 		w,
-		"Each stack's bulk upload beside a kuic CUBIC upload at 40 ms RTT over a 4 Mbit/s 4x BDP queue for {} s. Share: the stack's part of what both delivered after warmup (0.5 is fair).\n",
+		"Each stack's bulk upload beside a kuic CUBIC upload at 40 ms RTT over a 4 Mbit/s 4x BDP queue for {} s. Share: the stack's part of the bytes both carried through the bottleneck after warmup (0.5 is fair).\n",
 		BULK.as_secs()
 	)
 	.unwrap();
@@ -331,7 +356,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### Simulcast rendition recovery (probing)\n").unwrap();
 	writeln!(
 		w,
-		"A 30 fps sender holds the top rung through the first {} s, then picks a rung of 250 kbit/s, 1, 2.5, or 4 Mbit/s every 500 ms: the highest the stack's bandwidth estimate covers, stepping down only below 85% of the current rung. Stacks without an estimate follow the congestion window over the RTT, marked `cwnd/RTT`. The 4 Mbit/s path at 40 ms RTT, over a 4x BDP (80 KB) queue, drops to 500 kbit/s after {} s and returns after {} s; the run ends at {} s. Down: until the sender picks a rung the path carries. Up: until it picks the top rung again. Overhead: native probe bytes per media byte.\n",
+		"A 30 fps sender holds the top rung through the first {} s, then picks a rung of 250 kbit/s, 1, 2.5, or 4 Mbit/s every 500 ms: the highest the stack's bandwidth estimate covers, stepping down only below 85% of the current rung. Stacks without an estimate follow the congestion window over the RTT, marked `cwnd/RTT`. The 4 Mbit/s path at 40 ms RTT, over a 4x BDP (80 KB) queue, drops to 500 kbit/s after {} s and returns after {} s; the run ends at {} s. Down: until the sender picks a rung the path carries. Up: until it picks the top rung again, or `early` when it was already back on the top rung at the last pick before the path returned. Overhead: native probe bytes per media byte.\n",
 		workload::WARMUP.as_secs(),
 		SIMULCAST.down.as_secs(),
 		SIMULCAST.up.as_secs(),
@@ -353,7 +378,7 @@ pub fn scorecard() -> String {
 				}
 			};
 			let down: Vec<_> = runs.iter().map(|r: &SimulcastRun| r.down).collect();
-			let up: Vec<_> = runs.iter().map(|r| r.up).collect();
+			let up: Vec<Recovery> = runs.iter().map(|r| r.up).collect();
 			let overhead: Vec<Option<f64>> = runs.iter().map(|r| r.overhead).collect();
 			let share: Vec<Option<f64>> = runs.iter().map(|r| r.competitor_share).collect();
 			writeln!(
@@ -362,7 +387,7 @@ pub fn scorecard() -> String {
 				variant.label(),
 				if runs[0].estimated { "estimate" } else { "cwnd/RTT" },
 				converge(&down),
-				converge(&up),
+				recovery(&up),
 				optional(&overhead, |o| format!("{:.1}%", 100.0 * o)),
 				mean(runs.iter().map(|r| r.frames.delay[1])),
 				late(&runs.iter().map(|r| &r.frames).collect::<Vec<_>>()),

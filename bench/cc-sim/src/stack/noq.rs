@@ -41,26 +41,30 @@ pub struct Pair {
 impl Pair {
 	pub fn connect(epoch: Instant, seeds: Seeds, bbr: bool) -> Box<dyn super::Pair> {
 		let (cert, key) = super::certificate();
-		let mut transport = TransportConfig::default();
-		let window = VarInt::from_u64(WINDOW).unwrap();
-		transport
-			.stream_receive_window(window)
-			.receive_window(window)
-			.send_window(WINDOW)
-			.mtu_discovery_config(None)
-			.enable_segmentation_offload(false);
 		let observed = bbr.then(super::observed);
-		let factory: Arc<dyn ControllerFactory + Send + Sync> = match &observed {
-			Some(observed) => {
-				let mut config = Bbr3Config::default();
-				config.seed = seeds.controller;
-				config.observed = observed.clone();
-				Arc::new(config)
-			}
-			None => Arc::new(CubicConfig::default()),
+		// The server runs the same controller, but reports to an observer nothing reads: the
+		// sender's estimate picks the rung, and the server sends only control frames.
+		let transport = |observed: Option<Arc<Observed>>| {
+			let mut transport = TransportConfig::default();
+			let window = VarInt::from_u64(WINDOW).unwrap();
+			transport
+				.stream_receive_window(window)
+				.receive_window(window)
+				.send_window(WINDOW)
+				.mtu_discovery_config(None)
+				.enable_segmentation_offload(false);
+			let factory: Arc<dyn ControllerFactory + Send + Sync> = match observed {
+				Some(observed) => {
+					let mut config = Bbr3Config::default();
+					config.seed = seeds.controller;
+					config.observed = observed;
+					Arc::new(config)
+				}
+				None => Arc::new(CubicConfig::default()),
+			};
+			transport.congestion_controller_factory(factory);
+			Arc::new(transport)
 		};
-		transport.congestion_controller_factory(factory);
-		let transport = Arc::new(transport);
 
 		let tls = rustls::ServerConfig::builder_with_provider(super::ring())
 			.with_protocol_versions(&[&rustls::version::TLS13])
@@ -69,7 +73,7 @@ impl Pair {
 			.with_single_cert(vec![cert.clone()], key)
 			.unwrap();
 		let mut server_config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-		server_config.transport_config(transport.clone());
+		server_config.transport_config(transport(bbr.then(super::observed)));
 
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(cert).unwrap();
@@ -79,7 +83,7 @@ impl Pair {
 			.with_root_certificates(roots)
 			.with_no_client_auth();
 		let mut client_config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-		client_config.transport_config(transport);
+		client_config.transport_config(transport(observed.clone()));
 
 		let mut endpoint = EndpointConfig::default();
 		endpoint.rng_seed(Some(seeds.server));

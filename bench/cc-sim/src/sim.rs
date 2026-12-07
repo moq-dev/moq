@@ -81,6 +81,8 @@ pub struct Sim {
 	reads: Vec<Vec<Read>>,
 	/// What each flow's server read of each stream so far
 	received: Vec<std::collections::BTreeMap<u64, u64>>,
+	/// The running total of bytes each flow's datagrams brought the server, as `(time, bytes)`
+	delivered: Vec<Vec<(Duration, u64)>>,
 	arrivals: BinaryHeap<Reverse<Arrival>>,
 	seq: u64,
 	out: Vec<Outgoing>,
@@ -103,6 +105,7 @@ impl Sim {
 			labels: Vec::new(),
 			reads: Vec::new(),
 			received: Vec::new(),
+			delivered: Vec::new(),
 			arrivals: BinaryHeap::new(),
 			seq: 0,
 			out: Vec::new(),
@@ -116,6 +119,7 @@ impl Sim {
 		self.labels.push(variant.label());
 		self.reads.push(Vec::new());
 		self.received.push(Default::default());
+		self.delivered.push(Vec::new());
 		let flow = self.flows.len() - 1;
 		let deadline = self.now + HANDSHAKE;
 		self.run_until(deadline)?;
@@ -146,6 +150,14 @@ impl Sim {
 
 	pub fn reads(&self, flow: usize) -> &[Read] {
 		&self.reads[flow]
+	}
+
+	/// The running total of bytes `flow`'s datagrams brought the server, as `(time, bytes)` steps
+	///
+	/// Counted on arrival, so unlike an in-order read it never charges a window for bytes that
+	/// arrived before it and waited behind a gap.
+	pub fn delivered(&self, flow: usize) -> &[(Duration, u64)] {
+		&self.delivered[flow]
 	}
 
 	/// The bytes `flow`'s server read of `stream` so far
@@ -218,6 +230,11 @@ impl Sim {
 				.is_some_and(|Reverse(arrival)| arrival.at <= self.now)
 			{
 				let Reverse(arrival) = self.arrivals.pop().unwrap();
+				if arrival.to == Side::Server {
+					let delivered = &mut self.delivered[arrival.flow];
+					let total = delivered.last().map_or(0, |&(_, total)| total);
+					delivered.push((arrival.at, total + arrival.data.len() as u64));
+				}
 				self.flows[arrival.flow].receive(arrival.to, arrival.at, &arrival.data, arrival.ce);
 			}
 		}

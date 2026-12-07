@@ -51,21 +51,7 @@ impl Bulk {
 	}
 }
 
-/// The running total the server read, as `(time, bytes)` steps
-fn series(reads: &[Read]) -> Vec<(Duration, u64)> {
-	let mut last = BTreeMap::new();
-	let mut total = 0;
-	reads
-		.iter()
-		.map(|read| {
-			let previous = last.insert(read.stream, read.total).unwrap_or(0);
-			total += read.total - previous;
-			(read.at, total)
-		})
-		.collect()
-}
-
-/// What `series` held at `at`
+/// What a running total of `(time, bytes)` steps held at `at`
 fn at(series: &[(Duration, u64)], at: Duration) -> u64 {
 	let index = series.partition_point(|&(t, _)| t <= at);
 	index.checked_sub(1).map_or(0, |i| series[i].1)
@@ -96,7 +82,7 @@ fn queue_delays(sim: &Sim, from: Duration, to: Duration) -> Vec<f64> {
 /// One bulk run's metrics
 #[derive(Debug, Clone, PartialEq)]
 pub struct BulkRun {
-	/// The flow under test's goodput over the capacity, after warmup
+	/// The bytes the flow under test carried through the bottleneck over its capacity, after warmup
 	pub utilization: f64,
 	/// Queueing delay percentiles after warmup, in ms
 	pub delay: [f64; 3],
@@ -131,18 +117,15 @@ pub fn bulk(variant: Variant, seed: u64, path: Path, duration: Duration, competi
 
 	let from = start + WARMUP;
 	let span = (end - from).as_secs_f64();
-	let goodput = |flow| {
-		let series = series(sim.reads(flow));
-		at(&series, end) - at(&series, from)
-	};
-	let mine = goodput(flow);
+	let carried = |flow| at(sim.delivered(flow), end) - at(sim.delivered(flow), from);
+	let mine = carried(flow);
 	let mut delays = queue_delays(&sim, from, end);
 	Ok(BulkRun {
 		utilization: mine as f64 / (path.rate as f64 * span),
 		delay: [50.0, 95.0, 99.0].map(|p| percentile(&mut delays, p)),
 		drops: sim.queue().dropped,
 		marks: sim.queue().marked,
-		share: competitor.map(|c| mine as f64 / (mine + goodput(c)).max(1) as f64),
+		share: competitor.map(|c| mine as f64 / (mine + carried(c)).max(1) as f64),
 	})
 }
 
@@ -151,7 +134,7 @@ pub fn bulk(variant: Variant, seed: u64, path: Path, duration: Duration, competi
 pub struct StepRun {
 	/// After the rate falls: how long until the queue drains to a round trip of delay
 	pub down: Option<Duration>,
-	/// After the rate returns: how long until goodput reaches 85% of it
+	/// After the rate returns: how long until the bytes through the bottleneck reach 85% of it
 	pub up: Option<Duration>,
 	/// Queueing delay p95 over the whole run, in ms
 	pub delay_p95: f64,
@@ -197,11 +180,11 @@ pub fn step(variant: Variant, seed: u64, path: Path, low: u64, phase: Duration) 
 			!delays.is_empty() && delays.iter().sum::<f64>() / delays.len() as f64 <= ms(rtt)
 		})
 		.map(|t| t - down_at);
-	let series = series(sim.reads(flow));
+	let series = sim.delivered(flow);
 	let up_at = start + 2 * phase;
 	let target = 0.85 * high as f64 * STEP_WINDOW.as_secs_f64();
 	let up = windows(up_at)
-		.find(|&t| (at(&series, t + STEP_WINDOW) - at(&series, t)) as f64 >= target)
+		.find(|&t| (at(series, t + STEP_WINDOW) - at(series, t)) as f64 >= target)
 		.map(|t| t - up_at);
 	let mut delays = queue_delays(&sim, start, end);
 	Ok(StepRun {
@@ -219,14 +202,24 @@ struct Frame {
 	sent: Duration,
 }
 
+/// Where a group is in its life
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+	/// Still taking frames, so nothing to expire yet
+	Open,
+	/// Finished, and checked until delivered or expired
+	Finished,
+	/// Delivered or reset, so needs no more checks
+	Settled,
+}
+
 /// A group's stream and what was written to it
 struct Group {
 	stream: u64,
 	len: u64,
 	/// When its last frame was written
 	last: Duration,
-	/// Whether it was delivered or reset, so needs no more checks
-	settled: bool,
+	state: State,
 }
 
 /// The 30 fps stream the media workloads send, one unidirectional stream per two-second group,
@@ -267,7 +260,7 @@ impl Media {
 				stream,
 				len: 0,
 				last: sim.now(),
-				settled: false,
+				state: State::Open,
 			});
 		}
 		let group = self.groups.last_mut().unwrap();
@@ -287,20 +280,21 @@ impl Media {
 
 	/// Finishes the current group's stream
 	fn finish(&mut self, sim: &mut Sim) {
-		if let Some(group) = self.groups.last() {
+		if let Some(group) = self.groups.last_mut() {
 			sim.flow(self.flow).finish(group.stream);
+			group.state = State::Finished;
 		}
 	}
 
-	/// Resets every group whose last frame is [`EXPIRY`] old and that the server has not read
-	/// in full; the server's reads stand in for the acknowledgments a sender would track
+	/// Resets every finished group whose last frame is [`EXPIRY`] old and that the server has
+	/// not read in full; the server's reads stand in for the acknowledgments a sender would track
 	fn expire(&mut self, sim: &mut Sim) {
-		for group in self.groups.iter_mut().filter(|g| !g.settled) {
+		for group in self.groups.iter_mut().filter(|g| g.state == State::Finished) {
 			if sim.received(self.flow, group.stream) >= group.len {
-				group.settled = true;
+				group.state = State::Settled;
 			} else if sim.now() >= group.last + EXPIRY {
 				sim.flow(self.flow).reset(group.stream);
-				group.settled = true;
+				group.state = State::Settled;
 			}
 		}
 	}
@@ -435,8 +429,8 @@ const HYSTERESIS: f64 = 0.85;
 pub struct SimulcastRun {
 	/// After the rate falls: how long until the sender picks a rung the path carries
 	pub down: Option<Duration>,
-	/// After the rate returns: how long until the sender picks the top rung again
-	pub up: Option<Duration>,
+	/// After the rate returns: how the sender got back to the top rung
+	pub up: Recovery,
 	/// Redundant probe bytes per media byte, for a stack that probes natively
 	pub overhead: Option<f64>,
 	pub frames: Frames,
@@ -444,6 +438,18 @@ pub struct SimulcastRun {
 	pub estimated: bool,
 	/// The competitor's share of what both flows delivered, beside one
 	pub competitor_share: Option<f64>,
+}
+
+/// How a simulcast sender got back to the top rung once the path returned
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Recovery {
+	/// It picked the top rung this long after the path returned
+	After(Duration),
+	/// It was already on the top rung at the last pick before the path returned, so it had
+	/// climbed past what the low path carried
+	Early,
+	/// It never picked the top rung again
+	Never,
 }
 
 /// When a simulcast path steps, from the start of the media
@@ -516,7 +522,8 @@ pub fn simulcast(
 			media.expire(&mut sim);
 			let boundary = [start + steps.down, start + steps.up, next]
 				.into_iter()
-				.find(|&b| b > sim.now())
+				.filter(|&b| b > sim.now())
+				.min()
 				.unwrap();
 			sim.run_until((sim.now() + TICK).min(boundary))?;
 			sim.set_rate(rate(sim.now() - start));
@@ -534,14 +541,15 @@ pub fn simulcast(
 		.iter()
 		.find(|&&(t, r)| t >= steps.down && t < steps.up && r <= carried)
 		.map(|&(t, _)| t - steps.down);
-	let up = picks
-		.iter()
-		.find(|&&(t, r)| t >= steps.up && r == LADDER.len() - 1)
-		.map(|&(t, _)| t - steps.up);
-	let goodput = |flow| {
-		let series = series(sim.reads(flow));
-		at(&series, end)
+	let top = LADDER.len() - 1;
+	let up = match picks.iter().rev().find(|&&(t, _)| t < steps.up) {
+		Some(&(_, rung)) if rung == top => Recovery::Early,
+		_ => picks
+			.iter()
+			.find(|&&(t, r)| t >= steps.up && r == top)
+			.map_or(Recovery::Never, |&(t, _)| Recovery::After(t - steps.up)),
 	};
+	let carried = |flow| at(sim.delivered(flow), end);
 	Ok(SimulcastRun {
 		down,
 		up,
@@ -551,8 +559,8 @@ pub fn simulcast(
 		frames: frames(&media, sim.reads(flow)),
 		estimated,
 		competitor_share: competitor.map(|c| {
-			let theirs = goodput(c);
-			theirs as f64 / (theirs + goodput(flow)).max(1) as f64
+			let theirs = carried(c);
+			theirs as f64 / (theirs + carried(flow)).max(1) as f64
 		}),
 	})
 }

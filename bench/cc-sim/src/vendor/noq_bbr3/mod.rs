@@ -1,7 +1,8 @@
 //! moq-noq-proto 1.3.5's BBRv3, copied for bench/cc-sim with two changes: the probe RNG is
 //! seeded from [`Bbr3Config::seed`] rather than thread entropy (upstream's seed field has no
 //! setter), and the controller reports its bandwidth estimate and ProbeRTT entries to
-//! [`Observed`]. Everything else is upstream's, under its MIT/Apache-2.0 license.
+//! [`Observed`]. Everything else is upstream's, under its MIT/Apache-2.0 license, whose
+//! notices are `LICENSE-MIT` and `LICENSE-APACHE` beside this file.
 
 mod max_filter;
 

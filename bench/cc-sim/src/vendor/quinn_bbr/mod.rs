@@ -1,7 +1,7 @@
 //! quinn-proto 0.11.19's BBRv1, copied for bench/cc-sim with two changes: the gain-cycle offset
 //! is drawn from a seed rather than thread entropy, and the controller reports its bandwidth
 //! estimate and ProbeRTT entries to [`Observed`]. Everything else is upstream's, under its
-//! MIT/Apache-2.0 license.
+//! MIT/Apache-2.0 license, whose notices are `LICENSE-MIT` and `LICENSE-APACHE` beside this file.
 
 use std::any::Any;
 use std::fmt::Debug;

@@ -60,11 +60,12 @@ impl Pair {
 		transport.mtu_discovery = false;
 		transport.segmentation_offload = false;
 		let mut probe_rtt_entries = None;
-		transport.congestion = match congestion {
+		// The server runs the same controller, but only the client's is counted: the server's
+		// sends only control frames.
+		let mut server_transport = transport.clone();
+		match congestion {
 			Congestion::Bbr3(ablation) => {
-				let entries = Arc::new(AtomicU64::new(0));
 				let mut config = kongest::bbr3::Config::default();
-				config.probe_rtt_entries(entries.clone());
 				match ablation {
 					Ablation::None => {}
 					Ablation::NoSkip => {
@@ -74,14 +75,20 @@ impl Pair {
 						config.aged_estimate(false);
 					}
 				}
+				server_transport.congestion = Arc::new(config.clone());
+				let entries = Arc::new(AtomicU64::new(0));
+				config.probe_rtt_entries(entries.clone());
 				probe_rtt_entries = Some(entries);
-				Arc::new(config)
+				transport.congestion = Arc::new(config);
 			}
-			Congestion::Cubic => Arc::new(kongest::cubic::Config::default()),
-		};
+			Congestion::Cubic => {
+				transport.congestion = Arc::new(kongest::cubic::Config::default());
+				server_transport.congestion = transport.congestion.clone();
+			}
+		}
 
 		let mut server_config = server::Config::with_single_cert(vec![cert.clone()], key).unwrap();
-		server_config.transport = transport.clone();
+		server_config.transport = server_transport;
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(cert).unwrap();
 		let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
