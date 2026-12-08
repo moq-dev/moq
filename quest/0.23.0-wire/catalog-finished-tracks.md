@@ -12,15 +12,22 @@ lifecycle and importers), JS (`js/hang`), and the hang draft
 
 The observable outcome: `@moq/watch` holds a final CEA-608 pop-on caption that
 has no clear after it until the track's declared `end`, instead of never drawing
-it. Today `Timeline.finish` (`js/watch/src/text/cea608/timeline.ts`, from
-[moq-dev/moq#10642](https://github.com/moq-dev/moq/pull/10642)) can only use
-where the other media had reached when the finish arrived, since a `cea608`
-frame carries no duration and a data track has no in-band end.
+it. The `cea608` renderer that
+[moq-dev/moq#10642](https://github.com/moq-dev/moq/pull/10642) adds ends a
+finished track's captions in `Timeline.finish`
+(`js/watch/src/text/cea608/timeline.ts`) where the other media had reached when
+the finish arrived, since a `cea608` frame carries no duration and a data track
+has no in-band end.
 
 Boundaries:
 
-- Only a clean finish sets the window. A track that ends unfinished (reset or
-  failed) is removed from the catalog as today.
+- Only a clean finish sets the window, and it fills only the bounds the
+  publisher has not already declared (a barge-in `end` set before the finish
+  stays). A track that ends unfinished (reset or failed) is removed from the
+  catalog as today.
+- A finished entry carries entry `version: 5`, as the required quest rules for
+  any window, so a hang-04 reader skips it; that compatibility cost and its
+  fallback (an unwindowed rendition alongside) are the required quest's.
 - Retained finished entries leave the catalog under the broadcast-level
   retention cutoff that hang rendition windows defines, so the catalog stays
   bounded however many tracks a broadcast finishes.
@@ -45,19 +52,28 @@ Schema (`drafts/draft-lcurley-moq-hang.md`, `rs/hang`, `js/hang`):
 - Extend the same optional `start`, `end`, and `timescale` to data track
   entries (Data Tracks), with the same ranges, `version: 5` rule, and malformed
   cases, and mirror the field names in `rs/hang` and `js/hang` with parity
-  tests in `js/hang/src/catalog/parity.test.ts`.
+  tests in `js/hang/src/catalog/parity.test.ts`. A data payload has no
+  duration, so a data track's `end` is what its application passes when it
+  finishes the track.
 
 Publisher (`rs/moq-mux`):
 
-- The rendition lifecycle (`catalog/tracks.rs`, "removal on drop") sets the
-  entry's `start` and `end` when its track finishes cleanly, keeping it until
-  the retention cutoff removes it, and removes it at once when the track ends
-  any other way.
+- The rendition lifecycle (`catalog/tracks.rs`) gains an explicit
+  `Rendition::finish(self, end)` that sets the window and keeps both the entry
+  and its reserved name until the retention cutoff evicts them, so a new
+  rendition cannot take over a retained name. Plain drop (`Drop`, which cannot
+  tell a clean finish from a reset) stays the remove path. The data track
+  producers (`Producer::json_stream` and the like) take the caller's `end` the
+  same way.
 - Importers supply `end` from what the source declares: an fMP4 or CMAF sample
   duration, an MKV block duration, or the end of the source's presentation for
   a track whose frames carry none (such as `cea608` with no trailing sample
-  duration). An importer that cannot know a track's end removes the entry as
-  today rather than guessing one.
+  duration). An importer that cannot know a track's end (raw H.264 frames carry
+  no duration) leaves its entry listed without a window, as today, rather than
+  guessing one.
+- `rs/moq-mux`'s MSF conversion lists a finished entry with `isLive: false`, or
+  leaves it out of the MSF catalog, so MSF readers never pick a finished track
+  over its live replacement.
 
 Player (`js/watch`):
 
@@ -70,10 +86,14 @@ Tests:
 
 - A `js/watch` timeline test: a final pop-on at 12 s with no clear after it,
   finished with `end` at 15 s, draws from 12 s to 15 s and nothing after.
-- Extend `just test cc608` with a fixture whose last pop-on caption has no
+- Extend `just test cc608` (added by moq-dev/moq#10642) with a fixture whose last pop-on caption has no
   trailing clear, and check the player draws it until the track's end.
 - `moq-mux` lifecycle tests: a clean finish sets the window and keeps the entry,
   a reset removes it, and a data track entry gets the same window.
+
+## Waiting
+
+- moq-dev/moq: https://github.com/moq-dev/moq/pull/10642 merges, adding the `cea608` renderer, `Timeline.finish`, and `just test cc608` that the player step and tests change; check with `gh pr view 10642 --repo moq-dev/moq --json state`
 
 ## Required
 
