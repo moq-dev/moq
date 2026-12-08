@@ -42,8 +42,8 @@ ordered metadata reader.
   ordered reader reports a declared skip as its own item, distinct from a
   dropped group or other gap: today `track::Ordered`'s `Item::Gap` ends both
   with `StreamError::NotFound`, so it does not qualify. That is the
-  declared-skip item [HLS archive VOD](/quest/m3/hls-archive-vod.md) also
-  plans for `track::Ordered`; whichever quest lands first adds it, and the
+  declared-skip item [archive-skip-ranges](/quest/m3/archive-skip-ranges.md)
+  also plans for `track::Ordered`; whichever quest lands first adds it, and the
   other uses it.
 - Account explicitly for every payload-derived fact `WatchMedia` currently
   decodes so nothing regresses:
