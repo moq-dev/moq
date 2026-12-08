@@ -581,10 +581,10 @@ congested link. The marked switch drops the old identity's buffered tail, so
 the replacement plays at `--delay` rather than behind it. An unimpaired switch
 usable within that window adds no gap. Congestion can starve the old identity
 sooner or leave the replacement acquiring past the window, causing a gap. With
-`--passthrough`, `--stitch` instead switches as soon as the replacement's catalog
-subscription is served, with no overlap window: the old identity's buffered tail
-goes out on its clock, then the replacement's packets verbatim from the first
-group its live subscription delivers, so the seam is each PID's continuity break.
+`--passthrough`, the old identity keeps playing for up to `--follow` until the
+replacement's live subscription delivers the first object of a group; then the
+old identity's buffered tail goes out on its clock, followed by the replacement's
+packets verbatim from that group start, so the seam is each PID's continuity break.
 Timestamps across identities are not aligned. Without `--stitch` the export
 stays on the old publisher while it is up. Only lite-07 sessions carry
 identities, so on the default version every return is a replacement. A failure other than the

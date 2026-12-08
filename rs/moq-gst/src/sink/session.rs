@@ -84,6 +84,12 @@ impl Status {
 	pub fn version(&self) -> Option<String> {
 		self.inner.lock().unwrap().version.clone()
 	}
+
+	/// Mark the session as given up, as its task does on a terminal error.
+	#[cfg(test)]
+	pub(super) fn fail(&self) {
+		self.set(ConnectionStatus::Failed, None);
+	}
 }
 
 /// Convert only transport metrics actually supplied by the active backend into the public property.
@@ -158,9 +164,10 @@ pub(super) fn quic_config(settings: &ResolvedSettings) -> moq_tokio::quic::Confi
 	settings.quic.clone()
 }
 
-/// Whether the publication is still open, and if not, how it ended.
+/// Whether one generation of the publication is still open, and if not, how it ended.
 ///
-/// Monotonic: `Open` moves once, and the first terminal transition wins. `Eos` beating a later error
+/// Monotonic: `Open` moves once, and the first terminal transition wins. A flushing restart after EOS
+/// does not reopen it: it opens a new generation with a new completion. `Eos` beating a later error
 /// is deliberate, not a tie-break: by then the producers and the catalog were consumed cleanly, so the
 /// failure happened after the publication was already complete and must not rewrite it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,12 +184,11 @@ pub(crate) enum Completion {
 /// write a state the transition rules forbid.
 pub(crate) struct CompletionState(AtomicU8);
 
-/// One publication's completion, shared by its session task and by its pads.
+/// One publication generation's completion, shared by the element and the pads that joined it.
 ///
-/// Every clone belongs to one exact session, so this doubles as the session's identity: a task that
-/// outlived its session still holds only that session's handle, and `Arc::ptr_eq` answers whether a
-/// deferred message still belongs to the live publication. A terminal error staying inside its own
-/// session falls out of the topology rather than being checked against a separate id.
+/// Every clone belongs to one exact generation, so this doubles as its identity: a linger task that
+/// outlived its generation still holds only that generation's handle, and `Arc::ptr_eq` answers whether
+/// a deferred message still belongs to the live publication.
 pub(crate) type CompletionHandle = Arc<CompletionState>;
 
 impl CompletionState {
@@ -245,6 +251,10 @@ impl SessionRegistration {
 /// `Session` (or the producers held by the element) tears it down.
 pub(crate) struct Session {
 	join: tokio::task::JoinHandle<()>,
+	/// The origin the connection serves, which mints each generation's route.
+	origin: moq_net::origin::Producer,
+	/// The path every generation publishes at.
+	broadcast: String,
 	/// The reconnect loop, held so [`stop`](Self::stop) can end it.
 	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
@@ -261,41 +271,16 @@ pub(crate) struct Session {
 	/// handle owns the registry, so reservations and their probe target survive reconnects.
 	bandwidth: moq_net::bandwidth::Allocator,
 	connection_stats: moq_tokio::connection::Monitor,
-	/// This publication's completion. The task moves it to `Failed` on a fatal transport error, so the
-	/// pad streaming threads stop feeding a dead session without consulting the element.
-	completion: CompletionHandle,
 }
 
 impl Session {
-	/// Create the route and catalog producer and spawn the connect task. Returns them for the element
-	/// to hold and write into; the session task owns only the origin, the connection, and the status.
-	pub fn start(
-		settings: ResolvedSettings,
-		element: glib::WeakRef<Element>,
-	) -> Result<(
-		Self,
-		SessionRegistration,
-		moq_net::origin::Route,
-		moq_mux::catalog::Producer,
-	)> {
-		// Producer setup may touch tokio time (group eviction), so run it inside the runtime context.
+	/// Spawn the connect task. The element publishes each generation through [`publish`](Self::publish);
+	/// the session task owns only the connection and the status.
+	pub fn start(settings: ResolvedSettings, element: glib::WeakRef<Element>) -> Result<(Self, SessionRegistration)> {
 		let _rt = RUNTIME.enter();
 
 		let origin = moq_tokio::origin::spawn_config(origin_config(&settings));
-		// Each run is a new stream under a fresh identity, which the route mints: a restarted
-		// pipeline never resumes viewers into the old run's group sequence. Reconnects keep it.
-		let route = origin.route(&settings.broadcast, moq_net::origin::RouteOptions::default())?;
-		gst::info!(
-			CAT,
-			"publishing {} under identity {}",
-			settings.broadcast,
-			route.identity()
-		);
-		let catalog =
-			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
-
 		let status = Arc::new(Status::default());
-		let completion = CompletionState::new();
 
 		// Publish through a background reconnect loop: connect, wait for close, reconnect with backoff.
 		// `timeout = 0` drops the give-up deadline so an unattended publisher outlives relay/QUIC
@@ -320,9 +305,8 @@ impl Session {
 		let gate = Arc::new(tokio::sync::Notify::new());
 		let join = RUNTIME.spawn(forward(
 			Watched::new(&reconnect),
-			origin,
+			origin.clone(),
 			status.clone(),
-			completion.clone(),
 			element,
 			gate.clone(),
 		));
@@ -330,6 +314,8 @@ impl Session {
 		Ok((
 			Self {
 				join,
+				origin,
+				broadcast: settings.broadcast,
 				connection: reconnect,
 				client,
 				status,
@@ -337,17 +323,37 @@ impl Session {
 				recv_bandwidth,
 				bandwidth,
 				connection_stats,
-				completion,
 			},
 			SessionRegistration { gate },
-			route,
-			catalog,
 		))
 	}
 
-	/// The live status, read by the element's property getters.
+	/// Create one generation's broadcast and catalog producer, for the element to hold and write into.
+	///
+	/// Each generation is a new stream under a fresh identity, which the route mints: a restarted
+	/// pipeline or a flushing restart after EOS never resumes viewers into the old group sequence.
+	/// Reconnects keep it.
+	pub fn publish(&self) -> Result<(moq_net::origin::Route, moq_mux::catalog::Producer)> {
+		// Producer setup may touch tokio time (group eviction), so run it inside the runtime context.
+		let _rt = RUNTIME.enter();
+		let route = self
+			.origin
+			.route(&self.broadcast, moq_net::origin::RouteOptions::default())?;
+		gst::info!(CAT, "publishing {} under identity {}", self.broadcast, route.identity());
+		let catalog =
+			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
+		Ok((route, catalog))
+	}
+
+	/// The live status, read by the element's property getters. Fresh per session, so it also
+	/// identifies the session a deferred failure came from.
 	pub fn status(&self) -> &Arc<Status> {
 		&self.status
+	}
+
+	/// Whether the reconnect loop gave up, which no later generation can publish past.
+	pub fn failed(&self) -> bool {
+		self.status.status() == ConnectionStatus::Failed
 	}
 
 	/// The congestion controller's send estimate in bits per second, 0 when disconnected or unavailable.
@@ -380,11 +386,6 @@ impl Session {
 	/// Cumulative connects and disconnects recorded by the reconnect loop.
 	pub fn presence(&self) -> moq_net::stats::Presence {
 		self.connection_stats.presence()
-	}
-
-	/// Share this publication's completion with a pad's buffer path.
-	pub fn completion(&self) -> CompletionHandle {
-		self.completion.clone()
 	}
 
 	/// Stop the session: a clean local close, never an error. Returns once the reconnect loop has ended.
@@ -428,12 +429,11 @@ async fn forward(
 	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
-	completion: CompletionHandle,
 	element: glib::WeakRef<Element>,
 	registered: Arc<tokio::sync::Notify>,
 ) {
 	wait_for_registration(registered).await;
-	forward_registered(reconnect, origin, status, completion, element).await;
+	forward_registered(reconnect, origin, status, element).await;
 }
 
 async fn wait_for_registration(registered: Arc<tokio::sync::Notify>) {
@@ -446,10 +446,9 @@ async fn forward_registered(
 	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
-	completion: CompletionHandle,
 	element: glib::WeakRef<Element>,
 ) {
-	// Hold the origin producer for the task's lifetime so the broadcast created on it stays routable:
+	// Hold the origin producer for the task's lifetime so the broadcasts created on it stay routable:
 	// the reconnecting client owns the consumer (taken once, via `origin.consume()` at start) and
 	// serves it on each connect.
 	let _origin = origin;
@@ -498,13 +497,21 @@ async fn forward_registered(
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became
-					// healthy, or a bounded backoff's give-up). Ending the publication stops the pad threads feeding a
-					// dead session; losing that race means it already ended, so there is nothing to report.
-					let won = completion.fail();
+					// healthy, or a bounded backoff's give-up). Recorded first, so a generation opened from
+					// here on is born failed; the element then ends the current one under its lock,
+					// stopping the pad threads feeding a dead session. That comes before any notification:
+					// a watcher that ends the last stream on the status change would otherwise complete it
+					// as a clean EOS and swallow the error. The pad updates and the bus error go out only
+					// after watchers read `Failed`: a bus handler that stops the pipeline would otherwise
+					// clear the session first.
 					status.set(ConnectionStatus::Failed, None);
+					let obj = element.upgrade();
+					let failed = obj
+						.as_ref()
+						.and_then(|obj| obj.imp().fail_session(&status, format!("{err:?}")));
 					notify(&element, &["status", "connected", "moq-version", "connection-stats", "sessions"]);
-					if won && let Some(obj) = element.upgrade() {
-						obj.imp().post_session_error(&completion, format!("{err:?}"));
+					if let (Some(obj), Some(failed)) = (obj, failed) {
+						obj.imp().publish_finished(failed);
 					}
 					return;
 				}
@@ -595,6 +602,12 @@ mod tests {
 	}
 
 	fn started_with_broadcast() -> (Session, moq_net::origin::Route) {
+		let session = started_session();
+		let (route, _) = session.publish().unwrap();
+		(session, route)
+	}
+
+	fn started_session() -> Session {
 		gst::init().unwrap();
 		let settings = ResolvedSettings {
 			url: "https://127.0.0.1:1".parse().unwrap(),
@@ -603,9 +616,9 @@ mod tests {
 			quic: Default::default(),
 			cache_expiry: moq_net::cache::DEFAULT_EXPIRY,
 		};
-		let (session, registration, route, _) = Session::start(settings, glib::WeakRef::new()).unwrap();
+		let (session, registration) = Session::start(settings, glib::WeakRef::new()).unwrap();
 		registration.mark_registered();
-		(session, route)
+		session
 	}
 
 	fn started() -> (Session, Monitor) {
@@ -629,6 +642,32 @@ mod tests {
 		let (second, second_broadcast) = started_with_broadcast();
 		assert_ne!(announced_identity(&second_broadcast), first_identity);
 		second.stop();
+	}
+
+	// A flushing restart after EOS publishes the next generation while the session stays connected. It
+	// opens before the finished one closes, so the path is never left unannounced, and the finished
+	// one's teardown must not take the new one with it.
+	#[test]
+	fn each_generation_replaces_the_last_under_a_new_identity() {
+		let session = started_session();
+		let consumer = session.origin.consume();
+		let (first, _first_catalog) = session.publish().unwrap();
+		let first_identity = announced_identity(&first);
+
+		let (second, _second_catalog) = session.publish().unwrap();
+		assert_ne!(announced_identity(&second), first_identity.clone());
+		first.broadcast().close();
+		drop(first);
+		assert!(
+			second.is_announced(),
+			"closing the finished generation keeps the new one"
+		);
+		crate::block_on(consumer.request("test", second.identity())).expect("the path serves the new generation");
+		assert!(
+			crate::block_on(consumer.request("test", first_identity)).is_err(),
+			"and no longer the finished one"
+		);
+		session.stop();
 	}
 
 	fn is_closed(monitor: &Monitor) -> bool {
@@ -673,7 +712,6 @@ mod tests {
 	#[test]
 	fn a_local_stop_is_not_a_session_failure() {
 		let (session, monitor) = started();
-		let completion = session.completion();
 		let status = session.status().clone();
 		let watched = Watched::new(&session.connection);
 		session
@@ -684,10 +722,9 @@ mod tests {
 			watched,
 			moq_tokio::origin::spawn(),
 			status.clone(),
-			completion.clone(),
 			glib::WeakRef::new(),
 		));
-		assert!(completion.is_open(), "the stopped publication is not failed");
+		assert!(!session.failed(), "the stopped session is not failed");
 		assert_ne!(status.status(), ConnectionStatus::Failed);
 		session.stop();
 	}
