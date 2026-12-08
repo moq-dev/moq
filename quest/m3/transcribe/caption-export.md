@@ -11,8 +11,9 @@ transcoded video that dropped SEI), so a broadcast chain, RTMP ingest, or TV
 decoder downstream sees the captions it expects. On-demand HLS and DASH export
 (`moq-hls`) keeps passthrough in-band SEI untouched, declares those passthrough
 channels per output video rendition in HLS playlists and DASH manifests, and
-serves text-native captions as the WebVTT subtitle renditions `moq-hls`
-already writes instead of re-injecting stateful SEI into stateless segments.
+serves text-native captions as WebVTT sidecars through
+[export](/quest/0.23.0/text-export.md) instead of re-injecting stateful SEI
+into stateless segments.
 
 ## Plan
 
@@ -20,8 +21,8 @@ Decided 2026-11-23 (maintainer, `/quest-run`): ✅ the exporters write every
 text format, CEA-608/708 included where the container carries it (rejected:
 WebVTT for transcripts only; narrowed 2026-12-02 below so passthrough SEI is
 preserved and on-demand `moq-hls` uses passthrough declarations plus WebVTT
-sidecars). The exporters already write the text-native tracks themselves
-(`rs/moq-mux/src/container/text/`).
+sidecars). The text-native tracks themselves are
+[export](/quest/0.23.0/text-export.md)'s.
 
 Decided 2026-12-02 (maintainer, `/quest-plan`):
 
@@ -33,10 +34,10 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
 - ✅ Scope SEI re-injection to push container exporters (`ts`, `flv`, `fmp4`,
   and `mkv` for raw caption tracks) and keep on-demand `moq-hls` stateless:
   `moq-hls` declares passthrough in-band SEI channels in HLS/DASH manifests and
-  uses its WebVTT subtitle renditions for
+  uses [export](/quest/0.23.0/text-export.md)'s WebVTT sidecar subtitles for
   authored and transcribed text-native tracks across all variants (rejected:
   injecting stateful 608 SEI inside stateless on-demand `moq-hls` segments).
-  Explicit scope boundary: because text export
+  Explicit scope boundary: because [export](/quest/0.23.0/text-export.md)
   stays text-native and `moq-hls` does not inject SEI, imported raw
   `cea608`/`cea708` captions are carried in `moq-hls` only on passthrough
   H.264/H.265 variants (non-passthrough transcoded, AV1, or VP9 variants carry
@@ -122,7 +123,8 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
 ### Cue encoding, pacing, and push container call sites
 
 Recommendation: for text-native formats (`vtt`, `ttml`, `utf8`, `transcript`),
-encode from the cues `container::text::Decoder` converts each format to, writing roll-up for a transcript and for `utf8`, whose text arrives
+encode from the cues [export](/quest/0.23.0/text-export.md) converts each
+format to, writing roll-up for a transcript and for `utf8`, whose text arrives
 as it is spoken, and pop-on for cue formats; assign unoccupied 608 fields and
 708 services per the rules above, carrying the language in MPEG-TS's caption
 service descriptor (`0x86`). Pace DTVCC triples at the frame rate's `cc_count`
@@ -133,7 +135,7 @@ For text-native cues, insert an SEI NAL into the access unit at the captions'
 presentation time, or, when a cue arrives after that frame went out, into the
 next frame written, as live broadcast captions lag the speech; no cue is
 dropped for arriving late. A transcript's final lands a pause after its speech
-([crate](/quest/m3/transcribe/crate.md)), so a container sink's existing
+([crate](/rs/moq-transcribe/README.md)), so a container sink's existing
 release delay (`--delay`) is the caption budget: a cue inside it lands on
 time, and an export that wants every caption aligned raises it past the
 transcript's lag. A cue that missed its frame starts from the next one,
@@ -158,14 +160,14 @@ push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 same per-channel/per-service insertion rule for raw `cea608`/`cea708` tracks
 missing from that channel in the video (even when the video already carries
 other in-band channels), while text-native renditions stay on Matroska's own
-`S_TEXT` tracks.
+`S_TEXT` tracks via [export](/quest/0.23.0/text-export.md).
 
 ### On-demand HLS and DASH manifest declarations (`moq-hls` and `moq-transcode`)
 
 `moq-hls` does not inject SEI into on-demand segments (`fmp4::Muxer::fragment`):
 passthrough H.264/H.265 renditions keep their original in-band SEI intact, and
-authored/transcribed text-native captions are served as its WebVTT subtitle
-renditions.
+authored/transcribed text-native captions are served as WebVTT sidecars through
+[export](/quest/0.23.0/text-export.md).
 
 - **Forward source text tracks in `moq-transcode`:** update
   `rs/moq-transcode/src/catalog.rs` to forward source `text` rendition
@@ -205,3 +207,7 @@ renditions.
   ABR switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
 
 Public API: none beyond the exporters' output. Wire: none.
+
+## Required
+
+- [Re-land WebVTT and SubRip text export](/quest/0.23.0/text-export.md) - the cue conversion each text-native format goes through
