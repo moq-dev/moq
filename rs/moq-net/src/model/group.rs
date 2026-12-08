@@ -3844,14 +3844,34 @@ impl Handle {
 		}
 	}
 
-	/// Pin the group while a fill holds it for a reader, or stop: see [`cache::Charge::hold`].
-	/// Through a read guard, so holding wakes no consumer.
-	pub(super) fn cache_hold(&self, held: bool) {
-		let state = self.state.read();
-		state.charge.hold(held);
-		// Frames a sibling copy wrote first bill that copy, so it is held with this one.
-		if let Some(content) = &state.content {
-			content.siblings.update(&state.charge);
+	/// Mark the group as a fill holding it, a consumer pinning it, or its track's floor keeping
+	/// it does, or stop: see [`cache::Charge::mark`]. A fill's hold goes through a read guard,
+	/// so holding wakes no consumer; a pin or floor moves the group's access sample, which
+	/// takes the write guard, as demoting does. A no-op once the group is closed, whose
+	/// charge cleared every mark.
+	pub(super) fn cache_mark(&self, mark: cache::Mark, on: bool) {
+		match mark {
+			cache::Mark::Held => {
+				let state = self.state.read();
+				state.charge.hold(on);
+				// Frames a sibling copy wrote first bill that copy, so it is marked with this one.
+				if let Some(content) = &state.content {
+					content.siblings.update(&state.charge);
+				}
+			}
+			cache::Mark::Pinned | cache::Mark::Floor => {
+				// Marks change only under the track lock, so a copy already as asked takes no
+				// write, which would wake its readers: removing a slot clears every mark.
+				if self.state.read().charge.marked(mark) == on {
+					return;
+				}
+				if let Ok(mut state) = self.state.write() {
+					state.charge.mark(mark, on);
+					if let Some(content) = &state.content {
+						content.siblings.update(&state.charge);
+					}
+				}
+			}
 		}
 	}
 

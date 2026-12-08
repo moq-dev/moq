@@ -4765,7 +4765,7 @@ impl Recover {
 	/// Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a
 	/// group it reset or dropped as too old may have been judged under: that verdict settles a
 	/// reader only as a stale drop does (see [`track::settles`]), and the route still delivers
-	/// the group to a request under the reader's own terms. A cache only makes things faster.
+	/// the group to a request under the reader's own terms: caching never breaks stream correctness.
 	fn outgrows_judging(&self, copy: &track::Consumer) -> bool {
 		let Some(judged) = copy.judged_under() else {
 			return false;

@@ -1349,6 +1349,10 @@ pub struct Limits {
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
 	/// written keeps its newest frame. `None` leaves them unbounded.
+	///
+	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
+	/// too, and a session past this first gives up its floors' protection, evicting nothing,
+	/// before it sheds any live edge.
 	pub live_edges: Option<u64>,
 }
 

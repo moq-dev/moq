@@ -1232,6 +1232,18 @@ interface Hooks {
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
 	/**
+	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
+	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
+	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 */
+	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	/**
+	 * The newest group a producer holds and how many of its frames it committed, as one comparable
+	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
+	 * `progress`; assigned by `track.ts`.
+	 */
+	cachedProgress: (producer: Producer) => string | undefined;
+	/**
 	 * The first frame of the finished group `key` cached by a producer whose moq-timestamp Object ID
 	 * at `timescale` is at least `id`, or its frame count when none is or the copy no longer holds
 	 * frame 0; undefined when the group isn't cached and finished. Assigned by `track.ts`.
@@ -1456,8 +1468,8 @@ interface Hooks {
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
-	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
-	 * makes things faster; mirrors the Rust publisher's `position_group`. `frameOf` answering
+	 * up once none can supply them. Through a front, each route copy asks its own fill. Caching
+	 * never breaks stream correctness; mirrors the Rust publisher's `position_group`. `frameOf` answering
 	 * undefined takes the group as held. Returns the subscriber.
 	 */
 	wholeGroups: (subscriber: Subscriber, frameOf: (key: bigint) => number | undefined) => Subscriber;

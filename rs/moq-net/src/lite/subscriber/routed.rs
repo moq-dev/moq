@@ -339,6 +339,8 @@ impl Routed {
 			upstream: !forwards
 				|| subscriber.origin.link() == crate::origin::Link::Upstream
 				|| answering.is_some_and(|origin| origin.upstream()),
+			local: subscriber.origin.link() == crate::origin::Link::Local,
+			view_local: answering.is_some_and(|origin| origin.local_view()),
 			role,
 		};
 		let stream = (node.connect(subscriber.peer_setup.tag(), port))

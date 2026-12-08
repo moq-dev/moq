@@ -167,3 +167,84 @@ test("the polyfill deinterleaves every channel to f32-planar", async () => {
 		audio.close();
 	}
 });
+
+// The polyfill takes "opus" with a description for an Ogg stream and refuses it, while every browser
+// publishes an OpusHead. After the AAC test, which needs Bun's globals free of any WebCodecs.
+test("the fallback decodes Opus with an OpusHead description", async () => {
+	expect(await polyfill()).toBe(true);
+
+	const config = { codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 2 };
+	const chunks: EncodedAudioChunk[] = [];
+	const encoder = new AudioEncoder({
+		output: (chunk) => chunks.push(chunk),
+		error: (error) => {
+			throw error;
+		},
+	});
+	encoder.configure(config);
+	// 200 ms of 440 Hz left and 880 Hz right, in 20 ms frames.
+	const frame = SAMPLE_RATE / 50;
+	for (let start = 0; start < SAMPLE_RATE / 5; start += frame) {
+		const data = new Float32Array(frame * 2);
+		for (let i = 0; i < frame; i++) {
+			data[i] = 0.5 * Math.sin((2 * Math.PI * 440 * (start + i)) / SAMPLE_RATE);
+			data[frame + i] = 0.5 * Math.sin((2 * Math.PI * 880 * (start + i)) / SAMPLE_RATE);
+		}
+		const input = new AudioData({
+			format: "f32-planar",
+			sampleRate: SAMPLE_RATE,
+			numberOfChannels: 2,
+			numberOfFrames: frame,
+			timestamp: (start * 1_000_000) / SAMPLE_RATE,
+			data,
+		});
+		encoder.encode(input);
+		input.close();
+	}
+	await encoder.flush();
+	encoder.close();
+
+	// RFC 7845's OpusHead: version 1, two channels, no pre-skip (as a viewer configures it), 48 kHz,
+	// no gain, channel mapping family 0.
+	const description = new Uint8Array(19);
+	description.set(new TextEncoder().encode("OpusHead"));
+	const view = new DataView(description.buffer);
+	view.setUint8(8, 1);
+	view.setUint8(9, 2);
+	view.setUint32(12, SAMPLE_RATE, true);
+	expect((await AudioDecoder.isConfigSupported({ ...config, description })).supported).toBe(true);
+
+	const planes: Float32Array[][] = [[], []];
+	let failure: Error | undefined;
+	const decoder = new AudioDecoder({
+		output: (data) => {
+			for (const [index, plane] of planes.entries()) {
+				const samples = new Float32Array(data.numberOfFrames);
+				data.copyTo(samples, { planeIndex: index, format: "f32-planar" });
+				plane.push(samples);
+			}
+			data.close();
+		},
+		error: (error) => {
+			failure = error;
+		},
+	});
+	decoder.configure({ ...config, description });
+	for (const chunk of chunks) decoder.decode(chunk);
+	await decoder.flush();
+	decoder.close();
+	expect(failure).toBeUndefined();
+
+	const [left, right] = planes.map((chunks) => {
+		const out = new Float32Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+		let offset = 0;
+		for (const chunk of chunks) {
+			out.set(chunk, offset);
+			offset += chunk.length;
+		}
+		return out;
+	});
+	expect(left.length).toBe(chunks.length * frame);
+	expect(power(left, 440)).toBeGreaterThan(100 * power(left, 880));
+	expect(power(right, 880)).toBeGreaterThan(100 * power(right, 440));
+});

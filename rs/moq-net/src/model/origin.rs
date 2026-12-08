@@ -2547,7 +2547,8 @@ impl Producer {
 	}
 
 	/// Give this handle budgets of its own, so what one session allocates up front never
-	/// crowds out another's, and its tracks' live edges hold at most `live_edges` bytes.
+	/// crowds out another's, and its tracks' live edges and floors hold at most `live_edges`
+	/// bytes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
 		self.frames = Default::default();
@@ -2768,7 +2769,8 @@ impl Producer {
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
-			edges: self.edges.clone(),
+			// Only a local link's tracks keep the pool's floor: a peer's can be fetched again.
+			edges: self.edges.clone().with_link(self.link),
 		};
 		let source = info.produce().with_stats(ingress);
 		let entry = announcing.announce(
@@ -2832,7 +2834,7 @@ impl Producer {
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
-			edges: self.edges.clone(),
+			edges: self.edges.clone().with_link(self.link),
 		}
 		.produce()
 		.with_stats(ingress)
@@ -4088,10 +4090,15 @@ struct OwnClaims {
 	routes: Routes,
 	/// The same routes, less those learned on an upstream link.
 	downstream: Routes,
+	/// The same routes, less those that entered from a cluster peer or upstream: the
+	/// local view ([`Consumer::local`]).
+	here: Routes,
 	/// The claim fed at each prefix: its identity, and whether another node announced it.
 	best: HashMap<Path, (Identity, crate::route::node::Claim, bool)>,
 	/// The identity at each prefix that a route not learned upstream serves.
-	local: HashMap<Path, Identity>,
+	unmarked: HashMap<Path, Identity>,
+	/// The identity at each prefix that a route in the local view serves.
+	entered: HashMap<Path, Identity>,
 	/// Claims that left since the last feed, told after it: a successor at the same
 	/// prefix must reach the node first, or a peer reading the two apart sees an end.
 	gone: BTreeMap<crate::route::node::Broadcast, crate::route::node::Change>,
@@ -4163,22 +4170,52 @@ fn lock_own(own: &std::sync::Mutex<OwnClaims>) -> std::sync::MutexGuard<'_, OwnC
 
 impl OwnClaims {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.drain(|cursor| cursor.poll_next(waiter)) {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		}
+	}
+}
+
+impl OwnClaims {
+	/// Feed the node every change the table already holds, so a stream registered next
+	/// sees them without waiting for the driver.
+	fn catch_up(&mut self) {
+		// `try_next` cannot tell a closed cursor from an idle one; the driver's poll sees it.
+		self.drain(|cursor| {
+			cursor
+				.try_next()
+				.map_or(Poll::Pending, |event| Poll::Ready(Some(event)))
+		});
+	}
+
+	/// Read every cursor with `next` until none progresses, then feed what changed. False
+	/// once a cursor has closed.
+	fn drain(&mut self, mut next: impl FnMut(&mut Routes) -> Poll<Option<RouteEvent>>) -> bool {
 		let mut changed = Vec::new();
 		let mut open = true;
-		// One change to the table reaches both cursors, so neither is read without the
-		// other: a claim fed between the two would be filed as one that crossed a marked
-		// link, or as one that did not, for no longer than that, and a peer shown the
-		// difference sees the claim lost.
+		// One change to the table reaches every cursor, so none is read without the others:
+		// a claim fed between them would be filed as one that crossed a marked link or
+		// entered elsewhere, or as one that did not, for no longer than that, and a peer
+		// shown the difference sees the claim lost. A change landing mid-pass (the table is
+		// not under this lock) reaches the cursors already read only on the next pass.
 		loop {
 			let mut progressed = false;
-			while open && let Poll::Ready(event) = self.downstream.poll_next(waiter) {
+			while open && let Poll::Ready(event) = next(&mut self.downstream) {
 				match event {
-					Some(event) => changed.push(self.local(event)),
+					Some(event) => changed.push(serving(&mut self.unmarked, event)),
 					None => open = false,
 				}
 				progressed = true;
 			}
-			while open && let Poll::Ready(event) = self.routes.poll_next(waiter) {
+			while open && let Poll::Ready(event) = next(&mut self.here) {
+				match event {
+					Some(event) => changed.push(serving(&mut self.entered, event)),
+					None => open = false,
+				}
+				progressed = true;
+			}
+			while open && let Poll::Ready(event) = next(&mut self.routes) {
 				match event {
 					Some(event) => changed.extend(self.apply(event)),
 					None => open = false,
@@ -4190,25 +4227,7 @@ impl OwnClaims {
 			}
 		}
 		self.feed(changed);
-		match open {
-			true => Poll::Pending,
-			false => Poll::Ready(()),
-		}
-	}
-}
-
-impl OwnClaims {
-	/// Feed the node every change the table already holds, so a stream registered next
-	/// sees them without waiting for the driver.
-	fn catch_up(&mut self) {
-		let mut changed = Vec::new();
-		while let Some(event) = self.downstream.try_next() {
-			changed.push(self.local(event));
-		}
-		while let Some(event) = self.routes.try_next() {
-			changed.extend(self.apply(event));
-		}
-		self.feed(changed);
+		open
 	}
 
 	/// The best route at a prefix changed: the prefix whose claim is to be fed again, if
@@ -4265,32 +4284,10 @@ impl OwnClaims {
 		Some(announce.prefix)
 	}
 
-	/// The route not learned upstream changed at a prefix, which is returned: whether
-	/// the claim there may go to an upstream peer follows it.
-	fn local(&mut self, event: RouteEvent) -> Path {
-		match event {
-			RouteEvent {
-				kind: RouteKind::End | RouteKind::Offline,
-				announce,
-			} => {
-				self.local.remove(&announce.prefix);
-				announce.prefix
-			}
-			RouteEvent {
-				kind: RouteKind::Start | RouteKind::Update | RouteKind::Restart,
-				announce,
-			} => {
-				if let Some(identity) = announce.route.identity {
-					self.local.insert(announce.prefix.clone(), identity);
-				}
-				announce.prefix
-			}
-		}
-	}
-
 	/// Feed the node the claim at each of `prefixes`, marked unless a route not learned
 	/// upstream serves the same identity there, and unless this origin forwards what it
-	/// learned. Then end the claims that left, less any that came back since.
+	/// learned, and remote unless a route in the local view serves it. Then end the claims
+	/// that left, less any that came back since.
 	fn feed(&mut self, mut prefixes: Vec<Path>) {
 		prefixes.sort();
 		prefixes.dedup();
@@ -4298,15 +4295,41 @@ impl OwnClaims {
 			let Some((identity, claim, learned)) = self.best.get(&prefix) else {
 				continue;
 			};
-			let marked = (*learned && !self.proxy) || self.local.get(&prefix) != Some(identity);
+			let filing = crate::route::node::Filing {
+				marked: (*learned && !self.proxy) || self.unmarked.get(&prefix) != Some(identity),
+				remote: self.entered.get(&prefix) != Some(identity),
+			};
 			let change = crate::route::node::Change::Live(claim.clone());
-			self.node.own(marked, (prefix, identity.clone()), change);
+			self.node.own(filing, (prefix, identity.clone()), change);
 		}
 		for ((prefix, identity), change) in std::mem::take(&mut self.gone) {
 			if self.best.get(&prefix).is_some_and(|(best, ..)| *best == identity) {
 				continue;
 			}
-			self.node.own(false, (prefix, identity), change);
+			self.node.own(Default::default(), (prefix, identity), change);
+		}
+	}
+}
+
+/// A narrower view of [`OwnClaims::routes`] changed at a prefix, which is returned: record
+/// in `identities` what it serves there, which decides how the claim there is filed.
+fn serving(identities: &mut HashMap<Path, Identity>, event: RouteEvent) -> Path {
+	match event {
+		RouteEvent {
+			kind: RouteKind::End | RouteKind::Offline,
+			announce,
+		} => {
+			identities.remove(&announce.prefix);
+			announce.prefix
+		}
+		RouteEvent {
+			kind: RouteKind::Start | RouteKind::Update | RouteKind::Restart,
+			announce,
+		} => {
+			if let Some(identity) = announce.route.identity {
+				identities.insert(announce.prefix.clone(), identity);
+			}
+			announce.prefix
 		}
 	}
 }
@@ -8149,8 +8172,8 @@ impl Consumer {
 	/// The Node ID a moq-lite-07 session declares when it answers its peer from this
 	/// handle and takes what the peer publishes into `subscribe`: this origin's, when it
 	/// forwards, the application linked the session to a cluster peer, and neither handle
-	/// confines the peer to part of the tree. `None` for every other session, which
-	/// exchanges claims and no routes.
+	/// confines the peer to part of the tree, nor this one to the local view. `None` for
+	/// every other session, which exchanges claims and no routes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeName> {
 		let whole = |root: &Path, scope: &OriginScope| {
@@ -8161,6 +8184,7 @@ impl Consumer {
 				&& scope.mounts.is_empty()
 		};
 		let routing = self.proxy
+			&& !self.horizon.local
 			&& subscribe.link() != Link::Local
 			&& self.shared.is_clone(&subscribe.shared)
 			&& whole(&self.root, &self.scope)
@@ -8190,7 +8214,7 @@ impl Consumer {
 		// The whole table, counted against no session: only origin-wide state, so the node
 		// is the same whichever handle creates it. No `..self` here, so a new per-handle
 		// field cannot leak in.
-		let own = |upstream| Self {
+		let own = |upstream, local| Self {
 			node: self.node,
 			max_hops: self.max_hops,
 			scope: OriginScope::default(),
@@ -8200,6 +8224,7 @@ impl Consumer {
 			horizon: Horizon {
 				node: NodeFilter::Own,
 				upstream,
+				local,
 				..Horizon::default()
 			},
 			hidden: Hidden {
@@ -8220,10 +8245,12 @@ impl Consumer {
 		// Whether the origin forwards is fixed in its config, so every handle agrees here.
 		let node = crate::route::Node::origin(self.node, self.proxy, self.timers.clone());
 		let claims = OwnClaims {
-			routes: own(false).routes(),
-			downstream: own(true).routes(),
+			routes: own(false, false).routes(),
+			downstream: own(true, false).routes(),
+			here: own(false, true).routes(),
 			best: HashMap::new(),
-			local: HashMap::new(),
+			unmarked: HashMap::new(),
+			entered: HashMap::new(),
 			gone: BTreeMap::new(),
 			proxy: self.proxy,
 			node: node.clone(),
@@ -8259,6 +8286,12 @@ impl Consumer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn proxy(&self) -> bool {
 		self.proxy
+	}
+
+	/// Whether this handle sees only the local view; see [`Self::local`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn local_view(&self) -> bool {
+		self.horizon.local
 	}
 
 	/// The link the producer this handle was taken from is given to; see
@@ -8350,6 +8383,9 @@ impl Consumer {
 	/// in-process producers, as opposed to what its cluster peers forward. An embedder
 	/// that records, republishes, or meters each broadcast once, on the node that
 	/// ingests it, reads this view.
+	///
+	/// A session answering its peer from this view shows it only part of the tree, so it
+	/// exchanges claims with the peer and never routes, even between cluster peers.
 	pub fn local(mut self) -> Self {
 		self.horizon.local = true;
 		self
