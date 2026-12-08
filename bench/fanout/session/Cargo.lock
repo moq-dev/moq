@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -390,7 +390,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "moq-net"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "arrayvec",
  "bytes",
