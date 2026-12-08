@@ -136,7 +136,7 @@ Endpoints do not wait for peer `SETUP` before opening other streams; opening an 
 |---:|:--------------------|:---------------------------------------|:----------------------------|
 | 1  | QUIC                | `moq-lite-xx` (TLS ALPN)               | Native QUIC streams         |
 | 2  | WebTransport / H3   | `moq-lite-xx` (`WT-Protocol` header)   | Native WebTransport streams |
-| 3  | QMux over TCP/TLS (or Unix socket) | `qmux-VV.moq-lite-xx` (TLS ALPN) | QMux Record {{qmux}} |
+| 3  | QMux over TCP/TLS   | `qmux-VV.moq-lite-xx` (TLS ALPN)       | QMux Record {{qmux}}        |
 | 4  | QMux over WebSocket | `qmux-VV.moq-lite-xx` (`Sec-WebSocket-Protocol`) | WebSocket binary message {{qmuxws}} |
 
 QUIC datagrams ({{datagrams}}) are supported on bindings 1 and 2 only; publishers MUST NOT send datagrams on bindings 3 and 4, and subscribers SHOULD NOT open a Datagrams Stream there.
@@ -342,7 +342,7 @@ Publishers SHOULD omit hidden claims unless `ANNOUNCE_REQUEST` set `Hidden = 1` 
 Hiding affects discovery only, never authorization or direct `SUBSCRIBE`/`TRACK` resolution.
 
 ## Claims (Non-Routing Sessions) {#claims}
-On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity)` matching requested prefixes (selecting the best claim by non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
+On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity)` matching requested prefixes (selecting the best claim by not `Unavailable` > non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
 A second live `ANNOUNCE_START` for an already-live `(path, Identity)` on the same stream is a `PROTOCOL_VIOLATION`.
 
 - **Grant clamping**: a claim is filed at its prefix if the holding grant covers it, otherwise clamped to each grant prefix beneath it with `Above` equal to the segment distance, and presented no broader than filed.
@@ -449,7 +449,7 @@ Every message except `FRAME` MUST have `Message Length <= 65,535` bytes (receive
 
 Decode errors (field/length mismatch, forbidden values) on Setup, Announce, or any bidirectional stream MUST close the session with `PROTOCOL_VIOLATION`.
 Truncated streams terminate only that stream (except Setup, Announce, and Auth).
-Malformed `GROUP`/`FRAME` messages reset only their Group Stream (except a `GROUP` with `Group Start >= SUBSCRIBE_END.Group`, which closes the session with `PROTOCOL_VIOLATION`).
+Malformed `GROUP`/`FRAME` messages reset only their Group Stream (and a `GROUP` with `Group Start >= SUBSCRIBE_END.Group` aborts its Track as malformed).
 
 ## STREAM_TYPE {#stream_type}
 ~~~
@@ -791,7 +791,7 @@ Anchor {
 
 Each Range implicitly takes the next 0-based `Range ID` on the stream; the subscription is the union of its Ranges (delivering each Group once, at the priority and order of the Ranges wanting it ({{prioritization}}); relays whose merged Ranges exceed message size SHOULD coalesce across the narrowest gaps).
 A Time `End` includes the Group containing it; a Position `End` is exclusive, stopping before `(Timestamp, Frame)`.
-A Range whose `Start` is at or past its `End` is valid and empty (matches no Groups).
+A Range whose `Start` is strictly past its `End`, or whose `Start` equals an exclusive Position `End`, is valid and empty (matches no Groups); equal Time anchors still select the Group containing that timestamp.
 `Meta = 0x1` makes it a [metadata subscription](#metadata), fixed for its life.
 
 `Anchor Type` values (any other -> `PROTOCOL_VIOLATION`):
@@ -864,7 +864,7 @@ SUBSCRIBE_END Message {
 }
 ~~~
 Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable.
-No Group exists at or past `Group`: receiving a `GROUP` with `Group Start >= SUBSCRIBE_END.Group` MUST close the session with `PROTOCOL_VIOLATION`.
+No Group exists at or past `Group`: receiving a `GROUP` with `Group Start >= SUBSCRIBE_END.Group` aborts the Track as malformed without closing the session.
 Subscribers ignore the part of any `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past `Group`, whichever arrives first.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
