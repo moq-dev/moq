@@ -697,7 +697,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    # Twenty-eight rows at a minute each and four A/V rows at 75 s, plus the relay, CLI, and
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
     # shaper built from source.
     timeout-minutes: 90
     steps:
@@ -766,7 +766,7 @@ jobs:
       # nights are what its budgets get measured from.
       - name: A/V under bufferbloat
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test audio-quality --av --duration 75 --capture
+        run: nix develop --command just test audio-quality --av --duration 85 --capture
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs

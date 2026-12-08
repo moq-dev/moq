@@ -197,14 +197,14 @@ export const METRICS = {
 		clock: "viewer",
 		aggregations: ["max"],
 		description:
-			"After each rise in the shaped rate, how long video kept freezing: from the rise to the end of the last freeze before the next change.",
+			"After each rise in the shaped rate, how long until video played two seconds without a freeze: from the rise to the start of that stretch, or to the next change if none began.",
 	},
 	video_downgrade_ms: {
 		unit: "ms",
 		clock: "viewer",
 		aggregations: ["max"],
 		description:
-			"After each fall in the shaped rate that leaves no room for the rung playing plus audio, how long until a lower rung's first picture went up.",
+			"After each fall in the shaped rate that leaves no room for the rung playing plus audio, how long until the first picture of a rung that fits went up.",
 	},
 	video_upgrade_ms: {
 		unit: "ms",
@@ -216,9 +216,15 @@ export const METRICS = {
 	video_switches: {
 		unit: "count",
 		clock: "viewer",
-		aggregations: ["total", "max"],
+		aggregations: ["total"],
+		description: "Changes of rung between consecutive pictures in the window.",
+	},
+	video_reversals: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["max"],
 		description:
-			"Changes of rung between consecutive pictures in the window, and the most within one rate step as `max`: oscillation, when a step needs at most one.",
+			"Oscillation: the most times within one rate step the rung turned back the way it came, counted from the rung playing as the rate changed. A clean step has none, however many rungs it walks.",
 	},
 } as const satisfies Record<string, MetricSpec>;
 
@@ -417,7 +423,7 @@ export type Stall = {
 	stalled: boolean;
 };
 
-/** A video picture the player put up, as the page saw it change. */
+/** A video picture the canvas painted, as the page saw it. */
 export type Frame = {
 	/** When it went up, on the `viewer` clock. */
 	at: Ms;

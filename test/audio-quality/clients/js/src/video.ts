@@ -34,7 +34,7 @@ export type VideoMetrics = {
 	video_downgrade_ms_max: number | null;
 	video_upgrade_ms_max: number | null;
 	video_switches_total: number | null;
-	video_switches_max: number | null;
+	video_reversals_max: number | null;
 };
 
 /** A frame interval when the ladder names no frame rate. */
@@ -63,8 +63,9 @@ export function rungOf(ladder: Rung[], height: number): Rung | undefined {
 type Freeze = { start: Ms; end: Ms };
 
 /**
- * The freezes whose end falls in the window: gaps between consecutive pictures longer than
- * {@link FREEZE_INTERVALS} frame intervals, and a last picture held that long before the window ends.
+ * The freezes whose end falls in the window, clipped to start no earlier than it: gaps between
+ * consecutive pictures longer than {@link FREEZE_INTERVALS} frame intervals, and a last picture held
+ * that long before the window ends.
  */
 export function freezes(frames: Frame[], intervalMs: Ms, from: Ms, to: Ms): Freeze[] {
 	const limit = FREEZE_INTERVALS * intervalMs;
@@ -72,7 +73,7 @@ export function freezes(frames: Frame[], intervalMs: Ms, from: Ms, to: Ms): Free
 	for (let i = 1; i < frames.length; i++) {
 		const start = (frames[i - 1] as Frame).at;
 		const end = (frames[i] as Frame).at;
-		if (end >= from && end <= to && end - start > limit) out.push({ start, end });
+		if (end >= from && end <= to && end - start > limit) out.push({ start: Math.max(start, from), end });
 	}
 	const last = frames.filter((f) => f.at <= to).at(-1);
 	if (last && to - last.at > limit) out.push({ start: last.at, end: to });
@@ -107,25 +108,43 @@ export function video(input: VideoInput): VideoMetrics {
 			video_downgrade_ms_max: null,
 			video_upgrade_ms_max: null,
 			video_switches_total: null,
-			video_switches_max: null,
+			video_reversals_max: null,
 		};
 	}
 
-	const fps = Math.max(...ladder.map((r) => r.framerate ?? 0)) || DEFAULT_FPS;
+	const fps = Math.max(0, ...ladder.map((r) => r.framerate ?? 0)) || DEFAULT_FPS;
 	const frozen = freezes(frames, 1000 / fps, from, to);
 
 	const skew = shown.flatMap((f) => (f.audio === undefined ? [] : [f.audio - f.timestamp]));
 
 	// Each picture's rung, by bitrate; a picture no rung names is left out of the switches.
 	const bitrateOf = (f: Frame) => rungOf(ladder, f.height)?.bitrate;
-	const top = Math.max(...ladder.map((r) => r.bitrate ?? 0));
-	const switches = (pictures: Frame[], playing?: number) => {
+	const top = Math.max(0, ...ladder.map((r) => r.bitrate ?? 0));
+	const switches = (pictures: Frame[]) => {
 		let count = 0;
-		let previous = playing;
+		let previous: number | undefined;
 		for (const f of pictures) {
 			const bitrate = bitrateOf(f);
 			if (bitrate === undefined) continue;
 			if (previous !== undefined && bitrate !== previous) count++;
+			previous = bitrate;
+		}
+		return count;
+	};
+	// Oscillation: how often the rung turned back the way it came, so a clean walk across several
+	// rungs counts none however many stairs it takes.
+	const reversals = (pictures: Frame[], playing?: number) => {
+		let count = 0;
+		let previous = playing;
+		let direction = 0;
+		for (const f of pictures) {
+			const bitrate = bitrateOf(f);
+			if (bitrate === undefined) continue;
+			if (previous !== undefined && bitrate !== previous) {
+				const next = Math.sign(bitrate - previous);
+				if (direction !== 0 && next !== direction) count++;
+				direction = next;
+			}
 			previous = bitrate;
 		}
 		return count;
@@ -136,7 +155,7 @@ export function video(input: VideoInput): VideoMetrics {
 	let recover: number | null = null;
 	let downgrade: number | null = null;
 	let upgrade: number | null = null;
-	let perStep: number | null = null;
+	let reversed: number | null = null;
 	for (let i = 1; i < schedule.length; i++) {
 		const step = schedule[i] as RateStep;
 		if (step.at < from || step.at >= to) continue;
@@ -145,8 +164,8 @@ export function video(input: VideoInput): VideoMetrics {
 		const during = frames.filter((f) => f.at >= step.at && f.at < end);
 		const playing = frames.filter((f) => f.at < step.at).at(-1);
 		const before = playing === undefined ? undefined : bitrateOf(playing);
-		// Counted from the rung playing as the rate changed, so the step's own switch is one of them.
-		perStep = Math.max(perStep ?? 0, switches(during, before));
+		// Counted from the rung playing as the rate changed, so turning back on it is one.
+		reversed = Math.max(reversed ?? 0, reversals(during, before));
 
 		if (step.bps > prior) {
 			recover = Math.max(recover ?? 0, recovered(frozen, step.at, end) - step.at);
@@ -158,12 +177,13 @@ export function video(input: VideoInput): VideoMetrics {
 				upgrade = Math.max(upgrade ?? 0, (reached?.at ?? end) - step.at);
 			}
 		} else if (step.bps < prior && before !== undefined && before + audioBitrate > step.bps) {
-			// No room for the rung playing: how long until a lower one showed.
-			const lower = during.find((f) => {
+			// No room for the rung playing: how long until a rung that fits showed. A lower rung that still
+			// overflows the link keeps the queue dropping, so it does not end the downgrade.
+			const fits = during.find((f) => {
 				const bitrate = bitrateOf(f);
-				return bitrate !== undefined && bitrate < before;
+				return bitrate !== undefined && bitrate + audioBitrate <= step.bps;
 			});
-			downgrade = Math.max(downgrade ?? 0, (lower?.at ?? end) - step.at);
+			downgrade = Math.max(downgrade ?? 0, (fits?.at ?? end) - step.at);
 		}
 	}
 
@@ -176,6 +196,6 @@ export function video(input: VideoInput): VideoMetrics {
 		video_downgrade_ms_max: downgrade,
 		video_upgrade_ms_max: upgrade,
 		video_switches_total: switches(shown),
-		video_switches_max: perStep,
+		video_reversals_max: reversed,
 	};
 }

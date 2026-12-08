@@ -7,7 +7,7 @@ beside a three-rung video ladder through the `av-bloat` and `av-staircase`
 shaper profiles) runs under `--enforce`, against budgets measured from
 Nightly baselines, not guessed: audio's underrun, skip, and trim ceilings,
 and video's freeze count and longest freeze, recovery after the rate comes
-back, downgrade and top-rung upgrade time, and rung switches per rate step.
+back, downgrade and top-rung upgrade time, and rung reversals per rate step.
 It also enforces the native `pulse` audio-quality rows once their
 intermittent stall is root-caused.
 

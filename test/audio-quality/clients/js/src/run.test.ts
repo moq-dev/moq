@@ -43,7 +43,7 @@ test("the A/V rows play in the browser only, beyond each profile's last rate cha
 		"--runtimes",
 		"chromium,native",
 		"--duration",
-		"75",
+		"85",
 		"--list",
 	]);
 	expect(listed.exitCode).toBe(0);
@@ -53,7 +53,7 @@ test("the A/V rows play in the browser only, beyond each profile's last rate cha
 		"chromium-opus-48000-av-staircase",
 		"chromium-aac-44100-av-staircase",
 	]);
-	const short = Bun.spawnSync(["bash", script, "--profiles", "av-staircase", "--duration", "56", "--list"]);
+	const short = Bun.spawnSync(["bash", script, "--profiles", "av-staircase", "--duration", "66", "--list"]);
 	expect(short.exitCode).toBe(2);
-	expect(short.stderr.toString()).toContain("must exceed av-staircase's change, which ends by 56s");
+	expect(short.stderr.toString()).toContain("must exceed av-staircase's change, which ends by 66s");
 });

@@ -1,6 +1,7 @@
 # A downlink whose capacity walks down a staircase and back up under audio and a video ladder, each
-# stair behind a one second queue: 4 Mbit/s, then 1 Mbit/s at 20 s, 450 kbit/s at 32 s, 1 Mbit/s at
-# 44 s, and 4 Mbit/s again at 56 s. Times are from shaper startup.
+# stair behind a one second queue: 4 Mbit/s, then 1 Mbit/s at 30 s, 450 kbit/s at 42 s, 1 Mbit/s at
+# 54 s, and 4 Mbit/s again at 66 s. Times are from shaper startup, and the first change comes after
+# the driver's 20 s startup allowance plus the 5 s warmup, so the window holds it.
 #
 # Each stair down leaves room for audio and the next rung down but not the rung above it, so a player
 # that steps down promptly and once per stair plays through, and the last stair up has room for the
@@ -21,17 +22,17 @@ burst = 1500
 queue = "1s"
 
 [[down.steps]]
-at = "20s"
+at = "30s"
 bits_per_second = 1000000
 
 [[down.steps]]
-at = "32s"
+at = "42s"
 bits_per_second = 450000
 
 [[down.steps]]
-at = "44s"
+at = "54s"
 bits_per_second = 1000000
 
 [[down.steps]]
-at = "56s"
+at = "66s"
 bits_per_second = 4000000

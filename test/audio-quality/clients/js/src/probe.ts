@@ -99,12 +99,16 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		return audio.out.stalled.peek() ? reported.timestamp : reported.timestamp + (at - reported.at);
 	};
 
-	// Every picture as it goes up, not a sample of them: a freeze is the gap between two of them. The
-	// frame is read in the notification, before the player can replace and close it.
+	// Every picture as the canvas paints it, not a sample of them: a freeze is the gap between two of
+	// them. Painted, not decoded, since a decoded frame the next replaced before a paint was never seen.
+	// A repaint of the same picture (a resize) is not a new one. The frame is read in the notification,
+	// before the renderer can replace and close it.
 	let frames: Frame[] = [];
+	let lastPainted: number | undefined;
 	signals.cleanup(
-		video.out.frame.subscribe((frame) => {
-			if (!frame) return;
+		watch.renderer.painted.subscribe((frame) => {
+			if (!frame || frame.timestamp === lastPainted) return;
+			lastPainted = frame.timestamp;
 			const at = performance.now();
 			frames.push({ at, timestamp: frame.timestamp / 1000, height: frame.displayHeight, audio: playhead(at) });
 		}),

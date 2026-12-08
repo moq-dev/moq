@@ -23,7 +23,8 @@ test("audio-only sampling holds probe demand until its final RTT sample", async 
 			out: { stalled: new Signal(false), context: empty, root: empty, timestamp: empty, stats: empty },
 			source: { out: { config: empty } },
 		},
-		video: { out: { frame: empty }, source: { out: { track: empty } } },
+		video: { source: { out: { track: empty } } },
+		renderer: { painted: empty },
 		sync: { out: { delay: new Signal(Duration.ZERO), jitter: empty }, now: () => undefined },
 		broadcast: { out: { catalog: empty } },
 	} as unknown as MoqWatch;

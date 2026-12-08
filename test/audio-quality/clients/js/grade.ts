@@ -96,7 +96,7 @@ const VIDEO_COLUMNS: [string, string][] = [
 	["downgrade ms", "video_downgrade_ms_max"],
 	["upgrade ms", "video_upgrade_ms_max"],
 	["switches", "video_switches_total"],
-	["switches/step", "video_switches_max"],
+	["reversals/step", "video_reversals_max"],
 ];
 
 const table = (columns: [string, string][], rows: Summary[]) => [

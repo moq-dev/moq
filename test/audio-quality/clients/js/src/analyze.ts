@@ -292,6 +292,10 @@ export function analyze(input: Input): Summary {
 		from: t0,
 		to: t1,
 	});
+	// An A/V row graded on audio alone would pass as a baseline for video it never showed.
+	if (input.schedule.length > 0 && first && pictures.video_freezes_total === null) {
+		voids.push({ assertion: "video", detail: "the player put up no picture in the graded window" });
+	}
 
 	const metrics: Record<string, number | null> = Object.fromEntries(METRIC_KEYS.map((k) => [k, null]));
 	const perMin = (total: number) => round(total / minutes);
@@ -333,7 +337,7 @@ export function analyze(input: Input): Summary {
 		video_downgrade_ms_max: round(pictures.video_downgrade_ms_max),
 		video_upgrade_ms_max: round(pictures.video_upgrade_ms_max),
 		video_switches_total: pictures.video_switches_total,
-		video_switches_max: pictures.video_switches_max,
+		video_reversals_max: pictures.video_reversals_max,
 	});
 
 	// ── stages ──────────────────────────────────────────────────────────────

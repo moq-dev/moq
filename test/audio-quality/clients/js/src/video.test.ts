@@ -70,7 +70,7 @@ test("an unshaped steady row freezes never and switches never, and grades no ste
 		video_freezes_total: 0,
 		video_freeze_ms_max: 0,
 		video_switches_total: 0,
-		video_switches_max: null,
+		video_reversals_max: null,
 		video_downgrade_ms_max: null,
 		video_upgrade_ms_max: null,
 		video_recover_ms_max: null,
@@ -104,7 +104,7 @@ test("a ladder that steps down once per stair and back up grades each stair", ()
 	expect(metrics.video_upgrade_ms_max).toBeCloseTo(2000, 0);
 	expect(metrics.video_recover_ms_max).toBeCloseTo(800, 0);
 	expect(metrics.video_switches_total).toBe(3);
-	expect(metrics.video_switches_max).toBe(1);
+	expect(metrics.video_reversals_max).toBe(0);
 });
 
 test("a rung that never steps down, or never comes back, lasts to the next change", () => {
@@ -125,7 +125,7 @@ test("a rung that never steps down, or never comes back, lasts to the next chang
 	expect(low.video_upgrade_ms_max).toBe(10_000);
 });
 
-test("a rung oscillating within a stair counts every switch", () => {
+test("a rung oscillating within a stair counts each turn back", () => {
 	const frames = [
 		...run(0, 10_000, 480),
 		...run(10_000, 11_000, 360),
@@ -134,5 +134,47 @@ test("a rung oscillating within a stair counts every switch", () => {
 		...run(13_000, 40_000, 360),
 	];
 	const metrics = video({ frames, ladder, schedule, audioBitrate: AUDIO, from: 0, to: 40_000 });
-	expect(metrics.video_switches_max).toBe(3);
+	// hi to mid is the step, back to hi turns back once, and down to mid again turns back twice.
+	expect(metrics.video_reversals_max).toBe(2);
+});
+
+test("a drop walked down two rungs ends its downgrade at the rung that fits, and does not oscillate", () => {
+	// One stair from 4 Mbit/s straight to 450 kbit/s, where only lo plus audio fits.
+	const bloat: RateStep[] = [
+		{ at: -5000, bps: 4_000_000 },
+		{ at: 10_000, bps: 450_000 },
+		{ at: 20_000, bps: 4_000_000 },
+	];
+	const frames = [
+		...run(0, 10_500, 480),
+		// mid plus audio still overflows 450 kbit/s, so only lo, 3 s after the drop, ends it.
+		...run(10_500, 13_000, 360),
+		...run(13_000, 20_500, 240),
+		...run(20_500, 21_000, 360),
+		...run(21_000, 30_000, 480),
+	];
+	const metrics = video({ frames, ladder, schedule: bloat, audioBitrate: AUDIO, from: 0, to: 30_000 });
+	expect(metrics.video_downgrade_ms_max).toBeCloseTo(3000, 0);
+	expect(metrics.video_switches_total).toBe(4);
+	expect(metrics.video_reversals_max).toBe(0);
+});
+
+test("a freeze straddling the window's start counts only its part inside", () => {
+	const frames = [
+		{ at: 3000, timestamp: 0, height: 480 },
+		{ at: 6000, timestamp: 0, height: 480 },
+	];
+	expect(freezes(frames, INTERVAL, 5000, 6000)).toEqual([{ start: 5000, end: 6000 }]);
+});
+
+test("a ladder naming no frame rate falls back to the default interval", () => {
+	const metrics = video({
+		frames: run(0, 1000, 480),
+		ladder: [],
+		schedule: [],
+		audioBitrate: AUDIO,
+		from: 0,
+		to: 1000,
+	});
+	expect(metrics.video_freezes_total).toBe(0);
 });

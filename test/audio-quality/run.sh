@@ -148,8 +148,14 @@ valid() {
 }
 # The A/V profiles' last rate change, in whole seconds from shaper startup, rounded up.
 last_change() {
-    awk -F'"' '/^at = / { v = $2; ms = v ~ /ms$/ ? v + 0 : (v + 0) * 1000; if (ms > last) last = ms }
-        END { print int((last + 999) / 1000) }' "$AQ_DIR/profiles/$1.toml"
+    awk -F'"' '/^at = / {
+            v = $2
+            if (v ~ /^[0-9.]+ms$/) ms = v + 0
+            else if (v ~ /^[0-9.]+s$/) ms = (v + 0) * 1000
+            else { print "error: " FILENAME ": at = \"" v "\" is not in ms or s" > "/dev/stderr"; bad = 1; exit }
+            if (ms > last) last = ms
+        }
+        END { if (bad) exit 2; print int((last + 999) / 1000) }' "$AQ_DIR/profiles/$1.toml"
 }
 
 is_av() { [[ " ${AV_PROFILES[*]} " == *" $1 "* ]]; }
@@ -160,9 +166,12 @@ for p in "${PROFILES[@]}"; do
         echo "error: --duration must exceed $p's change, which ends by 30s" >&2
         exit 2
     fi
-    if is_av "$p" && ((DURATION <= $(last_change "$p"))); then
-        echo "error: --duration must exceed $p's change, which ends by $(last_change "$p")s" >&2
-        exit 2
+    if is_av "$p"; then
+        last=$(last_change "$p")
+        if ((DURATION <= last)); then
+            echo "error: --duration must exceed $p's change, which ends by ${last}s" >&2
+            exit 2
+        fi
     fi
 done
 for r in "${RUNTIMES[@]}"; do valid "$r" runtime "${ALL_RUNTIMES[@]}"; done
