@@ -133,8 +133,9 @@ passing run deletes its run directory, so keep its reports with `--report DIR`, 
 reports and logs together with `HARNESS_KEEP=1`. For each event:
 
 - **Quiet**: seconds after the fault ended until the last route or announce message
-  moved, once nothing more moved for `quiet`; **Fed**: until every reader with a route
-  read a group sent after the fault ended.
+  moved, once every link up before the fault holds a session again and nothing more
+  moved for `quiet`, so a reconnect's cost lands in its own event; **Fed**: until every
+  reader with a route read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
 - **Link bytes**: every UDP payload byte the links' shapers forwarded either way during

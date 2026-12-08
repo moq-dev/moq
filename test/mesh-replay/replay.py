@@ -915,7 +915,10 @@ class Run:
         start = time.time()
         print(f"[{time.strftime('%H:%M:%S')}] {name}", flush=True)
         restored = apply()
-        quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind))
+        # The links up before the fault must be up again, so a reconnect's cost lands in its own
+        # event rather than the next one.
+        links = {name for name, version in versions_before.items() if version != "down"}
+        quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind), links)
         end = time.time()
         after = self.snapshot()
         links_after = self.link_bytes()
@@ -985,12 +988,14 @@ class Run:
             link.upstream and getattr(self.relays[link.dial].build, "name", None) == "new" for link in self.mesh.links
         )
 
-    def settle(self, restored: float, routed: bool) -> tuple[float | None, float | None, list[dict], list[dict]]:
-        """Wait, up to `settle`, until no route or announce counter moved for `quiet` and every
-        reader with a route is reading, and with `routed`, every reader has a route. Returns when
-        each happened, or None, and who was not."""
+    def settle(
+        self, restored: float, routed: bool, links: set[str]
+    ) -> tuple[float | None, float | None, list[dict], list[dict]]:
+        """Wait, up to `settle`, until every one of `links` holds a session again, no route or
+        announce counter moved for `quiet`, and every reader with a route is reading, and with
+        `routed`, every reader has a route. Returns when each happened, or None, and who was not."""
         deadline = restored + self.script.settle
-        quiet_at = fed_at = None
+        quiet_at = fed_at = linked_at = None
         while True:
             now = time.time()
             unfed, unrouted = self.hungry(now, restored)
@@ -998,9 +1003,14 @@ class Run:
                 fed_at = None
             elif fed_at is None:
                 fed_at = now
+            if linked_at is None:
+                versions = self.versions()
+                if all(versions.get(link, "down") != "down" for link in links):
+                    linked_at = now
             # After reading the readers, which takes a while, so counters that moved meanwhile count.
-            last = max(self.changed(), restored)
-            quiet_at = last if time.time() - last >= self.script.quiet else None
+            # Quiet counts from the links' return too, so what they announce on it is waited for.
+            last = max(self.changed(), restored, linked_at or restored)
+            quiet_at = last if linked_at is not None and time.time() - last >= self.script.quiet else None
             if (quiet_at is not None and fed_at is not None) or now >= deadline:
                 return quiet_at, fed_at, unfed, unrouted
             time.sleep(POLL * 2)
@@ -1405,7 +1415,7 @@ COLUMNS = (
 
 NOTE = (
     "Quiet is how long after the fault ended until the last route or announce message moved, once "
-    "nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
+    "every link up before the fault was back and nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
     "its live broadcast read a group sent after the fault; `-` never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
     "forwarded either way, QUIC's framing and retransmissions included, so the media readers pull "
