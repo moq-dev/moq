@@ -9,7 +9,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{CachingCons, CachingProd, HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
 
-use super::Samples;
+use super::{Samples, Select};
 
 /// Roughly 80 ms at the common 10 ms callback cadence.
 const DEPTH: usize = 8;
@@ -24,13 +24,18 @@ const RELAY_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Drops are logged at most this often, so a sustained stall does not spam.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Create a pool and its bounded filled-buffer queue.
+/// Create a pool and its bounded filled-buffer queue for a device capturing
+/// `stride` channels, of which `select` picks the delivered ones (all when `None`).
+///
+/// `aec` must be attached for the delivered channels.
 pub(super) fn channel(
-	channels: usize,
+	stride: usize,
+	select: Option<Select>,
 	sample_rate: u32,
 	#[cfg(all(feature = "capture", feature = "playback"))] aec: Option<crate::aec::Attachment>,
 ) -> (Writer, Reader) {
-	let samples = CHUNK_FRAMES * channels;
+	let delivered = select.as_ref().map_or(stride, |select| select.channels() as usize);
+	let samples = CHUNK_FRAMES * delivered;
 	let (filled, pending) = HeapRb::<Filled>::new(DEPTH).split();
 	let (tx, rx) = mpsc::channel(1);
 
@@ -62,7 +67,9 @@ pub(super) fn channel(
 		pending_samples: 0,
 		lost: Gap::default(),
 		dropped: dropped.clone(),
-		channels,
+		stride,
+		delivered,
+		select,
 		sample_rate,
 		capture: None,
 		#[cfg(all(feature = "capture", feature = "playback"))]
@@ -142,7 +149,12 @@ pub(super) struct Writer {
 	pending_samples: u64,
 	lost: Gap,
 	dropped: Arc<AtomicU64>,
-	channels: usize,
+	/// Channels per device frame.
+	stride: usize,
+	/// Channels per delivered frame.
+	delivered: usize,
+	/// Picks the delivered channels out of each device frame, or `None` for all.
+	select: Option<Select>,
 	sample_rate: u32,
 	/// Capture instant of the next chunk's first sample. `None` stamps arrival.
 	capture: Option<Instant>,
@@ -186,19 +198,23 @@ impl Writer {
 				aec.mark_discontinuous();
 			}
 		}
-		let chunk_samples = CHUNK_FRAMES * self.channels;
-		let complete = input.len() - input.len() % self.channels;
+		let chunk_samples = CHUNK_FRAMES * self.stride;
+		let complete = input.len() - input.len() % self.stride;
 
 		for input in input[..complete].chunks(chunk_samples) {
+			let frames = input.len() / self.stride;
 			let captured = self.capture;
-			self.advance_capture(input.len());
+			self.advance_capture(frames);
 			let Some(mut output) = self.take() else {
-				self.drop_one(input.len());
+				self.drop_one(frames);
 				continue;
 			};
 
-			debug_assert!(output.data.capacity() >= input.len());
-			output.data.extend(input.iter().copied().map(&convert));
+			debug_assert!(output.data.capacity() >= frames * self.delivered);
+			match &self.select {
+				Some(select) => select.extend(input, &convert, &mut output.data),
+				None => output.data.extend(input.iter().copied().map(&convert)),
+			}
 
 			#[cfg(all(feature = "capture", feature = "playback"))]
 			if let Some(aec) = &self.aec {
@@ -225,13 +241,14 @@ impl Writer {
 					if !self.filled.read_is_held() {
 						return;
 					}
-					self.drop_one(input.len());
+					self.drop_one(frames);
 				}
 			}
 		}
 
+		// A partial frame holds no whole sample instant, but it still breaks continuity.
 		if complete != input.len() {
-			self.drop_one(input.len() - complete);
+			self.drop_one(0);
 		}
 	}
 
@@ -269,22 +286,23 @@ impl Writer {
 		self.free.push(Buffer { data, slot });
 	}
 
-	/// Move the next chunk's capture instant forward by `samples` interleaved samples.
-	fn advance_capture(&mut self, samples: usize) {
+	/// Move the next chunk's capture instant forward by `frames`.
+	fn advance_capture(&mut self, frames: usize) {
 		let Some(captured) = self.capture else {
 			return;
 		};
-		if self.channels == 0 || self.sample_rate == 0 {
+		if self.sample_rate == 0 {
 			return;
 		}
-		let frames = (samples / self.channels) as u128;
-		let micros = frames.saturating_mul(1_000_000) / u128::from(self.sample_rate);
+		let micros = (frames as u128).saturating_mul(1_000_000) / u128::from(self.sample_rate);
 		let micros = u64::try_from(micros).unwrap_or(u64::MAX);
 		self.capture = captured.checked_add(Duration::from_micros(micros));
 	}
 
-	fn drop_one(&mut self, samples: usize) {
-		self.pending_samples = self.pending_samples.saturating_add(samples as u64);
+	/// Count `frames` lost before the next submitted buffer, in delivered samples.
+	fn drop_one(&mut self, frames: usize) {
+		let samples = (frames as u64).saturating_mul(self.delivered as u64);
+		self.pending_samples = self.pending_samples.saturating_add(samples);
 		self.pending_gap = true;
 		#[cfg(all(feature = "capture", feature = "playback"))]
 		if let Some(aec) = &self.aec {
@@ -351,6 +369,7 @@ mod tests {
 	fn create(channels: usize) -> (Writer, Reader) {
 		channel(
 			channels,
+			None,
 			48_000,
 			#[cfg(all(feature = "capture", feature = "playback"))]
 			None,
@@ -365,7 +384,7 @@ mod tests {
 		)
 		.unwrap();
 		let attachment = aec.attach(48_000, channels as u32).unwrap();
-		let (writer, reader) = channel(channels, 48_000, Some(attachment));
+		let (writer, reader) = channel(channels, None, 48_000, Some(attachment));
 		(writer, reader, aec)
 	}
 
@@ -471,6 +490,40 @@ mod tests {
 			448,
 			"samples buffered before overflow leaked into the recovery callback"
 		);
+	}
+
+	/// A selecting writer delivers only its inputs and counts a dropped callback in
+	/// delivered samples, so the gap stays frame-aligned downstream.
+	#[tokio::test]
+	async fn selection_delivers_and_counts_drops_in_delivered_samples() {
+		let select = Select::new(4, &crate::capture::Inputs::stereo(3, 1)).unwrap();
+		let (mut writer, mut reader) = channel(
+			4,
+			Some(select),
+			48_000,
+			#[cfg(all(feature = "capture", feature = "playback"))]
+			None,
+		);
+		let frames: Vec<f32> = (0..480 * 4).map(|sample| sample as f32).collect();
+
+		assert_eq!(activity(|| writer.write_f32(&frames, None)), 0);
+		for _ in 1..DEPTH {
+			writer.write_f32(&frames, None);
+		}
+		// The queue is full, so these 480 frames are lost.
+		writer.write_f32(&frames, None);
+
+		let first = reader.recv().await.unwrap();
+		assert_eq!(first.data.len(), 480 * 2);
+		assert_eq!(&first.data[..4], [3.0, 1.0, 7.0, 5.0]);
+		drop(first);
+		writer.write_f32(&frames, None);
+		for _ in 1..DEPTH {
+			drop(reader.recv().await.unwrap());
+		}
+		let recovered = reader.recv().await.unwrap();
+		assert!(recovered.gap);
+		assert_eq!(recovered.dropped_samples, 480 * 2);
 	}
 
 	#[test]

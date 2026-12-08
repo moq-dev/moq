@@ -62,7 +62,6 @@ use super::{App, Layout, Samples, channel};
 /// The format asked of the loopback device when the caller doesn't pin one,
 /// matching ScreenCaptureKit's defaults on macOS.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
-const DEFAULT_CHANNELS: u32 = 2;
 
 /// `WAVE_FORMAT_IEEE_FLOAT`, from `mmreg.h`.
 const IEEE_FLOAT: u16 = 3;
@@ -113,7 +112,7 @@ impl Loopback {
 	pub(super) async fn open(target: Target, sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
 		let layout = Layout {
 			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
-			channels: channels.unwrap_or(DEFAULT_CHANNELS),
+			channels: channels.unwrap_or(super::LOOPBACK_CHANNELS),
 		};
 		let format = wave_format(layout)?;
 
