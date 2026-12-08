@@ -7006,8 +7006,9 @@ mod test {
                                     .lost
                                     .saturating_sub(lost.lost)
                                     .saturating_sub(MSS) as f64;
-                            let prefix =
-                                (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+                            let prefix = ((LOSS_THRESH * inflight_prev - lost_prev)
+                                / (1.0 - LOSS_THRESH))
+                                .max(0.0);
                             let txif = (inflight_prev + prefix) as u64;
                             let target = Ord::min(bbr.bdp, bbr.cwnd);
                             ep2 = Some((
