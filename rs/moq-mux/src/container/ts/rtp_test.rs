@@ -544,15 +544,18 @@ async fn a_rate_failure_sends_what_was_confirmed() {
 /// A multiplex 4 ppm off the rate given fails once its PCRs drift a quarter packet off their
 /// places, or sooner, across a packet boundary, where they could not anchor again; 0.01 % off
 /// while anchoring; and 0.4 % off, every PCR packets off the last, once eight in a row have
-/// moved.
+/// moved. So does one 4 % off with a PCR every 660 packets, whose eight moves of 26.4 packets
+/// sum to within a quarter packet of whole, 211.2, while their running sums do not.
 #[kio::test]
 async fn a_multiplex_off_the_rate_given_fails() {
-	let cbr = Cbr::new(26_000_000);
-	for (rate, packets, anchored) in [
-		(25_999_900, 200_000, true),
-		(26_000_100, 200_000, true),
-		(26_002_600, 10_000, false),
-		(26_100_000, 10_000, false),
+	let mut slow = Cbr::new(25_000_000);
+	slow.every = 660;
+	for (cbr, rate, packets, anchored) in [
+		(Cbr::new(26_000_000), 25_999_900, 200_000, true),
+		(Cbr::new(26_000_000), 26_000_100, 200_000, true),
+		(Cbr::new(26_000_000), 26_002_600, 10_000, false),
+		(Cbr::new(26_000_000), 26_100_000, 10_000, false),
+		(slow, 26_000_000, 10_000, false),
 	] {
 		let mut leg = Leg::new(cbr, rate, Duration::ZERO);
 		let err = leg.read(0..packets, 61).unwrap_err();

@@ -319,21 +319,29 @@ impl Packetizer {
 	/// counted, as a wrong rate moves them, rather than by the whole number of packets a loss
 	/// does, varying or not.
 	///
-	/// Each move starts at the PCR the last one ended on, so their deviations sum to the last
-	/// PCR's against the first, with only those two PCRs' jitter: a run of losses sums to whole
-	/// packets within the quarter packet a PCR may stray, while a drift sums to its rate error
-	/// over every packet counted.
+	/// Each move starts at the PCR the last one ended on, so the deviations of the moves from the
+	/// first up to any one sum to that one's PCR against the first, with only those two PCRs'
+	/// jitter: after a run of losses every such sum is whole packets within the quarter packet a
+	/// PCR may stray, while a drift's grows by its rate error each move and leaves whole packets.
 	fn drifting(&self) -> bool {
 		if self.moves.len() < ACQUIRE {
 			return false;
 		}
 		let span: i128 = self.moves.iter().map(|(span, _)| i128::from(*span)).sum();
 		let deviation: i128 = self.moves.iter().map(|(_, deviation)| deviation).sum();
-		let off_whole = deviation.rem_euclid(PACKET).min(PACKET - deviation.rem_euclid(PACKET));
-		off_whole > PACKET / 4
-			&& self.moves.iter().all(|(packets, moved)| {
-				(moved * span - deviation * i128::from(*packets)).unsigned_abs() <= (PACKET * span).unsigned_abs() / 4
-			})
+		let proportional = self.moves.iter().all(|(packets, moved)| {
+			(moved * span - deviation * i128::from(*packets)).unsigned_abs() <= (PACKET * span).unsigned_abs() / 4
+		});
+		let off_whole = |sum: i128| sum.rem_euclid(PACKET).min(PACKET - sum.rem_euclid(PACKET)) > PACKET / 4;
+		proportional
+			&& self
+				.moves
+				.iter()
+				.scan(0, |sum, (_, moved)| {
+					*sum += moved;
+					Some(*sum)
+				})
+				.any(off_whole)
 	}
 
 	/// Place the PCR the packet at `offset` carries.
