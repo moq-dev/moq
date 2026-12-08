@@ -349,8 +349,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					offset.apply(pts)?;
 					return Ok(offset);
 				}
-				// A clock with no wall mapping (a host wall clock not yet set) refuses the placement,
-				// leaving the clock to arrival.
+				// A refused placement (a clock with no wall mapping, such as an unset host wall clock
+				// or an unmapped catalog clock, or a placement before the clock's range) leaves the
+				// clock to arrival.
 				Err(err) => tracing::debug!(?sent, %err, "send time refused; anchoring the clock at arrival"),
 			}
 		}
@@ -1824,7 +1825,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	/// Pick the imported program from a whole PAT and learn its PMT PID, so `decode`
+	/// Pick the imported program from a whole PAT and learn its PMT PID, so `decode_at`
 	/// reassembles that PMT and no other. A PAT naming another PID for the program moves the
 	/// reassembler there, and the catalog's `program.pmtPid` with it.
 	///
