@@ -11,8 +11,8 @@
 //! itself, and PipeWire mixes everything linked to one port. Every running copy
 //! of the application counts, so several copies are mixed together. A registry
 //! listener links each stream the application opens later and forgets those it
-//! closes. A pidfd on each of its processes wakes the loop when one exits, and
-//! the capture ends once none remain. Our stream asks for a driver and to
+//! closes. A pidfd on one of its processes wakes the loop when that one exits,
+//! and the loop watches another, ending the capture once none remain. Our stream asks for a driver and to
 //! process while nothing is linked, so it delivers silence rather than stalling
 //! while the application plays nothing.
 //!
@@ -96,14 +96,13 @@ impl Capture {
 			Target::System => Source::System,
 			Target::App(id) => {
 				let app = Application::new(id);
-				let exits = pidfds(&app)?;
-				if exits.is_empty() {
+				let Some(exit) = watch(&app)? else {
 					return Err(Error::Device(format!("application {id:?} is not running")));
-				}
+				};
 				Source::App {
 					id: id.clone(),
 					app,
-					exits,
+					exit,
 				}
 			}
 		};
@@ -215,38 +214,37 @@ impl Drop for Worker {
 	}
 }
 
-/// A pidfd for each running process of `app`, each readable once its process
-/// exits. Empty when the application is not running.
-fn pidfds(app: &Application) -> Result<Vec<OwnedFd>, Error> {
-	let mut fds = Vec::new();
+/// A pidfd for one running process of `app`, readable once it exits, or `None`
+/// when the application is not running. One is enough: when it exits, the
+/// loop looks for another, so the capture ends only with the last.
+fn watch(app: &Application) -> Result<Option<OwnedFd>, Error> {
 	for pid in app.processes()? {
-		// A process that exited since the scan is skipped, as is one whose id
-		// went to another process before its pidfd opened.
-		if let Some(fd) = pidfd(pid)?
-			&& app.runs(pid)
-		{
-			fds.push(fd);
+		match pidfd(pid) {
+			// Checked after opening, in case the id went to another process.
+			Ok(fd) if app.runs(pid) => return Ok(Some(fd)),
+			// The process exited since the scan.
+			Ok(_) => {}
+			Err(_) if !app.runs(pid) => {}
+			Err(err) => return Err(err),
 		}
 	}
-	Ok(fds)
+	Ok(None)
 }
 
-/// A pidfd for `pid`, readable once the process exits, or `None` when no such
-/// process runs.
-fn pidfd(pid: u32) -> Result<Option<OwnedFd>, Error> {
+/// A pidfd for `pid`, readable once the process exits.
+fn pidfd(pid: u32) -> Result<OwnedFd, Error> {
 	let pid = libc::pid_t::try_from(pid).map_err(|_| Error::Device(format!("process {pid} is not a Linux pid")))?;
 	// SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
 	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
 	if fd < 0 {
-		let error = std::io::Error::last_os_error();
-		return match error.raw_os_error() {
-			Some(libc::ESRCH) => Ok(None),
-			_ => Err(Error::Capture(format!("pidfd_open for process {pid}: {error}"))),
-		};
+		return Err(Error::Capture(format!(
+			"pidfd_open for process {pid}: {}",
+			std::io::Error::last_os_error()
+		)));
 	}
 	let fd = i32::try_from(fd).map_err(|_| Error::Capture("pidfd_open returned an invalid descriptor".into()))?;
 	// SAFETY: the syscall just returned this descriptor, and nothing else owns it.
-	Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// What the loop thread captures, resolved before it starts.
@@ -255,8 +253,8 @@ enum Source {
 	App {
 		id: String,
 		app: Application,
-		/// One per running process, each readable once it exits.
-		exits: Vec<OwnedFd>,
+		/// Readable once one of its processes exits.
+		exit: OwnedFd,
 	},
 }
 
@@ -264,7 +262,7 @@ enum Source {
 enum Stop {
 	/// The capture was dropped.
 	Quit,
-	/// One of the application's processes exited, so look for the rest.
+	/// The watched process of the application exited, so look for another.
 	Exited,
 	/// The stream failed or was disconnected.
 	Failed(Error),
@@ -395,34 +393,29 @@ fn run(
 	// An application's streams are followed through the registry, and the exit
 	// of its last process ends the capture.
 	let registry = core.get_registry_rc().map_err(|e| err("PipeWire registry", e))?;
-	let (follow, mut processes) = match source {
-		Source::System => (None, None),
-		Source::App { id, app, exits } => {
+	let (follow, app, mut exit) = match source {
+		Source::System => (None, None, None),
+		Source::App { id, app, exit } => {
 			let follow = Follow::new(id.clone(), app.clone(), core.clone(), registry.clone(), stream.clone());
-			(Some(follow), Some((id, app, exits)))
+			(Some(follow), Some((id, app)), Some(exit))
 		}
 	};
 	let _registry = follow.as_ref().map(|follow| follow.listen(&registry));
-	let exited = || {
-		let mainloop = mainloop.downgrade();
-		let stop = stop.clone();
-		move |_: &mut OwnedFd| {
-			halt(&stop, Stop::Exited);
-			if let Some(mainloop) = mainloop.upgrade() {
-				mainloop.quit();
-			}
-		}
-	};
 
+	let loop_ = mainloop.loop_();
 	let ended = loop {
 		// Watched only for this run: a source can't be dropped from its own
-		// callback, so the loop stops and the processes are looked up afresh.
-		let exits = processes.as_mut().map(|(_, _, exits)| std::mem::take(exits));
-		let _watch: Vec<_> = exits
-			.into_iter()
-			.flatten()
-			.map(|fd| mainloop.loop_().add_io(fd, spa::support::system::IoFlags::IN, exited()))
-			.collect();
+		// callback, so the loop stops and another process is looked up.
+		let _watch = exit.take().map(|fd| {
+			let mainloop = mainloop.downgrade();
+			let stop = stop.clone();
+			loop_.add_io(fd, spa::support::system::IoFlags::IN, move |_: &mut OwnedFd| {
+				halt(&stop, Stop::Exited);
+				if let Some(mainloop) = mainloop.upgrade() {
+					mainloop.quit();
+				}
+			})
+		});
 		mainloop.run();
 		// Read why the loop stopped before tearing down, which reports our own
 		// disconnect as a state change.
@@ -431,12 +424,10 @@ fn run(
 			Some(Stop::Quit) | None => break None,
 			Some(Stop::Failed(err)) => break Some(err),
 		}
-		let Some((id, app, exits)) = processes.as_mut() else {
-			break None;
-		};
-		match pidfds(app) {
-			Ok(live) if live.is_empty() => break Some(Error::Capture(format!("application {id:?} exited"))),
-			Ok(live) => *exits = live,
+		let Some((id, app)) = &app else { break None };
+		match watch(app) {
+			Ok(Some(fd)) => exit = Some(fd),
+			Ok(None) => break Some(Error::Capture(format!("application {id:?} exited"))),
 			Err(err) => break Some(err),
 		}
 	};

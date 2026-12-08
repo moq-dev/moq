@@ -115,10 +115,11 @@ impl Application {
 	}
 
 	/// Whether `pid` is still one of [`processes`](Self::processes), checked
-	/// after opening a handle to it in case the id was reused.
+	/// after opening a handle to it in case it exited or the id was reused.
 	pub(super) fn runs(&self, pid: u32) -> bool {
 		match self {
-			Self::Flatpak(_) => Path::new(&format!("/proc/{pid}")).exists(),
+			Self::Flatpak(_) => alive(pid),
+			// A zombie's executable no longer resolves.
 			Self::Executable(path) => executable(pid).as_deref() == Some(path.as_str()),
 		}
 	}
@@ -145,20 +146,30 @@ fn executable(pid: u32) -> Option<String> {
 	Some(path.strip_suffix(" (deleted)").unwrap_or(path).to_string())
 }
 
-/// The parent of a running process.
-fn parent(pid: u32) -> Option<u32> {
-	parent_field(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+/// The state and parent pid of a process, from `/proc/<pid>/stat`.
+fn stat(pid: u32) -> Option<(char, u32)> {
+	stat_fields(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-/// The parent pid from a `/proc/<pid>/stat` line.
-fn parent_field(stat: &str) -> Option<u32> {
+/// The state and parent pid from a `/proc/<pid>/stat` line.
+fn stat_fields(stat: &str) -> Option<(char, u32)> {
 	// The command name is parenthesized and may itself hold spaces and parens,
 	// so the fields start after the last `)`: the state, then the parent.
-	stat.get(stat.rfind(')')? + 1..)?
-		.split_whitespace()
-		.nth(1)?
-		.parse()
-		.ok()
+	let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+	let state = fields.next()?.chars().next()?;
+	let parent = fields.next()?.parse().ok()?;
+	Some((state, parent))
+}
+
+/// The parent of a running process.
+fn parent(pid: u32) -> Option<u32> {
+	stat(pid).map(|(_, parent)| parent)
+}
+
+/// Whether `pid` runs: a zombie has exited and is only waiting to be reaped,
+/// and its pidfd is already readable.
+fn alive(pid: u32) -> bool {
+	stat(pid).is_some_and(|(state, _)| state != 'Z')
 }
 
 /// Deeper than any real process tree, so a corrupt chain cannot loop.
@@ -215,7 +226,7 @@ fn flatpak_sandboxes(dir: &Path, app: &str) -> Vec<u32> {
 				.parse()
 				.ok()?;
 			// Flatpak leaves the record of an instance that has exited.
-			Path::new(&format!("/proc/{pid}")).exists().then_some(pid)
+			alive(pid).then_some(pid)
 		})
 		.collect();
 	pids.sort_unstable();
@@ -327,10 +338,29 @@ mod tests {
 	}
 
 	#[test]
-	fn the_parent_survives_a_command_with_parens_and_spaces() {
-		let stat = "1234 (my (odd) app) S 99 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 3 0 5678 1000 50";
-		assert_eq!(parent_field(stat), Some(99));
-		assert_eq!(parent_field("1234 (truncated) S"), None);
+	fn stat_fields_survive_a_command_with_parens_and_spaces() {
+		let stat = "1234 (my (odd) app) Z 99 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 3 0 5678 1000 50";
+		assert_eq!(stat_fields(stat), Some(('Z', 99)));
+		assert_eq!(stat_fields("1234 (truncated) S"), None);
+	}
+
+	#[test]
+	fn a_zombie_is_not_alive() {
+		use std::io::Read;
+
+		let mut child = std::process::Command::new("true")
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let pid = child.id();
+		// Its stdout closes as it exits, and unreaped it then stays a zombie.
+		child.stdout.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+		while alive(pid) {
+			std::thread::yield_now();
+		}
+		assert_eq!(stat(pid).map(|(state, _)| state), Some('Z'));
+		child.wait().unwrap();
+		assert!(alive(std::process::id()));
 	}
 
 	#[test]
