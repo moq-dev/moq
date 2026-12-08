@@ -39,8 +39,8 @@ Guidance, for the implementer to confirm against the tree:
   (its release profile sets LTO and codegen units), the toolchain,
   `flake.lock`, the swole pin, and `sh/rs/instructions.sh`. One run per
   landing; a landing that touches none of these runs nothing.
-- **Count** with [the command](/quest/m3/kuic-perf/compare.md)'s
-  instruction half and its bounds, head against the landing's parent
+- **Count** with `just bench-kuic count --base <parent>`, the command's
+  instruction half and its bounds (`bench/README.md`, kuic), head against the landing's parent
   (`HEAD^` of the squash commit), so the rule, the author's run, and this
   count agree by construction. No row more than 1% over with every
   opt-in, off-by-default extension unnegotiated; control rows unmoved unless the
@@ -96,6 +96,3 @@ the trigger runs nothing.
 
 Public API: none. Wire: none.
 
-## Required
-
-- [One command measures a kuic change against its merge-base](/quest/m3/kuic-perf/compare.md) - the count, its bounds, and the report a landing is checked with

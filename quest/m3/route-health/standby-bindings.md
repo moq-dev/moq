@@ -32,4 +32,4 @@ language wrapper's origin constructor/config. Wire: none.
 
 ## Related
 
-- [failover](/quest/m3/route-health/failover.md) - the Rust standby these expose
+- [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) - the Rust standby these expose

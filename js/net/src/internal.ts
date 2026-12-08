@@ -1232,6 +1232,18 @@ interface Hooks {
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
 	/**
+	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
+	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
+	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 */
+	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	/**
+	 * The newest group a producer holds and how many of its frames it committed, as one comparable
+	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
+	 * `progress`; assigned by `track.ts`.
+	 */
+	cachedProgress: (producer: Producer) => string | undefined;
+	/**
 	 * The first frame of the finished group `key` cached by a producer whose moq-timestamp Object ID
 	 * at `timescale` is at least `id`, or its frame count when none is or the copy no longer holds
 	 * frame 0; undefined when the group isn't cached and finished. Assigned by `track.ts`.

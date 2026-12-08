@@ -2,8 +2,7 @@
 //!
 //! [`Broadcast`] picks which renditions of a broadcast to keep. It is purely
 //! additive: a default [`Broadcast`] selects *nothing*, and you opt a role in with
-//! [`video`](Broadcast::video) / [`audio`](Broadcast::audio). Text renditions are all kept
-//! unless narrowed with [`text`](Broadcast::text). Within an opted-in
+//! [`video`](Broadcast::video) / [`audio`](Broadcast::audio). Within an opted-in
 //! role, an empty field matches everything; listing values keeps renditions matching
 //! any one of them (a union within a field, intersected across fields). Per the hang spec, a
 //! disabled rendition (catalog `enabled: false`) and one whose container `kind` this build does
@@ -14,9 +13,9 @@
 //! a published catalog on the consume side (see [`catalog::Select`](crate::catalog::Select)),
 //! or choosing which tracks to publish on the import side.
 
-use hang::catalog::{AudioCodecKind, AudioConfig, TextConfig, VideoCodecKind, VideoConfig};
+use hang::catalog::{AudioCodecKind, AudioConfig, VideoCodecKind, VideoConfig};
 
-use crate::catalog::hang::{Catalog, CatalogExt, supported, supported_text};
+use crate::catalog::hang::{Catalog, CatalogExt, supported};
 
 /// Which renditions of a broadcast to keep.
 ///
@@ -26,7 +25,6 @@ use crate::catalog::hang::{Catalog, CatalogExt, supported, supported_text};
 pub struct Broadcast {
 	video: Option<Video>,
 	audio: Option<Audio>,
-	text: Option<Text>,
 }
 
 impl Broadcast {
@@ -39,12 +37,6 @@ impl Broadcast {
 	/// Select audio, narrowed by `audio`. A default [`Audio`] keeps every audio rendition.
 	pub fn audio(mut self, audio: Audio) -> Self {
 		self.audio = Some(audio);
-		self
-	}
-
-	/// Narrow text renditions by `text`; without it every text rendition in a readable container is kept.
-	pub fn text(mut self, text: Text) -> Self {
-		self.text = Some(text);
 		self
 	}
 
@@ -74,12 +66,6 @@ impl Broadcast {
 				.retain(|name, config| audio.matches(name, config)),
 			None => catalog.audio.renditions.clear(),
 		}
-		// Without criteria every text rendition is kept, save one in a container no exporter reads (CMAF or unknown).
-		let text = self.text.clone().unwrap_or_default();
-		catalog
-			.text
-			.renditions
-			.retain(|name, config| text.matches(name, config));
 	}
 }
 
@@ -136,24 +122,6 @@ impl Audio {
 			&& supported(name, &config.container)
 			&& (self.name.is_empty() || self.name.iter().any(|n| n == name))
 			&& (self.codec.is_empty() || self.codec.contains(&config.codec.kind()))
-	}
-}
-
-/// Text rendition criteria. An empty field matches every rendition.
-#[derive(Clone, Debug, Default)]
-pub struct Text {
-	name: Vec<String>,
-}
-
-impl Text {
-	/// Also accept the rendition with this exact name. Repeatable; empty = any name.
-	pub fn name(mut self, name: impl Into<String>) -> Self {
-		self.name.push(name.into());
-		self
-	}
-
-	fn matches(&self, name: &str, config: &TextConfig) -> bool {
-		supported_text(name, &config.container) && (self.name.is_empty() || self.name.iter().any(|n| n == name))
 	}
 }
 
@@ -218,23 +186,6 @@ mod tests {
 		Broadcast::default().retain(&mut catalog);
 		assert!(catalog.video.renditions.is_empty());
 		assert!(catalog.audio.renditions.is_empty());
-	}
-
-	#[test]
-	fn text_keeps_every_rendition_in_a_readable_container() {
-		let mut catalog = catalog(vec![], vec![]);
-		let known = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
-		let mut future = known.clone();
-		future.container = serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap();
-		let mut cmaf = known.clone();
-		cmaf.container = hang::catalog::Container::Cmaf {
-			init: bytes::Bytes::from_static(b"init"),
-		};
-		catalog.text.renditions.insert("en".into(), known);
-		catalog.text.renditions.insert("fr".into(), future);
-		catalog.text.renditions.insert("de".into(), cmaf);
-		Broadcast::default().retain(&mut catalog);
-		assert_eq!(catalog.text.renditions.keys().collect::<Vec<_>>(), ["en"]);
 	}
 
 	#[test]
