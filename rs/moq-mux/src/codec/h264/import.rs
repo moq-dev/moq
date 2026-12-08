@@ -343,7 +343,7 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 
 /// The config an inline SPS describes (`in_band: true`, the avc3 shape). No `description`: the
 /// parameter sets ride with every keyframe.
-fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
+pub(crate) fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let sps = Sps::parse(sps_nal)?;
 
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {

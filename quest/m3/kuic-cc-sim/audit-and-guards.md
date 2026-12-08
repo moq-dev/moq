@@ -21,7 +21,3 @@ Implementation guidance:
     2. **Simulcast-ladder step-down/reopen guard**: run a multi-rung simulcast ladder over a zero-loss bufferbloated step-down/step-up bottleneck (`4 Mbps -> 500 kbps -> 4 Mbps`) where the sender actually steps down to the low rung on congestion (unlike `steps_keyframes`'s constant media bitrate or `sparse_rises_to_target`'s flat link), asserting default `kuic` with probing recovers the top rung within budget while logging the no-probe baseline.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Build deterministic cross-stack bufferbloat CC simulator in bench/cc-sim](/quest/m3/kuic-cc-sim/harness.md) - produces the initial cross-stack scorecard and `_ablation` toggles this quest audits and guards against

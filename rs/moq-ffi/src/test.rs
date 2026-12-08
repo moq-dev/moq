@@ -1242,7 +1242,7 @@ async fn raw_audio_frame_durations() {
 }
 
 /// An absent frame duration takes the codec's own frame, and AAC, which encodes only
-/// through a platform encoder, is refused where there is none.
+/// through a platform encoder, opens where there is one and is refused elsewhere.
 #[tokio::test]
 async fn raw_audio_codec_default_frame() {
 	use crate::audio::*;
@@ -1284,10 +1284,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	let Err(MoqError::Audio { reason: message }) = aac else {
-		panic!("no platform AAC encoder on this host");
-	};
-	assert!(message.contains("no aac audio encoder"), "{message}");
+	aac_opens_where_encoded(aac);
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1305,12 +1302,22 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
+	aac_opens_where_encoded(aac);
+
+	broadcast.close().unwrap();
+}
+
+/// AAC opens through Windows' Media Foundation encoder, whose frames are 1024
+/// samples, and is refused on hosts with no platform encoder.
+fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
+	if cfg!(target_os = "windows") {
+		aac.unwrap().finish().unwrap();
+		return;
+	}
 	let Err(MoqError::Audio { reason: message }) = aac else {
 		panic!("no platform AAC encoder on this host");
 	};
 	assert!(message.contains("no aac audio encoder"), "{message}");
-
-	broadcast.close().unwrap();
 }
 
 #[tokio::test]
