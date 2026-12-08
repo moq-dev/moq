@@ -15,7 +15,9 @@ durations. Set `CAN-SKIP-UNTIL` to the span that lists parts (three target
 durations), so a delta update keeps every part tag and skips only whole
 segments. Apply `v2` like `YES` while the playlist carries no
 `EXT-X-DATERANGE`. An ended playlist ignores `_HLS_skip` and answers in full.
-Combine it with blocking reload: a held `_HLS_skip` request answers a delta.
+Combine it with blocking reload: a held `_HLS_skip` request answers a delta,
+and `_HLS_skip` is stripped from propagated child URLs alongside `_HLS_msn`
+and `_HLS_part`.
 
 Verify that Safari and hls.js play through repeated delta updates. If either
 rejects a boundary under six target durations, stop and put the choice to
