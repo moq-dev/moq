@@ -13,7 +13,7 @@ goal remain.
 
 Below `Front`, a shared per-Instance copy layer deduplicates upstream pulls when
 tracks or fronts pick different routes to the same Instance, so per-track
-failover and [ranked-reader routing](/quest/m3/cache-routing/select.md) do not
+failover and [ranked-reader routing](/quest/m3/cache-routing/warm-kixel-impl.md) do not
 pull one Instance twice. Today a detoured track pulls its route's copy for
 itself, and another front of the same Instance reading that track over another
 route pulls it again.
@@ -29,7 +29,7 @@ readers' max age (2 s for none), and comparison as the only evidence.
 Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
 ✅ failover owns the shared per-Instance copy layer below `Front` (rejected: a
 separate prerequisite quest), which
-[ranked-reader routing](/quest/m3/cache-routing/select.md) reuses once its
+[ranked-reader routing](/quest/m3/cache-routing/warm-kixel-impl.md) reuses once its
 warm-wire decision is made.
 
 Decided 2026-12-06 (maintainer, /quest-run on
@@ -51,4 +51,4 @@ that PR); ✅ port the JS standby here (rejected: porting it in that PR).
 ## Related
 
 - [standby bindings](/quest/m3/route-health/standby-bindings.md) - libmoq and the bindings re-add the opt-in once the API phase opens
-- [Ranked-reader route selection](/quest/m3/cache-routing/select.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance
+- [Ranked-reader route selection](/quest/m3/cache-routing/warm-kixel-impl.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance

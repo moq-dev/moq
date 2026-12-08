@@ -124,7 +124,7 @@ post-publication PR targeting `main` that sets `version.json`
      `/quest/0.24.0/cycle-cut.md`).
 5. **Cut-gated quests:**
    - Move any unclaimed quests whose only prior blocker was
-     `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,
+     `/quest/m3/release/cut.md` (`ffi-exporter/`, `c/`, `cpp-ffi-reuse.md`,
      `crates-trusted-publisher.md`, `moq-wire-crate.md`, `kixel-net/`) into
      their target versioned milestones (`0.22.x`, `0.23.0`, or `0.23.0-wire`).
 6. Move with `quest mv` and verify with `quest check` and `just check`.

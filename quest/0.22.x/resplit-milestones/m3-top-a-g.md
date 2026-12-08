@@ -20,7 +20,7 @@ Scope:
   Touch no subdirectories and no files outside `[0-9a-g]*.md`.
 
 Notes:
-- Watch for breaking API quests (`error-matches.md`, `ffi-exporter.md`,
+- Watch for breaking API quests (`error-matches.md`, `ffi-exporter/`,
   `gateway-import-export-align.md`, `capture-list.md`, etc.) vs patch-safe
   additive features and bug fixes (`api-audit-rust-and-ffi-fixes.md`,
   `archive-*`, `audio-*`, `cpal-alsa-runtime.md`, `go-module-proxy.md`, etc.).

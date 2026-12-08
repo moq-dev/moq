@@ -42,7 +42,7 @@ Concrete placement checks:
   milestone, checking whether any child breaks a public API (`0.23.0`) or the
   wire (`0.23.0-wire`).
 - Leave `kixel-net/` and `c/` if their `Required` links still point to
-  `/quest/m3/release/cut.md` or `/quest/m3/ffi-exporter.md`, and leave any epic
+  `/quest/m3/release/cut.md` or `/quest/m3/ffi-exporter/README.md`, and leave any epic
   that currently has an open claim PR (`agent`, `cluster-routing`,
   `obs-moq-video`, `quic-multipath`, `transcribe`, `ts-export-bugs`,
   `ts-import-bugs`, `unbounded-groups`, `video-quality`, or `m1/audit-ci`,

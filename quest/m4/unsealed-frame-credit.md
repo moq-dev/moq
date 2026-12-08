@@ -38,7 +38,7 @@ longer bounds it, or says what bounds it instead.
 
 Whatever lands updates the credit model. Use the
 [`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) while it exists,
-then the [Rust credit model](/quest/m3/formal-invariants/quic-and-congestion.md).
+then the [Rust credit model](/quest/m3/formal-invariants/retire-receive-credit-tla.md).
 Early return changes when credit comes back, and credit held together must
 still stay within the window.
 

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Extend the Nightly x86_64 ThreadSanitizer lane beyond `kio` and `moq-net` to cover the highest-risk multi-threaded, FFI, and real-time audio/video crates: `moq-ffi` (and generated C bindings once [ffi-exporter](/quest/m3/ffi-exporter.md) replaces retiring `rs/libmoq`), `moq-audio`, `moq-transcode`, and `moq-relay`. Catch real data races across FFI callback boundaries, lock-free audio rings, transcode pipelines, and relay fanout without adding instrumentation shims to production code.
+Extend the Nightly x86_64 ThreadSanitizer lane beyond `kio` and `moq-net` to cover the highest-risk multi-threaded, FFI, and real-time audio/video crates: `moq-ffi` (and generated C bindings once [ffi-exporter](/quest/m3/ffi-exporter/switch-bindings.md) replaces retiring `rs/libmoq`), `moq-audio`, `moq-transcode`, and `moq-relay`. Catch real data races across FFI callback boundaries, lock-free audio rings, transcode pipelines, and relay fanout without adding instrumentation shims to production code.
 
 Non-goals: duplicating `moq-net`'s Miri-seeds and TSan setup, instrumenting hand-written `rs/libmoq` (which retires after `0.22.0`), or gating PR `just ci` on `-Zbuild-std` TSan builds (Nightly owns TSan).
 
@@ -15,7 +15,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 Implementation steps:
 
 - Reuse the `-Zsanitizer=thread -Zbuild-std` recipe pattern in `sh/rs/tsan.sh` (and Nightly's x86_64 `rs tsan` lane) to run library and multi-threaded integration tests for:
-  - `rs/moq-ffi` (handle creation, concurrent callbacks, shutdown/drop races across the FFI boundary; include the generated C binding crate once [ffi-exporter](/quest/m3/ffi-exporter.md) lands)
+  - `rs/moq-ffi` (handle creation, concurrent callbacks, shutdown/drop races across the FFI boundary; include the generated C binding crate once [ffi-exporter](/quest/m3/ffi-exporter/switch-bindings.md) lands)
   - `rs/moq-audio` (lock-free audio ring, jitter/resampler threads, concurrent producer/consumer teardown)
   - `rs/moq-transcode` (multi-threaded decode/encode/ABR rung pipeline tests that do not require GPU hardware)
   - `rs/moq-relay` (concurrent publish/subscribe/cluster routing, cache eviction, and shutdown tests)

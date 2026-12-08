@@ -10,7 +10,7 @@ Non-goals: breaking existing `accept` / `drop_groups` signatures or wire formats
 
 Tracked in [moq-dev/moq#10226](https://github.com/moq-dev/moq/issues/10226).
 
-Rust `FillGroups::refuse_groups` (`rs/moq-net/src/model/track/fill.rs`) already exists, while `MoqFill` (`rs/moq-ffi/src/producer.rs`) exposes only `accept` and `drop_groups` (and dropping an unanswered fill permanently drops owed groups). Requires [ffi-exporter](/quest/m3/ffi-exporter.md) so wrappers are updated once on the `rust2` exporter rather than twice.
+Rust `FillGroups::refuse_groups` (`rs/moq-net/src/model/track/fill.rs`) already exists, while `MoqFill` (`rs/moq-ffi/src/producer.rs`) exposes only `accept` and `drop_groups` (and dropping an unanswered fill permanently drops owed groups). Requires [ffi-exporter](/quest/m3/ffi-exporter/switch-bindings.md) so wrappers are updated once on the `rust2` exporter rather than twice.
 
 Steps:
 - Expose `refuse_groups` on `MoqFill` in `rs/moq-ffi` (accepting a typed stream error / `MoqStreamError` consistent with `moq-ffi`'s error conventions) and `rs/libmoq`.
@@ -21,7 +21,7 @@ Public API: additive `refuse_groups` method on `MoqFill` / `libmoq` and all lang
 
 ## Required
 
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - avoids double-updating all language wrappers
+- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) - avoids double-updating all language wrappers
 
 ## Related
 

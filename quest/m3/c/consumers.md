@@ -40,4 +40,4 @@ so it can move only once the generated archive publishes, after this quest;
 ## Required
 
 - [Breaking release cut](/quest/m3/release/cut.md) - the hand-written crate ships at 0.22 with this client and these docs as its proof
-- [Switch to rust2's exporter](/quest/m3/ffi-exporter.md) - the generated C type names settle before consumers are written against them
+- [Switch to rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) - the generated C type names settle before consumers are written against them

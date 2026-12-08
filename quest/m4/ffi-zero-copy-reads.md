@@ -10,7 +10,7 @@ Non-goals: adding speculative buffer abstractions without before/after measureme
 
 Tracked in [moq-dev/moq#10199](https://github.com/moq-dev/moq/issues/10199).
 
-Today `raw_frame` (`rs/moq-ffi/src/consumer.rs`) calls `frame.payload.to_vec()` and `media_frame` (`rs/moq-ffi/src/media.rs`) calls `frame.payload.copy_to_bytes(...).to_vec()`. This waits on [ffi-exporter](/quest/m3/ffi-exporter.md) so the buffer ownership/lending spike runs directly on `rust2-ffi` without double wrapper work.
+Today `raw_frame` (`rs/moq-ffi/src/consumer.rs`) calls `frame.payload.to_vec()` and `media_frame` (`rs/moq-ffi/src/media.rs`) calls `frame.payload.copy_to_bytes(...).to_vec()`. This waits on [ffi-exporter](/quest/m3/ffi-exporter/switch-bindings.md) so the buffer ownership/lending spike runs directly on `rust2-ffi` without double wrapper work.
 
 Steps:
 - Benchmark frame-read throughput and allocations across native SDK reads before changing the API.
@@ -21,7 +21,7 @@ Public API: potentially breaking across `moq-ffi` wrappers if buffer ownership c
 
 ## Required
 
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - runs the zero-copy spike on `rust2-ffi`
+- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) - runs the zero-copy spike on `rust2-ffi`
 
 ## Related
 

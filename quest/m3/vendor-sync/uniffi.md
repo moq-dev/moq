@@ -19,7 +19,7 @@ check that moq's generated bindings need, and moq pins the updated forks:
 
 Recurring child of the [vendor sync](/quest/m3/vendor-sync/README.md), which
 says how each run works and recurs. Decided 2026-10-30 (maintainer): covered
-only until [the switch to rust2's exporter](/quest/m3/ffi-exporter.md) lands;
+only until [the switch to rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) lands;
 the next run after it drops this child. Until then, mirror any generator fix
 into rust2's maintenance fork too and add it to the exporter quest's
 carried-over list, so the new generators retain it. rust2's fork is

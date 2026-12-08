@@ -1,32 +1,41 @@
-# [L] Add pluggable per-request routing and single-session unannounced SUBSCRIBE to moq-net
+# [L] Add pluggable per-request routing and single-session mode to moq-net and @moq/net
 
 ## Goal
 
-`moq-net` decouples MoQ sessions and `Front`/`resume` track splicing from mesh gossip behind a pluggable per-request routing interface, so Kixel mesh gossip (`kixel-00-wip` and `kixel_net::route::Node`) is never required for clustering or single-hop use (`moq-net` still uses `kixel-net`'s core types `Path`/`Identity`/`transport`). Three modes work over the same seam: (1) a single `moq-net::Session` (and `@moq/net` / `moq-ffi` equivalent) directly sends `SUBSCRIBE`, `FETCH`, and `TRACKS` without prior `PUBLISH_NAMESPACE` or `SUBSCRIBE_NAMESPACE` (interoperating with stock `moq-transport` servers such as MediaMTX); (2) a custom embedder or regional CDN supplies its own per-request route resolver (manual, regional, static, or directory-backed, with zero relay-to-relay gossip) while retaining hop-by-hop caching, fan-out, and `Front`/`resume` failover when routes change; and (3) `moq-net`'s Kixel adapter plugs `kixel_net::route::Node` into the same interface for automatic path-vector mesh routing.
+`moq-net` and `@moq/net` decouple MoQ sessions and `Front`/`resume` track splicing from mesh gossip behind a clean, gossip-free pluggable per-request routing interface, so Kixel mesh gossip (`kixel-00-wip` and `kixel_net::route::Node`) is never required for clustering or single-hop use (`moq-net` still uses `kixel-net`'s sans-IO core types `Path`/`Identity`/`transport`). Three modes work over the same seam: (1) a single `moq-net::Session` (and `@moq/net` equivalent) directly consuming/publishing broadcasts over one connection; (2) a custom embedder or regional CDN supplying its own per-request route resolver (manual, regional, static, or directory-backed, with zero relay-to-relay gossip) while retaining hop-by-hop caching, fan-out, and `Front`/`resume` failover; and (3) `moq-net`'s Kixel adapter plugging `kixel_net::route::Node` into the same interface.
+
+Non-goals: unannounced `moq-transport` `SUBSCRIBE` (split into [ietf-unannounced-subscribe](/quest/0.22.x/ietf-unannounced-subscribe.md)); updating `rs/moq-ffi` and the 6 FFI language wrappers (split into [ffi-single-session](/quest/m3/kixel-net/ffi-single-session.md)).
 
 ## Plan
 
 Decided 2026-12-06 (maintainer, `/quest-plan`):
-- ✅ Make single-session point-to-point MoQ first-class in `moq-net`, `@moq/net`, and `moq-ffi` (fixing direct unannounced `SUBSCRIBE` against stock `moq-transport`), while keeping `moq-ffi` focused on MoQ and deferring `kixel-net` FFI bindings (rejected: keeping routing mandatory on every `Session`; exposing `kixel-net` routing and unicast APIs in `moq-ffi` in `0.23`).
-- ✅ Expose a pluggable per-request routing interface in `moq-net` so callers can choose routes manually per `SUBSCRIBE`/`FETCH`/`TRACKS`/`DATAGRAMS` (e.g., regional or control-plane-driven clustering without gossip) without requiring Kixel mesh gossip (rejected: hardcoding `kixel-net` gossip as the only multi-session router).
+- ✅ Make single-session point-to-point MoQ first-class in `moq-net` and `@moq/net`, and expose a pluggable per-request routing interface so callers can choose routes manually without requiring Kixel mesh gossip (rejected: keeping routing mandatory on every `Session`; hardcoding `kixel-net` gossip).
 
-This quest changes public API only (no wire changes), so it can land during `phase = "api"` after `extract.md`.
+Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split unannounced `moq-transport` `SUBSCRIBE` into [ietf-unannounced-subscribe](/quest/0.22.x/ietf-unannounced-subscribe.md) and split the 6-language `moq-ffi` wrapper rollout into [ffi-single-session](/quest/m3/kixel-net/ffi-single-session.md); gate this quest on a focused `/quest-plan` settling the exact Rust routing trait signature (removing `NodeName` and `FETCH` leaks from the gossip-free trait) and `version.json` `phase = "api"` (rejected: leaving unannounced `SUBSCRIBE` and 6-language FFI bundled inside one `[L]` quest).
 
-Steps:
-- Define a minimal, poll-friendly routing trait / interface in `rs/moq-net` whose request carries `(path, identity?, pinned_node?, exclude_peer?)` (preserving pinned claimant selection and ingress-peer loop exclusion from `poll_node_filter` when forwarding) and resolves to a local broadcast, an upstream `Session`/source (with reactive route-change notifications so `Front` and `resume` can splice live tracks across switches within one `Identity`), or a refusal, without assuming any gossip protocol or `kixel_net::route::Node`. Keep the `kixel_net::route::Node` adapter implementing this trait inside `moq-net` so `kixel-net` never depends on `moq-net`.
-- Implement the built-in single-session router (`Session` directly consuming/publishing broadcasts over one connection) and decouple `rs/moq-net/src/model/origin.rs`, `session.rs`, `client.rs`, and `server.rs` from mandatory mesh routing.
-- Allow a single-session consumer to issue `SUBSCRIBE` / `FETCH` / `TRACKS` directly for a named broadcast path even when the peer sent no `PUBLISH_NAMESPACE` and refuses `SUBSCRIBE_NAMESPACE`.
+Before implementation starts, settle in `/quest-plan`:
+- Exact poll-friendly Rust routing trait signature and ownership between `Session` and `origin`, keeping the generic trait free of `kixel-net` `NodeName` leaks and IETF-only `FETCH` methods (keep `NodeName`/claimant filtering on the Kixel adapter/extension rather than forcing every gossip-free router to model Kixel node IDs).
+- Reactive route-change notification shape so `Front` and `resume` splice live tracks across route switches within one `Identity`.
+- Matching JS `@moq/net` single-session API shape.
+
+Steps (after the trait shape settles and `phase = "api"` opens):
+- Implement the routing trait, built-in single-session router, and `kixel_net::route::Node` adapter inside `rs/moq-net` (preserving `kixel-net` having zero dependency on `moq-net`).
 - Expose the custom router hook in `rs/moq-relay` (embedding API) so a relay embedder can plug in manual or regional routing without enabling cluster gossip.
-- Mirror the single-session API in `js/net` (`@moq/net`) and update `rs/moq-ffi` plus all language wrappers (`py/`, `swift/`, `kt/`, `go/`, `dart/`, `cpp/moq/`) per Cross-Package Sync without adding `kixel-net` FFI bindings.
-- Update `moq-cli` and `doc/` (removing the `0.22` announcements-required limitation on the Standards page once single-session unannounced `SUBSCRIBE` works).
-- Add integration tests verifying (a) direct unannounced `SUBSCRIBE` and `FETCH` against a `moq-transport` server that refuses `SUBSCRIBE_NAMESPACE`, and (b) a custom gossip-free per-request router forwarding and failing over subscriptions across two upstream `moq-net` sessions. Run `just check` and `just test interop --all`.
+- Mirror the single-session API in `js/net` (`@moq/net`) and update `moq-cli` and `doc/`.
+- Add integration tests verifying a custom gossip-free per-request router forwarding and failing over subscriptions across two upstream `moq-net` sessions. Run `just check` and `just test interop --all`.
 
-Public API: breaking `moq-net`, `@moq/net`, `moq-ffi`, and `moq-relay` routing/session API changes for `0.23` (`!`). Wire: none.
+Public API: breaking `moq-net`, `@moq/net`, and `moq-relay` routing/session API changes for `0.23` (`!`). Wire: none.
+
+## Waiting
+
+- Maintainer (action): run a focused `/quest-plan` to settle the exact gossip-free Rust routing trait signature and `Session` vs `origin` ownership (without `NodeName` or `FETCH` leaks) before implementation starts (verify: Plan records the settled trait shape and this wait is deleted).
+- Maintainer: open `version.json` `phase = "api"` (verify `version.json` reports `"phase": "api"`).
 
 ## Required
 
-- [Extract kixel-net foundation](/quest/m3/kixel-net/extract.md) - supplies `kixel-net` route and transport primitives below `moq-net`
+- [Extract kixel-net foundation](/quest/m3/kixel-net/extract.md) - supplies sans-IO `kixel-net` route and transport primitives below `moq-net`
 
 ## Related
 
-- [Document announcements requirement](/quest/m3/ietf-require-announcements-doc.md) - `0.22` Standards page note superseded by this quest in `0.23`
+- [Direct unannounced moq-transport SUBSCRIBE](/quest/0.22.x/ietf-unannounced-subscribe.md) - standalone MediaMTX interop split out of this quest
+- [Single-session moq-net FFI rollout](/quest/m3/kixel-net/ffi-single-session.md) - follows this quest across `rs/moq-ffi` and all 6 language wrappers

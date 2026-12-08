@@ -25,8 +25,9 @@ a node that says it carries a broadcast). What stands and what goes:
   layer gives with no message
   ([requests](https://github.com/moq-dev/moq/pull/8881)).
 - ✅ How a relay learns of a warm neighbour off its path is picked from
-  measurements ([warmth](https://github.com/moq-dev/moq/pull/8903)), which
-  [the implementation](/quest/m3/cache-routing/select.md) then builds.
+  measurements ([warmth](https://github.com/moq-dev/moq/pull/8903)), proved in
+  [warm-model-kla](/quest/m3/cache-routing/warm-model-kla.md), and built in
+  [warm-kixel-impl](/quest/m3/cache-routing/warm-kixel-impl.md).
 - ✅ A warm cost is strictly positive and summed from the source along the
   path the data takes. This replaces item 14's rule below, under which a
   carrier offered its copy at no cost and a hash ranked carriers.

@@ -1,62 +1,25 @@
-# [M] Container export ends cleanly when its broadcast closes
+# [S] Align container export close semantics with moq-net and drop error matching
 
 ## Goal
 
-A container export (FLV, MKV, TS, fMP4, or MP4) whose broadcast instance
-closes in an orderly way returns `None`, as each one's docs promise ("`None`
-when the broadcast ends"), after the media it already read, whichever of the
-track's shutdown error and the instance's close arrives first. A failure that
-is no orderly shutdown, such as malformed media or a failed transport, still
-fails the export.
+Container exports (FLV, MKV, TS, fMP4, and MP4) align with `moq-net`'s broadcast lifecycle model (`rs/moq-net/src/model/broadcast.rs`): orderly end means the publisher finishes its tracks (`track.finish()` -> `Ok(None)`), while closing a broadcast with unfinished tracks fails the export rather than relying on `moq_net::Error` variant matching. Delete the `AGENTS.md`-violating `moq_net::Error` variant match in `ExportSource::poll_track` (`rs/moq-mux/src/container/source.rs`) and update exporter docs so the contract is explicit and consistent across own-broadcast tracks, sibling renditions, and the catalog track.
+
+Non-goals: masking unfinished tracks dropped before `finish()` as clean EOF (publishers that leave cleanly finish their tracks first; see [moq-dev/studio#386](https://github.com/moq-dev/studio/issues/386)).
 
 ## Plan
 
-Decided 2026-11-06 (maintainer, on moq-dev/studio's /quest-plan): m3, since
-the studio is a named consumer that is not urgent.
+Decided 2026-11-06 (maintainer, on `moq-dev/studio`'s `/quest-plan`): `m3`, since the studio is a named consumer that is not urgent.
 
-A broadcast's orderly end reaches an export by three paths, and each must
-end it cleanly whichever signal comes first:
+Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ Contract A: align container exports with `moq-net`'s broadcast lifecycle model (orderly leave = publisher finishes its tracks; delete the `moq_net::Error` variant match in `rs/moq-mux/src/container/source.rs:806-812`; fix `moq-dev/studio` to finish guest tracks on orderly leave in [moq-dev/studio#386](https://github.com/moq-dev/studio/issues/386)) (rejected: Contract B treating any `consumer.lost()` on a closed broadcast as `None`, which collapses dropped tracks into clean EOF and still faces QUIC stream ordering races unless catalog signals `FINISH`; Drop).
 
-- **Renditions on the source's own broadcast**, the studio's case.
-  `ExportSource::poll_track` (`rs/moq-mux/src/container/source.rs`) sets
-  `instance` only for a sibling (`sibling: *path != self.path` in
-  `rs/moq-mux/src/source.rs`), so these never consult `poll_closed` and any
-  shutdown-class error fails the export.
-- **Sibling renditions.** `poll_track` ends one on a shutdown-class error
-  (`Cancel`, `Closed`, `GoingAway`, a session cancel) only if
-  `instance.poll_closed` is already ready.
-- **The catalog track**, which every exporter polls before its media (for
-  fMP4, `catalog.poll_next(waiter)?` in `container/fmp4/export.rs`). The
-  catalog consumer returns `Cancel` when its track is lost
-  (`a_lost_track_is_a_transport_error` in `catalog/hang/consumer.rs`), so an
-  orderly leave can fail the export there before any media is read.
+Why Contract A:
+- `rs/moq-net/src/model/broadcast.rs:6-7, 267-269` defines the protocol rule: a broadcast has no finished state; a publisher ends content cleanly by finishing its tracks before closing, so subscribers draining behind still read to clean EOF.
+- Post-[moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616), `ExportSource::poll_track` (`rs/moq-mux/src/container/source.rs:806-812`) violates `AGENTS.md` ("Never match on errors") by matching `Cancel | Closed | GoingAway | ...`, omits `StreamError::Unroutable`, and cannot distinguish drop order (`drop(track); drop(broadcast)` -> `Dropped` vs `drop(broadcast); drop(track)` -> `Unroutable`) or overcome independent QUIC stream ordering between `ANNOUNCE_ENDED` and track resets.
 
-Fix them in the shared source and the catalog consumer, so every exporter
-gets it; `mp4::Export` ends when the fMP4 export under it does. The
-catalog-owning broadcast's end is the export's end: a sibling still
-publishing stops being read then, rather than keeping the export open.
-Buffered media still drains before `None`. Prove it through whole exports, where the
-catalog's and the media's shutdown arrive in both orders against the
-instance's close.
+Steps:
+- Remove the `moq_net::Error` variant match in `ExportSource::poll_track` (`rs/moq-mux/src/container/source.rs:806-820`) while keeping clean EOF on finished tracks (`None` from `consumer.poll_item`) and keeping `Poll::Pending` ending a sibling rendition when `identity.poll_closed` resolves cleanly with no error.
+- Update exporter docstrings (FLV, MKV, TS, fMP4, MP4) to state clearly that `None` is returned once the broadcast's tracks finish, while unfinished tracks closed abruptly fail the export.
+- Update `rs/moq-mux/src/container/source.rs` tests (`a_sibling_rendition_starts_late_and_ends_with_its_identity`, `a_sibling_failure_outlives_its_identity`, `a_remote_sibling_ends_with_its_instance`) and whole-export tests so finished tracks drain buffered media and return `Ok(None)`, while dropped/unfinished tracks and malformed media fail cleanly without error-variant matching.
+- Downstream consumer follow-up: [moq-dev/studio#386](https://github.com/moq-dev/studio/issues/386) finishes guest tracks on leave and removes the `is_closed` workaround in `rs/moq-studio/src/record.rs` once `studio` bumps `moq`.
 
-Open: how the error-first order resolves. Holding a shutdown-class error
-until the instance closes cannot be the whole answer: nothing bounds that
-wait if the instance stays live, and no timeout may decide it. Prefer fixing
-the order at its source, so an instance's end is visible before its tracks
-(catalog included) report shutdown, locally and over the wire, if moq-net can
-promise that; otherwise find what else tells the two apart. Reproduce both
-orders first.
-
-A failure that is no orderly shutdown (malformed media, a protocol violation,
-producers that went away unfinished) still fails the export even once the
-instance has gone, whether the sibling's subscription had resolved
-(`a_sibling_failure_outlives_its_instance` pins this) or was still pending,
-which no test covers yet. `a_remote_sibling_ends_with_its_instance` covers
-the remote case.
-
-Consumer: the studio's per-guest recorder
-([moq-dev/studio#65](https://github.com/moq-dev/studio/pull/65)) treats an
-export error as the guest leaving only if the broadcast already reads as
-closed (`is_closed` in `rs/moq-studio/src/record.rs`), so a departure whose
-track error arrives first marks the recording failed. The studio drops that
-check when it next bumps `moq`.
+Public API: none (doc clarification and internal error-matching removal). Wire: none.

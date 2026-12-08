@@ -16,5 +16,5 @@ Public API: none. Wire: none.
 
 - [Probe up to a target bitrate](/quest/m3/probe/README.md) - native probing design and remaining end-to-end browser/relay follow-ups
 - [kuic has every quinn fix it needs](/quest/m3/vendor-sync/quinn.md) - recurring upstream `quinn`, `quinn#2481`, Linux BBRv3, and QUICHE BBR3 sync
-- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](/quest/m3/formal-invariants/quic-and-congestion.md) - formal arithmetic and state invariants for `kuic` and `kongest`
+- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](/quest/m3/formal-invariants/kongest-arithmetic-kani.md) - formal arithmetic and state invariants for `kuic` and `kongest`
 - [Realtime uplink congestion control](/quest/m5/quic-realtime.md) - deferred teleoperation delay-based uplink bake-off (out of scope here)

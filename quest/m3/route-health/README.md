@@ -96,7 +96,7 @@ New on 2026-11-15, from the prior art this is closest to:
 - Use the advertised lite-07 route path for the Instance to filter standby
   candidates. Metadata-only subscriptions supply the frame evidence for a
   move. A warm offer and its data path belong to the post-lite-07
-  [cache-aware routing proposal](/quest/m3/cache-routing/select.md).
+  [cache-aware routing proposal](/quest/m3/cache-routing/warm-kixel-impl.md).
 
 This README's own work, once its children land: end-to-end validation across
 a multi-hop relay network. Stalled video moves while healthy audio stays, a

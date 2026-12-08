@@ -11,7 +11,7 @@ scope; they already sit on moq-ffi through the generated C++.
 ## Plan
 
 Decided 2026-10-25 (maintainer): this line ships after the cut, once moq builds
-its bindings from [rust2's exporter](/quest/m3/ffi-exporter.md) (amended
+its bindings from [rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) (amended
 2026-11-02, when moq chose the exporter over rust2's UniFFI fork). The hand-written crate ships at the cut
 instead, with the binding features moq-ffi gained in m1 and m2
 ([moq-dev/moq#8060](https://github.com/moq-dev/moq/pull/8060)). Features moq-c
@@ -49,7 +49,7 @@ The `moq-c` package (`c/moq`, `just c check`) builds the generated header and
 its probe in CI, so drift fails loud. moq-ffi's record
 `MoqAudioEncoderFinished` was renamed from `MoqAudioEncoderFinish` so moq's
 current generator emits the header;
-[the switch](/quest/m3/ffi-exporter.md) reverts that rename. No `c-v*` tag ships
+[the switch](/quest/m3/ffi-exporter/switch-bindings.md) reverts that rename. No `c-v*` tag ships
 before the cut.
 
 The line owns the pre-publication check: every `doc/lib/c` sample and the C
@@ -59,4 +59,4 @@ publication; [old-crate retirement](/quest/m3/release/c-retire.md) follows.
 
 ## Required
 
-- [Switch to rust2's exporter](/quest/m3/ffi-exporter.md) - the C ABI comes from rust2's exporter instead of a UniFFI generator
+- [Switch to rust2's exporter](/quest/m3/ffi-exporter/switch-bindings.md) - the C ABI comes from rust2's exporter instead of a UniFFI generator
