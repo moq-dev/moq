@@ -5,8 +5,11 @@
 //! audio path never waits on that process: each block goes to the host as it
 //! arrives and the chain emits audio a fixed delay later, taking the host's
 //! answer if it has come back and the unfiltered block if it has not. A plugin
-//! that keeps missing is stopped and shows as
-//! [`Status::Failed`](super::Status::Failed).
+//! that keeps missing, or takes over 20 s of the source's audio to load, is
+//! stopped and shows as [`Status::Failed`](super::Status::Failed). A plugin's
+//! own processing delay (a lookahead, say) adds to the chain's, and the
+//! unfiltered blocks follow it too, so a late answer swaps in audio from the
+//! same instant.
 //!
 //! Loading a plugin runs its code with this process's privileges: only load
 //! files the user chose, never a path a peer sent.
@@ -16,7 +19,7 @@ use std::ffi::OsString;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,6 +44,12 @@ const BUDGET: Duration = Duration::from_millis(10);
 
 /// Blocks in flight to a host before more pass through unfiltered.
 const QUEUE: usize = 8;
+
+/// The longest a plugin may take to load, counted in the source's audio, before it fails.
+const LOAD: Duration = Duration::from_secs(20);
+
+/// The most delay a plugin may report for its own processing.
+const MAX_LATENCY: Duration = Duration::from_secs(1);
 
 /// How much one missed block counts against a plugin, against one answered
 /// block that counts back. A plugin fails once the misses reach [`FAILURE`],
@@ -100,6 +109,7 @@ impl Plugin {
 			reporter: Mutex::new(reporter),
 			child: Mutex::new(None),
 			status: Mutex::new(Status::Loading),
+			latency: AtomicU32::new(0),
 			retired: AtomicBool::new(false),
 		});
 		let (requests, responses) = match self.start(sample_rate, channels, &link) {
@@ -120,6 +130,8 @@ impl Plugin {
 			requests,
 			responses,
 			misses: 0,
+			loading: 0,
+			shift: Shift::Unknown,
 			link,
 		}
 	}
@@ -170,10 +182,12 @@ impl Plugin {
 
 /// The program a [`Plugin`] runs in.
 ///
-/// The default is the `moq-audio-plugin-host` binary, built with the
-/// `plugin-host` feature, beside the running executable. An application that
-/// ships a single executable can point this at itself, with arguments that
-/// make its `main` call [`serve`] (with the `plugin-host` feature) first thing.
+/// The default is the `moq-audio-plugin-host` binary beside the running
+/// executable. Cargo does not build a dependency's binaries, so an application
+/// installs it (`cargo install moq-audio --features plugin-host --bin
+/// moq-audio-plugin-host`) and ships it beside its own. An application that
+/// ships a single executable can point this at itself instead, with arguments
+/// that make its `main` call [`serve`] (with the `plugin-host` feature) first thing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Host {
@@ -216,20 +230,28 @@ struct Link {
 	child: Mutex<Option<Child>>,
 	/// The plugin's latest status, which the chain reads back on a rebuild.
 	status: Mutex<Status>,
+	/// The plugin's own delay in frames, set before it reports running.
+	latency: AtomicU32,
 	/// The stage is gone, so nothing more is reported.
 	retired: AtomicBool,
 }
 
 impl Link {
 	fn report(&self, status: Status) {
-		let mut current = self.status.lock().expect("not poisoned");
-		// A failure is final for this host, as is the stage going away: the host
-		// exiting after that is expected, not news.
-		if matches!(*current, Status::Failed(_)) || self.retired.load(Ordering::Acquire) {
-			return;
+		{
+			let mut current = self.status.lock().expect("not poisoned");
+			// A failure is final for this host, as is the stage going away: the host
+			// exiting after that is expected, not news.
+			if matches!(*current, Status::Failed(_)) || self.retired.load(Ordering::Acquire) {
+				return;
+			}
+			*current = status.clone();
 		}
-		*current = status.clone();
-		self.reporter.lock().expect("not poisoned").set(status);
+		// Never hold `status` while taking the chain's state lock: a chain refresh
+		// takes them the other way around. Publishing after the update is enough,
+		// since a refresh reads `status` under the state lock this waits on.
+		let reporter = self.reporter.lock().expect("not poisoned").clone();
+		reporter.set(status);
 	}
 
 	/// Stop the host for good and report why.
@@ -249,14 +271,14 @@ impl Link {
 	fn write(&self, stdin: ChildStdin, open: Request, queued: Receiver<Request>) {
 		let mut stdin = BufWriter::new(stdin);
 		let mut send = |request: &Request| request.write(&mut stdin).and_then(|()| stdin.flush());
-		if let Err(error) = send(&open) {
-			self.fail(Error::Plugin(format!("sending the plugin its format: {error}")));
+		// A write fails only once the host is gone, which the reader reports with
+		// the host's own reason or its exit, so a broken pipe here is not news.
+		if send(&open).is_err() {
 			return;
 		}
 		// Ends when the stage drops its sender, which closes stdin and lets the host exit.
 		for request in queued {
-			if let Err(error) = send(&request) {
-				self.fail(Error::Plugin(format!("sending the plugin audio: {error}")));
+			if send(&request).is_err() {
 				return;
 			}
 		}
@@ -267,7 +289,11 @@ impl Link {
 		let mut stdout = BufReader::new(stdout);
 		let failure = loop {
 			match Response::read(&mut stdout) {
-				Ok(Some(Response::Opened { .. })) => self.report(Status::Running),
+				Ok(Some(Response::Opened { latency, .. })) => {
+					// Published by the status lock `report` takes.
+					self.latency.store(latency, Ordering::Relaxed);
+					self.report(Status::Running);
+				}
 				Ok(Some(Response::Processed { seq, samples })) => {
 					// A full queue means the stage stopped draining, which only a dropped stage does.
 					if answered.send((seq, samples)).is_err() {
@@ -319,7 +345,29 @@ pub(super) struct PluginStage {
 	responses: Option<Receiver<Answer>>,
 	/// The leaky miss count, see [`MISS`].
 	misses: u32,
+	/// Source frames processed while the plugin was loading, against [`LOAD`].
+	loading: usize,
+	/// How the plugin's own delay applies, once it is running.
+	shift: Shift,
 	link: Arc<Link>,
+}
+
+/// A running plugin's own processing delay, which the unfiltered blocks follow
+/// too, so a late answer swaps in audio from the same instant.
+enum Shift {
+	/// Not running yet: blocks pass through unshifted.
+	Unknown,
+	Known {
+		/// Frames the plugin delays its output by.
+		frames: usize,
+		/// The source's last `frames` frames, which the next unfiltered block starts with.
+		history: Vec<f32>,
+		/// Frames still to emit less than arrive while the delay grows by `frames`.
+		owed: usize,
+		/// Frames still to skip at the front of the shifted blocks: what the
+		/// unshifted blocks already emitted, or the plugin's startup output.
+		skip: usize,
+	},
 }
 
 impl PluginStage {
@@ -369,6 +417,27 @@ impl PluginStage {
 		self.responses = Some(responses);
 	}
 
+	/// Follow the plugin's own delay from the next block on: hold back that much
+	/// more, and skip the shifted blocks' first frames, which repeat what already
+	/// went out unshifted (or are the plugin's startup output).
+	fn start_shift(&mut self) {
+		let frames = self.link.latency.load(Ordering::Relaxed) as usize;
+		if frames > self::frames(MAX_LATENCY, self.sample_rate) {
+			self.link.fail(Error::Plugin(format!(
+				"the plugin delays its output by {frames} frames, more than {} s",
+				MAX_LATENCY.as_secs()
+			)));
+			self.stop();
+			return;
+		}
+		self.shift = Shift::Known {
+			frames,
+			history: vec![0.0; frames * self.channels],
+			owed: frames,
+			skip: frames,
+		};
+	}
+
 	/// Score one block that went out, filtered or not.
 	fn score(&mut self, filtered: bool) {
 		if filtered {
@@ -390,9 +459,24 @@ impl PluginStage {
 impl Stage for PluginStage {
 	fn process(&mut self, block: &mut Vec<f32>) {
 		let frames = block.len() / self.channels;
+		let status = self.link.status.lock().expect("not poisoned").clone();
+		if status == Status::Running && matches!(self.shift, Shift::Unknown) {
+			self.start_shift();
+		}
+		if status == Status::Loading {
+			self.loading += frames;
+			if self.loading > self::frames(LOAD, self.sample_rate) {
+				self.link.fail(Error::Plugin(format!(
+					"the plugin took longer than {} s to load",
+					LOAD.as_secs()
+				)));
+				self.stop();
+			}
+		}
+
 		// A source whose blocks outgrow the delay could never be answered in
 		// time, so the delay grows to fit, emitting less this once.
-		let emit = if frames + self.budget > self.delay {
+		let mut emit = if frames + self.budget > self.delay {
 			let grow = frames + self.budget - self.delay;
 			self.delay += grow;
 			frames - grow.min(frames)
@@ -400,12 +484,14 @@ impl Stage for PluginStage {
 			frames
 		};
 
-		let running = *self.link.status.lock().expect("not poisoned") == Status::Running;
+		let input = std::mem::take(block);
 		let mut seq = None;
-		if running && let Some(requests) = &self.requests {
+		if status == Status::Running
+			&& let Some(requests) = &self.requests
+		{
 			let request = Request::Process {
 				seq: self.seq,
-				samples: block.clone(),
+				samples: input.clone(),
 			};
 			match requests.try_send(request) {
 				Ok(()) => seq = Some(self.seq),
@@ -415,12 +501,28 @@ impl Stage for PluginStage {
 			}
 			self.seq += 1;
 		}
+		let (dry, offset) = match &mut self.shift {
+			Shift::Unknown => (input, 0),
+			Shift::Known {
+				history, owed, skip, ..
+			} => {
+				let less = (*owed).min(emit);
+				*owed -= less;
+				emit -= less;
+				let offset = (*skip).min(frames);
+				*skip -= offset;
+				// The unfiltered block lags the source by the plugin's delay, as its answer does.
+				history.extend_from_slice(&input);
+				let rest = history.split_off(input.len());
+				(std::mem::replace(history, rest), offset * self.channels)
+			}
+		};
 		self.pending.push_back(Chunk {
 			seq,
-			dry: std::mem::take(block),
+			dry,
 			wet: None,
 			used: None,
-			offset: 0,
+			offset,
 		});
 		self.collect();
 
@@ -452,7 +554,10 @@ impl Stage for PluginStage {
 	}
 
 	fn latency(&self) -> usize {
-		self.delay
+		match &self.shift {
+			Shift::Unknown => self.delay,
+			Shift::Known { frames, .. } => self.delay + frames,
+		}
 	}
 
 	fn update(&mut self, filter: &Filter, reporter: &Reporter) -> bool {

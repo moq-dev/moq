@@ -1,17 +1,25 @@
-//! The CLAP entry: `dev.moq.test.half`, `dev.moq.test.hang`, and `dev.moq.test.crash`,
-//! each with one stereo input and output.
+//! The CLAP entry: `dev.moq.test.half`, `dev.moq.test.hang`, `dev.moq.test.crash`,
+//! `dev.moq.test.delay` (halves, [`DELAY`] frames late, printing to stdout as it
+//! goes), and `dev.moq.test.stall` (never finishes activating), each with one
+//! stereo input and output.
 
 use std::ffi::CStr;
 
 use clack_extensions::audio_ports::{
 	AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts, PluginAudioPortsImpl,
 };
+use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
 use clack_plugin::entry::prelude::*;
 use clack_plugin::prelude::*;
 
 const HALF: u8 = 0;
 const HANG: u8 = 1;
 const CRASH: u8 = 2;
+const DELAY_KIND: u8 = 3;
+const STALL: u8 = 4;
+
+/// Frames `dev.moq.test.delay` delays its output by, and reports.
+pub const DELAY: usize = 240;
 
 pub struct TestEntry {
 	factory: PluginFactoryWrapper<Factory>,
@@ -19,7 +27,7 @@ pub struct TestEntry {
 
 impl Entry for TestEntry {
 	fn new(_bundle_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
-		let descriptors = ["half", "hang", "crash"]
+		let descriptors = ["half", "hang", "crash", "delay", "stall"]
 			.map(|kind| PluginDescriptor::new(&format!("dev.moq.test.{kind}"), &format!("Test {kind}")));
 		Ok(Self {
 			factory: PluginFactoryWrapper::new(Factory { descriptors }),
@@ -35,7 +43,7 @@ clack_export_entry!(TestEntry);
 
 struct Factory {
 	/// Indexed by the plugin's kind.
-	descriptors: [PluginDescriptor; 3],
+	descriptors: [PluginDescriptor; 5],
 }
 
 impl PluginFactoryImpl for Factory {
@@ -56,13 +64,15 @@ impl PluginFactoryImpl for Factory {
 		Some(match kind as u8 {
 			HALF => instance::<HALF>(host_info, descriptor),
 			HANG => instance::<HANG>(host_info, descriptor),
-			_ => instance::<CRASH>(host_info, descriptor),
+			CRASH => instance::<CRASH>(host_info, descriptor),
+			DELAY_KIND => instance::<DELAY_KIND>(host_info, descriptor),
+			_ => instance::<STALL>(host_info, descriptor),
 		})
 	}
 }
 
 fn instance<'a, const KIND: u8>(host_info: HostInfo<'a>, descriptor: &'a PluginDescriptor) -> PluginInstance<'a> {
-	PluginInstance::new::<Fixture<KIND>>(host_info, descriptor, |_| Ok(()), |_, _| Ok(MainThread))
+	PluginInstance::new::<Fixture<KIND>>(host_info, descriptor, |_| Ok(()), |_, _| Ok(MainThread { kind: KIND }))
 }
 
 struct Fixture<const KIND: u8>;
@@ -74,12 +84,24 @@ impl<const KIND: u8> Plugin for Fixture<KIND> {
 
 	fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&()>) {
 		builder.register::<PluginAudioPorts>();
+		builder.register::<PluginLatency>();
 	}
 }
 
-struct MainThread;
+struct MainThread {
+	kind: u8,
+}
 
 impl PluginMainThread<'_, ()> for MainThread {}
+
+impl PluginLatencyImpl for MainThread {
+	fn get(&self) -> u32 {
+		match self.kind {
+			DELAY_KIND => DELAY as u32,
+			_ => 0,
+		}
+	}
+}
 
 impl PluginAudioPortsImpl for MainThread {
 	fn count(&self, _is_input: bool) -> u32 {
@@ -100,7 +122,10 @@ impl PluginAudioPortsImpl for MainThread {
 	}
 }
 
-struct Processor<const KIND: u8>;
+struct Processor<const KIND: u8> {
+	/// Each channel's last [`DELAY`] input samples, for `dev.moq.test.delay`.
+	lines: [Vec<f32>; 2],
+}
 
 impl<'a, const KIND: u8> PluginAudioProcessor<'a, (), MainThread> for Processor<KIND> {
 	fn activate(
@@ -109,7 +134,16 @@ impl<'a, const KIND: u8> PluginAudioProcessor<'a, (), MainThread> for Processor<
 		_shared: &'a (),
 		_config: PluginAudioConfiguration,
 	) -> Result<Self, PluginError> {
-		Ok(Self)
+		match KIND {
+			STALL => loop {
+				std::thread::park();
+			},
+			DELAY_KIND => println!("dev.moq.test.delay: activating"),
+			_ => {}
+		}
+		Ok(Self {
+			lines: [vec![0.0; DELAY], vec![0.0; DELAY]],
+		})
 	}
 
 	fn process(&mut self, _process: Process, mut audio: Audio, _events: Events) -> Result<ProcessStatus, PluginError> {
@@ -118,6 +152,10 @@ impl<'a, const KIND: u8> PluginAudioProcessor<'a, (), MainThread> for Processor<
 				std::thread::park();
 			},
 			CRASH => std::process::abort(),
+			DELAY_KIND => {
+				println!("dev.moq.test.delay: processing");
+				return self.delay(audio);
+			}
 			_ => {}
 		}
 		for mut port in &mut audio {
@@ -136,6 +174,27 @@ impl<'a, const KIND: u8> PluginAudioProcessor<'a, (), MainThread> for Processor<
 					ChannelPair::InputOnly(_) => {}
 				}
 			}
+		}
+		Ok(ProcessStatus::Continue)
+	}
+}
+
+impl<const KIND: u8> Processor<KIND> {
+	/// Halve the main port's stereo input into its output, [`DELAY`] frames late.
+	fn delay(&mut self, mut audio: Audio) -> Result<ProcessStatus, PluginError> {
+		let Some(mut port) = audio.port_pair(0) else {
+			return Ok(ProcessStatus::Continue);
+		};
+		let Some(channels) = port.channels()?.into_f32() else {
+			return Ok(ProcessStatus::Continue);
+		};
+		for (channel, line) in channels.into_iter().zip(&mut self.lines) {
+			let ChannelPair::InputOutput(input, output) = channel else {
+				continue;
+			};
+			line.extend(input.iter().map(|sample| sample * 0.5));
+			let rest = line.split_off(input.len());
+			output.copy_from_slice(&std::mem::replace(line, rest));
 		}
 		Ok(ProcessStatus::Continue)
 	}

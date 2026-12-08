@@ -187,6 +187,31 @@ fn limiter_is_transparent_below_its_ceiling() {
 	}
 }
 
+/// Audio a stage held from before a capture gap is dropped, not stamped as
+/// captured after it, and the stamps pick up the delay again from there.
+#[test]
+fn a_gap_drops_what_the_stages_held() {
+	let chain = chain(vec![Filter::Limiter(Limiter::default())]);
+	let mut runner = chain.attach(&input(1)).unwrap();
+	let delay = 239;
+	runner.process(&[0.1; BLOCK], Instant::now());
+
+	runner.gap();
+	let captured = Instant::now();
+	let processed = runner.process(&[0.2; BLOCK], captured);
+	assert_eq!(processed.data.len(), BLOCK - delay);
+	assert!(processed.data.iter().all(|sample| (sample - 0.2).abs() < 1e-6));
+	assert_eq!(processed.captured, captured);
+
+	let captured = Instant::now();
+	let processed = runner.process(&[0.3; BLOCK], captured);
+	assert_eq!(processed.data.len(), BLOCK);
+	assert!(processed.data[..delay].iter().all(|sample| (sample - 0.2).abs() < 1e-6));
+	assert!(processed.data[delay..].iter().all(|sample| (sample - 0.3).abs() < 1e-6));
+	let held = Duration::from_secs_f64(delay as f64 / f64::from(RATE));
+	assert_eq!(processed.captured, captured.saturating_sub(held));
+}
+
 #[test]
 fn compressor_settles_at_its_ratio() {
 	// 12 dB over a -18 dB threshold at 4:1 comes out 3 dB over, plus 2 dB makeup.
@@ -227,10 +252,17 @@ fn gate_opens_for_speech_and_closes_after_its_hold() {
 	let out = run(&mut runner, &square(between, rate / 2, 1), 1);
 	assert!(out.iter().all(|sample| sample.abs() == between));
 
-	// Below the close level: open through the hold, then silent after the release.
+	// Dips below the close level, each shorter than the hold, never add up to closing it.
 	let quiet = amplitude(-40.0);
-	let out = run(&mut runner, &square(quiet, rate, 1), 1);
 	let hold = (gate.hold.as_secs_f64() * RATE as f64) as usize;
+	for _ in 0..3 {
+		let out = run(&mut runner, &square(quiet, hold * 3 / 4, 1), 1);
+		assert!(out.iter().all(|sample| sample.abs() == quiet));
+		run(&mut runner, &square(between, BLOCK, 1), 1);
+	}
+
+	// Below the close level: open through the hold, then silent after the release.
+	let out = run(&mut runner, &square(quiet, rate, 1), 1);
 	let release = (gate.release.as_secs_f64() * RATE as f64) as usize;
 	assert!(out[..hold].iter().all(|sample| sample.abs() == quiet));
 	// The detector takes about eight time constants to fall 70 dB.

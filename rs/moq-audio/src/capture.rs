@@ -504,6 +504,9 @@ impl Producer {
 			match self.stream.read().await {
 				Ok(Some(samples)) => {
 					gap |= samples.gap;
+					if samples.gap {
+						self.filters.gap();
+					}
 					let dropped = match &self.select {
 						Some(select) => select.samples(samples.dropped_samples),
 						None => samples.dropped_samples,
@@ -520,14 +523,15 @@ impl Producer {
 						}
 						None => samples.data.as_slice(),
 					};
-					// Return the callback pool allocation before publishing. A retained reader
-					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let filtered = self.filters.process(data, samples.captured);
 					gap |= filtered.restarted;
 					if filtered.data.is_empty() {
-						// A filter's delay grew by the whole buffer; the gap waits for the next one.
+						// A filter's delay grew, or a gap's held audio was dropped, by the whole
+						// buffer; the gap waits for the next one.
 						continue;
 					}
+					// Return the callback pool allocation before publishing. A retained reader
+					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
 						data: filtered.data.into(),
 						captured: filtered.captured,

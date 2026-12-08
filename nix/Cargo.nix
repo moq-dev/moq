@@ -5103,6 +5103,7 @@ rec {
           "audio-ports"
           "clack-host"
           "clack-plugin"
+          "latency"
         ];
       };
       "clack-host" = rec {
@@ -18563,6 +18564,7 @@ rec {
             features = [
               "audio-ports"
               "clack-host"
+              "latency"
             ];
           }
           {
@@ -18596,6 +18598,11 @@ rec {
           {
             name = "kodecs-opus";
             packageId = "kodecs-opus";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            optional = true;
           }
           {
             name = "libloading";
@@ -18761,6 +18768,7 @@ rec {
             features = [
               "audio-ports"
               "clack-plugin"
+              "latency"
             ];
           }
           {
@@ -18845,6 +18853,7 @@ rec {
           "plugin-host" = [
             "dep:clack-host"
             "dep:clack-extensions"
+            "dep:libc"
             "dep:libloading"
             "dep:vst3"
           ];
@@ -59437,6 +59446,7 @@ rec {
               "audio-ports"
               "clack-host"
               "clack-plugin"
+              "latency"
             ];
           }
           {
@@ -60995,6 +61005,7 @@ rec {
               "audio-ports"
               "clack-host"
               "clack-plugin"
+              "latency"
             ];
           }
           {

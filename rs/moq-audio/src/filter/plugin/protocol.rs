@@ -42,8 +42,8 @@ pub(crate) enum Request {
 /// What the host answers.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Response {
-	/// The plugin loaded and is ready to process.
-	Opened { name: String },
+	/// The plugin loaded and is ready to process, delaying its output by `latency` frames.
+	Opened { name: String, latency: u32 },
 	/// The plugin could not load or failed while processing. The host exits after this.
 	Failed { message: String },
 	/// One processed block, in the same layout and length as its request.
@@ -72,7 +72,7 @@ impl Request {
 					Standard::Clap => 0,
 					Standard::Vst3 => 1,
 				}])?;
-				write_bytes(out, path.as_os_str().as_encoded_bytes())?;
+				write_bytes(out, &path_bytes(path))?;
 				match id {
 					Some(id) => {
 						out.write_all(&[1])?;
@@ -106,10 +106,7 @@ impl Request {
 					1 => Standard::Vst3,
 					other => return Err(invalid(format!("unknown plugin standard {other}"))),
 				};
-				let path = read_bytes(input)?;
-				// SAFETY: the chain wrote these bytes from an `OsStr` on this same platform,
-				// and a malformed path only fails to open.
-				let path = PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(path) });
+				let path = bytes_path(read_bytes(input)?)?;
 				let id = match read_u8(input)? {
 					0 => None,
 					1 => Some(read_string(input)?),
@@ -140,9 +137,10 @@ impl Response {
 	)]
 	pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
 		match self {
-			Self::Opened { name } => {
+			Self::Opened { name, latency } => {
 				out.write_all(&[OPENED])?;
-				write_bytes(out, name.as_bytes())
+				write_bytes(out, name.as_bytes())?;
+				out.write_all(&latency.to_le_bytes())
 			}
 			Self::Failed { message } => {
 				out.write_all(&[FAILED])?;
@@ -162,6 +160,7 @@ impl Response {
 		Ok(Some(match tag {
 			OPENED => Self::Opened {
 				name: read_string(input)?,
+				latency: read_u32(input)?,
 			},
 			FAILED => Self::Failed {
 				message: read_string(input)?,
@@ -193,6 +192,47 @@ fn truncate(message: &str) -> &str {
 
 fn invalid(message: String) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// A path's native form: its bytes on Unix, its UTF-16 code units (little-endian) on Windows.
+#[cfg(unix)]
+fn path_bytes(path: &std::path::Path) -> Vec<u8> {
+	use std::os::unix::ffi::OsStrExt;
+	path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn path_bytes(path: &std::path::Path) -> Vec<u8> {
+	use std::os::windows::ffi::OsStrExt;
+	path.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+/// The inverse of [`path_bytes`].
+#[cfg(unix)]
+#[cfg_attr(
+	not(any(test, feature = "plugin-host")),
+	expect(dead_code, reason = "the host side, built with `plugin-host`")
+)]
+fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
+	use std::os::unix::ffi::OsStringExt;
+	Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(windows)]
+#[cfg_attr(
+	not(any(test, feature = "plugin-host")),
+	expect(dead_code, reason = "the host side, built with `plugin-host`")
+)]
+fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
+	use std::os::windows::ffi::OsStringExt;
+	if bytes.len() % 2 != 0 {
+		return Err(invalid("a path of an odd number of bytes".into()));
+	}
+	let wide: Vec<u16> = bytes
+		.chunks_exact(2)
+		.map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+		.collect();
+	Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
 }
 
 fn write_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -320,7 +360,10 @@ mod tests {
 		assert_eq!(Request::read(&mut input).unwrap(), None);
 
 		let responses = [
-			Response::Opened { name: "Gain".into() },
+			Response::Opened {
+				name: "Gain".into(),
+				latency: 64,
+			},
 			Response::Processed {
 				seq: 3,
 				samples: vec![0.0; 960],

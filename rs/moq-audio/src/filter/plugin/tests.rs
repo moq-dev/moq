@@ -106,11 +106,18 @@ async fn feed(runner: &mut crate::filter::Runner, count: usize) -> (Vec<f32>, Ve
 /// Split the output into the blocks that went in, delayed by `delay` frames,
 /// and say which came out filtered (halved) and which unfiltered.
 fn classify(input: &[f32], output: &[f32], delay: usize) -> Vec<bool> {
+	classify_from(input, output, delay, BLOCK)
+}
+
+/// [`classify`], with the first block `first` frames long: a plugin's own
+/// delay moves its blocks' edges against the source's.
+fn classify_from(input: &[f32], output: &[f32], delay: usize, first: usize) -> Vec<bool> {
 	let delay = delay * CHANNELS;
 	assert!(output[..delay].iter().all(|sample| *sample == 0.0));
-	output[delay..]
-		.chunks(BLOCK * CHANNELS)
-		.zip(input.chunks(BLOCK * CHANNELS))
+	let (head, rest) = output[delay..].split_at(first * CHANNELS);
+	let (dry_head, dry_rest) = input.split_at(first * CHANNELS);
+	std::iter::once((head, dry_head))
+		.chain(rest.chunks(BLOCK * CHANNELS).zip(dry_rest.chunks(BLOCK * CHANNELS)))
 		.map(|(out, dry)| {
 			let halved = out.iter().zip(dry).all(|(out, dry)| *out == dry * 0.5);
 			let unfiltered = out.iter().zip(dry).all(|(out, dry)| out == dry);
@@ -149,6 +156,53 @@ async fn a_clap_plugin_filters_the_source() {
 async fn a_vst3_plugin_filters_the_source() {
 	kio::clock::host_time();
 	halves(Standard::Vst3, "6D6F714148616C6650726F6300000001").await;
+}
+
+/// A plugin that delays its own output, and prints to stdout while it runs,
+/// lines up with the source, filtered or not, and its delay moves the timestamps.
+#[tokio::test]
+async fn a_plugin_delay_is_followed() {
+	kio::clock::host_time();
+	let mut chain = chain(plugin(Standard::Clap, Some("dev.moq.test.delay")));
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+	let (input, output) = feed(&mut runner, 100).await;
+	// `DELAY` in `examples/test_plugins/clap.rs`. The first shifted block skips that much.
+	let delay = 240;
+	let filtered = classify_from(&input, &output, 960, BLOCK - delay);
+	let hits = filtered.iter().filter(|hit| **hit).count();
+	assert!(
+		hits * 10 >= filtered.len() * 9,
+		"only {hits} of {} blocks filtered",
+		filtered.len()
+	);
+	assert_eq!(chain.status(), vec![Status::Running]);
+
+	let captured = Instant::now();
+	let next = block(0);
+	let processed = runner.process(&next, captured);
+	let latency = Duration::from_secs_f64((960 + delay) as f64 / f64::from(RATE));
+	assert_eq!(processed.captured, captured.saturating_sub(latency));
+}
+
+/// A plugin that never finishes loading fails once the source has run past the limit.
+#[tokio::test]
+async fn a_plugin_stuck_loading_is_reported() {
+	kio::clock::host_time();
+	let chain = chain(plugin(Standard::Clap, Some("dev.moq.test.stall")));
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	// The limit counts the source's audio, so this needs no real-time wait.
+	let blocks = super::LOAD.as_millis() as usize / 10 + 1;
+	for index in 0..blocks {
+		runner.process(&block(index), Instant::now());
+	}
+	let Status::Failed(message) = &chain.status()[0] else {
+		panic!("still {:?}", chain.status());
+	};
+	assert!(message.contains("load"), "{message}");
 }
 
 #[tokio::test]

@@ -27,6 +27,8 @@ pub(crate) trait Instance {
 pub(crate) struct Opened {
 	pub instance: Box<dyn Instance>,
 	pub name: String,
+	/// Frames the plugin delays its output by, as it reports once active.
+	pub latency: u32,
 }
 
 /// Serve one plugin over stdin and stdout until the chain closes its end.
@@ -35,8 +37,9 @@ pub(crate) struct Opened {
 /// one executable can call it instead, from its `main` when it is started as a
 /// [`Host`](super::Host), before doing anything else.
 pub fn serve() -> Result<(), crate::Error> {
+	let output = protocol_output().map_err(|error| crate::Error::Plugin(format!("taking stdout: {error}")))?;
 	let mut input = BufReader::new(io::stdin().lock());
-	let mut output = BufWriter::new(io::stdout().lock());
+	let mut output = BufWriter::new(output);
 	let result = run(&mut input, &mut output);
 	if let Err(message) = &result {
 		// Best effort: the chain may already be gone, which is why we are failing.
@@ -47,6 +50,34 @@ pub fn serve() -> Result<(), crate::Error> {
 		.and_then(|()| output.flush());
 	}
 	result.map_err(crate::Error::Plugin)
+}
+
+/// Take this process's stdout for the protocol, and point the standard output
+/// descriptor at stderr, so a plugin that prints cannot corrupt the protocol.
+fn protocol_output() -> io::Result<std::fs::File> {
+	#[cfg(unix)]
+	let owned = {
+		// SAFETY: the standard output descriptor stays open until `dup2` below replaces it.
+		let stdout = unsafe { std::os::fd::BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
+		stdout.try_clone_to_owned()?
+	};
+	#[cfg(windows)]
+	let owned = {
+		// SAFETY: descriptor 1 is the C runtime's standard output.
+		let handle = unsafe { libc::get_osfhandle(1) };
+		if handle == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: the handle stays open until `dup2` below replaces it.
+		let stdout = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle as _) };
+		stdout.try_clone_to_owned()?
+	};
+	// SAFETY: both are the process's standard descriptors, and the protocol now
+	// writes through its own copy of the original.
+	if unsafe { libc::dup2(2, 1) } < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(owned.into())
 }
 
 fn run(input: &mut impl io::Read, output: &mut impl Write) -> Result<(), String> {
@@ -74,9 +105,13 @@ fn run(input: &mut impl io::Read, output: &mut impl Write) -> Result<(), String>
 		channels,
 		max_frames,
 	};
-	let Opened { mut instance, name } = open(standard, &path, id.as_deref(), &setup)?;
+	let Opened {
+		mut instance,
+		name,
+		latency,
+	} = open(standard, &path, id.as_deref(), &setup)?;
 	let write_error = |error: io::Error| format!("writing to the chain: {error}");
-	Response::Opened { name }.write(output).map_err(write_error)?;
+	Response::Opened { name, latency }.write(output).map_err(write_error)?;
 	output.flush().map_err(write_error)?;
 
 	let mut processed = Vec::new();

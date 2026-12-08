@@ -66,6 +66,8 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 	if processing != kResultOk && processing != kNotImplemented {
 		return Err(format!("IAudioProcessor::setProcessing failed ({processing})"));
 	}
+	// SAFETY: `processor` is live and active, when VST3 reports latency.
+	let latency = unsafe { processor.getLatencySamples() };
 	let processing = Processing(processor);
 
 	Ok(Opened {
@@ -83,6 +85,7 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 			_module: module,
 		}),
 		name,
+		latency,
 	})
 }
 
@@ -825,7 +828,7 @@ mod tests {
 	}
 
 	fn halves(channels: u32) {
-		let Opened { mut instance, name } = open(&super::super::test_plugins(), None, &setup(channels)).unwrap();
+		let Opened { mut instance, name, .. } = open(&super::super::test_plugins(), None, &setup(channels)).unwrap();
 		assert_eq!(name, "Half");
 		// A full block, then a shorter one, through the same buffers.
 		for frames in [256, 100] {

@@ -4,6 +4,7 @@ use std::ffi::CString;
 use std::path::Path;
 
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::latency::PluginLatency;
 use clack_host::prelude::*;
 
 use super::{Instance, Opened, Setup, check_channels, deinterleave, interleave};
@@ -78,6 +79,11 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 	let processor = instance
 		.activate(|_, _| (), config)
 		.map_err(|error| format!("activating {name}: {error}"))?;
+	// CLAP asks for latency once active; a plugin without the extension adds none.
+	let handle = instance.plugin_handle();
+	let latency = handle
+		.get_extension::<PluginLatency>()
+		.map_or(0, |extension| extension.get(&handle));
 	let processor = match processor.start_processing() {
 		Ok(processor) => processor,
 		Err(error) => {
@@ -99,6 +105,7 @@ pub(super) fn open(path: &Path, id: Option<&str>, setup: &Setup) -> Result<Opene
 	Ok(Opened {
 		instance: Box::new(clap),
 		name,
+		latency,
 	})
 }
 
@@ -219,7 +226,7 @@ mod tests {
 	fn half_halves_stereo_and_mono() {
 		let path = super::super::test_plugins();
 
-		let Opened { mut instance, name } = open(&path, Some("dev.moq.test.half"), &setup(2)).unwrap();
+		let Opened { mut instance, name, .. } = open(&path, Some("dev.moq.test.half"), &setup(2)).unwrap();
 		assert!(!name.is_empty());
 		let input = [0.5, -1.0, 0.25, 1.0, 0.0, 0.75];
 		let mut output = [9.0; 6];

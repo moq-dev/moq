@@ -30,7 +30,7 @@ bytemuck = { version = "1", default-features = false, features = ["derive", "ext
 bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 chrono = { version = "0.4", features = ["serde"] }
-clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
 clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
@@ -121,7 +121,7 @@ bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
-clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
 clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }

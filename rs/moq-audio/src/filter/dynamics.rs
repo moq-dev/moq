@@ -136,10 +136,11 @@ impl Stage for GateStage {
 	fn process(&mut self, block: &mut Vec<f32>) {
 		for frame in block.chunks_exact_mut(self.channels) {
 			self.envelope = peak(frame).max(self.envelope * self.decay);
-			if self.envelope >= self.open {
+			if self.envelope >= self.open || (self.opened && self.envelope >= self.close) {
+				// The hold counts only time spent below the close level without a break.
 				self.opened = true;
 				self.held = self.hold;
-			} else if self.opened && self.envelope < self.close {
+			} else if self.opened {
 				match self.held.checked_sub(1) {
 					Some(held) => self.held = held,
 					None => self.opened = false,

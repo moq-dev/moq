@@ -255,6 +255,7 @@ impl Chain {
 			generation: None,
 			stages: Vec::new(),
 			scratch: Vec::new(),
+			discard: 0,
 		};
 		runner.refresh();
 		Ok(runner)
@@ -326,6 +327,8 @@ pub(crate) struct Runner {
 	generation: Option<u64>,
 	stages: Vec<Box<dyn Stage>>,
 	scratch: Vec<f32>,
+	/// Frames still to drop from the output: what the stages held from before a gap.
+	discard: usize,
 }
 
 /// One processed block.
@@ -339,6 +342,13 @@ pub(crate) struct Processed<'a> {
 }
 
 impl Runner {
+	/// The source lost samples before the next block. What the stages hold from
+	/// before the loss is dropped rather than stamped as if captured after it.
+	pub(crate) fn gap(&mut self) {
+		// Everything the stages hold now predates the gap, including any earlier discard.
+		self.discard = self.stages.iter().map(|stage| stage.latency()).sum();
+	}
+
 	/// Run one block of interleaved samples captured at `captured` through the chain.
 	pub(crate) fn process<'a>(&'a mut self, input: &'a [f32], captured: Instant) -> Processed<'a> {
 		let restarted = self.refresh();
@@ -354,10 +364,17 @@ impl Runner {
 		self.scratch.clear();
 		self.scratch.extend_from_slice(input);
 		for stage in &mut self.stages {
+			// A stage still filling its delay may emit nothing, which the next has no use for.
+			if self.scratch.is_empty() {
+				break;
+			}
 			stage.process(&mut self.scratch);
 		}
+		let dropped = self.discard.min(self.scratch.len() / self.channels);
+		self.scratch.drain(..dropped * self.channels);
+		self.discard -= dropped;
 		self.shared.key.set(peak(&self.scratch));
-		let held = Duration::from_secs_f64(latency as f64 / f64::from(self.sample_rate));
+		let held = Duration::from_secs_f64((latency - dropped) as f64 / f64::from(self.sample_rate));
 		Processed {
 			data: &self.scratch,
 			captured: captured.saturating_sub(held),
@@ -375,27 +392,40 @@ impl Runner {
 			let state = self.shared.state.read();
 			(state.filters.clone(), state.generation)
 		};
-		let before = self.stages.iter().map(|stage| stage.latency()).sum::<usize>();
 		let mut stages = std::mem::take(&mut self.stages).into_iter();
-		let mut rebuilt = false;
+		// Delay that replaced and new stages hold or start with, which breaks continuity.
+		let mut lost = 0;
+		// Delay the kept stages still hold.
+		let mut kept_latency = 0;
 		for (index, filter) in filters.iter().enumerate() {
 			let reporter = Reporter {
 				shared: self.shared.clone(),
 				generation,
 				index,
 			};
-			let kept = stages
-				.next()
-				.and_then(|mut stage| stage.update(filter, &reporter).then_some(stage));
-			let stage = kept.unwrap_or_else(|| {
-				rebuilt = true;
-				self.build(filter, reporter)
+			let kept = stages.next().and_then(|mut stage| {
+				if stage.update(filter, &reporter) {
+					return Some(stage);
+				}
+				lost += stage.latency();
+				None
 			});
+			let stage = match kept {
+				Some(stage) => {
+					kept_latency += stage.latency();
+					stage
+				}
+				None => {
+					let stage = self.build(filter, reporter);
+					lost += stage.latency();
+					stage
+				}
+			};
 			self.stages.push(stage);
 		}
-		rebuilt |= stages.next().is_some();
-		drop(stages);
-		let after = self.stages.iter().map(|stage| stage.latency()).sum::<usize>();
+		lost += stages.map(|stage| stage.latency()).sum::<usize>();
+		// What is left of a gap's discard is at most what the kept stages hold.
+		self.discard = self.discard.min(kept_latency);
 		if let Ok(mut state) = self.shared.state.write()
 			&& state.generation == generation
 		{
@@ -404,7 +434,7 @@ impl Runner {
 		}
 		let first = self.generation.is_none();
 		self.generation = Some(generation);
-		!first && rebuilt && (before > 0 || after > 0)
+		!first && lost > 0
 	}
 
 	fn build(&self, filter: &Filter, reporter: Reporter) -> Box<dyn Stage> {
@@ -430,11 +460,15 @@ impl Drop for Runner {
 		// Stop the stages (and any plugin hosts) before another source may attach.
 		self.stages.clear();
 		self.shared.key.set(0.0);
-		if let Ok(mut state) = self.shared.state.write() {
+		let mut state = self.shared.state.write().ok();
+		if let Some(state) = state.as_mut() {
 			state.status.fill(Status::Idle);
 			state.revision += 1;
 		}
+		// Under the lock `Chain::set` reads it with, so a set racing this drop
+		// never marks the filters loading with no source to finish them.
 		self.shared.attached.store(false, Ordering::Release);
+		drop(state);
 	}
 }
 

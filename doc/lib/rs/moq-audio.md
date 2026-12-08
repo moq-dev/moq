@@ -48,7 +48,8 @@ runs in its own `moq-audio-plugin-host` process (the `plugin-host` feature), and
 the capture never waits on it: a block the plugin answers late passes through
 unfiltered, and a plugin that crashes, hangs, or keeps missing is bypassed and
 reported as failed. Noise suppression and the limiter delay the source by 20 ms
-and 5 ms, and a plugin by at least 20 ms; the capture timestamps account for it.
+and 5 ms, and a plugin by at least 20 ms plus the delay it reports for its own
+processing; the capture timestamps account for it.
 
 The bus owns no clock: whoever owns the audio clock, such as a program
 clock on `kio::clock` or a device callback, advances its one driver by the
@@ -122,8 +123,20 @@ cargo add moq-audio --features playback
 cargo add moq-audio --features capture,playback  # Built-in devices; Linux: cpal links libasound
 cargo add moq-audio                               # PCM echo processing needs no device feature
 cargo add moq-audio --features capture,pipewire
-cargo add moq-audio --features plugin-host        # Builds moq-audio-plugin-host to ship beside the app
+cargo add moq-audio --features plugin-host        # Plugins: also ship a host program, below
 ```
+
+Cargo never builds a dependency's programs, so an app loading plugins ships
+their host one of two ways. Install `moq-audio-plugin-host` and place it
+beside the app's executable, where `filter::plugin::Host::default()` looks:
+
+```bash
+cargo install moq-audio --features plugin-host --bin moq-audio-plugin-host --root dist
+```
+
+Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()?)`
+with an argument such as `--plugin-host` at the app itself, and have its `main`
+call `filter::plugin::serve()` first thing when it sees that argument.
 
 `pipewire` and `pulseaudio` only take effect alongside `capture` or `playback`, and only on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform.
 

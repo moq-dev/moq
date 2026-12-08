@@ -4389,6 +4389,7 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-opus",
+ "libc",
  "libloading 0.9.1",
  "moq-hls",
  "moq-mux",
