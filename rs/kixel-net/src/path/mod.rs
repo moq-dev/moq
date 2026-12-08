@@ -15,8 +15,6 @@ pub use prefix::{InvalidPrefix, Prefix, Prefixes};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
-use crate::coding::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
-
 // Paths up to this many bytes live inline, in the word `Shared` holds beside its `Arc` less the
 // length and the tag: 22 bytes on 64-bit targets and 10 on 32-bit ones.
 const INLINE: usize = size_of::<Arc<str>>() + size_of::<usize>() - 2;
@@ -161,7 +159,7 @@ fn validate(s: &str) -> Result<(), Error> {
 ///
 /// # Examples
 /// ```
-/// use moq_net::Path;
+/// use kixel_net::Path;
 ///
 /// // An empty segment is refused, not collapsed.
 /// assert!(Path::new("/foo/bar/").is_err());
@@ -173,7 +171,7 @@ fn validate(s: &str) -> Result<(), Error> {
 ///
 /// let joined = base.join(&Path::from_static("users"))?;
 /// assert_eq!(joined.as_str(), "api/v1/users");
-/// # Ok::<(), moq_net::path::Error>(())
+/// # Ok::<(), kixel_net::path::Error>(())
 /// ```
 #[derive(Clone)]
 pub struct Path(Repr);
@@ -224,7 +222,7 @@ impl Path {
 	}
 
 	// A copy of this path skipping the first `n` bytes, reusing the shared buffer when possible.
-	pub(crate) fn slice_from(&self, n: usize) -> Path {
+	fn slice_from(&self, n: usize) -> Path {
 		let rest = &self.as_str()[n..];
 		match &self.0 {
 			Repr::Static(s) => Path(Repr::Static(&s[n..])),
@@ -247,7 +245,7 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::Path;
+	/// use kixel_net::Path;
 	///
 	/// let path = Path::from_static("foo/bar");
 	/// assert!(path.has_prefix(&Path::from_static("foo")));
@@ -294,7 +292,7 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::Path;
+	/// use kixel_net::Path;
 	///
 	/// let path = Path::from_static("foo/bar/baz");
 	/// assert_eq!(path.head(2), Some(Path::from_static("foo/bar")));
@@ -306,33 +304,73 @@ impl Path {
 	/// ```
 	pub fn head(&self, n: usize) -> Option<Path> {
 		let end = self.head_len(n)?;
-		let s = self.as_str();
-		// A run of whole segments of a valid path is itself valid.
-		Some(match &self.0 {
-			Repr::Static(s) => Path(Repr::Static(&s[..end])),
-			_ => Path(Repr::copy_bounded(&s[..end])),
+		Some(self.slice_to(end))
+	}
+
+	/// The first `n` segments joined with `rest`, built with at most one allocation, or
+	/// `None` if the path has fewer than `n` segments. Fails like [`Path::join`].
+	///
+	/// # Examples
+	/// ```
+	/// use kixel_net::Path;
+	///
+	/// let path = Path::from_static("foo/bar/baz");
+	/// let rest = Path::from_static("qux");
+	/// assert_eq!(path.head_join(2, &rest).unwrap()?.as_str(), "foo/bar/qux");
+	/// assert_eq!(path.head_join(0, &rest).unwrap()?.as_str(), "qux");
+	/// assert!(path.head_join(4, &rest).is_none());
+	/// # Ok::<(), kixel_net::path::Error>(())
+	/// ```
+	pub fn head_join(&self, n: usize, rest: &Path) -> Option<Result<Path, Error>> {
+		let end = self.head_len(n)?;
+		Some(match (end == 0, rest.is_empty()) {
+			(true, _) => Ok(rest.clone()),
+			(false, true) => Ok(self.slice_to(end)),
+			(false, false) => Self::concat(&self.as_str()[..end], rest.as_str()),
 		})
+	}
+
+	// The first `end` bytes, which end on a segment boundary.
+	fn slice_to(&self, end: usize) -> Path {
+		// A run of whole segments of a valid path is itself valid.
+		match &self.0 {
+			Repr::Static(s) => Path(Repr::Static(&s[..end])),
+			_ => Path(Repr::copy_bounded(&self.as_str()[..end])),
+		}
+	}
+
+	/// The remainder after skipping the first `n` segments, or `None` if the path has fewer.
+	///
+	/// # Examples
+	/// ```
+	/// use kixel_net::Path;
+	///
+	/// let path = Path::from_static("foo/bar/baz");
+	/// assert_eq!(path.skip(0), Some(Path::from_static("foo/bar/baz")));
+	/// assert_eq!(path.skip(1), Some(Path::from_static("bar/baz")));
+	/// assert_eq!(path.skip(3), Some(Path::empty()));
+	/// assert_eq!(path.skip(4), None);
+	///
+	/// // An escaped `/` is inside a segment.
+	/// assert_eq!(Path::from_static(r"foo\/bar/baz").skip(1), Some(Path::from_static("baz")));
+	/// ```
+	pub fn skip(&self, n: usize) -> Option<Path> {
+		if n == 0 {
+			return Some(self.clone());
+		}
+		let end = self.head_len(n)?;
+		Some(self.slice_from((end + 1).min(self.len())))
 	}
 
 	// The bytes the first `n` segments span, without the `/` after them, or `None` if the
 	// path has fewer.
-	pub(crate) fn head_len(&self, n: usize) -> Option<usize> {
+	fn head_len(&self, n: usize) -> Option<usize> {
 		let mut parts = self.parts();
 		let mut end = 0;
 		for i in 0..n {
 			end += parts.next()?.len() + usize::from(i > 0);
 		}
 		Some(end)
-	}
-
-	/// How deep the path counts against [`Path::MAX_PARTS`].
-	///
-	/// TEMPORARY MIGRATION, delete at the next version cut (and count [`Path::parts`] instead):
-	/// the previous release splits at every `/`, escaped or not, and its decoder refuses a
-	/// path past 32 parts by that count by ending the whole announce stream. So until it is
-	/// gone, the limit counts every `/`, which is never fewer than the segments.
-	pub(crate) fn depth(&self) -> usize {
-		self.as_str().split_terminator('/').count()
 	}
 
 	/// Iterate over the segments of the path, split only at a `/` no `\` escapes, each still
@@ -342,7 +380,7 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::Path;
+	/// use kixel_net::Path;
 	///
 	/// let path = Path::from_static(r"foo/bar\/baz");
 	/// assert_eq!(path.parts().collect::<Vec<_>>(), ["foo", r"bar\/baz"]);
@@ -356,7 +394,7 @@ impl Path {
 
 	/// Whether a segment starts with `.`, which hides the path from announce
 	/// discovery below the requested prefix.
-	pub(crate) fn is_hidden(&self) -> bool {
+	pub fn is_hidden(&self) -> bool {
 		self.parts().any(|part| part.starts_with('.'))
 	}
 
@@ -392,7 +430,7 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::Path;
+	/// use kixel_net::Path;
 	///
 	/// let base = Path::from_static("foo");
 	/// let joined = base.join(&Path::from_static("bar"))?;
@@ -400,7 +438,7 @@ impl Path {
 	///
 	/// // The empty path is the identity.
 	/// assert_eq!(base.join(&Path::empty())?.as_str(), "foo");
-	/// # Ok::<(), moq_net::path::Error>(())
+	/// # Ok::<(), kixel_net::path::Error>(())
 	/// ```
 	pub fn join(&self, other: &Path) -> Result<Path, Error> {
 		if self.is_empty() {
@@ -412,14 +450,14 @@ impl Path {
 		}
 	}
 
-	// `join` where the result is known to fit, like a prefix and the suffix split from
-	// one path. Panics otherwise, since that breaks an internal invariant.
-	pub(crate) fn rejoin(&self, other: &Path) -> Path {
+	/// `join` where the result is known to fit, like a prefix and the suffix split from
+	/// one path. Panics otherwise, since that breaks an internal invariant.
+	pub fn rejoin(&self, other: &Path) -> Path {
 		self.join(other).expect("a rejoined path fits")
 	}
 
 	// `a/b` for two non-empty valid paths, built in place.
-	pub(crate) fn concat(a: &str, b: &str) -> Result<Path, Error> {
+	fn concat(a: &str, b: &str) -> Result<Path, Error> {
 		let len = a.len() + 1 + b.len();
 		if len > Self::MAX_BYTES {
 			return Err(Error::TooLong);
@@ -461,13 +499,13 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::{Path, path::Relative};
+	/// use kixel_net::{Path, path::Relative};
 	///
 	/// let base = Path::from_static("a/b/c");
 	/// assert_eq!(base.resolve(&Relative::new("./d")?)?.as_str(), "a/b/d");
 	/// assert_eq!(base.resolve(&Relative::new(".")?)?.as_str(), "a/b");
 	/// assert_eq!(base.resolve(&Relative::new("../d")?)?.as_str(), "a/d");
-	/// # Ok::<(), moq_net::path::Error>(())
+	/// # Ok::<(), kixel_net::path::Error>(())
 	/// ```
 	pub fn resolve(&self, rel: &Relative) -> Result<Path, Error> {
 		if rel.is_empty() {
@@ -535,7 +573,7 @@ impl Path {
 	///
 	/// # Examples
 	/// ```
-	/// use moq_net::Path;
+	/// use kixel_net::Path;
 	///
 	/// // The base names a broadcast, so its last segment is replaced, not descended into.
 	/// let base = Path::from_static("a/b");
@@ -584,11 +622,9 @@ impl Path {
 	}
 }
 
-// `root/path` for logs, without building the joined path.
-#[cfg(feature = "async")]
-pub(crate) struct Rooted<'a>(pub &'a Path, pub &'a Path);
+/// Formats `root/path` for logs without allocating the joined path.
+pub struct Rooted<'a>(pub &'a Path, pub &'a Path);
 
-#[cfg(feature = "async")]
 impl Display for Rooted<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match (self.0.is_empty(), self.1.is_empty()) {
@@ -599,8 +635,8 @@ impl Display for Rooted<'_> {
 	}
 }
 
-// An entry point's path argument, failing with the entry point's own error type.
-pub(crate) fn convert<E>(path: impl TryInto<Path, Error: Into<E>>) -> Result<Path, E> {
+/// Convert an entry point's path argument, failing with the caller's error type.
+pub fn convert<E>(path: impl TryInto<Path, Error: Into<E>>) -> Result<Path, E> {
 	path.try_into().map_err(Into::into)
 }
 
@@ -700,85 +736,11 @@ impl Display for Path {
 	}
 }
 
-impl From<Error> for DecodeError {
-	fn from(err: Error) -> Self {
-		match err {
-			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
-				DecodeError::InvalidValue
-			}
-		}
-	}
-}
-
-impl From<Error> for crate::Error {
-	fn from(err: Error) -> Self {
-		match err {
-			Error::TooLong | Error::TooDeep => crate::Error::BoundsExceeded(crate::BoundsExceeded),
-			err => crate::Error::Path(err),
-		}
-	}
-}
-
-impl<'a, V> Decode<'a, V> for Path {
-	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
-		// Borrowed from the wire bytes, so the path's own copy is the only one.
-		let path = Path::new(r.str()?)?;
-		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
-		if path.depth() > Path::MAX_PARTS {
-			return Err(DecodeError::BoundsExceeded);
-		}
-		Ok(path)
-	}
-}
-
-impl<V> Encode<V> for Path {
-	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
-		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
-		if self.depth() > Path::MAX_PARTS {
-			return Err(EncodeError::BoundsExceeded);
-		}
-		w.string(self.as_str())
-	}
-}
-
-/// A grant's prefixes as a count and each one's text, as AUTH_OK carries them.
-impl<V> Encode<V> for Prefixes {
-	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
-		w.varint(self.len() as u64)?;
-		for prefix in self {
-			w.string(prefix.as_str())?;
-		}
-		Ok(())
-	}
-}
-
-impl<'a, V> Decode<'a, V> for Prefixes {
-	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
-		let count = r.varint()?;
-		// No preallocation: the count is peer-controlled, and the message size limit
-		// is what bounds how many prefixes actually fit.
-		let mut prefixes = Vec::new();
-		for _ in 0..count {
-			// A wildcard is refused like any other malformed prefix.
-			let prefix = Prefix::try_from(r.string()?).map_err(|_| DecodeError::InvalidValue)?;
-			prefixes.push(prefix);
-		}
-		// Reduce once, in one sort, so a peer's count never turns into quadratic work.
-		Ok(prefixes.into_iter().collect())
-	}
-}
-
-/// A relative broadcast path, used to reference one broadcast from another broadcast's content.
+/// A relative path, used to reference one path from another.
 ///
-/// Unlike [`Path`] (which is a complete reference within the broadcast namespace),
+/// Unlike [`Path`] (which is a complete reference within the namespace),
 /// `Relative` may contain `.` and `..` segments to walk the namespace and is meaningful
-/// only when resolved against a base [`Path`] via [`Path::resolve`]. The hang catalog uses it
-/// to point a rendition at a track published in a sibling broadcast (e.g. `./source`).
-///
-/// `Relative` has no `Encode`/`Decode` impl, so it never appears in announce/subscribe
-/// frames. It does serialize via serde for off-wire use (e.g. as a field inside a catalog
-/// JSON payload, which itself travels as a track).
+/// only when resolved against a base [`Path`] via [`Path::resolve`].
 ///
 /// It is spelled like a [`Path`], so a leading, trailing, or doubled `/` or a lone `\` is
 /// refused rather than collapsed, and an escaped `/` never splits a segment. Redundant `.` segments are stripped on creation. A reference
@@ -787,7 +749,7 @@ impl<'a, V> Decode<'a, V> for Prefixes {
 ///
 /// # Examples
 /// ```
-/// use moq_net::{Path, path::Relative};
+/// use kixel_net::{Path, path::Relative};
 ///
 /// let rel = Relative::new("./source")?;
 /// assert_eq!(Path::from_static("a/b").resolve(&rel)?.as_str(), "a/source");
@@ -798,7 +760,7 @@ impl<'a, V> Decode<'a, V> for Prefixes {
 ///
 /// // An empty segment is refused, not collapsed.
 /// assert!(Relative::new("./a/").is_err());
-/// # Ok::<(), moq_net::path::Error>(())
+/// # Ok::<(), kixel_net::path::Error>(())
 /// ```
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Default)]
 pub struct Relative(Path);

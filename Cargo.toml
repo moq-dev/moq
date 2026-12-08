@@ -20,6 +20,7 @@ members = [
 default-members = [
     "rs/kio",
     "rs/kio/macros",
+    "rs/kixel-net",
     "rs/kongest",
     "rs/kuic",
     "rs/kuic-sock",
@@ -123,6 +124,7 @@ jni = "0.22"
 jsonwebtoken = "12"
 kio = { version = "0.7.0", path = "rs/kio" }
 kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
+kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false }
 # An exhaustive model checker for pure state machines, published from kixel-ai/rust2.
 kla = "0.3.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.

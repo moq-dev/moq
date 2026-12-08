@@ -172,7 +172,7 @@ impl Minted {
 		let mut minted = self.0.lock();
 		let (identity, holders) = minted
 			.entry(path.clone())
-			.or_insert_with(|| (crate::Identity::minted(), 0));
+			.or_insert_with(|| (crate::identity::minted(), 0));
 		*holders += 1;
 		identity.clone()
 	}

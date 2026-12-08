@@ -34,7 +34,7 @@ const ME: NodeName = NodeName {
 /// The checked-in samples, which `ROUTE_VECTORS=write` regenerates.
 fn vectors_path(file: &str) -> PathBuf {
 	PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("verify/route-algebra")
+		.join("../moq-net/verify/route-algebra")
 		.join(file)
 }
 

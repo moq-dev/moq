@@ -8,7 +8,7 @@ use std::{
 use crate::Path;
 
 /// Whether `path` is `prefix` or lies below it, matching whole segments.
-pub(crate) fn within(path: &Path, prefix: &Path) -> bool {
+pub fn within(path: &Path, prefix: &Path) -> bool {
 	path.has_prefix(prefix)
 }
 
@@ -49,30 +49,30 @@ impl RangeBounds<str> for Descendants {
 }
 
 /// The entries of `map` strictly below `prefix`, as one range.
-pub(crate) fn below<'a, V>(map: &'a BTreeMap<Path, V>, prefix: &Path) -> impl Iterator<Item = (&'a Path, &'a V)> {
+pub fn below<'a, V>(map: &'a BTreeMap<Path, V>, prefix: &Path) -> impl Iterator<Item = (&'a Path, &'a V)> {
 	map.range::<str, _>(Descendants::new(prefix))
 }
 
 /// The paths in `set` at or below `prefix`, without walking its siblings.
-pub(crate) fn within_set<'a>(set: &'a BTreeSet<Path>, prefix: &Path) -> impl Iterator<Item = &'a Path> {
+pub fn within_set<'a>(set: &'a BTreeSet<Path>, prefix: &Path) -> impl Iterator<Item = &'a Path> {
 	set.get(prefix)
 		.into_iter()
 		.chain(set.range::<str, _>(Descendants::new(prefix)))
 }
 
 /// `path` and every prefix above it, the root first.
-pub(crate) fn ancestors(path: &Path) -> impl DoubleEndedIterator<Item = Path> + '_ {
+pub fn ancestors(path: &Path) -> impl DoubleEndedIterator<Item = Path> + '_ {
 	(0..=path.parts().count()).filter_map(|n| path.head(n))
 }
 
 /// Whether `path` lies within any of `regions`: one lookup per segment.
-pub(crate) fn within_any(path: &Path, regions: &BTreeSet<Path>) -> bool {
+pub fn within_any(path: &Path, regions: &BTreeSet<Path>) -> bool {
 	heads(path).any(|head| regions.contains(head))
 }
 
 /// `path` and every prefix above it, the root first, as the strings a `Path`-keyed
 /// map is looked up by.
-pub(crate) fn heads(path: &Path) -> impl Iterator<Item = &str> {
+pub fn heads(path: &Path) -> impl Iterator<Item = &str> {
 	let s = path.as_str();
 	let ends = path.parts().scan(0, |end, part| {
 		*end += part.len() + usize::from(*end > 0);

@@ -1,3 +1,5 @@
+//! Stream identities that remain stable across routes.
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ pub struct InvalidIdentity(&'static str);
 
 /// The most UTF-8 bytes an identity holds: room for a public key in any common text encoding
 /// (hex, base64url, `did:key`, or a JWK) while bounding what a claim makes a relay hold.
-pub(crate) const MAX_LEN: usize = 256;
+pub const MAX_LEN: usize = 256;
 
 impl Identity {
 	/// A fresh random identity, for a new stream.
@@ -34,23 +36,6 @@ impl Identity {
 
 	fn named(text: Arc<str>) -> Self {
 		Self { text, minted: false }
-	}
-
-	/// A fresh identity a session mints for a route its wire delivered without one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn minted() -> Self {
-		Self {
-			text: random().into(),
-			minted: true,
-		}
-	}
-
-	/// An identity a lite-07 peer carried, keeping whether a session minted it.
-	pub(crate) fn decoded(text: &str, minted: bool) -> Result<Self, InvalidIdentity> {
-		Ok(Self {
-			minted,
-			..text.parse()?
-		})
 	}
 
 	/// The identity's text, which alone does not tell a minted identity from a named one.
@@ -66,6 +51,28 @@ impl Identity {
 	pub fn is_minted(&self) -> bool {
 		self.minted
 	}
+}
+
+/// A fresh identity a wire session mints for a route whose wire delivered none.
+///
+/// Only protocol sessions should call this; applications name identities via
+/// [`Identity::random`] or parsing.
+pub fn minted() -> Identity {
+	Identity {
+		text: random().into(),
+		minted: true,
+	}
+}
+
+/// An identity decoded off a wire, preserving whether a session minted it.
+///
+/// Only wire decoders should call this; applications parse named identities via
+/// [`FromStr`].
+pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
+	Ok(Identity {
+		minted,
+		..text.parse()?
+	})
 }
 
 /// 128 random bits as hex, from the ambient generator so a simulated run replays them.

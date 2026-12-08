@@ -1,3 +1,5 @@
+//! Node identifiers for origins and session peers.
+
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -5,11 +7,7 @@ use rand::RngExt;
 
 /// Names one node: an origin, or the peer at the other end of a session.
 ///
-/// Every node id in the API has this type. An origin has one
-/// ([`origin::Producer::node`](crate::origin::Producer::node)), a session assigns one to
-/// its peer (`Session::peer_node`), a route reports the one of the session it entered
-/// through ([`RouteInfo::peer_node`](crate::origin::RouteInfo::peer_node)), and a peer may
-/// declare its own in the handshake. A node id is never 0, which the wire reserves for
+/// Every node id in the API has this type. A node id is never 0, which the wire reserves for
 /// "no identity".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(NonZeroU64);
@@ -38,12 +36,11 @@ impl NodeId {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl NodeId {
 	/// The node a test session assigns its peer when the test doesn't care which: far from
 	/// the small ids tests give origins and hops, so it never excludes one of theirs.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) const TEST_PEER: Self = Self(NonZeroU64::new(0x7e57_9ee2).unwrap());
+	pub const TEST_PEER: Self = Self(NonZeroU64::new(0x7e57_9ee2).unwrap());
 }
 
 impl From<NonZeroU64> for NodeId {
