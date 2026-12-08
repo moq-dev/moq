@@ -92,7 +92,7 @@ mod slots;
 mod spaces;
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) use spaces::Retransmits;
-use spaces::{PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
 
 mod stats;
 use stats::Counters;
@@ -212,12 +212,13 @@ pub(crate) struct Conn<R: Route> {
 	draining_reported: bool,
 	/// Whether the spin bit is in use for this connection
 	spin_enabled: bool,
-	/// Packet number spaces: initial, handshake, 1-RTT
+	/// What each encryption level keeps, whatever path its packets take: initial, handshake, 1-RTT.
+	/// Each path numbers its packets in its own spaces.
 	spaces: [PacketSpace; 3],
 	/// Highest usable packet number space
 	highest_space: SpaceId,
 	/// 1-RTT keys used prior to a key update
-	prev_crypto: Option<PrevCrypto>,
+	prev_crypto: Option<PrevCrypto<R::Path>>,
 	/// 1-RTT keys to be used for the next key update
 	///
 	/// These are generated in advance to prevent timing attacks and/or DoS by third-party attackers
@@ -301,7 +302,7 @@ impl<R: Route> Conn<R> {
 		let side = connection_side.side();
 		let initial_space = PacketSpace {
 			crypto: Some(crypto.initial_keys(init_cid, side)),
-			..PacketSpace::new(now)
+			..PacketSpace::new()
 		};
 		let state = State::Handshake(state::Handshake {
 			rem_cid_set: side.is_server(),
@@ -324,7 +325,7 @@ impl<R: Route> Conn<R> {
 				now,
 				if pref_addr_cid.is_some() { 2 } else { 1 },
 			),
-			paths: R::Paths::new(Path::new(path, R::PathState::new(now))),
+			paths: R::Paths::new(Path::new(path, R::Spaces::with_handshake(now), R::PathState::new(now))),
 			path_counter: 0,
 			allow_mtud,
 			state,
@@ -344,7 +345,7 @@ impl<R: Route> Conn<R> {
 			endpoint_events: VecDeque::new(),
 			draining_reported: false,
 			spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
-			spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
+			spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
 			highest_space: SpaceId::Initial,
 			prev_crypto: None,
 			next_crypto: None,
@@ -644,21 +645,28 @@ impl<R: Route> Conn<R> {
 		}
 
 		// If we need to send a probe, make sure we have something to send.
-		for space in SpaceId::iter() {
+		let has_handshake = self.paths[path].spaces.has(SpaceId::Initial);
+		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
 			if space != SpaceId::Data {
-				self.spaces[space].maybe_queue_probe(false, false, &mut self.streams);
+				let pending = &mut self.spaces[space].pending;
+				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, &mut self.streams);
 				continue;
 			}
 
+			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
 			let has_ack_eliciting_data = self.can_send_1rtt(
 				path,
-				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(
-					self.predict_1rtt_overhead(Some(self.packet_number_filter.peek(&self.spaces[SpaceId::Data]))),
-				),
+				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(path, Some(pn))),
 			);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
-			self.spaces[space].maybe_queue_probe(request_immediate_ack, has_ack_eliciting_data, &mut self.streams);
+			let pending = &mut self.spaces[space].pending;
+			self.paths[path].spaces[space].maybe_queue_probe(
+				pending,
+				request_immediate_ack,
+				has_ack_eliciting_data,
+				&mut self.streams,
+			);
 		}
 
 		// Check whether we need to send a close message
@@ -688,7 +696,10 @@ impl<R: Route> Conn<R> {
 			&& self.side.is_client()
 			&& self.highest_space == SpaceId::Data
 			&& self.spaces[SpaceId::Handshake].crypto.is_some()
-			&& self.spaces[SpaceId::Handshake].unacked_crypto().next().is_some();
+			&& self.spaces[SpaceId::Handshake]
+				.unacked_crypto(&self.paths[path].spaces[SpaceId::Handshake])
+				.next()
+				.is_some();
 
 		// Check whether we need to send an ACK_FREQUENCY frame
 		// A lost frame already queued its retransmission, which this must not clear
@@ -749,8 +760,8 @@ impl<R: Route> Conn<R> {
 			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
-			let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
-			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
 
 			// Is there data or a close message to send in this space?
 			let can_send = self.space_can_send(path, space_id, frame_space_1rtt);
@@ -787,9 +798,10 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 
+			let numbers = &self.paths[path].spaces[space_id];
 			let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
-				|| self.spaces[space_id].ping_pending
-				|| self.spaces[space_id].immediate_ack_pending;
+				|| numbers.ping_pending
+				|| numbers.immediate_ack_pending;
 			if space_id == SpaceId::Data {
 				ack_eliciting |= self.can_send_1rtt(path, frame_space_1rtt) || bandwidth_probe;
 			}
@@ -852,7 +864,7 @@ impl<R: Route> Conn<R> {
 					// size, which can exceed what is left.
 					let owes_probe = num_datagrams == 0
 						&& space_id == SpaceId::Handshake
-						&& self.spaces[SpaceId::Handshake].loss_probes > 0;
+						&& self.paths[path].spaces[SpaceId::Handshake].loss_probes > 0;
 					let probe_space = owes_probe.then(|| self.handshake_probe_space());
 					match probe_space {
 						Some(space)
@@ -879,7 +891,7 @@ impl<R: Route> Conn<R> {
 				// (see https://github.com/quinn-rs/quinn/issues/2785)
 				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
 				// §2), so the window holds it too, though the pacer lets an ACK out at once.
-				if (ack_eliciting || padded) && self.spaces[space_id].loss_probes == 0 && !close {
+				if (ack_eliciting || padded) && self.paths[path].spaces[space_id].loss_probes == 0 && !close {
 					debug_assert!(untracked_bytes <= segment_size as u64);
 
 					// A bandwidth probe held back leaves the sender limited by the probe, as
@@ -1008,7 +1020,8 @@ impl<R: Route> Conn<R> {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
-							let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+							let frame_space_1rtt =
+								segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
 							if self.space_can_send(path, space_id, frame_space_1rtt).is_empty() {
 								break;
 							}
@@ -1017,14 +1030,14 @@ impl<R: Route> Conn<R> {
 				}
 
 				// ACKs going alone are no probe, so they leave the probe to a later datagram
-				let probe = !held && self.spaces[space_id].loss_probes > 0;
+				let probe = !held && self.paths[path].spaces[space_id].loss_probes > 0;
 				datagram_cleared = ack_eliciting || padded || close || probe;
 
 				// Allocate space for another datagram
 				let next_datagram_size_limit = match probe {
 					false => segment_size,
 					true => {
-						self.spaces[space_id].loss_probes -= 1;
+						self.paths[path].spaces[space_id].loss_probes -= 1;
 						// Clamp the datagram to at most the minimum MTU to ensure that loss probes
 						// can get through and enable recovery even if the path MTU has shrank
 						// unexpectedly.
@@ -1059,7 +1072,7 @@ impl<R: Route> Conn<R> {
 				// datagram, if the window holds it: one behind a bare ACK was never checked.
 				if ack_eliciting
 					&& !close && !datagram_cleared
-					&& self.spaces[space_id].loss_probes == 0
+					&& self.paths[path].spaces[space_id].loss_probes == 0
 					&& self.paths[path].data.in_flight.bytes + untracked_bytes
 						> self.paths[path].data.congestion.window()
 				{
@@ -1123,15 +1136,16 @@ impl<R: Route> Conn<R> {
 				// a better approximate on what data has been processed. This is
 				// especially important with ack delay, since the peer might not
 				// have gotten any other ACK for the data earlier on.
-				if !self.spaces[space_id].pending_acks.ranges().is_empty() {
+				let p = &mut self.paths[path];
+				if !p.spaces[space_id].pending_acks.ranges().is_empty() {
 					// Reserve room for CONNECTION_CLOSE even when an Initial token leaves
 					// little space after the header.
 					Self::try_populate_acks(
 						now,
-						self.paths[path].receiving_ecn,
+						p.receiving_ecn,
 						None,
 						&mut SentFrames::default(),
-						&mut self.spaces[space_id],
+						&mut p.spaces[space_id],
 						buf,
 						&mut self.stats.frame_tx,
 						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
@@ -1146,16 +1160,17 @@ impl<R: Route> Conn<R> {
 				// the negotiated suite, so the 1-RTT tag is as long as this one.
 				// Nothing is dequeued, so a close resent for a lost flight carries it again.
 				let finished = &self.spaces[space_id];
+				let finished_numbers = &self.paths[path].spaces[space_id];
 				let carry_finished = finish_first
 					&& space_id == SpaceId::Handshake
 					&& buf.len()
 						+ finished
-							.unacked_crypto()
+							.unacked_crypto(finished_numbers)
 							.map(|frame| frame::Crypto::SIZE_BOUND + frame.data.len())
 							.sum::<usize>() + MIN_PACKET_SPACE
 						+ builder.tag_len <= builder.max_size;
 				if carry_finished {
-					for frame in finished.unacked_crypto() {
+					for frame in finished.unacked_crypto(finished_numbers) {
 						trace!("CRYPTO: off {} len {}", frame.offset, frame.data.len());
 						frame.encode(buf);
 						self.stats.frame_tx.crypto += 1;
@@ -1255,7 +1270,7 @@ impl<R: Route> Conn<R> {
 			challenge_datagram |= sent.path_challenge;
 
 			if sent.largest_acked.is_some() {
-				self.spaces[space_id].pending_acks.acks_sent();
+				self.paths[path].spaces[space_id].pending_acks.acks_sent();
 				// The timer and the bundling delay belong to 1-RTT ACKs alone
 				if space_id == SpaceId::Data {
 					self.paths[path].timers.stop(PathTimer::MaxAckDelay);
@@ -1494,7 +1509,7 @@ impl<R: Route> Conn<R> {
 			// No keys available for this space
 			return SendableFrames::empty();
 		}
-		let mut can_send = self.spaces[space_id].can_send(&self.streams);
+		let mut can_send = self.spaces[space_id].can_send(&self.paths[path].spaces[space_id], &self.streams);
 		if space_id == SpaceId::Data {
 			can_send.other |= self.can_send_1rtt(path, frame_space_1rtt);
 		}
@@ -1716,7 +1731,9 @@ impl<R: Route> Conn<R> {
 				PathTimer::MaxAckDelay => {
 					trace!("max ack delay reached");
 					// This timer is only armed in the Data space
-					self.spaces[SpaceId::Data].pending_acks.on_max_ack_delay_timeout()
+					self.paths[path].spaces[SpaceId::Data]
+						.pending_acks
+						.on_max_ack_delay_timeout()
 				}
 			}
 		}
@@ -1822,7 +1839,8 @@ impl<R: Route> Conn<R> {
 	///
 	/// Causes an ACK-eliciting packet to be transmitted.
 	pub(crate) fn ping(&mut self) {
-		self.spaces[self.highest_space].ping_pending = true;
+		let path = R::data_path(self);
+		self.paths[path].spaces[self.highest_space].ping_pending = true;
 	}
 
 	/// Update traffic keys spontaneously
@@ -1912,8 +1930,10 @@ impl<R: Route> Conn<R> {
 		self.paths[path].data.reset(now, self.rng.random(), &self.config);
 		bandwidth_probe::report_target(&mut *self.paths[path].data.congestion, self.bandwidth_probe.target());
 		// The rebuilt controller never sees state the old one gave packets still in flight.
-		for space in SpaceId::iter() {
-			for info in self.spaces[space].sent_packets.values_mut() {
+		let spaces = &mut self.paths[path].spaces;
+		let has_handshake = spaces.has(SpaceId::Initial);
+		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
+			for info in spaces[space].sent_packets.values_mut() {
 				info.congestion = None;
 			}
 		}
@@ -2025,7 +2045,7 @@ impl<R: Route> Conn<R> {
 		space: SpaceId,
 		ack: frame::Ack,
 	) -> Result<(), TransportError> {
-		if ack.largest >= self.spaces[space].next_packet_number {
+		if ack.largest >= self.paths[path].spaces[space].next_packet_number {
 			return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
 		}
 		// Receive times by packet number, in microseconds since the peer's basis, as we advertise
@@ -2043,9 +2063,9 @@ impl<R: Route> Conn<R> {
 		// Whether the largest acknowledged packet is new, and whether we still know when it was
 		// sent. A forgotten ACK-only packet, or one declared lost, has no send time, so it yields
 		// no RTT sample.
-		let largest_before = self.spaces[space].largest_acked_packet;
+		let largest_before = self.paths[path].spaces[space].largest_acked_packet;
 		let (new_largest, largest_tracked) = {
-			let space = &mut self.spaces[space];
+			let space = &mut self.paths[path].spaces[space];
 			if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
 				space.largest_acked_packet = Some(ack.largest);
 				let info = space.sent_packets.get(ack.largest);
@@ -2058,16 +2078,17 @@ impl<R: Route> Conn<R> {
 			}
 		};
 
-		if self.detect_spurious_loss(path, &ack, space, largest_before) {
-			self.paths[path].stats.spurious_congestion_events += 1;
-			self.paths[path].data.congestion.on_spurious_loss();
+		let p = &mut self.paths[path];
+		if p.spurious_loss(&ack, space, largest_before) {
+			p.stats.spurious_congestion_events += 1;
+			p.data.congestion.on_spurious_loss();
 		}
 
 		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
 		let mut newly_acked = ArrayRangeSet::new();
 		for range in ack.iter() {
 			self.packet_number_filter.check_ack(space, range.clone())?;
-			for (pn, _) in self.spaces[space].sent_packets.range(range) {
+			for (pn, _) in self.paths[path].spaces[space].sent_packets.range(range) {
 				newly_acked.insert_one(pn);
 			}
 		}
@@ -2089,7 +2110,7 @@ impl<R: Route> Conn<R> {
 		let mut acked = mem::take(&mut self.acked);
 		acked.clear();
 		for packet in newly_acked.elts() {
-			if let Some(info) = self.spaces[space].sent_packets.remove(packet) {
+			if let Some(info) = self.paths[path].spaces[space].sent_packets.remove(packet) {
 				if let Some(acked) = info.largest_acked {
 					if let State::Handshake(state) = &mut self.state {
 						state.ack_heard |= space == SpaceId::Handshake;
@@ -2099,13 +2120,13 @@ impl<R: Route> Conn<R> {
 					// our earlier ACKs were lost, but allows for simpler state tracking. See
 					// discussion at
 					// https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-					self.spaces[space].pending_acks.subtract_below(acked);
+					self.paths[path].spaces[space].pending_acks.subtract_below(acked);
 				}
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.paths[path].data.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
 				if info.ecn && !this_path {
-					self.spaces[space].on_prior_path_acked(ack.ecn);
+					self.paths[path].spaces[space].on_prior_path_acked(ack.ecn);
 				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
@@ -2138,11 +2159,11 @@ impl<R: Route> Conn<R> {
 					Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
 				)
 			};
-			let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-			self.paths[path].data.rtt.update(ack_delay, rtt);
-			if self.paths[path].data.first_packet_after_rtt_sample.is_none() {
-				self.paths[path].data.first_packet_after_rtt_sample =
-					Some((space, self.spaces[space].next_packet_number));
+			let p = &mut self.paths[path];
+			let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
+			p.data.rtt.update(ack_delay, rtt);
+			if p.data.first_packet_after_rtt_sample.is_none() {
+				p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
 			}
 		}
 
@@ -2184,93 +2205,29 @@ impl<R: Route> Conn<R> {
 		Ok(())
 	}
 
-	/// `largest_before` is the largest packet acknowledged before this ACK, so how far past a
-	/// late packet the peer's ACKs had reached.
-	fn detect_spurious_loss(
-		&mut self,
-		path: R::Path,
-		ack: &frame::Ack,
-		space: SpaceId,
-		largest_before: Option<u64>,
-	) -> bool {
-		let data = &mut self.paths[path].data;
-		let generation = data.generation();
-		let space = &mut self.spaces[space];
-
-		if space.lost_packets.is_empty() {
-			return false;
-		}
-
-		let mut answered = false;
-		for range in ack.iter() {
-			let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
-
-			for pn in spurious_losses {
-				// A late packet still carried its mark into the peer's counts
-				let lost = space.lost_packets.remove(pn).expect("listed above");
-				if lost.ecn_path.is_some_and(|path| path != generation) {
-					space.on_prior_path_acked(ack.ecn);
-				}
-				if lost.congestion_path == Some(generation) {
-					answered = true;
-					// The path delivered it this far behind a later packet, so a gap that deep is
-					// reordering there, not loss. The time threshold still bounds detection.
-					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
-					data.reordering = cmp::max(data.reordering, overtaken);
-				}
-			}
-		}
-
-		// Once this ACK covers every loss this path's controller answered, its response was
-		// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
-		// of one would undo an unrelated cut.
-		answered
-			&& !space
-				.lost_packets
-				.range(..)
-				.any(|(_, lost)| lost.congestion_path == Some(generation))
-	}
-
-	/// Drain lost packets that we reasonably think will never arrive
-	///
-	/// The current criterion is copied from `msquic`:
-	/// discard packets that were sent earlier than 2 probe timeouts ago.
-	fn drain_lost_packets(&mut self, now: Instant, path: R::Path, space: SpaceId) {
-		let two_pto = 2 * self.paths[path].data.rtt.pto_base();
-
-		// Packets are sent, and so declared lost, in send-time order.
-		let lost_packets = &mut self.spaces[space].lost_packets;
-		while let Some((_, info)) = lost_packets.first()
-			&& now.saturating_duration_since(info.time_sent) > two_pto
-		{
-			lost_packets.pop_first();
-		}
-	}
-
 	/// Process a new ECN block from an in-order ACK
 	fn process_ecn(&mut self, now: Instant, path: R::Path, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
-		match self.spaces[space].detect_ecn(newly_acked, ecn) {
+		let p = &mut self.paths[path];
+		let numbers = &mut p.spaces[space];
+		match numbers.detect_ecn(newly_acked, ecn) {
 			Err(e) => {
 				debug!("halting ECN due to verification failure: {}", e);
-				self.paths[path].data.sending_ecn = false;
+				p.data.sending_ecn = false;
 				// Wipe out the existing value because it might be garbage and could interfere with
 				// future attempts to use ECN on new paths.
-				self.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
+				numbers.ecn_feedback = frame::EcnCounts::ZERO;
 			}
 			Ok(false) => {}
 			// The marks may be the earlier path's, whose controller this path's never answers for
-			Ok(true) if ecn.ce <= self.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
+			Ok(true) if ecn.ce <= numbers.ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
 			// While the path validates, its controller hears no congestion signal, as it hears no
 			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
 			// pace at zero.
-			Ok(true) if self.paths[path].data.challenge.is_some() => {}
+			Ok(true) if p.data.challenge.is_some() => {}
 			Ok(true) => {
-				self.paths[path].stats.congestion_events += 1;
-				self.paths[path]
-					.data
-					.congestion
-					.on_ce(congestion::Ce::new(now, self.spaces[space].largest_acked_packet_sent));
+				let sent = numbers.largest_acked_packet_sent;
+				p.stats.congestion_events += 1;
+				p.data.congestion.on_ce(congestion::Ce::new(now, sent));
 			}
 		}
 	}
@@ -2316,7 +2273,7 @@ impl<R: Route> Conn<R> {
 			.end_packet
 			.as_ref()
 			.expect("update not acknowledged yet")
-			.1;
+			.2;
 		self.timers.set(
 			Timer::KeyDiscard,
 			start.saturating_add(self.pto(R::data_path(self), space) * 3),
@@ -2324,7 +2281,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn on_loss_detection_timeout(&mut self, now: Instant, path: R::Path) {
-		if let Some((_, pn_space)) = self.loss_time_and_space() {
+		if let Some((_, pn_space)) = self.loss_time_and_space(path) {
 			// Time threshold loss Detection
 			self.detect_lost_packets(now, path, pn_space, false);
 			self.set_loss_detection_timer(now, path);
@@ -2352,7 +2309,8 @@ impl<R: Route> Conn<R> {
 			// Conventional loss probe
 			_ => 2,
 		};
-		self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
+		let numbers = &mut self.paths[path].spaces[space];
+		numbers.loss_probes = numbers.loss_probes.saturating_add(count);
 		if space != SpaceId::Data {
 			// The whole unacknowledged handshake flight goes in the probe, both spaces coalesced
 			// (RFC 9002 §6.2.4), rather than the fired space's oldest packet padded out: a server
@@ -2361,10 +2319,11 @@ impl<R: Route> Conn<R> {
 			self.requeue_crypto(SpaceId::Initial);
 			self.requeue_crypto(SpaceId::Handshake);
 		}
-		self.paths[path].probe_when_heard = space == SpaceId::Data
-			&& self.spaces[space].time_of_last_ack_eliciting_packet.is_some()
-			&& !self.paths[path].heard_since_sent;
-		self.paths[path].pto_count = self.paths[path].pto_count.saturating_add(1);
+		let p = &mut self.paths[path];
+		p.probe_when_heard = space == SpaceId::Data
+			&& p.spaces[space].time_of_last_ack_eliciting_packet.is_some()
+			&& !p.heard_since_sent;
+		p.pto_count = p.pto_count.saturating_add(1);
 		self.set_loss_detection_timer(now, path);
 	}
 
@@ -2399,7 +2358,8 @@ impl<R: Route> Conn<R> {
 				if space == SpaceId::Initial && self.requeue_crypto(space) {
 					true
 				} else if self.spaces[space].crypto.is_some() {
-					self.spaces[space].ping_pending = true;
+					// Only path 0 runs the handshake
+					self.paths[R::ZERO].spaces[space].ping_pending = true;
 					true
 				} else {
 					false
@@ -2419,7 +2379,8 @@ impl<R: Route> Conn<R> {
 			return false;
 		}
 		let mut recovered = VecDeque::new();
-		for packet in space.sent_packets.values_mut() {
+		// Only path 0 runs the handshake
+		for packet in self.paths[R::ZERO].spaces[space_id].sent_packets.values_mut() {
 			if packet.retransmits.get().is_some_and(|x| !x.crypto.is_empty()) {
 				recovered.extend(mem::take(&mut packet.retransmits.get_or_create().crypto));
 			}
@@ -2443,7 +2404,7 @@ impl<R: Route> Conn<R> {
 		let rtt = self.paths[path].data.rtt.conservative();
 		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
-		let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+		let largest_acked_packet = self.paths[path].spaces[pn_space].largest_acked_packet.unwrap();
 		let packet_threshold = u64::from(self.paths[path].data.reordering);
 		let mut size_of_lost_packets = 0u64;
 
@@ -2457,7 +2418,8 @@ impl<R: Route> Conn<R> {
 		let mut prev_packet = None;
 		let mut in_persistent_congestion = false;
 
-		let space = &mut self.spaces[pn_space];
+		let p = &mut self.paths[path];
+		let space = &mut p.spaces[pn_space];
 		space.loss_time = None;
 
 		for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
@@ -2486,7 +2448,7 @@ impl<R: Route> Conn<R> {
 								in_persistent_congestion = true;
 							}
 							// Persistent congestion must start after the first RTT sample
-							None if self.paths[path]
+							None if p
 								.data
 								.first_packet_after_rtt_sample
 								.is_some_and(|x| x < (pn_space, packet)) =>
@@ -2506,7 +2468,7 @@ impl<R: Route> Conn<R> {
 			prev_packet = Some(packet);
 		}
 
-		self.drain_lost_packets(now, path, pn_space);
+		p.drain_lost(now, pn_space);
 
 		// OnPacketsLost
 		if !lost_packets.is_empty() {
@@ -2516,7 +2478,7 @@ impl<R: Route> Conn<R> {
 			trace!("packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
 
 			for &packet in &lost_packets {
-				let info = self.spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
+				let info = self.paths[path].spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
 				// A packet from another path carries another controller's state. While the path
 				// validates, its controller hears no loss, as it hears no ACK (see
 				// `on_packet_acked`): losses alone read as a path that delivers nothing.
@@ -2547,7 +2509,7 @@ impl<R: Route> Conn<R> {
 					.mtud
 					.on_non_probe_lost(pn_space, packet, info.size);
 
-				self.spaces[pn_space].lost_packets.insert(
+				self.paths[path].spaces[pn_space].lost_packets.insert(
 					packet,
 					LostPacket {
 						time_sent: info.time_sent,
@@ -2584,17 +2546,19 @@ impl<R: Route> Conn<R> {
 
 		// Handle a lost MTU probe
 		for packet in lost_mtu_probes.into_iter().flatten() {
-			let info = self.spaces[SpaceId::Data].sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
 			let p = &mut self.paths[path];
+			let info = p.spaces[SpaceId::Data].sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
 			p.remove_in_flight(&info);
 			p.sent_data(info.path_generation).mtud.on_probe_lost();
 			self.paths[path].stats.lost_plpmtud_probes += 1;
 		}
 	}
 
-	fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {
+	fn loss_time_and_space(&self, path: R::Path) -> Option<(Instant, SpaceId)> {
+		let spaces = &self.paths[path].spaces;
 		SpaceId::iter()
-			.filter_map(|id| Some((self.spaces[id].loss_time?, id)))
+			.filter(|&id| spaces.has(id))
+			.filter_map(|id| Some((spaces[id].loss_time?, id)))
 			.min_by_key(|&(time, _)| time)
 	}
 
@@ -2612,8 +2576,9 @@ impl<R: Route> Conn<R> {
 		}
 
 		let mut result = None;
-		for space in SpaceId::iter() {
-			if !self.spaces[space].has_in_flight() {
+		let spaces = &self.paths[path].spaces;
+		for space in SpaceId::iter().filter(|&space| spaces.has(space)) {
+			if !spaces[space].has_in_flight() {
 				continue;
 			}
 			if space == SpaceId::Data {
@@ -2626,7 +2591,7 @@ impl<R: Route> Conn<R> {
 				// Include max_ack_delay and backoff for ApplicationData.
 				duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
 			}
-			let Some(last_ack_eliciting) = self.spaces[space].time_of_last_ack_eliciting_packet else {
+			let Some(last_ack_eliciting) = spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
 			};
 			let pto = last_ack_eliciting.saturating_add(duration);
@@ -2642,9 +2607,13 @@ impl<R: Route> Conn<R> {
 			return true;
 		}
 		// The server is guaranteed to have validated our address if any of our handshake or 1-RTT
-		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
-		self.spaces[SpaceId::Handshake].largest_acked_packet.is_some()
-			|| self.spaces[SpaceId::Data].largest_acked_packet.is_some()
+		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys. Only
+		// path 0 runs while the client cannot tell yet.
+		let numbers = &self.paths[R::ZERO].spaces;
+		numbers
+			.get(SpaceId::Handshake)
+			.is_some_and(|space| space.largest_acked_packet.is_some())
+			|| numbers[SpaceId::Data].largest_acked_packet.is_some()
 			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
@@ -2653,24 +2622,32 @@ impl<R: Route> Conn<R> {
 	///
 	/// A smaller Handshake probe stands in, and as a probe it is not held to the congestion
 	/// window. Without it, a server that lost the client's Finished and its ACKs waits for a
-	/// client probe that may never come.
+	/// client probe that may never come. Only path 0 runs the handshake.
 	fn defer_initial_probe(&mut self) {
-		let [initial, handshake, _] = &mut self.spaces;
-		if initial.loss_probes == 0 || handshake.crypto.is_none() || handshake.loss_probes > 0 {
+		let Some((initial, handshake)) = self.paths[R::ZERO].spaces.handshake_mut() else {
+			return;
+		};
+		if initial.loss_probes == 0 || self.spaces[SpaceId::Handshake].crypto.is_none() || handshake.loss_probes > 0 {
 			return;
 		}
 		initial.loss_probes -= 1;
 		handshake.loss_probes = 1;
 		// Probes were queued before this one moved, so it may have nothing to carry yet
-		handshake.maybe_queue_probe(false, false, &mut self.streams);
+		handshake.maybe_queue_probe(
+			&mut self.spaces[SpaceId::Handshake].pending,
+			false,
+			false,
+			&mut self.streams,
+		);
 	}
 
 	/// The least room a Handshake probe needs at this connection's actual sizes, excluding its
 	/// tag: the header and a PING padded for header protection sampling
 	fn handshake_probe_space(&self) -> usize {
-		let space = &self.spaces[SpaceId::Handshake];
-		let crypto = space.crypto.as_ref().unwrap();
-		let pn = PacketNumber::new(space.next_packet_number, space.largest_acked_packet.unwrap_or(0)).len();
+		// Only path 0 runs the handshake
+		let numbers = &self.paths[R::ZERO].spaces[SpaceId::Handshake];
+		let crypto = self.spaces[SpaceId::Handshake].crypto.as_ref().unwrap();
+		let pn = PacketNumber::new(numbers.next_packet_number, numbers.largest_acked_packet.unwrap_or(0)).len();
 		// flags + version + dcid len + dcid + scid len + scid + length + pn
 		let header = 1 + 4 + 1 + self.rem_cids.active().len() + 1 + self.handshake_cid.len() + 2 + pn;
 		let frames = (crypto.header.local.sample_size() + 4)
@@ -2687,7 +2664,7 @@ impl<R: Route> Conn<R> {
 			return;
 		}
 
-		if let Some((loss_time, _)) = self.loss_time_and_space() {
+		if let Some((loss_time, _)) = self.loss_time_and_space(path) {
 			// Time threshold loss detection.
 			self.paths[path].timers.set(PathTimer::LossDetection, loss_time);
 			return;
@@ -2750,7 +2727,7 @@ impl<R: Route> Conn<R> {
 		}
 		self.paths[path].receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
-			let space = &mut self.spaces[space_id];
+			let space = &mut self.paths[path].spaces[space_id];
 			space.ecn_counters += x;
 
 			if x.is_ce() {
@@ -2765,17 +2742,18 @@ impl<R: Route> Conn<R> {
 			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
 			self.discard_space(now, SpaceId::Initial);
 		}
-		let space = &mut self.spaces[space_id];
+		let p = &mut self.paths[path];
+		let space = &mut p.spaces[space_id];
 		space.pending_acks.insert_one(packet, now);
 		if space_id == SpaceId::Data
 			&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
 		{
-			log.received(packet, arrival, usize::from(self.paths[path].data.current_mtu()));
+			log.received(packet, arrival, usize::from(p.data.current_mtu()));
 		}
 		if packet >= space.rx_packet {
 			space.rx_packet = packet;
 			// Update outgoing spin bit, inverting iff we're the client
-			self.paths[path].spin = self.side.is_client() ^ spin;
+			p.spin = self.side.is_client() ^ spin;
 		}
 
 		self.qlog.emit_packet_received(packet, space_id, now, self.orig_rem_cid);
@@ -2848,7 +2826,7 @@ impl<R: Route> Conn<R> {
 		let Some(after) = self.probe_interval() else {
 			return;
 		};
-		let sent = self.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
+		let sent = self.paths[path].spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
 		match sent.and_then(|sent| sent.checked_add(after)).filter(|&at| at > now) {
 			Some(at) => self.paths[path].timers.set(PathTimer::KeepAlive, at),
 			None => {
@@ -2900,7 +2878,7 @@ impl<R: Route> Conn<R> {
 		p.keep_alive_probe = false;
 		if p.keep_alive_probes_sent.len() >= MAX_TRACKED_PROBES
 			&& let Some(old) = p.keep_alive_probes_sent.pop_front()
-			&& let Some(packet) = self.spaces[SpaceId::Data].sent_packets.remove(old)
+			&& let Some(packet) = p.spaces[SpaceId::Data].sent_packets.remove(old)
 		{
 			p.remove_in_flight(&packet);
 		}
@@ -3112,16 +3090,23 @@ impl<R: Route> Conn<R> {
 				*token = Bytes::new();
 			}
 		}
-		let sent_packets = self.spaces[space_id].discard();
+		self.spaces[space_id].discard();
 		// Only path 0 ran the handshake
 		let path = R::ZERO;
+		let p = &mut self.paths[path];
+		let sent_packets = p.spaces[space_id].discard();
 		for packet in sent_packets.into_values() {
-			self.paths[path].remove_in_flight(&packet);
+			p.remove_in_flight(&packet);
+		}
+		// Once the handshake is confirmed, which discards its keys after the Initial ones, the path
+		// keeps only its 1-RTT space. A Retry discards the Initial keys alone, and starts again.
+		if space_id == SpaceId::Handshake && self.spaces[SpaceId::Initial].crypto.is_none() {
+			p.spaces.end_handshake();
 		}
 		// Discarding keys is progress, so the backoff from probing the old space
 		// must not delay the next one (RFC 9002 A.11). A client never resets it on
 		// an Initial ACK, so this is where its handshake backoff ends.
-		self.paths[path].pto_count = 0;
+		p.pto_count = 0;
 		self.set_loss_detection_timer(now, path)
 	}
 
@@ -3209,7 +3194,7 @@ impl<R: Route> Conn<R> {
 		let decrypted = match packet {
 			None => Err(None),
 			Some(mut packet) => self
-				.decrypt_packet(now, &mut packet)
+				.decrypt_packet(now, path, &mut packet)
 				.map(move |number| (packet, number)),
 		};
 		let result = match decrypted {
@@ -3244,7 +3229,7 @@ impl<R: Route> Conn<R> {
 				};
 				let _guard = span.enter();
 
-				let is_duplicate = |n| self.spaces[packet.header.space()].dedup.insert(n);
+				let is_duplicate = |n| self.paths[path].spaces[packet.header.space()].dedup.insert(n);
 				if number.is_some_and(is_duplicate) {
 					debug!("discarding possible duplicate packet");
 					return;
@@ -3494,8 +3479,7 @@ impl<R: Route> Conn<R> {
 				self.rem_cids.update_initial_cid(rem_cid);
 				self.rem_handshake_cid = rem_cid;
 
-				let space = &mut self.spaces[SpaceId::Initial];
-				if let Some(info) = space.sent_packets.remove(0)
+				if let Some(info) = self.paths[path].spaces[SpaceId::Initial].sent_packets.remove(0)
 					&& let Some(acked) = self.on_packet_acked(path, info, None)
 				{
 					let acked = [acked];
@@ -3509,9 +3493,14 @@ impl<R: Route> Conn<R> {
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
 				self.spaces[SpaceId::Initial] = PacketSpace {
 					crypto: Some(self.crypto.initial_keys(rem_cid, self.side.side())),
-					next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
 					crypto_offset: client_hello.len() as u64,
-					..PacketSpace::new(now)
+					..PacketSpace::new()
+				};
+				// Packet numbers keep counting up past the Retry
+				let numbers = &mut self.paths[path].spaces[SpaceId::Initial];
+				*numbers = NumberSpace {
+					next_packet_number: numbers.next_packet_number,
+					..NumberSpace::new(now)
 				};
 				self.spaces[SpaceId::Initial].pending.crypto.push_back(frame::Crypto {
 					offset: 0,
@@ -3690,7 +3679,7 @@ impl<R: Route> Conn<R> {
 
 		if ack_eliciting {
 			// In the initial and handshake spaces, ACKs must be sent immediately
-			self.spaces[space].pending_acks.set_immediate_ack_required();
+			self.paths[path].spaces[space].pending_acks.set_immediate_ack_required();
 			// A peer probing without moving its handshake forward, by repeating its CRYPTO or
 			// with a PING, is missing some of ours (RFC 9002 §6.2.3)
 			if self.spaces[space].crypto_stream.bytes_read() == read {
@@ -3700,7 +3689,7 @@ impl<R: Route> Conn<R> {
 			&& self.side.is_server()
 			&& let State::Handshake(state) = &self.state
 			&& !state.ack_heard
-			&& !self.spaces[space].has_in_flight()
+			&& !self.paths[path].spaces[space].has_in_flight()
 			&& self.spaces[space].pending.crypto.is_empty()
 		{
 			// A client's ACK-only packet before its Finished, leaving it holding our whole flight,
@@ -3710,8 +3699,9 @@ impl<R: Route> Conn<R> {
 			// (RFC 9002 §6.2.1, §6.2.2.1), which can hold the Finished past a handshake timeout.
 			// RFC 9000 §13.2.1 forbids answering a non-ack-eliciting packet with another, so the
 			// ACK rides with a PING; the exchange ends once the client acknowledges one.
-			self.spaces[space].pending_acks.set_immediate_ack_required();
-			self.spaces[space].ping_pending = true;
+			let numbers = &mut self.paths[path].spaces[space];
+			numbers.pending_acks.set_immediate_ack_required();
+			numbers.ping_pending = true;
 		}
 
 		self.write_crypto();
@@ -3961,7 +3951,7 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::AckFrequency(ack_frequency) => {
 					// This frame can only be sent in the Data space
-					let space = &mut self.spaces[SpaceId::Data];
+					let space = &mut self.paths[path].spaces[SpaceId::Data];
 
 					if !self
 						.ack_frequency
@@ -3982,7 +3972,9 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::ImmediateAck => {
 					// This frame can only be sent in the Data space
-					self.spaces[SpaceId::Data].pending_acks.set_immediate_ack_required();
+					self.paths[path].spaces[SpaceId::Data]
+						.pending_acks
+						.set_immediate_ack_required();
 				}
 				Frame::HandshakeDone => {
 					if self.side.is_server() {
@@ -4016,16 +4008,17 @@ impl<R: Route> Conn<R> {
 			}
 		}
 
-		let space = &mut self.spaces[SpaceId::Data];
+		let p = &mut self.paths[path];
+		let space = &mut p.spaces[SpaceId::Data];
 		if space
 			.pending_acks
 			.packet_received(now, number, ack_eliciting, &space.dedup)
 		{
-			self.paths[path].timers.set(
+			p.timers.set(
 				PathTimer::MaxAckDelay,
 				now.saturating_add(self.ack_frequency.max_ack_delay),
 			);
-			self.paths[path].next_bundled_ack_time = Some(now);
+			p.next_bundled_ack_time = Some(now);
 		}
 
 		// Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
@@ -4043,7 +4036,7 @@ impl<R: Route> Conn<R> {
 
 		if remote != self.paths[path].data.remote
 			&& !is_probing_packet
-			&& number == self.spaces[SpaceId::Data].rx_packet
+			&& number == self.paths[path].spaces[SpaceId::Data].rx_packet
 		{
 			let ConnectionSide::Server { server_config } = &self.side else {
 				panic!("packets from unknown remote should be dropped by clients");
@@ -4159,8 +4152,9 @@ impl<R: Route> Conn<R> {
 		// No path counts what went out on the abandoned ones in flight, so loss detection would
 		// never find it lost: requeue it, as those addresses may never have reached the peer. A
 		// late ACK of it then goes unmatched, as one of a packet already declared lost may.
-		let generation = self.paths[path].data.generation();
-		let space = &mut self.spaces[SpaceId::Data];
+		let p = &mut self.paths[path];
+		let generation = p.data.generation();
+		let space = &mut p.spaces[SpaceId::Data];
 		let sent: Vec<u64> = space
 			.sent_packets
 			.range(..)
@@ -4168,7 +4162,7 @@ impl<R: Route> Conn<R> {
 			.map(|(pn, _)| pn)
 			.collect();
 		for packet in sent {
-			let info = self.spaces[SpaceId::Data]
+			let info = self.paths[path].spaces[SpaceId::Data]
 				.sent_packets
 				.remove(packet)
 				.expect("listed above");
@@ -4255,7 +4249,9 @@ impl<R: Route> Conn<R> {
 		let (max_size, pn, path) = (builder.max_size, builder.exact_number, builder.path);
 		let mut sent = SentFrames::default();
 		let space = &mut self.spaces[space_id];
-		space.pending_acks.maybe_ack_non_eliciting();
+		let p = &mut self.paths[path];
+		let numbers = &mut p.spaces[space_id];
+		numbers.pending_acks.maybe_ack_non_eliciting();
 
 		let pre_payload_len = buf.len();
 		// A packet planned as ACK-only skipped the limits on ack-eliciting packets, so it must
@@ -4277,11 +4273,11 @@ impl<R: Route> Conn<R> {
 			&& !space.pending.crypto.is_empty()
 			&& max_size.saturating_sub(buf.len()) <= frame::Crypto::SIZE_BOUND
 		{
-			space.ping_pending = true;
+			numbers.ping_pending = true;
 		}
 
 		// PING
-		if ack_eliciting && mem::replace(&mut space.ping_pending, false) {
+		if ack_eliciting && mem::replace(&mut numbers.ping_pending, false) {
 			trace!("PING");
 			buf.write(frame::FrameType::PING);
 			sent.non_retransmits = true;
@@ -4289,7 +4285,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// IMMEDIATE_ACK
-		if ack_eliciting && mem::replace(&mut space.immediate_ack_pending, false) {
+		if ack_eliciting && mem::replace(&mut numbers.immediate_ack_pending, false) {
 			trace!("IMMEDIATE_ACK");
 			buf.write(frame::FrameType::IMMEDIATE_ACK);
 			sent.non_retransmits = true;
@@ -4304,9 +4300,9 @@ impl<R: Route> Conn<R> {
 			let config = self.config.ack_frequency.as_ref().unwrap();
 
 			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-			let max_ack_delay =
-				self.ack_frequency
-					.candidate_max_ack_delay(self.paths[path].data.rtt.get(), config, &self.peer_params);
+			let max_ack_delay = self
+				.ack_frequency
+				.candidate_max_ack_delay(p.data.rtt.get(), config, &self.peer_params);
 
 			trace!(?max_ack_delay, "ACK_FREQUENCY");
 
@@ -4321,8 +4317,7 @@ impl<R: Route> Conn<R> {
 			sent.retransmits.get_or_create().ack_frequency = true;
 
 			self.ack_frequency.ack_frequency_sent(pn, max_ack_delay);
-			self.paths[path]
-				.data
+			p.data
 				.congestion
 				.on_ack_frequency_update(config.ack_eliciting_threshold.into_inner(), max_ack_delay);
 			self.stats.frame_tx.ack_frequency += 1;
@@ -4332,14 +4327,14 @@ impl<R: Route> Conn<R> {
 		let mut timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
 		// ACK, its receive timestamps leaving half the room to the frames that follow
-		if space.pending_acks.can_send() {
+		if numbers.pending_acks.can_send() {
 			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
 			Self::try_populate_acks(
 				now,
-				self.paths[path].receiving_ecn,
+				p.receiving_ecn,
 				timestamps.as_deref_mut(),
 				&mut sent,
-				space,
+				numbers,
 				buf,
 				&mut self.stats.frame_tx,
 				max_size,
@@ -4515,9 +4510,12 @@ impl<R: Route> Conn<R> {
 			// duplicates
 			if bandwidth_probe {
 				debug_assert!(sent.stream_frames.is_empty());
-				sent.stream_frames = self
-					.bandwidth_probe
-					.write(&space.sent_packets, &self.streams, buf, max_size);
+				sent.stream_frames = self.bandwidth_probe.write(
+					&self.paths[path].spaces[space_id].sent_packets,
+					&self.streams,
+					buf,
+					max_size,
+				);
 				debug_assert!(
 					!sent.stream_frames.is_empty(),
 					"a probe found no in-flight data to resend"
@@ -4534,17 +4532,18 @@ impl<R: Route> Conn<R> {
 		// so we have next_bundled_ack_time to control when to send ACKs. It spaces out 1-RTT ACKs
 		// alone: the handshake spaces acknowledge every packet at once anyway.
 		let any_frames_sent = buf.len() > pre_payload_len;
+		let p = &mut self.paths[path];
 		if any_frames_sent
 			&& sent.largest_acked.is_none()
-			&& (space_id != SpaceId::Data || self.paths[path].next_bundled_ack_time.is_some_and(|time| time <= now))
-			&& space.pending_acks.can_send_with_other_frames()
+			&& (space_id != SpaceId::Data || p.next_bundled_ack_time.is_some_and(|time| time <= now))
+			&& p.spaces[space_id].pending_acks.can_send_with_other_frames()
 		{
 			Self::try_populate_acks(
 				now,
-				self.paths[path].receiving_ecn,
+				p.receiving_ecn,
 				timestamps,
 				&mut sent,
-				space,
+				&mut p.spaces[space_id],
 				buf,
 				&mut self.stats.frame_tx,
 				max_size,
@@ -4573,7 +4572,7 @@ impl<R: Route> Conn<R> {
 		receiving_ecn: bool,
 		timestamps: Option<&mut receive_timestamps::Log>,
 		sent: &mut SentFrames,
-		space: &mut PacketSpace,
+		space: &mut NumberSpace,
 		buf: &mut Vec<u8>,
 		stats: &mut FrameStats,
 		max_size: usize,
@@ -4687,10 +4686,18 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	fn decrypt_packet(&mut self, now: Instant, packet: &mut Packet) -> Result<Option<u64>, Option<TransportError>> {
+	fn decrypt_packet(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		packet: &mut Packet,
+	) -> Result<Option<u64>, Option<TransportError>> {
 		let result = packet_crypto::decrypt_packet_body(
 			packet,
+			path,
+			R::id(path),
 			&self.spaces,
+			&self.paths[path].spaces,
 			self.key_phase,
 			self.prev_crypto.as_ref(),
 			self.next_crypto.as_ref(),
@@ -4703,20 +4710,20 @@ impl<R: Route> Conn<R> {
 		if result.outgoing_key_update_acked
 			&& let Some(prev) = self.prev_crypto.as_mut()
 		{
-			prev.end_packet = Some((result.number, now));
+			prev.end_packet = Some((path, result.number, now));
 			self.set_key_discard_timer(packet.header.space());
 		}
 
 		if result.incoming_key_update {
 			trace!("key update authenticated");
-			self.update_keys(Some((result.number, now)), true);
+			self.update_keys(Some((path, result.number, now)), true);
 			self.set_key_discard_timer(packet.header.space());
 		}
 
 		Ok(Some(result.number))
 	}
 
-	fn update_keys(&mut self, end_packet: Option<(u64, Instant)>, remote: bool) {
+	fn update_keys(&mut self, end_packet: Option<(R::Path, u64, Instant)>, remote: bool) {
 		trace!("executing key update");
 		// Generate keys for the key phase after the one we're switching to, store them in
 		// `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
@@ -4759,7 +4766,8 @@ impl<R: Route> Conn<R> {
 	/// According to the spec, this will result in an error if the remote endpoint does not support
 	/// the Acknowledgement Frequency extension
 	pub(crate) fn immediate_ack(&mut self) {
-		self.spaces[self.highest_space].immediate_ack_pending = true;
+		let path = R::data_path(self);
+		self.paths[path].spaces[self.highest_space].immediate_ack_pending = true;
 	}
 
 	#[cfg(test)]
@@ -4784,9 +4792,13 @@ impl<R: Route> Conn<R> {
 		)?;
 
 		let mut packet = decrypted_header.packet?;
+		let path = R::data_path(self);
 		packet_crypto::decrypt_packet_body(
 			&mut packet,
+			path,
+			R::id(path),
 			&self.spaces,
+			&self.paths[path].spaces,
 			self.key_phase,
 			self.prev_crypto.as_ref(),
 			self.next_crypto.as_ref(),
@@ -4798,7 +4810,7 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn largest_received(&self, space: SpaceId) -> u64 {
-		self.spaces[space].rx_packet
+		self.paths[R::data_path(self)].spaces[space].rx_packet
 	}
 
 	#[cfg(test)]
@@ -4824,13 +4836,13 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn packet_numbers(&self, space: SpaceId) -> (u64, Option<u64>) {
-		let space = &self.spaces[space];
+		let space = &self.paths[R::data_path(self)].spaces[space];
 		(space.next_packet_number, space.largest_acked_packet)
 	}
 
 	#[cfg(test)]
 	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
-		self.spaces[space].ecn_counters
+		self.paths[R::data_path(self)].spaces[space].ecn_counters
 	}
 
 	#[cfg(test)]
@@ -4865,7 +4877,7 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn forget_newest_sent_packet(&mut self) {
 		let path = R::data_path(self);
-		let sent = &mut self.spaces[SpaceId::Data].sent_packets;
+		let sent = &mut self.paths[path].spaces[SpaceId::Data].sent_packets;
 		let packet = sent.remove(sent.last().expect("a packet sent")).unwrap();
 		self.paths[path].data.remove_in_flight(&packet);
 	}
@@ -4877,7 +4889,7 @@ impl<R: Route> Conn<R> {
 			window: self.paths[path].data.congestion.window(),
 			in_flight: self.paths[path].data.in_flight.bytes,
 			probing: self.paths[path].keep_alive_probe
-				|| SpaceId::iter().any(|space| self.spaces[space].loss_probes > 0),
+				|| SpaceId::iter().any(|space| self.paths[path].spaces[space].loss_probes > 0),
 			probes: self.paths[path].stats.sent_plpmtud_probes + self.paths[path].stats.sent_bandwidth_probes,
 		}
 	}
@@ -5011,9 +5023,18 @@ impl<R: Route> Conn<R> {
 	/// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
 	/// frames. Changes if the length of the remote connection ID changes, which is expected to be
 	/// rare. If `pn` is specified, may additionally change unpredictably due to variations in
-	/// latency and packet loss.
-	fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
-		self.spaces[SpaceId::Data].overhead_1rtt(&self.rem_cids, pn)
+	/// latency and packet loss on `path`.
+	fn predict_1rtt_overhead(&self, path: R::Path, pn: Option<u64>) -> usize {
+		let pn_len = match pn {
+			Some(pn) => PacketNumber::new(
+				pn,
+				self.paths[path].spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
+			)
+			.len(),
+			// Upper bound
+			None => 4,
+		};
+		self.spaces[SpaceId::Data].overhead_1rtt(self.rem_cids.active().len(), pn_len)
 	}
 
 	/// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
@@ -5557,7 +5578,7 @@ mod tests {
 				.unwrap();
 			let conn = conn.one();
 			let keys = conn.crypto.initial_keys(conn.initial_dst_cid, Side::Server);
-			let space = &mut conn.spaces[SpaceId::Initial];
+			let space = &mut conn.paths[route::OnlyPath].spaces[SpaceId::Initial];
 			for pn in (0..32).step_by(2) {
 				space.pending_acks.insert_one(pn, now);
 				space.dedup.insert(pn);
@@ -5625,7 +5646,7 @@ mod tests {
 	#[test]
 	fn ack_fits_receive_timestamps_to_its_room() {
 		let now = Instant::now();
-		let mut space = PacketSpace::new(now);
+		let mut space = NumberSpace::new(now);
 		for pn in [0, 2, 4] {
 			space.pending_acks.insert_one(pn, now);
 		}

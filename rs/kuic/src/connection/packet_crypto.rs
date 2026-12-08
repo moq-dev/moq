@@ -1,11 +1,12 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
-use crate::connection::spaces::PacketSpace;
+use crate::connection::spaces::{NumberSpaces, PacketSpace};
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
+use crate::path::Id as PathId;
 use crate::token::ResetToken;
-use crate::{RESET_TOKEN_SIZE, TransportError, path};
+use crate::{RESET_TOKEN_SIZE, TransportError};
 
 /// Removes header protection of a packet, or returns `None` if the packet was dropped
 pub(super) fn unprotect_header(
@@ -57,12 +58,20 @@ pub(super) struct UnprotectHeaderResult {
 	pub(super) stateless_reset: bool,
 }
 
-/// Decrypts a packet's body in-place
-pub(super) fn decrypt_packet_body(
+/// Decrypts a packet's body in-place, a packet that arrived on `path`, which is `id` on the wire,
+/// numbered in `numbers`
+#[expect(
+	clippy::too_many_arguments,
+	reason = "private plumbing; a single-use argument struct would only rename the parameters"
+)]
+pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	packet: &mut Packet,
+	path: P,
+	id: PathId,
 	spaces: &[PacketSpace; 3],
+	numbers: &impl NumberSpaces,
 	conn_key_phase: bool,
-	prev_crypto: Option<&PrevCrypto>,
+	prev_crypto: Option<&PrevCrypto<P>>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
 	if !packet.header.is_protected() {
@@ -70,14 +79,22 @@ pub(super) fn decrypt_packet_body(
 		return Ok(None);
 	}
 	let space = packet.header.space();
-	let rx_packet = spaces[space].rx_packet;
+	// A path without the handshake's spaces has nothing to number its packets in
+	let numbers = numbers.get(space).ok_or(None)?;
+	let rx_packet = numbers.rx_packet;
 	let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
 	let packet_key_phase = packet.header.key_phase();
 
 	let mut crypto_update = false;
 	let crypto = if packet_key_phase == conn_key_phase || space != SpaceId::Data {
 		&spaces[space].crypto.as_ref().unwrap().packet.remote
-	} else if let Some(prev) = prev_crypto.filter(|&crypto| crypto.end_packet.is_none_or(|(pn, _)| number < pn)) {
+	} else if let Some(prev) = prev_crypto.filter(|&crypto| match crypto.end_packet {
+		None => true,
+		Some((p, pn, _)) if p == path => number < pn,
+		// Packet numbers order packets within a path alone, so another path's cannot be placed
+		// before the packet that ended the phase
+		Some(_) => false,
+	}) {
 		&prev.crypto.remote
 	} else {
 		// We're in the Data space with a key phase mismatch and either there is no locally
@@ -89,7 +106,7 @@ pub(super) fn decrypt_packet_body(
 	};
 
 	crypto
-		.decrypt(path::Id::ZERO, number, &packet.header_data, &mut packet.payload)
+		.decrypt(id, number, &packet.header_data, &mut packet.payload)
 		.map_err(|_| {
 			trace!("decryption failed with packet number {}", number);
 			None
@@ -130,17 +147,18 @@ pub(super) struct DecryptPacketResult {
 	pub(super) incoming_key_update: bool,
 }
 
-pub(super) struct PrevCrypto {
+/// The keys of the previous key phase, on a route that names its paths with `P`
+pub(super) struct PrevCrypto<P> {
 	/// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
 	/// the peer prior to its own key update.
 	pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
-	/// The incoming packet that ends the interval for which these keys are applicable, and the time
-	/// of its receipt.
+	/// The incoming packet that ends the interval for which these keys are applicable, by its
+	/// path and number, and the time of its receipt.
 	///
-	/// Incoming packets should be decrypted using these keys iff this is `None` or their packet
-	/// number is lower. `None` indicates that we have not yet received a packet using newer keys,
-	/// which implies that the update was locally initiated.
-	pub(super) end_packet: Option<(u64, Instant)>,
+	/// Incoming packets on that path should be decrypted using these keys iff this is `None` or
+	/// their packet number is lower. `None` indicates that we have not yet received a packet using
+	/// newer keys, which implies that the update was locally initiated.
+	pub(super) end_packet: Option<(P, u64, Instant)>,
 	/// Whether the following key phase is from a remotely initiated update that we haven't acked
 	pub(super) update_unacked: bool,
 }

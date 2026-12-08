@@ -92,7 +92,8 @@ impl Datagrams<'_> {
 		// We use the conservative overhead bound for any packet number, reducing the budget by at
 		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
 		// datagrams to suffer avoidable packet loss.
-		let overhead = self.data.overhead_1rtt(self.rem_cids, None);
+		// The largest packet number encoding, for any packet number
+		let overhead = self.data.overhead_1rtt(self.rem_cids.active().len(), 4);
 		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
 		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
 		Some(limit.min(max_size) as usize)
