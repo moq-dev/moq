@@ -8243,9 +8243,9 @@ export class Subscriber {
 				continue;
 			}
 			// Let go once past the max age with nothing to judge it, as #tryRecvGroup does: the cursor
-			// stays put, so the key reads as a miss a fill asks upstream.
+			// stays put, so the key reads as a miss a fill asks upstream. Letting it go already took
+			// its mirror out of this buffer in place, so the walk stays at `index`.
 			if (this.#expires(group.start)) {
-				groups.splice(index, 1);
 				group.close();
 				continue;
 			}
