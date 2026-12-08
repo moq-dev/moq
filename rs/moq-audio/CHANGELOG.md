@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `playback::Engine` no longer rebuilds its output after a burst of errors cpal can't classify while the stream keeps playing; it rebuilds only a stream that completes no callback for 500 ms after one. ALSA over PulseAudio reports thousands of transient `EIO`s at onset and after an underrun, which restarted the output, sometimes repeatedly, and delayed the first audio or a switch.
+- A playback sink that joins its clock by skipping through its startup silence no longer snaps again on the next device callback, which clicked about 10 ms after onset or a switch.
 - `Bus::tap` reads one source's own samples as `bus::Block`s stamped on the bus clock, as they enter the bus before the strip's sync delay, pan, gain, and mute, so a caller can time an event in that source (such as a clap, to calibrate `Strip::set_delay`). A tap that falls behind skips as a mix's `Reader` does; a source with no tap costs nothing extra.
 - `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
 - `encode::Publication::set_muted` mutes a capture publication without ending
