@@ -153,7 +153,11 @@ def check(root: Path = ROOT) -> list[str]:
                 )
 
             # kixel-net and moq-net libraries stay runtime-agnostic (no normal tokio dependency).
-            if name in ("kixel-net", "moq-net") and kind is None and (dep_name == "tokio" or dep_name.startswith("tokio-")):
+            if (
+                name in ("kixel-net", "moq-net")
+                and kind is None
+                and (dep_name == "tokio" or dep_name.startswith("tokio-"))
+            ):
                 errors.append(f"{name}: library must not depend on `{dep_name}`; use kio")
 
     # kixel-net and moq-net library sources never call tokio:: directly (unit tests use kio::test).
