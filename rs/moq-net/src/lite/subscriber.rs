@@ -697,10 +697,25 @@ impl Subscriber {
 		// loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
 		let draining = crate::goaway::Draining::new(config.going_away, config.session.liveness());
+		// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
+		// a mesh: a pre-lite-07 relay carries no route cost, so a route it forwards would
+		// restart at the bare link cost and undercut every RTT-priced lite-07 path, pulling
+		// traffic through it. Capping such peer and upstream links at `Priority(-1)` ranks
+		// any pure lite-07 path first (priority decides before cost and a path keeps its
+		// lowest link's), while a broadcast reachable only through that relay still bridges.
+		// A stronger explicit demotion stays, and a client publishing directly
+		// (`Link::Local`) keeps its rank.
+		let origin = match !config.version.has_routes() && config.origin.link() != origin::Link::Local {
+			true => {
+				let priority = config.origin.priority().min(origin::Priority::new(-1));
+				config.origin.with_priority(priority)
+			}
+			false => config.origin,
+		};
 		Self(Arc::new(Shared {
 			session: config.session,
 			runtime: config.runtime,
-			origin: config.origin,
+			origin,
 			recv_bandwidth: config.recv_bandwidth,
 			self_origin,
 			peer_node: config.peer_node,
