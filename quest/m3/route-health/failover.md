@@ -11,11 +11,12 @@ evaluated and not wired in: it demotes a silent peer's routes at about 6 s, late
 than a 2 s budget, and never fires on a payload stall. Two parts of the original
 goal remain.
 
-Below `Front`, a shared per-Instance copy layer deduplicates upstream pulls when
-tracks or fronts pick different routes to the same Instance, so per-track
+Below `Front`, a shared `(Path, Identity)` copy layer deduplicates upstream pulls when
+tracks or fronts pick different routes to the same broadcast `(Path, Identity)`, so per-track
 failover and [ranked-reader routing](/quest/m3/cache-routing/warm-kixel-impl.md) do not
-pull one Instance twice. Today a detoured track pulls its route's copy for
-itself, and another front of the same Instance reading that track over another
+pull one broadcast twice (while keeping distinct paths announced under the same identity
+strictly isolated, per `doc/concept/moq-lite.md`). Today a detoured track pulls its route's copy for
+itself, and another front of the same `(Path, Identity)` reading that track over another
 route pulls it again.
 
 The JS origin (`js/net/src/origin.ts`, `js/net/src/resume.ts`) gets the same
@@ -27,8 +28,9 @@ readers' max age (2 s for none), and comparison as the only evidence.
 ## Plan
 
 Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
-✅ failover owns the shared per-Instance copy layer below `Front` (rejected: a
-separate prerequisite quest), which
+✅ failover owns the shared copy layer below `Front` (rejected: a
+separate prerequisite quest), keyed by `(Path, Identity, track::Key)` (clarified
+2026-12-07 since `Identity` is scoped to a `Path`), which
 [ranked-reader routing](/quest/m3/cache-routing/warm-kixel-impl.md) reuses once its
 warm-wire decision is made.
 
@@ -43,7 +45,9 @@ that PR); ✅ port the JS standby here (rejected: porting it in that PR).
   (`Alternate::Attached` in `rs/moq-net/src/model/front.rs`), and a route
   already materialized for the path attaches without another pull
   (`ServeState::served` in `rs/moq-net/src/model/origin.rs`). The layer keys a
-  copy by Instance and track, so any front or track reading it shares one pull.
+  copy by `(Path, Identity, track::Key)`, so any front or track reading that
+  broadcast shares one pull without ever mixing content across distinct paths
+  that reuse an `Identity`.
 - Port `rs/moq-net/src/model/standby.rs` and the front's alternates to JS.
   JS has no pure front state machine, so the move rides `Front.serve` in
   `resume.ts`.
@@ -51,4 +55,4 @@ that PR); ✅ port the JS standby here (rejected: porting it in that PR).
 ## Related
 
 - [standby bindings](/quest/m3/route-health/standby-bindings.md) - libmoq and the bindings re-add the opt-in once the API phase opens
-- [Ranked-reader route selection](/quest/m3/cache-routing/warm-kixel-impl.md) - also changes `Front` source selection and needs copies shared when tracks choose different routes to the same Instance
+- [Ranked-reader route selection](/quest/m3/cache-routing/warm-kixel-impl.md) - also changes `Front` source selection and needs copies shared by `(Path, Identity, track::Key)` when tracks choose different routes to the same broadcast
