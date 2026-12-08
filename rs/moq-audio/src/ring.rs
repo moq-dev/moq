@@ -1944,7 +1944,10 @@ mod tests {
 		prod.due(base, bound);
 		pull(&mut cons, &mut out, base + Duration::from_millis(10));
 		assert_eq!(cons.skips(), 1, "snapped away a packet inside the bound");
-		assert!(out.iter().any(|&sample| sample != 0.0), "the late packet played nothing");
+		assert!(
+			out.iter().any(|&sample| sample != 0.0),
+			"the late packet played nothing"
+		);
 	}
 
 	/// Reads are placed where they sound, so the queue holds the target less
