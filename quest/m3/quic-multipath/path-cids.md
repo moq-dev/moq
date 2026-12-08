@@ -10,8 +10,9 @@ compiled, so behavior, the wire, and the public API are unchanged, and
 
 ## Plan
 
-One of three pieces that per-path state split into on 2026-12-06 (maintainer;
-see [the path route](/quest/m3/quic-multipath/path-route.md)). It can be built
+One of three pieces that per-path state split into on 2026-12-06 (maintainer, on
+[moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787); the path route
+landed first in [moq-dev/moq#10967](https://github.com/moq-dev/moq/pull/10967)). It can be built
 and reviewed in parallel with
 [number spaces](/quest/m3/quic-multipath/number-spaces.md); whichever lands
 second rebases a few dozen lines (`overhead_1rtt` and its callers,
@@ -62,7 +63,3 @@ rotation, retirement, stateless reset tokens, and ACK_FREQUENCY.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [The path route](/quest/m3/quic-multipath/path-route.md) - `Route`, `Paths`, and the path threaded through `Conn`

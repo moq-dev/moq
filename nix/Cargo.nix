@@ -14588,9 +14588,9 @@ rec {
       };
       "io-uring" = rec {
         crateName = "io-uring";
-        version = "0.7.16";
+        version = "0.7.17";
         edition = "2021";
-        sha256 = "0cirjykfxvq1c6l2rpnpw5yahln1c296h9fawaf0izj5bsy2d347";
+        sha256 = "08s14xq99hlxdwsi98qc374azlim0ii6h23mrf63q5vzyixb5a22";
         libName = "io_uring";
         authors = [
           "quininer <quininer@live.com>"
@@ -16053,9 +16053,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.3.3";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "0flzbyrs49h7waz2ysglzxfk9sdcknnv7m0mmkmnyqdjn51dbrff";
+        sha256 = "1ifp0yw4cl408fvbnhlkby8xxvjmdg8jz9rmkj2dn3hd5y4m93ap";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16070,9 +16070,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.2.5";
+        version = "0.2.6";
         edition = "2024";
-        sha256 = "18swcdnb8crskgq31wvdia4rmjym3x9ky7x83nan6xhifk39ng9a";
+        sha256 = "13j84zl9z062wkhdv0sq3irbjfk01agdrz0ab73v59nn357q9gyl";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -16121,9 +16121,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.1.5";
+        version = "0.1.7";
         edition = "2024";
-        sha256 = "17hqi81vm2z2mb33rpafvygcrkdky4hbzgxhq3dc4jbbxh1wciyf";
+        sha256 = "1yzqcryyva7m3q7hmxkk8njjl1mc9ilcmyq71crc6vsg0gsrpj5q";
         libName = "kodecs_opus";
         dependencies = [
           {
@@ -16137,9 +16137,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.2.2";
+        version = "0.2.3";
         edition = "2024";
-        sha256 = "0w2ms2xgg099nw2l5blz3aik2nr9zjy9afirgz1nalf1hr7a63s8";
+        sha256 = "11kan57iagbh929qmvq6wmjd41n4fcyyipxi3hm91k0mpfdbqpzg";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16276,9 +16276,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.3.3";
+        version = "0.4.0";
         edition = "2021";
-        sha256 = "0n21icdj5gb79f4v3ccd0dpa3bfx0hjjsks83n2adqfii42klw6a";
+        sha256 = "0na55f1mlihj5yq23hxx9biwyim4k126nj6fzbf5hj01p37qha2y";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -16366,7 +16366,10 @@ rec {
         features = {
           "lab" = [ "dep:tracing" ];
         };
-        resolvedDefaultFeatures = [ "lab" ];
+        resolvedDefaultFeatures = [
+          "_ablation"
+          "lab"
+        ];
       };
       "kqueue" = rec {
         crateName = "kqueue";
@@ -18331,6 +18334,14 @@ rec {
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
           }
           {
+            name = "objc2-core-graphics";
+            packageId = "objc2-core-graphics";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("macos" == target."os" or null);
+            features = [ "CGWindow" ];
+          }
+          {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
             optional = true;
@@ -18478,6 +18489,7 @@ rec {
             "dep:dispatch2"
             "dep:objc2"
             "dep:objc2-av-foundation"
+            "dep:objc2-core-graphics"
             "dep:objc2-core-media"
             "dep:objc2-foundation"
             "dep:objc2-screen-capture-kit"
@@ -20511,6 +20523,11 @@ rec {
           {
             name = "mkv";
             path = "fuzz_targets/mkv.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "mp4";
+            path = "fuzz_targets/mp4.rs";
             requiredFeatures = [ ];
           }
           {
@@ -23366,9 +23383,9 @@ rec {
       };
       "naga" = rec {
         crateName = "naga";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0c71da763r85ngb1nxpddc27d1f1srliyn1sfb16llc9ikxx45m6";
+        sha256 = "0qyig8h0n0bifw8jyj7zdqcpwa2xl9kdmxix2kfzzh16pxid63gx";
         authors = [
           "gfx-rs developers"
         ];
@@ -23532,9 +23549,9 @@ rec {
       };
       "naga-types" = rec {
         crateName = "naga-types";
-        version = "30.0.1";
+        version = "30.0.2";
         edition = "2021";
-        sha256 = "0jcdfqnw4ds5jp69kwydl6plp131h13g9kym7j3n4kvgibszn2jr";
+        sha256 = "0v8w4cg5wgy5d74rxywhsb0pqyb9k0d12r9mifqwywxnzrq42iql";
         libName = "naga_types";
         authors = [
           "gfx-rs developers"
@@ -47808,9 +47825,9 @@ rec {
       };
       "sysinfo" = rec {
         crateName = "sysinfo";
-        version = "0.40.4";
+        version = "0.40.5";
         edition = "2024";
-        sha256 = "1pm2ys03cizpzns8g450yiav7cz1yhn020x3zz0bxn7212a7901y";
+        sha256 = "1b99y72gw5rxd7x8p94wyng4r2j2dh4jsji0zi5vrmv02b333ghf";
         authors = [
           "Guillaume Gomez <guillaume1.gomez@gmail.com>"
         ];
@@ -51090,9 +51107,9 @@ rec {
       };
       "trybuild" = rec {
         crateName = "trybuild";
-        version = "1.0.125";
+        version = "1.0.126";
         edition = "2024";
-        sha256 = "0ic282cy8pb39f3vrm3isdnzlj02y7sfi454xqg8zlhlxsab8f4q";
+        sha256 = "1521m3v9hwflvqykl9p5mcx91iyar566yxyj13ximmrvsl8zccnr";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];

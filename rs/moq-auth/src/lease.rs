@@ -36,6 +36,13 @@ pub enum Reason {
 	Narrowed,
 	/// The relay is shutting down.
 	Shutdown,
+	/// The decider asked the session to move to a fresh one, such as when a bound on
+	/// its lifetime is reached or its credential must be presented again. For a
+	/// connection's lease, the relay drains the session with a GOAWAY back to itself
+	/// instead of cutting it off, so the client reconnects within the relay's drain
+	/// timeout while still served. An in-band credential's lease is only withdrawn,
+	/// unless it is the last one holding the session, which drains the same way.
+	Reconnect,
 	/// The session ended for its own reason, named by whoever closed it.
 	Session(String),
 }
@@ -51,6 +58,7 @@ impl Reason {
 			Self::Invalid => "invalid",
 			Self::Narrowed => "narrowed",
 			Self::Shutdown => "shutdown",
+			Self::Reconnect => "reconnect",
 			Self::Session(reason) => reason,
 		}
 	}
@@ -72,6 +80,7 @@ impl From<&str> for Reason {
 			"invalid" => Self::Invalid,
 			"narrowed" => Self::Narrowed,
 			"shutdown" => Self::Shutdown,
+			"reconnect" => Self::Reconnect,
 			other => Self::Session(other.to_string()),
 		}
 	}
@@ -269,6 +278,9 @@ impl Producer {
 
 	/// End the lease with `reason`, consuming the handle, and return the reason
 	/// the lease ended with: `reason`, or the consumer's if it closed first.
+	///
+	/// [`Reason::Reconnect`] asks the session to move to a fresh one instead of
+	/// ending it outright; the holder decides how long it may take.
 	pub fn revoke(self, reason: Reason) -> Reason {
 		self.finish(reason, Bytes::default()).0
 	}
@@ -697,6 +709,7 @@ mod tests {
 			(Reason::Invalid, "\"invalid\""),
 			(Reason::Narrowed, "\"narrowed\""),
 			(Reason::Shutdown, "\"shutdown\""),
+			(Reason::Reconnect, "\"reconnect\""),
 			(Reason::Session("protocol error".into()), "\"protocol error\""),
 		] {
 			assert_eq!(serde_json::to_string(&reason).unwrap(), text);
