@@ -232,12 +232,24 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		self.writing(key).forget(key);
 	}
 
-	/// Preview only the new publisher, leaving the old publisher free to feed and play.
-	pub fn poll_pending(&mut self, waiter: &kio::Waiter) -> Poll<Ready<K, T>> {
-		match self.handoff.as_deref_mut() {
-			Some(Handoff::Pending(pending)) => pending.engine.poll_available(waiter, Some(&pending.held)),
-			_ => Poll::Pending,
+	/// Preview only the new publisher, leaving the old publisher free to feed and play. With
+	/// none of its frames due, fails and rejects the handoff once its acquisition proves a lag
+	/// [`Self::push`] would fail on, since the new publisher may push nothing more.
+	pub fn poll_pending(&mut self, waiter: &kio::Waiter) -> Poll<Result<Ready<K, T>, Error>> {
+		let Some(handoff) = self.handoff.as_deref_mut() else {
+			return Poll::Pending;
+		};
+		let Handoff::Pending(pending) = handoff else {
+			return Poll::Pending;
+		};
+		if let Poll::Ready(ready) = pending.engine.poll_available(waiter, Some(&pending.held)) {
+			return Poll::Ready(Ok(ready));
 		}
+		let Some(err) = pending.engine.failed.take() else {
+			return Poll::Pending;
+		};
+		*handoff = Handoff::Rejected;
+		Poll::Ready(Err(err))
 	}
 
 	/// One issued item per track, keeping that track backpressured until video is stable.
@@ -2344,13 +2356,13 @@ mod tests {
 		buffer.push(3, arrival(start, 10_000, "B3")).unwrap();
 		kio::clock::sleep(delay).await;
 		assert_eq!(due(&mut buffer), ["A0", "A2"]);
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		assert_eq!((first.item, first.generation), ("B1", 0));
 		buffer.hold_pending(first);
 		assert!(buffer.full(&1, &kio::Waiter::noop()));
-		let Poll::Ready(next) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(next)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B3 ready");
 		};
 		assert_eq!((next.item, next.generation), ("B3", 0));
@@ -2365,7 +2377,7 @@ mod tests {
 			.unwrap();
 		buffer.push(3, arrival(kio::clock::now(), 10_020, "B next")).unwrap();
 		kio::clock::sleep(Duration::from_millis(20)).await;
-		let Poll::Ready(next) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(next)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B clock kept its deadline");
 		};
 		assert_eq!((next.item, next.generation), ("B next", 0));
@@ -2416,7 +2428,7 @@ mod tests {
 		buffer.lose(&1, true);
 		kio::clock::sleep(delay).await;
 		assert_eq!(due(&mut buffer), ["A0"]);
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		buffer.commit(first).unwrap();
@@ -2439,7 +2451,7 @@ mod tests {
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert_eq!(due(&mut buffer), ["A resumed"]);
 		kio::clock::sleep(Duration::from_millis(400)).await;
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("C ready");
 		};
 		buffer.commit(first).unwrap();
@@ -2475,7 +2487,7 @@ mod tests {
 			assert_eq!(engine.margin().is_some(), whole);
 			let before = engine.spare_seen().unwrap();
 			assert!((before - 0.5).abs() < 1e-6, "B arrived a delay ahead: {before} s");
-			let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+			let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 				panic!("B ready");
 			};
 			// A1 went out 100 ms after B's first deadline, so the commit shifts B 100 ms later.
@@ -2501,7 +2513,7 @@ mod tests {
 		buffer.push(1, arrival(start, 10_000, "B")).unwrap();
 		kio::clock::sleep(delay).await;
 		assert_eq!(due(&mut buffer), ["A0"]);
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		buffer.commit(first).unwrap();
@@ -2535,7 +2547,7 @@ mod tests {
 			.push(0, after(1, arrival(kio::clock::now(), 5_000, "A restart")))
 			.unwrap();
 		kio::clock::sleep(delay - Duration::from_millis(10)).await;
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		// A's acquisition has 10 ms left to run, so only the commit can settle it.
@@ -2568,7 +2580,7 @@ mod tests {
 			.unwrap();
 		kio::clock::sleep(DELAY + Duration::from_millis(1)).await;
 		assert_eq!(due(&mut buffer), ["A"]);
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		assert_eq!(buffer.commit(first), Err(moq_net::TimeOverflow));
@@ -2626,7 +2638,7 @@ mod tests {
 				push(&mut buffer, key - 1);
 				push(&mut buffer, key);
 				drain(&mut buffer, key - 1, &mut generation);
-				if let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) {
+				if let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) {
 					break first;
 				}
 				kio::clock::sleep(TICK).await;
@@ -4418,7 +4430,7 @@ mod tests {
 				}
 				false => {
 					while let Poll::Ready(ready) = buffer.poll_pending(&waiter) {
-						buffer.hold_pending(ready);
+						buffer.hold_pending(ready.expect("no preview error"));
 					}
 				}
 			}
@@ -4435,6 +4447,53 @@ mod tests {
 			}
 		}
 		panic!("the second lag did not fail");
+	}
+
+	/// A replacement publisher still previewed, one of whose tracks falls past the delay while
+	/// the other stays on time, and that closes before the hold is judged, fails its preview
+	/// poll with the lag, and the
+	/// handoff is rejected, rather than the replacement reading as one that ended clean.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_proven_while_previewing_rejects_the_replacement() {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let waiter = kio::Waiter::noop();
+		let mut buffer = Buffer::new(LAGGED);
+		buffer.push(0u16, arrival(start, 0, "A")).unwrap();
+		buffer.start([1, 2], [1, 2]);
+		let mut failed = None;
+		let poll = |buffer: &mut Buffer<u16, &'static str>| loop {
+			match buffer.poll_pending(&waiter) {
+				Poll::Ready(Ok(_)) => continue,
+				Poll::Ready(Err(err)) => break Some(err),
+				Poll::Pending => break None,
+			}
+		};
+		// Track 1 falls 2.5 s behind at 20 s; track 2 stays on time through the hold that opens.
+		let mut frames: Vec<(Instant, u16, u64)> = [(1, 210u64), (2, 240)]
+			.into_iter()
+			.flat_map(|(track, end)| {
+				(0..end).map(move |k| {
+					let lag = if track == 1 && k >= 200 { 2.5 } else { 0.0 };
+					let arrived = start.saturating_add(Duration::from_secs_f64(k as f64 / 10.0 + lag));
+					(arrived, track, k)
+				})
+			})
+			.collect();
+		frames.sort();
+		for (arrived, track, k) in frames {
+			clock.advance(arrived.max(clock.now()));
+			failed = failed.or_else(|| poll(&mut buffer));
+			buffer.push(track, arrival(arrived, k * 100, "B")).unwrap();
+		}
+		// The source closes; the caller polls on.
+		for _ in 0..100 {
+			clock.advance(clock.now().saturating_add(Duration::from_millis(100)));
+			failed = failed.or_else(|| poll(&mut buffer));
+		}
+		assert!(matches!(failed, Some(Error::Lag)), "{failed:?}");
+		assert!(buffer.pending_failed(), "the handoff is rejected");
 	}
 
 	/// Asserts `run` neither failed nor went out of order, ended on generation `last`, and
@@ -5154,7 +5213,7 @@ mod tests {
 		buffer.start([1], [1]);
 		buffer.push(1, arrival(start, 10_000, "B")).unwrap();
 		kio::clock::sleep(delay).await;
-		let Poll::Ready(first) = buffer.poll_pending(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
 			panic!("B ready");
 		};
 		buffer.active.failed = Some(Error::Lag);

@@ -1852,7 +1852,11 @@ where
 				}
 				self.stop_old(waiter)?;
 				let ready = match self.jitter.poll_pending(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(Ok(ready)) => ready,
+					Poll::Ready(Err(err)) => {
+						self.reject_pending(err.into())?;
+						break;
+					}
 					Poll::Pending if !self.waiting_for_video(self.selected()) => {
 						let Some(ready) = self.jitter.resume_pending() else {
 							break;
