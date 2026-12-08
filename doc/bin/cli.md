@@ -280,8 +280,9 @@ cargo install moq-cli --no-default-features --features play,openh264
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
-moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows)
+moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows, Linux PipeWire)
 moq ... import capture --window 39193 --app-audio 'C:\Program Files\Mozilla Firefox\firefox.exe'   # one window with one app's sound (Windows)
+moq ... import capture --video off --app-audio com.valvesoftware.Steam   # one Flatpak app's sound (Linux PipeWire)
 moq ... import capture --window 39193 --audio off        # one window (macOS, Windows, X11)
 moq ... import capture --window --audio off              # system window picker (Linux Portal)
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265
@@ -325,9 +326,25 @@ On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit
 `--window <id>` or `--display <id>` still selects a native source, including
 XWayland's through their `x11:` ids, and any other id fails rather than opening
-the picker. The portal may reuse its grant when capture reopens within the same
-process; a new process shows the picker again. Bare `--window` requires a Linux
-build with `pipewire`; other builds require an explicit window id.
+the picker. Once the user picks, the portal's restore token is kept in
+`$XDG_STATE_HOME/moq/portal/screen.token` or `window.token` (under
+`~/.local/state` when unset, readable only by the user), so a later run
+reopens the same source without the picker on a compositor that keeps grants.
+Delete the file to pick again; stopping the share from the desktop clears it.
+Bare `--window` requires a Linux build with `pipewire`; other builds require an
+explicit window id.
+
+On Linux, `--system-audio` records the default output's monitor, so it follows
+a switch to another output and, unlike macOS and Windows, includes what `moq`
+itself plays. `--app-audio` takes the id `moq devices` lists for an application
+with a playback stream open: a Flatpak's app id, otherwise its executable's
+path. Every stream the application and the processes it started play is mixed
+in, including streams opened after capture starts. Unlike Windows, which
+refuses an application with a second copy running, Linux mixes every running
+copy (each sandbox of a Flatpak, or each process running the executable) and
+ends the capture when the last one exits. Wine and Proton run every Windows
+program through one preloader executable, so all of them share one id. Both
+need the `pipewire` feature and a session manager such as WirePlumber.
 
 Requires the `capture` feature, plus `openh264` on a host without a hardware
 encoder. On Linux the microphone needs the ALSA

@@ -410,6 +410,7 @@ mod tests {
     fn factories() -> Vec<(&'static str, Arc<dyn Factory>)> {
         vec![
             ("bbr3", Arc::new(bbr3::Config::default())),
+            ("kbr", Arc::new(bbr3::Config::kbr())),
             ("cubic", Arc::new(cubic::Config::default())),
             #[cfg(feature = "lab")]
             ("gcc", Arc::new(gcc::Config::default())),

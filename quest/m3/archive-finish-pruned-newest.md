@@ -18,10 +18,6 @@ Fix direction: account the keys below the feed's first sequence as history the r
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492) merges, since it rewrites `Live::end`. Check the PR's state.
-
 ## Closes
 
 - [#10481](https://github.com/moq-dev/moq/issues/10481)

@@ -73,9 +73,9 @@ fn drop_changes_follow_split_coalesced_and_recreated_runs() {
 	let producer = track_producer("test", Info::default());
 	let indexed = || {
 		let state = producer.state.read();
-		let mut changed: Vec<_> = state.drops_changes.since(0).collect();
+		let mut changed: Vec<_> = state.drops.changes.since(0).collect();
 		changed.sort_by_key(|run| run.start);
-		let current: Vec<_> = state.drops.iter().map(|(run, _)| run.clone()).collect();
+		let current: Vec<_> = state.drops.map.iter().map(|(run, _)| run.clone()).collect();
 		assert_eq!(changed, current, "one change entry per current drop run");
 	};
 	producer.drop_groups(10..20);
@@ -89,7 +89,7 @@ fn drop_changes_follow_split_coalesced_and_recreated_runs() {
 	producer.drop_groups(14..26);
 	indexed();
 	assert_eq!(
-		producer.state.read().drops_changes.since(0).collect::<Vec<_>>(),
+		producer.state.read().drops.changes.since(0).collect::<Vec<_>>(),
 		vec![10..30]
 	);
 }
@@ -174,17 +174,17 @@ proptest::proptest! {
 			}
 			let state = producer.state.read();
 			let mut union = RangeSet::new();
-			for (run, _) in state.drops.iter() {
+			for (run, _) in state.drops.map.iter() {
 				union.insert(run.clone());
 			}
-			proptest::prop_assert_eq!(&union, &state.dropped);
+			proptest::prop_assert_eq!(&union, &state.drops.keys);
 			let mut gone = RangeSet::new();
-			for (run, hole) in state.drops.iter() {
+			for (run, hole) in state.drops.map.iter() {
 				if hole.stale_budget().is_none() {
 					gone.insert(run.clone());
 				}
 			}
-			proptest::prop_assert_eq!(&gone, &state.gone);
+			proptest::prop_assert_eq!(&gone, &state.drops.gone);
 			for &(start, len) in &probes {
 				let keys = start..start + len;
 				let walk = |kind: &dyn Fn(&Hole) -> bool| {
@@ -192,7 +192,7 @@ proptest::proptest! {
 						return true;
 					}
 					let mut at = keys.start;
-					for (run, hole) in state.drops.overlapping(&keys) {
+					for (run, hole) in state.drops.map.overlapping(&keys) {
 						if !kind(hole) || run.start > at {
 							return false;
 						}
@@ -230,7 +230,14 @@ fn a_final_drop_leaves_a_finished_group() {
 	let open = producer.create_empty(group::Info { start: 1 }).unwrap();
 	producer.drop_groups(0..2);
 
-	let drops: Vec<_> = producer.state.read().drops.iter().map(|(run, _)| run.clone()).collect();
+	let drops: Vec<_> = producer
+		.state
+		.read()
+		.drops
+		.map
+		.iter()
+		.map(|(run, _)| run.clone())
+		.collect();
 	assert_eq!(drops, vec![1..2]);
 	assert!(open.handle().is_aborted(), "the group still arriving ends");
 	let mut consumer = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
@@ -272,7 +279,7 @@ async fn a_drop_leaves_a_group_a_fetched_head_serves() {
 	producer.drop_groups(0..1);
 	producer.give_up(1..2, Hole::stale(Duration::from_millis(500)));
 
-	assert!(producer.state.read().drops.iter().next().is_none());
+	assert!(producer.state.read().drops.map.iter().next().is_none());
 	assert!(lives[0].handle().is_aborted(), "the live copy still arriving ends");
 	let mut sub = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
 	assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
@@ -310,7 +317,7 @@ async fn a_group_given_up_for_now_is_asked_again() {
 		};
 		assert!(held.is_none_or(|live| live.handle().is_aborted()), "{how}");
 		assert!(
-			producer.state.read().drops.iter().next().is_none(),
+			producer.state.read().drops.map.iter().next().is_none(),
 			"{how}: no tombstone"
 		);
 
@@ -360,7 +367,7 @@ async fn a_finished_live_copy_wins_over_a_final_drop_a_head_waits_on() {
 	head.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	live.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 	let state = producer.state.read();
-	assert!(state.drops.iter().next().is_none());
+	assert!(state.drops.map.iter().next().is_none());
 	assert!(state.given_up(0).is_none());
 }
 
@@ -378,7 +385,7 @@ async fn a_head_that_finishes_wins_over_a_final_drop() {
 	let head = head.finish().unwrap();
 	{
 		let state = producer.state.read();
-		assert!(state.drops.iter().next().is_none());
+		assert!(state.drops.map.iter().next().is_none());
 		assert!(state.given_up(0).is_none());
 	}
 	let mut sub = producer.subscribe(None);
@@ -3276,7 +3283,7 @@ fn a_refusal_releases_the_live_edge_a_fill_cached() {
 	guard.reject(Error::Stream(StreamError::NotFound), None);
 	assert!(!guard.protects(0));
 	assert!(
-		guard.evict.iter().any(|(key, _)| *key == 0),
+		guard.eviction.order.iter().any(|(key, _)| *key == 0),
 		"the released live edge is reclaimable"
 	);
 }
@@ -5064,7 +5071,7 @@ async fn evicting_a_refetched_departure_compacts_its_gap() {
 	pending.await.unwrap();
 	evict(&producer, 2000);
 	evict(&producer, 1000);
-	let departed: Vec<u64> = producer.state.read().departed.keys().copied().collect();
+	let departed: Vec<u64> = producer.state.read().eviction.departed.keys().copied().collect();
 	assert_eq!(departed, [1000]);
 }
 
@@ -5122,9 +5129,9 @@ fn a_new_subscription_forgets_its_predecessors_drops() {
 	let producer = received_producer(Info::timed());
 	write_group(&producer, 0);
 	producer.drop_received(1..3, Vec::new());
-	assert!(producer.state.read().lost.holds(1..=2));
+	assert!(producer.state.read().eviction.lost.holds(1..=2));
 	producer.supersede_stale();
-	assert!(!producer.state.read().lost.holds(1..=2));
+	assert!(!producer.state.read().eviction.lost.holds(1..=2));
 }
 
 /// An answer below the requested time may name a key the subscription then drops.
@@ -5450,7 +5457,7 @@ fn a_forgotten_skip_is_no_group_to_place_a_time_start_from() {
 	write_group(&producer, 2000);
 	producer.forget_drops(1001..2000);
 	assert_eq!(
-		producer.state.read().arrivals.first(),
+		producer.state.read().production.arrivals.first(),
 		Some(1001),
 		"the skip is accounted"
 	);
@@ -6427,6 +6434,7 @@ fn reclaimed_loans_leave_the_copy() {
 		producer
 			.state
 			.read()
+			.copies
 			.lent
 			.lock()
 			.unwrap()
@@ -6587,6 +6595,7 @@ fn lent_heads_complete_each_group_as_it_arrives() {
 		!producer
 			.modify()
 			.unwrap()
+			.copies
 			.lent
 			.get_mut()
 			.unwrap()
@@ -6598,7 +6607,7 @@ fn lent_heads_complete_each_group_as_it_arrives() {
 	let reader = aborted.consume();
 	reader.lend_head(3, head(3, 1));
 	aborted.abort(Error::Stream(StreamError::Cancel)).unwrap();
-	assert!(reader.with_state(|state| state.unwrap().read().lent.lock().unwrap().loans.is_empty()));
+	assert!(reader.with_state(|state| state.unwrap().read().copies.lent.lock().unwrap().loans.is_empty()));
 	for (key, at) in [(7, 2), (9, 1)] {
 		let Received::Group(group) = producer.create_group_at(group::Info { start: key }, at, 0..0).unwrap() else {
 			panic!("nothing else holds group {key}");
@@ -16011,9 +16020,9 @@ fn recreated_key_bounds_eviction_hints() {
 
 	let state = producer.state.read();
 	assert!(
-		state.evict.len() <= 2 * state.lookup.len() + EVICT_SLACK,
+		state.eviction.order.len() <= 2 * state.lookup.len() + EVICT_SLACK,
 		"stale hints are compacted: {} entries for {} slots",
-		state.evict.len(),
+		state.eviction.order.len(),
 		state.lookup.len()
 	);
 }
@@ -16484,7 +16493,7 @@ async fn refetched_latest_stays_protected() {
 		let state = producer.state.read();
 		assert!(state.lookup.contains_key(&1), "refetched group is cached");
 		assert!(
-			state.evict.iter().all(|(key, _)| *key != 1),
+			state.eviction.order.iter().all(|(key, _)| *key != 1),
 			"the live edge must not be an eviction candidate"
 		);
 	}
@@ -17302,7 +17311,7 @@ fn fill_demand_counts_every_joined_caller() {
 	assert_eq!(fill.wanted(), None);
 	drop(fill);
 	assert!(
-		!producer.state.read().drops.contains_key(&3),
+		!producer.state.read().drops.map.contains_key(&3),
 		"a withdrawn fill records nothing"
 	);
 }
@@ -17933,7 +17942,7 @@ fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
 	};
 	assert_eq!(group.start, 7);
 	assert_eq!(drained_drops(&mut subscriber), [(0, 7)], "only what it still read");
-	assert!(producer.state.read().drops.overlapping(&(8..10)).next().is_none());
+	assert!(producer.state.read().drops.map.overlapping(&(8..10)).next().is_none());
 }
 
 /// A filled group given back once the ranges moved off it is owed nowhere: the read never
@@ -19179,7 +19188,7 @@ fn an_eviction_waits_only_for_readers_that_judged_it_cached() {
 	write_group(&producer, 0);
 	write_group(&producer, 1);
 	write_group(&producer, 1 << 40);
-	let held = || producer.state.read().inboxes.lock().unwrap().held();
+	let held = || producer.state.read().eviction.inboxes.lock().unwrap().held();
 	evict(&producer, 0);
 	assert!(held().is_empty(), "no reader judged group 0");
 
@@ -19213,7 +19222,7 @@ fn an_eviction_waits_only_for_readers_that_judged_it_cached() {
 	write_group(&producer, 3);
 	evict(&producer, 3);
 	assert_eq!(
-		producer.state.read().inboxes.lock().unwrap().len(),
+		producer.state.read().eviction.inboxes.lock().unwrap().len(),
 		1,
 		"an eviction prunes a dropped reader's inbox"
 	);
@@ -19625,8 +19634,8 @@ fn lost_groups_are_billed_to_the_pool() {
 		for key in 0..49 {
 			state.evict_for_debt(key);
 		}
-		assert_eq!(state.lost.len(), 49);
-		assert_eq!(state.lost_bill.size(), 49 * miss::LOST_OVERHEAD);
+		assert_eq!(state.eviction.lost.len(), 49);
+		assert_eq!(state.eviction.lost_bill.size(), 49 * miss::LOST_OVERHEAD);
 	}
 	assert!(pool.used() < before, "the groups went");
 
@@ -19634,8 +19643,15 @@ fn lost_groups_are_billed_to_the_pool() {
 	pool.resize(0);
 	write_group(&producer, 50);
 	let state = producer.state.read();
-	assert!(state.lost.len() < 49, "{} lost groups kept", state.lost.len());
-	assert_eq!(state.lost_bill.size(), state.lost.len() as u64 * miss::LOST_OVERHEAD);
+	assert!(
+		state.eviction.lost.len() < 49,
+		"{} lost groups kept",
+		state.eviction.lost.len()
+	);
+	assert_eq!(
+		state.eviction.lost_bill.size(),
+		state.eviction.lost.len() as u64 * miss::LOST_OVERHEAD
+	);
 }
 
 /// A refill evicted again before its reader took it is asked again, however often: a key
@@ -20464,6 +20480,7 @@ fn drops(producer: &Producer) -> Vec<ops::Range<u64>> {
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(range, _)| range.clone())
 		.collect()
@@ -22777,7 +22794,7 @@ fn a_fills_old_answer_under_the_max_age_is_held_until_forgotten() {
 	);
 	assert!(dynamic.poll_requested_fill(&waiter).is_pending());
 	assert_eq!(
-		producer.state.read().drops.get(&0),
+		producer.state.read().drops.map.get(&0),
 		Some(&Hole::stale(max_age)),
 		"held under the max age, which a widening reverses"
 	);
@@ -22922,13 +22939,13 @@ fn creating_a_group_past_a_gap_skips_nothing() {
 	let waiter = kio::Waiter::noop();
 	write_group(&producer, 2);
 	write_group(&producer, 5);
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 	assert!(subscriber.poll_drop(&waiter).is_pending());
 	assert_eq!(drain_groups(&mut subscriber), [5, 2]);
 
 	write_group(&producer, 4);
 	assert_eq!(drain_groups(&mut subscriber), [4]);
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 }
 
 /// Appending says the producer will not go back: every key below the new group it
@@ -22956,6 +22973,7 @@ fn appending_skips_the_holes_below_it() {
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect();
@@ -22984,6 +23002,7 @@ fn appending_keeps_a_drop_below_it() {
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect();
@@ -22998,12 +23017,13 @@ fn an_append_keeps_a_drop_the_cache_forgot() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
 	requests.drop_groups(2..4).unwrap();
-	producer.modify().unwrap().drops.remove(2..4);
+	producer.modify().unwrap().drops.map.remove(2..4);
 	producer.append_key(6).unwrap().finish().unwrap();
 	let drops: Vec<_> = producer
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect();
@@ -23012,7 +23032,7 @@ fn an_append_keeps_a_drop_the_cache_forgot() {
 	requests.drop_groups(9..9).unwrap();
 	#[expect(clippy::reversed_empty_ranges, reason = "a reversed range drops nothing")]
 	requests.drop_groups(9..7).unwrap();
-	assert_eq!(producer.state.read().drops.get(&9), None);
+	assert_eq!(producer.state.read().drops.map.get(&9), None);
 }
 
 /// A drop the publisher's own fill gave is never later called a skip, even once the cache
@@ -23090,7 +23110,7 @@ fn fill_dropped_below_five() -> Producer {
 	let groups = fill.start().group..fill.end();
 	assert_eq!(groups, 0..5);
 	fill.drop_groups(groups);
-	producer.modify().unwrap().drops.remove(0..5);
+	producer.modify().unwrap().drops.map.remove(0..5);
 	producer
 }
 
@@ -23099,6 +23119,7 @@ fn drops_of(producer: &Producer) -> Vec<(ops::Range<u64>, Hole)> {
 	let state = producer.state.read();
 	state
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect()
@@ -23170,7 +23191,14 @@ fn the_sweep_forgets_runs_past_the_expiry_window() {
 
 	elapse(&producer, cache::DEFAULT_EXPIRY);
 	pool.sweep();
-	let held: Vec<_> = producer.state.read().drops.iter().map(|(run, _)| run.start).collect();
+	let held: Vec<_> = producer
+		.state
+		.read()
+		.drops
+		.map
+		.iter()
+		.map(|(run, _)| run.start)
+		.collect();
 	assert_eq!(held, [4], "only the run given up within the window stays");
 	assert_eq!(pool.used(), used + RUN_OVERHEAD + BORN_OVERHEAD);
 	assert!(
@@ -23180,7 +23208,7 @@ fn the_sweep_forgets_runs_past_the_expiry_window() {
 
 	elapse(&producer, cache::DEFAULT_EXPIRY);
 	pool.sweep();
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 	assert_eq!(pool.used(), used);
 	assert!(local.state.read().skipped(5), "a local skip above the edge stays");
 }
@@ -23225,7 +23253,7 @@ fn a_local_skip_between_held_groups_outlives_its_expiry() {
 	elapse(&producer, Duration::from_secs(11));
 	pool.sweep();
 	assert!(
-		producer.state.read().drops.is_empty(),
+		producer.state.read().drops.map.is_empty(),
 		"the runs expire once their groups go"
 	);
 }
@@ -23241,9 +23269,9 @@ fn paying_debt_keeps_a_local_skip_between_held_groups() {
 			.unwrap();
 	}
 	let mut state = producer.state.write().ok().unwrap();
-	state.debt = u64::MAX;
+	state.eviction.debt = u64::MAX;
 	state.shed_drops(u64::MAX);
-	let held: Vec<_> = state.dropped.iter().cloned().collect();
+	let held: Vec<_> = state.drops.keys.iter().cloned().collect();
 	assert_eq!(held, [1001..3000, 3001..4000]);
 }
 
@@ -23257,7 +23285,10 @@ fn a_forgotten_run_under_the_first_arrival_stays_accounted() {
 	write_group(&producer, 2);
 	producer.forget_drops(1..2);
 	write_group(&producer, 0);
-	assert!(producer.state.read().arrivals.covers(0..3), "group 1 is not waited for");
+	assert!(
+		producer.state.read().production.arrivals.covers(0..3),
+		"group 1 is not waited for"
+	);
 }
 
 /// A received copy whose end a dropped gap let it reach stays ended once that run expires,
@@ -23279,7 +23310,7 @@ fn a_reached_end_outlives_its_expired_drops() {
 
 	elapse(&producer, Duration::from_secs(40));
 	pool.sweep();
-	assert!(producer.state.read().drops.is_empty(), "the run expired");
+	assert!(producer.state.read().drops.map.is_empty(), "the run expired");
 	assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
 	let mut late = producer.subscribe(patient());
 	drain_groups(&mut late);
@@ -23302,7 +23333,7 @@ fn reached_then_expired() -> (Producer, Subscriber, cache::Pool) {
 	assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
 	elapse(&producer, Duration::from_secs(40));
 	pool.sweep();
-	assert!(producer.state.read().drops.is_empty(), "the run expired");
+	assert!(producer.state.read().drops.map.is_empty(), "the run expired");
 	(producer, subscriber, pool)
 }
 
@@ -23367,7 +23398,7 @@ fn a_forgotten_run_is_asked_only_by_a_reader_that_never_judged_it() {
 
 	elapse(&producer, Duration::from_secs(40));
 	pool.sweep();
-	assert!(producer.state.read().drops.is_empty(), "the run expired");
+	assert!(producer.state.read().drops.map.is_empty(), "the run expired");
 	let _ = subscriber.poll_recv_group(&waiter);
 	assert!(
 		dynamic.poll_requested_fill(&waiter).is_pending(),
@@ -23397,12 +23428,12 @@ fn a_forgotten_stale_drop_under_the_start_stays_unknown() {
 	producer.forget_drops(0..8);
 	let state = producer.state.read();
 	assert_eq!(
-		state.arrivals.accounted(0..4).count(),
+		state.production.arrivals.accounted(0..4).count(),
 		0,
 		"the stale drop stays unknown"
 	);
-	assert!(state.arrivals.covers(4..8), "the skip is accounted");
-	assert_eq!(state.arrivals.lowest(), None, "nothing arrived");
+	assert!(state.production.arrivals.covers(4..8), "the skip is accounted");
+	assert_eq!(state.production.arrivals.lowest(), None, "nothing arrived");
 }
 
 /// A copy whose wire names every start forgets the skip below where its feed starts once
@@ -23423,7 +23454,7 @@ fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
 	elapse(&producer, Duration::from_secs(40));
 	write_group(&producer, 3);
 	pool.sweep();
-	assert!(producer.state.read().drops.is_empty(), "the skip expired");
+	assert!(producer.state.read().drops.map.is_empty(), "the skip expired");
 
 	let mut later = producer.subscribe(patient()).ordered();
 	assert!(later.next_item().now_or_never().is_none(), "the keys under 3 are owed");
@@ -23596,7 +23627,7 @@ fn a_fragmented_fill_refusal_stays_within_the_pool() {
 	for run in 0..RUNS {
 		fill.drop_groups(2 * run..2 * run + 1);
 	}
-	let held = producer.state.read().drops.len() as u64;
+	let held = producer.state.read().drops.map.len() as u64;
 	assert!(held > 0, "the refusals are recorded");
 	assert!(held < RUNS, "the lowest runs were shed");
 	assert!(
@@ -23768,7 +23799,14 @@ fn a_drop_flood_stays_within_the_pool() {
 			reported.push(first);
 		}
 	}
-	let held: Vec<_> = producer.state.read().drops.iter().map(|(run, _)| run.clone()).collect();
+	let held: Vec<_> = producer
+		.state
+		.read()
+		.drops
+		.map
+		.iter()
+		.map(|(run, _)| run.clone())
+		.collect();
 	// Each disjoint run is an entry in the drop set and one in its expiry index.
 	assert_eq!(pool.used(), held.len() as u64 * (RUN_OVERHEAD + BORN_OVERHEAD));
 	let lowest = held.first().expect("the newest runs stay").start;
@@ -23779,7 +23817,7 @@ fn a_drop_flood_stays_within_the_pool() {
 	);
 	assert_eq!(held.last().map(|run| run.start), Some(2 * (RUNS - 1)));
 	assert!(
-		!producer.state.read().arrivals.has_gaps(),
+		!producer.state.read().production.arrivals.has_gaps(),
 		"the shed runs are accounted for without fragmenting the arrivals"
 	);
 	assert!(
@@ -23791,7 +23829,14 @@ fn a_drop_flood_stays_within_the_pool() {
 		reported.push(run);
 	}
 	// Billing the reader's record shed the track's lowest runs before it reported them.
-	let held: Vec<_> = producer.state.read().drops.iter().map(|(run, _)| run.clone()).collect();
+	let held: Vec<_> = producer
+		.state
+		.read()
+		.drops
+		.map
+		.iter()
+		.map(|(run, _)| run.clone())
+		.collect();
 	assert_eq!(reported[1..], held[..]);
 }
 
@@ -23809,16 +23854,19 @@ fn an_arrival_flood_stays_within_the_pool() {
 		write_group(&producer, 2 * group);
 	}
 	let state = producer.state.read();
-	let runs = state.arrivals.len() as u64;
+	let runs = state.production.arrivals.len() as u64;
 	assert!(runs > 1, "the youngest gaps are still waited for");
 	assert!(runs < GROUPS, "the oldest gaps were folded");
-	assert_eq!(state.arrivals_bill.size(), (runs - 1) * ledger::RUN_OVERHEAD);
+	assert_eq!(state.production.arrivals_bill.size(), (runs - 1) * ledger::RUN_OVERHEAD);
 	assert!(
 		pool.used() <= capacity + 2 * cache::ENTRY_OVERHEAD,
 		"the arrivals took the pool to {}",
 		pool.used()
 	);
-	assert!(state.arrivals.covers(0..3), "a folded gap is no longer waited for");
+	assert!(
+		state.production.arrivals.covers(0..3),
+		"a folded gap is no longer waited for"
+	);
 }
 
 /// A local skip kept above the track's edge is dated once the edge passes it, so the next
@@ -23836,7 +23884,7 @@ fn a_kept_local_skip_expires_once_the_edge_passes_it() {
 	let _group = producer.create_empty(group::Info { start: 10 }).unwrap();
 	let state = producer.state.read();
 	assert!(!state.skipped(0), "the edge passed the skip");
-	assert_eq!(state.drops_bill.size(), 0, "its bill went with it");
+	assert_eq!(state.drops.bill.size(), 0, "its bill went with it");
 }
 
 /// Skips are kept and reported as runs: a huge `skip_groups` or append gap costs one
@@ -23858,7 +23906,7 @@ fn a_huge_skip_costs_one_run() {
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
 	write_group(&producer, 0);
 	producer.skip_groups(1..FAR);
-	assert_eq!(producer.state.read().drops.iter().count(), 1);
+	assert_eq!(producer.state.read().drops.map.iter().count(), 1);
 	assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((1..FAR, Hole::Skip)));
 	write_far(&producer);
 	assert_eq!(drain_groups(&mut subscriber), [FAR, 0]);
@@ -23869,7 +23917,7 @@ fn a_huge_skip_costs_one_run() {
 	write_group(&producer, 0);
 	write_far(&producer);
 	producer.append_next().unwrap().finish().unwrap();
-	assert_eq!(producer.state.read().drops.iter().count(), 1);
+	assert_eq!(producer.state.read().drops.map.iter().count(), 1);
 	assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((1..FAR, Hole::Skip)));
 	assert_eq!(drain_groups(&mut subscriber), [FAR + 1, FAR, 0]);
 }
@@ -23885,7 +23933,7 @@ fn an_aborted_key_is_created_again() {
 	group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	write_group(&producer, 0);
 	producer.append_next().unwrap().finish().unwrap();
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 	let mut read = drain_groups(&mut subscriber);
 	read.dedup();
 	assert_eq!(read, [1, 0]);
@@ -23906,6 +23954,7 @@ fn skipping_replaces_every_drop_but_leaves_a_cached_group() {
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect();
@@ -23928,7 +23977,7 @@ fn appending_the_first_group_skips_everything_below() {
 	let copy = track_producer("test", Info::timed());
 	copy.received();
 	copy.append_key(5).unwrap().finish().unwrap();
-	assert!(copy.state.read().drops.is_empty());
+	assert!(copy.state.read().drops.map.is_empty());
 }
 
 /// An append after a created first group skips from 0, not from the created group: the
@@ -23944,6 +23993,7 @@ fn appending_after_a_created_group_skips_from_zero() {
 		.state
 		.read()
 		.drops
+		.map
 		.iter()
 		.map(|(run, hole)| (run.clone(), hole.clone()))
 		.collect();
@@ -23960,7 +24010,7 @@ fn a_received_gap_is_not_skipped() {
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
 	write_group(&producer, 2);
 	write_group(&producer, 5);
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 	assert!(drained_drops(&mut subscriber).is_empty());
 	write_group(&producer, 3);
 	assert_eq!(drain_groups(&mut subscriber), [5, 3, 2]);
@@ -23985,7 +24035,7 @@ fn superseded_stale_runs_are_unknown_again() {
 		subscriber.poll_drop(&waiter).is_pending(),
 		"no verdict under the new subscription"
 	);
-	assert!(producer.state.read().drops.is_empty());
+	assert!(producer.state.read().drops.map.is_empty());
 	write_group(&producer, 1);
 	assert_eq!(drain_groups(&mut subscriber), [1]);
 }
@@ -26647,16 +26697,23 @@ fn a_proven_copy_never_folds_an_arrival_gap() {
 		framed(&producer, 4, 1).finish().unwrap();
 		producer.drop_groups(6..7);
 		let mut state = producer.modify().unwrap();
-		state.debt = u64::MAX;
+		state.eviction.debt = u64::MAX;
 		state.shed_arrivals(u64::MAX);
-		assert_eq!(!state.arrivals.covers(1..2), proven, "proven={proven}: pool debt");
+		assert_eq!(
+			!state.production.arrivals.covers(1..2),
+			proven,
+			"proven={proven}: pool debt"
+		);
 		state.forget_drops(6..7);
 		assert_eq!(
-			!state.arrivals.covers(5..6),
+			!state.production.arrivals.covers(5..6),
 			proven,
 			"proven={proven}: a reclaimed drop"
 		);
-		assert!(state.arrivals.covers(6..7), "proven={proven}: the drop stays accounted");
+		assert!(
+			state.production.arrivals.covers(6..7),
+			"proven={proven}: the drop stays accounted"
+		);
 	}
 
 	let mut producer = track_producer("test", Info::default());
@@ -26673,7 +26730,7 @@ fn a_proven_copy_never_folds_an_arrival_gap() {
 	}
 	let state = producer.modify().unwrap();
 	assert_eq!(state.unproven(), 1, "the lowest run was forgotten");
-	assert!(!state.arrivals.covers(0..1), "forgotten, never claimed");
+	assert!(!state.production.arrivals.covers(0..1), "forgotten, never claimed");
 	let landable = |groups: ops::Range<u64>| state.find_landable(groups, true, Duration::MAX, |open, _| Some(open));
 	assert_eq!(
 		landable(0..1),
@@ -26682,7 +26739,7 @@ fn a_proven_copy_never_folds_an_arrival_gap() {
 	);
 	assert_eq!(landable(1..2), Some(1..2), "still owed");
 	assert_eq!(
-		state.arrivals.folds_at(0, Duration::MAX),
+		state.production.arrivals.folds_at(0, Duration::MAX),
 		Some(crate::clock::Instant::ZERO)
 	);
 	// A hole across the forgotten key gives up only that key; the feed still owes the next.

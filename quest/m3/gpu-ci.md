@@ -111,4 +111,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; `public-nvidia` admits only allowlisted queue workflows, so that quest's Waiting decides how its `nixos` row runs
+- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow

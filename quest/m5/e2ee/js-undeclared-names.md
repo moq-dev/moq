@@ -35,4 +35,3 @@ Public API: a request handler on `@moq/e2ee`'s broadcast producer. Wire: none.
 ## Required
 
 - [`@moq/net` broadcasts expose their requests](/quest/m4/net-broadcast-requests.md) - the public handler this wraps; split out 2026-11-03 so plaintext users get it first
-- [JS mirror](/quest/m5/net-wrap/js.md) - the `@moq/net` interfaces the `@moq/e2ee` wrappers implement

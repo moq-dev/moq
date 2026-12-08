@@ -83,8 +83,8 @@ public typealias QuicConfig = MoqFFI.MoqQuicConfig
 /// The idle timeout each transport uses while `QuicConfig.idleTimeout` is nil.
 public typealias IdleTimeouts = MoqFFI.MoqIdleTimeouts
 
-/// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
-/// `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.
+/// The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.kbr()`,
+/// `.bbr()`, `.cubic()`, or `.unlimited()`; a new algorithm joins as a new constructor named after it.
 public typealias CongestionControl = MoqFFI.MoqCongestionControl
 
 /// The WebSocket fallback raced against QUIC: whether it runs and QUIC's head start.

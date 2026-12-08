@@ -15,7 +15,7 @@ capture or playback is enabled.
 
 | Module | Does |
 | --- | --- |
-| `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows |
+| `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows; with `pipewire`, system and application audio on Linux too |
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
@@ -138,7 +138,7 @@ Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()
 with an argument such as `--plugin-host` at the app itself, and have its `main`
 call `filter::plugin::serve()` first thing when it sees that argument.
 
-`pipewire` and `pulseaudio` only take effect alongside `capture` or `playback`, and only on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform.
+`pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 
 API: [docs.rs/moq-audio](https://docs.rs/moq-audio). Pair with
 [`moq-video`](/lib/rs/moq-video). The playout target `moq play` and

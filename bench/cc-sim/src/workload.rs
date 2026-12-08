@@ -480,7 +480,7 @@ pub fn simulcast(
 		false => None,
 	};
 	let mut upload = competitor.map(|c| Bulk::new(&mut sim, c));
-	if variant == (Variant::KuicBbr3 { probe: true }) {
+	if variant == (Variant::KuicKbr { probe: true }) {
 		sim.flow(flow).set_probe_target(*LADDER.last().unwrap());
 	}
 	let start = sim.now();

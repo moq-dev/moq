@@ -2,9 +2,9 @@
 
 ## Goal
 
-Cut ~35% to 50% of the ~110k test lines across `rs/kuic` (34.8k), `rs/moq-tokio` (29.3k), `rs/moq-relay` (29.1k), and `rs/kongest` (16.7k) by consolidating duplicated transport/relay setup and scenario permutations into table-driven/property suites and deleting redundant per-bug regression tests already covered by fuzzers, TLA+ models, or broader integration tests.
+Consolidate and prune redundant unit and integration tests across `rs/kuic` (34.8k), `rs/moq-tokio` (29.3k), `rs/moq-relay` (29.1k), and `rs/kongest` (16.7k) by collapsing duplicated transport/relay setup and scenario permutations into table-driven/property suites and deleting redundant per-bug regression tests already covered by fuzzers, `kla` state-machine proofs, or broader integration tests.
 
-Non-goals: deleting fuzzers (`kuic/src/fuzz`), TLA+ models, or `test/quic-interop` / `test/smoke` coverage; changing transport, congestion, or relay behavior.
+Non-goals: weakening fuzzers (`kuic/src/fuzz`), `kla` proofs, or `test/quic-interop` / `test/smoke` coverage; changing transport, congestion, or relay behavior.
 
 ## Plan
 
@@ -18,7 +18,7 @@ Baseline (2026-11-28):
 Approach (following the [epic](/quest/m4/prune-tests/README.md) guardrails):
 
 1. Deduplicate boilerplate connection/relay harness setup and collapse repetitive parameter/state permutations into table-driven tests.
-2. Delete narrow historical regression tests whose invariant is already covered by `kuic` fuzzers, credit/reconnect/failover TLA+ models, or broader integration tests (accepting minor helper-line coverage drops).
-3. Report before/after test LOC, crate coverage, and `cargo nextest run` runtime for all four crates in `## Validation`.
+2. Delete narrow historical regression tests whose invariant is already covered by `kuic` fuzzers, `kla` credit/reconnect/failover proofs, or broader integration tests (accepting minor helper-line coverage drops).
+3. Benchmark and report before/after compile time, `cargo nextest run` runtime, test LOC, and crate coverage for all four crates in `## Validation`.
 
 Public API: none. Wire: none.
