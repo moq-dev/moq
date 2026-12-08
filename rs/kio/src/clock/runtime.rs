@@ -257,9 +257,10 @@ pub fn host_time() {
 /// [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
 /// queue all move only when told. A watchdog that its future beats never fires, so
 /// only waits that ran out count: a negative proof, a settle sleep, a real interval.
-/// A wall read counts whenever it reaches the host's wall clock, since the time it returns
-/// differs every run; a [`Deadlines`](crate::clock::Deadlines) queue with no installed clock
-/// reads it too.
+/// A wall read counts whenever it reaches the host's wall clock, since it then moves with the
+/// host rather than with the test's instants; a paused runtime's wall time starts from the host's
+/// but moves only with its instants. A [`Deadlines`](crate::clock::Deadlines) queue with no
+/// installed clock reads the host's too.
 mod guard {
 	use std::{
 		io::Write,
@@ -288,17 +289,19 @@ mod guard {
 
 	/// Whether the calling runtime's tokio clock runs, as opposed to paused.
 	///
-	/// A paused clock reads the same until a pause or advance moves it, which cannot happen
-	/// mid-poll on the current-thread runtime pausing needs. A running one, resumed included,
-	/// moves whenever std's does.
+	/// A running clock, resumed included, moves with std's, so between two reads it moves by
+	/// no more than std's bracket around them. A paused clock moves only when an advance jumps
+	/// it to a timer deadline, which another thread reading a captured clock can observe
+	/// mid-read; such a jump is a whole timer tick, far wider than the bracket.
 	#[cfg(feature = "runtime")]
 	fn running() -> bool {
+		let start = std::time::Instant::now();
 		let first = super::host::Instant::now();
-		let std = std::time::Instant::now();
-		while std::time::Instant::now() == std {
+		while std::time::Instant::now() == start {
 			std::hint::spin_loop();
 		}
-		super::host::Instant::now() > first
+		let moved = super::host::Instant::now().saturating_duration_since(first);
+		!moved.is_zero() && moved <= start.elapsed()
 	}
 
 	/// Whether a use of the host clock that the environment `denied` fails this process.
@@ -343,7 +346,8 @@ mod guard {
 		exit(
 			WALL,
 			"the wall time was read from the host clock",
-			"or take the wall time from the caller",
+			"(a `Deadlines` queue needs one installed, and a `Clock` captured outside it reads the \
+			 host's, so capture it inside), or take the wall time from the caller",
 		)
 	}
 
@@ -356,7 +360,7 @@ mod guard {
 			std::io::stderr(),
 			"kio: {what}, which {var}=1 denies.\n\
 			 Run the test on a mocked clock (`#[tokio::test(start_paused = true)]`, `#[kio::test]`, \
-			 or `kio::clock::Manual`, installed for a `Deadlines` queue), {instead}. A test on \
+			 or `kio::clock::Manual`) {instead}. A test on \
 			 real sockets, devices, or processes calls `kio::clock::host_time()`, and clears \
 			 KIO_DENY_HOST_TIMERS and KIO_DENY_HOST_WALL from any process it spawns.\n{}",
 			std::backtrace::Backtrace::force_capture()
@@ -871,8 +875,6 @@ mod tests {
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_wall_read_on_a_paused_runtime_passes() {
 		guard(None, || {
-			// Share the host's origin, so the read reaches the guard's check that the clock is paused.
-			let _ = crate::clock::now();
 			tokio::runtime::Builder::new_current_thread()
 				.enable_time()
 				.start_paused(true)
