@@ -33,24 +33,27 @@ Decided 2026-12-07 (maintainer, `/quest-plan` and `/quest-advice` revision):
   the segment URL, and the preload hint names an open-ended `BYTERANGE-START`.
   Condition for the edge: `moq.pro`'s Worker fills each segment once per PoP
   with a plain streaming GET (extending its `fanOut` fill) and slices `Range`
-  responses itself. Because RFC 8673 does not fit growing `bytes=a-` preload
-  hints, the exact HTTP status and `Content-Range` Safari (AVPlayer) and hls.js
-  accept on an unfinished segment is tested empirically rather than assumed
-  from the RFC (rejected: a separate URL per part, which keeps single-fragment
-  segment bytes but makes a CDN store media twice and a player request every
-  part separately).
+  responses itself, so `parts.md` streams plain GETs of an unfinished segment
+  part by part as well as `Range` requests. Because RFC 8673 does not fit
+  growing `bytes=a-` preload hints, the exact HTTP status and `Content-Range`
+  Safari (AVPlayer) and hls.js accept on an unfinished segment is tested
+  empirically rather than assumed from the RFC (rejected: a separate URL per
+  part, which keeps single-fragment segment bytes but makes a CDN store media
+  twice and a player request every part separately).
 - ✅ Version the new multi-fragment segment bytes by bumping `grid::RULES` from
   `3` to `4` (revising the earlier `v1` path-segment pick after `/quest-advice`
   review): every segment URL already hashes `grid::RULES` into its tag
   (`seg/{tag}.{segment}.m4s`), init URLs already hash their bytes, and
-  `export::token()` and `moq export archive` keys stay unchanged. New exporters
-  answer `404` immediately on an unknown segment tag (instead of holding 5 s
-  for `READY_TIMEOUT`) so future bumps never stall; the one-time mixed-rollout
-  cost is that already-released 0.22.0 exporters hold an unknown tag for 5 s
-  before answering `404` (rejected: a `v1` path segment after `@{token}`, which
-  changes every HLS and DASH URL shape; hashing a version into a separate
-  HLS-only token; bumping `token()` itself; renaming only the segment path;
-  keeping segment URLs unchanged across the byte-format change).
+  `export::token()` and `moq export archive` keys stay unchanged. Encode the
+  rules version directly in the segment tag (for example `r4-{hash}`) so new
+  exporters answer `404` immediately on a rules-version mismatch while keeping
+  the `indexed` wait for lagging reconfigure or cut-segment tags of the current
+  rules version; the one-time mixed-rollout cost is that already-released
+  0.22.0 exporters hold an unknown tag for 5 s before answering `404`
+  (rejected: a `v1` path segment after `@{token}`, which changes every HLS and
+  DASH URL shape; hashing a version into a separate HLS-only token; bumping
+  `token()` itself; renaming only the segment path; keeping segment URLs
+  unchanged across the byte-format change).
 - ✅ Always on, with no config: every live media playlist lists parts and
   accepts blocking reloads, and the player decides whether to play low latency
   (rejected: an `export::Config` switch defaulting on or off).
