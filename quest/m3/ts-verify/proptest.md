@@ -1,16 +1,18 @@
-# [M] Add proptest state-machine verification for TS schedule, import, and jitter
+# [S] Add proptest state-machine verification for jitter
 
 ## Goal
 
-`rs/moq-mux` verifies the core MPEG-TS state machines (`schedule.rs`, `import.rs`/`step.rs`/`si.rs`, and `jitter.rs`) with seeded `proptest` property tests covering randomized combinations of packet chunking, loss, duplicates, 33-bit PCR/PTS wraps, PMT/PAT revisions, clock steps, pauses, and varying multiplex rates, catching invariant violations that hand-picked unit tests miss.
+`rs/moq-mux` verifies `jitter.rs` (and its MoQ-layer TS handoff/release invariants) with seeded `proptest` property tests covering randomized arrival jitter, stalls/pauses, clock drift, timeline restarts, and stitched handoffs across multiple tracks, catching invariant violations that hand-picked unit tests miss.
+
+Non-goals: pure-TS `Schedule`, `Demux`, `Step`, and `SI` property models (migrated to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)).
 
 ## Plan
 
-`proptest` is already a dev-dependency in `rs/moq-mux/Cargo.toml`, yet none of `schedule.rs`, `import.rs`, `step.rs`, `si.rs`, or `jitter.rs` have randomized property tests.
+Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ migrated the pure-TS `schedule.rs` and `import.rs`/`step.rs`/`si.rs` property models to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220), keeping `jitter.rs` here.
+
+`proptest` is already a dev-dependency in `rs/moq-mux/Cargo.toml`, yet `jitter.rs` has no randomized property tests.
 
 Implementation guidance:
-- **`schedule.rs` property model**: generate randomized PIDs, bitrates, frame sizes/bursts, audio packing, PMT revisions, and `mux_rate` values; assert T-STD buffer bounds (`TB`/`MB`/`EB`/`B`/`TBsys`/`Bsys`), byte conservation, monotonic PCRs within +/-500 ns of byte position, valid CC progression, and PAT/PMT cadence <= 500 ms.
-- **`import.rs` / `step.rs` / `si.rs` property model**: generate valid TS streams subjected to arbitrary byte chunking, packet drops, packet duplicates, 33-bit PCR/PTS wraps, mid-stream PMT revisions/PID moves, and flagged/unflagged clock steps; assert chunk-size invariance, bounded memory, and monotonic output timestamps per identity.
 - **`jitter.rs` property model**: generate randomized arrival jitter, stalls/pauses, clock drift, timeline restarts, and stitched handoffs across multiple tracks; assert monotonic release deadlines per generation, bounded buffering, and deterministic ordering across skewed arrivals.
 - Keep `proptest` cases fast for PR runs (with larger case counts available via env var for Nightly).
 
@@ -18,4 +20,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prune and consolidate rs/moq-mux and MPEG-TS tests](/quest/m4/prune-tests/moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests
+- [Adopt kodecs-mpegts in moq-mux and drop mpeg2ts](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS property models moved to `moq-dev/kodecs#220`
+- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/m4/prune-tests/moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests
