@@ -230,7 +230,7 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 
 /// An endpoint whose timing-relevant randomness, such as packet-number skips and congestion
 /// probing, `seed` and `host` replay
-fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
+pub(super) fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 	let mut rng_seed = [host; 32];
 	rng_seed[..8].copy_from_slice(&seed.to_le_bytes());
 	let mut config = driver::endpoint::Config::default();
@@ -239,7 +239,7 @@ fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 }
 
 /// A self-signed certificate for `localhost`, and the configs that serve and trust it with `alpn`
-fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
+pub(super) fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 	let _ = rind_rustls::default_provider().install_default();
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
 		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -271,14 +271,14 @@ fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 	)
 }
 
-fn origin_producer() -> origin::Producer {
+pub(super) fn origin_producer() -> origin::Producer {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	spawn(driver);
 	origin
 }
 
 /// Run a protocol driver on the simulator for as long as the run lasts
-fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
+pub(super) fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
 		moq_net::clock::Driver::poll(&mut driver, now, waiter)
 	})));

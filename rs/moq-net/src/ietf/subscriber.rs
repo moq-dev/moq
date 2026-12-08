@@ -15,7 +15,9 @@ use crate::{
 	util::{TaskSet, Tasks},
 };
 
-use super::{Message, Version, cluster, error::request, group::ObjectExtensionsLength, peer, request_update};
+use super::{
+	Message, Version, cluster, error::request, group::ObjectExtensionsLength, peer, request_update, token::RequestToken,
+};
 use crate::tail::{Reading, Settle, Tail};
 use crate::util::Later;
 
@@ -1195,6 +1197,10 @@ struct NamespaceRequest {
 	prefix: Path,
 	/// Set once the request goes out.
 	request_id: Option<RequestId>,
+	/// The revision of the session credential it last carried, if it carried one.
+	credential: Option<u64>,
+	/// Whether a REQUEST_UPDATE renewing it awaits its answer.
+	renewing: bool,
 	/// The suffixes this stream advertised, with the advertisement each one holds, so a
 	/// repeat is recognized as an update to it rather than a second one (which would
 	/// leak the refcount).
@@ -1504,6 +1510,26 @@ impl Subscriber {
 		self.state.lock().subscribes.get_mut(&request_id)?.pending.take()
 	}
 
+	/// The session credential a new request carries, and the revision it then holds for
+	/// [`Self::poll_renewal`]: `None` for one that goes out without a token.
+	fn credential(&self) -> (Option<RequestToken>, Option<u64>) {
+		let mut seen = 0;
+		let token = self.auth.carried(&mut seen);
+		let held = token.is_some().then_some(seen);
+		(token.map(RequestToken), held)
+	}
+
+	/// The session credential a request holding revision `held` renews with, once it changed:
+	/// a previous-release acceptor renews only the request a token arrives on. A request that
+	/// went out without one is never sent one, which such an acceptor refuses.
+	fn poll_renewal(&self, held: &mut Option<u64>, waiter: &kio::Waiter) -> Option<RequestToken> {
+		let seen = held.as_mut()?;
+		match self.auth.poll_carried(seen, waiter) {
+			Poll::Ready(token) => token.map(RequestToken),
+			Poll::Pending => None,
+		}
+	}
+
 	fn remove_subscribe(&self, request_id: RequestId) -> Option<TrackState> {
 		let mut state = self.state.lock();
 		let track = state.subscribes.remove(&request_id)?;
@@ -1562,9 +1588,11 @@ impl Subscriber {
 
 					let request_id = self.control.next_request_id();
 					request.request_id = Some(request_id);
+					let (token, credential) = self.credential();
+					request.credential = credential;
 
 					let msg = ietf::SubscribeNamespace {
-						authorization_token: None,
+						authorization_token: token,
 						request_id,
 						namespace: prefix.clone(),
 						hidden,
@@ -1660,12 +1688,14 @@ impl Subscriber {
 			messages,
 			prefix,
 			request_id,
+			renewing,
 			..
 		} = request;
 		// Nothing went out, so there is nothing to end.
 		request_id?;
-		// The request never reached the peer whole, so it holds nothing to wait on.
-		if !writer.is_flushed() {
+		// The request never reached the peer whole, so it holds nothing to wait on. A renewal
+		// goes out only once the peer answered, so one still buffered leaves the request live there.
+		if !writer.is_flushed() && !renewing {
 			tracing::debug!(%prefix, "subscribe_namespace abandoned before it was sent");
 			reader.abort(&Error::Stream(crate::StreamError::Cancel));
 			writer.abort(&Error::Stream(crate::StreamError::Cancel));
@@ -1673,7 +1703,8 @@ impl Subscriber {
 		}
 		tracing::debug!(%prefix, "unsubscribe_namespace");
 
-		let writer = match super::request_stream::fin_cancels(self.version) {
+		// A FIN behind a renewal still buffered would cut it short, so that resets instead.
+		let writer = match super::request_stream::fin_cancels(self.version) && writer.is_flushed() {
 			true => {
 				let _ = writer.finish();
 				Some(writer)
@@ -1717,6 +1748,25 @@ impl Subscriber {
 			// Every counted NAMESPACE is in the origin by now, dropped ones included.
 			if *initial == 0 {
 				*snapshot = None;
+			}
+			// Renew the credential it holds, one update at a time.
+			if !request.renewing
+				&& let Some(token) = self.poll_renewal(&mut request.credential, waiter)
+			{
+				let update = ietf::SubscribeUpdate {
+					request_id: self.control.next_request_id(),
+					subscriber_priority: None,
+					forward: None,
+					filter: None,
+					authorization_token: Some(token),
+					new_group: None,
+					fill: None,
+				};
+				request
+					.stream
+					.writer
+					.buffer_message(ietf::SubscribeUpdate::ID, &update)?;
+				request.renewing = true;
 			}
 			let super::request_stream::Framed(type_id, body) =
 				match ready!(Self::poll_namespace_message(request, live, waiter))? {
@@ -1792,6 +1842,17 @@ impl Subscriber {
 						let _ = self.stop_announce(path, id, false, true);
 					}
 				}
+				// The answer to a renewal. A refused one leaves the request to the peer, which
+				// ends it if the credential it holds lapses.
+				ietf::RequestOk::ID | ietf::RequestError::ID if request.renewing => {
+					request.renewing = false;
+					if type_id == ietf::RequestError::ID {
+						let msg = ietf::RequestError::decode_msg(&mut data, self.version)?;
+						tracing::debug!(%prefix, reason = %msg.reason_phrase, "subscribe_namespace renewal refused");
+					} else {
+						ietf::RequestOk::decode_msg(&mut data, self.version)?;
+					}
+				}
 				_ => {
 					tracing::warn!(type_id, "unexpected message on subscribe_namespace stream");
 					return Poll::Ready(Err(Error::UnexpectedMessage));
@@ -1864,6 +1925,8 @@ impl NamespaceSubscription {
 			messages: super::request_stream::Messages::new(this.session.clone()),
 			prefix,
 			request_id: None,
+			credential: None,
+			renewing: false,
 			live: HashMap::new(),
 		};
 		Self {
@@ -3705,6 +3768,8 @@ struct OnceRequest {
 struct Sent {
 	/// Whether the peer's SETUP negotiated compressed properties.
 	flate: bool,
+	/// The revision of the session credential it carries, if any.
+	credential: Option<u64>,
 	priority: i8,
 	new_group: Option<u64>,
 	properties_wanted: bool,
@@ -3855,6 +3920,8 @@ struct Established {
 	joined: Option<u64>,
 	/// REQUEST_UPDATEs sent and not yet answered.
 	unanswered: u64,
+	/// The revision of the session credential it last carried, if it carried one.
+	credential: Option<u64>,
 	demand: track::Demand,
 	/// Nobody subscribing at all (only fetches asked) needs no subscription.
 	subscribed: bool,
@@ -4041,6 +4108,7 @@ impl SubscribeOnce {
 				this.adopted(&self.key, upstream.request_id);
 				let tracks::Upstream {
 					token_grant,
+					credential,
 					stream,
 					messages,
 					request_id,
@@ -4067,6 +4135,7 @@ impl SubscribeOnce {
 						alias,
 						properties,
 						owed,
+						credential,
 						ended: None,
 					}),
 				})
@@ -4199,8 +4268,14 @@ impl SubscribeOnce {
 		// were awaited. Updates follow its priority from here, but no draft lets one change
 		// the order.
 		let aggregate = target.subscription();
+		// A resumed subscription keeps the credential it was opened with.
+		let (token, credential) = match &held {
+			Some(held) => (None, held.credential),
+			None => this.credential(),
+		};
 		let sent = Sent {
 			flate: peer.flate,
+			credential,
 			priority: aggregate.as_ref().map(|s| s.policy().priority).unwrap_or(0),
 			// Without an Established subscription, a relay includes the request it holds.
 			new_group: target.new_group(),
@@ -4227,6 +4302,7 @@ impl SubscribeOnce {
 					priority: Some(sent.priority),
 					// Only a track declaring DYNAMIC_GROUPS takes one on an update.
 					new_group: sent.new_group.filter(|_| held.properties.dynamic_groups),
+					token: None,
 				};
 				this.buffer_forward(&mut req.stream.writer, &forward)
 			}
@@ -4245,7 +4321,7 @@ impl SubscribeOnce {
 					forward: true,
 					rendezvous: false,
 					range_filters: false,
-					authorization_token: None,
+					authorization_token: token,
 				},
 			),
 		};
@@ -4377,7 +4453,13 @@ impl SubscribeOnce {
 			track = %track_name,
 			"subscribe abandoned before it was accepted"
 		);
-		let Answering { req, held, resumed, .. } = answering;
+		let Answering {
+			req,
+			held,
+			resumed,
+			sent,
+			..
+		} = answering;
 		// A held subscription is still the track's entry: pause it again, owing the
 		// answer to the resume as well.
 		if let Some(held) = held
@@ -4385,6 +4467,7 @@ impl SubscribeOnce {
 		{
 			let upstream = tracks::Upstream {
 				token_grant: req.token_grant,
+				credential: sent.credential,
 				stream: req.stream,
 				messages: req.messages,
 				request_id: req.id,
@@ -4635,6 +4718,7 @@ impl SubscribeOnce {
 			wanted_bounds: sent_bounds,
 			joined,
 			unanswered: 0,
+			credential: sent.credential,
 			demand: track.demand(),
 			subscribed: track
 				.subscription()
@@ -4803,6 +4887,7 @@ impl SubscribeOnce {
 			fill: ranges.and_then(|join| join.fill),
 			priority: (live.priority != live.sent_priority).then_some(live.priority),
 			new_group,
+			token: this.poll_renewal(&mut live.credential, waiter),
 		};
 		let mut state = this.state.lock();
 		let Some(held) = state.subscribes.get_mut(&request_id) else {
@@ -4830,7 +4915,8 @@ impl SubscribeOnce {
 		} else {
 			None
 		};
-		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() {
+		if update.priority.is_none() && update.new_group.is_none() && update.filter.is_none() && update.token.is_none()
+		{
 			return Poll::Pending;
 		}
 		let update_id = this.control.next_request_id();
@@ -4882,7 +4968,7 @@ impl SubscribeOnce {
 						subscriber_priority: update.priority.map(super::priority::to_wire),
 						forward: None,
 						filter: update.filter,
-						authorization_token: None,
+						authorization_token: update.token,
 						new_group: update.new_group,
 						fill: update.fill,
 					},
@@ -5029,6 +5115,7 @@ impl SubscribeOnce {
 					live.track.set_idle();
 					let upstream = tracks::Upstream {
 						token_grant: req.token_grant,
+						credential: live.credential,
 						stream: req.stream,
 						messages: req.messages,
 						request_id,
@@ -5543,7 +5630,7 @@ impl JoinFetch {
 		stream.writer.buffer_message(
 			ietf::Fetch::ID,
 			&ietf::Fetch {
-				authorization_token: None,
+				authorization_token: self.this.credential().0,
 				request_id: fetch_id,
 				subscriber_priority: super::priority::to_wire(
 					self.track.subscription().map(|s| s.policy().priority).unwrap_or(0),
@@ -5815,7 +5902,7 @@ impl LearnTrackStatus {
 					let written = stream.writer.buffer_message(
 						ietf::TrackStatus::ID,
 						&ietf::TrackStatus {
-							authorization_token: None,
+							authorization_token: this.credential().0,
 							request_id,
 							track_namespace: broadcast_path.clone(),
 							track_name: track_name.into(),
@@ -7645,7 +7732,7 @@ impl FetchRun {
 		let written = stream.writer.buffer_message(
 			ietf::Fetch::ID,
 			&ietf::Fetch {
-				authorization_token: None,
+				authorization_token: self.this.credential().0,
 				request_id: fetch_id,
 				subscriber_priority: super::priority::to_wire(self.fill.priority()),
 				group_order: GroupOrder::Ascending,
@@ -8784,6 +8871,8 @@ struct Update {
 	priority: Option<i8>,
 	/// NEW_GROUP_REQUEST.
 	new_group: Option<u64>,
+	/// The renewed session credential.
+	token: Option<RequestToken>,
 }
 
 /// A subscription's single wire span: its start and exclusive end group, each open when `None`.

@@ -29,7 +29,7 @@ host exists the maintainer keeps the PR-time measurement host quiet, and
 
 What exists, to build on and not beside:
 
-- **The command.** [One command](/quest/m3/kuic-perf/compare.md) measures a
+- **The command.** `just bench-kuic compare` (`bench/README.md`, kuic) measures a
   kuic branch against a base with the rule's bounds and this kind of
   CPU's quirks built in (one core of one type, no more events a pass than
   counters free, the vendor's refill events, several copies of each side's
@@ -98,10 +98,6 @@ Public API: none. Wire: none.
 ## Waiting
 
 - Maintainer (action): provide the dedicated host: a bare-metal Linux machine nothing else runs on, with `kernel.perf_event_paranoid` at 2 or lower, registered as a self-hosted runner under a label of its own. An agent cannot buy or rack a machine, and a shared one was ruled out. Done when `gh api repos/moq-dev/moq/actions/runners` lists the runner online under that label.
-
-## Required
-
-- [One command measures a kuic change against its merge-base](/quest/m3/kuic-perf/compare.md) - the measurement the series runs every night
 
 ## Related
 

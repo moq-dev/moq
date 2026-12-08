@@ -25,8 +25,8 @@ Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md).
 
 Scope:
-- `quest/m1/*.md` (all 4 quests: `audit-ci.md`, `audit-invariants.md`,
-  `kt-ffi-secrets-backport.md`, `srt-handshake-panics.md`; skip claimed ones).
+- `quest/m1/*.md` (all 3 quests: `audit-ci.md`, `audit-invariants.md`,
+  `kt-ffi-secrets-backport.md`; skip claimed ones).
 - All 32 subdirectories under `quest/m3/` **except** `quest/m3/release/` (owned
   by [release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)):
   `agent`, `agent-instructions`, `c`, `cache-routing`, `ci`, `cluster-routing`,

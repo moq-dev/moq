@@ -136,6 +136,8 @@ impl RouteMesh {
 				cost: 1,
 				priority: 0,
 				upstream: false,
+				local: false,
+				view_local: false,
 				role: Role::Routing(route_id(300 + j as u64)),
 			};
 			let tag = mesh.tag();
@@ -204,6 +206,8 @@ impl RouteMesh {
 			cost: 1 + i as u64,
 			priority: 0,
 			upstream: false,
+			local: false,
+			view_local: false,
 			role: Role::Routing(Self::upstream(i)),
 		};
 		let tag = self.tag();
@@ -319,7 +323,8 @@ impl RouteMesh {
 	pub fn own(&mut self, claims: usize) -> RouteTally {
 		for c in 1..=claims {
 			let broadcast = (Path::new(&format!("own/{c}")).unwrap(), self.identity.clone());
-			self.node.own(false, broadcast, Change::Live(route_claim(0, 0)));
+			self.node
+				.own(Default::default(), broadcast, Change::Live(route_claim(0, 0)));
 		}
 		self.collect()
 	}
@@ -329,7 +334,11 @@ impl RouteMesh {
 	pub fn remark(&mut self) -> RouteTally {
 		self.marked = !self.marked;
 		let broadcast = (Path::new("own/0").unwrap(), self.identity.clone());
-		self.node.own(self.marked, broadcast, Change::Live(route_claim(0, 0)));
+		let filing = crate::route::node::Filing {
+			marked: self.marked,
+			remote: false,
+		};
+		self.node.own(filing, broadcast, Change::Live(route_claim(0, 0)));
 		self.collect()
 	}
 

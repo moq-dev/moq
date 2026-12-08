@@ -1,6 +1,7 @@
 import { Duration } from "@moq/clock";
 import type { Getter } from "@moq/signals";
 import type * as Auth from "../auth.ts";
+import type { Audience } from "../bandwidth.ts";
 import { closeReason, ProtocolViolation, StreamError } from "../error.ts";
 import { Cost, randomHop } from "../hop.ts";
 import { IetfSessionCode } from "../ietf/error.ts";
@@ -43,6 +44,16 @@ const PINNED = new Map(
 		.map((version) => [version.alpn, version]),
 );
 
+/**
+ * The session credential a dialer's moq-transport requests carry: SETUP's, which a token change
+ * renews, or a `pinned` one its dial decided otherwise (the URL's own `jwt`, or none for a
+ * `urlAuth` dial, whose relay reads a token kind of its own), which a token change leaves.
+ */
+export interface Carried {
+	token?: Uint8Array;
+	pinned: boolean;
+}
+
 /** The per-session wiring shared by every negotiated protocol path. */
 export type SessionProps = {
 	publish?: OriginConsumer;
@@ -52,10 +63,14 @@ export type SessionProps = {
 	client: boolean;
 	/** The connection credential SETUP presents, on versions that carry one. */
 	token?: Uint8Array;
+	/** What this side's moq-transport requests carry; see {@link Carried}. */
+	carry?: Carried;
 	/** The implementation this side advertises in SETUP; empty sends nothing. */
 	implementation: string;
 	/** The PROBE target to send a peer that advertised `Increase`. */
 	probeTarget?: Getter<number>;
+	/** The connection whose allocator counts the subscriptions the session serves. */
+	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it. */
 	liveness?: Getter<Liveness.Liveness>;
 } & Link;

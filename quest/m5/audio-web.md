@@ -36,11 +36,10 @@ The encode and decode seams become asynchronous.
   browser runtime.
 - **API changes:** any change to a published entry point says how to migrate
   in the PR's Impact bullet.
+- **Priming:** the WebCodecs backend's `delay()` reuses `@moq/publish`'s
+  impulse probe (`probe` in `js/publish/src/audio/encoder.ts`), which measures
+  each browser `AudioEncoder`'s priming.
 
 ## Required
 
 - [moq-video in the browser](/quest/m5/video-web.md) - the restored wasm32 target and browser runtime this builds on
-
-## Related
-
-- [WebCodecs audio priming](/quest/m3/webcodecs-priming.md) - measures each browser `AudioEncoder`'s priming; the WebCodecs backend's `delay()` reuses it

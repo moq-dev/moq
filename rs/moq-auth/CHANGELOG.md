@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `serve::Keys::Loaded` verifies against a key set the embedding process parsed itself, so a relay that also verifies tokens outside the reference policy checks every token against the same keys, read at the same moment. The set refuses a repeated `kid` as a parsed one does.
+- `lease::Reason::Reconnect` (`reconnect` on the wire) lets a decider ask a session to move to a fresh one, such as when a bound on its lifetime is reached or its credential must be presented again, rather than end it outright.
 - Auth requests carry `host`, the host the client dialed: the `Host` header on HTTP and WebSocket, where `server_name` stays the TLS SNI only. A server that scopes tenants by hostname can now scope plaintext sessions.
 - Token claims and grants carry optional bitrate caps again: each role is an `Access` of its patterns and an optional `Rate` (bits per second), the shape of the wire. A capped role is written as `{"path": [...], "rate": bps}`, which released verifiers refuse rather than drop the cap; key scopes still refuse it.
 - Auth requests carry `relay`, the relay software's `name/version` token, so a server can tell which grant fields a relay reads.
@@ -21,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `moq auth serve` refuses a query carrying more than one `jwt`, even an empty or escaped one, with `serve::Refusal::DuplicateJwt` instead of believing the last. The value is percent-decoded once.
+- `Client` ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`: requests carry a credential, so they go straight to the configured auth URL rather than through a proxy that could read or answer them.
 - `Client::connect` no longer times out on its own: the caller's deadline bounds it, and dropping the future drops the request. `attach`, revalidate, and end keep a ten-second bound, reported as `Error::Unavailable`.
 
 ## [0.2.4](https://github.com/moq-dev/moq/compare/moq-auth-v0.2.3...moq-auth-v0.2.4) - 2026-11-03
