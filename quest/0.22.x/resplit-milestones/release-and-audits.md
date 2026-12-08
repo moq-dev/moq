@@ -61,7 +61,13 @@ post-publication PR targeting `main` that sets `version.json`
    - Ensure `/quest/0.22.x/release/cut.md` exists as the recurring on-demand
      `additive` patch (or optional mid-cycle `api`) cut with `## Waiting` for
      the maintainer's cut instruction, checking that `main`'s `quest/0-urgent/`
-     holds no quest before queueing (per [Releases](/RELEASE.md#releases)).
+     holds no quest before queueing (per [Releases](/RELEASE.md#releases)), and
+     carrying forward the `#11073` additive-cut rule from
+     `/quest/m3/release/cut.md` (run a `release-plz` dry run first, keep crates
+     bumped only by reverted `!` commits `#10828`/`#10316`/`#10840` on patch
+     versions with reverted changelog entries dropped, document in `RELEASE.md`,
+     and keep `[#11073](https://github.com/moq-dev/moq/issues/11073)` in
+     `## Closes`).
      Record the optional mid-cycle API cut rule: if an optional mid-cycle API
      cut publishes minor `<v>` (for example `0.23.0`) while `<v>.0-wire` still
      remains for the cycle's wire phase, that post-publication PR on `main`:
