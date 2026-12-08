@@ -5,9 +5,10 @@
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
 //! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
-//! stereo AAC-LC decodes in software; on Windows, Media Foundation also decodes
-//! HE-AAC signaled in the config and multichannel AAC-LC. AAC encodes only
-//! through a platform encoder.
+//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
+//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
+//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
+//! AAC encodes only through a platform encoder.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
@@ -27,7 +28,7 @@
 //!     then encodes that history and continues live.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
-//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC-LC
+//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC
 //!   too, since a broadcast that came in through a gateway is AAC rather than one
 //!   of the codecs we encode in software.
 //! - `playback` plays decoded PCM out a speaker. `playback::Engine` owns the
@@ -70,6 +71,8 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod opus;
 mod pcm;
 mod resample;

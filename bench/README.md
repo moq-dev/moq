@@ -134,7 +134,26 @@ its measurements are not a nightly series. Each shape reports delivered frames,
 p99 latency, relay CPU and RSS; the group-size suffix is the number of frames
 after the keyframe (0, 4, 9), so each group carries 1, 5 or 10 frames. These
 synthetic payloads measure group overhead; they do not measure codec loss
-concealment.
+concealment. Latency is cumulative keyframe delivery latency: p50 stays within a
+few milliseconds, while p99 pools each subscriber's first, older group with
+later keyframes, so it grows with the span.
+
+The 100 ms default (`moq_mux::container::Join::DEFAULT`) was weighed against
+200 ms in [moq-dev/moq#11028](https://github.com/moq-dev/moq/pull/11028), two
+runs per arm on one Linux host:
+
+| shape (50 fps) | 100 ms CPU / RSS | 200 ms CPU / RSS | p99 ms, 100 / 200 |
+| --- | --- | --- | --- |
+| room 32 x 8 | 0.66-0.88 cores / 63-64 MiB | 0.70-0.72 cores / 56 MiB | 1927-1945 / 2033-2054 |
+| fanout 201 | 0.72-0.74 cores / 61-64 MiB | 0.59-0.63 cores / 60-67 MiB | 1642-1654 / 1717 |
+
+200 ms saves about 12% RSS in the room; room CPU overlaps between runs, while
+fanout CPU fell about 15% in both runs (two runs per arm can't establish that it
+repeats). The p99 rises by about the extra span, and `just test audio-quality`
+(both arms through the container importers) showed no consistent difference
+outside run-to-run noise.
+That is not a clear win over 100 ms, which stays the default because a lost group
+then fits within what a player conceals.
 
 Compare the current tree with another revision:
 
@@ -208,7 +227,7 @@ tables and receive backings, per session. The shared source payload and runtime
 are excluded. This measures retained allocations, not RSS; allocator counters
 also run during timing. Every timed round reads and checks all payload bytes,
 returns lease credit, and fills each stream again. Throughput counts delivered
-payload once. Nightly's supplemental Rust benchmark leg records the series and
+payload once. Nightly's standalone Rust benchmark leg records the series and
 keeps the memory output with its raw results. The broader MoQ session transport
 and version sweep remains in [its quest](/quest/m5/bench-transport-sweep.md).
 
@@ -804,7 +823,7 @@ Validity checks read a manual clock, so every run decides alike. Set
 `VERIFY_CASE` with `VERIFY_ITERATIONS=n` to skip Criterion and run one case exactly
 `n` times, printing its allocations per iteration. Under `perf stat`, the
 instruction difference between `n` and 0 iterations, divided by `n`, is that case's
-deterministic cost on a loaded host. It runs nightly in the `rust-extra` group.
+deterministic cost on a loaded host. It runs nightly in the `rust-standalone` group.
 
 ## Nightly trends
 
@@ -905,7 +924,7 @@ the table requires no new renderer or data branch. A source's `paired.json`, as
 ### Paired comparison
 
 Each Nightly's Rust bench groups (`rust-bench`, `rust-shared`, `rust-relay`,
-`rust-extra` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
+`rust-extra`, `rust-standalone` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
 own, on the same runner, so night-to-night runner variance drops out. That
 night kept its bench executables as an artifact, which serve as the base
 instead of a rebuild: the Rust cache cannot hold a linked executable, and

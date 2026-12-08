@@ -364,13 +364,6 @@ impl Audio {
 					// A read this binding predates carries nothing its callback can report.
 					Ok(Some(_)) => continue,
 					Ok(None) => return Ok(()),
-					// One packet the codec rejected is that packet's problem: the
-					// decoder stays usable, so drop it and keep the subscription rather
-					// than ending the caller's stream over a single bad frame.
-					Err(moq_audio::Error::Decode(err)) => {
-						tracing::warn!(%err, "dropping an audio frame");
-						continue;
-					}
 					Err(err) => return Err(err.into()),
 				},
 			};

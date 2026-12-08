@@ -11,6 +11,7 @@ use bytes::Bytes;
 
 use super::backpressure::{self, Backpressure};
 use super::decoder::{Config, Decoder};
+use super::{Rejected, Submitted};
 use crate::jitter::{self, Target};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
@@ -246,6 +247,8 @@ pub struct Consumer {
 	declared: Option<u64>,
 	/// What [`stats`](Self::stats) reports.
 	stats: Stats,
+	/// Whether the latest packet was rejected, so a run of rejections warns once.
+	rejecting: bool,
 	/// Packets the decoder holds output for, and the breaks read behind them, in
 	/// stream order. Empty whenever the decoder readies each packet at once.
 	steps: VecDeque<Step>,
@@ -430,6 +433,7 @@ impl Consumer {
 			declared: None,
 			steps: VecDeque::new(),
 			stats: Stats::default(),
+			rejecting: false,
 		})
 	}
 
@@ -543,6 +547,11 @@ impl Consumer {
 	/// side stay anchored to their own packet timeline, so the hole is there to
 	/// see. "Doesn't continue" allows for the quantization the stamps carry, which
 	/// on a millisecond-stamped ingest is most of a millisecond.
+	///
+	/// A packet the codec rejects (truncated, corrupt, or using a feature it lacks) is
+	/// dropped and logged, warning once per run of them, and counted in
+	/// [`Stats::errors`]; the media it held becomes such a hole. Every error returned
+	/// ends the track.
 	pub async fn read(&mut self) -> Result<Option<Read>, Error> {
 		loop {
 			if let Some(read) = self.pop_ready() {
@@ -560,22 +569,29 @@ impl Consumer {
 					// encoder's first packet. A finished group's end marker may come first; it
 					// carries no media.
 					let track_start = first && self.track.is_skipped(0..group);
-					let submitted = self.submit(
-						&frame.payload,
-						Held {
-							timestamp: frame.timestamp,
-							group: Some(group),
-							track_start,
-							begun: false,
-							arrived: self.popped,
-						},
-					);
-					if submitted.is_ok() {
-						self.stats.decoded += 1;
-					} else {
-						self.stats.errors += 1;
+					let held = Held {
+						timestamp: frame.timestamp,
+						group: Some(group),
+						track_start,
+						begun: false,
+						arrived: self.popped,
+					};
+					// A packet the codec rejects leaves it usable: drop the packet and read on,
+					// and the next one that decodes starts past a hole in the timeline.
+					match self.submit(&frame.payload, held)? {
+						Ok(()) => {
+							self.stats.decoded += 1;
+							self.rejecting = false;
+						}
+						Err(Rejected(reason)) => {
+							self.stats.errors += 1;
+							if std::mem::replace(&mut self.rejecting, true) {
+								tracing::debug!(%reason, "dropping an audio packet the decoder rejected");
+							} else {
+								tracing::warn!(%reason, "dropping an audio packet the decoder rejected");
+							}
+						}
 					}
-					submitted?;
 				}
 				Some(Next::Read(Encoded::Gap {
 					timestamp, duration, ..
@@ -610,18 +626,33 @@ impl Consumer {
 	///
 	/// A packet submitted while the decoder holds an earlier one's output is checked
 	/// against the timeline only once that output is placed, since until then
-	/// nothing says where the earlier packet ends.
-	fn submit(&mut self, payload: &[u8], mut packet: Held) -> Result<(), Error> {
+	/// nothing says where the earlier packet ends. A packet the codec rejects is
+	/// returned as such and readies nothing to place.
+	fn submit(&mut self, payload: &[u8], mut packet: Held) -> Result<Submitted, Error> {
 		if self.steps.is_empty() {
 			self.begin(&packet)?;
 			packet.begun = true;
 		}
+		self.decode(payload, packet)
+	}
+
+	/// Hand the decoder one packet already placed in stream order, and place whatever
+	/// output it readies.
+	fn decode(&mut self, payload: &[u8], packet: Held) -> Result<Submitted, Error> {
 		self.steps.push_back(Step::Packet(packet));
-		if let Err(err) = self.decoder.decode(payload) {
-			self.steps.pop_back();
-			return Err(err);
+		match self.decoder.submit(payload) {
+			Ok(Ok(())) => {}
+			Ok(Err(rejected)) => {
+				self.steps.pop_back();
+				return Ok(Err(rejected));
+			}
+			Err(err) => {
+				self.steps.pop_back();
+				return Err(err);
+			}
 		}
-		self.advance()
+		self.advance()?;
+		Ok(Ok(()))
 	}
 
 	/// Place the decoder's ready output, and the breaks between it, in stream order.
@@ -834,22 +865,25 @@ impl Consumer {
 		// stamp, which a coarse timescale would round down packet by packet.
 		let rate = self.decoder.sample_rate();
 		let samples = ((self.frame.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize;
-		for packet in 0..packets {
+		// A codec that refuses to conceal one packet conceals none after it either.
+		let mut concealed = 0;
+		while concealed < packets {
 			let held = Held {
-				timestamp: advance(start, packet * samples, rate)?,
+				timestamp: advance(start, concealed * samples, rate)?,
 				group: None,
 				track_start: false,
 				begun: true,
 				arrived: self.popped,
 			};
-			self.steps.push_back(Step::Packet(held));
-			if let Err(err) = self.decoder.decode(&[]) {
-				self.steps.pop_back();
-				return Err(err);
+			if self.decode(&[], held)?.is_err() {
+				break;
 			}
-			self.advance()?;
+			concealed += 1;
 		}
-		let end = advance(start, packets * samples, rate)?;
+		if concealed == 0 {
+			return Ok(None);
+		}
+		let end = advance(start, concealed * samples, rate)?;
 		self.next_start = Some(end);
 		Ok(Some(end))
 	}
@@ -1649,9 +1683,12 @@ mod tests {
 	}
 
 	/// Every packet read counts with its payload, and lands as decoded or refused, with the newest
-	/// one's media time as the arrival.
+	/// one's media time as the arrival. A refused packet is dropped, and reading goes on.
 	#[tokio::test(start_paused = true)]
 	async fn stats_count_read_decoded_and_refused_packets() {
+		use std::future::Future;
+		use std::task::Context;
+
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -1670,11 +1707,15 @@ mod tests {
 				.write(moq_mux::container::Frame::new(timestamp, vec![0; bytes]).with_keyframe(true))
 				.unwrap();
 		};
-		// Not a whole sample frame, so the decoder refuses it.
+		// Not a whole sample frame, so the decoder refuses it, and the read waits for the next.
 		write(Timestamp::ZERO, 4);
-		assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+		let read = std::pin::pin!(consumer.read()).poll(&mut Context::from_waker(std::task::Waker::noop()));
+		assert!(read.is_pending(), "{read:?}");
 		write(Timestamp::from_millis(20).unwrap(), 960 * 8 * 4);
-		assert!(matches!(consumer.read().await, Ok(Some(Read::Frame(_)))));
+		let Ok(Some(Read::Frame(frame))) = consumer.read().await else {
+			panic!("the refused packet ended the read");
+		};
+		assert_eq!(frame.timestamp.as_millis().unwrap(), 20);
 
 		let stats = consumer.stats();
 		assert_eq!((stats.frames, stats.bytes), (2, 4 + 960 * 8 * 4));
@@ -1716,7 +1757,9 @@ mod tests {
 			producer
 				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 4]).with_keyframe(true))
 				.unwrap();
-			assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
+			// The refused packet is dropped, and the read waits for the next.
+			let read = std::pin::pin!(consumer.read()).poll(&mut Context::from_waker(std::task::Waker::noop()));
+			assert!(read.is_pending(), "{read:?}");
 			assert!(consumer.resampler.is_none(), "a refused packet allocated the resampler");
 			producer
 				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 960 * 8 * 4]).with_keyframe(true))
@@ -3082,7 +3125,6 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		assert!(next_frame(&mut consumer).await.is_err());
 		let mut stamps = Vec::new();
 		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
 			stamps.push(frame.timestamp.as_micros().unwrap());

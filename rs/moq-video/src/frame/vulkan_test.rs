@@ -24,9 +24,8 @@ mod nvidia {
 		let image = producer.contract();
 		let (released, release) = tokio::sync::oneshot::channel();
 		let owner = Owner(Some(released));
-		// SAFETY: the slot owns the exact producer whose handles it exports.
-		let mut slot =
-			unsafe { Slot::new(producer.export(), image, (producer, owner)) }.expect("import Vulkan image into CUDA");
+		// Slot contract: the slot owns the exact producer whose handles it exports.
+		let mut slot = Slot::new(producer.export(), image, (producer, owner)).expect("import Vulkan image into CUDA");
 
 		for identity in 1u8..=16 {
 			let ready = u64::from(identity) * 2 - 1;
@@ -36,8 +35,8 @@ mod nvidia {
 				.clear(identity, (ready > 1).then_some(ready - 1), ready);
 			eprintln!("vulkan clear identity={identity} ready={ready}");
 
-			// SAFETY: clear submitted the release and timeline signal.
-			let (frame, mut completion) = unsafe { slot.publish(Timeline::new(ready, complete).unwrap()) }.unwrap();
+			// Slot contract: clear submitted the release and timeline signal.
+			let (frame, mut completion) = slot.publish(Timeline::new(ready, complete).unwrap()).unwrap();
 			let held = frame.clone();
 			let imported = importer.import(&frame).expect("CUDA image import");
 			let pixels = readback(&imported);
@@ -59,8 +58,8 @@ mod nvidia {
 		// progress and release the producer-owned slot after GPU completion.
 		let ready = 33;
 		slot.owner_mut().0.clear(33, Some(32), ready);
-		// SAFETY: clear submitted the release and timeline signal.
-		let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, 34).unwrap()) }.unwrap();
+		// Slot contract: clear submitted the release and timeline signal.
+		let (frame, completion) = slot.publish(Timeline::new(ready, 34).unwrap()).unwrap();
 		drop(completion);
 		drop(importer.import(&frame).expect("CUDA image import"));
 		drop(frame);
@@ -325,8 +324,8 @@ impl Producer {
 	}
 
 	pub(crate) fn slot(self) -> Slot<Self> {
-		// SAFETY: the slot owns the exact producer whose handles it exports.
-		unsafe { Slot::new(self.export(), self.contract(), self) }.unwrap()
+		// Slot contract: the slot owns the exact producer whose handles it exports.
+		Slot::new(self.export(), self.contract(), self).unwrap()
 	}
 
 	pub(crate) fn contract(&self) -> Image {
@@ -583,8 +582,8 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 		let ready = capture * 2 + 1;
 		slot.owner_mut()
 			.upload(&bgra, (capture > 0).then_some(ready - 1), ready);
-		// SAFETY: the upload acquired a reused slot and queued the release before ready.
-		let (surface, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
+		// Slot contract: the upload acquired a reused slot and queued the release before ready.
+		let (surface, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
 		let timestamp = Timestamp::from_micros(capture * 33_333).unwrap();
 		let frame = crate::Frame::new(timestamp, Surface::Vulkan(surface));
 		for (_, _, encoder) in &mut renditions {

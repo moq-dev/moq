@@ -170,6 +170,9 @@ pub(crate) struct Row {
 	/// Where its last group's content ends, when known: its GROUP_END, else the next group's or a
 	/// marker's pts. It times its last sample when neither its codec nor a duration marker does.
 	pub content: Option<Duration>,
+	/// A text segment's last group was still open when it was listed: how many of its frames the
+	/// segment reads, those its cues were settled from, so a fetch never waits on the publisher.
+	pub frames: Option<usize>,
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
@@ -431,6 +434,19 @@ impl Producer {
 		}
 		let older = media.find(|row| complete(row)).and_then(|row| row.groups.first());
 		older.into_iter().chain([newest.1]).collect()
+	}
+
+	/// The oldest and newest segments listed, registering `waiter` to wake when the window changes.
+	pub fn poll_span(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
+		let span = |state: &State| Some((state.rows.front()?.segment, state.rows.back()?.segment));
+		let mut listed = None;
+		match self.state.poll_ref(waiter, |state| {
+			listed = span(state);
+			Poll::<()>::Pending
+		}) {
+			Poll::Ready(Err(state)) => span(&state),
+			_ => listed,
+		}
 	}
 
 	/// Poll until the window lists a row, ends, fails, or closes.
@@ -800,6 +816,7 @@ mod tests {
 			stop: false,
 			complete: true,
 			content: None,
+			frames: None,
 		}
 	}
 

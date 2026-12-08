@@ -174,6 +174,8 @@ macos-test:
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
+    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references.
+    run just rs test -p moq-audio --lib -E 'test(/^decode::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
     # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
     run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
@@ -212,18 +214,9 @@ capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@"
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
-# first), and reload the module under a camera watch (passwordless sudo);
-# without one the tests skip, or fail under CI_STRICT.
+# first); without one the tests skip, or fail under CI_STRICT.
 v4l2:
-    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/) | test(/^capture::cameras_linux::vivid::/)'
-
-# List, picture, and watch windows on a private Xvfb server with no window manager.
-x11-list:
-    xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::x11::tests::xvfb::/) - test(xvfb_picture_cost)'
-
-# Measure what one display picture costs on the current X11 display.
-x11-picture-cost:
-    just rs test --release -p moq-video --no-default-features --features capture --lib --run-ignored only --no-capture -E 'test(xvfb_picture_cost)'
+    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
 
 # Run the Windows.Graphics.Capture matrix on an interactive Windows desktop with a
 # GPU and a Media Foundation H.264 encoder. It opens, resizes, minimizes, and
@@ -249,18 +242,15 @@ x11-bench-ci:
         git rev-parse HEAD
         rustc --version
         xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-bench
-        xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-picture-cost
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 
 # moq-video's MediaCodec code is `#[cfg(target_os = "android")]`. Needs an NDK,
 # which the dev shell lacks, so android.yml runs it outside Nix with the
 # workspace-hack disabled (`cargo hakari disable && cargo update --workspace`).
-# Do the same locally, then restore Cargo.lock and rs/workspace-hack. `check` rather
-# than a denying clippy: the capture plumbing is dead on a target without a
-# capture backend.
+# Do the same locally, then restore Cargo.lock and rs/workspace-hack.
 
-# Compile the Android backends, which the host-target check skips, and assert the
+# Lint the Android backends, which the host-target clippy skips, and assert the
 # moq-ffi library links logcat (`Log::init` is silent on Android without it) and
 # MediaCodec (without it, video falls back to OpenH264), and carries its whole
 # C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
@@ -269,7 +259,7 @@ x11-bench-ci:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType

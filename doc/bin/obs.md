@@ -19,7 +19,7 @@ the broadcast under a new identity, which viewers see as a new stream.
 
 MoQ Source plays the best enabled audio and video rendition it can decode and place. It follows catalog changes while keeping the current audio and video playing until a replacement produces decoded output. A decoder setup refusal tries the next ranked rendition, including when a supported codec name carries a description the decoder cannot use. A later peer or decode failure leaves the current rendition playing. Disabling or removing every rendition of a media kind clears it. It also follows a restarted or replaced publisher, including a sibling broadcast the catalog points at, playing the new one from its first keyframe.
 
-The source plays Opus, AAC-LC (mono or stereo), and PCM audio; on Windows it also plays HE-AAC signaled in the AudioSpecificConfig and multichannel AAC-LC. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
+The source plays Opus, AAC-LC (mono or stereo), and PCM audio. On macOS it also plays HE-AAC (v1 and v2), multichannel AAC, AC-3, E-AC-3, MP3, and FLAC, and on Windows HE-AAC signaled in the AudioSpecificConfig and multichannel AAC-LC. A channel count names its speakers by the WAVE convention: 1, 2, 3 (2.1), 6 (5.1), and 8 (7.1) play on the matching OBS layout, while quad and 5.0 are upmixed to 5.1 and 6.1 to 7.1, which OBS lacks. Other counts are refused.
 
 Enter a relay URL explicitly. On the shared anonymous relay, use a unique path
 such as `https://cdn.moq.dev/anon/your-stream`. A URL with `?jwt=` fills the
