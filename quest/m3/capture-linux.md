@@ -38,7 +38,7 @@ unimplemented, because xdg-desktop-portal owns source selection:
   reason here, and a listing uses apps only to group windows
   (rejected: (B) build app capture by composing an app's windows). No
   consumer asks for it, and it matches the
-  [capture listing](/quest/m3/capture-list.md)'s rule that a listed app must
+  [capture listing](/quest/0.23.0/capture-list.md)'s rule that a listed app must
   not hand out a source that fails at open.
 - **Per-app audio** (decided 2026-10-26, maintainer: yes) captures one
   application's output from its PipeWire stream node, so a creator can stream
@@ -55,4 +55,4 @@ unimplemented, because xdg-desktop-portal owns source selection:
 
 ## Related
 
-- [A capture listing a picker can draw](/quest/m3/capture-list.md) - lists apps on X11 with the identity an app capture would name, and tells a caller that the picker stands in for a list on Wayland
+- [A capture listing a picker can draw](/quest/0.23.0/capture-list.md) - lists apps on X11 with the identity an app capture would name, and tells a caller that the picker stands in for a list on Wayland

@@ -28,7 +28,7 @@ use crate::container::ts::export::PCR_INTERVAL;
 use crate::container::ts::stats::Export as Stats;
 use crate::container::{Container as _, Frame, Producer};
 
-use super::fixture::length_prefixed;
+use super::fixture::{length_prefixed, opens_slot};
 
 const SPS: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde];
 const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
@@ -241,7 +241,8 @@ impl Live {
 		let export = super::export_test::open_export(self.source.clone(), DELAY)
 			.await
 			.unwrap()
-			.with_mux_rate(self.rate);
+			.with_mux_rate(self.rate)
+			.unwrap();
 		let woken = Arc::new(Woken(AtomicBool::new(true)));
 		Leg {
 			export,
@@ -519,7 +520,7 @@ impl Leg {
 			return self.busy;
 		}
 		match self.every.is_zero() {
-			true => self.export.next_due(),
+			true => self.export.next_deadline(true),
 			false => Some(self.next_poll),
 		}
 	}
@@ -979,6 +980,72 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slot_is_spread_across_its_pcr_interval() {
+	let mut live = Live::new(1.0, 0).await;
+	live.rate = 25_000_000;
+	let mut leg = live.join(Duration::ZERO).await;
+	live.run(6 * GOP, &mut [&mut leg], |_| false);
+	let slots: Vec<_> = leg
+		.out
+		.iter()
+		.enumerate()
+		.filter(|(_, (sent, frame))| *sent >= live.start.saturating_add(Duration::from_secs(2)) && opens_slot(frame))
+		.map(|(index, _)| index)
+		.collect();
+	assert!(slots.len() > 40);
+	for adjacent in slots.windows(2) {
+		let (first, next) = (adjacent[0], adjacent[1]);
+		let start = leg.out[first].0;
+		let interval = leg.out[next].0 - start;
+		let packets: usize = leg.out[first..next]
+			.iter()
+			.map(|(_, frame)| frame.payload.len() / 188)
+			.sum();
+		assert!(
+			[415, 416].contains(&packets),
+			"25 Mb/s over {interval:?}: {packets} packets"
+		);
+		let span = Duration::from_nanos(packets as u64 * 188 * 8 * 1_000_000_000 / live.rate);
+		assert!(
+			interval.abs_diff(span) < Duration::from_micros(2),
+			"{packets} packets over {interval:?}, expected {span:?}"
+		);
+		let mut position = 0;
+		for (sent, frame) in &leg.out[first..next] {
+			let offset = position as u64 * 188 * 8 * 1_000_000_000 / live.rate;
+			assert!((*sent - start).abs_diff(Duration::from_nanos(offset)) < Duration::from_micros(2));
+			assert!(!frame.payload.is_empty() && frame.payload.len().is_multiple_of(188));
+			assert!(frame.payload.len() <= 7 * 188);
+			position += frame.payload.len() / 188;
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pcr_keeps_leaving_during_a_media_hole() {
+	for rate in [0, MUX_RATE] {
+		let mut live = Live::new(1.0, 0).await;
+		live.rate = rate;
+		let mut leg = live.join(Duration::ZERO).await;
+		live.run(8 * GOP, &mut [&mut leg], |_| false);
+		let from = kio::clock::now().saturating_add(DELAY * 2);
+		live.fall_silent(Duration::from_secs(3), &mut [&mut leg]);
+		let to = kio::clock::now();
+		let sent: Vec<_> = leg
+			.out
+			.iter()
+			.filter(|(at, frame)| (from..to).contains(at) && opens_slot(frame))
+			.map(|(at, _)| *at)
+			.collect();
+		assert_eq!(sent.len(), 80, "mux rate {rate}");
+		assert!(sent.windows(2).all(|pair| pair[1] - pair[0] == PCR_INTERVAL));
+		live.run(live.tick + 3 * GOP, &mut [&mut leg], |_| false);
+		assert!(leg.units().iter().any(|unit| unit.sent > to));
+		assert_eq!(flagged(&leg, from), 0);
+	}
+}
+
 // A publisher that dies leaves the last video frames it sent held for their DTS, and nothing
 // settles them until frames come again. Where the receiver is not told the source changed (a
 // replacement on a protocol under another identity, or the other half of a 1+1 pair), those come on the
@@ -1312,6 +1379,37 @@ async fn a_blocked_sink_resumes_on_the_current_slot() {
 	);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
+	for rate in [0, MUX_RATE] {
+		let mut live = Live::new(1.0, 0).await;
+		live.rate = rate;
+		let mut leg = live.join(Duration::ZERO).await;
+		live.run(8 * GOP, &mut [&mut leg], |_| false);
+		live.fall_silent(3 * DELAY, &mut [&mut leg]);
+		let quiet_before = leg.export.stats().streams[&AUDIO_PID].quiet.unwrap();
+
+		let resume = kio::clock::now().saturating_add(Duration::from_secs(3));
+		leg.busy = Some(resume);
+		live.fall_silent(Duration::from_secs(4), &mut [&mut leg]);
+
+		let burst: usize = leg
+			.out
+			.iter()
+			.filter(|(at, _)| *at == resume)
+			.map(|(_, frame)| frame.payload.len())
+			.sum();
+		let slot = (rate / 8 / 40).max(188) as usize;
+		assert!((1..=2 * slot).contains(&burst), "{rate} b/s: {burst} bytes on resuming");
+		assert_eq!(flagged(&leg, resume), 1, "{rate} b/s");
+		let quiet_after = leg.export.stats().streams[&AUDIO_PID].quiet.unwrap();
+		assert!(
+			quiet_after - quiet_before >= Duration::from_secs(3),
+			"{rate} b/s: {quiet_before:?} to {quiet_after:?}"
+		);
+	}
+}
+
 /// A sink draining at half the multiplex rate keeps a bounded lag, shedding what it cannot
 /// write, and never reads to the jitter buffer as a slow source clock. The export lays at most
 /// the budget's worth of missed slots at once, which this sink takes twice as long to write, so
@@ -1619,6 +1717,121 @@ async fn declared_legs_author_the_same_dts() {
 			assert_eq!(a[pts], *dts, "join {join}: the frame presented at {pts}");
 		}
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_outlives_video_that_fails_before_its_first_output() {
+	for replacing in [false, true] {
+		let mut old = Live::new(1.0, 0).await;
+		let mut next = old.beside(1.0, 0).await;
+		let mut leg = old.join(Duration::ZERO).await;
+		let failed = if replacing {
+			old.run(3 * GOP, &mut [&mut leg], |_| false);
+			let catalog = next.source.catalog::<()>(Default::default()).await.unwrap();
+			leg.export
+				.followed(&next.source.broadcast(), catalog, Duration::from_secs(10))
+				.unwrap();
+			&mut next
+		} else {
+			&mut old
+		};
+		let at = kio::clock::now();
+		// A backlog for a late join: the keyframe is stale under the clock acquired
+		// from the tail of its own group. No following keyframe arrives.
+		failed.offset = if replacing { 10_000_000 } else { 0 };
+		let mut group = Lazy::new(&failed.video);
+		write_video(&mut group, failed.video_frame(0));
+		write_video(&mut group, failed.video_frame(2 * GOP - 1));
+		group.finish().unwrap();
+		failed.audio_index = (2 * GOP * VIDEO_US).div_ceil(AUDIO_US * AUDIO_GROUP) * AUDIO_GROUP;
+		// Keep the audio on a live cadence while the video backlog lands at once.
+		let audio_start = failed.audio_index * AUDIO_US;
+		failed.start = at.saturating_sub(Duration::from_micros(audio_start));
+		failed.send_audio();
+		assert!(!leg.poll());
+		failed.run_audio(audio_start + (2 * DELAY).as_micros() as u64, &mut [&mut leg]);
+		let count = leg.units().len();
+		assert_eq!(leg.export.discontinuity(), 0);
+		assert!(replacing || count == 0, "video went out before it failed");
+
+		let spare = failed
+			._broadcast
+			.unique_track(".unused", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let original_name = failed.video.name().to_string();
+		drop(std::mem::replace(&mut failed.video, spare));
+		failed.run_audio(audio_start + 3_000_000, &mut [&mut leg]);
+
+		assert_eq!(leg.export.discontinuity(), u64::from(replacing));
+		let units = leg.units();
+		assert!(units.len() > count, "no media survived, replacement={replacing}");
+		assert!(units[count..].iter().all(|unit| unit.pid == AUDIO_PID));
+
+		// A newly advertised video track need not have produced its first keyframe
+		// yet. Audio already playing must continue while that track joins.
+		let audio_return = failed.audio_index * AUDIO_US;
+		let first_new = audio_return.strict_add_signed(failed.offset) * 9 / 100;
+		let mut catalog = failed.catalog.modify(None).unwrap();
+		let config = catalog.video.renditions.remove(&original_name).unwrap();
+		catalog.video.renditions.insert(failed.video.name().to_string(), config);
+		drop(catalog);
+		// The late join carries the initial video backlog and the export delay.
+		// Allow that much media to go by and check audio written after the update.
+		failed.run_audio(
+			audio_return + audio_start + (2 * DELAY).as_micros() as u64,
+			&mut [&mut leg],
+		);
+		assert!(
+			leg.units()
+				.iter()
+				.any(|unit| unit.pid == AUDIO_PID && unit.decode >= first_new),
+			"audio stalled when video returned, replacement={replacing}, stats={:?}",
+			leg.export.stats(),
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_with_a_bad_clock_leaves_the_old_program_playing() {
+	let mut old = Live::new(1.0, 0).await;
+	let mut new = old.beside(0.9, 0).await;
+	let mut leg = old.join(Duration::ZERO).await;
+	old.run(3 * GOP, &mut [&mut leg], |_| false);
+	let start = kio::clock::now();
+	new.offset = 60_000_000;
+	let catalog = new.source.catalog::<()>(Default::default()).await.unwrap();
+	let replacement = new.source.broadcast();
+	leg.export
+		.followed(&replacement, catalog, Duration::from_secs(30))
+		.unwrap();
+
+	// The replacement can acquire a clock from this group, but cannot begin output:
+	// the backlog's keyframe is stale, and the video stays open without sending another.
+	let mut group = Lazy::new(&new.video);
+	write_video(&mut group, new.video_frame(0));
+	write_video(&mut group, new.video_frame(2 * GOP - 1));
+	group.finish().unwrap();
+	new.audio_index = (2 * GOP * VIDEO_US).div_ceil(AUDIO_US * AUDIO_GROUP) * AUDIO_GROUP;
+	// Start the audio on time so the pending clock previews frames and begins
+	// measuring its rate. Only its later frames run behind the export.
+	new.start = start.saturating_sub(Duration::from_secs_f64(
+		(new.audio_index * AUDIO_US) as f64 / 1e6 / new.scale,
+	));
+	new.send_audio();
+	assert!(!leg.poll());
+	for tick in 3 * GOP..26 * GOP {
+		old.run(tick + 1, &mut [&mut leg], |_| false);
+		let elapsed = kio::clock::now().duration_since(new.start).as_secs_f64();
+		new.run_audio((elapsed * new.scale * 1e6) as u64, &mut [&mut leg]);
+	}
+	assert_eq!(leg.export.discontinuity(), 0);
+	assert!(leg.export.source().broadcast().is_clone(&old.source.broadcast()));
+	let recent = kio::clock::now().saturating_sub(Duration::from_secs(1));
+	assert!(
+		leg.units()
+			.iter()
+			.any(|unit| unit.pid == VIDEO_PID && unit.sent >= recent),
+		"the old program stopped producing video"
+	);
 }
 
 /// A warm replacement joins mid-GOP with tracks arriving at different leads.

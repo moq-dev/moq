@@ -17,7 +17,7 @@
 //! considered, hardware (platform-gated) before the OpenH264 software fallback
 //! when this build enables it.
 
-use super::encoder::{Applied, Backend as Choice, Codec, Config};
+use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
 use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame};
@@ -49,6 +49,9 @@ mod v4l2;
 
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod vaapi;
+
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+mod vulkan;
 
 /// An opened video encoder. Submit frames at the configured resolution, then
 /// receive zero or more access units in the codec's wire framing, each stamped
@@ -146,6 +149,12 @@ pub(crate) trait Backend {
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
 	fn name(&self) -> &'static str;
 
+	/// Parameter sets available before the backend has seen a source frame.
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	fn parameter_sets(&self) -> Option<bytes::Bytes> {
+		None
+	}
+
 	/// The latency and compression controls this backend applied at open for
 	/// [`Config::preset`](super::Config::preset).
 	///
@@ -213,6 +222,7 @@ pub const NAMES: &[&str] = &[
 	"mediafoundation",
 	"mediacodec",
 	"nvenc",
+	"vulkan",
 	"vaapi",
 	"v4l2",
 	"openh264",
@@ -292,6 +302,15 @@ const HARDWARE: &[Candidate] = &[
 		cuts: true,
 		drives: Drives::Nvidia,
 		#[cfg(target_os = "linux")]
+		vulkan: true,
+	},
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	Candidate {
+		name: vulkan::NAME,
+		codecs: &[Codec::H264, Codec::H265],
+		open: vulkan::Encoder::open,
+		cuts: true,
+		drives: Drives::Render,
 		vulkan: true,
 	},
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -493,6 +512,10 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		}
 		match (attempt.candidate.open)(config) {
 			Ok(backend) => {
+				debug_assert!(
+					config.frame_drops != FrameDrops::Never || backend.applied().frame_drops == FrameDrops::Never,
+					"{name} opened under FrameDrops::Never without confirming it"
+				);
 				// `Auto` returning a software encoder is otherwise invisible except for
 				// its CPU cost, so name each hardware candidate it fell past and why.
 				if !attempt.hardware && matches!(&config.backend, Choice::Auto) {
@@ -535,6 +558,23 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	}
 
 	Err(Error::NoEncoder(tried.join(", ")))
+}
+
+/// Refuses [`FrameDrops::Never`] on a backend that
+/// cannot confirm its rate control never drops a frame, saying `why`, so
+/// selection falls past it. Called from the backend's open, before it builds a
+/// session where it can.
+#[cfg_attr(
+	not(any(
+		test,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		all(target_os = "linux", feature = "v4l2")
+	)),
+	allow(dead_code, reason = "only the backends that cannot confirm it refuse")
+)]
+pub(crate) fn refuse_frame_drops(name: &str, why: &str) -> Error {
+	Error::Unsupported(format!("{name} cannot rule out frame drops: {why}"))
 }
 
 /// Why no encoder this build has answers `codec` + `kind`, naming those it has.
@@ -664,6 +704,43 @@ pub(crate) mod test_util {
 		})
 	}
 
+	/// Encode `frames` frames of fresh noise, which no quantizer below the
+	/// coarsest codes under a tight cap, then flush. Returns the timestamps fed in
+	/// and those of the access units that came out, in order. `None` when the
+	/// backend `config` names cannot open on this machine; once it opens, any
+	/// failure panics.
+	pub(crate) fn noise_units(
+		config: &crate::encode::Config,
+		frames: u64,
+	) -> Option<(Vec<moq_net::Timestamp>, Vec<moq_net::Timestamp>)> {
+		let mut encoder = crate::encode::Encoder::new(config).ok()?;
+		let size = crate::Size::new(config.width, config.height);
+		let interval = 1_000_000 * u64::from(config.framerate.denominator()) / u64::from(config.framerate.numerator());
+		let mut noise = 0x2545_f491_4f6c_dd1du64;
+		let mut fed = Vec::new();
+		let mut units = Vec::new();
+		for index in 0..frames {
+			let pixels = (0..crate::I420::len(size).expect("frame size"))
+				.map(|_| {
+					noise ^= noise << 13;
+					noise ^= noise >> 7;
+					noise ^= noise << 17;
+					noise as u8
+				})
+				.collect();
+			let surface = crate::Surface::I420(crate::I420::new(size, pixels).expect("wrap the frame"));
+			let timestamp = moq_net::Timestamp::from_micros(index * interval).expect("frame timestamp");
+			fed.push(timestamp);
+			let coded = encoder
+				.encode_all(&crate::Frame::new(timestamp, surface))
+				.expect("encode a frame");
+			units.extend(coded.into_iter().map(|unit| unit.timestamp));
+		}
+		let flushed = encoder.flush_all().expect("flush the encoder");
+		units.extend(flushed.into_iter().map(|unit| unit.timestamp));
+		Some((fed, units))
+	}
+
 	/// The size of the second keyframe of a still, detailed picture (dark
 	/// strokes on white, like text), the first keyframe rate control holds to a
 	/// few frames of the cap, and the controls the encoder applied. Joins every
@@ -791,12 +868,13 @@ mod tests {
 	use super::*;
 
 	/// A backend that opens and encodes nothing. Stands in for a real candidate so
-	/// a selection test doesn't disturb [`probe`]'s process-wide log.
-	struct Stub;
+	/// a selection test doesn't disturb [`probe`]'s process-wide log. Confirms
+	/// whatever [`Config::frame_drops`] asked for.
+	struct Stub(FrameDrops);
 
 	impl Stub {
-		fn open(_config: &Config) -> Result<Box<dyn Backend>, Error> {
-			Ok(Box::new(Self))
+		fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+			Ok(Box::new(Self(config.frame_drops)))
 		}
 	}
 
@@ -824,6 +902,10 @@ mod tests {
 		fn name(&self) -> &'static str {
 			"stub"
 		}
+
+		fn applied(&self) -> Applied {
+			Applied::default().with_frame_drops(self.0)
+		}
 	}
 
 	const WORKING: Candidate = Candidate {
@@ -848,8 +930,81 @@ mod tests {
 		vulkan: false,
 	};
 
+	/// Opens like [`WORKING`] but refuses [`FrameDrops::Never`], the way Media
+	/// Foundation and MediaCodec do.
+	const UNCONFIRMED: Candidate = Candidate {
+		name: "unconfirmed",
+		open: |config| match config.frame_drops {
+			FrameDrops::Never => Err(refuse_frame_drops("unconfirmed", "the vendor decides")),
+			_ => Stub::open(config),
+		},
+		..WORKING
+	};
+
 	fn config() -> Config {
 		Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+	}
+
+	fn never(backend: Choice) -> Config {
+		Config {
+			backend,
+			frame_drops: FrameDrops::Never,
+			..config()
+		}
+	}
+
+	/// Under `Never`, `Auto` falls past a backend that cannot confirm it and
+	/// names its refusal among the hardware it fell past; with drops allowed,
+	/// that backend opens as it always has.
+	#[tracing_test::traced_test]
+	#[test]
+	fn auto_falls_past_a_backend_that_cannot_rule_out_frame_drops() {
+		const CONFIRMING: Candidate = Candidate {
+			name: "confirming",
+			..WORKING
+		};
+		let attempts = || vec![Attempt::hardware(&UNCONFIRMED), Attempt::software(&CONFIRMING)];
+
+		let opened = select(attempts(), &never(Choice::Auto)).unwrap();
+		assert_eq!(opened.applied().frame_drops, FrameDrops::Never);
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("unconfirmed cannot rule out frame drops: the vendor decides") => {
+					Ok(())
+				}
+				Some(warning) => Err(format!("warning does not name the refusal: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+
+		let opened = select(attempts(), &config()).unwrap();
+		assert_eq!(opened.applied().frame_drops, FrameDrops::Allowed);
+	}
+
+	/// Under `Never`, a named or hardware-only request whose only candidate
+	/// cannot confirm it fails with the reason.
+	#[test]
+	fn a_backend_that_cannot_rule_out_frame_drops_fails_when_chosen() {
+		for backend in [Choice::Named("unconfirmed".to_owned()), Choice::Hardware] {
+			match select(vec![Attempt::hardware(&UNCONFIRMED)], &never(backend.clone())) {
+				Err(Error::NoEncoder(reason)) => assert!(
+					reason.contains("unconfirmed cannot rule out frame drops: the vendor decides"),
+					"{backend:?}: {reason}"
+				),
+				Err(other) => panic!("{backend:?}: expected NoEncoder, got {other:?}"),
+				Ok(backend) => panic!("expected NoEncoder, opened {}", backend.name()),
+			}
+		}
+	}
+
+	/// The real selection under `Never` opens a backend that confirms it: here
+	/// the software one, which turns its frame skipping off.
+	#[cfg(feature = "openh264")]
+	#[test]
+	fn software_rules_out_frame_drops_when_asked() {
+		let encoder = open(&never(Choice::Software)).unwrap();
+		assert_eq!(encoder.name(), openh264::NAME);
+		assert_eq!(encoder.applied().frame_drops, FrameDrops::Never);
 	}
 
 	/// Only a selection whose every candidate promises cuts may advertise them, and a

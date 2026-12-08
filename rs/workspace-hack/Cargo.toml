@@ -36,8 +36,8 @@ const-oid = { version = "0.10", default-features = false, features = ["db"] }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
-derive_more = { version = "2", features = ["debug", "display", "error", "from"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+derive_more = { version = "2", features = ["add", "debug", "deref", "display", "error", "from", "into", "mul"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2", features = ["js"] }
@@ -103,7 +103,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "util"]
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
@@ -126,9 +125,9 @@ const-oid = { version = "0.10", default-features = false, features = ["db"] }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
-derive_more = { version = "2", features = ["debug", "display", "error", "from"] }
-derive_more-impl = { version = "2", features = ["debug", "display", "error", "from"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+derive_more = { version = "2", features = ["add", "debug", "deref", "display", "error", "from", "into", "mul"] }
+derive_more-impl = { version = "2", features = ["add", "debug", "deref", "display", "error", "from", "into", "mul"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
@@ -197,7 +196,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "util"]
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
@@ -221,6 +219,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }
@@ -253,6 +252,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 libc = { version = "0.2", features = ["extra_traits"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
 objc2-core-audio-types = { version = "0.3" }
@@ -273,6 +273,7 @@ tower-http = { version = "0.6", default-features = false, features = ["decompres
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -287,6 +288,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -303,6 +306,7 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-unknown-linux-gnu.build-dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -317,6 +321,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -372,6 +378,7 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -386,6 +393,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -402,6 +411,7 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 crossbeam-epoch = { version = "0.9" }
@@ -416,6 +426,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 itertools = { version = "0.13" }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }

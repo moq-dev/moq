@@ -717,7 +717,8 @@ pub async fn camera_modes(camera: Option<&str>) -> Result<Vec<Mode>, Error> {
 ///
 /// On Wayland the xdg-desktop-portal picker owns display selection, so there is
 /// no portal list or stable identifier to expose. When XWayland is available,
-/// its native displays are listed with stable X11 ids.
+/// its native displays are listed with X11 ids, which are enumeration indices
+/// and renumber when a monitor is added or removed.
 pub async fn displays() -> Result<Vec<Display>, Error> {
 	#[cfg(target_os = "macos")]
 	{
@@ -767,6 +768,17 @@ pub async fn apps() -> Result<Vec<App>, Error> {
 	{
 		Err(Error::Unsupported("listing applications".to_string()))
 	}
+}
+
+/// Listing futures must stay spawnable on a multi-threaded runtime on every backend.
+#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+fn assert_listing_send() {
+	fn is_send<T: Send>(_: &T) {}
+	is_send(&cameras());
+	is_send(&camera_modes(None));
+	is_send(&displays());
+	is_send(&windows());
+	is_send(&apps());
 }
 
 /// The id prefix of a PipeWire camera, and on its own the default one.

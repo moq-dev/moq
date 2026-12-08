@@ -38,7 +38,7 @@ export class Rendition<Config> {
 	 * - Video identity uses `codec`, `description`, `container`, `displayAspectWidth`,
 	 *   `displayAspectHeight`, and `interlaced`.
 	 * - Audio identity uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
-	 * - Text identity uses `format` and `container`.
+	 * - Text identity uses `format`, `container`, and `channel`.
 	 *
 	 * Other fields update the current track in place. The broadcast owns `broadcast` and `track`,
 	 * so a config setting either is refused.

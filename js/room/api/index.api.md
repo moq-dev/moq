@@ -99,19 +99,19 @@ export type LocalOutput = {
 
 export type LocalProps = Inputs<LocalInput> & {
 	camera?: {
-		enabled?: boolean | Signal<boolean>;
+		enabled?: Signal<boolean> | boolean;
 	};
-	enabled?: boolean | Signal<boolean>;
+	enabled?: Signal<boolean> | boolean;
 	identity: GetterInit<Path.Valid>;
 	microphone?: {
 		config?: Audio.Config | Signal<Audio.Config | undefined>;
-		enabled?: boolean | Signal<boolean>;
+		enabled?: Signal<boolean> | boolean;
 	};
 	screen?: {
 		audio?: {
 			config?: Audio.Config | Signal<Audio.Config | undefined>;
 		};
-		enabled?: boolean | Signal<boolean>;
+		enabled?: Signal<boolean> | boolean;
 	};
 	user?: Metadata.UserProps;
 };
@@ -196,10 +196,10 @@ export namespace Metadata {
 		name: Getter<string | undefined>;
 	};
 	export type UserProps = {
-		avatar?: string | Signal<string | undefined>;
-		color?: string | Signal<string | undefined>;
-		id?: string | Signal<string | undefined>;
-		name?: string | Signal<string | undefined>;
+		avatar?: Signal<string | undefined> | string;
+		color?: Signal<string | undefined> | string;
+		id?: Signal<string | undefined> | string;
+		name?: Signal<string | undefined> | string;
 	};
 	export function consume(broadcast: import("@moq/watch").Broadcast): Metadata.Consumed;
 	export function serve(broadcast: import("@moq/publish").Broadcast, { ... }: {

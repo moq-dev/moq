@@ -44,7 +44,7 @@ missing required CPU feature before starting transport cryptography.
 | [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
 | [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
-| [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B. |
+| [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B, and import and index regular MP4. |
 | [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
 | [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
@@ -118,7 +118,9 @@ URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
 `Client::with_credentials` (or `connect::Target::tokens`) rather than the URL: the first rides SETUP (and
 `?jwt=` while an offered version needs it), each other widens the grant in band,
 and `Connection::tokens().set(...)` replaces them before they expire, with
-`answered().await` reporting the relay's verdict. A `?jwt=`
+`answered().await` reporting the relay's verdict and `watch(&token)` following one
+token's own verdict and grant, revocations included (and, for the connection credential,
+a dial the relay refuses for auth before any session, such as with HTTP 401). A `?jwt=`
 already in the URL stays the connection credential, which reaches an older
 relay. `http://` is for a relay on localhost only: it fetches the certificate
 fingerprint unauthenticated, so never send a token over it. QUIC tuning shares

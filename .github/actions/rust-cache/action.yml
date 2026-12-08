@@ -47,6 +47,12 @@ runs:
         SECRET: ${{ inputs.secret-access-key }}
         WRITE: ${{ github.ref == 'refs/heads/main' && inputs.write == 'true' }}
       run: |
+        # As the agents and self-hosted runners build (kixel-ai/dotfiles'
+        # mbx/config.toml), and before a fork's early return so its cold
+        # build skips it too: mbx 2.0's CI default packs rustc's incremental
+        # state into each workspace crate's result, which nearly tripled the
+        # store in a replay of moq's queue and resumed no compilation.
+        echo "MBX_SHARED_INCREMENTAL=false" >> "$GITHUB_ENV"
         if [ -z "$KEY_ID" ] && [ -z "$SECRET" ]; then
           if [ "$WRITE" = "true" ]; then
             echo "::error::$GITHUB_REF writes the cache but the cache-write Environment supplied no B2 key"
@@ -108,7 +114,7 @@ runs:
     - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
       id: mbx
       with:
-        version: 1.31.0
+        version: 2.0.0
         backend: ${{ runner.environment != 'self-hosted' && inputs.access-key-id != '' && inputs.secret-access-key != '' && 'remote' || 'local' }}
         remote-url: s3://mbx-moq-dev
         namespace: ${{ runner.os }}-${{ runner.arch }}

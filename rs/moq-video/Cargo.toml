@@ -28,7 +28,7 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
 # Native camera and screen capture. Costs the build nothing on any platform:
 # Linux goes through kodecs-v4l (bindings checked in), macOS and Windows use OS
 # frameworks (Windows display/window capture requires Windows 10 2004+ WGC).
@@ -48,6 +48,9 @@ mediacodec = ["dep:ndk", "dep:ndk-sys"]
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+# Vulkan Video encoding of external images on Linux. The driver is loaded at
+# runtime and the compute shader compiles with pure Rust.
+vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
@@ -109,7 +112,7 @@ pipewire = ["capture", "dep:pipewire", "dep:ashpd"]
 anyhow = { workspace = true }
 # Casting the color-conversion uniform to the bytes wgpu wants, without an
 # unsafe reinterpret of our own. Already in the graph via wgpu.
-bytemuck = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
 bytes = { workspace = true }
 # CPU I420 resize (SIMD per-plane convolution), the software fallback for
 # Frame::resize; CUDA and macOS pixel-buffer frames resize on the GPU instead.
@@ -231,6 +234,7 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
+naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.

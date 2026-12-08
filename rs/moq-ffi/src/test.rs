@@ -5,6 +5,7 @@ use super::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
 use crate::consumer::MoqGroupConsumer;
+use crate::consumer::MoqMetaConsumer;
 use crate::consumer::MoqTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
@@ -777,6 +778,68 @@ fn tone_power(samples: &[f32], frequency: f64) -> f64 {
 	previous * previous + older * older - coefficient * previous * older
 }
 
+/// A packet the codec rejects is dropped, as libmoq and `moq play` drop it, so reads go on to
+/// the packets after it rather than returning an error that ends a binding's audio track.
+#[tokio::test]
+async fn audio_consumer_drops_a_packet_the_codec_rejects() {
+	use crate::audio::*;
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let consumer = broadcast.consume().unwrap();
+	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
+	let media = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named {
+			name: Some("opus".into()),
+		},
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let snapshot = catalogs.next().await.unwrap().unwrap();
+	let decoder = MoqAudioConsumer::subscribe(
+		&consumer,
+		MoqAudioTrackConfig {
+			id: "opus".into(),
+			rendition: snapshot.audio["opus"].clone(),
+			output: MoqAudioDecoderOutput {
+				delay: Some(MoqDelay {
+					min: Some(Duration::ZERO),
+					max: Some(Duration::from_secs(30)),
+				}),
+				..audio_output()
+			},
+		},
+	)
+	.await
+	.unwrap();
+	// A 20 ms CELT packet with one empty frame, which libopus decodes, and the same
+	// configuration framed as code 3 with zero frames, which it refuses.
+	let good = [0xf8];
+	let bad = [0xfb, 0x00];
+	media.write_frame(frame(us(0), &good)).unwrap();
+	let first = kio::clock::timeout(TIMEOUT, decoder.next()).await.unwrap().unwrap();
+	assert!(matches!(first, Some(MoqAudioRead::Frame { .. })));
+	media.write_frame(frame(us(20_000), &bad)).unwrap();
+	media.write_frame(frame(us(40_000), &good)).unwrap();
+	media.write_frame(frame(us(60_000), &good)).unwrap();
+	// The rejected packet's 20 ms may come back concealed or as a gap; the reads go on to the
+	// packets after it rather than ending in an error.
+	loop {
+		let read = kio::clock::timeout(TIMEOUT, decoder.next())
+			.await
+			.expect("timed out reading past the rejected packet")
+			.expect("a rejected packet is dropped, not reported")
+			.expect("the track goes on after the rejected packet");
+		if let MoqAudioRead::Frame { frame } = read
+			&& micros(frame.timestamp) >= 40_000
+		{
+			break;
+		}
+	}
+	broadcast.close().unwrap();
+}
+
 /// PCM written and finished from separate host threads survives the binding's locking and drain.
 #[tokio::test]
 async fn audio_raw_publish_from_many_threads() {
@@ -1180,7 +1243,7 @@ async fn raw_audio_frame_durations() {
 }
 
 /// An absent frame duration takes the codec's own frame, and AAC, which encodes only
-/// through a platform encoder, is refused where there is none.
+/// through a platform encoder, opens where there is one and is refused elsewhere.
 #[tokio::test]
 async fn raw_audio_codec_default_frame() {
 	use crate::audio::*;
@@ -1222,10 +1285,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	let Err(MoqError::Audio { reason: message }) = aac else {
-		panic!("no platform AAC encoder on this host");
-	};
-	assert!(message.contains("no aac audio encoder"), "{message}");
+	aac_opens_where_encoded(aac);
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1243,12 +1303,22 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
+	aac_opens_where_encoded(aac);
+
+	broadcast.close().unwrap();
+}
+
+/// AAC opens through Windows' Media Foundation encoder, whose frames are 1024
+/// samples, and is refused on hosts with no platform encoder.
+fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
+	if cfg!(target_os = "windows") {
+		aac.unwrap().finish().unwrap();
+		return;
+	}
 	let Err(MoqError::Audio { reason: message }) = aac else {
 		panic!("no platform AAC encoder on this host");
 	};
 	assert!(message.contains("no aac audio encoder"), "{message}");
-
-	broadcast.close().unwrap();
 }
 
 #[tokio::test]
@@ -1378,11 +1448,11 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 		})
 		.with_end(end)
 	};
-	assert_eq!(consumer.control.subscription().ranges, [joined(1, None)]);
+	assert_eq!(consumer.control().unwrap().subscription().ranges, [joined(1, None)]);
 
 	consumer.update(subscription(2, None)).unwrap();
 	assert_eq!(
-		consumer.control.subscription().ranges,
+		consumer.control().unwrap().subscription().ranges,
 		[joined(1, None)],
 		"the range already asked keeps its join"
 	);
@@ -1399,10 +1469,73 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	};
 	consumer.update(subscription(2, Some(vec![open, bounded]))).unwrap();
 	assert_eq!(
-		consumer.control.subscription().ranges,
+		consumer.control().unwrap().subscription().ranges,
 		[joined(1, None), joined(2, Some(5_000_000))],
 		"only the added range joins at the new minimum"
 	);
+}
+
+/// A subscription from the oldest group, urgent, which a default reader's demand never asks.
+fn history() -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL.with_priority(7)])
+}
+
+/// Cancelling a track consumer releases its ranges and priority from the track's demand at
+/// once, while another reader keeps the track open, and later updates and refreshes fail.
+#[tokio::test]
+async fn cancelled_track_consumer_releases_its_demand() {
+	let broadcast = moq_net::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
+	let _other = track.subscribe(None);
+	let alone = track.subscription();
+
+	let consumer = MoqTrackConsumer::new(track.subscribe(history()), crate::ffi::Background::default());
+	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
+	consumer.cancel();
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
+	assert!(matches!(
+		consumer.update(moq_subscription_defaults()),
+		Err(MoqError::Cancelled)
+	));
+	assert!(matches!(consumer.refresh().await, Err(MoqError::Cancelled)));
+}
+
+/// Cancelling a metadata consumer releases its ranges and priority from the track's demand at
+/// once, while another reader keeps the track open, and later updates fail.
+#[tokio::test]
+async fn cancelled_meta_consumer_releases_its_demand() {
+	let broadcast = moq_net::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track("status", Some(moq_net::track::Info::default()))
+		.unwrap();
+	let _other = track.subscribe(None);
+	let alone = track.subscription();
+
+	let meta = kio::clock::timeout(
+		TIMEOUT,
+		broadcast.consume().meta("status").unwrap().subscribe(history()),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let consumer = MoqMetaConsumer::new(meta, crate::ffi::Background::default());
+	assert_ne!(track.subscription(), alone, "the consumer's ranges join the demand");
+	consumer.cancel();
+	assert_eq!(
+		track.subscription(),
+		alone,
+		"released at cancel, not when the handle drops"
+	);
+	assert!(matches!(
+		consumer.update(moq_subscription_defaults()),
+		Err(MoqError::Cancelled)
+	));
 }
 
 /// Subscribe to `name` on `broadcast` as a raw track, for a typed consumer to take over.
@@ -11106,8 +11239,11 @@ async fn audio_subscribe_configuration_boundary() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let _track = broadcast.publish_track("audio".into(), None).unwrap();
 	let consumer = broadcast.consume().unwrap();
-	// The names alone cannot decide: the AAC-LC description may declare SBR,
-	// and a present, malformed OpusHead must never be replaced by catalog fields.
+	// The names alone cannot decide: an mp4a.40.2 description may declare another
+	// profile, and a present, malformed OpusHead must never be replaced by catalog
+	// fields. AudioToolbox decodes HE-AAC without a description on Apple platforms;
+	// every other refusal is one no backend opens on any platform.
+	let apple = cfg!(any(target_os = "macos", target_os = "ios"));
 	for (codec, description, channels, supported) in [
 		("opus", None, 2, true),
 		("opus", Some(opus_head()), 2, true),
@@ -11120,12 +11256,15 @@ async fn audio_subscribe_configuration_boundary() {
 		("unknown", None, 2, false),
 		("mp4a.40.bad", None, 2, false),
 		("mp4a.40.2", Some(vec![0x11, 0x90]), 2, true),
-		("mp4a.40.2", Some(vec![0x12, 0x10, 0x56, 0xe5, 0x98]), 2, false),
+		// AAC Main and LTP.
+		("mp4a.40.2", Some(vec![0x09, 0x90]), 2, false),
+		("mp4a.40.2", Some(vec![0x21, 0x90]), 2, false),
 		("mp4a.40.2", Some(vec![0x11]), 2, false),
 		// Frequency index 15 promises a 24-bit rate that is absent from these two bytes.
 		("mp4a.40.2", Some(vec![0x17, 0x90]), 2, false),
-		("mp4a.40.2", None, 6, false),
-		("mp4a.40.5", None, 2, false),
+		// Seven channels have no channelConfiguration to synthesize.
+		("mp4a.40.2", None, 7, false),
+		("mp4a.40.5", None, 2, apple),
 	] {
 		let mut config = sibling_audio("");
 		config.codec = codec.into();

@@ -42,10 +42,18 @@ mod video;
 /// Demuxes an MPEG-TS byte stream into a MoQ broadcast.
 ///
 /// Decodes H.264 (stream type 0x1B), H.265 (0x24), ADTS AAC (0x0F), MP2
-/// (0x03/0x04), AC-3 (0x81), and E-AC-3 (0x87). Each codec stream is fed to its importer, which
-/// manages the track, catalog config, and keyframe-based group boundaries. MPEG-1/2 video
-/// (0x01/0x02) is not decoded but still paces the program: its PTS anchors the timebase while
-/// its PES ride whole as below.
+/// (0x03/0x04), AC-3 (0x81, or DVB's 0x06 with an AC-3 descriptor), E-AC-3 (0x87, or 0x06 with
+/// an enhanced AC-3 descriptor), and Opus (0x06 with an 'Opus' registration). Each codec stream is
+/// fed to its importer, which manages the track, catalog config, and keyframe-based group
+/// boundaries. MPEG-1/2 video (0x01/0x02) is not decoded but still paces the program: its PTS
+/// anchors the timebase while its PES ride whole as below. A private stream's PTS is opaque and
+/// never moves the program's clock.
+///
+/// A self-describing audio stream rides out what broadcasts routinely do: a new sample rate,
+/// channel layout, or AAC program config element starts a new track; each raw data block of a
+/// protected ADTS frame is a frame of its own; E-AC-3 substreams beside independent substream 0
+/// are skipped; and padding PES are passed over. A shape it cannot carry, such as MP3 on an MPEG
+/// audio stream type or ADTS blocks without a CRC to split them by, refuses that PID alone.
 ///
 /// Video access units can span PES packets, and one PES can contain several. Its PTS
 /// stamps the AU whose required start-code prefix begins there, once. Later AUs need
@@ -352,7 +360,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
 		self
@@ -822,7 +831,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.liveness.discontinuity();
 			self.si.discontinuity();
 			if changed {
-				self.reset_mux_rate()?;
+				self.mux_rate.discontinuity();
 			}
 			self.settle_placement()?;
 		}
@@ -885,11 +894,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 		}
 		self.has_video = self.streams.values().any(Stream::video);
-		self.media_clock = pmt.streams.iter().any(|es| {
-			self.streams.get(&es.pid).is_some_and(|stream| {
-				stream.video() || matches!(stream, Stream::Aac(_) | Stream::Opus(_) | Stream::Legacy(_))
-			})
-		});
+		self.media_clock = pmt
+			.streams
+			.iter()
+			.any(|es| self.streams.get(&es.pid).is_some_and(Stream::media));
 		let pids: Vec<u16> = pmt.streams.iter().map(|es| es.pid.as_u16()).collect();
 		self.health.pmt_streams(&pids);
 		self.described = true;
@@ -921,13 +929,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 		};
 		if pkt[1] & 0x40 != 0 {
-			// Loss, a flagged packet, and scrambling all drop a partial header, so one still here
-			// is a header the muxer cut short.
+			// Loss the continuity counter sees, a flagged packet, and scrambling all drop a partial
+			// header, so one still here was cut short by a muxer or by a loss the counter can't see:
+			// a burst of 16 packets wraps it back to where it was. Only this PID's PES is lost.
 			if self.headers.contains_key(&pid) {
-				return Err(malformed!(
-					"PES header on PID {} truncated at the next start",
-					pid.as_u16()
-				));
+				self.damage(pid, &malformed!("PES header truncated at the next start"))?;
 			}
 			self.flush(pid)?;
 			// The payload ends the packet, so this is where its start code sits in the input.
@@ -1015,6 +1021,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						assembly
 					},
 					import: Box::new(h264::Import::new(track, self.reserve(), self.video_hint())?),
+					captions: Box::new(crate::container::captions::Captions::new(
+						self.catalog.clone(),
+						crate::codec::cea608::Codec::H264,
+					)),
 				}
 			}
 			Some(StreamType::H265) => {
@@ -1025,6 +1035,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					split: h265::Split::new(),
 					assembly: video::Assembly::new(video::Codec::Hevc),
 					import: Box::new(h265::Import::new(track, self.reserve(), self.video_hint())?),
+					captions: Box::new(crate::container::captions::Captions::new(
+						self.catalog.clone(),
+						crate::codec::cea608::Codec::H265,
+					)),
 				}
 			}
 			// Only ADTS-framed AAC (0x0F). 0x11 is LATM/LOAS, which uses a different
@@ -1042,7 +1056,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// by an 'Opus' registration descriptor. Channels and the (always 48 kHz) rate
 			// come from the descriptors, so the importer is built up front. A channel code
 			// the descriptor cannot justify drops this PID; the rest of the program stays.
-			Some(StreamType::Mpeg2PacketizedData) if registration_format(descriptors) == Some(*b"Opus") => {
+			Some(StreamType::Mpeg2PacketizedData) if registered(descriptors, b"Opus") => {
 				match opus_config(descriptors) {
 					Ok(config) => {
 						let track = self
@@ -1062,6 +1076,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						&format!("unsupported Opus channel configuration: {err:#}"),
 					),
 				}
+			}
+			// DVB carries Dolby audio as private data, named by its descriptor rather than the
+			// ATSC stream types above; the frames are the same.
+			Some(StreamType::Mpeg2PacketizedData) if let Some(descriptor) = dvb_dolby(descriptors) => {
+				self.legacy_stream(pid, descriptor)
 			}
 			// 0x86 is ambiguous: DTS audio, or a non-conformant SCTE-35 mux without CUEI, which is
 			// sections a PES parse would abort on. Refuse it rather than guess.
@@ -1125,6 +1144,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	fn framed<F: Framing>(&self, pid: Pid, codec: F) -> Box<FramedStream<E, F>> {
 		Box::new(FramedStream {
 			resync: Resync::new(pid.as_u16(), codec.suffix()),
+			skipped: 0,
 			codec,
 			import: None,
 			broadcast: self.broadcast.clone(),
@@ -1307,6 +1327,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Stream::PesPacket(stream) => Some(stream.stream_type),
 			_ => None,
 		};
+		// A padding_stream PES (ISO 13818-1 2.4.3.7) on a decoded PID is filler, not the
+		// elementary stream: it would read as damage to the codec framing.
+		if whole.is_none() && pes.stream_id == PADDING_STREAM {
+			return Ok(());
+		}
 		if let Some(stream_type) = whole
 			&& let Some(why) = refusal(&pes, stream_type)
 		{
@@ -1315,16 +1340,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let stream = &self.streams[&pid];
 
 		let is_video = stream.video();
+		let is_media = stream.media();
 		let is_clock = matches!(stream, Stream::Clock);
 		if pes.pts.is_some() && stream.cadenced() {
 			self.health.pts(pid.as_u16(), self.health.now());
 		}
-		// Resolve the wrap at PES start so every elementary stream and private section shares
-		// the program timeline, including streams discovered after a wrap.
-		let (pts, offset) = match pes.pts {
+		// Resolve the wrap at PES start so every media stream and private section shares the
+		// program timeline, including streams discovered after a wrap. Only media PTS move it: a
+		// private stream's PTS is opaque, kept as it came, and rebased with the media.
+		let (pts, offset) = match pes.pts.filter(|_| is_media) {
 			Some(raw) => {
 				// Only a stream still behind a wrap the first PTS crossed reads as negative.
-				let Ok(ticks) = u64::try_from(self.pts.unwrap(raw)) else {
+				let Some(ticks) = self.pts.pts(raw) else {
 					*self.unplaced.entry(pid.as_u16()).or_default() += 1;
 					return Ok(());
 				};
@@ -1426,7 +1453,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if let Some(pending) = self.pending.remove(&pid)
 			&& let Some(stream @ (Stream::H264 { .. } | Stream::H265 { .. })) = self.streams.get_mut(&pid)
 		{
-			let units = stream.write(pending, false)?;
+			// Video names no format it refuses.
+			let units = stream.write(pending, false)?.units;
 			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
 			self.record_media_track(pid)?;
@@ -1461,7 +1489,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return self.damage(pid, &malformed!("PES payload truncated before its declared length"));
 		}
 
-		let units = stream.write(pending, batched)?;
+		let Wrote { units, refused } = stream.write(pending, batched)?;
+		self.published |= units > 0;
+		self.liveness.delivered(pid.as_u16(), units);
+		if let Some(why) = refused {
+			return self.refuse(pid, &why);
+		}
 		if truncated {
 			if matches!(self.streams.get(&pid), Some(Stream::H264 { .. } | Stream::H265 { .. })) {
 				self.damage(pid, &malformed!("PES payload truncated before its declared length"))?;
@@ -1469,8 +1502,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				self.streams.get_mut(&pid).expect("existing route").lost()?;
 			}
 		}
-		self.published |= units > 0;
-		self.liveness.delivered(pid.as_u16(), units);
 		if matches!(self.streams.get(&pid), Some(Stream::PesPacket(_))) {
 			self.release_placed()?;
 		}
@@ -1558,8 +1589,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	/// Refuse the undecoded stream on `pid` rather than carry it altered: its track drops and
-	/// leaves the catalog, and the PID is dropped from here on.
+	/// Refuse the stream on `pid`, undecoded rather than carried altered, or decoded in a format its
+	/// importer turned out not to take: its track drops and leaves the catalog, and the PID is
+	/// dropped from here on.
 	fn refuse(&mut self, pid: Pid, why: &str) -> Result<()> {
 		self.pending.remove(&pid);
 		self.headers.remove(&pid);
@@ -1575,8 +1607,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 		self.streams
 			.insert(pid, if clock { Stream::Clock } else { Stream::Ignored });
+		// The refused stream may have been the last that moves the program clock, which the PCR
+		// then has to advance across a wrap for the streams left.
+		self.media_clock &= self.streams.values().any(Stream::media);
+		// A verbatim entry leaves with its stream; a decoded track's was recorded apart.
+		if let Some(name) = self.recorded_media.remove(&pid)
+			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
+		{
+			mpegts.tracks.remove(&name);
+		}
 		*self.refused.entry(pid.as_u16()).or_default() += 1;
-		tracing::warn!(pid = pid.as_u16(), why, "refused an undecoded stream");
+		tracing::warn!(pid = pid.as_u16(), why, "refused a stream");
 		Ok(())
 	}
 
@@ -1674,20 +1715,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.published = false;
 		self.liveness.discontinuity();
 		self.si.discontinuity();
-		self.reset_mux_rate()?;
+		self.mux_rate.discontinuity();
 		tracing::debug!("MPEG-TS system time-base discontinuity");
-		Ok(())
-	}
-
-	/// The program clock changed, so the measured rate no longer holds. A leading flag starts this
-	/// identity's clock and cannot invalidate a window not begun.
-	fn reset_mux_rate(&mut self) -> Result<()> {
-		if !self.mux_rate.started() {
-			return Ok(());
-		}
-		if self.mux_rate.discontinuity() {
-			self.record_mux_rate()?;
-		}
 		Ok(())
 	}
 
@@ -2419,7 +2448,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 }
 
 /// Publishes each PES of an elementary stream we don't decode (private data, teletext, DVB
-/// subtitles, DVB AC-3, DTS, ...) whole, as one frame on a track described by a
+/// subtitles, DTS, ...) whole, as one frame on a track described by a
 /// [`PesPacket`](catalog::PesPacket) record in the `mpegts` catalog section.
 ///
 /// A frame is the packet from its start code through its payload, its PTS and DTS moved onto the
@@ -3201,11 +3230,15 @@ enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 		split: h264::Split,
 		assembly: video::Assembly,
 		import: Box<h264::Import>,
+		/// The CEA-608 captions the video's SEI carries, published as `cea608` text tracks.
+		captions: Box<crate::container::captions::Captions>,
 	},
 	H265 {
 		split: h265::Split,
 		assembly: video::Assembly,
 		import: Box<h265::Import>,
+		/// The CEA-608 captions the video's SEI carries, published as `cea608` text tracks.
+		captions: Box<crate::container::captions::Captions>,
 	},
 	Aac(Box<FramedStream<E, Aac>>),
 	Opus(Box<OpusStream>),
@@ -3218,36 +3251,58 @@ enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 	Ignored,
 }
 
+/// What a stream made of one reassembled PES.
+struct Wrote {
+	/// The access units it published.
+	units: u64,
+	/// Why the stream can't be carried, once its frames showed it: the PID is refused.
+	refused: Option<String>,
+}
+
+impl From<u64> for Wrote {
+	fn from(units: u64) -> Self {
+		Self { units, refused: None }
+	}
+}
+
 impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
-	/// Route one reassembled PES, returning how many access units it published.
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<u64> {
-		match self {
+	/// Route one reassembled PES.
+	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
+		Ok(match self {
 			Stream::H264 {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
 				assembly.push(pending)?;
-				video::avc(split, import, assembly, false)
+				video::avc(split, import, captions, assembly, false)?.into()
 			}
 			Stream::H265 {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
 				assembly.push(pending)?;
-				video::hevc(split, import, assembly, false)
+				video::hevc(split, import, captions, assembly, false)?.into()
 			}
-			Stream::Aac(stream) => stream.write(pending, batched),
-			Stream::Opus(stream) => stream.write(pending),
-			Stream::Legacy(stream) => stream.write(pending, batched),
+			Stream::Aac(stream) => stream.write(pending, batched)?,
+			Stream::Opus(stream) => stream.write(pending)?.into(),
+			Stream::Legacy(stream) => stream.write(pending, batched)?,
 			// Published once placed: [`Import::release_placed`].
 			Stream::PesPacket(stream) => {
 				stream.hold(pending);
-				Ok(0)
+				0.into()
 			}
-			Stream::Clock | Stream::Ignored => Ok(0),
-		}
+			Stream::Clock | Stream::Ignored => 0.into(),
+		})
+	}
+
+	/// Whether its PTS is media time, which anchors and unwraps the program's clock: video, decoded
+	/// or not, and decoded audio. A private stream's is opaque.
+	fn media(&self) -> bool {
+		self.video() || matches!(self, Stream::Aac(_) | Stream::Opus(_) | Stream::Legacy(_))
 	}
 
 	/// Whether this is the program's video, decoded or not, whose pictures pace the program.
@@ -3318,8 +3373,14 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		}
 		self.desync();
 		match self {
-			Stream::H264 { import, .. } => import.cut(None)?,
-			Stream::H265 { import, .. } => import.cut(None)?,
+			Stream::H264 { import, captions, .. } => {
+				import.cut(None)?;
+				captions.rejoin();
+			}
+			Stream::H265 { import, captions, .. } => {
+				import.cut(None)?;
+				captions.rejoin();
+			}
 			Stream::PesPacket(stream) => stream.lost(),
 			_ => {}
 		}
@@ -3336,16 +3397,18 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// The program clock restarted: mark the break on this track.
 	fn discontinuity(&mut self, published: bool) -> Result<()> {
 		match self {
-			Stream::H264 { import, .. } => {
+			Stream::H264 { import, captions, .. } => {
 				if published {
 					import.discontinuity()?;
 				}
+				captions.discontinuity();
 				Ok(())
 			}
-			Stream::H265 { import, .. } => {
+			Stream::H265 { import, captions, .. } => {
 				if published {
 					import.discontinuity()?;
 				}
+				captions.discontinuity();
 				Ok(())
 			}
 			Stream::Aac(stream) => stream.discontinuity(published),
@@ -3368,10 +3431,12 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
-				let published = video::avc(split, import, assembly, true)?;
+				let published = video::avc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
+				captions.end();
 				import.finish_in_place()?;
 				return Ok(published);
 			}
@@ -3379,10 +3444,12 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
-				let published = video::hevc(split, import, assembly, true)?;
+				let published = video::hevc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
+				captions.end();
 				import.finish_in_place()?;
 				return Ok(published);
 			}
@@ -3730,6 +3797,15 @@ impl AudioGroup {
 	}
 }
 
+/// What a frame of a sibling format, found where the stream's own format failed to parse, says.
+/// See [`Framing::foreign`].
+enum Foreign {
+	/// The stream is that format, so it can't be carried, for this reason.
+	Refused(String),
+	/// The frame ends past what the buffer holds, so the frame after it can't confirm it yet.
+	Wait,
+}
+
 /// What one self-describing audio codec contributes to a [`FramedStream`]: how its frames parse,
 /// and how the first one configures its importer.
 trait Framing {
@@ -3746,8 +3822,22 @@ trait Framing {
 	/// Parse the frame header at the start of `data`.
 	fn parse(&self, data: &[u8]) -> crate::Result<Parsed<Self::Header>>;
 
-	/// Whether `header` names a decoder identity other than the one the importer was built for.
-	fn changed(&self, header: &Self::Header) -> bool;
+	/// Whether the frame at the start of `data`, which doesn't parse, begins a run of a sibling
+	/// format the stream type also names (two frames of it back to back), or may once the next PES
+	/// arrives.
+	fn foreign(&self, _data: &[u8]) -> Option<Foreign> {
+		None
+	}
+
+	/// Why this stream can't be carried, if the whole `frame`, which parses, is of a shape the
+	/// importer doesn't publish.
+	fn unsupported(&self, _header: &Self::Header) -> Option<String> {
+		None
+	}
+
+	/// Whether the whole `frame` names a decoder identity other than the one the importer was
+	/// built for.
+	fn changed(&self, header: &Self::Header, frame: &[u8]) -> Result<bool>;
 
 	/// Build the importer from its first whole `frame`, minting its track with `track`, or `None`
 	/// for a frame that can't configure one.
@@ -3759,8 +3849,13 @@ trait Framing {
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<Self::Import>>;
 
-	/// What the importer publishes of a whole `frame`.
-	fn payload<'a>(&self, header: &Self::Header, frame: &'a [u8]) -> Result<&'a [u8]>;
+	/// How many units a frame of `header` carries, each published as its own frame.
+	fn units(&self, _header: &Self::Header) -> u8 {
+		1
+	}
+
+	/// What the importer publishes of unit `index` of a whole `frame`.
+	fn payload<'a>(&self, header: &Self::Header, frame: &'a [u8], index: u8) -> Result<&'a [u8]>;
 }
 
 /// A parsed frame header, with what [`FramedStream`] reads from every codec's.
@@ -3768,9 +3863,11 @@ struct Parsed<H> {
 	header: H,
 	/// Whole frame length, header included.
 	len: usize,
-	/// Samples in this frame: E-AC-3 varies it per frame.
+	/// Samples in this frame, across its units: E-AC-3 varies it per frame.
 	samples: u64,
 	sample_rate: u32,
+	/// Whether the track carries this frame or skips it.
+	carriage: legacy::Carriage,
 }
 
 /// The importer a [`FramedStream`] publishes through.
@@ -3859,14 +3956,30 @@ impl Framing for Aac {
 		let header = adts::Header::parse(data)?;
 		Ok(Parsed {
 			len: header.frame_len,
-			samples: 1024,
+			samples: 1024 * u64::from(header.blocks),
 			sample_rate: header.sample_rate,
+			carriage: legacy::Carriage::Carried,
 			header,
 		})
 	}
 
-	fn changed(&self, header: &adts::Header) -> bool {
-		(header.object_type, header.sample_rate, header.channel_config) != self.format
+	fn unsupported(&self, header: &adts::Header) -> Option<String> {
+		// Nothing says where each block of an unprotected frame begins short of decoding it.
+		(header.blocks > 1 && !header.protected()).then(|| adts::Error::Unprotected(header.blocks).to_string())
+	}
+
+	fn changed(&self, header: &adts::Header, frame: &[u8]) -> Result<bool> {
+		if (header.object_type, header.sample_rate, header.channel_config) != self.format {
+			return Ok(true);
+		}
+		// A program config element naming another layout changes the decoder's channels as
+		// surely as the header's channel configuration would.
+		let mut block = header.block(frame, 0)?;
+		if header.channel_config == 0 && aac::leads_with_program_config(block) {
+			let asc = aac::in_band_config(header.object_type, header.sample_rate, 0, &mut block)?;
+			return Ok(asc != self.asc);
+		}
+		Ok(false)
 	}
 
 	fn open<E: CatalogExt>(
@@ -3876,7 +3989,7 @@ impl Framing for Aac {
 		container: &hang::catalog::Container,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<aac::Import>> {
-		let mut block = &frame[header.header_len..];
+		let mut block = header.block(frame, 0)?;
 		// ffmpeg writes the program config element in its first frame only, so a receiver that
 		// joined later may never see one.
 		if header.channel_config == 0 && !aac::leads_with_program_config(block) {
@@ -3901,13 +4014,18 @@ impl Framing for Aac {
 		Ok(Some(import))
 	}
 
-	fn payload<'a>(&self, header: &adts::Header, frame: &'a [u8]) -> Result<&'a [u8]> {
-		let mut block = &frame[header.header_len..];
+	fn units(&self, header: &adts::Header) -> u8 {
+		header.blocks
+	}
+
+	fn payload<'a>(&self, header: &adts::Header, frame: &'a [u8], index: u8) -> Result<&'a [u8]> {
+		let mut block = header.block(frame, index)?;
 		// The description already carries the layout, so a program config element (the TS export
-		// writes one after each PAT/PMT) leaves the frame too.
+		// writes one after each PAT/PMT) leaves the frame too. A frame leading with another layout
+		// rotated the track (`changed`), so only a later block of the same frame can disagree.
 		if header.channel_config == 0 && aac::leads_with_program_config(block) {
 			let asc = aac::in_band_config(header.object_type, header.sample_rate, 0, &mut block)?;
-			ensure!(asc == self.asc, "AAC program config element changed mid-stream");
+			ensure!(asc == self.asc, "AAC program config element changed within a frame");
 		}
 		Ok(block)
 	}
@@ -3939,12 +4057,29 @@ impl Framing for Legacy {
 			len: header.len,
 			samples: header.samples,
 			sample_rate: header.sample_rate,
+			carriage: (self.descriptor.carriage)(data),
 			header,
 		})
 	}
 
-	fn changed(&self, header: &legacy::Header) -> bool {
-		(header.sample_rate, header.channel_count) != self.format
+	fn foreign(&self, data: &[u8]) -> Option<Foreign> {
+		let refused = self.descriptor.refused.as_ref()?;
+		let len = (refused.frame_len)(data)?;
+		// One header can turn up by chance in a damaged frame; two a frame apart are a stream. A mux
+		// sending one frame per PES puts the second in the next PES, so wait for it there.
+		let next = data.get(len..).unwrap_or_default();
+		match (refused.frame_len)(next) {
+			Some(_) => Some(Foreign::Refused(format!(
+				"{} on a {} stream type",
+				refused.codec, self.descriptor.track_suffix
+			))),
+			None if next.len() < refused.header_len => Some(Foreign::Wait),
+			None => None,
+		}
+	}
+
+	fn changed(&self, header: &legacy::Header, _frame: &[u8]) -> Result<bool> {
+		Ok((header.sample_rate, header.channel_count) != self.format)
 	}
 
 	fn open<E: CatalogExt>(
@@ -3965,7 +4100,7 @@ impl Framing for Legacy {
 		Ok(Some(import))
 	}
 
-	fn payload<'a>(&self, _header: &legacy::Header, frame: &'a [u8]) -> Result<&'a [u8]> {
+	fn payload<'a>(&self, _header: &legacy::Header, frame: &'a [u8], _index: u8) -> Result<&'a [u8]> {
 		Ok(frame)
 	}
 }
@@ -3995,6 +4130,9 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 	/// Where in `tail` each PES begins whose PTS no frame has taken yet.
 	tail_pes: PesStarts,
 	resync: Resync,
+	/// Bytes of frames passed over as not the track's (see [`Parsed::carried`]) since the last that
+	/// was. A stream past [`Resync::BUDGET`] of them has nothing this track carries.
+	skipped: usize,
 	/// Completed audio duration since the last video PES, measured independently for each PID.
 	burst: std::time::Duration,
 	/// The PTS of the last frame `import` published: see [`forward`].
@@ -4003,7 +4141,7 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 }
 
 impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
-	fn write(&mut self, pending: Pending, batched: bool) -> Result<u64> {
+	fn write(&mut self, pending: Pending, batched: bool) -> Result<Wrote> {
 		// The frames a PES completes share a group (see `AudioGroup`), closed once the PES is spent
 		// if the group carries a join, and by an error whatever it holds.
 		let mut group = std::mem::take(&mut self.group);
@@ -4020,7 +4158,7 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	/// Publish the frames `pending` completes into the open group, extending `group` to where its
 	/// last frame stops. A frame without a PTS is stamped by the producer, which checks only where
 	/// groups start, so it keeps a group of its own, as every frame once did.
-	fn split(&mut self, pending: Pending, batched: bool, group: &mut AudioGroup) -> Result<u64> {
+	fn split(&mut self, pending: Pending, batched: bool, group: &mut AudioGroup) -> Result<Wrote> {
 		let pes_base = on_clock(pending.pts, pending.offset)?;
 
 		// Prepend the partial frame left by the previous PES, if any.
@@ -4103,7 +4241,19 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 						// the next PES extends the buffer, rather than trusting it now.
 						break;
 					} else {
-						self.codec.parse(&data[end..]).map(|_| (frame, end)).map_err(Some)
+						match self.codec.parse(&data[end..]) {
+							// A frame of a shape the importer refuses refuses the PID only once the
+							// frame after it is the same shape: a header a scan found by chance is
+							// no reason to drop a stream for good.
+							Ok(next)
+								if self.codec.unsupported(&frame.header).is_some()
+									&& self.codec.unsupported(&next.header).is_none() =>
+							{
+								Err(None)
+							}
+							Ok(_) => Ok((frame, end)),
+							Err(err) => Err(Some(err)),
+						}
 					}
 				}
 				Err(err) => Err(Some(err)),
@@ -4112,6 +4262,29 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			let (frame, end) = match parsed {
 				Ok(found) => found,
 				Err(err) => {
+					// A run of a format the stream type also names is no loss of sync: no scan
+					// would ever find what this importer parses.
+					match err.as_ref().and_then(|_| self.codec.foreign(&data[offset..])) {
+						Some(Foreign::Refused(why)) => {
+							return Ok(Wrote {
+								units: published,
+								refused: Some(why),
+							});
+						}
+						// Carry it whole, like a frame too near the end to confirm. Should the next
+						// PES not confirm it, the scan resumes from here over the joined bytes.
+						Some(Foreign::Wait) if !self.resync.draining => {
+							// An earlier candidate merely too long for the buffer still comes first.
+							if let Some(found) = fallback {
+								self.resync.refund(found.discarded);
+								offset = found.offset;
+								pts = found.pts;
+								pes = found.pes;
+							}
+							break;
+						}
+						Some(Foreign::Wait) | None => {}
+					}
 					// Sync is lost; scan to the next candidate. See `Resync`.
 					if self.resync.exhausted() {
 						// Nothing in this PID parses, so it isn't the codec its PMT declares.
@@ -4165,9 +4338,44 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 				}
 			};
 
+			if let Some(why) = self.codec.unsupported(&frame.header) {
+				return Ok(Wrote {
+					units: published,
+					refused: Some(why),
+				});
+			}
+			// A substream beside the one the track carries shares its unit's time, so it is passed
+			// over whole without moving the clock. The stream is in sync all the same.
+			if frame.carriage != legacy::Carriage::Carried {
+				// A confirmed frame of another codec, such as E-AC-3's own independent substream 0
+				// under an AC-3 label, stops withholding the catalog for a track no frame has
+				// configured yet, so the program's other tracks are listed while the budget runs. A
+				// substream beside the carried one doesn't: a 7.1 stream whose first AC-3 core was
+				// damaged still lists its core in the first catalog.
+				if frame.carriage == legacy::Carriage::Mislabelled && self.import.is_none() {
+					self.reserved.take();
+				}
+				self.skipped += frame.len;
+				if self.skipped > Resync::BUDGET {
+					// Such as an E-AC-3 stream with no independent substream 0, which the spec
+					// requires: refused rather than holding its catalog reservation forever.
+					return Ok(Wrote {
+						units: published,
+						refused: Some(format!(
+							"{} stream carried none of its frames in {} bytes",
+							self.codec.suffix(),
+							self.skipped
+						)),
+					});
+				}
+				self.resync.published(unvouched);
+				fallback = None;
+				offset = end;
+				continue;
+			}
 			// A new decoder identity ends this track, and publishes the rest under a new name.
 			if let Some(import) = &mut self.import
-				&& self.codec.changed(&frame.header)
+				&& self.codec.changed(&frame.header, &data[offset..end])?
 			{
 				tracing::info!(
 					name = import.name(),
@@ -4211,27 +4419,32 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					}
 				}
 			};
-			let payload = self.codec.payload(&frame.header, &data[offset..end])?;
-
-			forward(&mut self.last, pts)?;
-			if pts.is_none()
-				&& let Some(end) = group.take()
-			{
-				import.cut(Some(end))?;
-			}
-			import.decode(payload, pts)?;
-			// Count only completed frames; input gaps and unfinished tails are not a media burst.
-			burst +=
-				std::time::Duration::from_nanos((frame.samples * 1_000_000_000).div_ceil(u64::from(frame.sample_rate)));
-			// Advanced per frame rather than `index * constant`: E-AC-3 varies the samples per frame.
-			let start = pts;
-			pts = advance_pts(pts, frame.samples, frame.sample_rate)?;
-			match start.zip(pts) {
-				Some((start, end)) => group.extend(start, end),
-				None => import.cut(None)?,
+			self.skipped = 0;
+			// Each unit of a frame (an ADTS raw data block) is a frame of its own to the importer.
+			let units = self.codec.units(&frame.header);
+			let samples = frame.samples / u64::from(units);
+			for index in 0..units {
+				let payload = self.codec.payload(&frame.header, &data[offset..end], index)?;
+				forward(&mut self.last, pts)?;
+				if pts.is_none()
+					&& let Some(end) = group.take()
+				{
+					import.cut(Some(end))?;
+				}
+				import.decode(payload, pts)?;
+				// Count only completed frames; input gaps and unfinished tails are not a media burst.
+				burst +=
+					std::time::Duration::from_nanos((samples * 1_000_000_000).div_ceil(u64::from(frame.sample_rate)));
+				// Advanced per frame rather than `index * constant`: E-AC-3 varies the samples per frame.
+				let start = pts;
+				pts = advance_pts(pts, samples, frame.sample_rate)?;
+				match start.zip(pts) {
+					Some((start, end)) => group.extend(start, end),
+					None => import.cut(None)?,
+				}
+				published += 1;
 			}
 			self.resync.published(unvouched);
-			published += 1;
 			// Offsets behind the published frame are spent; carrying one would republish it.
 			fallback = None;
 			offset = end;
@@ -4258,7 +4471,10 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		pes.cut(offset);
 		self.tail_pes = pes;
 
-		Ok(published)
+		Ok(Wrote {
+			units: published,
+			refused: None,
+		})
 	}
 
 	fn discontinuity(&mut self, published: bool) -> Result<()> {
@@ -4299,8 +4515,8 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		let mut drained = 0;
 		if !self.tail.is_empty() && self.import.is_some() {
 			self.resync.drain();
-			// No PTS to translate, so no mapping needed.
-			drained = self.write(Pending::empty(), true)?;
+			// No PTS to translate, so no mapping needed. Nothing follows to refuse.
+			drained = self.write(Pending::empty(), true)?.units;
 		}
 		// A partial frame at end of stream isn't emissible; drop it, but leave a trace for
 		// diagnosing truncated captures.
@@ -4396,14 +4612,26 @@ impl OpusStream {
 	}
 }
 
-/// The 4-byte registration `format_identifier` from a PMT registration descriptor
-/// (tag 0x05), if present. Identifies the codec of a private-data (0x06) stream.
-fn registration_format(descriptors: &[catalog::Descriptor]) -> Option<[u8; 4]> {
+/// The `stream_id` of a padding_stream PES (ISO 13818-1 Table 2-22).
+const PADDING_STREAM: u8 = 0xbe;
+
+/// Whether any PMT registration descriptor (tag 0x05) names `format`, the 4-byte
+/// `format_identifier` identifying the codec of a private-data (0x06) stream. A stream can carry
+/// several, such as a mux's own beside the codec's.
+fn registered(descriptors: &[catalog::Descriptor], format: &[u8; 4]) -> bool {
 	descriptors
 		.iter()
-		.find(|d| d.tag == 0x05)
-		.and_then(|d| d.data.get(..4))
-		.and_then(|s| s.try_into().ok())
+		.any(|d| d.tag == 0x05 && d.data.get(..4) == Some(&format[..]))
+}
+
+/// The Dolby audio a DVB private-data (0x06) stream's AC-3 (0x6a) or enhanced AC-3 (0x7a)
+/// descriptor names (ETSI EN 300 468 Annex D), whichever comes first.
+fn dvb_dolby(descriptors: &[catalog::Descriptor]) -> Option<&'static legacy::Descriptor> {
+	descriptors.iter().find_map(|d| match d.tag {
+		0x6a => Some(&ac3::DESCRIPTOR),
+		0x7a => Some(&eac3::DESCRIPTOR),
+		_ => None,
+	})
 }
 
 /// The OpusHead implied by the DVB extension descriptor (tag 0x7f, ext tag 0x80).
@@ -4668,18 +4896,32 @@ struct PtsUnwrap {
 }
 
 impl PtsUnwrap {
-	fn unwrap(&mut self, raw: u64) -> i64 {
+	/// The wrap offset `raw` falls in, nearest the last.
+	fn era(&self, raw: u64) -> i64 {
 		const WRAP: i64 = 1 << 33;
-		if let Some(last) = self.last {
-			let diff = raw as i64 - last as i64;
-			if diff < -WRAP / 2 {
-				self.offset += WRAP;
-			} else if diff > WRAP / 2 {
-				self.offset -= WRAP;
-			}
+		let Some(last) = self.last else {
+			return self.offset;
+		};
+		match raw as i64 - last as i64 {
+			diff if diff < -WRAP / 2 => self.offset + WRAP,
+			diff if diff > WRAP / 2 => self.offset - WRAP,
+			_ => self.offset,
 		}
+	}
+
+	/// Unwrap `raw` and make it the history the next reading follows.
+	fn unwrap(&mut self, raw: u64) -> i64 {
+		self.offset = self.era(raw);
 		self.last = Some(raw);
 		self.offset + raw as i64
+	}
+
+	/// Unwrap the PTS `raw`, or `None`, leaving the history as it was, for one that reads before
+	/// the broadcast clock's zero: a straggler behind a wrap the first PTS already crossed.
+	fn pts(&mut self, raw: u64) -> Option<u64> {
+		let ticks = u64::try_from(self.era(raw) + raw as i64).ok()?;
+		self.unwrap(raw);
+		Some(ticks)
 	}
 
 	/// `raw`, a 27 MHz PCR, in the wrap nearest the last PTS, or in the current one before any:
@@ -7128,10 +7370,11 @@ pub(super) mod test {
 		}
 	}
 
-	// A program config element that changes the layout mid-stream ends the import with the
-	// cause, after the frames ahead of it published.
+	// A program config element that changes the layout mid-stream is a new decoder identity, as a
+	// changed channel configuration is: the frames from it on publish on a new track, described by
+	// the new layout, and the first track is retired.
 	#[tokio::test(start_paused = true)]
-	async fn aac_program_config_changed_mid_stream_ends_the_import() {
+	async fn aac_program_config_change_starts_a_new_track() {
 		const AAC_PID: u16 = 0x0060;
 		// ffmpeg's quad layout: one front and one back channel pair.
 		let mut quad = vec![0x11, 0x80, 0x04, 0xC4, 0x04, 0x00, 0x21, 0x10, 0x0C];
@@ -7140,15 +7383,17 @@ pub(super) mod test {
 		let mut side = quad.clone();
 		side[4] = 0x40;
 		let element = |asc: &[u8]| crate::codec::aac::in_band(asc).unwrap().program_config.unwrap();
-		let frame = |pce: &[u8]| {
+		let frame = |pce: &[u8], fill: u8| {
 			let mut f = super::adts::write_header(2, 48_000, 0, pce.len() + 10)
 				.unwrap()
 				.to_vec();
 			f.extend_from_slice(pce);
-			f.resize(f.len() + 10, 0x20);
+			f.resize(f.len() + 10, fill);
 			f
 		};
-		let (with, changed, bare) = (frame(&element(&quad)), frame(&element(&side)), frame(&[]));
+		let with = frame(&element(&quad), 0x20);
+		let changed = frame(&element(&side), 0x30);
+		let (bare, after) = (frame(&[], 0x20), frame(&[], 0x30));
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -7159,19 +7404,33 @@ pub(super) mod test {
 			out: synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false),
 			..Default::default()
 		};
+		let cc = mux.cc(AAC_PID);
+		mux.out
+			.extend(audio_pes_packet(AAC_PID, cc, 90_000, &[with, bare.clone()].concat()));
+		import.decode(&mux.out).unwrap();
+		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
+
+		mux.out.clear();
 		for (pts, unit) in [
-			(90_000, [with.as_slice(), &bare]),
 			(180_000, [bare.as_slice(), &changed]),
+			(270_000, [after.as_slice(), &after]),
 		] {
 			let cc = mux.cc(AAC_PID);
 			mux.out.extend(audio_pes_packet(AAC_PID, cc, pts, &unit.concat()));
 		}
-		let cc = mux.cc(AAC_PID);
-		mux.out.extend(audio_pes_packet(AAC_PID, cc, 270_000, &bare));
-		let err = import.decode(&mux.out).expect_err("a changed layout ends the import");
-		assert!(err.to_string().contains("changed mid-stream"), "{err}");
+		import.decode(&mux.out).unwrap();
+
+		let snapshot = catalog.snapshot();
+		assert_eq!(snapshot.audio.renditions.len(), 1, "the quad track is retired");
+		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+		assert_ne!(name, &first, "the side layout publishes under a new name");
+		assert_eq!(config.description.as_deref(), Some(side.as_slice()));
+		let _finished = import.finish().unwrap();
 		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(frames.len(), 3, "the frames ahead of it");
+		assert_eq!(frames.len(), 3, "the new track starts at the change");
+		for frame in frames {
+			assert_eq!(frame.payload.as_ref(), [0x30; 10], "the element leaves every frame");
+		}
 	}
 
 	// Resync is bounded: a PID carrying something other than the codec its PMT declares is a
@@ -7558,9 +7817,10 @@ pub(super) mod test {
 		assert_eq!(run(&[p1, p2, p3, p4]), vec![CUE.to_vec()]);
 	}
 
-	/// A private-data-only program publishes its PES clock with its first media, with no PCR to wait for.
+	/// A private-data-only program publishes its clock with its first PCR. A private PES's PTS is
+	/// opaque, so one ahead of any PCR neither anchors the clock nor releases the catalog.
 	#[tokio::test]
-	async fn private_pes_only_program_publishes_its_pes_clock_with_the_first_media() {
+	async fn private_pes_only_program_publishes_its_pcr_clock() {
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -7586,10 +7846,19 @@ pub(super) mod test {
 		import
 			.decode(&audio_pes_packet(DATA_PID, 0, 3_600 * 90_000, &[0xDE, 0xAD]))
 			.unwrap();
+		assert_eq!(
+			catalog.snapshot().sync.clock,
+			Some(provisional),
+			"a PES's PTS is not the clock"
+		);
+		assert_eq!(clocks.drain(), vec![], "nothing places the PES");
+		assert_eq!(import.stats().streams[&DATA_PID].unplaced, 1);
+
+		import.decode(&pcr_packet(DATA_PID, 7_200 * 27_000_000)).unwrap();
 		let anchored = catalog.snapshot().sync.clock.expect("a clock");
-		assert_ne!(anchored, provisional, "the first PES anchors the clock");
+		assert_ne!(anchored, provisional, "the first PCR anchors the clock");
 		let published = clocks.drain();
-		assert!(!published.is_empty(), "the first PES releases the catalog");
+		assert!(!published.is_empty(), "the first PCR releases the catalog");
 		assert!(published.iter().all(|clock| *clock == Some(anchored)), "{published:?}");
 		let _finished = import.finish().unwrap();
 	}
@@ -8379,7 +8648,8 @@ pub(super) mod test {
 				let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 				let mut import = super::Import::new(broadcast, catalog.reserve());
 				let pid = mpeg2ts::ts::Pid::new(PID).unwrap();
-				import.streams.insert(pid, super::Stream::Ignored);
+				// Decoded audio, so its PTS is media time the PES keeps; the unbounded PES never flushes.
+				import.ensure_stream(pid, StreamType::AdtsAac as u8, &[]).unwrap();
 				let mut cc = 0;
 				for part in [&header[..split], &header[split..], &data] {
 					for chunk in part.chunks(183) {
@@ -8407,10 +8677,11 @@ pub(super) mod test {
 		import
 	}
 
-	/// A header cut short by loss or the end of input is dropped; one the muxer cut short with
-	/// the next start ends the import.
+	/// A header cut short by loss or the end of input is dropped, and so is one cut short by the next
+	/// start: a burst of 16 lost packets leaves the continuity counter where it was, so loss looks
+	/// the same as a muxer's mistake there. The next PES opens as usual.
 	#[test]
-	fn pes_fragmented_header_resets_on_loss_and_eof_and_ends_at_a_new_start() {
+	fn pes_fragmented_header_resets_on_loss_and_eof_and_at_a_new_start() {
 		let pid = Pid::new(0x50).unwrap();
 		let header = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
 		for end in ["loss", "start", "eof"] {
@@ -8422,14 +8693,15 @@ pub(super) mod test {
 			match end {
 				"loss" => import.broken(pid).unwrap(),
 				"start" => {
-					let err = import
+					import
 						.pes_packet(
 							pid,
 							&pes_fragment(0x50, true, 1, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0xaa]),
 							0,
 						)
-						.expect_err("an intact header cut short is the muxer's");
-					assert!(err.to_string().contains("truncated at the next start"), "{err}");
+						.unwrap();
+					assert!(!import.headers.contains_key(&pid));
+					assert_eq!(import.pending[&pid].data, [0xaa], "the next PES opens");
 					continue;
 				}
 				_ => import.finish_in_place().unwrap(),
@@ -8595,6 +8867,11 @@ pub(super) mod test {
 				import
 					.pes_packet(pid, &pes_fragment(0x50, false, 1, &header[split..]), 0)
 					.unwrap();
+				// Padding is filler on a PID that isn't carried whole: assembled, then passed over.
+				if id == super::PADDING_STREAM {
+					assert!(!import.pending.contains_key(&pid));
+					continue;
+				}
 				assert_eq!(import.pending[&pid].data_len, Some(3));
 				assert_eq!(import.pending[&pid].pts, None);
 			}
@@ -9048,6 +9325,106 @@ pub(super) mod test {
 
 	const VIDEO: u16 = 0x0050;
 
+	/// An H.264 access unit in Annex-B, its SEI carrying `pairs` as A/53 `cc_data`.
+	fn captioned_au(keyframe: bool, pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
+		use crate::container::test_util::{IDR, PPS, SPS};
+		let sei = crate::codec::cea608::sei(pairs);
+		let nals: Vec<&[u8]> = match keyframe {
+			true => vec![SPS, PPS, &sei, IDR],
+			false => vec![&sei, &[0x41, 0x9a, 0x00, 0x01]],
+		};
+		let mut out = Vec::new();
+		for nal in nals {
+			out.extend_from_slice(&[0, 0, 0, 1]);
+			out.extend_from_slice(nal);
+		}
+		out
+	}
+
+	/// TS video's SEI captions publish as a `cea608` track per channel, opened by the captions
+	/// themselves: the PMT's analog caption service descriptor (0x86) names no channel and no
+	/// language, so it opens nothing and the tracks carry no `lang`.
+	#[tokio::test(start_paused = true)]
+	async fn h264_sei_captions_become_cea608_tracks() {
+		// One analog service: "eng", digital_cc 0, line21_field 0.
+		let descriptor: &[u8] = &[0x86, 0x07, 0xe1, b'e', b'n', b'g', 0x7e, 0x3f, 0xff];
+		let mut psi = crate::container::ts::fixture::Mux::default();
+		psi.pat(&[(1, 0x20)])
+			.pmt_with(0x20, 1, VIDEO, &[(0x1b, VIDEO, descriptor)], 0);
+		let mut mux = Mux {
+			out: psi.bytes(),
+			..Default::default()
+		};
+		// The PMT alone opens no caption track.
+		let (_consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		assert!(catalog.snapshot().text.renditions.is_empty());
+
+		for (n, keyframe, pairs) in [
+			(1, true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])][..]),
+			(2, false, &[(0, [0xc8, 0x49])]),
+			(3, false, &[(0, [0x94, 0x2f])]),
+			(4, true, &[(0, [0x80, 0x80])]),
+		] {
+			let cc = mux.cc(VIDEO);
+			mux.out
+				.extend_from_slice(&video_pes(VIDEO, cc, n * FRAME, None, &captioned_au(keyframe, pairs)));
+		}
+		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.text.renditions.values().all(|config| config.lang.is_none()));
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"]);
+		let start = tracks["CC1"][0].0;
+		let cc1: Vec<_> = tracks["CC1"]
+			.iter()
+			.map(|(at, payload)| (at - start, payload.clone()))
+			.collect();
+		assert_eq!(
+			cc1,
+			[
+				(0, vec![0x94, 0x20]),
+				(33_333, vec![0xc8, 0x49]),
+				(66_667, vec![0x94, 0x2f])
+			]
+		);
+		assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])]);
+	}
+
+	/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+	/// still arrives, and the caption track keeps the good pairs.
+	#[tokio::test(start_paused = true)]
+	async fn truncated_cc_data_keeps_media_flowing() {
+		let mut psi = crate::container::ts::fixture::Mux::default();
+		psi.pat(&[(1, 0x20)]).pmt_with(0x20, 1, VIDEO, &[(0x1b, VIDEO, &[])], 0);
+		let mut mux = Mux {
+			out: psi.bytes(),
+			..Default::default()
+		};
+		let mut bad = captioned_au(false, &[(0, [0xc1, 0xc2])]);
+		crate::codec::cea608::truncate(&mut bad);
+		let units = [
+			captioned_au(true, &[(0, [0x94, 0x20])]),
+			bad,
+			captioned_au(false, &[(0, [0xc8, 0x49])]),
+			// The next keyframe ends the last access unit before it.
+			captioned_au(true, &[(0, [0x80, 0x80])]),
+		];
+		for (n, unit) in units.iter().enumerate() {
+			let cc = mux.cc(VIDEO);
+			mux.out
+				.extend_from_slice(&video_pes(VIDEO, cc, (n as u64 + 1) * FRAME, None, unit));
+		}
+		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		let snapshot = catalog.snapshot();
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+		assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+		assert_eq!(
+			crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+			4
+		);
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn video_pes_continuation_keeps_the_access_unit_timestamp() {
 		let au = annexb_au(true);
@@ -9218,6 +9595,100 @@ pub(super) mod test {
 					"export {kind:?} {layout}"
 				);
 			}
+		}
+	}
+
+	/// Pictures whose timing fails to parse, two in a row under one retained parameter-set
+	/// snapshot, cost neither the clock its parser context nor the pictures after them, which
+	/// carry no parameter sets of their own, their POC timing.
+	#[tokio::test(start_paused = true)]
+	async fn video_poc_clock_recovers_parameter_sets_after_a_failed_picture() {
+		use crate::container::ts::fixture;
+		use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
+		use mpeg2ts::ts::TsPacketReader;
+		use std::io::Cursor;
+
+		// Rewrite the trailing slice's PPS id from 0 (`1`) to the undefined 1 (`010`), at bit `at`
+		// past its `header`-byte NAL header.
+		fn undefined_pps(data: &[u8], header: usize, at: usize) -> Vec<u8> {
+			let start = data.windows(3).rposition(|w| w == [0, 0, 1]).unwrap() + 3 + header;
+			let mut bits: Vec<bool> = data[start..]
+				.iter()
+				.flat_map(|byte| (0..8).rev().map(move |i| byte >> i & 1 == 1))
+				.collect();
+			assert!(bits[at], "PPS id 0");
+			bits.splice(at..=at, [false, true, false]);
+			bits.resize(bits.len().div_ceil(8) * 8, false);
+			let mut out = data[..start].to_vec();
+			out.extend(
+				bits.chunks(8)
+					.map(|byte| byte.iter().fold(0u8, |acc, bit| acc << 1 | u8::from(*bit))),
+			);
+			assert!(!out[start..].windows(3).any(|w| w[0] == 0 && w[1] == 0 && w[2] <= 3));
+			out
+		}
+
+		for (kind, fixture, header, at) in [
+			// AVC: first_mb_in_slice `1`, slice_type 5 `00110`, then the PPS id.
+			(StreamType::H264, &include_bytes!("test_data/poc-avc.ts")[..], 1, 6),
+			// HEVC: first_slice_segment_in_pic_flag, then the PPS id.
+			(StreamType::H265, &include_bytes!("test_data/poc-hevc.ts")[..], 2, 1),
+		] {
+			let mut reader = PesPacketReader::new(TsPacketReader::new(Cursor::new(fixture)));
+			let mut pictures = Vec::new();
+			while let Some(pes) = reader.read_pes_packet().unwrap() {
+				pictures.push((pes.header.pts.unwrap().as_u64(), pes.data));
+			}
+			let mut mux = fixture::Mux::default();
+			mux.pat(&[(1, 0x1000)]);
+			let descriptor = if kind == StreamType::H264 {
+				&[0x2a, 2, 0x7e, 0xdf][..]
+			} else {
+				&[]
+			};
+			mux.pmt_with(0x1000, 1, VIDEO, &[(kind as u8, VIDEO, descriptor)], 0);
+			for (n, (pts, data)) in pictures.iter().enumerate() {
+				// Pictures 1 and 2 cannot be timed by POC; picture 3 re-anchors the clock by PTS,
+				// and the rest are timed by POC alone.
+				let pts = (n <= 3).then_some(*pts);
+				let payload = if matches!(n, 1 | 2) {
+					undefined_pps(data, header, at)
+				} else {
+					data.to_vec()
+				};
+				let header_len = if pts.is_some() { 8 } else { 3 };
+				let len = header_len + payload.len();
+				let mut pes = vec![
+					0,
+					0,
+					1,
+					0xe0,
+					(len >> 8) as u8,
+					len as u8,
+					0x80,
+					if pts.is_some() { 0x80 } else { 0 },
+					if pts.is_some() { 5 } else { 0 },
+				];
+				if let Some(pts) = pts {
+					pes.extend(pes_timestamp(2, pts));
+				}
+				pes.extend(payload);
+				mux.whole(VIDEO, &pes);
+			}
+			let (consumer, catalog, _import) = import_all(&mux.out).unwrap_or_else(|err| panic!("{kind:?}: {err:#}"));
+			let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+			let frames = read_track(&consumer, &name, crate::container::Kind::Video).await;
+			assert_eq!(
+				frames
+					.iter()
+					.map(|f| f.timestamp.as_micros().unwrap())
+					.collect::<Vec<_>>(),
+				pictures
+					.iter()
+					.map(|(pts, _)| u128::from(*pts) * 1_000_000 / 90_000)
+					.collect::<Vec<_>>(),
+				"{kind:?}"
+			);
 		}
 	}
 
@@ -10237,7 +10708,12 @@ pub(super) mod test {
 			import
 				.decode(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false))
 				.unwrap();
-			import.decode(&pes_packet(PCR_PID, 90_000)).unwrap();
+			// A program with no media stream is anchored by its first PCR.
+			let mut first_pcr = pcr_packet(PCR_PID, 0);
+			for _ in 0..99 {
+				first_pcr.extend_from_slice(&super::super::export::NULL_PACKET);
+			}
+			import.decode(&first_pcr).unwrap();
 			let waiter = kio::Waiter::noop();
 			let std::task::Poll::Ready(Ok(Some(moq_json::Timed { value: first, .. }))) = updates.poll_next(&waiter)
 			else {
@@ -10245,7 +10721,7 @@ pub(super) mod test {
 			};
 			assert_eq!(first.ext.mpegts.mux_rate, None);
 
-			for i in 0..=50 {
+			for i in 1..=50 {
 				let mut bytes = pcr_packet(PCR_PID, i * 27_000_000 / 25);
 				let stuffing = if cbr || i < 25 { 99 } else { 19 };
 				for _ in 0..stuffing {
@@ -10283,14 +10759,19 @@ pub(super) mod test {
 		import
 			.decode(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false))
 			.unwrap();
-		import.decode(&pes_packet(PCR_PID, 90_000)).unwrap();
+		// A program with no media stream is anchored by its first PCR.
+		let mut first_pcr = pcr_packet(PCR_PID, 0);
+		for _ in 0..99 {
+			first_pcr.extend_from_slice(&super::super::export::NULL_PACKET);
+		}
+		import.decode(&first_pcr).unwrap();
 		let waiter = kio::Waiter::noop();
 		let std::task::Poll::Ready(Ok(Some(moq_json::Timed { value: first, .. }))) = updates.poll_next(&waiter) else {
 			panic!("a measured catalog waited for a window");
 		};
 		assert_eq!(first.ext.mpegts.mux_rate, Some(3_000_000));
 
-		for i in 0..=50 {
+		for i in 1..=50 {
 			let mut bytes = pcr_packet(PCR_PID, i * 27_000_000 / 25);
 			for _ in 0..99 {
 				bytes.extend_from_slice(&super::super::export::NULL_PACKET);
@@ -10306,7 +10787,7 @@ pub(super) mod test {
 
 	/// The catalog follows the clock: a stable multiplex rate is recorded, a source that
 	/// stops holding it clears the record, a fresh stable window records it again, and a
-	/// declared time-base break clears it at once.
+	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
 		use crate::catalog::hang::Catalog;
@@ -10351,8 +10832,12 @@ pub(super) mod test {
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");
 
+		// The multiplex keeps its pace across a break of the clock stamping it, so the rate
+		// stands until a window on the new clock judges it.
 		import.decode(&clock_break_packet(PCR_PID)).unwrap();
-		assert_eq!(rate(), None, "a time-base break clears the record at once");
+		assert_eq!(rate(), Some(3_760_000), "a time-base break keeps the record");
+		feed(&mut import, 4, &|_| 99);
+		assert_eq!(rate(), Some(3_760_000), "the same rate after the break holds it");
 	}
 
 	/// The same flag on an elementary PID declares only that the continuity counter jumped.
@@ -11745,5 +12230,20 @@ pub(super) mod test {
 			.unwrap();
 
 		assert!(catalog.snapshot().ext.mpegts.program_descriptors.is_empty());
+	}
+
+	/// A PTS read before the broadcast clock's zero leaves the unwrap history as it was, so the
+	/// next PTS still follows the last good one.
+	#[test]
+	fn a_pts_before_zero_leaves_the_unwrap_history() {
+		const WRAP: u64 = 1 << 33;
+		let mut pts = super::PtsUnwrap::default();
+		assert_eq!(pts.pts(90_000), Some(90_000));
+		assert_eq!(pts.pts(WRAP - 90_000), None, "a straggler behind the wrap");
+		assert_eq!((pts.last, pts.offset), (Some(90_000), 0));
+		assert_eq!(pts.pts(180_000), Some(180_000));
+		// A genuine wrap still carries into the next one.
+		assert_eq!(pts.pts(WRAP / 2 + 180_000), Some(WRAP / 2 + 180_000));
+		assert_eq!(pts.pts(1_000), Some(WRAP + 1_000));
 	}
 }

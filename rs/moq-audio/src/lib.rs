@@ -4,8 +4,11 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC decodes in
-//! software and encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
+//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
+//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
+//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
+//! AAC encodes only through a platform encoder.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
@@ -25,13 +28,16 @@
 //!     then encodes that history and continues live.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
-//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC-LC
+//!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC
 //!   too, since a broadcast that came in through a gateway is AAC rather than one
 //!   of the codecs we encode in software.
 //! - `playback` plays decoded PCM out a speaker. `playback::Engine` owns the
 //!   output device and mixes the `playback::Sink`s registered with it, so one
 //!   device serves every track in a call. Requires the `playback` feature, so
 //!   these names are unlinked here too.
+//! - [`playout`] places a decoded track on a shared presentation clock, as a
+//!   native player plays it beside video, writing to a [`bus`] or any
+//!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -68,6 +74,8 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod opus;
 mod pcm;
 mod resample;
@@ -83,6 +91,7 @@ pub mod encode;
 
 #[cfg(feature = "playback")]
 pub mod playback;
+pub mod playout;
 
 pub use activity::Activity;
 pub use error::Error;

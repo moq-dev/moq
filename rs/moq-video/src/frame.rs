@@ -1370,24 +1370,26 @@ pub mod android {
 	const U: i32 = 1;
 	const V: i32 = 2;
 
-	/// The `ImageReader` a decoded picture came out of.
+	/// The `ImageReader` a decoded or captured picture came out of.
 	///
 	/// A newtype rather than the `ndk` type directly so the thread-safety
-	/// assertion lives in one place that the decoder and the frames outliving it
-	/// both share.
+	/// assertion lives in one place that the producer (decoder or camera) and the
+	/// frames outliving it share.
 	pub(crate) struct Reader(ImageReader);
 
-	// No `unsafe impl` here on purpose. Both holders of a `Reader` carry their
-	// own (`HardwareBuffer` below, and the decoder backend), so auto-trait
-	// derivation over this type is never consulted, and asserting `Sync` for it
-	// would claim concurrent acquires are sound when nothing performs them.
+	// SAFETY: frames on other threads share the reader through an `Arc`, so the
+	// last one dropped deletes it wherever it is. The NDK serializes every
+	// `AImageReader` entry point (acquire, delete, the listener setters) on the
+	// reader's own mutex (AOSP `media/ndk/NdkImageReader.cpp`), and the `ndk`
+	// wrapper's other `&self` methods (checked against `ndk` 0.9) only read fields
+	// fixed at creation (size, format, window). The listeners it stores are
+	// `Send`, are unreachable through `&ImageReader`, and are invoked only by the
+	// reader's callback thread.
+	unsafe impl Send for Reader {}
+	unsafe impl Sync for Reader {}
 
 	impl Reader {
 		/// Share `reader` between its producer and every frame acquired from it.
-		#[allow(
-			clippy::arc_with_non_send_sync,
-			reason = "each holder asserts its own thread safety, as the note above says"
-		)]
 		pub(crate) fn shared(reader: ImageReader) -> Arc<Self> {
 			Arc::new(Self(reader))
 		}
@@ -1414,11 +1416,12 @@ pub mod android {
 	/// long as it lives, and the producer stalls once the queue is empty. Draw and
 	/// drop rather than holding a backlog.
 	pub struct HardwareBuffer {
-		/// The reader owns the queue each image is a slot in, and deleting it
-		/// invalidates images already acquired from it, so a frame outliving its
-		/// producer has to keep the reader alive too.
-		_reader: Arc<Reader>,
+		/// Declared before `_reader` so it is dropped first: deleting the reader
+		/// invalidates images still acquired from it.
 		image: Image,
+		/// The reader owns the queue each image is a slot in, so a frame outliving
+		/// its producer has to keep the reader alive too.
+		_reader: Arc<Reader>,
 		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
 		buffer: NonNull<c_void>,
 		/// The whole allocation, which the visible rectangle sits inside: a GPU
@@ -1441,10 +1444,10 @@ pub mod android {
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
-	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
+	// (`AImage_getPlane*`) of an image nothing else can reach: its producer acquires
 	// it and hands ownership straight out, and it is never re-acquired. The cached
 	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
-	// long as the image is. The reader alongside it carries its own assertion. `Sync`
+	// long as the image is. The reader alongside it is `Send + Sync` itself. `Sync`
 	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
@@ -1505,7 +1508,7 @@ pub mod android {
 		/// A raw pointer, so this crate's NDK bindings are not part of its API. Call
 		/// `AHardwareBuffer_acquire` to keep the allocation past this surface, but
 		/// only this surface keeps the *picture* in it: dropping it returns the slot
-		/// to the decoder, which writes the next picture over the same memory. Sample
+		/// to its producer, which writes the next picture over the same memory. Sample
 		/// the visible rectangle reported by [`left`](Self::left), [`top`](Self::top),
 		/// [`width`](Self::width), and [`height`](Self::height) while you still hold
 		/// the surface.

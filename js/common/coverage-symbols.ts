@@ -57,6 +57,10 @@ for (const statement of program.body) {
 					for (const member of value.properties) addMember(id.name, member);
 				}
 			}
+			break;
+		default:
+			// Every other statement declares no symbol to cover.
+			break;
 	}
 }
 console.log(JSON.stringify([...symbols]));

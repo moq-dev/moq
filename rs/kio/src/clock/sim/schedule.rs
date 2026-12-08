@@ -70,18 +70,29 @@ impl Config {
 		};
 		Self { policy, probe }
 	}
+
+	/// The environment settings beyond the seed that replay a run, as
+	/// [`from_env`](Self::from_env) reads them. Both are always named, so a replay ignores
+	/// whatever the shell already exports.
+	pub fn vars(&self) -> [(&'static str, String); 2] {
+		let policy = match &self.policy {
+			Policy::Fifo => "fifo".to_string(),
+			Policy::Random => "random".to_string(),
+			Policy::Pct { depth, steps } => format!("pct:{depth}:{steps}"),
+		};
+		[
+			("KIO_SIM_SCHEDULE", policy),
+			("KIO_SIM_PROBE", u8::from(self.probe).to_string()),
+		]
+	}
 }
 
-/// The environment settings beyond the seed that replay a run, each with a leading space.
-/// Both are always named, so a replay ignores whatever the shell already exports.
+/// [`Config::vars`] as shell assignments, each with a leading space.
 impl std::fmt::Display for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match &self.policy {
-			Policy::Fifo => f.write_str(" KIO_SIM_SCHEDULE=fifo")?,
-			Policy::Random => f.write_str(" KIO_SIM_SCHEDULE=random")?,
-			Policy::Pct { depth, steps } => write!(f, " KIO_SIM_SCHEDULE=pct:{depth}:{steps}")?,
-		}
-		write!(f, " KIO_SIM_PROBE={}", u8::from(self.probe))
+		self.vars()
+			.iter()
+			.try_for_each(|(key, value)| write!(f, " {key}={value}"))
 	}
 }
 

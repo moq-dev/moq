@@ -64,7 +64,7 @@ pub enum Backend {
 	/// Software only (OpenH264 for H.264 when its feature is enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
 	Named(String),
 }
 
@@ -93,6 +93,41 @@ pub enum Preset {
 	Quality,
 }
 
+/// Whether rate control may drop a frame to hold [`Config::bitrate`].
+///
+/// Some backends hold the cap by coding a frame that does not fit under it to
+/// nothing (openh264, VideoToolbox, and some V4L2 and MediaCodec drivers), so the
+/// frame produces no access unit; others raise the quantizer instead. Each
+/// backend maps this onto its own control, and [`Applied::frame_drops`] reports
+/// what it rules out.
+///
+/// Covers rate control only. A caller that hands frames in faster than the
+/// encoder takes them still decides which ones to skip.
+///
+/// `#[non_exhaustive]` so a later policy can be added without breaking a
+/// `match`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FrameDrops {
+	/// Rate control may drop a frame to hold the cap, as each backend does by
+	/// default.
+	#[default]
+	Allowed,
+	/// Rate control codes every frame: each one passed to
+	/// [`Encoder::encode`] yields an access unit. The cap becomes the target the
+	/// quantizer aims at, and the stream runs over it while a scene needs more
+	/// than the cap at the coarsest quantizer [`Config::qp`] allows.
+	///
+	/// A guarantee: a backend that cannot confirm it refuses to open, so
+	/// [`Backend::Auto`] falls past it to one that can, [`Backend::Hardware`]
+	/// fails when no hardware can, and [`Backend::Named`] fails with the reason.
+	/// openh264, VA-API, NVENC, and VideoToolbox confirm it, and V4L2 where the
+	/// driver takes a frame-skip control; Media Foundation and MediaCodec, which
+	/// can only ask, refuse it. VideoToolbox's rests on measurement rather than
+	/// on Apple's word.
+	Never,
+}
+
 /// The latency and compression controls a backend actually applied at open.
 ///
 /// A report, not a request: a backend that has no distinct mapping for the
@@ -105,11 +140,18 @@ pub struct Applied {
 	/// not confirm them (a refused or advisory low-latency setting).
 	pub preset: Option<Preset>,
 	/// The backend controls that took effect, for display, e.g.
-	/// `"p1, low-latency tuning, no B-frames, CQ 30 under the cap, 3-frame VBV"`. Not a parse target.
+	/// `"p1, low-latency tuning, no B-frames, CQ 30 under the cap, 3-frame VBV, no frame skipping"`.
+	/// Not a parse target.
 	pub controls: String,
 	/// Whether [`Encoder::cut`] can force a group boundary; one that cannot (a V4L2
 	/// driver without the force-keyframe control) refuses every cut.
 	pub cut: bool,
+	/// Whether rate control may drop a frame: [`FrameDrops::Never`] when the
+	/// backend rules drops out, whether asked to or by design (VA-API and NVENC
+	/// never drop), and [`FrameDrops::Allowed`] when it may. Always `Never` when
+	/// [`Config::frame_drops`] asked for it, since a backend that cannot confirm
+	/// it refuses to open.
+	pub frame_drops: FrameDrops,
 }
 
 impl Applied {
@@ -140,6 +182,7 @@ impl Applied {
 			controls: controls.into(),
 			// The encoder reports `cut` from the backend's `can_cut`.
 			cut: false,
+			frame_drops: FrameDrops::Allowed,
 		}
 	}
 
@@ -155,7 +198,21 @@ impl Applied {
 			preset: None,
 			controls: controls.into(),
 			cut: false,
+			frame_drops: FrameDrops::Allowed,
 		}
+	}
+
+	/// The same report, stating whether rate control may drop a frame.
+	#[cfg_attr(
+		not(any(
+			feature = "openh264",
+			apple,
+			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2"))
+		)),
+		allow(dead_code, reason = "only these backends rule frame drops out")
+	)]
+	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
+		Self { frame_drops, ..self }
 	}
 }
 
@@ -184,10 +241,13 @@ impl Applied {
 ///   floor to 12 and refuses a lower ceiling. It holds the cap by skipping
 ///   frames, so under a ceiling a scene the cap cannot afford both loses frames
 ///   and runs somewhat over the cap (noise under 500 kbit/s spent 560 with a
-///   ceiling of 34, against 415 without).
+///   ceiling of 34, against 415 without). Under [`FrameDrops::Never`] it skips
+///   none and runs further over instead.
 /// - VideoToolbox: `MinAllowedFrameQP` (macOS 13 and iOS 16) and
 ///   `MaxAllowedFrameQP` (macOS 12 and iOS 15), where the session lists them.
-///   VideoToolbox may drop a frame rather than break the cap under a ceiling.
+///   Apple says it may drop a frame to hold the cap under a ceiling; under
+///   [`FrameDrops::Never`], which leaves only the average set, it was measured
+///   coding every frame and running over the cap instead.
 /// - Media Foundation: `CODECAPI_AVEncVideoMinQP` and `CODECAPI_AVEncVideoMaxQP`,
 ///   where the encoder supports them. A ceiling or a floor other than 24
 ///   outside the range the encoder advertises fails at open. A floor of 24,
@@ -314,6 +374,15 @@ pub struct Config {
 	/// How the encoder trades latency for compression. Defaults to
 	/// [`Preset::LowLatency`].
 	pub preset: Preset,
+	/// Whether rate control may drop a frame to hold the cap. Defaults to
+	/// [`FrameDrops::Allowed`], each backend's own behavior.
+	///
+	/// With [`FrameDrops::Never`] the catalog still advertises the cap as the
+	/// rendition's bitrate, as the target the stream runs over only while a
+	/// scene needs more than the cap at the coarsest quantizer [`Config::qp`]
+	/// allows. A backend that cannot rule drops out refuses to open, so
+	/// selection falls past it; see [`FrameDrops::Never`].
+	pub frame_drops: FrameDrops,
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
@@ -335,9 +404,7 @@ pub struct Config {
 	/// [`Sink`](super::Sink) is its own thread: a caller fanning one decoded
 	/// picture out to several encoders (a transcode ladder) hands each the
 	/// native frame and keeps the per-encoder pixel work off its own threads.
-	/// On Apple platforms a `Sink` encodes inline, so the scale runs on the
-	/// caller there. External Vulkan inputs the backend scales on the GPU are
-	/// left to it.
+	/// External Vulkan inputs the backend scales on the GPU are left to it.
 	///
 	/// A scaled frame keeps its source's space, and an unlabelled one is labelled
 	/// with what [`Color::infer`] guesses for its original size. Set
@@ -375,6 +442,7 @@ impl Config {
 			codec: Codec::default(),
 			backend: Backend::Auto,
 			preset: Preset::default(),
+			frame_drops: FrameDrops::default(),
 			qp: Qp::default(),
 			color: None,
 			resize: None,
@@ -419,28 +487,40 @@ impl Config {
 	/// arrives. Publishing the probed rendition breaks that cycle without publishing a claim that
 	/// has to be corrected later, since it already says what the first keyframe will say.
 	///
-	/// Costs an encoder open and a single frame, so call it once per track. Call it *before*
-	/// opening the encoder you will actually use, so the two never hold a codec session at once.
+	/// Opens an encoder and reads its parameter sets, encoding a test frame when
+	/// necessary. Call it before opening the encoder you will actually use, so
+	/// the two never hold a codec session at once.
 	///
 	/// # Errors
 	///
 	/// Fails when this machine cannot encode the config at all, which makes it a fail-fast check:
 	/// better here than on the first frame of a track that is already advertised.
 	pub async fn probe(&self) -> Result<hang::catalog::VideoConfig, Error> {
+		let mut sink = super::Sink::open(self).await?;
+		#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+		if let Some(headers) = sink.parameter_sets() {
+			return self.probed_rendition(&sink, headers);
+		}
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
 		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
-		Ok(self.probe_frame(frame).await?.0)
+		self.probe_sink(&mut sink, frame).await
 	}
 
 	/// [`probe`](Self::probe), encoding `frame` rather than a CPU picture and handing back the
 	/// throwaway encoder, so the probe also proves the encoder reads that kind of surface.
+	#[cfg(feature = "render")]
 	pub(crate) async fn probe_frame(&self, frame: Frame) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
 		// A `Sink` rather than an `Encoder`: this runs on whatever executor thread the caller is on,
 		// and the Windows backend's COM apartment has to be opened and closed on one thread.
 		let mut sink = super::Sink::open(self).await?;
 
+		let rendition = self.probe_sink(&mut sink, frame).await?;
+		Ok((rendition, sink))
+	}
+
+	async fn probe_sink(&self, sink: &mut super::Sink, frame: Frame) -> Result<hang::catalog::VideoConfig, Error> {
 		// No cut: the first picture out of a fresh encoder is a keyframe on every backend, which
 		// is what carries the parameter sets, and a backend that cannot cut still probes.
 		sink.encode(frame).await?;
@@ -456,9 +536,13 @@ impl Config {
 			}
 		}
 
+		self.probed_rendition(sink, &annexb)
+	}
+
+	fn probed_rendition(&self, sink: &super::Sink, annexb: &[u8]) -> Result<hang::catalog::VideoConfig, Error> {
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(&annexb),
-			Codec::H265 => moq_mux::codec::h265::config(&annexb),
+			Codec::H264 => moq_mux::codec::h264::config(annexb),
+			Codec::H265 => moq_mux::codec::h265::config(annexb),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::codec(anyhow::anyhow!(
@@ -473,7 +557,7 @@ impl Config {
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
-		Ok((rendition, sink))
+		Ok(rendition)
 	}
 
 	/// Resolved input color space: explicit override, or the size-based guess
@@ -567,7 +651,7 @@ impl Encoder {
 
 		let backend = backend::open(config)?;
 		let applied = backend.applied();
-		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, controls = %applied.controls, "encoder preset");
+		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
 		Ok(Self {
 			backend,
 			codec: config.codec,
@@ -595,6 +679,11 @@ impl Encoder {
 			cut: self.backend.can_cut(),
 			..self.backend.applied()
 		}
+	}
+
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	pub(crate) fn parameter_sets(&self) -> Option<bytes::Bytes> {
+		self.backend.parameter_sets()
 	}
 
 	/// The resolution this encoder emits; external Vulkan inputs may be larger.
@@ -2447,7 +2536,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod external_tests {
 	use super::*;
-	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory, Slot, Timeline};
+	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory};
 	use std::os::unix::net::UnixStream;
 
 	fn device() -> Device {
@@ -2482,7 +2571,8 @@ mod external_tests {
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 		let (memory, timeline) = UnixStream::pair().unwrap();
-		let slot = Slot::new(
+		// No Vulkan import is attempted: the encoder rejects the device first.
+		let (image, _) = crate::frame::vulkan::mock_frame(
 			Handles {
 				memory: memory.into(),
 				timeline: timeline.into(),
@@ -2494,10 +2584,7 @@ mod external_tests {
 				allocation_size: 4096,
 				format: Format::Rgba8,
 			},
-			(),
-		)
-		.unwrap();
-		let (image, _) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+		);
 		let frame = Frame::new(
 			moq_net::Timestamp::from_micros(0).unwrap(),
 			crate::Surface::Vulkan(image),

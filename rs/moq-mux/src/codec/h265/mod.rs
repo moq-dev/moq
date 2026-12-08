@@ -423,9 +423,7 @@ impl Hvc1 {
 			(&mut self.sps, frame_sps),
 			(&mut self.pps, frame_pps),
 		] {
-			let before = active.clone();
-			crate::codec::annexb::adopt_parameter_sets(active, frame);
-			changed |= *active != before;
+			changed |= crate::codec::annexb::adopt_parameter_sets(active, frame);
 		}
 		if changed {
 			self.rebuild_hvcc()?;

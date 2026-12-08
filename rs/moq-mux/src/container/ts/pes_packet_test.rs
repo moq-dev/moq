@@ -458,31 +458,41 @@ fn crc16(data: &[u8]) -> u16 {
 	crc
 }
 
-/// DVB AC-3 (private data with an AC-3 descriptor) is not decoded, so a PES of several sync
-/// frames stays one frame, which the export writes back as one PES.
+/// DVB AC-3 (private data with an AC-3 descriptor) is decoded as the ATSC stream type is: each
+/// sync frame of a PES is a frame of an `.ac3` rendition, and the PID's entry keeps the descriptor
+/// for the export to announce it by.
 #[tokio::test(start_paused = true)]
-async fn dvb_ac3_keeps_its_sync_frames_in_one_pes() {
-	let mut sync = vec![0x0b, 0x77, 0x00, 0x00, 0x00, 0x40, 0x40];
-	sync.resize(128, 0x00);
+async fn dvb_ac3_is_decoded_into_its_sync_frames() {
 	let mut feed = Feed::new(0x06, AC3);
 	let start = 1_000 * MS;
 	feed.pcr(start);
+	let mut sent = Vec::new();
 	for i in 0..4 {
 		let ticks = start + i * 96 * MS;
 		let pts = ticks / 300 + LEAD;
-		let payload: Vec<u8> = (0..3).flat_map(|_| sync.clone()).collect();
+		let frames: Vec<Vec<u8>> = (0..3)
+			.map(|k| {
+				let mut sync = vec![0x0b, 0x77, 0x00, 0x00, 0x00, 0x40, 0x40];
+				sync.resize(128, (i * 3 + k) as u8 + 1);
+				sync
+			})
+			.collect();
 		feed.picture(ticks)
-			.data(pes_with(0xbd, 0x84, 0x80, &clock_field(0x2, pts), 0, &payload))
+			.data(pes_with(0xbd, 0x84, 0x80, &clock_field(0x2, pts), 0, &frames.concat()))
 			.pcr(ticks + 96 * MS);
+		sent.extend(frames);
 	}
 
 	let imported = import(&feed.bytes(), false).unwrap();
-	let (name, entry) = imported.entry().unwrap();
-	assert_eq!(entry.descriptors[0].tag, 0x6a);
-	let (frames, _) = read(&imported.consumer, &name).await;
+	assert!(imported.entry().is_none(), "no longer carried whole");
+	let snapshot = imported.catalog.snapshot();
+	let (name, config) = snapshot.audio.renditions.iter().next().expect("an AC-3 rendition");
+	assert_eq!(config.codec.to_string(), "ac-3");
+	let entry = &snapshot.ext.mpegts.tracks[name];
+	assert_eq!((entry.pid, entry.descriptors[0].tag), (DATA_PID, 0x6a));
+	let (frames, _) = read(&imported.consumer, name).await;
 	let got: Vec<_> = frames.iter().map(|frame| frame.payload.to_vec()).collect();
-	let expected: Vec<_> = feed.pes.iter().map(|(_, pes)| pes.clone()).collect();
-	assert_eq!(got, expected);
+	assert_eq!(got, sent);
 }
 
 /// A PES the track cannot carry unaltered, or whose header export refuses, refuses its stream:

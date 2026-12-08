@@ -778,7 +778,7 @@ fn an_object_spreads_across_a_pcr_interval_its_drift_stretched() {
 			moq_net::Timestamp::from_micros(micros).unwrap(),
 		);
 		super::release::Spread::new(frame.clone(), start, Some(next))
-			.take(start)
+			.take(start, true)
 			.unwrap()
 			.payload
 			.len()
@@ -870,16 +870,17 @@ fn stepped(step: i64, flagged: bool) -> Vec<u8> {
 	[KYRION, &second].concat()
 }
 
-/// Every clock break crosses the release without holding the output: a flagged jump forward,
-/// which the timestamps carry, and the steps the importer splices, which they don't. The capture
-/// repeated unchanged is an encoder restarting, its clock stepping back by the capture's length.
+/// Every clock break crosses the release without holding the output, and the timestamps carry on
+/// past it, since the importer splices them all. The capture repeated unchanged is an encoder
+/// restarting, its clock stepping back by the capture's length. Each break starts a new clock,
+/// which [`Release::discontinuity`] counts.
 #[tokio::test(start_paused = true)]
 async fn a_clock_break_crosses_without_holding_the_output() {
-	for (name, step, flagged, carried) in [
-		("flagged jump", 20 * 90_000, true, true),
-		("unflagged back", 0, false, false),
-		("flagged back", -90_000, true, false),
-		("unflagged leap", 20 * 90_000, false, false),
+	for (name, step, flagged) in [
+		("flagged jump", 20 * 90_000, true),
+		("unflagged back", 0, false),
+		("flagged back", -90_000, true),
+		("unflagged leap", 20 * 90_000, false),
 	] {
 		let input = stepped(step, flagged);
 		let objects = import(&input).await.objects;
@@ -893,8 +894,20 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 		let republished = republish(objects.clone(), move |i, _| arrivals[i]);
 		let source = crate::source::announced(&republished.consumer).await;
 		let delay = Duration::from_millis(500);
-		let release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
-		let (released, release) = drain(release).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, delay).await.unwrap();
+		let mut released = Vec::new();
+		let mut clocks = Vec::new();
+		while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
+			released.push((Instant::now(), frame));
+			clocks.push(release.discontinuity());
+		}
+		clocks.dedup();
+		assert_eq!(
+			clocks.len(),
+			2,
+			"{name}: one clock on each side of the break: {clocks:?}"
+		);
+		assert!(clocks[0] < clocks[1], "{name}: {clocks:?}");
 
 		assert!(
 			payloads(&released) == bytes(objects.iter().map(|object| &object.payload)),
@@ -916,13 +929,10 @@ async fn a_clock_break_crosses_without_holding_the_output() {
 			})
 			.max_by_key(|(_, step)| *step)
 			.unwrap();
-		match carried {
-			true => assert!(step > 10_000_000, "{name}: the timestamps carry the jump"),
-			false => assert!(
-				(0..100_000).contains(&step),
-				"{name}: the timestamps carry on past the splice: {step}"
-			),
-		}
+		assert!(
+			(0..100_000).contains(&step),
+			"{name}: the timestamps carry on past the splice: {step}"
+		);
 		let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
 		let pause = pauses.max().unwrap();
 		assert!(pause <= delay, "{name}: the output paused {pause:?} at {jump}");
@@ -1171,7 +1181,9 @@ async fn rest(release: &mut Release, len: usize) -> Vec<u8> {
 	out
 }
 
-/// Objects received while a sink stalls stay in the source and retain their arrival bound.
+/// Objects received while a sink stalls stay in the source and retain their arrival bound: under
+/// no delay they go out once it reads again, and under a delay, every one due meanwhile is shed
+/// rather than written late.
 #[tokio::test(start_paused = true)]
 async fn a_backlog_stays_in_the_source_until_due() {
 	let mut objects = import(KYRION).await.objects;
@@ -1203,6 +1215,13 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		// The publisher keeps its capture pace while the sink stops polling. Sleeping
 		// on the paused clock lets each publication wake at its own scheduled instant.
 		kio::clock::sleep(RECORDING).await;
+		if !delay.is_zero() {
+			let next = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap();
+			assert!(next.is_none(), "{delay:?}: everything came due during the stall");
+			assert!(release.dropped() > 0, "{delay:?}: the backlog is shed");
+			assert_eq!(release.buffered(), 0);
+			continue;
+		}
 		for (index, object) in objects.iter().enumerate().skip(first + 1) {
 			let output = rest(&mut release, object.payload.len()).await;
 			assert!(output == object.payload, "{delay:?}: object {index}");
@@ -1409,4 +1428,269 @@ async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading(
 	assert!(tail[..taken].iter().all(|object| object.group == reading));
 	assert_paced(&released, &[&head, &tail[taken..]]);
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
+}
+#[test]
+fn an_overdue_padded_run_keeps_its_byte_time() {
+	let start = kio::clock::now();
+	for packets in [16, 17] {
+		let micros = packets as u64 * 1_504;
+		let next = start.saturating_add(Duration::from_micros(micros));
+		let frame = Frame {
+			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
+			duration: None,
+			payload: Bytes::from(vec![0x47; packets * 188]),
+			keyframe: true,
+		};
+		let end = moq_net::Timestamp::from_micros(micros).unwrap();
+		let mut spread = super::release::Spread::paced(frame, start, Some((next, end)));
+		let first = spread.take(next, false).unwrap();
+		assert_eq!(first.payload.len(), 7 * 188);
+		assert_eq!(
+			spread.deadline(),
+			Some(start.saturating_add(Duration::from_micros(10_528)))
+		);
+		let second = spread.take(next, false).unwrap();
+		assert_eq!(second.timestamp.as_micros().unwrap(), 10_528);
+		assert_eq!(second.payload.len(), 7 * 188);
+	}
+}
+
+/// A reader that stalls past half the delay sheds what fell due meanwhile rather than writing it
+/// in a burst once it reads again, and carries on with what is still to come. What it sheds goes
+/// unbilled: the viewer's traffic counts only what went out.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
+	let objects = import(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await.objects;
+	let origin = crate::source::produce_origin();
+	let first = objects[0].micros;
+	let _published = republish_route(
+		&origin,
+		moq_net::origin::RouteOptions::default(),
+		objects.clone(),
+		move |_, object| Duration::from_micros(object.micros - first),
+		Ending::Finish,
+	);
+	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+	let session = registry
+		.tier(moq_net::stats::Tier::default())
+		.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer")));
+	let consumer = origin.consume().with_stats(session);
+	let broadcast = consumer.request("live", None).await.unwrap();
+	let source = crate::Source::new(consumer, broadcast);
+	let billed = || -> u64 {
+		(registry.snapshot().traffic().into_iter())
+			.filter(|(_, role, _)| *role == moq_net::stats::Role::Publisher)
+			.map(|(_, _, traffic)| traffic.bytes)
+			.sum()
+	};
+	let mut release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(500))
+		.await
+		.unwrap();
+	// The first poll reads the catalog, whose bytes count as read, and holds the media it reads.
+	assert!(release.poll_next(&kio::Waiter::noop()).is_pending());
+	let catalog = billed();
+
+	let start = Instant::now();
+	let mut released = Vec::new();
+	while Instant::now() < start.saturating_add(Duration::from_secs(2)) {
+		let frame = kio::clock::timeout(STALL, release.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		released.push((Instant::now(), frame));
+	}
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	let resumed = Instant::now();
+	while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
+		released.push((Instant::now(), frame));
+	}
+
+	let largest = objects.iter().map(|object| object.payload.len()).max().unwrap();
+	let burst: usize = released
+		.iter()
+		.filter(|(at, _)| *at == resumed)
+		.map(|(_, frame)| frame.payload.len())
+		.sum();
+	assert!(burst <= 2 * largest, "{burst} bytes went out at once on resuming");
+	assert!(release.dropped() > 0, "what fell due during the stall is shed");
+
+	// The output is the input with one run cut out where the reader stalled.
+	let sent = payloads(&released);
+	let all = bytes(objects.iter().map(|object| &object.payload));
+	assert!(sent.len() < all.len());
+	let head = sent.iter().zip(&all).take_while(|(a, b)| a == b).count();
+	let tail = sent
+		.iter()
+		.rev()
+		.zip(all.iter().rev())
+		.take_while(|(a, b)| a == b)
+		.count();
+	assert!(head + tail >= sent.len(), "{head} + {tail} of {} bytes", sent.len());
+	assert!(
+		head < sent.len() && tail < sent.len(),
+		"the output carries on past the cut"
+	);
+	assert_eq!(billed() - catalog, sent.len() as u64, "only what went out is billed");
+}
+
+/// A replacement taking the path while the first identity still publishes is acquired while the
+/// first keeps playing: its catalog comes at 1.5 s but its first group two seconds later, and the
+/// output carries on from the first identity until then rather than pausing for the
+/// acquisition, then goes on from the replacement's group start on a clock of its own.
+#[tokio::test(start_paused = true)]
+async fn a_stitch_keeps_the_old_identity_playing_until_the_replacement_starts_a_group() {
+	let objects = import(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await.objects;
+	let mut groups: Vec<u64> = objects.iter().map(|object| object.group).collect();
+	groups.dedup();
+	let from = objects.iter().position(|object| object.group == groups[3]).unwrap();
+	let tail = objects[from..].to_vec();
+
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	let first = objects[0].micros;
+	let _first = republish_route(
+		&origin,
+		route(),
+		objects.clone(),
+		move |_, object| Duration::from_micros(object.micros - first),
+		Ending::Silent,
+	);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(500))
+		.await
+		.unwrap();
+	let mut follower = super::Follower::new(release)
+		.unwrap()
+		.with_stitch(true)
+		.with_follow(Duration::from_secs(5));
+	let drain = tokio::spawn(async move {
+		let mut released = Vec::new();
+		let mut clocks = Vec::new();
+		while let Ok(Ok(Some(frame))) = kio::clock::timeout(STALL, follower.next()).await {
+			released.push((Instant::now(), frame));
+			clocks.push(follower.export().discontinuity());
+		}
+		(released, clocks)
+	});
+
+	kio::clock::sleep(Duration::from_millis(1500)).await;
+	let start = tail[0].micros;
+	let _second = republish_route(
+		&origin,
+		route(),
+		tail.clone(),
+		move |_, object| Duration::from_secs(2) + Duration::from_micros(object.micros - start),
+		Ending::Finish,
+	);
+	let (released, mut clocks) = drain.await.unwrap();
+
+	let sent = payloads(&released);
+	let tail_bytes = bytes(tail.iter().map(|object| &object.payload));
+	assert!(
+		sent.ends_with(&tail_bytes),
+		"the replacement goes out from its first group start"
+	);
+	let head = sent.len() - tail_bytes.len();
+	let all = bytes(objects.iter().map(|object| &object.payload));
+	assert!(
+		sent[..head] == all[..head],
+		"the first identity's output is its own, whole"
+	);
+	let mut through = 0;
+	let played = objects
+		.iter()
+		.take_while(|object| {
+			through += object.payload.len();
+			through <= head
+		})
+		.last()
+		.unwrap();
+	assert!(
+		played.micros - first >= 3_000_000,
+		"the first identity played through the acquisition: {} µs",
+		played.micros - first
+	);
+	let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
+	let pause = pauses.max().unwrap();
+	assert!(pause < Duration::from_millis(500), "the output paused {pause:?}");
+	clocks.dedup();
+	assert_eq!(clocks.len(), 2, "a new clock at the seam: {clocks:?}");
+}
+
+/// A broadcast that names no passthrough track but carries demultiplexed data or MPEG-2 video
+/// tracks, or text, is refused rather than waited on.
+#[tokio::test(start_paused = true)]
+async fn a_demultiplexed_broadcast_without_a_passthrough_track_is_refused() {
+	type Mutate = fn(&mut hang::catalog::Catalog<Ext>);
+	let cases: [(&str, Mutate); 2] = [
+		("mpegts track", |catalog| {
+			catalog
+				.ext
+				.mpegts
+				.tracks
+				.insert("data".into(), super::Track::new(0x200));
+		}),
+		("text", |catalog| {
+			catalog
+				.text
+				.insert("subs", hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt))
+				.unwrap();
+		}),
+	];
+	for (name, mutate) in cases {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
+		catalog.mutate(mutate, None).unwrap();
+		let source = crate::source::announced(&broadcast.consume()).await;
+		let mut release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(100))
+			.await
+			.unwrap();
+		let err = kio::clock::timeout(STALL, release.next())
+			.await
+			.unwrap_or_else(|_| panic!("{name}: refused at once"))
+			.expect_err(name);
+		assert!(err.to_string().contains("demultiplexed"), "{name}: {err}");
+	}
+}
+
+/// A publisher that reconnects, as the same identity on a new route, between the release
+/// resolving its broadcast and the follower being built is a return, not the route the release
+/// already reads: once the stale route's catalog goes, the follower carries on into it.
+#[tokio::test(start_paused = true)]
+async fn a_return_while_the_follower_is_built_is_followed() {
+	let identity = moq_net::Identity::random();
+	let objects = clock_run(100, 0x1fff);
+	let origin = crate::source::produce_origin();
+	let route = || moq_net::origin::RouteOptions::default().with_identity(identity.clone(), 0);
+	let stale = republish_route(&origin, route(), Vec::new(), |_, _| Duration::ZERO, Ending::Silent);
+	let source = crate::source::resolved(&origin, "live").await;
+	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(300))
+		.await
+		.unwrap();
+
+	// The publisher reconnects before the follower takes the identities on hand.
+	drop(stale);
+	kio::clock::sleep(Duration::from_millis(1)).await;
+	let at = |i, _: &Object| Duration::from_millis(100 + 40 * i as u64);
+	let _returned = republish_route(&origin, route(), objects.clone(), at, Ending::Finish);
+	// Another reader resolving the return first leaves it on hand for the follower at once.
+	let _resolved = crate::source::resolved(&origin, "live").await;
+
+	let mut follower = super::Follower::new(release)
+		.unwrap()
+		.with_follow(Duration::from_secs(1));
+	let mut released = Vec::new();
+	let end = loop {
+		match kio::clock::timeout(STALL, follower.next())
+			.await
+			.expect("the follower stalled")
+		{
+			Ok(Some(frame)) => released.push((Instant::now(), frame)),
+			end => break end,
+		}
+	};
+	assert!(matches!(end, Ok(None)), "the return's finish ends it: {end:?}");
+	assert!(payloads(&released) == bytes(objects.iter().map(|object| &object.payload)));
 }
