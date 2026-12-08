@@ -15,12 +15,12 @@ if [[ -d /run/opengl-driver/lib ]]; then
     icd=/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json
 else
     # Distributions differ on the directory (Debian's multiarch, Fedora's lib64)
-    # and the manifest name, so ask the loader cache and glob the manifests.
-    libcuda=$(/usr/sbin/ldconfig -p | awk '$1 == "libcuda.so.1" && /x86-64/ {print $NF; exit}')
+    # and the manifest name, so ask the loader cache and try each native manifest name.
+    libcuda=$(/usr/sbin/ldconfig -p | awk '!found && $1 == "libcuda.so.1" && /x86-64/ {print $NF; found = 1}')
     [[ -n "$libcuda" ]] || fail 'missing libcuda.so.1 in the ldconfig cache'
     host_lib=${libcuda%/*}
     icd=/usr/share/vulkan/icd.d/nvidia_icd.json
-    for candidate in /usr/share/vulkan/icd.d/nvidia_icd*.json /etc/vulkan/icd.d/nvidia_icd*.json; do
+    for candidate in {/usr/share,/etc}/vulkan/icd.d/nvidia_icd{,.x86_64}.json; do
         [[ -r "$candidate" ]] && icd=$candidate && break
     done
 fi
