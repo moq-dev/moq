@@ -133,12 +133,7 @@ impl Plugin {
 	}
 
 	/// Spawn the host and the two threads that talk to it.
-	fn start(
-		&self,
-		sample_rate: u32,
-		channels: usize,
-		link: &Arc<Link>,
-	) -> Result<Io, Error> {
+	fn start(&self, sample_rate: u32, channels: usize, link: &Arc<Link>) -> Result<Io, Error> {
 		let standard = self.standard()?;
 		let mut child = Command::new(&self.host.program)
 			.args(&self.host.args)
@@ -485,7 +480,9 @@ impl PluginStage {
 
 	/// Score one block that went out, filtered or not.
 	fn score(&mut self, filtered: bool) {
-		let Phase::Running { misses, .. } = &mut self.phase else { return };
+		let Phase::Running { misses, .. } = &mut self.phase else {
+			return;
+		};
 		if filtered {
 			*misses = misses.saturating_sub(1);
 			return;

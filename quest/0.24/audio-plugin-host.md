@@ -4,11 +4,11 @@
 
 `moq-audio` (or a companion host crate) runs third-party CLAP and VST3 audio plugins out of process inside a source's filter chain, isolating crashes and deadline misses: a block a plugin misses its deadline for passes through unfiltered, and a plugin that keeps missing or crashes is bypassed and reported as failed, without blocking or tearing down the audio bus.
 
-Non-goals: built-in DSP filters and cross-source ducking (owned by [moq-audio filter chain](/quest/m3/audio-filters.md)).
+Non-goals: built-in DSP filters and cross-source ducking (owned by the moq-audio filter chain, `moq_audio::filter`).
 
 ## Plan
 
-Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ split third-party out-of-process VST3/CLAP plugin hosting out of [moq-audio filter chain](/quest/m3/audio-filters.md) into its own quest gated on a dedicated `/quest-plan` session (rejected: keeping plugin hosting bundled inside `audio-filters.md`; moving plugin hosting out of `moq-dev/moq` into `moq-dev/studio`).
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ split third-party out-of-process VST3/CLAP plugin hosting out of the moq-audio filter chain quest into its own quest gated on a dedicated `/quest-plan` session (rejected: keeping plugin hosting bundled inside `audio-filters.md`; moving plugin hosting out of `moq-dev/moq` into `moq-dev/studio`).
 
 Before implementation starts, settle in a dedicated `/quest-plan` session:
 - Public API shape for plugin discovery, parameter/state persistence, and bypass/failure reporting.
@@ -19,7 +19,3 @@ Before implementation starts, settle in a dedicated `/quest-plan` session:
 ## Waiting
 
 - Maintainer (action): run a dedicated `/quest-plan` session to settle the out-of-process plugin host IPC, VST3/CLAP crate choices, and public API before implementation starts (verify: Plan records the settled design and this wait is deleted).
-
-## Related
-
-- [moq-audio filter chain](/quest/m3/audio-filters.md) - built-in DSP filter chain and sidechain ducking this extends
