@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux and drop mpeg2ts](/quest/0.22.x-later/kodecs-mpegts.md) - moves pure-TS unit tests out of `moq-mux` first
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - moves pure-TS unit tests out of `moq-mux` first

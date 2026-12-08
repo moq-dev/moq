@@ -20,8 +20,11 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
+## Required
+
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moves to `moq-dev/kodecs#220`
+
 ## Related
 
-- [Adopt kodecs-mpegts in moq-mux and drop mpeg2ts](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS parser/scheduler fuzzing moved to `moq-dev/kodecs#220`
 - [Gateway and format parsers have fuzz targets](/quest/m3/fuzz-gateway-parsers.md) - sibling fuzzing work for gateways and catalog formats
 - [OSS-Fuzz](/quest/m4/oss-fuzz.md) - runs these targets continuously once wired
