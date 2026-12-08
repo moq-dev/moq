@@ -22,14 +22,19 @@ publisher skips).
 
 Scope:
 
-1. **moq-net skip runs:** `track::Ordered` yields a skip item (such as
-   `Item::Skip(range)`) for each run of keys the publisher declared skipped,
-   distinct from `Item::Gap` for drops and other gaps, and mirrored in
-   `js/net`. Today it yields only groups and gaps and offers
-   `is_skipped(range)`, so finding runs means probing key by key, which costs
-   work the publisher controls. A skip the ordered read learns of after it
-   already handed out the group above it (one replacing a drop or an aged-out
-   gap) still reaches the recorder as a skip run.
+1. **moq-net skip runs:** an opt-in read on `track::Ordered` yields a skip
+   item for each run of keys the publisher declared skipped, distinct from
+   `Item::Gap` for drops and other gaps, mirrored in `js/net`. It is a new
+   declaration in both languages (a new method or mode), so existing
+   `Ordered` readers and the closed `Item` union in `js/net/src/track.ts`
+   keep their items, which keeps the change additive. Today `Ordered` yields
+   only groups and gaps and offers `is_skipped(range)`, so finding runs means
+   probing key by key, which costs work the publisher controls.
+   - A late skip (one replacing a drop or an aged-out gap below a group the
+     read already handed out) never re-enters the key-ordered stream, which
+     tells each gap once in key order. The opt-in read reports it on its own
+     channel, documented as possibly below the cursor and overriding the
+     earlier gap, so the recorder still persists it.
 2. **Archive v3 skip-range format (`rs/moq-archive/src/layout.rs`):**
    - Object version 3 stores skip ranges, with readers decoding `2..=CURRENT`
      and `.info` staying at v2, as settled for
@@ -37,21 +42,20 @@ Scope:
      (decided 2026-12-01). Any number of skip runs fit in one hole, including
      runs a drop interrupts.
    - Write-once skip-only records, written after the fact, carry skips that no
-     group object can: a trailing skip with no following group (the track
+     group object can, batched into one record per flush (as group objects
+     are), so their count grows with flushes, not with skip messages: a trailing skip with no following group (the track
      finishes or the recorder stops), a late skip arriving after the object
      holding its neighbors flushed, and a skip below a group the recorder
      resumes past frame 0, whose continuation object carries no run.
-   - Strict expand-before-contract rollout: ship v3 decoding in an earlier
-     release while writers still emit v2, require every reader serving a
-     shared archive prefix to upgrade to a v3-capable release before enabling
-     v3 writes on that prefix (with the fresh-prefix note in
-     `doc/setup/upgrade.md` and the PR's `Impact` section, leaving
-     `rs/moq-archive/MIGRATE.md` to the release cut, for deployments that must
-     keep v2-only readers), and flip writers to emit v3 only in a later
-     release (or hold v3 writes for the next breaking release), so deployed
-     `0.22.0` readers never fail with `Error::Version(3)`.
+   - Strict expand-before-contract rollout: this quest ships v3 decoding
+     (`2..=CURRENT`) and the v3 writer while recorders still emit v2 by
+     default, so deployed `0.22.0` readers never fail with
+     `Error::Version(3)`. Tests raise the writer version without public API.
+     Flipping the default to v3 changes the stored format, a wire change by
+     [Releases](/RELEASE.md#releases), so it is
+     [archive-write-v3](/quest/0.23.0-wire/archive-write-v3.md).
 3. **Recorders:** the `moq-archive` producer records each skip run from the
-   ordered read, writing skip-only records for the cases above, with no
+   opt-in read, writing skip-only records for the cases above, with no
    per-key probing.
 
 The gaps [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006)'s
@@ -63,6 +67,7 @@ Replaying the recorded runs as the strict answers, live and historical alike,
 is [archive-hole-verdicts](/quest/m3/archive-hole-verdicts.md), which reworks
 onto this quest.
 
-Public API: additive skip item from `track::Ordered` in `moq-net` and
-`js/net`. Stored format: `moq-archive` object version 3 with skip ranges and
-skip-only records, decoded `2..=CURRENT`. Wire: none.
+Public API: additive opt-in skip read on `track::Ordered` in `moq-net` and
+`js/net`. Stored format: `moq-archive` decodes object version 3 with skip
+ranges and skip-only records (`2..=CURRENT`); default writes stay v2. Wire:
+none.
