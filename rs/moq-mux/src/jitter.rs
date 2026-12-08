@@ -5223,24 +5223,38 @@ mod tests {
 		assert!(buffer.dropped() <= 1, "{} dropped", buffer.dropped());
 	}
 
-	/// A cancel resumes the retired publisher without the lag its last acquisition recorded as
-	/// the commit settled it.
+	/// A cancel resumes the retired publisher without the lag its last acquisition proved as the
+	/// commit settled it: one of its tracks fell past the delay while the other kept sending.
 	#[kio::test]
 	async fn a_cancel_resumes_without_the_retired_lag() {
 		let start = kio::clock::now();
 		let delay = Duration::from_millis(500);
-		let mut buffer = Buffer::new(delay).replay();
-		buffer.push(0u16, arrival(start, 0, "A0")).unwrap();
+		let waiter = kio::Waiter::noop();
+		let mut buffer = Buffer::new(delay);
+		buffer.expect([0, 3]);
 		buffer.start([1], [1]);
-		buffer.push(1, arrival(start, 10_000, "B")).unwrap();
-		kio::clock::sleep(delay).await;
-		let Poll::Ready(Ok(first)) = buffer.poll_pending(&kio::Waiter::noop()) else {
-			panic!("B ready");
-		};
-		buffer.active.failed = Some(Error::Lag);
-		buffer.commit(first).unwrap();
+		let mut first = None;
+		for k in 0..113u64 {
+			let at = start.saturating_add(Duration::from_millis(k * 100));
+			kio::clock::sleep_until(at).await;
+			drain(&mut buffer, &waiter);
+			while let Poll::Ready(ready) = buffer.poll_pending(&waiter) {
+				first = Some(ready.expect("no preview error"));
+			}
+			// Track 0 falls a second behind from 10 s; track 3 and the replacement stay on time.
+			if k < 100 {
+				buffer.push(0, arrival(at, k * 100, "A")).unwrap();
+			} else if k >= 110 {
+				buffer.push(0, arrival(at, (k - 10) * 100, "A late")).unwrap();
+			}
+			buffer.push(3, arrival(at, k * 100, "C")).unwrap();
+			buffer.push(1, arrival(at, k * 100, "B")).unwrap();
+		}
+		assert!(buffer.provisional(), "the lagged frames are held");
+		buffer.commit(first.expect("the replacement's first frame")).unwrap();
 		buffer.cancel();
-		buffer.push(0, arrival(kio::clock::now(), 200, "A resumed")).unwrap();
+		let at = start.saturating_add(Duration::from_millis(11_300));
+		buffer.push(0, arrival(at, 10_300, "A resumed")).unwrap();
 	}
 
 	/// A hold whose fresher frames a deadline floor keeps on time ends as the first of them falls
