@@ -37,6 +37,10 @@ pub(crate) mod probe;
 #[cfg(feature = "vpx")]
 mod vpx;
 
+#[cfg(any(apple, test))]
+#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+mod reorder;
+
 #[cfg(apple)]
 mod videotoolbox;
 
@@ -123,6 +127,10 @@ pub(crate) struct Stream {
 		allow(dead_code, reason = "only VideoToolbox builds its session from them")
 	)]
 	pub parameter_sets: Option<Bytes>,
+	/// The catalog's `reorder`: the most pictures the publisher declares any
+	/// picture follows in decode order and precedes in presentation order.
+	#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+	pub reorder: Option<u8>,
 }
 
 impl From<Codec> for Stream {
@@ -133,13 +141,15 @@ impl From<Codec> for Stream {
 			h264_profile: None,
 			size: None,
 			parameter_sets: None,
+			reorder: None,
 		}
 	}
 }
 
 /// An opened decoder. Submit prepared access units in decode order, then
-/// receive zero or more decoded frames (zero while the decoder is still
-/// buffering, e.g. before the first keyframe's parameter sets).
+/// receive zero or more decoded frames in presentation order (zero while the
+/// decoder is still buffering, e.g. before the first keyframe's parameter sets,
+/// or holding a picture back to reorder it).
 ///
 /// A backend that readies pictures synchronously holds them in a reused queue,
 /// so no call allocates to hand them back.

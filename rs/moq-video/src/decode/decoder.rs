@@ -368,9 +368,9 @@ impl Decoder {
 	/// afterwards (VAAPI). A surface with no CPU path fails here rather than
 	/// arriving GPU-resident at a caller that said it could not take one.
 	fn deliver(&mut self, frame: Frame) -> Result<Frame, Error> {
-		// Output is in presentation order, and nothing decoded after a keyframe is
-		// shown before it, so a picture's timestamp says which side of a switch it
-		// is on.
+		// Every backend returns pictures in presentation order, and nothing decoded
+		// after a keyframe is shown before it, so a picture's timestamp says which
+		// side of a switch it is on.
 		while let Some(&(at, color)) = self.switches.front()
 			&& frame.timestamp >= at
 		{
@@ -508,6 +508,7 @@ fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backe
 			.filter(|_| pins_size)
 			.map(|(width, height)| Size::new(width, height)),
 		parameter_sets,
+		reorder: catalog.reorder,
 	}
 }
 
@@ -1413,6 +1414,54 @@ mod tests {
 		)
 		.expect("videotoolbox H.265 decoder");
 		round_trip(encoder, decoder, "videotoolbox");
+	}
+
+	/// VideoToolbox's own encoder writes an H.264 SPS without a reorder depth,
+	/// which infers the whole decoded picture buffer, so it is the catalog's
+	/// declared depth of 0 that lets the VideoToolbox decoder return each picture
+	/// from the call that fed it, holding none back.
+	#[cfg(apple)]
+	#[test]
+	fn videotoolbox_streams_come_out_as_they_decode() {
+		for (encode, decode) in [
+			(crate::encode::Codec::H264, Codec::H264),
+			(crate::encode::Codec::H265, Codec::H265),
+		] {
+			let encoder = Encoder::new(&EncodeConfig {
+				backend: EncodeBackend::Named("videotoolbox".into()),
+				codec: encode,
+				..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			});
+			// Intel models predating the HEVC encoder have none.
+			let Ok(mut encoder) = encoder else {
+				assert_eq!(decode, Codec::H265, "no VideoToolbox H.264 encoder");
+				eprintln!("skipping: no VideoToolbox H.265 hardware encoder available");
+				continue;
+			};
+			// What the catalog declares for a stream whose SPS has no depth.
+			let reorder = encoder.applied().reorder(None);
+			assert_eq!(reorder, Some(0), "the encoder declared no reorder depth");
+			let stream = backend::Stream {
+				reorder,
+				..decode.into()
+			};
+			let mut decoder = backend::open(&stream, &decode_config(super::Backend::Named("videotoolbox".into())))
+				.expect("videotoolbox decoder");
+			encoder.cut().unwrap();
+			for i in 0..10u64 {
+				for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+					let timestamp = encoded.timestamp;
+					let decoded = decoder
+						.decode_all(encoded.payload, timestamp, encoded.keyframe)
+						.unwrap();
+					assert_eq!(
+						decoded.iter().map(|frame| frame.timestamp).collect::<Vec<_>>(),
+						[timestamp],
+						"{decode:?} picture {i} was held back"
+					);
+				}
+			}
+		}
 	}
 
 	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
