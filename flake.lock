@@ -90,15 +90,16 @@
         "nixpkgs": "nixpkgs",
         "nixpkgs-bun": "nixpkgs-bun",
         "quest-pinned": "quest-pinned",
+        "rust-overlay": "rust-overlay",
         "token-max": "token-max",
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1796609934,
-        "narHash": "sha256-0RpSt9rHqEG8juEdLmSYmkaWSSoZE+K/VyNIA5aQZDI=",
+        "lastModified": 1796752374,
+        "narHash": "sha256-dA3u1wzFgh6Y+aXPV0p1zYkO9Q0egSNyRL/c6yx34Xw=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "8781233f56813e40ad2962333a8b26e900eda7f8",
+        "rev": "63e0af792ca0f1e53c203b1f36d5b5c712f2adb2",
         "type": "github"
       },
       "original": {
@@ -173,11 +174,32 @@
           "nixpkgs"
         ],
         "quest": "quest",
-        "rust-overlay": "rust-overlay",
+        "rust-overlay": "rust-overlay_2",
         "swole": "swole"
       }
     },
     "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "quest",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796551691,
+        "narHash": "sha256-6bXEjVZ9ZLtXiCQEyTBYIllCpCq3DokJT1bHLCYoWbw=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "3634862b2b099c01fad1fad1be7896458f22a279",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
@@ -197,7 +219,7 @@
         "type": "github"
       }
     },
-    "rust-overlay_2": {
+    "rust-overlay_3": {
       "inputs": {
         "nixpkgs": [
           "swole",
@@ -229,7 +251,7 @@
           "nixpkgs"
         ],
         "quest": "quest_2",
-        "rust-overlay": "rust-overlay_2"
+        "rust-overlay": "rust-overlay_3"
       },
       "locked": {
         "lastModified": 1796625646,
