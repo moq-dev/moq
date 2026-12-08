@@ -2,7 +2,7 @@
 
 ## Goal
 
-`@moq/net` exposes `FillGroups.frameStart(key: bigint): number` and has `FillGroups.accept(key, info?)` start flights at that frame automatically, mirroring Rust's `FillGroups::frame_start` and retiring PR [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990)'s internal flight hooks.
+`@moq/net` exposes `FillGroups.frameStart(key: bigint): number` and has `FillGroups.accept(key, info?)` start flights at that frame automatically, mirroring Rust's `FillGroups::frame_start` and retiring the internal `flightFrame`/`acceptFlight` hooks from [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (merged).
 
 ## Plan
 
@@ -19,7 +19,10 @@ Public API: additive (`FillGroups.frameStart(key: bigint): number` in `@moq/net`
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) lands group flights in `@moq/net`. Check it merged into `main`, then delete this item.
+- Maintainer: Should `@moq/net` `FillGroups.accept(key, info?)` start a flight fill's group at `frameStart(key)` now, as Rust's `FillGroups::accept` does? Today it starts at frame 0, and existing fill handlers (such as the archive handler) replay a group from frame 0, so offsetting `accept` would label a handler's frame 0 as the rejoin frame (for example frame 2) and deliver the wrong payload during the additive phase.
+  - Add `frameStart(key)` and an opt-in offset accept now, defer the default change (Recommended) - additive and safe for existing handlers; `accept` mirrors Rust's default in `phase = "api"`
+  - Change `accept` to start at `frameStart(key)` now - mirrors Rust immediately but silently corrupts existing handlers that replay from frame 0
+  - Add only `frameStart(key)` now and keep `acceptFlight` internal - smallest change; flight handlers keep using the internal hook
 
 ## Closes
 

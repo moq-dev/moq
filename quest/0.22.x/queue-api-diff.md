@@ -17,6 +17,7 @@ Implementation guidance:
   - **FFI**: run `ffi.sh` only when `rs/libmoq`, `rs/moq-ffi`, or their transitive workspace crates changed.
 - Cache downloaded crates.io baselines and `libmoq` / `moq-ffi` release header baselines on persistent runners (keyed by crate/tag version) and retry transient HTTPS failures before failing closed (never silently passing on a network error).
 - Update `.github/workflows/queue-build.yml` (around lines 87-100) so `API diff` runs on `refs/heads/release` (as today) and also on `refs/heads/main` when `jq -r '.phase // empty' version.json` equals `additive`.
+- On `main`, scope by the merge-group base but keep the published-API baseline on `origin/release` (do not pass the merge-group base as `API_DIFF_BASE`, which renders the old JS API from `main` and would flag removing a never-shipped export).
 - Add unit tests for the scoping selector (including independently versioned published packages such as `@moq/qmux`, transitive published dependents, unpublished crates, and doc/quest-only diffs that skip all three backends).
 
 Public API: none. Wire: none.

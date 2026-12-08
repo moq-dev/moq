@@ -27,5 +27,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Session handover](/quest/m3/session-handover.md) - prerequisite landed by `#10777`
+- [Session handover](/quest/m3/session-handover.md) - prerequisite that lands in `#10777`
 - [Connection credential switch](/quest/m3/connection-credential-switch.md) - relies on zero publish-only presence flaps across handovers

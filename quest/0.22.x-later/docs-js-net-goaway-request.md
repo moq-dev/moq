@@ -10,7 +10,7 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#11022](https://g
 - ✅ Plan in `0.22.x-later` (rejected: closing as opportunistic doc fix).
 
 Implementation guidance:
-- Update `doc/lib/js/net.md:51` (**GOAWAY moves the session**), which currently claims *"an unpinned announced request follows the replacement"*, contradicting `doc/lib/js/net.md:47` (**Follow restarts**) and `js/net/src/origin.ts:965-1014,2505-2507,2607-2624` (`OriginState.#reroute` never moves a resolved slot to another identity; `request(path)` stays on its accepted identity and ends `Unroutable`, while only `follow(path)` follows replacements).
+- Update `doc/lib/js/net.md:52` (**GOAWAY moves the session**), which currently claims *"an unpinned announced request follows the replacement"*, contradicting `doc/lib/js/net.md:47` (**Follow restarts**) and `js/net/src/origin.ts:965-1014,2505-2507,2607-2624` (`OriginState.#reroute` never moves a resolved slot to another identity; `request(path)` stays on its accepted identity and ends `Unroutable`, while only `follow(path)` follows replacements).
 - Check surrounding sentences in `doc/lib/js/net.md` for consistency and run `bun run --cwd doc check`.
 
 Public API: none. Wire: none.

@@ -15,10 +15,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10189](https://github.com/moq-dev/moq/pull/10189) lands `recover_ms_max` in `test/audio-quality/budgets.json`. Check it merged into `main`, then delete this item.
-
 ## Required
 
 - [Fix native audio playback acceleration drift and WSOLA splice phase shifts](/quest/0.22.x/native-audio-stretch-drift.md) - likely shares root cause with the 12 s native Opus `step` outlier

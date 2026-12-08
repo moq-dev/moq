@@ -18,9 +18,13 @@ Implementation guidance:
 5. **`Cue::overlaps` empty-span guard and >32,767 ms MKV test (`rs/moq-mux/src/container/text/mod.rs:91`, `mkv/export.rs`)**: Guard `from < to` in `Cue::overlaps` so empty spans like `1..1` inside `0..2` return `false`, and extend `reconfigured_zero_duration_keeps_the_frame_behind_a_cue` (currently 500 ms) to test a gap > 32,767 ms (i16 relative timestamp overflow).
 6. **Held `utf8` cue across `Cut` (`rs/moq-mux/src/container/text/decode.rs:125-140`, `reader.rs:94`, `mkv/export.rs:335`)**: `Decoder::end(end)` emits a cue only when `end > held.start` (`decode.rs:139`), and when an in-order durationless `utf8` cue is followed directly by a `Cut`, `self.latest` equals `held.start` while `Cut` carries only a local observation instant (not a media timestamp). Clear `Format::Utf8(held)` on `Cut`: if the exporter has a known media-time boundary strictly after `held.start` on the same timeline (such as an available media/segment end), finalize the cue at that boundary; when no strictly-later media timestamp is available, omit/drop the held cue rather than bridging it across missing media, and document that contract clearly.
 
-Add focused regression tests for each of the 6 fixes across `rs/moq-mux` and `rs/moq-hls`.
+Add focused regression tests for each of the 6 fixes across `rs/moq-mux` and `rs/moq-hls`. The cited paths and lines are from [moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828)'s exporter, which `main` reverted; map each fix onto the re-landed code.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Re-land WebVTT and SubRip text export](/quest/0.23.0/text-export.md) - restores the fMP4 `wvtt` writer and HLS text rendition these fixes target (reverted from `main`)
 
 ## Closes
 
