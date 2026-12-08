@@ -128,8 +128,9 @@ fn video(encoders: &Encoders) -> &NonZeroSlab<Shared<VideoEncoder>> {
 ///
 /// AAC from a platform encoder starts with its priming, which the AudioSpecificConfig cannot
 /// declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation (Windows).
-/// Stamp packet `n` at `n * 1024 - priming` samples, as [crate::moq_encode_audio] does, or the
-/// audio decodes that much late.
+/// Stamp packet `n` at `origin + n * 1024 - priming` samples, as [crate::moq_encode_audio] does,
+/// or the audio decodes that much late. It picks an origin at least the priming past zero and
+/// past the previous stream's end, so no packet stamps negative or overlaps it.
 ///
 /// # Safety
 /// - `output` must point at a readable [moq_audio_encoder_output].

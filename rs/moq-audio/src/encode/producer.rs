@@ -715,7 +715,11 @@ impl Producer {
 			encoder.reset();
 			self.in_flight.clear();
 		}
-		encoder.encode(samples)?;
+		if let Err(err) = encoder.encode(samples) {
+			// The encoder restarted, dropping the packets these stamps were held for.
+			self.in_flight.clear();
+			return Err(err);
+		}
 		self.publish_ready(Some(stamp))?;
 		if ends && !self.decoder_boundary {
 			self.end_published()?;
@@ -3400,10 +3404,11 @@ mod tests {
 			let options = Options {
 				track: Some("audio".to_string()),
 				config: Config::from_input(crate::encode::Codec::Aac, &input),
+				clock: Clock::Host,
 				..Options::default()
 			};
 			let _stub = crate::encode::backend::stub::install();
-			let mut producer = Producer::capture(&broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let block = [0.1; 480];
 			for index in 0..2_000u64 {
 				producer.write(&pcm_frame(&block, epoch_us + index * 10_000)).unwrap();

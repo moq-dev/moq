@@ -308,6 +308,8 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 /// (macOS and iOS) and none on Media Foundation (Windows). A
 /// [`Producer`](super::Producer) stamps each packet that much earlier, and a
 /// caller publishing packets itself does the same, or the audio decodes late.
+/// The producer starts its timeline at least the priming past zero and past the
+/// previous timeline's end, so no packet stamps negative or overlaps it.
 pub struct Encoder {
 	backend: Box<dyn backend::Backend>,
 	config: Config,
@@ -423,13 +425,9 @@ impl Encoder {
 	/// opening rate, so a caller driving a control loop should stop adapting
 	/// rather than stop encoding.
 	pub fn set_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
-		let previous = self.backend.bitrate();
 		self.backend.set_bitrate(bitrate.as_bps())?;
 		// The rate the codec resolved, which may round the request.
-		let resolved = self.backend.bitrate();
-		if resolved != previous {
-			self.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(resolved));
-		}
+		self.config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(self.backend.bitrate()));
 		Ok(())
 	}
 
@@ -468,6 +466,9 @@ impl Encoder {
 	/// `pcm.len()` must equal `frame_size() * codec_channels()`. The
 	/// [`Producer`](super::Producer) handles format conversion and resampling
 	/// before calling this; for direct use, the caller does the same.
+	///
+	/// A codec error restarts the stream, dropping the packets the codec held for
+	/// earlier frames, so the next packet is the next frame's.
 	pub fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
 		let expected = self.frame_size * self.codec_channels() as usize;
 		if pcm.len() != expected {
@@ -476,7 +477,12 @@ impl Encoder {
 				expected: expected * std::mem::size_of::<f32>(),
 			});
 		}
-		self.backend.encode(pcm)?;
+		if let Err(err) = self.backend.encode(pcm) {
+			// The codec lost its place in the stream: restart it, so no later packet pairs with
+			// a frame the failure swallowed.
+			self.reset();
+			return Err(err);
+		}
 		self.started = true;
 		Ok(())
 	}
@@ -657,6 +663,79 @@ mod tests {
 			}
 		}
 		out
+	}
+
+	/// Holds each packet until the next frame, like AudioToolbox, and refuses a frame starting
+	/// below zero, losing the frame it held as a failed fill does.
+	#[derive(Default)]
+	struct Lagging {
+		held: Option<u8>,
+		ready: std::collections::VecDeque<u8>,
+	}
+
+	impl backend::Backend for Lagging {
+		fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
+			if pcm[0] < 0.0 {
+				self.held = None;
+				return Err(Error::Codec("refused".into()));
+			}
+			self.ready.extend(self.held.replace(pcm[0] as u8));
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+			Ok(self.ready.pop_front().map(|n| Encoded::new(Bytes::from(vec![n]))))
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			self.ready.extend(self.held.take());
+			Ok(())
+		}
+
+		fn reset(&mut self) {
+			*self = Self::default();
+		}
+
+		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
+			Ok(())
+		}
+
+		fn bitrate(&self) -> u64 {
+			0
+		}
+
+		fn delay(&self) -> usize {
+			0
+		}
+
+		fn name(&self) -> &str {
+			"lagging"
+		}
+	}
+
+	/// A failed encode restarts the stream, so the packets after it are exactly the frames after
+	/// it, rather than one held for a frame before the failure.
+	#[test]
+	fn failed_encode_restarts_the_stream() {
+		let config = Config::from_input(Codec::Pcm, &Default::default());
+		let frame_size = config.frame_size().unwrap();
+		let mut enc = Encoder {
+			backend: Box::new(Lagging::default()),
+			config,
+			frame_size,
+			description: None,
+			started: false,
+		};
+		let frame = |n: f32| vec![n; frame_size * enc.codec_channels() as usize];
+		let (one, two, bad, four) = (frame(1.0), frame(2.0), frame(-1.0), frame(4.0));
+		assert_eq!(enc.encode_all(&one).unwrap().len(), 0);
+		assert_eq!(enc.encode_all(&two).unwrap()[0].payload[..], [1]);
+		// The codec held frame 2's packet when it failed.
+		enc.encode(&bad).unwrap_err();
+		assert_eq!(enc.encode_all(&four).unwrap().len(), 0);
+		let tail: Vec<u8> = enc.flush_all().unwrap().iter().map(|p| p.payload[0]).collect();
+		assert_eq!(tail, [4]);
+		assert!(enc.started, "the frame after the failure started a new stream");
 	}
 
 	/// The published `Encoder` was unwind safe before it boxed a backend; keep it so.

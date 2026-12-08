@@ -367,7 +367,14 @@ impl Backend for AudioToolbox {
 			return Ok(());
 		}
 		self.set_rate(bitrate)?;
-		self.bitrate = self.current_rate()?;
+		match self.current_rate() {
+			Ok(rate) => self.bitrate = rate,
+			Err(err) => {
+				// Put back the rate the cache and catalog still report.
+				self.set_rate(self.bitrate)?;
+				return Err(err);
+			}
+		}
 		Ok(())
 	}
 

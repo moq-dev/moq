@@ -385,8 +385,10 @@ impl MoqAudioEncoder {
 	///
 	/// AAC from a platform encoder starts with its priming, which the AudioSpecificConfig
 	/// cannot declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media
-	/// Foundation (Windows). Stamp packet `n` at `n * 1024 - priming` samples, as the audio
-	/// producer does, or the audio decodes that much late.
+	/// Foundation (Windows). Stamp packet `n` at `origin + n * 1024 - priming` samples, as the
+	/// audio producer does, or the audio decodes that much late. The producer picks an origin at
+	/// least the priming past zero and past the previous stream's end, so no packet stamps
+	/// negative or overlaps it.
 	///
 	/// Async and named `open` to match [`MoqVideoEncoder::open`](crate::video::MoqVideoEncoder::open).
 	#[uniffi::constructor]

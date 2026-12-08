@@ -266,7 +266,9 @@ func (p *Producer) Finish() error { return p.inner.Finish() }
 //
 // AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot declare:
 // 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation (Windows). Stamp
-// packet n at n*1024 - priming samples, as Producer does, or the audio decodes that much late.
+// packet n at origin + n*1024 - priming samples, as Producer does, or the audio decodes that much
+// late. Producer picks an origin at least the priming past zero and past the previous stream's
+// end, so no packet stamps negative or overlaps it.
 type Encoder struct{ inner *ffi.MoqAudioEncoder }
 
 // NewEncoder opens a codec-only encoder, blocking while it starts.
