@@ -23,11 +23,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Release idle GPU resources](/quest/m5/gpu-release.md) - broader deferred GPU lifecycle work
-- [NVENC session pooling](/quest/m4/nvenc-pool.md) - distinct session-pooling optimization
-
 ## Closes
 
 - [#11161](https://github.com/moq-dev/moq/issues/11161)

@@ -30,7 +30,6 @@ Public API: none. Wire: none.
 
 - [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - parent dev-loop optimization epic ([#10647](https://github.com/moq-dev/moq/issues/10647))
 - [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) - future `swole test` adoption
-- [Scope Rust checks on cfg(test)-only source edits](/quest/0.22.x-later/rs-select-cfg-test-src.md) - orthogonal `select.sh` narrowing
 
 ## Closes
 

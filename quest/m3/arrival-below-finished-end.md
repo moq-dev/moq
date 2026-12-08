@@ -14,10 +14,6 @@ Reproduce: in the cache-parity model (`rs/moq-net/tests/integration/publisher_ac
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446) merges, adding the parity model this quest reproduces with; check the PR state
-
 ## Closes
 
 - [#10455](https://github.com/moq-dev/moq/issues/10455)

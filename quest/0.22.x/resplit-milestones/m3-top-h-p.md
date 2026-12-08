@@ -18,10 +18,11 @@ Scope:
 
 Notes:
 - Watch for Wave 1 `0.22.x` downstream priorities (`hls-archive-vod.md`,
-  `non-live-track-retention.md`, shipped bug fixes in
-  `hls-*`, `ietf-*`, `js-*`, `lite06-*`, `mp4-*`, `publish-*`) vs Wave 2
+  `idle-expiry-evicted.md` (patch-safe deprecation pass; removal happens in
+  `remove-deprecated-apis.md`), `non-live-track-retention.md`, shipped bug fixes
+  in `hls-*`, `ietf-*`, `js-*`, `lite06-*`, `mp4-*`, `publish-*`) vs Wave 2
   `0.22.x-later` hardening/scale (`js-verify-bfs.md`, `js-tail-*`, `obs-*`) vs
-  `0.23.0` breaking API (`idle-expiry-evicted.md`, `kio-drop-model.md`,
+  `0.23.0` breaking API (`kio-drop-model.md`,
   `moq-tokio-bin-split.md`, `moq-wire-crate.md`) vs `0.23.0-wire` wire changes.
 - Skip any quest currently claimed by an open PR or carrying a `Required` link
   to a quest still in `m1`/`m3`, and list skipped paths in the PR body for the

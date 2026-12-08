@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut ~40% to 50% of `js/net`'s ~94k lines of TypeScript tests by consolidating duplicated protocol-version and scenario matrices into table-driven tests and deleting redundant per-bug regression tests already covered by `resume.model.test.ts` and shared interop tests, without weakening browser or cross-language interop coverage.
+Consolidate and prune redundant `js/net` TypeScript tests (~94k test lines at baseline) by consolidating duplicated protocol-version and scenario matrices into table-driven tests and deleting redundant per-bug regression tests already covered by `resume.model.test.ts`, TypeScript BFS models, and shared interop tests, without weakening browser or cross-language interop coverage.
 
 Non-goals: changing `@moq/net` public API or runtime semantics; deleting `resume.model.test.ts` or cross-language interop tests (`test/interop`).
 
@@ -22,7 +22,7 @@ Approach (following the [epic](/quest/m4/prune-tests/README.md) guardrails):
 1. Collapse repeated per-version and per-case setups in `lite/*.test.ts`, `ietf/*.test.ts`, `track.test.ts`, `resume.test.ts`, and `origin.test.ts` into parameterized test tables.
 2. Delete narrow historical regression tests whose invariant is already proved by `resume.model.test.ts` or broader state-machine tests, even if minor helper lines lose coverage.
 3. Coordinate with [Drop lite-01 through lite-04 in js/net](/quest/m4/js-drop-legacy-lite.md) (which also removes legacy lite-01..04 tests) and note [rs2ts-js](/quest/m5/rs2ts-js.md) may eventually retire the hand-written JS model altogether.
-4. Report before/after test LOC, `js/net` coverage, and `bun test` runtime in `## Validation`.
+4. Benchmark and report before/after `bun test` runtime, test LOC, and `js/net` coverage in `## Validation`.
 
 Public API: none. Wire: none.
 

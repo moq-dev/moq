@@ -33,11 +33,11 @@ version" read as lite-08:
   the zero.
 - **The pause must not hang on a reset's error code.** Chromium loses a
   reset that lands right after stream data and Firefox loses its code
-  ([Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)), which is
-  why lite-07-wip's draft told a subscriber to pause on any reset without a
-  code, and only JS did. Recommended: the publisher says a group is paused
-  on the Subscribe Stream, or with the in-band marker, and Rust and JS read
-  the same signal.
+  (the upstream browser-fix quests were deleted on 2026-12-07 because the
+  workarounds stay), which is why lite-07-wip's draft told a subscriber to
+  pause on any reset without a code, and only JS did. Recommended: the
+  publisher says a group is paused on the Subscribe Stream, or with the
+  in-band marker, and Rust and JS read the same signal.
 - **A continuation should not resend.** lite-07-wip's continuation restarted
   at the reset stream's own `Frame Start`, since a reset can discard frames
   the transport acknowledged, so the reader skipped what it held. Weigh a
@@ -134,6 +134,10 @@ and `@moq/net`. Wire: lite-08 paused groups, continuations, a takeover
 marker, and multi-group streams. lite-07 GROUP already carries `Frame Start`
 for a subscription that starts partway through a group. Say how a lite-08
 continuation obtains that position after a pause.
+
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle the lite-08 marker encoding (`GROUP_PAUSE` vs `GROUP_END`), pause signal path, continuation resume position, IETF object-record behavior, and measure-first split before implementation starts (verify: settled lite-08 design replaces the superseded lite-07-wip bullets and this wait is deleted).
 
 ## Related
 

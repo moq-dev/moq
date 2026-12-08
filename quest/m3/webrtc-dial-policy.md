@@ -49,14 +49,18 @@ Guidance:
   ✅ (a) a plain value type with no I/O in moq-net, which moq-webrtc and
   moq-rtmp both already depend on, each crate checking it at connect time.
   A host passes it through moq-rtmp's `#[non_exhaustive]` `Connect`, and
-  through a `client::Config` that moq-webrtc's `Client::new` takes again
-  (the empty one was deleted before `0.22.0`, decided 2026-12-04, so adding
-  it back is a break) (rejected: (b) moq-tokio, beside its own dial dispatch, though
-  moq-rtmp uses moq-tokio only as a dev-dependency; (c) a crate of its own).
+  through an additive `moq_webrtc::Client::with_config(config)` constructor
+  (keeping `Client::new()` unchanged so this lands additively during
+  `phase = "additive"`, decided 2026-12-07; rejected: breaking `Client::new` to
+  take `client::Config` again and holding this for `0.23.0`). (Rejected earlier:
+  (b) moq-tokio, beside its own dial dispatch, though moq-rtmp uses moq-tokio
+  only as a dev-dependency; (c) a crate of its own.)
   A value the host builds, not a callback, per the root `AGENTS.md`.
 - A refusal is terminal for that URL, and its error is distinct from a
   failed connection, so a caller that redials on failure does not retry it.
 - Check at connect time on the resolved address. Checking the URL and then
   letting the HTTP client resolve again is the DNS rebinding hole.
-- moq-srt's client takes a `SocketAddr` like moq-rtmp does today. It is out
-  of scope until it dials a URL.
+- `moq-srt`'s client takes a `SocketAddr`, so it is out of scope until it dials
+  a URL (`moq-rtmp` already dials a `Url` via `Connect`).
+
+Public API: additive (`DialPolicy` in `moq-net`, field on `moq_rtmp::Connect`, and `moq_webrtc::Client::with_config`). Wire: none.
