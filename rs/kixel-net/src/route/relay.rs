@@ -598,6 +598,7 @@ pub struct Port {
 
 /// Where a request for a broadcast goes next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Next<N> {
 	/// Toward the forwarding node the request names.
 	Via(N),
@@ -748,6 +749,7 @@ impl Loose {
 
 /// The route this node uses, as it stands here: the heard offer with the link added.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Best<N> {
 	/// Next-hop neighbour key.
 	pub via: N,

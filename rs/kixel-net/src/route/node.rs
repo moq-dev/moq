@@ -182,10 +182,12 @@ pub trait Orphan: Send {
 
 /// Where a request a peer sent goes; see [`Node::poll_forward`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Via {
 	/// The origin serves it itself.
 	Here,
 	/// Along the claim the origin serves for `node`.
+	#[non_exhaustive]
 	Route {
 		/// Forwarding node to route toward.
 		node: NodeName,
@@ -263,6 +265,9 @@ struct State {
 	released: Vec<(Box<dyn Orphan>, Gone)>,
 	/// Stats callbacks to invoke once the lock is released.
 	reports: Vec<Report>,
+	/// Stats observers a session let go of, dropped once the lock is: an observer's
+	/// destructor may query this node.
+	unhooked: Vec<Arc<dyn super::Stats>>,
 	/// How each of the origin's own claims is filed.
 	own: BTreeMap<Broadcast, Filing>,
 	/// Where each session counts what its peer causes.
@@ -323,6 +328,7 @@ impl Drop for Locked<'_> {
 		}
 		let released = std::mem::take(&mut state.released);
 		let reports = std::mem::take(&mut state.reports);
+		let unhooked = std::mem::take(&mut state.unhooked);
 		drop(state);
 		// An orphan's release reaches into the origin, which may be feeding this node.
 		for (orphan, gone) in released {
@@ -335,6 +341,7 @@ impl Drop for Locked<'_> {
 				Report::RouteChanged(stats, rewritten) => stats.route_changed(rewritten),
 			}
 		}
+		drop(unhooked);
 	}
 }
 
@@ -399,6 +406,7 @@ impl Node {
 				serving: HashMap::new(),
 				released: Vec::new(),
 				reports: Vec::new(),
+				unhooked: Vec::new(),
 				own: BTreeMap::new(),
 				stats: HashMap::new(),
 				rerouted: BTreeMap::new(),
@@ -570,7 +578,11 @@ impl Stream {
 
 	/// Count the route changes the session's peer causes on `stats`.
 	pub fn with_stats(self, stats: Arc<dyn super::Stats>) -> Self {
-		self.node.lock().stats.insert(self.key, stats);
+		let mut state = self.node.lock();
+		if let Some(old) = state.stats.insert(self.key, stats) {
+			state.unhooked.push(old);
+		}
+		drop(state);
 		self
 	}
 
@@ -773,7 +785,9 @@ impl Drop for Stream {
 		for mount in state.mounts.remove(&self.key).unwrap_or_default() {
 			state.close(mount);
 			state.queues.remove(&mount);
-			state.stats.remove(&mount);
+			if let Some(stats) = state.stats.remove(&mount) {
+				state.unhooked.push(stats);
+			}
 		}
 		if let Some(main) = self.main
 			&& let Some(mounts) = state.mounts.get_mut(&main)
@@ -786,7 +800,9 @@ impl Drop for Stream {
 		state.tags.retain(|_, session| *session != key);
 		state.note(Some(key));
 		state.flush(&self.node);
-		state.stats.remove(&key);
+		if let Some(stats) = state.stats.remove(&key) {
+			state.unhooked.push(stats);
+		}
 	}
 }
 

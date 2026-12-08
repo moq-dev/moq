@@ -117,6 +117,7 @@ pub(crate) fn digest(hasher: &mut impl std::hash::Hasher, value: &impl fmt::Debu
 
 /// How a node's reader sees one announced claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Shown<A> {
 	/// Claim attributes reported by the announcer.
 	pub item: A,
@@ -164,6 +165,7 @@ pub struct Event<A, K = Id> {
 
 /// A refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
 	/// Link cost was zero.
 	#[error("zero-cost link")]

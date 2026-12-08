@@ -49,8 +49,9 @@ pub trait WireSource: Send + Sync + 'static {
 #[derive(Default)]
 struct WireCounters {
 	/// Dropped with the last clone of the counters, so a source must not hold its connection
-	/// open past the connection's own end.
-	source: Option<Box<dyn WireSource>>,
+	/// open past the connection's own end. Locked across each refresh: a source's setters are
+	/// plain stores, so two overlapping refreshes could leave an older reading over a newer one.
+	source: Option<std::sync::Mutex<Box<dyn WireSource>>>,
 	sent_bytes: std::sync::atomic::AtomicU64,
 	received_bytes: std::sync::atomic::AtomicU64,
 	credit_stalls: std::sync::atomic::AtomicU64,
@@ -86,15 +87,19 @@ impl Wire {
 	/// Create counters that start at zero and that `source` refreshes whenever stats read them.
 	pub fn from_source(source: impl WireSource) -> Self {
 		Self(std::sync::Arc::new(WireCounters {
-			source: Some(Box::new(source)),
+			source: Some(std::sync::Mutex::new(Box::new(source))),
 			..Default::default()
 		}))
 	}
 
-	/// Copy the source's counts in, if these counters have one.
+	/// Copy the source's counts in, if these counters have one. Refreshes through any clone
+	/// run one at a time, so the counts never move backward.
 	pub fn refresh(&self) {
 		if let Some(source) = &self.0.source {
-			source.refresh(self);
+			source
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.refresh(self);
 		}
 	}
 

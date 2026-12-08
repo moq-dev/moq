@@ -1231,3 +1231,42 @@ fn stats_callbacks_run_outside_the_node_lock() {
 	);
 	assert!(stats.looped.load(Ordering::Relaxed) >= 1);
 }
+
+#[test]
+fn stats_observers_drop_outside_the_node_lock() {
+	struct Reentrant {
+		node: Node,
+		dropped: Arc<std::sync::atomic::AtomicU64>,
+	}
+
+	impl crate::route::Stats for Reentrant {
+		fn refuse_looped(&self, _: u64) {}
+		fn route_changed(&self, _: u64) {}
+	}
+
+	impl Drop for Reentrant {
+		fn drop(&mut self) {
+			let _ = self.node.me();
+			self.dropped.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	let (node, _clock) = node();
+	let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+	let observer = || {
+		Arc::new(Reentrant {
+			node: node.clone(),
+			dropped: dropped.clone(),
+		})
+	};
+	// The stream holds the only reference, so replacing it and dropping the stream each
+	// drop an observer whose destructor locks the node.
+	let relay = node
+		.connect(1, port(Role::Routing(id(7))))
+		.unwrap()
+		.with_stats(observer())
+		.with_stats(observer());
+	assert_eq!(dropped.load(Ordering::Relaxed), 1);
+	drop(relay);
+	assert_eq!(dropped.load(Ordering::Relaxed), 2);
+}

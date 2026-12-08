@@ -220,11 +220,14 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.map(|via| {
-			origin.with_node(match via {
+		Poll::Ready(via.and_then(|via| {
+			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
-				crate::route::node::Via::Route { node } => origin::NodeFilter::Route { node },
-			})
+				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
+				// A way this build cannot follow reaches nothing.
+				_ => return None,
+			};
+			Some(origin.with_node(filter))
 		}))
 	}
 
