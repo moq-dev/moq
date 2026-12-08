@@ -31,7 +31,8 @@ what the cut ships. Pair it with the last cut, keeping the evidence outside
 the checkout, and record `/proc/loadavg` around each run:
 
 ```bash
-BENCH_ARTIFACTS=<scratch> just bench origin/release
+just bench origin/release
+BENCH_ARTIFACTS=<scratch> just bench-relay origin/release
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
 nix develop --command just bench-kuic compare --hardware --base origin/release  # on the quiet measurement host when the diff falls within rs/kuic/AGENTS.md's measurement scope
 ```
