@@ -1482,7 +1482,8 @@ impl GroupState {
 		let mut slots = self.slots();
 		let over = tail.saturating_add(slots) > MAX_CACHE_BYTES;
 		// Past the cap once already when it shed its front.
-		let floor = (over || self.held() > self.offset) && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
+		let floor =
+			(over || self.held() > self.offset) && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
 		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
 			false => MAX_CACHE_BYTES,
@@ -1592,7 +1593,11 @@ impl GroupState {
 			},
 			None => usize::MAX,
 		};
-		if self.warm.last().is_some_and(|entry| entry.end != 0 && entry.end <= read) {
+		if self
+			.warm
+			.last()
+			.is_some_and(|entry| entry.end != 0 && entry.end <= read)
+		{
 			self.drop_warm();
 		}
 		let mut end = self.held();

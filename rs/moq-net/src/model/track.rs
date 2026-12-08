@@ -6098,13 +6098,7 @@ pub(super) fn board(track: &kio::Producer<TrackState>, reader: &group::Consumer)
 
 /// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`, sharing a
 /// pending one that starts at most `near` frames before it.
-fn board_at(
-	track: &kio::Producer<TrackState>,
-	key: u64,
-	frame: u64,
-	asking: Asking,
-	near: u64,
-) -> Option<Boarding> {
+fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Asking, near: u64) -> Option<Boarding> {
 	let fills = track.read().fills.clone();
 	// One group either way, so it never turns a wider fill it joins newest first.
 	let asking = fill::Asking {
