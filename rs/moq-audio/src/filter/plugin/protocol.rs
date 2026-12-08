@@ -4,7 +4,7 @@
 //! to the host's stdin and reads responses from its stdout. The host runs third
 //! party code, so the chain bounds and checks everything it reads.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 /// Longest string either side accepts: a path, a plugin id or name, or an error.
@@ -97,7 +97,7 @@ impl Request {
 		not(any(test, feature = "plugin-host")),
 		expect(dead_code, reason = "the host side, built with `plugin-host`")
 	)]
-	pub(crate) fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
+	pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Self>> {
 		let Some(tag) = read_tag(input)? else { return Ok(None) };
 		Ok(Some(match tag {
 			OPEN => {
@@ -155,7 +155,7 @@ impl Response {
 	}
 
 	/// The next response, or `None` once the host closed its output.
-	pub(crate) fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
+	pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Self>> {
 		let Some(tag) = read_tag(input)? else { return Ok(None) };
 		Ok(Some(match tag {
 			OPENED => Self::Opened {
@@ -255,16 +255,9 @@ fn write_samples(out: &mut impl Write, samples: &[f32]) -> io::Result<()> {
 }
 
 /// A message tag, or `None` at a clean end of input between messages.
-fn read_tag(input: &mut impl Read) -> io::Result<Option<u8>> {
-	let mut tag = [0u8];
-	loop {
-		match input.read(&mut tag) {
-			Ok(0) => return Ok(None),
-			Ok(_) => return Ok(Some(tag[0])),
-			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-			Err(error) => return Err(error),
-		}
-	}
+fn read_tag(input: &mut impl BufRead) -> io::Result<Option<u8>> {
+	// `bytes` retries an interrupted read itself.
+	input.bytes().next().transpose()
 }
 
 #[cfg_attr(

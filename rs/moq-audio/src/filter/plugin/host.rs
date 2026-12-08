@@ -80,7 +80,7 @@ fn protocol_output() -> io::Result<std::fs::File> {
 	Ok(owned.into())
 }
 
-fn run(input: &mut impl io::Read, output: &mut impl Write) -> Result<(), String> {
+fn run(input: &mut impl io::BufRead, output: &mut impl Write) -> Result<(), String> {
 	let Some(request) = Request::read(input).map_err(|error| format!("reading the open request: {error}"))? else {
 		return Ok(());
 	};
