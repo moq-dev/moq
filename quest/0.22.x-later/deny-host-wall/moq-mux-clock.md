@@ -6,4 +6,4 @@ No test reaches the host wall through `moq_mux::clock::Timeline::start` (581 tes
 
 ## Plan
 
-- Run these tests on a mocked clock (`Manual` or paused Tokio), or replace `fake_host_wall`'s thread-local with one, fixing the shared helpers rather than each test.
+- Run these tests on a mocked clock (`Manual` or paused Tokio), and make `fake_host_wall` install a `Manual` wall clock instead of its thread-local, fixing the shared helpers rather than each test.
