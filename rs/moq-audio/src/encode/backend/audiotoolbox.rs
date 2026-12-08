@@ -302,6 +302,9 @@ impl AudioToolbox {
 					// The converter may still point into the frame; a reset lets it go
 					// before the buffer is reused.
 					self.converter.reset()?;
+					// Packets readied ahead of the submitted frames came from the stream the
+					// reset ended, so no later frame pairs with them.
+					self.ready.truncate(self.owed);
 					return Err(Error::Codec(format!("audiotoolbox encode: {}", fourcc(status))));
 				}
 			}

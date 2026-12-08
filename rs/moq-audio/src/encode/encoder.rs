@@ -158,7 +158,8 @@ pub struct Config {
 	/// libopus's defaults.
 	pub kind: Option<Kind>,
 	/// Encoded frame duration. Opus accepts 2.5 / 5 / 10 / 20 / 40 / 60 ms.
-	/// PCM accepts any duration containing a whole number of samples. AAC frames
+	/// PCM accepts any duration of at least a microsecond, the unit packets are
+	/// stamped in, containing a whole number of samples. AAC frames
 	/// are 1024 samples, so it accepts the duration that rounds to that at
 	/// [`sample_rate`](Self::sample_rate), which [`from_input`](Self::from_input)
 	/// fills in.
@@ -302,9 +303,10 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 ///
 /// Every frame becomes exactly one packet, in order, though a codec that
 /// pipelines returns it from a later call, so the `n`th packet always starts
-/// `n` frames into the stream. AAC's stream starts with the encoder's priming
-/// (2112 frames on AudioToolbox), which the AudioSpecificConfig cannot declare:
-/// a [`Producer`](super::Producer) stamps each packet that much earlier, and a
+/// `n` frames into the stream. AAC's stream starts with the encoder's priming,
+/// which the AudioSpecificConfig cannot declare: 2112 frames on AudioToolbox
+/// (macOS and iOS) and none on Media Foundation (Windows). A
+/// [`Producer`](super::Producer) stamps each packet that much earlier, and a
 /// caller publishing packets itself does the same, or the audio decodes late.
 pub struct Encoder {
 	backend: Box<dyn backend::Backend>,
@@ -313,7 +315,8 @@ pub struct Encoder {
 	/// The catalog description, synthesized from the config at construction so
 	/// the rendition can be registered before the first packet exists.
 	description: Option<Bytes>,
-	/// Whether input has reached the codec, since a fresh encoder owes no drain.
+	/// Whether input has reached the codec since it last started a stream, since a fresh
+	/// stream owes no drain.
 	started: bool,
 }
 
@@ -488,11 +491,19 @@ impl Encoder {
 	/// Mark the end of input, so [`receive`](Self::receive) returns every packet
 	/// the codec still holds. Frames encoded afterwards start new input.
 	///
-	/// Pads nothing, so the codec's lookahead stays inside it, and a codec with
-	/// priming primes again: reach for this at a boundary the packets have to
+	/// Pads nothing, so the input the codec's lookahead still holds never comes
+	/// out: AAC on AudioToolbox drops the last 2112 frames (44 ms at 48 kHz) and
+	/// primes again from the next frame, while Media Foundation's AAC, libopus,
+	/// and PCM drop nothing. Reach for this at a boundary the packets have to
 	/// respect, and for [`finish`](Self::finish) at the end of the stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
-		self.backend.flush()
+		self.backend.flush()?;
+		// An AAC backend ends its stream here, so a `finish` right after owes no drain. libopus
+		// runs on, its lookahead still to drain.
+		if self.config.codec == Codec::Aac {
+			self.started = false;
+		}
+		Ok(())
 	}
 
 	/// Finish encoding, zero-padding `pcm` as the final partial frame and
@@ -917,6 +928,19 @@ mod tests {
 		assert_eq!(enc.bitrate(), bitrate);
 	}
 
+	/// A frame shorter than the microsecond packets are stamped in would end where it starts.
+	#[test]
+	fn pcm_rejects_a_frame_under_a_microsecond() {
+		let err = Encoder::new(&Config {
+			codec: Codec::Pcm,
+			frame_duration: Duration::from_nanos(500),
+			..Config::new(2_000_000, Layout::Mono)
+		})
+		.err()
+		.expect("a half-microsecond frame");
+		assert!(matches!(err, Error::Unsupported(_)), "{err}");
+	}
+
 	#[test]
 	fn pcm_rejects_fractional_sample_frame_duration() {
 		let err = Encoder::new(&Config {
@@ -1128,6 +1152,31 @@ mod tests {
 
 		assert!(enc.encode_all(&frame).unwrap().is_empty());
 		assert_eq!(indices(&enc.encode_all(&frame).unwrap()), [3, 4]);
+	}
+
+	/// An AAC flush ends the codec's stream, so a `finish` right after it has nothing to drain
+	/// and pads no silent frames into the fresh stream.
+	#[test]
+	fn aac_finish_after_flush_pads_nothing() {
+		let mut enc = stub(&aac(Layout::Mono)).unwrap();
+		assert!(enc.encode_all(&[0.0; 1024]).unwrap().is_empty());
+		assert_eq!(indices(&enc.flush_all().unwrap()), [0]);
+
+		let finish = enc.finish(&[]).unwrap();
+		assert!(finish.packets().is_empty());
+		assert_eq!(finish.discard_padding(), 0);
+	}
+
+	/// libopus runs on across a flush, so a `finish` after it still drains the lookahead.
+	#[test]
+	fn opus_finish_after_flush_still_drains() {
+		let mut enc = Encoder::new(&Config::from_input(Codec::Opus, &Input::new(48_000, Layout::Mono))).unwrap();
+		let frame = vec![0.0; enc.frame_size()];
+		assert_eq!(enc.encode_all(&frame).unwrap().len(), 1);
+		assert!(enc.flush_all().unwrap().is_empty());
+
+		let finish = enc.finish(&[]).unwrap();
+		assert_eq!(finish.packets().len(), 1, "one frame carries the lookahead out");
 	}
 
 	/// A held packet belongs to the epoch that submitted it, so a reset drops it.

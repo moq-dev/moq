@@ -383,10 +383,10 @@ fn audio_packets(packets: impl IntoIterator<Item = moq_audio::encode::Encoded>) 
 impl MoqAudioEncoder {
 	/// Open a codec-only encoder from codec-side output settings.
 	///
-	/// AAC from a platform encoder starts with its priming (2112 samples on AudioToolbox),
-	/// which the AudioSpecificConfig cannot declare: stamp packet `n` at `n * 1024 - 2112`
-	/// samples, as the audio producer does, or the audio decodes that much late. A flush
-	/// ends the input, so frames encoded after it are primed again.
+	/// AAC from a platform encoder starts with its priming, which the AudioSpecificConfig
+	/// cannot declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media
+	/// Foundation (Windows). Stamp packet `n` at `n * 1024 - priming` samples, as the audio
+	/// producer does, or the audio decodes that much late.
 	///
 	/// Async and named `open` to match [`MoqVideoEncoder::open`](crate::video::MoqVideoEncoder::open).
 	#[uniffi::constructor]
@@ -455,6 +455,11 @@ impl MoqAudioEncoder {
 
 	/// Mark the end of input, so `receive` returns every packet the codec still holds,
 	/// without padding or closing the encoder.
+	///
+	/// Since nothing is padded, the input the codec's lookahead still holds never comes out:
+	/// AAC on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from
+	/// the next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
+	/// `finish` instead.
 	pub async fn flush(&self) -> Result<(), MoqError> {
 		let mut guard = self.inner.lock().unwrap();
 		guard.as_mut().ok_or(MoqError::Closed)?.flush()?;

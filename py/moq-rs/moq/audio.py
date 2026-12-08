@@ -250,6 +250,11 @@ class Encoder:
 
     Submit PCM with :meth:`encode` and pop packets with :meth:`receive` until it returns ``None``.
     At the end of input, :meth:`finish` drains the rest and closes it.
+
+    AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot
+    declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation
+    (Windows). Stamp packet ``n`` at ``n * 1024 - priming`` samples, as :class:`Producer`
+    does, or the audio decodes that much late.
     """
 
     def __init__(self, inner: MoqAudioEncoder) -> None:
@@ -282,7 +287,13 @@ class Encoder:
         return self._inner.receive()
 
     async def flush(self) -> None:
-        """Mark the end of input, so ``receive`` returns every packet the codec still holds."""
+        """Mark the end of input, so ``receive`` returns every packet the codec still holds.
+
+        Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC
+        on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the
+        next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
+        :meth:`finish` instead.
+        """
         await self._inner.flush()
 
     async def finish(self, pcm: list[float] | None = None) -> EncoderFinish:

@@ -7,7 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
+- `encode::Codec::Aac` encodes through the platform's AAC-LC encoder. On macOS and iOS, AudioToolbox encodes mono, stereo, 3.0, 4.0, 5.0, 5.1, and 7.1, refuses 6.1, and rounds a requested bitrate to one it encodes, which `Encoder::bitrate` and the catalog report. On Windows, Media Foundation encodes mono, stereo, or 5.1; a sample rate, layout, or bitrate outside its table is refused at construction, naming what it offers, and an unset bitrate takes the lowest offered at or above 64 kbps per channel. Other hosts refuse AAC. The AudioSpecificConfig cannot declare the encoder's priming (2112 samples on AudioToolbox, none on Media Foundation), so `encode::Producer` stamps each packet that much earlier, and a caller of `encode::Encoder` publishing packets itself does the same. Where that priming would start before zero or before the previous timeline's end, the whole timeline starts up to the delay later, rather than stacking priming packets on one timestamp.
+- `encode::Encoder::flush` on AAC through AudioToolbox drops the last 2112 samples of input and primes again from the next frame, so a `finish` right after it pads nothing.
+- The AudioToolbox decoder reads AAC channelConfiguration 7 as 7.1 with fronts, sides, and backs, as FFmpeg does.
+- PCM `encode::Config::frame_duration` must be at least a microsecond, the unit packets are stamped in.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.

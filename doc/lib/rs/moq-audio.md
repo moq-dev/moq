@@ -54,7 +54,11 @@ mean fewer streams per relay but coarser loss. An encode of `Kind::Voice`, as
 silent: libopus decides when speech stops, the track declares the end as a
 push-to-talk mute does, and players fill the pause with comfort noise. AAC-LC encodes only
 through a platform encoder (AudioToolbox on macOS and iOS, Media Foundation on Windows), so
-other hosts, and Windows N without the Media Feature Pack, refuse an AAC encode request. 6.1 has
+other hosts, and Windows N without the Media Feature Pack, refuse an AAC encode request. The
+AudioSpecificConfig cannot declare the encoder's priming, 2112 samples on AudioToolbox and none on
+Media Foundation, so `encode::Producer` stamps each packet that much earlier; a caller publishing
+`encode::Encoder` packets itself does the same, and `Encoder::flush` on AudioToolbox drops the
+last 2112 samples of input, where `finish` drains them. 6.1 has
 no AAC channel configuration and is refused. AAC's 7.1 configuration names a center, three
 channel pairs, and an LFE, and decoders disagree on the pairs: moq-audio fills them as fronts,
 sides, and backs, the way FFmpeg (browsers, OBS) reads them, so a player that honors
