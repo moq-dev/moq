@@ -1128,22 +1128,19 @@ impl GroupState {
 	}
 
 	/// Each frame's moq-timestamp Object ID in order, from frame 0 through any in flight, for
-	/// the group starting at `start`; `None` once this copy no longer holds frame 0. A copy
-	/// that kept a warm head below a shed gap yields only the warm frames' IDs.
+	/// the group starting at `start`; `None` once this copy no longer holds frame 0.
 	///
 	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
 	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
 	#[cfg(feature = "async")]
 	fn timed_ids(&self, start: u64) -> Option<impl Iterator<Item = u64> + '_> {
-		if !self.derives_timed_ids() {
+		// Timestamp IDs skip ticks with no gap mark, so only a relayed copy from the group's
+		// first object whose IDs match the derived ones vouches for holding every frame.
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
+		if self.held() != 0 || !whole {
 			return None;
 		}
-		// Past a gap, the frame in flight follows frames this copy no longer holds.
-		let partial = self
-			.partial
-			.as_ref()
-			.filter(|_| self.warm.is_empty())
-			.map(|partial| partial.timestamp);
+		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
 		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
 		let mut prior = None;
 		Some(stamps.chain(partial).map(move |timestamp| {
@@ -1157,7 +1154,9 @@ impl GroupState {
 	/// from the last one derived.
 	#[cfg(feature = "async")]
 	fn timed_id(&self, start: u64, last: usize) -> Option<u64> {
-		if !self.derives_timed_ids() {
+		// The same proof `timed_ids` asks for.
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
+		if self.held() != 0 || !whole {
 			return None;
 		}
 		let mut memo = self.timed_last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1179,16 +1178,6 @@ impl GroupState {
 			Some((index, id)) if index == last => Some(id),
 			_ => None,
 		}
-	}
-
-	/// Whether this copy holds frame 0, in its warm head or its tail, of a group whose
-	/// moq-timestamp Object IDs it derives: timestamp IDs skip ticks with no gap mark, so only
-	/// a relayed copy from the group's first object whose IDs match the derived ones vouches
-	/// for holding every frame.
-	#[cfg(feature = "async")]
-	fn derives_timed_ids(&self) -> bool {
-		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
-		whole && self.holds(0)
 	}
 
 	/// The committed frames held in `start..end`, in order and without a gap: from the first
@@ -4789,16 +4778,13 @@ impl Consumer {
 	}
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
-	/// written when none is yet; `None` when this copy no longer holds frame 0, or holds it in
-	/// a warm head that ends before that ID.
+	/// written when none is yet; `None` when this copy no longer holds frame 0.
 	#[cfg(feature = "async")]
 	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
 		let state = self.cursor.state.read();
 		let mut ids = state.timed_ids(self.start)?;
 		Some(match ids.position(|timed| timed >= id) {
 			Some(index) => index as u64,
-			// Past a warm head's gap, the frame with that ID may be one this copy shed.
-			None if !state.warm.is_empty() => return None,
 			None => state.next_index as u64,
 		})
 	}

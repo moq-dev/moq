@@ -4720,7 +4720,7 @@ impl TrackState {
 			paid = paid.saturating_add(size);
 		}
 		if payment == Payment::Shrink {
-			return paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
+			return paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), true));
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -4774,7 +4774,7 @@ impl TrackState {
 		// Then the live edge's warm head, when a live join would ask for a fresh group anyway
 		// (Tier 1b): its joiners lose a frame-0 start a refresh soon replaces.
 		if self.joins_refresh() {
-			paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
+			paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
 		}
 		// Then the flights, which readers ride for the same reason, cached group or not.
 		for flight in self.flights.values().flatten() {
@@ -4788,7 +4788,7 @@ impl TrackState {
 			}
 		}
 		// Then any warm head left (Tier 1a): its joiners board a flight from frame 0.
-		paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
+		paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
 		// Last, the readers' records: nothing cheaper is left, so each reader folds what it
 		// settled for good, and one that cannot ends rather than forgo a promise.
 		if swept && self.debt > 0 && paid < cap {
@@ -4820,8 +4820,9 @@ impl TrackState {
 	}
 
 	/// Drop the warm heads of the live edge's copies (Tier 1) while debt is owed, each once the
-	/// debt covers it, freeing at most about `cap`; returns what it freed.
-	fn drop_edge_warm(&mut self, cap: u64) -> u64 {
+	/// debt covers it, freeing at most about `cap`; returns what it freed. A `shrink` drops one
+	/// past what is owed, as it evicts a whole group: no later write pays the rest.
+	fn drop_edge_warm(&mut self, cap: u64, shrink: bool) -> u64 {
 		let Some(slot) = self
 			.latest_group
 			.filter(|latest| self.debt > 0 && self.protects(*latest) && !self.fill_held(*latest))
@@ -4834,7 +4835,7 @@ impl TrackState {
 			if self.debt == 0 || paid >= cap {
 				break;
 			}
-			let freed = group.drop_warm(self.debt);
+			let freed = group.drop_warm(if shrink { u64::MAX } else { self.debt });
 			self.debt -= freed.min(self.debt);
 			paid = paid.saturating_add(freed);
 		}
