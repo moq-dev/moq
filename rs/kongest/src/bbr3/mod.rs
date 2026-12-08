@@ -9431,7 +9431,10 @@ mod test {
         let (mut sim, mut t) = cut_kbr(Config::kbr());
         step_round(&mut sim, &mut t, 120);
         step_round(&mut sim, &mut t, 100);
-        assert!(matches!(step_down_phase(&sim), StepDownPhase::Watching { rounds: 0 }));
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
         sim.send(t, 2);
         sim.lose(t + 50 * MS, sim.pn - 2);
         t += 100 * MS;
@@ -9445,11 +9448,20 @@ mod test {
     fn rtt_step_down_keeps_a_cut_a_probe_interrupts() {
         let (mut sim, mut t) = cut_kbr(Config::kbr());
         step_round(&mut sim, &mut t, 120);
-        assert!(matches!(step_down_phase(&sim), StepDownPhase::Verifying { .. }));
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Verifying { .. }
+        ));
         sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
         step_round(&mut sim, &mut t, 120);
-        assert!(matches!(step_down_phase(&sim), StepDownPhase::Watching { rounds: 0 }));
-        assert!(sim.bbr.bw_delay.is_finite(), "an interrupted trial keeps its cut");
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+        assert!(
+            sim.bbr.bw_delay.is_finite(),
+            "an interrupted trial keeps its cut"
+        );
     }
 
     /// A round that ran in ProbeBW_UP never counts toward a cut, even when its last ACK ends the
