@@ -30,7 +30,6 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `import` | `rtsp --connect <url>` | Pull an IP camera's stream. |
 | `import` | `archive <url>` | Replay a recording from an object store. |
 | `export` | `fmp4`, `mkv`, `ts`, `flv`, `h264`, `h265` | Write a container to stdout. |
-| `export` | `vtt`, `subrip` | Write one text rendition (captions, subtitles, or a transcript) to stdout as WebVTT or SubRip. |
 | `export` | `mp4 --output <file>` | Record a regular MP4 that stays playable if the recording is cut short. |
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
 | `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
@@ -143,24 +142,12 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
 and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags. `--text-name` keeps only the named text rendition
-in `fmp4`, `mp4`, `mkv`, and the `vtt` and `subrip` sidecars; the exports without text refuse it.
+export everything and refuse these flags.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
 moq ... export --video-name hd --audio off mkv > hd.mkv
-moq ... export --text-name captions.en vtt > captions.vtt
 ```
-
-Text renditions in `vtt`, `ttml`, `utf8`, or `transcript` format reach the
-`fmp4`, `mp4`, `mkv`, and `hls` exports (`flv` and `ts` write no text): `fmp4` and `mp4` write a `wvtt` WebVTT track (not yet for `ttml`),
-`mkv` an `S_TEXT/WEBVTT` track (`S_TEXT/UTF8` for `utf8`), and `hls` a WebVTT
-subtitles rendition in the playlists it serves (`hls --output` doesn't save subtitles
-yet, see [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852)). `vtt` and `subrip` write one text rendition as a sidecar
-file, in start order; `subrip` is SubRip's full name because `srt` is the SRT
-transport. A transcript exports only its final segments, so an interim revision
-never reaches a file. A cue is written once every cue starting before it is
-final, which for a transcript means the segment still being recognized.
 
 Every export skips a disabled rendition (catalog `enabled: false`). `h264` and
 `h265` move to an enabled sibling when theirs is disabled, and back at its next
@@ -533,7 +520,7 @@ See [Authentication](/bin/relay/auth).
 `import --max-age` (default 30 s) tells relays how long a superseded media group stays
 fresh and fetchable, which the [HLS gateway](/bin/hls) depends on. `import archive`
 refuses it: a replay advertises no max age, and the archive's retention bounds what it serves. `export fmp4`, `export mp4`,
-`export h264`, `export h265`, `export vtt`, and `export subrip` take `--max-delay` (default 500 ms): how far a stalled group
+`export h264`, and `export h265` take `--max-delay` (default 500 ms): how far a stalled group
 may fall behind the live edge before *this* consumer skips it. Raising
 `--max-age` never delays playback.
 At stdin EOF, `import` keeps the finished broadcast announced for
