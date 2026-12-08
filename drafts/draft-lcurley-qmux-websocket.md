@@ -64,7 +64,7 @@ Version     = "qmux-" 2DIGIT
 ~~~
 
 `Version` identifies the {{qmux}} wire revision (e.g., `qmux-02` for draft-ietf-quic-qmux-02).
-`ALPN` is the application's native QUIC ALPN (e.g., `qmux-02.moq-transport-23`).
+`ALPN` is the application's native QUIC ALPN (e.g., `qmux-02.moqt-23`).
 A bare `Version` token agrees on the QMux version alone and leaves the application protocol to the endpoints (e.g., implied by the URL).
 An ALPN containing characters disallowed in a WebSocket subprotocol token {{RFC6455}} cannot use this binding.
 
@@ -85,9 +85,9 @@ WebSocket Binary Message {
 An endpoint MAY place multiple frames in one binary message (subject to {{versions}}) and MAY split a sequence of frames across messages while preserving in-order STREAM payload delivery.
 An empty binary message is a legal no-op.
 
-The first QMux frame sent by each endpoint MUST be `QX_TRANSPORT_PARAMETERS`, as required by {{qmux}}.
+The first non-PADDING QMux frame sent by each endpoint MUST be `QX_TRANSPORT_PARAMETERS`, as required by {{qmux}}.
 
-For QMux versions with a Record layer, a binary message MUST NOT exceed the peer's advertised `max_record_size` (and any WebSocket implementation limit); a receiver MAY treat an oversized message as a connection error.
+For QMux versions with a Record layer, a binary message MUST NOT exceed the peer's advertised `max_record_size` (default and minimum 16,382 bytes in {{qmux}}, plus any WebSocket implementation limit); a receiver MAY treat an oversized message as a connection error.
 
 ## WebSocket Message Types
 - **Binary messages**: carry QMux frames ({{framing}}).
@@ -105,7 +105,7 @@ For a QMux version without a Record layer (such as draft-ietf-quic-qmux-00), eac
 # Keep-Alive and Idle Timeout {#keepalive}
 WebSocket has no built-in idle timeout.
 For a QMux version that negotiates `max_idle_timeout` and carries `QX_PING` (draft-ietf-quic-qmux-01 and later), those bound a silent peer, and an endpoint need not send WebSocket Ping frames.
-For a QMux version without them (such as draft-ietf-quic-qmux-00), an endpoint SHOULD send periodic WebSocket Ping frames {{RFC6455}} and close the connection if no WebSocket frame (binary, Ping, or Pong) arrives within a local timeout (for example, 9-second pings and a 30-second timeout).
+For a QMux version without them (such as draft-ietf-quic-qmux-00), an endpoint SHOULD (where its WebSocket API supports control frames; browser WebSocket APIs do not) send periodic WebSocket Ping frames {{RFC6455}} and close the connection if no WebSocket frame (binary, Ping, or Pong) arrives within a local timeout (for example, 9-second pings and a 30-second timeout).
 
 
 # Connection Close {#close}
@@ -127,6 +127,16 @@ Subprotocol tokens naming Internet-Draft revisions of {{qmux}} are not registere
 
 
 --- back
+
+# Appendix A: Changelog
+{:numbered="false"}
+
+## qmux-websocket-01
+{:numbered="false"}
+
+- Defined `qmux-VV[.ALPN]` `Sec-WebSocket-Protocol` tokens pairing a QMux version with an optional application ALPN.
+- Delegated keep-alive and idle timeouts to `max_idle_timeout` and `QX_PING` on `qmux-01` and later, retaining WebSocket Ping guidance only for `qmux-00`.
+- Distinguished Record-layer `max_record_size` (default 16,382 bytes) from `qmux-00` single-frame `max_frame_size` (16,384 bytes), and clarified that `QX_TRANSPORT_PARAMETERS` is the first non-PADDING frame.
 
 # Acknowledgments
 {:numbered="false"}

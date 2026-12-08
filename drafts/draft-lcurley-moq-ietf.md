@@ -64,8 +64,8 @@ An endpoint offers this extension with the `IETF` Setup Parameter in SETUP ({{mo
 The value MUST be empty; a receiver MUST close the session with a PROTOCOL_VIOLATION otherwise.
 The extension is negotiated only on moq-lite-07 and later when both endpoints offer it.
 
-An endpoint MUST NOT send any field defined by this document unless negotiated, and MUST buffer incoming Track Streams, Group Streams, and FETCH responses until the peer's SETUP arrives.
-Group Streams and FETCH responses are parsed using the track's Version learned on its Track Stream ({{track}}).
+An endpoint MUST NOT send any field defined by this document unless negotiated, and MUST buffer incoming Track Streams and Group Streams until the peer's SETUP arrives.
+Group Streams are parsed using the track's Version learned on its Track Stream ({{track}}).
 
 
 # Track Stream {#track}
@@ -91,7 +91,7 @@ At most one Immutable Properties block (`0x0b`) may appear, forwarded verbatim i
 A message MUST NOT carry more than 64 properties, nor any of the six properties a relay interprets into `TRACK_INFO`: `MAX_CACHE_DURATION` (`0x04`), `DEFAULT_PUBLISHER_PRIORITY` (`0x0e`), `DEFAULT_PUBLISHER_GROUP_ORDER` (`0x22`), `DYNAMIC_GROUPS` (`0x30`), `COMPRESSION` (`0x40B6C`), and `ID_TIMESCALE` (`0x40B70`).
 Violating either rule is malformed.
 
-Because a relay restates up to five of those from `TRACK_INFO` (never `MAX_CACHE_DURATION`), it forwards at most 58 opaque properties and refuses a track with more as unsupported.
+Because the six understood properties are accounted for separately (`64 - 6 = 58`; a relay restates up to five of them from `TRACK_INFO`, never `MAX_CACHE_DURATION`), a relay forwards at most 58 opaque properties and refuses a track with more as unsupported.
 Dropping understood properties can widen the delta spanning them; a relay also refuses as unsupported any track whose remaining `Property List` does not fit a `TRACK_PROPERTIES` message beside its Version.
 
 Immutable Properties (`0x0b`) MAY still seal an understood property, in which case the relay forwards it in place of restating a mutable copy and MUST NOT restate any key present inside `0x0b`.
@@ -103,8 +103,8 @@ A relay neither processes nor forwards Mandatory Track Properties (`0x4000`–`0
 Because `TRACKS_ADD` ({{moql}}) embeds `TRACK_INFO` without `TRACK_PROPERTIES`, a subscriber MUST still read the Track Stream before parsing Group Streams when this extension is negotiated.
 
 
-# Group Streams and FETCH {#group}
-When negotiated, a Group Stream (after `GROUP`) or FETCH response (before the first `FRAME`) for a track with a non-zero Version carries a `Group State` followed by an `Object Record` before each `FRAME`:
+# Group Streams {#group}
+When negotiated, a Group Stream (after `GROUP`) for a track with a non-zero Version carries a `Group State` followed by an `Object Record` before each `FRAME`:
 
 ~~~
 Group Stream {
@@ -120,6 +120,7 @@ Object {
 ~~~
 
 Tracks with Version `0` are unchanged from {{moql}}, so native {{moql}} tracks pay zero overhead.
+When Object Records are active, a publisher MUST NOT send `GROUP_END` (`Payload Length = 0`), because group end is signaled by an `END_OF_GROUP` record or stream FIN; receiving `Payload Length = 0` MUST reset the stream with `MALFORMED_TRACK`.
 
 ## Group State
 A bit field describing the group's relay state, or `0` for a plain group:
@@ -129,7 +130,7 @@ A bit field describing the group's relay state, or `0` for a plain group:
 - `0x4` **EXTENSIONS**: Objects may carry properties; when clear, every record's `Properties` MUST be empty.
 - `0x8` **END_OF_GROUP**: The stream's end ends the group.
 
-A receiver MUST reset the stream with a PROTOCOL_VIOLATION on any unknown bit, any bit without `RELAYED`, or a non-empty `Properties` when `EXTENSIONS` is clear.
+A receiver MUST reset the stream with `MALFORMED_TRACK` on any unknown bit, any bit without `RELAYED`, or a non-empty `Properties` when `EXTENSIONS` is clear.
 A publisher MUST clear `FIRST_OBJECT` when starting past the first held frame, and MUST clear `END_OF_GROUP` when the stream stops at a frame cap (and omit any `END_OF_GROUP` record even if the cap lands on the last frame).
 
 ## Object Record
@@ -145,13 +146,13 @@ Object Record {
 **Object**:
 `(Skip << 1) | End`.
 `Skip` is the Object ID for the first record on the stream, and the number of Object IDs skipped since the previous record thereafter.
-`End` is `1` for an `END_OF_GROUP` record, which has no `FRAME`, carries no properties, and MUST be the last record on the stream; any trailing record or non-empty properties on an `END_OF_GROUP` record MUST reset the stream with a PROTOCOL_VIOLATION.
+`End` is `1` for an `END_OF_GROUP` record, which has no `FRAME`, carries no properties, and MUST be the last record on the stream; any trailing record or non-empty properties on an `END_OF_GROUP` record MUST reset the stream with `MALFORMED_TRACK`.
 
 **Properties**:
 The object's [properties](#properties) in `Properties Length` bytes (empty if none).
-A receiver MUST reset the stream if `Properties Length` exceeds 65,536.
+A receiver MUST reset the stream with `MALFORMED_TRACK` if `Properties Length` exceeds 65,536.
 
-In a plain group (`Group State = 0`), the first record has `Skip` equal to the first frame's index, every later record has `Skip = 0`, `Properties` is empty, and `End = 0`; any violation MUST reset the stream with a PROTOCOL_VIOLATION.
+In a plain group (`Group State = 0`), the first record has `Skip` equal to the first frame's index, every later record has `Skip = 0`, `Properties` is empty, and `End = 0`; any violation MUST reset the stream with `MALFORMED_TRACK`.
 
 Frame indices remain positional as in {{moql}}; Object IDs travel beside them so plain readers still observe consecutive frames.
 

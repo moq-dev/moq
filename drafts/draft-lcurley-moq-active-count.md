@@ -64,7 +64,7 @@ An endpoint MUST NOT declare the option on a version of {{moqt}} without the NAM
 
 # Counting {#count}
 
-When negotiated, a publisher MUST include ACTIVE_COUNT in the REQUEST_OK answering a SUBSCRIBE_NAMESPACE:
+When negotiated, a publisher MUST include ACTIVE_COUNT in the REQUEST_OK answering a SUBSCRIBE_NAMESPACE, and MUST omit it from any REQUEST_OK answering a REQUEST_UPDATE or other request:
 
 ~~~
 ACTIVE_COUNT Parameter {
@@ -77,6 +77,7 @@ The publisher MUST send exactly Count NAMESPACE messages immediately after REQUE
 A suffix the publisher does not advertise to this subscriber, such as one whose path loops back through it, is neither sent nor counted.
 
 A subscriber counts every NAMESPACE message toward Count, including any it discards on receipt.
+Omitting ACTIVE_COUNT from a SUBSCRIBE_NAMESPACE REQUEST_OK when negotiated, sending it when unnegotiated or on another request's REQUEST_OK, or sending another message before Count NAMESPACE messages is a PROTOCOL_VIOLATION.
 
 
 # Security Considerations
