@@ -65,10 +65,13 @@ pub(super) struct Packet<'a> {
 	pub pcrs: &'a HashMap<u16, Pcr>,
 }
 
-/// A PCR the shared layer read, with the send time of the packet that carried it.
+/// A PID's latest PCR.
 #[derive(Clone, Copy)]
 pub(super) struct Pcr {
 	pub sample: Sample,
+	/// [`Packet::count`] of the packet carrying it.
+	pub count: u64,
+	/// The send time of the packet carrying it.
 	pub sent: Option<kio::clock::Wall>,
 }
 
@@ -120,7 +123,14 @@ impl Demux {
 				at: offset + PCR_OFFSET,
 				ticks,
 			};
-			self.pcrs.insert(pid, Pcr { sample, sent });
+			self.pcrs.insert(
+				pid,
+				Pcr {
+					sample,
+					count: self.packets,
+					sent,
+				},
+			);
 		}
 
 		let mut pat = None;

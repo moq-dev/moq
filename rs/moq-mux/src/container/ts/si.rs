@@ -19,13 +19,19 @@
 //! An import that selects a program ([`Capture::select`]) carries SI for that
 //! service alone. Other services' EIT actual sub-tables are dropped on arrival, and
 //! each SDT actual snapshot is rebuilt as one section holding only the selected
-//! service's entry, with a fresh CRC. An SDT actual section whose own CRC fails is
-//! dropped, and a revision commits only once every section has arrived, so the last
-//! good snapshot stays in force until then or until the source stops repeating it
-//! for its table's maximum interval on the program clock ([`Clock`]). An SDT that does not list the
-//! service carries no SDT actual, so a revision that drops it retires the earlier
-//! one. Network-wide tables (NIT, BAT, SDT other, EIT other, TDT/TOT) pass through
-//! verbatim, as does everything when no program is selected.
+//! service's entry, with a fresh CRC. A revision commits only once every section has
+//! arrived, so the last good snapshot stays in force until then or until the source
+//! stops repeating it for its table's maximum interval on the program clock ([`Clock`]).
+//! An SDT that does not list the service carries no SDT actual, so a revision that drops
+//! it retires the earlier one. Network-wide tables (NIT, BAT, SDT other, EIT other,
+//! TDT/TOT) pass through verbatim, as does everything when no program is selected.
+//!
+//! The input is untrusted. Every section that carries a CRC-32 (every long-form section,
+//! and the TOT) is dropped when it fails, so a fresh CRC never certifies corruption and a
+//! corrupt section never displaces a good one. DVB Stuffing Tables are dropped as the
+//! filler they are. What the capture holds is bounded twice over: each sub-table assembles
+//! one generation at a time, and every table together stays within [`BUDGET`], past which
+//! the largest table is refused for the rest of the import.
 
 use moq_net::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +45,7 @@ use moq_net::Timestamp;
 use super::catalog;
 use super::error::{Result, bail};
 use super::mux_rate::{MAX_INTERVAL, PCR_WRAP};
-use super::passthrough::PCR_HZ;
+use super::passthrough::{GROUP_BYTES_MAX, PCR_HZ};
 use super::psi::{self, CRC};
 
 /// Track properties for an SI table track, given `max_age`: the max age its catalog mints
@@ -61,6 +67,43 @@ pub(crate) fn track_info(max_age: Option<Duration>) -> moq_net::track::Info {
 const SDT_PID: u16 = 0x0011;
 const SDT_ACTUAL: u8 = 0x42;
 const EIT_PID: u16 = 0x0012;
+/// DVB's Stuffing Table (EN 300 468 5.2.7): filler that may replace any section on an SI PID
+/// and that receivers discard.
+const STUFFING: u8 = 0x72;
+/// The Time Offset Table: short-form, yet it ends in a CRC-32 (EN 300 468 5.2.6).
+const TOT: u8 = 0x73;
+
+/// What the capture holds across every table, in [`weight`]: one group's bytes, the bound the
+/// raw lane gives a group so a joiner takes it whole and the importer gives its staged input. A
+/// table's snapshot is one group, so no table may outgrow it, and the tables of one multiplex
+/// share it, so a source cannot multiply it by spreading across `table_id`s. The program clock
+/// that retires SI is the source's own (a PCR that claims a vast rate barely moves it), so
+/// expiry alone bounds nothing against a hostile source. Past it, the largest table alone is
+/// refused for the rest of the import, so the other tables and the media carry on.
+const BUDGET: usize = GROUP_BYTES_MAX as usize;
+
+/// What one generation costs beyond its sections: its map entry and its expiry key.
+const GENERATION_COST: usize = {
+	let active = size_of::<(Identity, Generation)>();
+	let pending = size_of::<(Identity, Pending)>();
+	(if active > pending { active } else { pending }) + size_of::<(Duration, Identity, Slot)>()
+};
+
+/// What one section costs beyond its bytes: its map entry.
+const SECTION_COST: usize = size_of::<(u8, Bytes)>();
+
+// [`Capture::enforce`] refuses one table per fold: the largest of every `(PID, table_id)` holds
+// more than a fold can add, a generation and its longest section (a 12-bit `section_length`).
+const _: () = assert!(BUDGET / (catalog::SI_PIDS.len() * 256) > GENERATION_COST + SECTION_COST + 3 + 0xfff);
+
+/// The memory a generation holding `sections` costs, as [`BUDGET`] counts it.
+fn weight(sections: &BTreeMap<u8, Bytes>) -> usize {
+	GENERATION_COST
+		+ sections
+			.values()
+			.map(|section| SECTION_COST + section.len())
+			.sum::<usize>()
+}
 
 /// Coalesce snapshot cuts: a junction revises many sub-tables inside a second
 /// (every service's now/next rolls on the hour), and one group carrying all of them
@@ -188,9 +231,9 @@ struct Generation {
 }
 
 /// A generation still being assembled, section by section.
-#[derive(Default)]
 struct Pending {
 	expires: Duration,
+	version: u8,
 	/// Highest section number this generation can hold, from `last_section_number`
 	/// (also raised by any observed `section_number`, so a malformed header cannot
 	/// hide a section).
@@ -205,7 +248,14 @@ enum Complete {
 	Contiguous,
 	/// The transmission cycle wrapped: complete as observed, bounded by the
 	/// highest `last_section_number` seen.
-	Wrapped { last: u8 },
+	Wrapped,
+}
+
+/// Which of a sub-table's generations an expiry deadline retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+	Active,
+	Pending,
 }
 
 impl Pending {
@@ -230,12 +280,18 @@ struct Entry {
 	/// The selected service an SDT actual snapshot is reduced to.
 	service: Option<u16>,
 	active: BTreeMap<Identity, Generation>,
-	/// In-flight generations, keyed by sub-table and version. Tree nodes follow
-	/// live generations instead of retaining a hash table's peak bucket allocation.
-	pending: BTreeMap<(Identity, u8), Pending>,
-	/// One deadline per retained generation: None is active, Some(version) is pending.
-	/// Renewal replaces its old key rather than leaving stale timer entries behind.
-	expiry: BTreeSet<(Duration, Identity, Option<u8>)>,
+	/// The generation each sub-table is assembling: one at a time, since only the newest
+	/// version can become current. Tree nodes follow live generations instead of retaining a
+	/// hash table's peak bucket allocation.
+	pending: BTreeMap<Identity, Pending>,
+	/// One deadline per retained generation. Renewal replaces its old key rather than leaving
+	/// stale timer entries behind.
+	expiry: BTreeSet<(Duration, Identity, Slot)>,
+	/// The [`weight`] of every generation in `active` and `pending`.
+	retained: usize,
+	/// Refused for outgrowing [`BUDGET`]: it holds nothing and takes no more sections. Its
+	/// last snapshot is the empty one that retracts it.
+	refused: bool,
 	/// A commit changed `active` since the last cut.
 	dirty: bool,
 	/// The newest snapshot group carries at least one sub-table.
@@ -248,6 +304,23 @@ struct Entry {
 }
 
 impl Entry {
+	fn new(interval: Option<Duration>, service: Option<u16>) -> Self {
+		Self {
+			track: None,
+			interval,
+			service,
+			active: BTreeMap::new(),
+			pending: BTreeMap::new(),
+			expiry: BTreeSet::new(),
+			retained: 0,
+			refused: false,
+			dirty: false,
+			populated: false,
+			advertised: false,
+			last_cut: None,
+		}
+	}
+
 	/// Fold one completed, current section into the store, committing its
 	/// generation when it completes. Returns nothing; a commit marks the entry
 	/// dirty and [`Capture::flush`] cuts the group.
@@ -257,30 +330,30 @@ impl Entry {
 		let expires = now + self.interval.unwrap_or(Duration::from_secs(30));
 
 		let Identity::Sub { .. } = id else {
-			if let Some(current) = self.active.get(&id) {
-				self.expiry.remove(&(current.expires, id, None));
-			}
-			self.expiry.insert((expires, id, None));
 			// Latest-value slot: a short-form table has no version to buffer under, so
 			// each arrival replaces the last (a TDT ticks ~every 30s and every section
 			// is new bytes). A byte-identical repetition is not a change.
-			let changed = self
-				.active
-				.get(&id)
-				.is_none_or(|current| current.sections.get(&0) != Some(&section));
-			if changed {
-				self.active.insert(
-					id,
-					Generation {
-						expires,
-						version: None,
-						sections: BTreeMap::from([(0u8, section)]),
-					},
-				);
-				self.dirty = true;
-			} else if let Some(current) = self.active.get_mut(&id) {
+			if let Some(current) = self.active.get_mut(&id) {
+				self.expiry.remove(&(current.expires, id, Slot::Active));
+				self.expiry.insert((expires, id, Slot::Active));
 				current.expires = expires;
+				if current.sections.get(&0) == Some(&section) {
+					return;
+				}
+			} else {
+				self.expiry.insert((expires, id, Slot::Active));
 			}
+			let sections = BTreeMap::from([(0u8, section)]);
+			self.retained += weight(&sections);
+			let generation = Generation {
+				expires,
+				version: None,
+				sections,
+			};
+			if let Some(old) = self.active.insert(id, generation) {
+				self.retained -= weight(&old.sections);
+			}
+			self.dirty = true;
 			return;
 		};
 
@@ -295,16 +368,29 @@ impl Entry {
 			&& current.version == Some(version)
 			&& current.sections.get(&number) == Some(&section)
 		{
-			self.expiry.remove(&(current.expires, id, None));
+			self.expiry.remove(&(current.expires, id, Slot::Active));
 			current.expires = expires;
-			self.expiry.insert((expires, id, None));
+			self.expiry.insert((expires, id, Slot::Active));
 			return;
 		}
 
-		let pending = self.pending.entry((id, version)).or_default();
-		self.expiry.remove(&(pending.expires, id, Some(version)));
+		// Another version than the one assembling supersedes it: the source moved on, and what
+		// was gathered can no longer complete into the current state.
+		if self.pending.get(&id).is_some_and(|pending| pending.version != version) {
+			self.abandon(id);
+		}
+		let pending = self.pending.entry(id).or_insert_with(|| {
+			self.retained += GENERATION_COST;
+			Pending {
+				expires,
+				version,
+				last,
+				sections: BTreeMap::new(),
+			}
+		});
+		self.expiry.remove(&(pending.expires, id, Slot::Pending));
 		pending.expires = expires;
-		self.expiry.insert((expires, id, Some(version)));
+		self.expiry.insert((expires, id, Slot::Pending));
 		pending.last = pending.last.max(last).max(number);
 
 		if let Some(prior) = pending.sections.get(&number) {
@@ -323,27 +409,33 @@ impl Entry {
 				// the committed set is complete-as-observed; the same-version merge in
 				// [`Self::commit`] fills it in on the next cycle. No section-counting
 				// receiver can do better; version mixing is still unrepresentable.
-				let last = pending.last;
-				let sections = std::mem::take(&mut pending.sections);
-				self.commit(id, version, sections, Complete::Wrapped { last });
+				self.commit(id, Complete::Wrapped);
 				return;
 			}
 			// Same version, new bytes: non-conformant (a revision must bump the
 			// version), but taking the newer bytes degrades more gracefully than
 			// pinning the older ones.
+			self.retained = self.retained - prior.len() + section.len();
 			pending.sections.insert(number, section);
 			return;
 		}
 
+		self.retained += SECTION_COST + section.len();
 		pending.sections.insert(number, section);
 		if pending.contiguous() {
-			let sections = std::mem::take(&mut pending.sections);
-			self.commit(id, version, sections, Complete::Contiguous);
+			self.commit(id, Complete::Contiguous);
 		}
 	}
 
-	/// Commit the sub-table's generation atomically and retire everything pending
-	/// for it.
+	/// Drop the generation `id` is assembling.
+	fn abandon(&mut self, id: Identity) {
+		if let Some(pending) = self.pending.remove(&id) {
+			self.expiry.remove(&(pending.expires, id, Slot::Pending));
+			self.retained -= weight(&pending.sections);
+		}
+	}
+
+	/// Commit the sub-table's assembled generation atomically.
 	///
 	/// A contiguous commit replaces the old generation wholesale: it holds every
 	/// section its declaration promises, so anything else active is stale, even
@@ -356,38 +448,35 @@ impl Entry {
 	/// subsets forever while merging converges. The merge is bounded by the new
 	/// declaration's `last_section_number`, so a shrunken table cannot resurrect
 	/// sections past its own end. Repetition of an unchanged set is not a change.
-	fn commit(&mut self, id: Identity, version: u8, mut sections: BTreeMap<u8, Bytes>, complete: Complete) {
-		let expires = self.pending[&(id, version)].expires;
-		// Versions are five bits. Only this identity's versions can leave, so a
-		// commit never scans unrelated in-flight sub-tables.
-		for version in 0..32 {
-			if let Some(pending) = self.pending.remove(&(id, version)) {
-				self.expiry.remove(&(pending.expires, id, Some(version)));
-			}
-		}
+	fn commit(&mut self, id: Identity, complete: Complete) {
+		let pending = self.pending.remove(&id).expect("a generation to commit");
+		self.expiry.remove(&(pending.expires, id, Slot::Pending));
+		self.retained -= weight(&pending.sections);
+		let Pending {
+			expires,
+			version,
+			last,
+			mut sections,
+		} = pending;
 		if let Some(current) = self.active.get(&id) {
-			self.expiry.remove(&(current.expires, id, None));
-		}
-		self.expiry.insert((expires, id, None));
-		if let Complete::Wrapped { last } = complete
-			&& let Some(current) = self.active.get(&id)
-			&& current.version == Some(version)
-		{
-			for (number, section) in current.sections.iter() {
-				if *number <= last {
+			self.expiry.remove(&(current.expires, id, Slot::Active));
+			if matches!(complete, Complete::Wrapped) && current.version == Some(version) {
+				for (number, section) in current.sections.range(..=last) {
 					sections.entry(*number).or_insert_with(|| section.clone());
 				}
 			}
 		}
+		self.expiry.insert((expires, id, Slot::Active));
 		let changed = self.active.get(&id).is_none_or(|current| current.sections != sections);
-		self.active.insert(
-			id,
-			Generation {
-				expires,
-				version: Some(version),
-				sections,
-			},
-		);
+		self.retained += weight(&sections);
+		let generation = Generation {
+			expires,
+			version: Some(version),
+			sections,
+		};
+		if let Some(old) = self.active.insert(id, generation) {
+			self.retained -= weight(&old.sections);
+		}
 		if changed {
 			self.dirty = true;
 		}
@@ -395,21 +484,40 @@ impl Entry {
 
 	/// Forget generations the source stopped repeating on its program clock.
 	fn expire(&mut self, now: Duration) {
-		while let Some(&(expires, id, version)) = self.expiry.first() {
+		while let Some(&(expires, id, slot)) = self.expiry.first() {
 			if expires >= now {
 				break;
 			}
 			self.expiry.pop_first();
-			if let Some(version) = version {
-				self.pending.remove(&(id, version));
-			} else {
-				self.active.remove(&id);
-				self.dirty = true;
-				// Retraction is due on the program clock even during fast replay;
-				// the host-clock debounce may only delay ordinary updates.
-				self.last_cut = None;
+			match slot {
+				Slot::Pending => {
+					if let Some(pending) = self.pending.remove(&id) {
+						self.retained -= weight(&pending.sections);
+					}
+				}
+				Slot::Active => {
+					if let Some(active) = self.active.remove(&id) {
+						self.retained -= weight(&active.sections);
+					}
+					self.dirty = true;
+					// Retraction is due on the program clock even during fast replay;
+					// the host-clock debounce may only delay ordinary updates.
+					self.last_cut = None;
+				}
 			}
 		}
+	}
+
+	/// Refuse the table for the rest of the import: drop everything it holds, and retract its
+	/// snapshot at the next flush, without waiting out the debounce.
+	fn refuse(&mut self) {
+		self.active.clear();
+		self.pending.clear();
+		self.expiry.clear();
+		self.retained = 0;
+		self.refused = true;
+		self.dirty = true;
+		self.last_cut = None;
 	}
 
 	/// Cut a snapshot group: the complete active set, one frame per sub-table, an
@@ -463,9 +571,8 @@ impl Entry {
 	}
 }
 
-/// The program clock SI ages on, admitted as whole PES are placed: SI before the first
-/// PCR, or past it with no interval to extrapolate from, is dropped, so a source cannot
-/// hold SI by withholding its clock.
+/// The program clock SI ages on. It starts at the first PCR: SI before it has no time to age
+/// from and is dropped, as a whole PES before it is.
 ///
 /// A valid PCR interval (forward, at most [`MAX_INTERVAL`]) advances it by its own ticks and
 /// joins the measured multiplex rate. Any other, a stalled or rewound PCR, a corrupt jump, or
@@ -473,16 +580,21 @@ impl Entry {
 /// So does the interval still open past the last PCR, once it outruns any valid one: until
 /// then the next PCR may yet close it, and a burst above the average rate must not retire SI
 /// early. A valid interval that closes a longer open one keeps what the open one charged, so
-/// PCR silence ages SI whatever step resumes it.
-/// The rate pools every valid interval rather than reading the catalog's `mux_rate`, which
-/// a variable-rate source leaves unset.
+/// PCR silence ages SI whatever step resumes it. Before any valid interval measures a rate,
+/// nothing is extrapolated: SI between the first two PCRs ages from the first, and a source
+/// that withholds its clock to hold SI is held to [`BUDGET`] instead.
+///
+/// The rate pools every valid interval since the last clock break or PCR PID change, rather
+/// than reading the catalog's `mux_rate`, which a variable-rate source leaves unset. A break
+/// can join another multiplex (a splice, a restarted encoder), so the new clock measures its
+/// own rate once the interval across the break is charged at the old one.
 #[derive(Default)]
 struct Clock {
 	/// Ticks elapsed through the last PCR.
 	elapsed: u64,
 	/// The last PCR (`None` past a clock break) and the input packet count at it.
 	last: Option<(Option<u64>, u64)>,
-	/// Ticks and packets over every valid interval.
+	/// Ticks and packets over every valid interval since the last clock break.
 	measured: (u64, u64),
 }
 
@@ -507,11 +619,15 @@ impl Clock {
 				None => extrapolated,
 			};
 			self.elapsed = self.elapsed.saturating_add(ticks);
+			if last.is_none() {
+				self.measured = (0, 0);
+			}
 		}
 		self.last = Some((Some(pcr), count));
 	}
 
-	/// The clock broke or changed PID: the interval across it is extrapolated.
+	/// The clock broke or changed PID: the interval across it is extrapolated, and the rate
+	/// measured afresh past it.
 	fn discontinuity(&mut self) {
 		if let Some((pcr, _)) = &mut self.last {
 			*pcr = None;
@@ -525,10 +641,10 @@ impl Clock {
 			.then(|| u64::try_from(u128::from(packets) * u128::from(ticks) / u128::from(total)).unwrap_or(u64::MAX))
 	}
 
-	/// The clock at input packet `count`, or `None` when it cannot place SI there.
+	/// The clock at input packet `count`, or `None` before the first PCR.
 	fn at(&self, count: u64) -> Option<Duration> {
 		let (_, at) = self.last?;
-		let open = self.extrapolate(count - at)?.saturating_sub(MAX_INTERVAL);
+		let open = self.extrapolate(count - at).unwrap_or(0).saturating_sub(MAX_INTERVAL);
 		let ticks = self.elapsed.saturating_add(open);
 		Some(Duration::from_secs(ticks / PCR_HZ) + Duration::from_nanos((ticks % PCR_HZ) * 1_000 / 27))
 	}
@@ -553,6 +669,23 @@ pub(super) struct Capture<E: crate::catalog::hang::CatalogExt> {
 	/// The selected program_number, which is the service_id of the only service
 	/// carried; `None` captures every service.
 	program: Option<u16>,
+	/// The [`weight`] every entry retains, at most [`BUDGET`].
+	retained: usize,
+}
+
+/// What became of a section handed to [`Capture::section`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Fold {
+	/// Captured, or passed over as SI the import does not carry: a next-version section, a
+	/// Stuffing Table, another service's EIT, or a section of a table already refused.
+	Kept,
+	/// Dropped before the first PCR: the program clock cannot place it ([`Clock`]).
+	Unplaced,
+	/// Dropped for a CRC-32 that does not match.
+	Corrupt,
+	/// Captured, and it took the capture past [`BUDGET`], so the largest table, on PID `pid`, was
+	/// refused for the rest of the import.
+	Refused { pid: u16 },
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
@@ -569,6 +702,7 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 			clock: Clock::default(),
 			now: Duration::ZERO,
 			program: None,
+			retained: 0,
 		}
 	}
 
@@ -600,19 +734,26 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 
 	/// Fold one completed section from `pid`, completed by input packet `count`, into its
 	/// `(pid, table_id)` entry, creating the entry on first sight of the pair.
-	///
-	/// Returns `false` when the program clock cannot place it ([`Clock`]): it is dropped,
-	/// for the caller to count unplaced.
-	pub fn section(&mut self, pid: u16, section: Bytes, count: u64) -> bool {
+	pub fn section(&mut self, pid: u16, section: Bytes, count: u64) -> Fold {
 		let Some(&table_id) = section.first() else {
-			return true;
+			return Fold::Kept;
 		};
+		if table_id == STUFFING {
+			return Fold::Kept;
+		}
+		// A corrupt section is dropped before anything reads it, so the last good generation
+		// stays, and a rebuilt SDT's fresh CRC never certifies corruption the source's flags.
+		// EN 300 468 defines every table_id 0x40-0x6F long-form, so one whose syntax bit reads
+		// clear is checked too: its CRC covers that bit.
+		if (long_form(&section) || matches!(table_id, 0x40..=0x6F | TOT)) && !psi::crc_ok(&section) {
+			return Fold::Corrupt;
+		}
 		// A next-version section (current_next_indicator clear) describes a future
 		// state, not the current one; carrying it would need a second generation slot
 		// per sub-table for a table nothing re-emits, so it is dropped until the
 		// version becomes current.
 		if long_form(&section) && section[5] & 0x01 == 0 {
-			return true;
+			return Fold::Kept;
 		}
 		// EIT actual (now/next and schedule) is keyed by service_id: another
 		// service's sub-table describes a program this import does not carry.
@@ -621,32 +762,64 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 			&& matches!(table_id, 0x4E | 0x50..=0x5F)
 			&& !matches!(identity(&section), Identity::Sub { ext, .. } if ext == program)
 		{
-			return true;
-		}
-
-		let service = self.program.filter(|_| (pid, table_id) == (SDT_PID, SDT_ACTUAL));
-		// The rebuilt SDT gets a fresh CRC, which would certify corruption the
-		// source's CRC flags; dropping the section keeps the last good generation.
-		if service.is_some() && !psi::crc_ok(&section) {
-			return true;
+			return Fold::Kept;
 		}
 		if !self.advance(count) {
-			return false;
+			return Fold::Unplaced;
 		}
-		let entry = self.entries.entry((pid, table_id)).or_insert_with(|| Entry {
-			track: None,
-			interval: catalog::si_interval(table_id),
-			service,
-			active: BTreeMap::new(),
-			pending: BTreeMap::new(),
-			expiry: BTreeSet::new(),
-			dirty: false,
-			populated: false,
-			advertised: false,
-			last_cut: None,
-		});
+		let service = self.program.filter(|_| (pid, table_id) == (SDT_PID, SDT_ACTUAL));
+		let entry = self
+			.entries
+			.entry((pid, table_id))
+			.or_insert_with(|| Entry::new(catalog::si_interval(table_id), service));
+		if entry.refused {
+			return Fold::Kept;
+		}
+		let before = entry.retained;
 		entry.section(section, self.now);
-		true
+		self.retained = self.retained - before + entry.retained;
+		match self.enforce() {
+			Some(pid) => Fold::Refused { pid },
+			None => Fold::Kept,
+		}
+	}
+
+	/// Refuse the table retaining the most once the capture outgrows [`BUDGET`], returning its
+	/// PID.
+	///
+	/// One refusal always suffices: a fold grows the capture by at most one section and its
+	/// generation, less than the largest of the `SI_PIDS × 256` tables holds once the capture
+	/// is over (checked at compile time beside [`SECTION_COST`]).
+	fn enforce(&mut self) -> Option<u16> {
+		if self.retained <= BUDGET {
+			return None;
+		}
+		// Generations the clock already retired still count until the next flush expires them,
+		// and refusing over them would refuse a table the live SI fits beside.
+		for entry in self.entries.values_mut() {
+			let before = entry.retained;
+			entry.expire(self.now);
+			self.retained = self.retained - before + entry.retained;
+		}
+		if self.retained <= BUDGET {
+			return None;
+		}
+		let (&(pid, table_id), entry) = self
+			.entries
+			.iter_mut()
+			.max_by_key(|(_, entry)| entry.retained)
+			.expect("a capture over budget holds a table");
+		tracing::warn!(
+			pid,
+			table_id,
+			retained = entry.retained,
+			budget = BUDGET,
+			"refused an SI table: the capture outgrew its budget"
+		);
+		self.retained -= entry.retained;
+		entry.refuse();
+		debug_assert!(self.retained <= BUDGET, "one refusal brings the capture within budget");
+		Some(pid)
 	}
 
 	/// Cut snapshot groups for the dirty entries, then advertise each entry whose
@@ -661,7 +834,9 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 		// The max age this catalog mints media with, which its SI shares.
 		let max_age = self.catalog.track_info(hang::catalog::PRIORITY.catalog).max_age;
 		for (key, entry) in self.entries.iter_mut() {
+			let before = entry.retained;
 			entry.expire(self.now);
+			self.retained = self.retained - before + entry.retained;
 			if !entry.dirty {
 				continue;
 			}
@@ -846,26 +1021,67 @@ mod tests {
 		let mut mux = Mux::default();
 		mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x1ff, &[], 0);
 		let sdt = psi::section(0x42, 1, 0, 0, 0, &[0, 1, 0xff]);
-		// Before the first PCR, and past it with no interval to extrapolate from, the program
-		// clock cannot age SI, so it is dropped as an unplaced whole PES is.
+		// Before the first PCR the program clock has no time to age SI from, so it is dropped as
+		// an unplaced whole PES is.
 		mux.section(0x11, &sdt);
 		mux.packet(0x1ff, Flags::pcr(0));
-		mux.section(0x11, &sdt);
 		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 		let row = &import.stats().streams[&0x11];
-		assert_eq!((row.track.as_str(), row.unplaced), (".si", 2));
-		mux.packet(0x1ff, Flags::pcr(40 * 27_000));
+		assert_eq!((row.track.as_str(), row.unplaced), (".si", 1));
+		// Past it, SI ages from the first PCR before any interval measures the rate.
 		mux.section(0x11, &sdt);
 		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.contains_key(&0x11));
-		assert_eq!(import.stats().streams[&0x11].unplaced, 2);
+		assert_eq!(import.stats().streams[&0x11].unplaced, 1);
 		// Accepted PCR intervals move the program clock; no video PTS or host time passes.
-		for n in 2..=52 {
+		for n in 1..=51 {
 			mux.packet(0x1ff, Flags::pcr(n * 40 * 27_000));
 			import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		}
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
+	}
+
+	/// A PCR the PMT names only after it arrived still starts the SI clock.
+	#[kio::test]
+	async fn a_pcr_before_its_pmt_places_si() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = super::super::Import::new(broadcast, catalog.reserve());
+		let mut mux = Mux::default();
+		mux.packet(0x1ff, Flags::pcr(0));
+		mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x1ff, &[], 0);
+		mux.section(0x11, &psi::section(0x42, 1, 0, 0, 0, &[0, 1, 0xff]));
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
+		assert!(catalog.snapshot().ext.mpegts.si.contains_key(&0x11));
+	}
+
+	/// A section failing its CRC-32 is damage on its SI PID's row, and never reaches the
+	/// capture.
+	#[kio::test]
+	async fn corrupt_si_counts_as_damage_on_its_pid() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = super::super::Import::new(broadcast, catalog.reserve());
+		let mut mux = Mux::default();
+		let mut sdt = psi::section(0x42, 1, 0, 0, 0, &[0, 1, 0xff]);
+		sdt[9] ^= 0x01;
+		mux.pat(&[(1, 0x20)])
+			.pmt(0x20, 1, 0x1ff, &[], 0)
+			.packet(0x1ff, Flags::pcr(0))
+			.section(0x11, &sdt);
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
+		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
+		let row = &import.stats().streams[&0x11];
+		assert_eq!((row.track.as_str(), row.damaged, row.unplaced), (".si", 1, 0));
 	}
 	fn capture() -> (Capture<catalog::Ext>, crate::catalog::Producer<catalog::Ext>) {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -918,7 +1134,7 @@ mod tests {
 		}
 
 		fn section(&self, capture: &mut Capture<catalog::Ext>, pid: u16, section: Bytes) {
-			assert!(capture.section(pid, section, self.count), "placed");
+			assert_eq!(capture.section(pid, section, self.count), Fold::Kept);
 		}
 	}
 
@@ -960,28 +1176,211 @@ mod tests {
 		);
 	}
 
+	/// A sub-table assembles one generation at a time: a section of another version starts it
+	/// over, however the versions alternate, and renewal replaces its one deadline.
 	#[kio::test]
-	async fn pending_renewal_replaces_its_deadline_without_renewing_other_versions() {
+	async fn another_version_supersedes_the_generation_assembling() {
 		let (mut capture, _) = capture();
 		let mut input = Input::new(&mut capture);
+		// A reduced SDT never commits complete-as-observed, so repetitions only renew.
 		capture.select(1);
-		for version in [0, 1] {
+		let id = Identity::Sub { ext: 1, scope: 0 };
+		for version in [0, 1, 0, 1] {
 			input.section(&mut capture, 0x11, section(0x42, 1, version, 2));
+			let entry = &capture.entries[&(0x11, 0x42)];
+			assert_eq!(entry.pending[&id].version, version);
+			assert_eq!((entry.pending.len(), entry.expiry.len()), (1, 1));
+			assert_eq!(entry.retained, weight(&entry.pending[&id].sections));
 		}
 		input.to(&mut capture, Duration::from_millis(1500));
 		for _ in 0..1000 {
-			input.section(&mut capture, 0x11, section(0x42, 1, 0, 2));
+			input.section(&mut capture, 0x11, section(0x42, 1, 1, 2));
 		}
-		assert_eq!(capture.entries[&(0x11, 0x42)].expiry.len(), 2);
-		input.to(&mut capture, Duration::from_millis(2100));
+		assert_eq!(capture.entries[&(0x11, 0x42)].expiry.len(), 1);
+		input.to(&mut capture, Duration::from_millis(3500));
 		capture.flush(Timestamp::ZERO, false).unwrap();
-		let entry = &capture.entries[&(0x11, 0x42)];
-		assert_eq!(entry.pending.len(), 1);
-		assert!(entry.pending.contains_key(&(Identity::Sub { ext: 1, scope: 0 }, 0)));
-		assert_eq!(entry.expiry.len(), 1);
+		assert_eq!(
+			capture.entries[&(0x11, 0x42)].pending.len(),
+			1,
+			"the deadline is inclusive"
+		);
 		input.to(&mut capture, Duration::from_millis(3501));
 		capture.flush(Timestamp::ZERO, false).unwrap();
 		assert!(capture.entries[&(0x11, 0x42)].pending.is_empty());
+		assert_eq!((capture.entries[&(0x11, 0x42)].retained, capture.retained), (0, 0));
+	}
+
+	/// Every section that carries a CRC-32 is checked before anything reads it: a corrupt
+	/// revision never displaces the good generation, on a long-form table or the TOT, while the
+	/// TDT, which carries none, is taken as it comes. A Stuffing Table is filler, never a table.
+	#[kio::test]
+	async fn corrupt_sections_and_stuffing_never_reach_a_table() {
+		let (mut capture, _) = capture();
+		let input = Input::new(&mut capture);
+		let good = section(0x40, 1, 0, 0);
+		input.section(&mut capture, 0x10, good.clone());
+		let mut corrupt = section(0x40, 1, 1, 0).to_vec();
+		corrupt[9] ^= 0x01;
+		assert_eq!(capture.section(0x10, corrupt.into(), input.count), Fold::Corrupt);
+		let nit = &capture.entries[&(0x10, 0x40)];
+		assert!(nit.pending.is_empty());
+		assert_eq!(nit.active[&Identity::Sub { ext: 1, scope: 0 }].sections[&0], good);
+		// A long-form table whose syntax bit was damaged clear is still checked.
+		let mut short = section(0x42, 1, 0, 0).to_vec();
+		short[1] &= 0x7f;
+		assert_eq!(capture.section(0x11, short.into(), input.count), Fold::Corrupt);
+		assert!(!capture.entries.contains_key(&(0x11, 0x42)));
+
+		let tot = |utc: u8| {
+			let mut tot = vec![0x73, 0x70, 11, 0xe7, 0x7b, 0x12, 0x00, utc, 0xf0, 0x00];
+			tot.extend_from_slice(&CRC.checksum(&tot).to_be_bytes());
+			tot
+		};
+		input.section(&mut capture, 0x14, tot(0).into());
+		let mut corrupt = tot(1);
+		corrupt[7] = 2;
+		assert_eq!(capture.section(0x14, corrupt.into(), input.count), Fold::Corrupt);
+		assert_eq!(
+			capture.entries[&(0x14, 0x73)].active[&Identity::Table].sections[&0],
+			tot(0)
+		);
+		// A TDT has no CRC to fail.
+		input.section(
+			&mut capture,
+			0x14,
+			Bytes::from(vec![0x70, 0x70, 5, 0xe7, 0x7b, 0x12, 0x00, 0x00]),
+		);
+		assert_eq!(capture.entries[&(0x14, 0x70)].active.len(), 1);
+
+		for pid in catalog::SI_PIDS.iter().copied() {
+			input.section(
+				&mut capture,
+				pid,
+				Bytes::from(vec![0x72, 0x70, 4, 0xff, 0xff, 0xff, 0xff]),
+			);
+			assert!(!capture.entries.contains_key(&(pid, STUFFING)), "{pid:#x}");
+		}
+	}
+
+	/// Every entry's incremental [`Entry::retained`] against a recount from what it holds, the
+	/// capture's total against their sum, and one deadline per generation.
+	fn check_retained(capture: &Capture<catalog::Ext>) {
+		let mut total = 0;
+		for entry in capture.entries.values() {
+			let recount = entry
+				.active
+				.values()
+				.map(|generation| weight(&generation.sections))
+				.sum::<usize>()
+				+ entry
+					.pending
+					.values()
+					.map(|pending| weight(&pending.sections))
+					.sum::<usize>();
+			assert_eq!(entry.retained, recount);
+			assert_eq!(entry.expiry.len(), entry.active.len() + entry.pending.len());
+			total += recount;
+		}
+		assert_eq!(capture.retained, total);
+		assert!(capture.retained <= BUDGET);
+	}
+
+	/// The capture's accounting follows every path a generation takes (assembled, superseded,
+	/// replaced with new bytes, committed whole or as observed and merged, renewed, expired),
+	/// checked against a recount after each step of a long pseudo-random input.
+	#[kio::test]
+	async fn retained_weight_matches_a_recount_through_every_transition() {
+		let (mut capture, _) = capture();
+		let mut input = Input::new(&mut capture);
+		let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+		let mut next = |range: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % range
+		};
+		for step in 0..20_000 {
+			let pid = [0x10, 0x11, 0x12, 0x14][next(4) as usize];
+			let section: Bytes = match next(8) {
+				// Short-form: a clock tick or a repetition.
+				0 => vec![0x70, 0x70, 5, 0, 0, 0, 0, next(3) as u8].into(),
+				_ => {
+					let last = next(3) as u8;
+					let number = next(u64::from(last) + 1) as u8;
+					let body = vec![next(2) as u8; 1 + next(64) as usize];
+					psi::section(0x40 + next(3) as u8, next(4) as u16, next(3) as u8, number, last, &body).into()
+				}
+			};
+			assert_ne!(capture.section(pid, section, input.count), Fold::Unplaced);
+			if step % 64 == 0 {
+				input.step(&mut capture, next(1_000) * MS);
+				capture.flush(Timestamp::ZERO, true).unwrap();
+			}
+			check_retained(&capture);
+		}
+	}
+
+	/// A source that never lets its clock run cannot grow the capture past [`BUDGET`]: the
+	/// table holding the most is refused, retracted, and takes no more, while the rest carry on.
+	#[kio::test]
+	async fn a_flood_of_sub_tables_refuses_the_largest_table_alone() {
+		let (mut capture, catalog) = capture();
+		let input = Input::new(&mut capture);
+		input.section(&mut capture, 0x10, section(0x40, 1, 0, 0));
+		input.section(&mut capture, 0x12, section(0x4e, 0, 0, 0));
+		capture.flush(Timestamp::ZERO, true).unwrap();
+		assert_eq!(catalog.snapshot().ext.mpegts.si.len(), 2);
+		// Sub-tables that never complete, at one input position.
+		let body = vec![0; 4000];
+		let mut refused = None;
+		for id in 1..=u16::MAX {
+			match capture.section(0x12, psi::section(0x4e, id, 0, 0, 1, &body).into(), input.count) {
+				Fold::Kept => {}
+				Fold::Refused { pid } => {
+					refused = Some((id, pid));
+					break;
+				}
+				fold => panic!("{fold:?}"),
+			}
+			if id % 256 == 0 {
+				check_retained(&capture);
+			}
+		}
+		let (id, pid) = refused.expect("the flood outgrows the budget");
+		assert_eq!(pid, 0x12);
+		let per = GENERATION_COST + SECTION_COST + 12 + body.len();
+		assert!(usize::from(id) + 1 >= BUDGET / per, "refused only past the budget");
+		check_retained(&capture);
+		let eit = &capture.entries[&(0x12, 0x4e)];
+		assert!(eit.refused && eit.retained == 0);
+		// A refused table takes nothing more, even a section it would have committed.
+		input.section(&mut capture, 0x12, section(0x4e, 0, 1, 0));
+		assert_eq!(capture.entries[&(0x12, 0x4e)].retained, 0);
+		capture.flush(Timestamp::ZERO, false).unwrap();
+		let si = catalog.snapshot().ext.mpegts.si;
+		assert!(!si.contains_key(&0x12), "the refused table is retracted");
+		assert!(si[&0x10].contains_key(&0x40), "the others carry on");
+		assert!(!capture.entries[&(0x10, 0x40)].active.is_empty());
+	}
+
+	/// SI the clock retired, though no flush has expired it yet, never gets a live table refused.
+	#[kio::test]
+	async fn retired_si_expires_before_the_budget_refuses_a_table() {
+		let (mut capture, _) = capture();
+		let mut input = Input::new(&mut capture);
+		let body = vec![0; 4000];
+		let per = GENERATION_COST + SECTION_COST + 12 + body.len();
+		let mut id = 0;
+		while capture.retained + per <= BUDGET {
+			id += 1;
+			input.section(&mut capture, 0x12, psi::section(0x4e, id, 0, 0, 1, &body).into());
+		}
+		input.to(&mut capture, Duration::from_secs(120));
+		// Over budget counting the retired EIT, within it once that expires.
+		input.section(&mut capture, 0x10, psi::section(0x40, 1, 0, 0, 0, &body).into());
+		assert!(capture.entries.values().all(|entry| !entry.refused));
+		assert!(capture.entries[&(0x12, 0x4e)].active.is_empty());
+		check_retained(&capture);
 	}
 
 	#[kio::test]
@@ -1053,31 +1452,55 @@ mod tests {
 	fn the_clock_counts_valid_intervals_and_extrapolates_the_rest() {
 		let mut clock = Clock::default();
 		let at = |clock: &Clock, count| clock.at(count).map(|t| t.as_millis());
+		assert_eq!(at(&clock, 0), None, "no PCR starts the clock");
 		clock.pcr(PCR_WRAP - 40 * MS, 0);
-		assert_eq!(at(&clock, 0), None, "no interval measures the rate");
+		// No interval measures the rate, so nothing is extrapolated: SI ages from this PCR.
+		assert_eq!(at(&clock, 0), Some(0));
+		assert_eq!(at(&clock, 1_000_000), Some(0));
 		// Across the wrap: 40 ms over 10 packets.
 		clock.pcr(0, 10);
 		assert_eq!(at(&clock, 10), Some(40));
-		// A stall, a rewind, a corrupt jump and a flagged break each charge the input they
-		// span at the measured rate, not their PCR values.
+		// A stall, a rewind and a corrupt jump each charge the input they span at the measured
+		// rate, not their PCR values.
 		clock.pcr(0, 20);
 		clock.pcr(PCR_WRAP - 1_000 * MS, 30);
 		clock.pcr(100_000 * MS, 40);
-		clock.discontinuity();
-		clock.pcr(40 * MS, 50);
-		assert_eq!(at(&clock, 50), Some(200));
+		assert_eq!(at(&clock, 40), Some(160));
 		// The interval still open is charged only once it outruns any valid interval.
-		assert_eq!(at(&clock, 50 + 250), Some(200));
-		assert_eq!(at(&clock, 50 + 260), Some(240));
-		clock.pcr(80 * MS, 60);
-		assert_eq!(at(&clock, 60), Some(240));
+		assert_eq!(at(&clock, 40 + 250), Some(160));
+		assert_eq!(at(&clock, 40 + 260), Some(200));
+		clock.pcr(100_040 * MS, 50);
+		assert_eq!(at(&clock, 50), Some(200));
 		// Ten seconds of PCR silence, then a valid step: the silence stays charged and the
 		// clock runs on from there rather than freezing until the PCR catches up.
-		assert_eq!(at(&clock, 60 + 2_500), Some(9_240));
-		clock.pcr(120 * MS, 2_560);
+		assert_eq!(at(&clock, 50 + 2_500), Some(9_200));
+		clock.pcr(100_080 * MS, 2_550);
+		assert_eq!(at(&clock, 2_550), Some(9_200));
+		clock.pcr(100_120 * MS, 2_560);
 		assert_eq!(at(&clock, 2_560), Some(9_240));
-		clock.pcr(160 * MS, 2_570);
-		assert_eq!(at(&clock, 2_570), Some(9_280));
+	}
+
+	/// Past a clock break the rate is measured afresh: the multiplex across it may run at
+	/// another, and the old one would misjudge how long the input past the next PCR spans.
+	#[test]
+	fn a_clock_break_measures_the_rate_afresh() {
+		let mut clock = Clock::default();
+		let at = |clock: &Clock, count| clock.at(count).map(|t| t.as_millis());
+		// 40 ms per 10 packets for four seconds.
+		for n in 0..=100 {
+			clock.pcr(n * 40 * MS, n * 10);
+		}
+		assert_eq!(at(&clock, 1_000), Some(4_000));
+		// The interval across the break is charged at the old rate.
+		clock.discontinuity();
+		clock.pcr(7 * MS, 1_010);
+		assert_eq!(at(&clock, 1_010), Some(4_040));
+		// Unmeasured past the break, the open interval charges nothing.
+		assert_eq!(at(&clock, 1_010 + 10_000), Some(4_040));
+		// 40 ms per 100 packets now: two seconds of silence span 5,000 packets, not 500.
+		clock.pcr(47 * MS, 1_110);
+		assert_eq!(at(&clock, 1_110), Some(4_080));
+		assert_eq!(at(&clock, 1_110 + 5_000), Some(4_080 + 2_000 - 1_000));
 	}
 
 	#[test]

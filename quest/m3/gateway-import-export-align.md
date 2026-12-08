@@ -16,4 +16,4 @@ Public API: breaking in `moq-srt`, `moq-rtmp`, `moq-rtsp`, and `moq-webrtc` (lan
 
 ## Waiting
 
-- Maintainer (action): once [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) lands, run a dedicated `/quest-plan` session to audit and settle the exact target `Import`/`Export` signatures across `moq-srt`, `moq-rtmp`, `moq-rtsp`, and `moq-webrtc` (and open `phase = "api"`) before implementation starts (verify: target API is recorded in Plan and this wait is deleted).
+- Maintainer (action): once [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) lands, run a dedicated `/quest-plan` session to audit and settle the exact target `Import`/`Export` signatures across `moq-srt`, `moq-rtmp`, `moq-rtsp`, and `moq-webrtc` (and open `phase = "breaking"`) before implementation starts (verify: target API is recorded in Plan and this wait is deleted).

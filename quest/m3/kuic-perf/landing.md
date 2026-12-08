@@ -6,7 +6,7 @@ Right after a landing that can move kuic's counts reaches `main`, an exact
 instruction count of kuic's counted rows runs against that landing's
 parent. A row over the bound (beyond any row-specific increase explicitly
 accepted on that PR) names that PR, its moved rows, and the
-functions that moved, and files a `0-urgent` quest, without a bisect. Nothing
+functions that moved, and files a `0` quest, without a bisect. Nothing
 gates the merge queue.
 
 Non-goals: hardware counters or wall-clock timing per landing (the
@@ -60,20 +60,20 @@ Guidance, for the implementer to confirm against the tree:
 - **A miss** names the PR (from the squash commit's subject), the rows,
   and the functions that moved (Callgrind diff of the symbol builds), and
   fails the workflow. Kixel Quest's `quest land` files that red run in
-  `0-urgent` (the first milestone in `comparePaths` order), the way it files a red release check or Nightly batch suite: today
+  `0` (the first milestone in `comparePaths` order), the way it files a red release check or Nightly batch suite: today
   it files only those two, so this quest extends kixel-ai/quest's
   [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
   filer to the landing count (a kixel-ai/quest PR, or an issue there if
-  it cannot land one). The questline's `0-urgent` list in `quest/README.md` names
+  it cannot land one). The questline's `0` list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
   a maintainer accepts it by deleting it with the decision recorded. Decided
-  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0-urgent`
+  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0`
   filing only for the specific rows and instruction increases covered by an
   accepted cost decision posted by a write-access maintainer (in a PR review or
   comment, never plain PR body text; this decision's own rule, refining `rs/kuic/AGENTS.md:11`'s "accepted by a maintainer on the PR");
   any row over the bound beyond its accepted allowance, or any unaccepted row,
-  still fails the workflow and files a `0-urgent` quest (rejected: skipping
-  the whole landing on any acceptance marker; filing `0-urgent` even on
+  still fails the workflow and files a `0` quest (rejected: skipping
+  the whole landing on any acceptance marker; filing `0` even on
   already-accepted rows).
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
@@ -90,7 +90,7 @@ Guidance, for the implementer to confirm against the tree:
   far above the 1% bound.
 
 Verify on the real surface: land a scratch change that adds a loop to one
-counted kuic row and check its `0-urgent` quest names that PR within minutes, then
+counted kuic row and check its `0` quest names that PR within minutes, then
 revert it and check the revert's count passes; and check a landing outside
 the trigger runs nothing.
 
