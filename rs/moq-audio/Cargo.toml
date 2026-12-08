@@ -188,8 +188,8 @@ objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCSharea
 # per-application audio, which cpal does not expose. `windows-core` is named
 # directly only because the `implement` macro expands to paths in it.
 [target.'cfg(target_os="windows")'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
-windows-core = { version = "0.62", optional = true }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
+windows-core = { version = "0.101", optional = true }
 
 [dev-dependencies]
 # Build the CLAP and VST3 test plugins in `examples/test_plugins/`.
