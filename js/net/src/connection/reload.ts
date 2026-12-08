@@ -2,7 +2,7 @@ import { Duration, type Instant, now, sleep } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
-import { ended, revision } from "../auth_session.ts";
+import { ended, renewCarried, revision } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
 import { ConnectTimeout, error, reason } from "../error.ts";
 import * as Path from "../path.ts";
@@ -511,7 +511,10 @@ export class Reload {
 			// A signed set belongs to its own dial: another session presenting it would spend it.
 			if (this.#dials) return;
 			const connection = effect.get(this.established);
-			if (connection) heldOf(connection)?.update(tokens);
+			if (!connection) return;
+			heldOf(connection)?.update(tokens);
+			// A moq-transport session's requests carry the new connection credential.
+			renewCarried(connection.auth, tokens[0]);
 		});
 
 		this.#url = this.#signals.computed((effect) => effect.get(this.url)?.href);
@@ -628,6 +631,8 @@ export class Reload {
 								signal,
 							},
 							reusing,
+							// A signed set is presented once, in SETUP: its requests carry nothing.
+							this.#dials !== undefined,
 						);
 					} catch (err) {
 						this.#setDialing(false);

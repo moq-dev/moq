@@ -1,6 +1,8 @@
 ---
 name: verify-failover
 description: Model-check multi-hop relay failover (`rs/moq-net/verify/failover/FailoverChain.tla`) with TLA+. Use when changing front switching, track finish, resume/backfill, mid-read recovery, or route-health standbys across relays in `rs/moq-net`.
+paths:
+  - "rs/moq-net/**"
 ---
 
 # Verify failover along a relay chain

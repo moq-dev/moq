@@ -6737,7 +6737,14 @@ fn decoders_cancel_while_resolving_a_sibling() {
 		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		audio.broadcast = Some(missing.clone());
 		catalog.audio.renditions.insert("audio".to_string(), audio);
-		let mut video = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		// H.264, which `openh264` decodes on every host, so the decoder opens and then waits on the
+		// sibling: a codec this build cannot decode would end the task before the cancel lands.
+		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+			in_band: true,
+			profile: 0x42,
+			constraints: 0,
+			level: 30,
+		});
 		video.broadcast = Some(missing);
 		catalog.video.renditions.insert("video".to_string(), video);
 	}
