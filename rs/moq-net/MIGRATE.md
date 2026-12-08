@@ -794,13 +794,11 @@ Rename these, which kept their behavior:
 
 A peer past the session's announce bound loses the session with `TooManyRequests`.
 Stream credit bounds its subscriptions and FETCHes.
-A lite-07 peer whose announced paths pass `announce_bytes` (16 MiB in all by default) does too.
-Raise both bounds for a large relay mesh.
+Raise the bound for a large relay mesh.
 
 ```rust
 let mut limits = session::Limits::default();
 limits.announces = 1_000_000;
-limits.announce_bytes = 256 << 20;
 let client = Client::new().with_limits(limits);
 ```
 
