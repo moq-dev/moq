@@ -578,7 +578,9 @@ passes it to the server, or to the `Admission`, unchanged.
 A server that predates `identity` ignores it. One that predates `embedded`
 reads it as `unknown` from 0.22.0 and refuses it before then, as
 [Auth server](#auth-server) describes, so upgrade a server before relying on
-either fact in its policy.
+either fact in its policy. `@moq/auth` parses `identity`, but its `Transport`
+union lacks `embedded` until the next API-breaking release, so a TypeScript server
+reads such a session as `unknown` and tells it apart by `identity` when one is set.
 
 ## Stream listeners
 

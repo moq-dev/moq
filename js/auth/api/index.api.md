@@ -801,7 +801,6 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		value: ZodMiniString<string>;
 	}, $strip>>;
 	transport: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
-		embedded: "embedded";
 		http: "http";
 		quic: "quic";
 		rtmp: "rtmp";
@@ -845,7 +844,6 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		value: ZodMiniString<string>;
 	}, $strip>>;
 	transport: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
-		embedded: "embedded";
 		http: "http";
 		quic: "quic";
 		rtmp: "rtmp";
@@ -889,7 +887,6 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		value: ZodMiniString<string>;
 	}, $strip>>;
 	transport: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
-		embedded: "embedded";
 		http: "http";
 		quic: "quic";
 		rtmp: "rtmp";
@@ -939,7 +936,6 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		value: ZodMiniString<string>;
 	}, $strip>>;
 	transport: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
-		embedded: "embedded";
 		http: "http";
 		quic: "quic";
 		rtmp: "rtmp";
@@ -1017,7 +1013,6 @@ export const TokenSchema: ZodMiniObject<{
 export type Transport = infer<typeof TransportSchema>;
 
 export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<ZodMiniEnum<{
-	embedded: "embedded";
 	http: "http";
 	quic: "quic";
 	rtmp: "rtmp";

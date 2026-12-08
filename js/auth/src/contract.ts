@@ -53,26 +53,16 @@ const RefusalRootSchema = z.pipe(
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
 
 /**
- * How a session reached the relay; `http` is a one-shot request on the relay's web listener, and
- * `embedded` a transport the application embedding the relay accepts sessions on itself.
+ * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
+ *
+ * Rust's `moq_auth::Transport` also has `embedded`, a transport the application embedding the
+ * relay accepts sessions on itself. This union lacks it until the next API-breaking release, so
+ * such a session parses as `unknown` here; its `identity`, when set, still tells it apart.
  */
 export const TransportSchema = z.pipe(
 	z.string(),
 	z.catch(
-		z.enum([
-			"quic",
-			"websocket",
-			"tcp",
-			"tls",
-			"unix",
-			"http",
-			"rtmp",
-			"srt",
-			"webrtc",
-			"webtransport",
-			"embedded",
-			"unknown",
-		]),
+		z.enum(["quic", "websocket", "tcp", "tls", "unix", "http", "rtmp", "srt", "webrtc", "webtransport", "unknown"]),
 		"unknown",
 	),
 );

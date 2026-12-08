@@ -127,13 +127,14 @@ test("a SETUP token parses as the Rust vector", () => {
 });
 
 test("an embedded session parses as the Rust vector, with its verified identity", () => {
-	// What `moq_auth::Request` serializes an embedder's session to.
+	// What `moq_auth::Request` serializes an embedder's session to. The union lacks `embedded`
+	// until the next API-breaking release, so it reads as `unknown`, and `identity` survives.
 	const request = RequestSchema.parse(
 		JSON.parse(
 			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
 		),
 	);
-	expect(request.transport).toBe("embedded");
+	expect(request.transport).toBe("unknown");
 	expect(request.identity).toBe("ed25519:9c41");
 
 	// A relay that predates the field sends none.
