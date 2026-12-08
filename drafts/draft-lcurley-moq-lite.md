@@ -342,7 +342,7 @@ Publishers SHOULD omit hidden claims unless `ANNOUNCE_REQUEST` set `Hidden = 1` 
 Hiding affects discovery only, never authorization or direct `SUBSCRIBE`/`TRACK` resolution.
 
 ## Claims (Non-Routing Sessions) {#claims}
-On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity)` matching requested prefixes (selecting the best claim by highest `Epoch` > not `Unavailable` > non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
+On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity)` matching requested prefixes (selecting the best claim by smallest `Above` > highest `Epoch` > not `Unavailable` > non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
 A second live `ANNOUNCE_START` for an already-live `(path, Identity)` on the same stream is a `PROTOCOL_VIOLATION`.
 
 - **Grant clamping**: a claim is filed at its prefix if the holding grant covers it, otherwise clamped to each grant prefix beneath it with `Above` equal to the segment distance, and presented no broader than filed.
