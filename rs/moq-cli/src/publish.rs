@@ -207,7 +207,7 @@ impl PublishDecoder {
 	/// accumulating buffer.
 	///
 	/// A TS import whose source changed returns the change before reading on; see
-	/// [`ts::Republish::decode`].
+	/// [`ts::Republish::decode_at`].
 	fn decode_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<Option<ts::Republished>> {
 		match self {
 			Self::H264 { split, import } => {

@@ -349,7 +349,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					offset.apply(pts)?;
 					return Ok(offset);
 				}
-				// An unset host wall clock refuses the placement, leaving the clock to arrival.
+				// A clock with no wall mapping (a host wall clock not yet set) refuses the placement,
+				// leaving the clock to arrival.
 				Err(err) => tracing::debug!(?sent, %err, "send time refused; anchoring the clock at arrival"),
 			}
 		}
