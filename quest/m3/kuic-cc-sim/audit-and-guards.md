@@ -26,10 +26,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Build deterministic cross-stack bufferbloat CC simulator in bench/cc-sim](/quest/m3/kuic-cc-sim/harness.md) - produces the initial cross-stack scorecard and `_ablation` toggles this quest audits and guards against
-
 ## Closes
 
 - [#11016](https://github.com/moq-dev/moq/issues/11016)

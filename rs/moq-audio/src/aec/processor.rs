@@ -240,6 +240,16 @@ impl Processor {
 		self.capture
 	}
 
+	/// Interleaved microphone samples held between calls, by which
+	/// [`process_capture`](Self::process_capture)'s output trails its input.
+	///
+	/// The output only ever pads with silence to make up for samples held back, so since the
+	/// last [`clear_buffers`](Self::clear_buffers) the delay equals what is held now.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	pub(super) fn capture_delay(&self) -> usize {
+		self.capture_pending.len() + self.capture_processed.len()
+	}
+
 	/// Return the latest echo-cancellation measurements.
 	pub fn statistics(&self) -> Stats {
 		Stats::from_sonora(self.inner.statistics())

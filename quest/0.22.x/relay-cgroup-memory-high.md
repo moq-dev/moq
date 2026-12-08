@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10945](https://github.com/moq-dev/moq/issues/10945)
-
-## Related
-
-- [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - sibling cache eviction quest that left `memory.high` sizing out of scope

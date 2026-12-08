@@ -1,6 +1,8 @@
 ---
 name: verify-failover
 description: Model-check multi-hop relay failover (`rs/moq-net/verify/failover/FailoverChain.tla`) with TLA+. Use when changing front switching, track finish, resume/backfill, mid-read recovery, or route-health standbys across relays in `rs/moq-net`.
+paths:
+  - "rs/moq-net/**"
 ---
 
 # Verify failover along a relay chain
@@ -37,22 +39,22 @@ Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/te
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
-| `rs/moq-net/src/model/resume.rs` `Reader::sync`, `boundary`, `Copy::cap`, `backfill_gaps`, `Producer::subscription`; `rs/moq-net/src/model/track/demand.rs` the folded `cap` | `Boundary`, `CapAt`, `StopAt`, `Stopped`, `Unstopped`, `ResumeAsk`, `Demand`, `Moved`, `Switch`, `Subscribe`, `Frame` |
-| `rs/moq-net/src/model/resume.rs` `Reader::resume_at`, `held_at`, `Resumed`; `rs/moq-net/src/model/track.rs` `Consumer::lend_head`, the loan taken in `create_group_at` | `Resume`, `Lend`, `HandOut` |
-| `rs/moq-net/src/model/resume.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track.rs` a recovery outliving the track's finish | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
-| `rs/moq-net/src/model/resume.rs` `Reader::let_go`, `Copy::retains`, `Producer::park` | `LetGo`, `Park` |
-| `rs/moq-net/src/model/resume.rs` `Recover::wants`, `poll`, `held`, `poll_serving` | `Recover`, `Holders`, `Exhausted`, `Abort` |
-| `rs/moq-net/src/model/resume.rs` `Recover::poll_fetch`, `Fetching`; `rs/moq-net/src/model/track.rs` `fetch_group` | `Ask` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::sync`, `boundary`, `backfill_gaps`; `rs/moq-net/src/model/resume/copy.rs` `Copy::cap`; `rs/moq-net/src/model/resume.rs` `Producer::subscription`; `rs/moq-net/src/model/track/demand.rs` the folded `cap` | `Boundary`, `CapAt`, `StopAt`, `Stopped`, `Unstopped`, `ResumeAsk`, `Demand`, `Moved`, `Switch`, `Subscribe`, `Frame` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::resume_at`, `held_at`, `Resumed`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::lend_head`; `rs/moq-net/src/model/track/producer.rs` the loan taken in `create_group_at` | `Resume`, `Lend`, `HandOut` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track/state.rs` a recovery outliving the track's finish | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::let_go`; `rs/moq-net/src/model/resume/copy.rs` `Copy::retains`; `rs/moq-net/src/model/resume.rs` `Producer::park` | `LetGo`, `Park` |
+| `rs/moq-net/src/model/resume/recover.rs` `Recover::wants`, `poll`, `held`, `poll_serving` | `Recover`, `Holders`, `Exhausted`, `Abort` |
+| `rs/moq-net/src/model/resume/recover.rs` `Recover::poll_fetch`; `rs/moq-net/src/model/resume/fetch.rs` `Fetching`; `rs/moq-net/src/model/track/consumer.rs` `fetch_group` | `Ask` |
 | `rs/moq-net/src/model/front.rs` `track_ended`, `Action::Finish`; `rs/moq-net/src/model/origin.rs` `TrackIo::end` | `FrontFinish`, `Whole` |
 | `rs/moq-net/src/model/front.rs` failover and its unroutable end, `Action::Reroute` | `Switch`, `FrontFail` |
 | `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
-| `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
-| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track.rs` `Consumer::owed_from`, `TrackState::owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
+| `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track/producer.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
+| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::owed_from`; `rs/moq-net/src/model/track/state.rs` `owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
 | `rs/moq-net/tests/integration/route_health.rs` `Stall` | `Stall`, `Flows`, `Stuck` |
 
 ## Not covered
