@@ -1415,6 +1415,49 @@ mod tests {
 		round_trip(encoder, decoder, "videotoolbox");
 	}
 
+	/// VideoToolbox's own encoder rules reordering out in its SPS, so the
+	/// VideoToolbox decoder returns each of its pictures from the call that fed
+	/// it, holding none back for reordering.
+	#[cfg(apple)]
+	#[test]
+	fn videotoolbox_streams_come_out_as_they_decode() {
+		for (encode, decode) in [
+			(crate::encode::Codec::H264, Codec::H264),
+			(crate::encode::Codec::H265, Codec::H265),
+		] {
+			let encoder = Encoder::new(&EncodeConfig {
+				backend: EncodeBackend::Named("videotoolbox".into()),
+				codec: encode,
+				..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+			});
+			// Intel models predating the HEVC encoder have none.
+			let Ok(mut encoder) = encoder else {
+				assert_eq!(decode, Codec::H265, "no VideoToolbox H.264 encoder");
+				eprintln!("skipping: no VideoToolbox H.265 hardware encoder available");
+				continue;
+			};
+			let mut decoder = backend::open(
+				&decode.into(),
+				&decode_config(super::Backend::Named("videotoolbox".into())),
+			)
+			.expect("videotoolbox decoder");
+			encoder.cut().unwrap();
+			for i in 0..10u64 {
+				for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+					let timestamp = encoded.timestamp;
+					let decoded = decoder
+						.decode_all(encoded.payload, timestamp, encoded.keyframe)
+						.unwrap();
+					assert_eq!(
+						decoded.iter().map(|frame| frame.timestamp).collect::<Vec<_>>(),
+						[timestamp],
+						"{decode:?} picture {i} was held back"
+					);
+				}
+			}
+		}
+	}
+
 	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
 	/// the render node the two share. Skips without a VA-API H.265 encoder, which
 	/// includes radeonsi at this size (its H.265 minimum width is 384).
