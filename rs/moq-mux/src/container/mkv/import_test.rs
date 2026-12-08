@@ -272,15 +272,31 @@ fn numeric_range_representable_values_keep_existing_conversion() {
 		assert_eq!((audio.sample_rate, audio.channel_count), (rate as u32, channels));
 	}
 
-	// Zero converts, but a catalog no reader would decode is refused rather than published.
+	// Zero converts, but a catalog no reader would decode is refused rather than published. Each
+	// alone, so one track's refusal can't mask another's.
+	for (track, what) in [
+		(track_entry_video_vp9(1, 0, 0), "a zero coded size"),
+		(track_entry_audio_mp3(1, 0.0, 2), "a zero sample rate"),
+		(track_entry_audio_mp3(1, 44_100.0, 0), "a zero channel count"),
+	] {
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![track])
+			.segment_end()
+			.build();
+		try_run(&data).expect_err(what);
+	}
+	// The same lone audio track with both fields set imports, so the refusals above are the zero.
 	let data = MkvBuilder::new()
 		.header("matroska")
 		.segment_start()
 		.info(1_000_000)
-		.tracks(vec![track_entry_video_vp9(1, 0, 0), track_entry_audio_mp3(2, 0.0, 0)])
+		.tracks(vec![track_entry_audio_mp3(1, 44_100.0, 2)])
 		.segment_end()
 		.build();
-	try_run(&data).expect_err("a zero coded size, sample rate, and channel count");
+	assert_eq!(run(&data).audio.renditions.len(), 1);
 }
 
 #[test]

@@ -826,9 +826,10 @@ impl<E: CatalogExt> Producer<E> {
 	/// stale catalog, and the next `modify` returns the error here.
 	/// Call [`Guard::commit`] to get the error back immediately instead.
 	///
-	/// A panic while the guard is held publishes nothing and puts the catalog back as the guard
-	/// found it, so a torn edit never reaches the wire. A guard opened while already unwinding,
-	/// such as in a cleanup `Drop`, publishes as usual.
+	/// A panic that unwinds through the guard while it is held publishes nothing and puts the
+	/// catalog back as the guard found it, so a torn edit never reaches the wire. A panic in the
+	/// extension's own `Clone` or `Serialize` while the guard publishes on drop is not undone. A
+	/// guard opened while already unwinding, such as in a cleanup `Drop`, publishes as usual.
 	///
 	/// The `sync.clock` is the producer's [`clock`](Self::clock). Writing a different one re-bases
 	/// the clock on it until something fixes the clock ([`Config::with_clock`], taking

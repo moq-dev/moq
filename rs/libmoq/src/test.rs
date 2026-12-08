@@ -6013,13 +6013,27 @@ fn track_request_encoded_after_the_broadcast_closes_is_refused() {
 		let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
 
 		let consume = consume_local(broadcast);
-		let frame_cb = Callback::new();
-		consume_track(consume, b"media", &frame_cb);
+		let frame_cb = ProtocolCallback::new();
+		let media = b"media";
+		id(unsafe {
+			moq_consume_track(
+				consume,
+				media.as_ptr() as *const c_char,
+				media.len(),
+				std::ptr::null(),
+				Some(protocol_callback),
+				frame_cb.ptr,
+			)
+		});
 
 		let request = id(request_cb.recv());
 		assert_eq!(moq_publish_close(broadcast), 0);
 		assert_eq!(encode(request), MOQ_ERROR_NOT_FOUND);
-		assert!(frame_cb.recv_terminal() < 0, "the subscription ended cleanly");
+		// `Unroutable`, which sends the subscriber to another route, not the encoder's `NotFound`.
+		let (code, protocol) = frame_cb.recv();
+		assert!(code < 0, "the subscription ended, got {code}");
+		let protocol = protocol.expect("the close carries its protocol code");
+		assert_eq!(protocol.kind, moq_protocol_kind::MOQ_PROTOCOL_KIND_UNROUTABLE as u32);
 		assert_eq!(request_cb.recv_terminal(), 0);
 		assert_eq!(moq_consume_close(consume), 0);
 		assert_eq!(moq_origin_close(origin), 0);

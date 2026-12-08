@@ -747,8 +747,13 @@ impl PadActor {
 			if self.pad.set_active(true).is_err() {
 				return Exit::Done;
 			}
-			begin(&self.pad, name, &play.shape.caps);
-			if obj.add_pad(&self.pad).is_err() {
+			// `add_pad` runs the application's `pad-added` handler, which may block on another
+			// element sharing this runtime, so the worker's other tasks move off it first.
+			let added = tokio::task::block_in_place(|| {
+				begin(&self.pad, name, &play.shape.caps);
+				obj.add_pad(&self.pad)
+			});
+			if added.is_err() {
 				return Exit::Done;
 			}
 			self.added = true;

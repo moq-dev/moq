@@ -227,8 +227,9 @@ pub struct Jwk {
 	pub algorithm: Algorithm,
 
 	/// The permitted operations, defaulting to sign and verify when `key_ops` is absent
-	/// (optional per RFC 7517 section 4.3). [`import`](Self::import) refuses an empty set.
-	#[serde(rename = "key_ops", default = "sign_verify")]
+	/// (optional per RFC 7517 section 4.3). [`import`](Self::import) refuses an empty set, and
+	/// serializing one fails, so no file is written that would not load.
+	#[serde(rename = "key_ops", default = "sign_verify", serialize_with = "serialize_operations")]
 	pub operations: HashSet<KeyOperation>,
 
 	/// The key material.
@@ -254,6 +255,15 @@ pub struct Jwk {
 
 fn sign_verify() -> HashSet<KeyOperation> {
 	[KeyOperation::Sign, KeyOperation::Verify].into()
+}
+
+fn serialize_operations<S: Serializer>(operations: &HashSet<KeyOperation>, serializer: S) -> Result<S::Ok, S::Error> {
+	if operations.is_empty() {
+		return Err(serde::ser::Error::custom(
+			"a key with no key_ops permits nothing and would not load",
+		));
+	}
+	operations.serialize(serializer)
 }
 
 /// Matches the minimum `@moq/auth` enforces, so a key that loads in one loads in the other.
@@ -881,10 +891,17 @@ mod tests {
 
 		let mut jwk = Jwk::new(Algorithm::HS256, KeyMaterial::OCT { secret: vec![0; 32] });
 		jwk.operations.clear();
+		assert!(
+			serde_json::to_string(&jwk).is_err(),
+			"an unloadable key is never written"
+		);
 		assert!(matches!(
 			jwk.import(),
 			Err(crate::Error::Key(KeyError::VerifyUnsupported))
 		));
+
+		let key = Key::generate(Algorithm::HS256, None).unwrap().with_operations([]);
+		assert!(key.to_base64().is_err(), "nor is one restricted to nothing");
 	}
 
 	#[test]

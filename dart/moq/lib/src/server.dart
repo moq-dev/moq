@@ -173,8 +173,15 @@ final class _Requests extends NativeStream<Request?> {
     return server.server.accept();
   }
 
+  /// A request accepted just before [Server.close] is released, not delivered: the server had
+  /// already stopped accepting.
   @override
-  bool finished(Request? value) => value == null;
+  bool finished(Request? value) {
+    if (value == null) return true;
+    if (!server._closed) return false;
+    discard(value);
+    return true;
+  }
 
   /// Once the server closed, a read failing on its freed handle is the end.
   @override
