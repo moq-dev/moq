@@ -139,7 +139,7 @@ What only a route needs lives behind its `Route` type, so another route's state 
 1. Each route costs every other in inlining, instruction cache, code size, and a run of the counted suites. Only an extension that changes what every packet carries or keeps, as multipath's per-path packet numbers do, earns one, and only when a count shows its run-time tests cannot stay.
 2. A cold-path extension stays outside routes, as `RESET_STREAM_AT` does: a frame arm, a transport parameter, a field nothing reads per packet.
 3. An extension that taps every packet without changing the layout is measured before it is placed. A forward error correction experiment cost connections that never used it 1.0% to 1.9% as run-time tests and 1.1% to 2.4% as a hook object, and nothing once compiled out of a route. Its transport parameter only offered to receive, so neither end knew from the handshake whether it would be used: an extension that earns a route settles that in the handshake, in each direction.
-4. A route never makes another slower: the PR that adds one counts every route, instructions on the full counted suites and hardware counters, against its merge-base.
+4. A route never makes another slower: the PR that adds one counts every route on the full counted suites against its merge-base (`just bench-kuic count`, per `rs/kuic/AGENTS.md`); hardware counters and relay timing run before release and in the planned nightly series.
 
 ### ACK frequency
 

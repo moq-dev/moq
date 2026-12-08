@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
-# The bounds rs/kuic/AGENTS.md sets, in one place.
+# Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
 # Rows of benches that run no connection code, by name prefix, and the sources each measures: they

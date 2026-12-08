@@ -40,7 +40,7 @@ nothing.
 What exists, to build on and not beside:
 
 - **The command.** `just bench-kuic compare --hardware` (`bench/README.md`, kuic) measures a
-  kuic branch against a base with the rule's bounds and this kind of
+  kuic branch against a base with the instruction and hardware bounds and this kind of
   CPU's quirks built in (one core of one type, no more events a pass than
   counters free, the vendor's refill events, several copies of each side's
   binary as the A/A). The series runs that command against the previous
