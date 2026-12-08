@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `serve::Keys::Loaded` verifies against a key set the embedding process parsed itself, so a relay that also verifies tokens outside the reference policy checks every token against the same keys, read at the same moment. The set refuses a repeated `kid` as a parsed one does.
+- `serve::Keys::Loaded` verifies against a key set the embedding process parsed itself, so a relay that also verifies tokens outside the reference policy can check them against the same keys by sharing the same `Arc<KeySet>`; a rotation reaches another verifier only if the embedder hands it the new set too. The set refuses a repeated `kid` as a parsed one does.
 - `lease::Reason::Reconnect` (`reconnect` on the wire) lets a decider ask a session to move to a fresh one, such as when a bound on its lifetime is reached or its credential must be presented again, rather than end it outright.
 - Auth requests carry `host`, the host the client dialed: the `Host` header on HTTP and WebSocket, where `server_name` stays the TLS SNI only. A server that scopes tenants by hostname can now scope plaintext sessions.
 - Token claims and grants carry optional bitrate caps again: each role is an `Access` of its patterns and an optional `Rate` (bits per second), the shape of the wire. A capped role is written as `{"path": [...], "rate": bps}`, which released verifiers refuse rather than drop the cap; key scopes still refuse it.
