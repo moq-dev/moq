@@ -37,7 +37,7 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 - [Fix semantic TS import corruption, unbounded SI, and broadcast resilience](/quest/m3/ts-import-bugs/README.md) - ready `m3` PRs land before extraction starts
 - [Fix semantic TS export T-STD, table repeat, SCTE-35, and blackout bugs](/quest/m3/ts-export-bugs/README.md) - ready `m3` PRs land before extraction starts
 - [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - ready `m3` PR lands before extraction starts
-- [Harden TS passthrough memory, stall shedding, warm stitch, and follower priming](/quest/m3/ts-passthrough-hardening.md) - ready `m3` PR lands before extraction starts
+- Harden TS passthrough memory, stall shedding, warm stitch, and follower priming (ts-passthrough-hardening, landed in #10986) - ready `m3` PR lands before extraction starts
 - [Simplify TS import shell clocks, multiplex health wiring, and modules](/quest/m4/ts-simplify-import.md) - MoQ shell remainder after pure-TS clock/health consolidation moves to `moq-dev/kodecs#219`
 - [Simplify TS export Program handoff and CLI runner](/quest/m4/ts-simplify-export.md) - MoQ/CLI remainder after pure-TS schedule simplification moves to `moq-dev/kodecs#219`
 - [Add proptest state-machine verification for jitter](/quest/m3/ts-verify/proptest.md) - MoQ remainder after TS property models move to `moq-dev/kodecs#220`
