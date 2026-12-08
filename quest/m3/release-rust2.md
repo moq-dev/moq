@@ -6,7 +6,7 @@ MoQ cuts and publishes its Rust crates with `rust2-release` from the pinned `rus
 
 ## Plan
 
-Imported 2026-12-02 from [moq-dev/moq#10400](https://github.com/moq-dev/moq/issues/10400) (from the maintainer's 2026-12-02 `/quest-plan` in `kixel-ai/rust2` `m1/release`, solving ~45 to 60 min hosted `release-plz` runs, the `version_group` ping-pong bug in [moq-dev/moq#10377](https://github.com/moq-dev/moq/pull/10377), `dependencies_update = true` `Cargo.lock` follow-up PRs, doc-only patch cascades, and `nix/Cargo.nix` workarounds).
+Imported 2026-12-02 from [moq-dev/moq#10400](https://github.com/moq-dev/moq/issues/10400) (from the maintainer's 2026-12-02 `/quest-plan` in `kixel-ai/rust2` `m1/release`, solving ~45 to 60 min hosted `release-plz` runs, the `version_group` ping-pong bug in [moq-dev/moq#10377](https://github.com/moq-dev/moq/pull/10377), `dependencies_update = true` `Cargo.lock` follow-up PRs, doc-only patch cascades, and `rs/Cargo.nix` workarounds).
 
 Placed at `quest/m3/release-rust2.md` (outside `quest/m3/release/` so it does not gate the `0.22.0` cut).
 

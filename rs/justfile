@@ -75,7 +75,10 @@ lint *args:
         mapfile -t manifests < <(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
         run cargo sort --check --no-format . "${manifests[@]}"
     ) & pids+=($!)
-    run cargo hakari generate --diff & pids+=($!)
+    # Name the regeneration itself, since Dependabot's hand-edited pins land here.
+    (
+        cargo hakari generate --diff || { echo "error: cargo hakari generate --diff failed; if it printed a diff, rs/workspace-hack is stale: run \`cargo hakari generate\`, then \`just rs cargo-nix\`" >&2; exit 1; }
+    ) & pids+=($!)
     # The Verus proofs build in their own workspaces, whose lockfiles a version bump of a path
     # dependency such as kio leaves stale, and `verify` (nightly) refuses a stale one.
     for manifest in rs/kio/verify/Cargo.toml rs/moq-net/verify-verus/Cargo.toml; do
@@ -98,7 +101,7 @@ fix *args:
     cargo hakari generate
     cargo sort --no-format . $(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
 
-# Regenerate nix/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
+# Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
 cargo-nix *args:
     sh/rs/cargo-nix.sh "$@"

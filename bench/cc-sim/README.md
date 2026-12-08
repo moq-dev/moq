@@ -16,7 +16,7 @@ This runs `cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml 
 | moq-noq-proto | `=1.3.5`, what moq 0.21 shipped | BBR3, CUBIC |
 | quinn-proto | `=0.11.19` | CUBIC, BBRv1 |
 
-- The crate has its own `[workspace]` and `Cargo.lock` (seeded from the root lock, so shared dependencies match what kuic ships), so the external stacks never reach the root `Cargo.lock`, `nix/Cargo.nix`, `workspace-hack`, or `cargo-deny`.
+- The crate has its own `[workspace]` and `Cargo.lock` (seeded from the root lock, so shared dependencies match what kuic ships), so the external stacks never reach the root `Cargo.lock`, `rs/Cargo.nix`, `workspace-hack`, or `cargo-deny`.
 - The kuic ablations are setters on `kongest::bbr3::Config::kbr()` behind kongest's private `_ablation` feature, compiled out of every other build and outside `just api-diff`. BBR3 is `kongest::bbr3::Config::default()`.
 - moq-noq-proto's BBR3 and quinn-proto's BBRv1 draw their probe randomness from thread entropy, and neither crate lets a caller seed it. `src/vendor/` holds copies of just those two controller modules, changed only to take a seed and to report their bandwidth estimate and ProbeRTT entries (each file's header lists the changes). The rest of each stack is the published crate.
 - Cloudflare quiche is left out ([moq-dev/moq#10983](https://github.com/moq-dev/moq/issues/10983)): it reads the host clock inside `recv`, `send`, and `on_timeout`, so running it on the virtual clock means vendoring and patching the whole crate plus BoringSSL for a local benchmark.
