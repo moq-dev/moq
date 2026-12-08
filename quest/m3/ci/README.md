@@ -183,7 +183,7 @@ crane's 3,681) and costs 11-27% more on the rest.
 
 Decided 2026-11-13 (maintainer), from the spike in
 [moq-dev/moq#8662](https://github.com/moq-dev/moq/pull/8662): ✅ Nix builds
-moq's Rust packages per crate, with crate2nix's generated `rs/Cargo.nix` on
+moq's Rust packages per crate, with crate2nix's generated `nix/Cargo.nix` (since moved to `rs/Cargo.nix`) on
 nixpkgs' `buildRustCrate`, replacing crane. A change rebuilds only the crates
 whose source, features, or dependencies moved, where crane rebuilt every
 workspace crate on any edit and every dependency on any lock change. Crates

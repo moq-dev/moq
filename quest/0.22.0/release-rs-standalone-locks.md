@@ -9,7 +9,7 @@ Extend `sh/version.py` and `.github/workflows/release-rs.yml` to sync path-depen
 Imported 2026-12-07 from [moq-dev/moq#11132](https://github.com/moq-dev/moq/issues/11132). Placed in `0.22.x` as Wave 1 patch-safe release tooling.
 
 Verified state on `main`:
-- `.github/workflows/release-rs.yml:102-123` regenerates `rs/Cargo.nix` on the open `release-plz-*` PR branch and commits only it, leaving three standalone lockfiles with path dependencies on workspace crates (`bench/fanout/session/Cargo.lock`, `demo/carla/bridge/Cargo.lock`, `rs/moq-net/verify-verus/Cargo.lock`) on old versions.
+- `.github/workflows/release-rs.yml:102-123` regenerates `rs/Cargo.nix` on the open `release-plz-*` PR branch and commits only it and `rs/crate-hashes.json`, leaving three standalone lockfiles with path dependencies on workspace crates (`bench/fanout/session/Cargo.lock`, `demo/carla/bridge/Cargo.lock`, `rs/moq-net/verify-verus/Cargo.lock`) on old versions.
 - `sh/version.py:204-261` already discovers tracked non-root lockfiles (`standalone_locks(root)`) and rewrites path-dependent `[[package]]` entries (blocks with no `source = `) during a uniform minor cut, but has no subcommand to sync arbitrary per-crate workspace versions produced by `release-plz`.
 
 Implementation guidance:
