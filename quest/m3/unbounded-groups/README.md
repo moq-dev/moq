@@ -179,7 +179,7 @@ Decided 2026-10-16 (maintainer interview):
   only at frame boundaries, over lite-07's transport frame offsets, which
   allow a fill to start without the shed prefix (decided 2026-10-25,
   maintainer: the application API stays whole-group).
-- JS flights are tracked in [js-flights](/quest/m3/unbounded-groups/js-flights.md). Docs change inline: the lite draft, `doc/concept`,
+- JS flights landed in [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990). Docs change inline: the lite draft, `doc/concept`,
   the relay cache docs, the JSON and moq-net compression docs, and the e2ee
   draft's 32 MiB interop cap. The
   [m1 compression migration](https://github.com/moq-dev/moq/pull/7046) deleted the flate packages. There is no new page.
