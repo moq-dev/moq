@@ -107,7 +107,7 @@ A Group's timestamps never decrease in write order.
 Whether a timestamp is a presentation or a decode time is up to the payload format: one with B-frames stamps decode time and carries the composition offset in its payload, as hang's `cts` container does.
 When `Timescale = 0` (scale-less), frames carry no timestamp delta and inherit their Group's start.
 
-Relays forward timestamps as received unless an extension specifies otherwise.
+Relays forward timestamps as received.
 
 ## Positions {#positions}
 A **Position** is a `(Group Start, Frame Index)` pair ordered lexicographically.
@@ -129,8 +129,7 @@ The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07` for this draft),
 
 Sessions are active immediately without waiting for a handshake RTT.
 Each endpoint opens a unidirectional [Setup Stream](#setup-stream) (`0x1`) to advertise per-hop capabilities (`SETUP`, never forwarded by relays).
-Endpoints do not wait for peer `SETUP` before opening other streams, but MUST buffer any incoming stream whose parsing depends on a negotiated extension until peer `SETUP` arrives.
-Opening an unsupported extension stream simply resets that stream ({{stream_type}}).
+Endpoints do not wait for peer `SETUP` before opening other streams; opening an unknown stream type simply resets that stream ({{stream_type}}).
 
 ## Transports {#transports}
 |    | Transport           | Identifier / Negotiation               | Framing                     |
@@ -233,7 +232,7 @@ Publisher replies with `TRACKS_ADD`, `TRACKS_REMOVE` (unlisted without finishing
 
 - `SYNCED` means the subscriber holds the complete list: every Track listed once the publisher's listing is complete, and still listed, precedes it; later changes MAY precede it but MUST NOT postpone it indefinitely. A publisher with no upstream listing is complete at once; a relay listing its upstream's Tracks is complete only on that upstream's `SYNCED`, and forwards `REMOVE` vs `FINISH` as received. An upstream that never signals completion (such as a `moq-transport` peer) offers no complete list: a relay listing one's Tracks is complete at once with those it already knows, and later ones arrive as live changes.
 - Publishers MUST reset with `NOT_FOUND` if the matching claim is a shorter prefix (claims assert capability, not inventory).
-- Publishers MAY coalesce changes before sending and MAY reset older duplicate Tracks Streams for the same Broadcast with `CANCELLED`; subscribers SHOULD hold at most one per Broadcast and MAY skip the Track Stream for tracks learned from `TRACKS_ADD` (unless an extension such as `moq-ietf` requires `TRACK_PROPERTIES`).
+- Publishers MAY coalesce changes before sending and MAY reset older duplicate Tracks Streams for the same Broadcast with `CANCELLED`; subscribers SHOULD hold at most one per Broadcast and MAY skip the Track Stream for tracks learned from `TRACKS_ADD`.
 - Duplicate `TRACKS_ADD`, removing an unlisted `(Kind, Track Name)`, a second `SYNCED`, or unknown type/kind MUST close the session with `PROTOCOL_VIOLATION`.
 
 ### Datagrams Stream {#datagrams-stream}
@@ -1174,7 +1173,7 @@ Key structural differences from {{moqt}} (draft-23):
 - **Streams vs Request IDs**: each transaction uses its own bidirectional stream rather than multiplexing request IDs over a shared control stream.
 - **Pull-only tracks**: no unsolicited `PUBLISH` (tracks are discovered via `TRACKS` or an application catalog and fetched/subscribed on demand).
 - **Non-blocking setup**: each peer sends `SETUP` on a unidirectional stream without blocking initial requests.
-- **Group addressing & framing**: Groups are addressed by start timestamp (with non-overlapping `[start, End)` spans via `GROUP_END`) rather than sequential Group IDs; no subgroups, Object ID gaps, or object properties unless negotiated via `draft-lcurley-moq-ietf`.
+- **Group addressing & framing**: Groups are addressed by start timestamp (with non-overlapping `[start, End)` spans via `GROUP_END`) rather than sequential Group IDs; no subgroups, Object ID gaps, or object properties.
 - **No FETCH, multi-range SUBSCRIBE**: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges (optionally FINned right after `SUBSCRIBE` for a one-round-trip request); `SUBSCRIBE` supports multiple composable Ranges (`Time`, `Position`, `Live`, `Joined`) with per-Range resolution.
 - **Built-in routing & auth**: path-vector relay routing (`ROUTE`/`DEAD`/`DRAIN`/`ANNOUNCE_FLOOR`), UTF-8 `/`-delimited paths, and in-band prefix-grant `AUTH` streams are native rather than separate extensions.
 
