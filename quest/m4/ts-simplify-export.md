@@ -17,7 +17,3 @@ Scope:
 4. **Deduplicate `moq-cli` `Follower` & `Pending::announce` wiring**: share one generic runner over `ts::Followed` between `write_ts` and `run_ts_passthrough` in `rs/moq-cli/src/subscribe.rs`, and reuse `republish::listed` instead of duplicating `Pending::announce` in `rs/moq-cli/src/publish.rs`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - moves SI onto `Schedule` first
