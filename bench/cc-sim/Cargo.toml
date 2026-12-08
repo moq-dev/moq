@@ -1,0 +1,27 @@
+# The on-demand congestion-control comparison `just bench-cc` runs, outside the root workspace so
+# the external QUIC stacks it compares never reach the root `Cargo.lock`, `nix/Cargo.nix`,
+# `workspace-hack`, or `cargo-deny`. See README.md.
+[package]
+name = "cc-sim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+kio = { path = "../../rs/kio" }
+kongest = { path = "../../rs/kongest", features = ["_ablation"] }
+kuic = { path = "../../rs/kuic", features = ["sim"] }
+moq-crypto = { path = "../../rs/moq-crypto", features = ["provider"] }
+# What moq 0.21 shipped.
+moq-noq-proto = { version = "=1.3.5", default-features = false, features = ["rustls-ring"] }
+quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-ring"] }
+rand = "0.10.1"
+rand_pcg = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23.33", default-features = false, features = ["std", "ring"] }
+
+[profile.release]
+debug = "line-tables-only"

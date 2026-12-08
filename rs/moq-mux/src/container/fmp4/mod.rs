@@ -14,7 +14,6 @@ mod muxer;
 mod sample;
 pub mod stats;
 mod text;
-mod wvtt;
 
 pub use export::*;
 pub use import::*;

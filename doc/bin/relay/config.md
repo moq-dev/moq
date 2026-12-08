@@ -244,6 +244,9 @@ reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
 are never touched. `"none"` means no bound, and a zero is refused.
+The same bound also bills the 5 s floor of recent groups the cache keeps behind
+each track the session publishes. A session past it first gives up its floors'
+protection, evicting nothing, and only then sheds live edges.
 Peers default to none: a peer link carries every publisher behind it, and each
 is bounded where it connects.
 
@@ -373,6 +376,7 @@ replacement is up and it carries no subscription or fetch.
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
 duration = "30s"                     # Set the cache idle window and cap every track's max age.
+pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
 With no settings, the relay targets 10% of system memory free (the cgroup limit
@@ -401,6 +405,7 @@ zero bytes is refused at startup, so write `"none"` to turn either off.
 up to 100 ms ticks with a 100 ms minimum. With sweeps on schedule, a group can
 stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
+A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
 waiting readers within the byte budget. Setting `duration` also caps how long
 a superseded group stays fresh. When it is unset, each track keeps its own max
@@ -426,6 +431,22 @@ Object when the FETCH leaves its end implicit and the track originates here or
 arrives over moq-lite. A reader who cannot replay the newest group asks for a
 new group on tracks that opt into refresh. Other readers who lose their group
 see `Evicted`.
+
+Pressure never evicts a track below a floor: the newest groups behind its live
+edge spanning 5 s (never more than the track's retention). Only tracks this relay
+originates keep one, those a client or an in-process publisher sends it; a peer's
+or upstream's copy can be fetched again. Floors bill the publisher's
+`limits.client.live_edges`: a session past it first lets its floors be evicted,
+then sheds live edges. With `live_edges = "none"`, floors are kept only while
+they fit the target beside everything else pressure keeps. A consumer running in
+the relay process (a segmenter, a recorder) can also pin cached groups it still
+needs, within `pins` (1% of memory by default; a pin past it is refused, `"0"`
+refuses every pin over cached groups, and `"none"` is refused at startup). A pin
+lasts until the consumer drops it. Idle expiry (`duration`) still takes floors and
+pinned groups as usual (sparing a live track's latest group), so a stalled consumer
+holds nothing else past that window. A shrink below
+what pressure keeps evicts everything else and waits for pins to drop. The
+`moq_relay_cache_pinned_bytes` metric counts live edges, floors, and pins.
 
 While a group has readers, the relay receives at most 16 MB of it past the
 fastest one, then stops reading its stream until that reader catches up, so
@@ -492,6 +513,11 @@ requests. A non-WebSocket first request releases that hold; HTTPS h2 releases at
 ALPN because extended CONNECT is disabled. A later WebSocket upgrade on the same
 keep-alive connection joins the drain when its headers arrive. The internal
 listener is unaffected.
+
+`drain_timeout` is also the grace a session gets when its lease is revoked with
+`reconnect` (see [Authentication](/bin/relay/auth#in-process)): it is sent the
+same GOAWAY, back to this relay, and closed at the end of the window. At zero
+it is closed at once with `GoawayTimeout`, likely before the GOAWAY reaches it.
 
 The relay exits as soon as every admitted connection and dialed link has left, or immediately on
 a second signal. When the window ends, it stops waiting for connections still

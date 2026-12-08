@@ -60,6 +60,32 @@ impl Consumer {
 }
 
 impl Consumer {
+	/// Pin the groups in `groups` this track caches now, so pressure eviction passes over them
+	/// until the returned pin drops or the track ends.
+	///
+	/// For a consumer in this process that still needs cached groups it has read past, such as
+	/// a segmenter whose playlist lists a segment, or a recorder that has yet to write a group
+	/// out. Groups cached later, even within `groups`, are not pinned, and idle expiry still
+	/// reclaims a pinned group nobody touches for the cache's idle window, as it would unpinned:
+	/// a stalled pin keeps only what idle expiry spares anyway, such as a live track's latest
+	/// group, which still spends the pin budget.
+	/// The pin protects only this process's cache: on a relay, the copy serving the track
+	/// when it was taken.
+	///
+	/// `None` when the pool's pin budget ([`cache::Config::with_pins`]) cannot fit the groups
+	/// no pin holds yet, or the track has ended: nothing is pinned then.
+	pub fn pin(&self, groups: impl RangeBounds<u64>) -> Option<cache::Pin> {
+		let bounds = (groups.start_bound().cloned(), groups.end_bound().cloned());
+		// A relay's front caches nothing itself: pin the copy that serves it now.
+		if let Some(serving) = self.serving() {
+			return serving.pin(bounds);
+		}
+		let account = self.with_state(|state| Some(state?.read().cache.clone()))?;
+		let state = account.track()?;
+		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
+		Some(cache::Pin::new(account, id))
+	}
+
 	/// Whether these handles resolve to the same cached track, without subscribing.
 	pub(in super::super) fn same_channel(&self, other: &Self) -> bool {
 		self.with_state(|left| {
@@ -539,6 +565,9 @@ impl Consumer {
 		let copy = self.with_state(|state| state?.read().routes.as_ref()?.parked())?;
 		copy.with_state(|state| {
 			let state = state?;
+			let opened = state.read().cache.pool().now_wall();
+			let due = state.read().expiring(key, opened);
+			TrackState::expire(due, key, opened);
 			let group = {
 				let track = state.read();
 				let group = track.covering_group(key, frame_start)?;
@@ -711,6 +740,7 @@ impl Consumer {
 			});
 		}
 
+		let opened = state.read().cache.pool().now_wall();
 		kio::Pending::new(Fetching::cached_or_queued(
 			state,
 			key,
@@ -719,6 +749,7 @@ impl Consumer {
 				end: frame_end,
 			},
 			self.stats.clone(),
+			opened,
 		))
 	}
 
@@ -1332,11 +1363,14 @@ impl Fetching {
 		key: u64,
 		request: FetchOptions,
 		stats: stats::Scope,
+		opened: crate::clock::Instant,
 	) -> Self {
 		let frames = group::Bounds {
 			start: request.options.frame_start,
 			end: request.end,
 		};
+		let due = state.read().expiring(key, opened);
+		TrackState::expire(due, key, opened);
 		let (fills, cached) = {
 			let state = state.read();
 			(state.fills.clone(), state.poll_fetch_cached(key, frames))

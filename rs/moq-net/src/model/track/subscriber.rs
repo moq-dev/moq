@@ -508,6 +508,8 @@ impl Subscriber {
 				// Taken once for the whole read: taking it again may retire it for a fresh one,
 				// dropping what the read registered on so far.
 				let parked = idle.waiter();
+				// A group this read found due but could not let go.
+				let mut kept = None;
 				let polled = loop {
 					let peeked = match ordered {
 						true => cursor.poll_peek_next(parked),
@@ -537,6 +539,22 @@ impl Subscriber {
 						Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
 						Poll::Ready(Ok(Some(peeked))) => peeked,
 					};
+					// A bounded range reads a group held from before it asked only while the max
+					// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
+					// finds a miss and asks upstream, as it would had the cache never held it. One
+					// that stays, as on a closed copy, is served as held.
+					let key = peeked.group.start;
+					if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
+						let opened = cursor.subscription.opened();
+						let due = cursor.state.read().expiring(key, opened);
+						if due.is_some() {
+							drop(peeked);
+							if !TrackState::expire(due, key, opened) {
+								kept = Some(key);
+							}
+							continue;
+						}
+					}
 					if !cursor.record.delivered.contains(peeked.group.start) {
 						break Poll::Ready(Ok(Some(Reserved::Plain(peeked))));
 					}

@@ -35,9 +35,10 @@ pub struct Client {
 	/// "256MiB", or "none" for no bound. A zero is refused.
 	///
 	/// The cache keeps each live track's newest group past its capacity, so this is what
-	/// bounds a client holding many quiet tracks. Past it, the client's own live edges are
-	/// shed in delivery's priority order, the frames viewers read before any a viewer is
-	/// owed, never another session's.
+	/// bounds a client holding many quiet tracks. It also bills each track's 5 s floor of
+	/// recent groups. Past it, the client first gives up its floors' protection, then its own
+	/// live edges are shed in delivery's priority order, the frames viewers read before any a
+	/// viewer is owed, never another session's.
 	#[usage(
 		long = "limits-client-live-edges",
 		env = "MOQ_LIMITS_CLIENT_LIVE_EDGES",

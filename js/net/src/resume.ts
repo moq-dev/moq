@@ -83,7 +83,9 @@ import {
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
 import { type Kind, keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
+import type * as Meta from "./meta.ts";
 import { Skips } from "./skips.ts";
+import { budget, live, Standby } from "./standby.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
@@ -282,6 +284,8 @@ class Route {
 	staged?: Source;
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
+	/** Bumped whenever a reader joins, leaves, or edits its preferences, which may move the readers' budget. */
+	readonly preferences = new Signal(0);
 	readonly readers = new Set<Reader>();
 	/** What any copy of the track declared skipped, which outlives that copy. */
 	readonly skips = new Skips();
@@ -418,7 +422,10 @@ class Route {
 	}
 
 	leave(reader: Reader): void {
-		if (!this.readers.delete(reader) || this.readers.size > 0) return;
+		if (!this.readers.delete(reader)) return;
+		// The readers' budget may narrow without the one that left.
+		this.preferences.update((n) => n + 1);
+		if (this.readers.size > 0) return;
 		// Nobody reads the track, so nothing is left to protect from the replacement.
 		this.#hold(undefined);
 		this.idle();
@@ -651,8 +658,12 @@ class Reader implements ResumeSource {
 		this.#mirrored = shell.subscription.peek();
 		this.#bounded = shell.cursor.peek();
 		route.readers.add(this);
+		route.preferences.update((n) => n + 1);
 		this.#dispose.push(
-			shell.subscription.subscribe(() => this.#follow()),
+			shell.subscription.subscribe(() => {
+				this.#follow();
+				route.preferences.update((n) => n + 1);
+			}),
 			shell.cursor.subscribe(() => this.#follow()),
 		);
 		// A fork starts on its parent's newest copy, at that copy's generation: the copy keeps its
@@ -1061,6 +1072,11 @@ class Reader implements ResumeSource {
 	/** The reader's ranges, as its preferences name them. */
 	#ranges(): readonly track.Range[] {
 		return (this.#shell.subscription.peek() ?? track.Subscription.default()).ranges ?? [{}];
+	}
+
+	/** The widest max age the reader's ranges ask, in milliseconds; see {@link widest}. */
+	widest(): number {
+		return widest(this.#ranges());
 	}
 
 	/** Whether the reader's window names `key`; see {@link #window}. */
@@ -3362,7 +3378,7 @@ class Recover implements GroupRecover {
 	 * Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a group
 	 * it reset or dropped as too old may have been judged under: that verdict settles a reader only as a stale
 	 * drop does (see {@link settles}), and the route still delivers the group to a request under the
-	 * reader's own terms. A cache only makes things faster. Mirrors the Rust
+	 * reader's own terms: caching never breaks stream correctness. Mirrors the Rust
 	 * `Recover::outgrows_judging`.
 	 */
 	#outgrowsJudging(copy: Copy): boolean {
@@ -3593,6 +3609,44 @@ class FetchExpiry implements Expiry {
 	}
 }
 
+/**
+ * What a front with standbys on asks of its origin: the routes of the broadcast's identity, each
+ * named by an object the origin keeps for as long as the route stands, and a way to ask one for the
+ * front's broadcast.
+ */
+export interface Alternates {
+	/** The routes of the front's identity, best first, among them the one it serves. */
+	readonly routes: Getter<readonly object[]>;
+	/**
+	 * Ask `route` for the front's broadcast, keeping the request open until `signal` aborts.
+	 * Undefined once the route refuses or leaves, or `signal` aborts first.
+	 */
+	request(route: object, signal: AbortSignal): Promise<broadcast.Consumer | undefined>;
+}
+
+/** A source the front holds on an alternate route, for the standbys and detours that use it. */
+interface HeldAlternate {
+	uses: number;
+	abort: AbortController;
+	/** Its source, once the route answered; undefined if it refused. */
+	answer: Promise<Source | undefined>;
+	source?: Source;
+}
+
+/** One read payload track's standby. Mirrors the standby fields of the Rust front's `Track`. */
+interface Watch {
+	/** The alternate route a standby moved the track to, and the source it reads there. */
+	detour?: { route: object; source: Source };
+	/** The routes the track moved off: watched last, so the route it reads keeps it while it delivers. */
+	demoted: Set<object>;
+	/** The routes that refused the track or failed it: never watched again while they stand. */
+	shunned: Set<object>;
+	/** How many times its standby moved on because neither route showed progress. */
+	explore: number;
+	/** Wakes the watch to look again at what it should watch. */
+	wake?: () => void;
+}
+
 /** A logical track: its name, and whether it is the metadata copy. Mirrors the Rust `track::Key`. */
 type TrackKey = { name: string; meta: boolean };
 
@@ -3622,17 +3676,40 @@ export class Front {
 	/** Aborted once the current source is replaced, retiring what was asked of it. */
 	#retire = new AbortController();
 	#concluded = false;
+	/** Settles once the front concludes. */
+	#concludedOnce = Promise.withResolvers<void>();
 	/** The tracks each source was checked against the recorded properties for; see #verify. */
 	#verified = new WeakMap<Source, Set<string>>();
 	/** Whether another identity than the one this front serves wins its path. */
 	#superseded: () => boolean;
+	/** The other routes of its identity, when standbys are on. */
+	#alternates?: Alternates;
+	/** The route serving it, as {@link Alternates.routes} names it. */
+	#servingRoute?: object;
+	/** The sources held on alternate routes, by route. */
+	#held = new Map<object, HeldAlternate>();
+	/** The alternate routes that refused the path or whose source closed: not asked again while they stand. */
+	#spent = new Set<object>();
+	/** Each read payload track's standby. */
+	#watches = new Map<Route, Watch>();
 
 	/**
 	 * `superseded` says whether another identity than the one the front serves wins its path,
-	 * judged over every route the origin holds: a claim's refusal is then final.
+	 * judged over every route the origin holds: a claim's refusal is then final. With `alternates`,
+	 * standbys are on: each read payload track watches another route of the identity and moves to
+	 * it alone once its own copy lags; see `standby.ts`.
 	 */
-	constructor(superseded: () => boolean = () => false) {
+	constructor(superseded: () => boolean = () => false, alternates?: Alternates) {
 		this.#superseded = superseded;
+		this.#alternates = alternates;
+		// A route gone from the identity's is let go: the tracks a standby moved there return to the
+		// serving source.
+		const unsubscribe = alternates?.routes.subscribe((routes) => {
+			for (const [route, watch] of [...this.#watches]) {
+				if (watch.detour && !routes.includes(watch.detour.route)) this.#endDetour(route, watch, true);
+			}
+		});
+		if (unsubscribe) void this.#concludedOnce.promise.then(unsubscribe);
 		this.consumer = makeFrontConsumer(this);
 		void this.consumer.closed.then(() => this.conclude());
 		void this.#list(wireOf(this.consumer).lister());
@@ -3780,14 +3857,30 @@ export class Front {
 	 * Serve every track from `from` from now on, once each copy proves compatible. `claim` marks a
 	 * lite-07 peer's claim, whose refusal is final once its identity loses the path.
 	 */
-	serve(from: broadcast.Consumer, local = false, claim = false): void {
-		if (this.#concluded || this.#source?.from === from) return;
+	serve(from: broadcast.Consumer, local = false, claim = false, route?: object): void {
+		if (this.#concluded) return;
+		const moved = this.#servingRoute !== route;
+		this.#servingRoute = route;
+		if (this.#source?.from === from) {
+			if (moved) this.#wakeWatches();
+			return;
+		}
 		const source = new Source(from, local, claim ? this.#superseded : undefined);
 		source.retain();
 		const previous = this.#source;
 		this.#source = source;
 		this.#retired();
-		for (const route of this.#everyRoute()) this.#splice(route, source);
+		for (const logical of this.#everyRoute()) {
+			// A track a standby moved stays on its detour while the new route is one it moved off or
+			// the one it moved to. Any other beat them both, so it joins the rest.
+			const watch = this.#watches.get(logical);
+			const detour = watch?.detour;
+			if (watch && detour && route !== undefined && (route === detour.route || watch.demoted.has(route)))
+				continue;
+			if (watch) this.#endDetour(logical, watch, false);
+			this.#splice(logical, source);
+		}
+		this.#wakeWatches();
 		previous?.release();
 	}
 
@@ -3823,7 +3916,9 @@ export class Front {
 		const previous = this.#source;
 		this.#source = undefined;
 		this.#retired();
-		for (const route of this.#everyRoute()) route.park();
+		// A track a standby moved keeps reading its alternate.
+		for (const route of this.#everyRoute()) if (!this.#watches.get(route)?.detour) route.park();
+		this.#wakeWatches();
 		previous.release();
 	}
 
@@ -3831,7 +3926,11 @@ export class Front {
 	conclude(): void {
 		if (this.#concluded) return;
 		this.#concluded = true;
+		this.#concludedOnce.resolve();
 		for (const route of this.#everyRoute()) route.conclude();
+		// A concluded route serves nothing new: its readers follow the copy they read to its end.
+		for (const [route, watch] of [...this.#watches]) this.#endDetour(route, watch, false);
+		this.#wakeWatches();
 		this.#source?.release();
 		this.#source = undefined;
 		this.#retired();
@@ -3906,6 +4005,287 @@ export class Front {
 			});
 	}
 
+	/** The copy of `name` the source a reader of it reads now holds; see {@link BroadcastWire.cached}. */
+	cached(name: string): track.Producer | undefined {
+		const source = this.#routes.get(name)?.source ?? this.#source;
+		return source?.wire.cached?.(name);
+	}
+
+	/** Wake every standby to look again at what it should watch. */
+	#wakeWatches(): void {
+		for (const watch of this.#watches.values()) watch.wake?.();
+	}
+
+	/** Keep a standby for `route`, a read payload track, while standbys are on and it is read. */
+	#watch(route: Route): void {
+		if (!this.#alternates || this.#concluded || this.#watches.has(route)) return;
+		const watch: Watch = { demoted: new Set(), shunned: new Set(), explore: 0 };
+		this.#watches.set(route, watch);
+		void this.#runWatch(route, watch).finally(() => {
+			if (this.#watches.get(route) !== watch) return;
+			this.#watches.delete(route);
+			const detour = watch.detour;
+			watch.detour = undefined;
+			if (detour) this.#release(detour.route);
+		});
+	}
+
+	/** Whether `route` still wants a standby: it is read, and the front still serves it. */
+	#watching(route: Route): boolean {
+		return !this.#concluded && route.readers.size > 0 && this.#routes.get(route.name) === route && !route.concluded;
+	}
+
+	/**
+	 * Watch the route the track's standby picks with a metadata subscription, and move the track
+	 * there once its own copy lags; move the standby on once neither shows progress. Mirrors the
+	 * Rust front's `sync_standbys`, `lagged`, and the driver's `Watching`.
+	 */
+	async #runWatch(route: Route, watch: Watch): Promise<void> {
+		while (this.#watching(route)) {
+			// The track left its detour some other way, as a read stranded there re-spliced.
+			if (watch.detour && route.source !== watch.detour.source && route.staged === undefined) {
+				const detour = watch.detour;
+				watch.detour = undefined;
+				watch.demoted.clear();
+				this.#release(detour.route);
+			}
+			const reading = route.source;
+			const target = this.#standbyRoute(watch);
+			// Only a copy that says what it holds can be compared: a source without one gets no standby.
+			if (!target || !reading?.wire.cached) {
+				await this.#changes(route, watch);
+				continue;
+			}
+			const held = this.#hold(target);
+			try {
+				const stale = () =>
+					!this.#watching(route) || route.source !== reading || this.#standbyRoute(watch) !== target;
+				const widest = () => {
+					let widest = 0;
+					for (const reader of route.readers) widest = Math.max(widest, reader.widest());
+					return budget(widest);
+				};
+				const copy = () => (route.source === reading ? reading.wire.cached?.(route.name) : undefined);
+				// Until the route answers, the standby has no feed: it reports quiet after its
+				// patience, so a route that never answers gives way to the next.
+				let standby = new Standby(undefined, widest(), watch.explore);
+				const source = held.source ?? (await this.#asking(held, standby, copy, widest, route, watch, stale));
+				standby.close();
+				if (stale()) continue;
+				if (!source) {
+					// Refused, so the next alternate takes the standby, or quiet: the next one, with
+					// doubled patience.
+					if (!this.#spent.has(target)) watch.explore++;
+					continue;
+				}
+				let feed: Meta.Subscriber | undefined;
+				try {
+					feed = source.from.meta(route.name).subscribe(live(widest()));
+				} catch {
+					// A closing source has no feed: the standby reports quiet.
+				}
+				standby = new Standby(feed, widest(), watch.explore);
+				const verdict = await this.#judge(standby, copy, widest, route, watch, stale);
+				if (verdict === "lagged") await this.#detour(route, watch, target, source, stale);
+				else if (verdict === "quiet") watch.explore++;
+				standby.close();
+			} finally {
+				this.#release(target);
+			}
+		}
+	}
+
+	/** Wait for `held` to answer, or `standby`, which has no feed, to report quiet. */
+	async #asking(
+		held: HeldAlternate,
+		standby: Standby,
+		copy: () => track.Producer | undefined,
+		widest: () => Duration,
+		route: Route,
+		watch: Watch,
+		stale: () => boolean,
+	): Promise<Source | undefined> {
+		const quiet = this.#judge(standby, copy, widest, route, watch, stale);
+		const answered = await race([held.answer, quiet.then(() => undefined)]);
+		standby.close();
+		await quiet;
+		return answered ?? held.source;
+	}
+
+	/** Run `standby` to a verdict, closing it once `stale` says it watches what it should not. */
+	async #judge(
+		standby: Standby,
+		copy: () => track.Producer | undefined,
+		widest: () => Duration,
+		route: Route,
+		watch: Watch,
+		stale: () => boolean,
+	): Promise<"lagged" | "quiet" | undefined> {
+		const verdict = standby.verdict(copy, widest);
+		const disposes: Dispose[] = [];
+		const check = () => {
+			if (stale()) standby.close();
+		};
+		watch.wake = check;
+		disposes.push(route.changed.subscribe(check));
+		// The readers' budget, judged as it stands, moves with their edits.
+		disposes.push(route.preferences.subscribe(() => standby.wake()));
+		if (this.#alternates) disposes.push(this.#alternates.routes.subscribe(check));
+		try {
+			return await verdict;
+		} finally {
+			for (const dispose of disposes) dispose();
+			if (watch.wake === check) watch.wake = undefined;
+		}
+	}
+
+	/** Wait until something `route`'s standby depends on changes. */
+	async #changes(route: Route, watch: Watch): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const disposes: Dispose[] = [route.changed.changed(() => resolve())];
+		if (this.#alternates) disposes.push(this.#alternates.routes.changed(() => resolve()));
+		disposes.push(this.#changed.changed(() => resolve()));
+		watch.wake = resolve;
+		try {
+			await promise;
+		} finally {
+			for (const dispose of disposes) dispose();
+			if (watch.wake === resolve) watch.wake = undefined;
+		}
+	}
+
+	/**
+	 * The route a track's standby watches: the best route of the identity other than the one it
+	 * reads, past those that refused it, moved on once per quiet verdict. A route it moved off comes
+	 * last, never excluded: comparison alone keeps the track where it is while the route it reads
+	 * delivers, and a track whose new route stalls too can still move back. Mirrors the Rust
+	 * `standby_route`.
+	 */
+	#standbyRoute(watch: Watch): object | undefined {
+		const serving = this.#servingRoute;
+		// The local broadcast is the publisher itself: no route of it is ahead of it.
+		if (!this.#alternates || !serving || !this.#source || this.#source.local || this.#concluded) return undefined;
+		const standing = this.#alternates.routes.peek();
+		// A route no longer standing is neither spent, demoted, nor shunned should it return.
+		for (const set of [this.#spent, watch.demoted, watch.shunned]) {
+			for (const route of set) if (route !== serving && !standing.includes(route)) set.delete(route);
+		}
+		const reading = watch.detour?.route ?? serving;
+		const candidates = [serving, ...standing.filter((route) => route !== serving)].filter(
+			(route) => route !== reading && !watch.shunned.has(route) && !this.#spent.has(route),
+		);
+		const ranked = [
+			...candidates.filter((route) => !watch.demoted.has(route)),
+			...candidates.filter((route) => watch.demoted.has(route)),
+		];
+		return ranked.length === 0 ? undefined : ranked[watch.explore % ranked.length];
+	}
+
+	/** Hold a use of the alternate `route`, asking it for the broadcast on the first. */
+	#hold(route: object): HeldAlternate {
+		let held = this.#held.get(route);
+		if (!held) {
+			const abort = new AbortController();
+			const alternates = this.#alternates as Alternates;
+			const created: HeldAlternate = { uses: 0, abort, answer: Promise.resolve(undefined) };
+			created.answer = alternates.request(route, abort.signal).then(
+				(from) => {
+					if (abort.signal.aborted || !from) {
+						if (!abort.signal.aborted) this.#spent.add(route);
+						return undefined;
+					}
+					const source = new Source(from);
+					source.retain();
+					created.source = source;
+					void from.closed.then(() => this.#alternateClosed(route, created));
+					return source;
+				},
+				() => {
+					if (!abort.signal.aborted) this.#spent.add(route);
+					return undefined;
+				},
+			);
+			held = created;
+			this.#held.set(route, held);
+		}
+		held.uses++;
+		return held;
+	}
+
+	/** Let go of a use of the alternate `route`, dropping its source once nothing uses it. */
+	#release(route: object): void {
+		const held = this.#held.get(route);
+		if (!held) return;
+		if (--held.uses > 0) return;
+		this.#held.delete(route);
+		held.abort.abort();
+		held.source?.release();
+	}
+
+	/**
+	 * The source held on the alternate `route` closed: it is not asked again while it stands, and the
+	 * tracks a standby moved there return to the serving source.
+	 */
+	#alternateClosed(route: object, held: HeldAlternate): void {
+		if (this.#held.get(route) !== held) return;
+		this.#spent.add(route);
+		for (const [logical, watch] of [...this.#watches]) {
+			if (watch.detour?.source === held.source) this.#endDetour(logical, watch, true);
+		}
+		this.#wakeWatches();
+	}
+
+	/**
+	 * `route`'s copy lags what its standby on the alternate `target` reported: move the track alone
+	 * to `source`, that alternate's, once its copy claims the same properties. The copy it read keeps
+	 * serving until the alternate's answers, and the route it left serves it again only once the
+	 * alternate stops. Mirrors the Rust front's `lagged` and `alternate_info`.
+	 */
+	async #detour(route: Route, watch: Watch, target: object, source: Source, stale: () => boolean): Promise<void> {
+		const recorded = this.#info.get(route.name);
+		let info: track.Info;
+		try {
+			info = await ask(source, route.name, this.#retire.signal);
+		} catch {
+			watch.shunned.add(target);
+			return;
+		}
+		if (recorded && !compatible(recorded.info, info)) {
+			watch.shunned.add(target);
+			return;
+		}
+		// The standby's pick moved while its copy answered, as its route left: it no longer stands.
+		if (stale() || route.refusal || this.#held.get(target)?.source !== source) return;
+		this.#record(route.name, info, source);
+		const from = watch.detour?.route ?? this.#servingRoute;
+		const previous = watch.detour;
+		// A route it moves back to, on the same evidence, is demoted no longer.
+		watch.demoted.delete(target);
+		if (from) watch.demoted.add(from);
+		this.#hold(target);
+		watch.detour = { route: target, source };
+		watch.explore = 0;
+		route.serve(source);
+		if (previous) this.#release(previous.route);
+	}
+
+	/**
+	 * The track `route` leaves its detour, returning to the serving source when `back`; otherwise
+	 * the caller re-sources it.
+	 */
+	#endDetour(route: Route, watch: Watch, back: boolean): void {
+		const detour = watch.detour;
+		if (!detour) return;
+		watch.detour = undefined;
+		watch.demoted.clear();
+		// A parked front's tracks wait for its next route, this one with them.
+		if (back && route.source === detour.source) {
+			if (this.#source) this.#splice(route, this.#source);
+			else route.park();
+		}
+		this.#release(detour.route);
+	}
+
 	// Every logical track's route, payload and metadata copies alike.
 	*#everyRoute(): Iterable<Route> {
 		yield* this.#routes.values();
@@ -3920,6 +4300,7 @@ export class Front {
 		const created = route;
 		created.idle = () => {
 			if (routes.get(name) === created) routes.delete(name);
+			this.#watches.get(created)?.wake?.();
 		};
 		created.copied = () => this.#copied.update((n) => n + 1);
 		routes.set(name, created);
@@ -3971,11 +4352,15 @@ export class Front {
 	subscribe(name: string, options?: track.Subscription, meta = false): track.Subscriber {
 		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 		const route = this.#route(name, meta);
-		return hooks.resumeSubscriber(
+		const subscriber = hooks.resumeSubscriber(
 			name,
 			options,
 			(shell) => new Reader(route, shell, (info, source) => this.#record(name, info, source)),
 		);
+		// Only a payload subscription opens a standby: a fetch or a metadata reader, such as a
+		// downstream standby, holds the track without one.
+		if (!meta) this.#watch(route);
+		return subscriber;
 	}
 
 	/** Whether the serving source's datagram metadata comes from an application. */
@@ -4218,6 +4603,7 @@ class FrontConsumer extends broadcast.Consumer {
 			subscribe: (name, options) => front.subscribe(name, options),
 			resolveTrackInfo: (name, hold) => front.resolveTrackInfo(name, hold),
 			largest: (name, timescale) => front.largest(name, false, timescale),
+			cached: (name) => front.cached(name),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options),
 		};
 		// Each route's source decides which copy a metadata reader gets; the front keeps the two
