@@ -477,25 +477,23 @@ pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
 	}
 
-	let mut decoded = Vec::new();
+	// Only timestamps are kept, so each picture's surface returns to its
+	// backend's pool (MediaCodec has a few) as soon as it is read. Timestamps
+	// have no total order across scales, so they compare as microseconds.
+	let micros = |frames: Vec<Frame>| frames.into_iter().map(|frame| frame.timestamp.as_micros().unwrap());
+	let mut got: Vec<u128> = Vec::new();
 	for unit in units {
-		decoded.extend(
+		got.extend(micros(
 			decoder
 				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
 				.unwrap_or_else(|e| panic!("{name} failed to decode: {e}")),
-		);
+		));
 	}
-	decoded.extend(
+	got.extend(micros(
 		decoder
 			.flush_all()
 			.unwrap_or_else(|e| panic!("{name} failed to flush: {e}")),
-	);
-
-	// Timestamps have no total order across scales, so they compare as microseconds.
-	let got: Vec<u128> = decoded
-		.iter()
-		.map(|frame| frame.timestamp.as_micros().unwrap())
-		.collect();
+	));
 	let want: Vec<u128> = (0..BFRAMES_PRESENTATION.len() as u128)
 		.map(|place| place * FRAME_MICROS as u128)
 		.collect();

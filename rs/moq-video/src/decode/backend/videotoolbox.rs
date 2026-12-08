@@ -111,7 +111,8 @@ impl Split {
 /// callback does, so nothing else touches it meanwhile.
 #[derive(Default)]
 struct Sink {
-	frames: Vec<PixelBuffer>,
+	/// Each picture with the presentation time its callback carried.
+	frames: Vec<(CMTime, PixelBuffer)>,
 	/// The status of a callback that failed.
 	failed: Option<i32>,
 }
@@ -305,8 +306,9 @@ impl VideoToolbox {
 	}
 
 	/// Take what the callback left in the sink: the one picture the last call
-	/// emitted, if any, failing on a callback error.
-	fn take_picture(&mut self) -> Result<Option<PixelBuffer>, Error> {
+	/// emitted, if any, failing on a callback error or on a picture of another
+	/// access unit than the one submitted at `time`.
+	fn take_picture(&mut self, time: CMTime) -> Result<Option<PixelBuffer>, Error> {
 		let failed = self.sink.failed.take();
 		let count = self.sink.frames.len();
 		let picture = self.sink.frames.pop();
@@ -321,7 +323,17 @@ impl VideoToolbox {
 				"VideoToolbox emitted {count} pictures for one access unit"
 			)));
 		}
-		Ok(picture)
+		// CMTime is packed, so its fields are copied out before comparing.
+		let want = (time.value, time.timescale);
+		match picture {
+			Some((pts, _)) if (pts.value, pts.timescale) != want => {
+				let got = (pts.value, pts.timescale);
+				Err(Error::codec(anyhow::anyhow!(
+					"VideoToolbox emitted the picture at {got:?} while decoding the one at {want:?}"
+				)))
+			}
+			picture => Ok(picture.map(|(_, picture)| picture)),
+		}
 	}
 }
 
@@ -352,7 +364,7 @@ impl Backend for VideoToolbox {
 				.decode_frame(&buffer, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
 		};
 		// Taken before the status check so a failed call leaves nothing behind.
-		let picture = self.take_picture();
+		let picture = self.take_picture(time);
 		if status != 0 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"VTDecompressionSessionDecodeFrame failed: {status}"
@@ -399,7 +411,7 @@ unsafe extern "C-unwind" fn output_callback(
 	status: i32,
 	_flags: VTDecodeInfoFlags,
 	image_buffer: *mut CVImageBuffer,
-	_pts: CMTime,
+	pts: CMTime,
 	_duration: CMTime,
 ) {
 	// SAFETY: the refcon is the boxed sink, which outlives the session (`Drop`
@@ -423,7 +435,7 @@ unsafe extern "C-unwind" fn output_callback(
 	let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
 	let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
 
-	sink.frames.push(PixelBuffer::new(pixel_buffer, width, height));
+	sink.frames.push((pts, PixelBuffer::new(pixel_buffer, width, height)));
 }
 
 /// Build a `CMVideoFormatDescription` from the ordered parameter-set NAL units
