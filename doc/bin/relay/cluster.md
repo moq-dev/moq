@@ -251,6 +251,13 @@ CDN broadcast move onto the local relay without a restart once that session
 is up, since both reach the same stream, so the CDN serves each track once,
 to the local relay, and holds no unused subscription for the client.
 
+While a mesh mixes versions, a peer or upstream link that negotiates a version
+older than moq-lite-07 ranks one step below its `priority` (a positive one
+counts as 0), so a route through an older relay ranks below any moq-lite-07
+path at the same priority while the older links keep their order. Every path
+behind such a link drops with it, so while the CDN is older than moq-lite-07,
+rank a client's CDN fallback one step lower too (-2 rather than -1).
+
 Two uplinks from one local relay to two CDN relays are two claims of one
 stream there, so a CDN reader moves to the other claim without a restart
 when one uplink is lost. A local relay that restarts is a new stream, which

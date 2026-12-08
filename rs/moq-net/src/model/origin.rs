@@ -2605,6 +2605,10 @@ impl Producer {
 	/// A moq-lite-07 route ranks by the lowest priority of any link on its path, so
 	/// two relays never prefer each other's paths forever. A link promoted above the
 	/// links before it gains nothing there: demote the fallbacks instead.
+	///
+	/// While meshes mix versions, a [`Link::Peer`] or [`Link::Upstream`] session that
+	/// negotiates a version before moq-lite-07 ranks one step lower (a positive
+	/// priority counts as 0), so a pure moq-lite-07 path at the same priority wins.
 	pub fn with_priority(mut self, priority: Priority) -> Self {
 		self.priority = priority;
 		self
