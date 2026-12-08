@@ -29,6 +29,7 @@ const input = (samples: Sample[], extra: Partial<Input> = {}): Input => ({
 	voids: [],
 	notes: [],
 	shaper,
+	schedule: [],
 	warmupMs: 5000,
 	...extra,
 });

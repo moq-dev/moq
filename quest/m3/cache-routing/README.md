@@ -83,4 +83,4 @@ This README's own work, once its child lands:
 
 ## Related
 
-- [Cluster routing](/quest/m3/cluster-routing/README.md) - the node routes this ranks on
+- [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
+- `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
 
 ### Changed
 

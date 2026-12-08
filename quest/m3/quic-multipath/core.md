@@ -95,7 +95,7 @@ Initial-key discard on HANDSHAKE_DONE, which keeps held Initial keys from
 becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
-([the path route](/quest/m3/quic-multipath/path-route.md),
+([the path route](https://github.com/moq-dev/moq/pull/10967),
 [number spaces](/quest/m3/quic-multipath/number-spaces.md), and
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,

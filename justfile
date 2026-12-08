@@ -50,9 +50,20 @@ dev:
 bench $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh "$BASE"
 
+# Compare congestion control across QUIC stacks on a deterministic bufferbloat simulator and
+# rewrite the scorecard in bench/cc-sim/README.md. On demand only: nothing in CI runs it.
+bench-cc:
+    cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml -- --readme bench/cc-sim/README.md
+
 # Run only the relay workloads, with the same paired rounds as `bench`.
 bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh --relay "$BASE"
+
+# Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md asks: `just bench-kuic compare`.
+# `count` runs only the instruction count and its bounds. See bench/README.md's kuic section.
+[positional-arguments]
+bench-kuic *args:
+    python3 bench/kuic.py "$@"
 
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]

@@ -190,6 +190,54 @@ pub struct PathStats {
 	pub current_mtu: u16,
 }
 
+impl PathStats {
+	/// Add `other`'s counters to these, leaving the RTT, window, estimate, and MTU
+	pub(crate) fn add_counters(&mut self, other: &Self) {
+		// Named in full, so a counter added later cannot be left out of the sum unnoticed
+		let Self {
+			rtt: _,
+			min_rtt: _,
+			cwnd: _,
+			bandwidth_estimate: _,
+			congestion_events,
+			spurious_congestion_events,
+			lost_packets,
+			lost_bytes,
+			sent_packets,
+			sent_plpmtud_probes,
+			lost_plpmtud_probes,
+			sent_bandwidth_probes,
+			sent_bandwidth_probe_bytes,
+			black_holes_detected,
+			cwnd_blocked,
+			pacing_blocked,
+			current_mtu: _,
+		} = *other;
+		self.congestion_events += congestion_events;
+		self.spurious_congestion_events += spurious_congestion_events;
+		self.lost_packets += lost_packets;
+		self.lost_bytes += lost_bytes;
+		self.sent_packets += sent_packets;
+		self.sent_plpmtud_probes += sent_plpmtud_probes;
+		self.lost_plpmtud_probes += lost_plpmtud_probes;
+		self.sent_bandwidth_probes += sent_bandwidth_probes;
+		self.sent_bandwidth_probe_bytes += sent_bandwidth_probe_bytes;
+		self.black_holes_detected += black_holes_detected;
+		self.cwnd_blocked += cwnd_blocked;
+		self.pacing_blocked += pacing_blocked;
+	}
+}
+
+/// The counters a connection keeps itself, which [`Stats`] reports beside its paths' and its
+/// streams'
+#[derive(Debug, Default, Copy, Clone)]
+pub(super) struct Counters {
+	pub(super) udp_tx: UdpStats,
+	pub(super) udp_rx: UdpStats,
+	pub(super) frame_tx: FrameStats,
+	pub(super) frame_rx: FrameStats,
+}
+
 /// Connection statistics
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]

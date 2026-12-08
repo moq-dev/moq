@@ -17,9 +17,12 @@ use bytes::Bytes;
 use moq_net::{Version, origin};
 use support::harness::peer;
 
-/// A millisecond track: the frames written here carry timestamps.
+/// A millisecond track: the frames written here carry timestamps. No max age, so a relay
+/// serves the group it cached whole however long ago it arrived.
 fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	moq_net::track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(None)
 }
 
 fn produce_origin(hop: u64) -> origin::Producer {
