@@ -261,7 +261,7 @@ pub fn parse_bucket_track(name: &str) -> Option<(Path, Epoch)> {
 /// Fails with the listing's own error, with [`NotFound`](moq_net::StreamError::NotFound) once the
 /// listing synced without the bucket, or with [`Unroutable`](moq_net::StreamError::Unroutable) when
 /// the broadcast ended before it synced.
-#[cfg(feature = "async")]
+#[cfg(test)]
 pub(crate) async fn listed_bucket_track(
 	broadcast: &moq_net::broadcast::Consumer,
 	bucket: &Path,

@@ -134,6 +134,17 @@ pub enum Error {
 	Failover(Vec<crate::failover::Attempt<Error>>),
 }
 
+impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::MissingHostname | Self::MissingPort => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+}
+
 impl crate::failover::Aggregate for Error {
 	fn aggregate(failures: Vec<crate::failover::Attempt<Self>>) -> Self {
 		Self::Failover(failures)

@@ -159,8 +159,15 @@ impl<T: Serialize> Inner<T> {
 		let at = state.active()?.track.info().rescale(at)?;
 
 		// Encode first, so a value that can't be serialized doesn't publish an empty group that
-		// subscribers would advance into and wait on.
-		let record = match encoder.encode(value) {
+		// subscribers would advance into and wait on. A `Serialize` that panics loses the record
+		// too, so the log ends before the panic goes on: a clone recovering the lock must not
+		// carry on appending to a log with a hole in it.
+		let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.encode(value)));
+		let encoded = encoded.unwrap_or_else(|panic| {
+			state.abort(crate::Error::Json("serializing a record panicked".into()));
+			std::panic::resume_unwind(panic)
+		});
+		let record = match encoded {
 			Ok(record) => record,
 			// Refused before encoding, so nothing is missing from the log and nothing desynced.
 			Err(err @ crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))) => {
@@ -280,10 +287,11 @@ mod tests {
 		));
 	}
 
-	/// A `Serialize` impl that panics under the lock leaves the log as it was: a later append, from
-	/// this clone or another, carries on rather than panicking on a poisoned lock.
+	/// A `Serialize` impl that panics under the lock loses its record as an encode error does, so it
+	/// ends the log: a later append from another clone fails rather than panicking on a poisoned
+	/// lock or carrying on past the hole.
 	#[test]
-	fn a_panicking_record_leaves_the_log_appendable() {
+	fn a_panicking_record_ends_the_log() {
 		struct Record(bool);
 		impl Serialize for Record {
 			fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -304,7 +312,8 @@ mod tests {
 		}));
 		assert!(panicked.is_err());
 		assert!(producer.inner.is_poisoned());
-		clone.append(&Record(true), moq_net::Timestamp::unscaled(2)).unwrap();
+		assert!(clone.append(&Record(true), moq_net::Timestamp::unscaled(2)).is_err());
+		assert!(clone.finish().is_err(), "a log missing a record never finishes cleanly");
 	}
 
 	/// A first record that fails to encode releases the track while the producer is locked, and the

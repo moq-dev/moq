@@ -339,10 +339,11 @@ impl Error {
 			| Self::ConnectTimeout(_)
 			| Self::InvalidStatusCode
 			| Self::Reconnect(_)
-			| Self::Stopped
-			| Self::Quic(_)
-			| Self::WebSocket(_)
-			| Self::Tcp(_) => Retry::Same,
+			| Self::Stopped => Retry::Same,
+			// A URL the backend can never dial is settled; any other backend failure may pass.
+			Self::Quic(err) => err.retry(),
+			Self::WebSocket(err) => err.retry(),
+			Self::Tcp(err) => err.retry(),
 			#[cfg(unix)]
 			Self::Unix(_) => Retry::Same,
 			_ => Retry::Never,
@@ -464,6 +465,12 @@ mod tests {
 			(Error::MoqNet(moq_net::Error::ProtocolViolation), Retry::Never),
 			(race(Error::ConnectFailed, Error::NoBackend("none")), Retry::Same),
 			(race(Error::PinnedRedirect, Error::NoBackend("none")), Retry::Never),
+			(crate::tcp::Error::MissingPort.into(), Retry::Never),
+			(crate::tcp::Error::MissingHostname.into(), Retry::Never),
+			(crate::tcp::Error::NoAddresses.into(), Retry::Same),
+			(crate::websocket::Error::MissingHostname.into(), Retry::Never),
+			(crate::quic::Error::InvalidDnsName.into(), Retry::Never),
+			(crate::quic::Error::NoDnsEntries.into(), Retry::Same),
 		];
 		for (err, retry) in cases {
 			assert_eq!(err.retry(), retry, "{err}");
