@@ -18,14 +18,15 @@ Auto-planned per [questline](/quest/README.md) from merge-queue flake
 
 Guidance:
 
-- Verified at `rs/moq-cli/src/publish.rs:1922-2031`: `decoder.decode_chunk(lead)`
+- Verified in `ts_passthrough_crosses_a_relay_through_a_flagged_jump` (`rs/moq-cli/src/publish.rs`): `decoder.decode_chunk(lead)`
   opens group 0, writes the lead chunk, and commits the catalog while leaving
   group 0 open and idle (`rs/moq-mux/src/container/ts/passthrough.rs:677-687`).
   The subscriber then subscribes with `passthrough_history(RECORDING_MAX_AGE)`
   (`Start::Live { min: Some(age), max: Some(age) }`, `Order::Descending`) and
-  awaits `recording.recv_group()` (line 2008) with no `{version}` context on
-  the panic (unlike the drain check at line 2014).
-- Add `{version}` context to the earlier timeouts (lines 1986, 1992, 2008).
+  awaits `recording.recv_group()` with no `{version}` context on the panic
+  (unlike the drain check after it).
+- Add `{version}` context to the earlier timeouts (the `.connect(...)`,
+  catalog, and first `recv_group()` waits).
 - Reproduce the race under deterministic packet/event reordering (e.g.
   `moq-tokio`'s sim driver `rs/moq-tokio/src/quic/driver/sim.rs`) across all
   three versions (`moq-lite-06`, `moq-lite-07`, `moq-transport-18`), focusing

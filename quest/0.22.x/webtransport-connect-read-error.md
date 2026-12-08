@@ -53,8 +53,11 @@ Guidance:
     Decode via `web_transport_proto::error_from_http3(reset_code)` to
     `Error::Closed(wt_code, String::new())`, or `Error::Closed(0, String::new())`
     for `H3_REQUEST_CANCELLED` (`0x010c`), else `Error::Http3 { code:
-    reset_code, reason: String::new() }`, and close QUIC with the peer's
-    `reset_code` (or `H3_REQUEST_CANCELLED`).
+    reset_code, reason: String::new() }`. Close QUIC with
+    `error_to_http3(wt_code)` (`error_to_http3(0)` for `H3_REQUEST_CANCELLED`)
+    so deployed peers still decode a clean cancel or WebTransport code as
+    `Error::Closed`, echoing the raw `reset_code` only when it maps to no
+    WebTransport code.
   - Capsule framing/truncation decode error (`CapsuleError` with no stream
     reset while QUIC is open): record `Error::Http3 { code: H3_MESSAGE_ERROR,
     reason }` (already mapped to `CloseKind::Transport` and preserved by
@@ -66,8 +69,10 @@ Guidance:
 
 Public API: none (reuses existing `Error::Http3` and `Error::Closed` variants;
 behavior fix). Wire: sends `H3_MESSAGE_ERROR` (`0x010e`) on capsule decode
-failure and preserves the peer's reset code on CONNECT stream reset while QUIC
-is open, instead of always sending `error_to_http3(0)`.
+failure, and on CONNECT stream reset while QUIC is open sends the peer's mapped
+WebTransport code (still `error_to_http3(0)` for `H3_REQUEST_CANCELLED`, so a
+deployed peer sees no change for a clean cancel) or its unmapped H3 code,
+instead of always sending `error_to_http3(0)`.
 
 ## Closes
 

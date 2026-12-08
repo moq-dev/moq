@@ -7,8 +7,8 @@ across `moq-video`, `moq-audio`, `libmoq` (and its generated `moq.h`),
 `moq-ffi`, the language wrappers, and `doc/lib/` guides with runtime behavior
 so callers are told that `Start::Oldest` reaches back only as far as
 `delay.max` allows and how each binding requests an unlimited maximum delay
-(`None` / `null` / `nil` / `max_unlimited = true`) to decode every cached
-group.
+(`None` / `null` / `nil` / `max_unlimited = true`, with `min` unset, since any
+`min` turns `Start::Oldest` into `Start::Live`) to decode every cached group.
 
 Non-goals: changing runtime semantics of `Start::Oldest` or `Delay`, or
 touching `moq_net::track::Start::Oldest` or JS APIs (which are already
