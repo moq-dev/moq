@@ -5,8 +5,8 @@
 Every change to kuic has its instruction cost measured against its merge-base
 before it merges, by one rule and one command (`just bench-kuic count`), and a
 change that adds instructions is tied to the PR that made it. Hardware
-benchmarks (`just bench-kuic compare`) run nightly and before releases rather
-than on every PR. Work on kuic, starting with
+benchmarks (`just bench-kuic compare --hardware`) are planned nightly and run
+before releases rather than on every PR. Work on kuic, starting with
 [the multipath epic](/quest/m3/quic-multipath/README.md)'s protocol port and
 the children after it, then builds on a figure it can trust.
 
@@ -54,10 +54,12 @@ Decided 2026-12-08 (maintainer, triggered by
 ✅ drop the per-PR hardware benchmark requirement from `rs/kuic/AGENTS.md`
 (superseding the 2026-11-30 PR-time hardware-counter and wall-clock rule
 above). PRs run exact Callgrind instruction counts (`just bench-kuic count`,
-on any x86-64 Linux host); hardware benchmarks (`just bench-kuic compare`) run
-nightly ([kuic hardware series](/quest/m4/perf/kuic-series.md)) and before
-releases ([Performance audit](/quest/m3/audit-perf.md) and `RELEASE.md`)
-(rejected: requiring `just bench-kuic compare` on `g14` for every change).
+on any x86-64 Linux host); hardware benchmarks (`just bench-kuic compare
+--hardware`) are planned nightly ([kuic hardware series](/quest/m4/perf/kuic-series.md))
+and run before releases ([Performance audit](/quest/m3/audit-perf.md) and
+`RELEASE.md`), with pre-release runs providing hardware coverage until the
+dedicated nightly runner is active (rejected: requiring `just bench-kuic
+compare` on `g14` for every change).
 
 **Where the rule lives.** Crate rules live in a nested `AGENTS.md`
 (`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules

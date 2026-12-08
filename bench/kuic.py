@@ -6,8 +6,8 @@
 
 The head is this checkout's working tree; the base defaults to its merge-base with origin/main.
 `count` is what PRs run under `rs/kuic/AGENTS.md`. `compare` adds the benches' code size and,
-when a count or `.text` moved (or with `--hardware`), the hardware pass for nightly, pre-release,
-or on-demand runs: cycles and instruction-cache refills per instruction under `perf stat`, time
+when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
+pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, time
 per iteration from normal Criterion runs, and the paired QUIC relay rounds, each against the
 A/A spread over copies of both sides' binaries. It prints the Markdown table and exits 1 on a
 miss, or 2 on a number it refuses to stand behind.

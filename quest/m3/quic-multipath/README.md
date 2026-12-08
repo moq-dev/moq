@@ -138,8 +138,13 @@ and an outside review of both):
   inlining and instruction cache, so
   [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
 - **Measurement.** ✅ for now, the baseline below (rejected: the frozen
-  `e88299b48` baseline; instruction counts alone). That baseline is now
+  `e88299b48` baseline; instruction counts alone). That baseline became
   [the kuic performance rule](/rs/kuic/AGENTS.md); see [Measuring a kuic change](#measuring-a-kuic-change).
+  Superseded 2026-12-08 (maintainer, triggered by
+  [moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)): PRs run exact
+  instruction counts (`just bench-kuic count`), while hardware benchmarks
+  (`just bench-kuic compare --hardware`) are planned nightly and run before
+  releases rather than per PR.
 
 Decided 2026-11-30 (maintainer, at
 [that PR's pick round](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247)):

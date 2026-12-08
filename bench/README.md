@@ -444,13 +444,17 @@ from other host work.
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
 perf counters, Criterion timing, and paired QUIC relay rounds) are not required
-per PR; they run nightly and before releases (`RELEASE.md`), or on demand when
-investigating:
+per PR. A nightly kuic hardware series is planned (`quest/m4/perf/kuic-series.md`);
+until that dedicated runner is active, pre-release runs (`RELEASE.md`) provide
+kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
+hardware sampling is never skipped when counts and `.text` are unchanged; keep
+plain `compare` for conditional on-demand investigations:
 
 ```bash
-nix develop --command just bench-kuic count                          # per-PR instruction count and bounds
-nix develop --command just bench-kuic compare --base origin/release  # pre-release code-size and hardware pass
-nix develop --command just bench-kuic compare --base <commit>        # nightly or on-demand hardware pass
+nix develop --command just bench-kuic count                                     # per-PR instruction count and bounds
+nix develop --command just bench-kuic compare --hardware --base origin/release  # pre-release hardware comparison
+nix develop --command just bench-kuic compare --hardware --base <commit>        # planned nightly hardware run
+nix develop --command just bench-kuic compare --base <commit>                   # conditional on-demand investigation
 ```
 
 It prints the Markdown a PR pastes under `## Validation`: both commits, the
