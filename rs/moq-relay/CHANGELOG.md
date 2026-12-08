@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.19...moq-relay-v0.22.0) - 2026-12-06
+
 ### Added
 
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
