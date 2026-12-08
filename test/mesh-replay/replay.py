@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import signal
 import subprocess
@@ -312,7 +313,28 @@ SESSION = re.compile(r'session="([0-9a-f]+)"')
 NEGOTIATED = re.compile(r'session="([0-9a-f]+)".*\bnegotiated version=(\S+)')
 GOAWAY = re.compile(r"received goaway", re.IGNORECASE)
 
-QUIET = re.compile(r"^(moq_relay_route_|moq_relay_control_[rt]x_messages_total\|class=announce)")
+# How often each shaper prints its counters, which is how a link's bytes are read mid-run.
+SHAPER_REPORT = "250ms"
+
+
+def shaper_bytes(log: Path) -> int:
+    """The bytes a shaper forwarded both ways as of the newest counter line in its log: UDP
+    payload, so QUIC's framing, acknowledgments, and retransmissions too. 0 before its first."""
+    with log.open("rb") as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
+        lines = f.read().decode(errors="replace").splitlines()
+    for line in reversed(lines):
+        if line.startswith("{"):
+            try:
+                stats = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # the window cut the line in two
+            return stats["up"]["bytes"] + stats["down"]["bytes"]
+    return 0
+
+
+# A release that counts no control messages still counts their bytes, so its quiet is seen too.
+QUIET = re.compile(r"^(moq_relay_route_|moq_relay_control_[rt]x_(messages|bytes)_total\|class=announce)")
 
 
 def parse_metrics(text: str) -> dict[str, float]:
@@ -842,6 +864,8 @@ class Run:
                 str(profile),
                 "--report",
                 str(self.dir / f"shaper-{link.name}.json"),
+                "--report-interval",
+                SHAPER_REPORT,
             ]
         )
         time.sleep(0.2)
@@ -879,10 +903,14 @@ class Run:
 
     # ── events ──
 
+    def link_bytes(self) -> dict[str, int]:
+        return {name: shaper_bytes(proc.log) for name, proc in self.shapers.items()}
+
     def measure(self, name: str, kind: str, apply, targets: set[str], **extra) -> dict:
         """Apply one fault, wait for the mesh to go quiet, and report what it cost."""
         self.readers()
         before = self.snapshot()
+        links_before = self.link_bytes()
         versions_before = self.versions()
         start = time.time()
         print(f"[{time.strftime('%H:%M:%S')}] {name}", flush=True)
@@ -890,6 +918,7 @@ class Run:
         quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind))
         end = time.time()
         after = self.snapshot()
+        links_after = self.link_bytes()
         self.readers()
         versions = self.versions()
         lite07 = {name for v in (versions_before, versions) for name, version in v.items() if is_lite07(version)}
@@ -916,6 +945,7 @@ class Run:
                 for way in ("tx", "rx")
                 for unit in ("messages", "bytes")
             },
+            "wire": {link: links_after[link] - links_before[link] for link in links_after},
             "routes": {
                 "changed": pick(total, "moq_relay_route_changes_total"),
                 "rewritten": pick(total, "moq_relay_route_rewrites_total"),
@@ -1362,6 +1392,7 @@ COLUMNS = (
     "Quiet (s)",
     "Fed (s)",
     "Announce msgs / bytes",
+    "Link bytes",
     "Changed",
     "Rewritten",
     "DEAD sent/recv",
@@ -1376,7 +1407,9 @@ NOTE = (
     "Quiet is how long after the fault ended until the last route or announce message moved, once "
     "nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
     "its live broadcast read a group sent after the fault; `-` never settled. Message counts are "
-    "summed over every relay's sent side. Route counts "
+    "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
+    "forwarded either way, QUIC's framing and retransmissions included, so the media readers pull "
+    "through the event too. Route counts "
     "cover moq-lite-07 relays only (n/a when none). Readers hit counts reader paths that paused "
     "longer than 0.5s; bystanders are readers whose relay and broadcast source were both outside "
     "the fault. End, Start, End counts reader paths whose broadcast went offline, came back, and "
@@ -1409,6 +1442,7 @@ def event_row(event: dict) -> str:
             seconds_cell(event["quiet_s"]),
             seconds_cell(event["fed_s"]),
             f"{announce['tx_messages']} / {announce['tx_bytes']}",
+            sum(event["wire"].values()),
             route("changed"),
             route("rewritten"),
             f"{route('sent', 'dead')}/{route('received', 'dead')}",

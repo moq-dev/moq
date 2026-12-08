@@ -137,6 +137,11 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
   read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
+- **Link bytes**: every UDP payload byte the links' shapers forwarded either way during
+  the event, so QUIC's framing, acknowledgments, and retransmissions count too, read
+  from the counters each shaper prints every 250ms. The media readers pull through
+  the event counts too, so compare one event across builds; a sweep with `--follow`
+  small and `--broadcasts` large keeps that media small beside the routes a fault moves.
 - **Changed**, **Rewritten**, **DEAD**, **DRAIN**: the route counters
   (`moq_relay_route_*`, see `doc/concept/stats.md`), sent and received. They count only
   moq-lite-07 sessions, so relays with no link on it before or after the event are left

@@ -192,6 +192,21 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(totals.changed, 0.0)
         totals.observe({"moq_relay_control_tx_messages_total|class=announce": 1.0}, now=2.0)
         self.assertEqual(totals.changed, 2.0)
+        # A release counts announce bytes but no messages.
+        totals.observe({"moq_relay_control_tx_bytes_total|class=announce": 9.0}, now=3.0)
+        self.assertEqual(totals.changed, 3.0)
+
+
+class ShaperBytesTest(unittest.TestCase):
+    def test_reads_both_ways_of_the_newest_counter_line(self):
+        log = mesh_file("")
+        self.assertEqual(replay.shaper_bytes(log), 0)
+        line = '{"profile":"a-b","seed":1,"up":{"bytes":%d},"down":{"bytes":%d}}\n'
+        log.write_text("==== start moq-shaper\nshaper: 127.0.0.1:1 -> 127.0.0.1:2\n" + line % (5, 7) + line % (50, 70))
+        self.assertEqual(replay.shaper_bytes(log), 120)
+        # A long log is read from its tail, whose first line the window may cut in two.
+        log.write_text(line % (1, 1) * 1000 + line % (100, 1))
+        self.assertEqual(replay.shaper_bytes(log), 101)
 
 
 class ReaderTest(unittest.TestCase):
