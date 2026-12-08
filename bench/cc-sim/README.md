@@ -12,13 +12,13 @@ This runs `cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml 
 
 | Stack | Version | Controllers |
 |---|---|---|
-| kuic | this checkout (`rs/kuic`, `rs/kongest`) | BBR3, BBR3 with native probing, BBR3 with the app-limited ProbeRTT skip off, BBR3 with the aged estimate off, CUBIC |
+| kuic | this checkout (`rs/kuic`, `rs/kongest`) | KBR (MoQ's default), KBR with native probing, KBR with the app-limited ProbeRTT skip off, KBR with the aged estimate off, vanilla BBR3, CUBIC |
 | moq-noq-proto | `=1.3.5`, what moq 0.21 shipped | BBR3, CUBIC |
 | quinn-proto | `=0.11.19` | CUBIC, BBRv1 |
 | Cloudflare quiche | deferred: [moq-dev/moq#10983](https://github.com/moq-dev/moq/issues/10983) | CUBIC, BBRv2 |
 
 - The crate has its own `[workspace]` and `Cargo.lock` (seeded from the root lock, so shared dependencies match what kuic ships), so the external stacks never reach the root `Cargo.lock`, `nix/Cargo.nix`, `workspace-hack`, or `cargo-deny`.
-- The kuic ablations are setters on `kongest::bbr3::Config` behind kongest's private `_ablation` feature, compiled out of every other build and outside `just api-diff`.
+- The kuic ablations are setters on `kongest::bbr3::Config::kbr()` behind kongest's private `_ablation` feature, compiled out of every other build and outside `just api-diff`. Vanilla BBR3 is `kongest::bbr3::Config::default()`.
 - moq-noq-proto's BBR3 and quinn-proto's BBRv1 draw their probe randomness from thread entropy, and neither crate lets a caller seed it. `src/vendor/` holds copies of just those two controller modules, changed only to take a seed and to report their bandwidth estimate and ProbeRTT entries (each file's header lists the changes). The rest of each stack is the published crate.
 - quiche reads the host clock inside `recv`, `send`, and `on_timeout`, which would misreport RTT and timers on a fast-forwarded clock. Routing it to the virtual clock means vendoring and patching the whole crate, so its rows wait on the issue above rather than publish host-clock numbers.
 
@@ -34,11 +34,13 @@ This runs `cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml 
 
 Headline metrics as of the commit that last refreshed the scorecard:
 
-- Bulk at every RTT and queue size from 4x BDP up: kuic BBR3's p95 queueing delay stays within one RTT of the path, where CUBIC (every stack) fills the queue, up to 12.8 s at 64x BDP and 200 ms.
-- App-limited live media at 2.5 and 4 Mbit/s: kuic BBR3 enters no ProbeRTT and keeps p99 frame delay at the baseline; with the skip off it enters 5-6, and noq 1.3.5 BBR3 enters 9-11 with a higher p99 and max frame delay.
-- The control beside a CUBIC upload: kuic BBR3 still enters ProbeRTT (4.3 entries over 60 s), so the skip holds only without a standing queue.
-- Simulcast recovery: alone, kuic BBR3 with native probing climbs back to the top rung about 7 s after the path returns, and kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
-- Open gaps for the audit quest: alone, kuic and noq BBR3 take 8-16 s to step down after the drop to 500 kbit/s (quinn BBRv1 mostly never does), and kuic BBR3 keeps about a third of the link beside a CUBIC upload (noq BBR3 keeps 0.43).
+- Bulk at every RTT and queue size from 4x BDP up: kuic KBR's p95 queueing delay stays within one RTT of the path, where CUBIC (every stack) fills the queue, up to 12.8 s at 64x BDP and 200 ms.
+- Capacity step from 4 to 1 Mbit/s: kuic KBR drains the queue in 1.7 s (p95 44 ms), where vanilla BBR3 takes 7.6 s (p95 306 ms).
+- App-limited live media at 2.5 and 4 Mbit/s: kuic KBR enters no ProbeRTT and keeps p99 frame delay at the baseline; with the skip off, as in vanilla BBR3, it enters 5-6, and noq 1.3.5 BBR3 enters 9-11 with a higher p99 and max frame delay.
+- The control beside a CUBIC upload: kuic KBR still enters ProbeRTT (4.3 entries over 60 s), so the skip holds only without a standing queue.
+- Simulcast step-down, alone: kuic KBR picks a rung the path carries 2.0 s after the drop to 500 kbit/s, where vanilla BBR3 takes 8.5 s and noq 1.3.5 BBR3 16 s (quinn BBRv1 mostly never does). With native probing, KBR climbs back to the top rung about 5 s after the path returns; kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
+- Beside a CUBIC upload, every kuic BBR3 variant already sits at or one rung above the bottom before the drop, its estimate within a few percent of the 1 Mbit/s rung's hysteresis line, so the Down column there reads that line's coin flip per seed more than a step-down speed.
+- Open gap for the audit quest: kuic KBR and vanilla BBR3 keep about a third of the link beside a CUBIC upload (noq BBR3 keeps 0.43).
 
 ## Scorecard
 
