@@ -96,7 +96,7 @@ becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([the path route](https://github.com/moq-dev/moq/pull/10967),
-[number spaces](/quest/m3/quic-multipath/number-spaces.md), and
+[number spaces](https://github.com/moq-dev/moq/pull/11158), and
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
@@ -256,8 +256,7 @@ moq-lite change.
 
 ## Required
 
-- [Number spaces on the path](/quest/m3/quic-multipath/number-spaces.md) - the last pieces split out of this PR, with the next; they wait on the path route and the receive fix, and per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)) has landed
-- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - the other last piece
+- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - the last piece split out of this PR
 
 ## Related
 

@@ -1,4 +1,4 @@
-//! What a connection is compiled for: each [`Route`] is one compiled copy of [`Conn`](super::Conn).
+//! What a connection is compiled for: each [`Route`] is one compiled copy of [`Conn`].
 
 use std::{
 	fmt,

@@ -14,7 +14,7 @@ One of three pieces that per-path state split into on 2026-12-06 (maintainer, on
 [moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787); the path route
 landed first in [moq-dev/moq#10967](https://github.com/moq-dev/moq/pull/10967)). It can be built
 and reviewed in parallel with
-[number spaces](/quest/m3/quic-multipath/number-spaces.md); whichever lands
+[number spaces](https://github.com/moq-dev/moq/pull/11158); whichever lands
 second rebases a few dozen lines (`overhead_1rtt` and its callers,
 `datagram.rs`, and the ACK_FREQUENCY arm of `process_payload`). Ack frequency rides here rather than alone,
 since it would save little diff for a full measurement and review round.
