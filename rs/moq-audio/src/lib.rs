@@ -12,8 +12,9 @@
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
-//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   system audio via ScreenCaptureKit on macOS, WASAPI process loopback on
+//!   Windows, or PipeWire on Linux (with `pipewire`), or one application's
+//!   audio on Windows or Linux (with `pipewire`). `capture::Source` picks
 //!   between them, and `capture::devices` and `capture::apps` list the inputs
 //!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
@@ -35,6 +36,9 @@
 //!   output device and mixes the `playback::Sink`s registered with it, so one
 //!   device serves every track in a call. Requires the `playback` feature, so
 //!   these names are unlinked here too.
+//! - [`playout`] places a decoded track on a shared presentation clock, as a
+//!   native player plays it beside video, writing to a [`bus`] or any
+//!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -64,6 +68,8 @@ pub(crate) fn single<T: std::fmt::Debug>(outputs: Vec<T>) -> T {
 
 mod aac;
 mod activity;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod comfort;
 mod error;
 mod format;
@@ -88,6 +94,7 @@ pub mod encode;
 
 #[cfg(feature = "playback")]
 pub mod playback;
+pub mod playout;
 
 pub use activity::Activity;
 pub use error::Error;

@@ -31,8 +31,10 @@ what the cut ships. Pair it with the last cut, keeping the evidence outside
 the checkout, and record `/proc/loadavg` around each run:
 
 ```bash
-BENCH_ARTIFACTS=<scratch> just bench origin/release
+just bench origin/release
+BENCH_ARTIFACTS=<scratch> just bench-relay origin/release
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
+nix develop --command just bench-kuic compare --hardware --base origin/release  # on the quiet measurement host when the diff falls within rs/kuic/AGENTS.md's measurement scope
 ```
 
 `<release>` is an export of `origin/release` with its own
@@ -100,7 +102,7 @@ such as `relay_auth_refresh`, is not attributable this way.
     [45459585582](https://github.com/moq-dev/moq/actions/runs/45459585582)'s
     5 more (`relay_session_delivery_fetch_frames` and `fetch_range` bisect to
     [moq-dev/moq#9422](https://github.com/moq-dev/moq/pull/9422) +5 to 7%,
-    handed off from [kio-waiter-spike](/quest/m3/kio-waiter-spike.md);
+    handed off from the deleted `kio-waiter-spike` quest;
     `relay_session_dash_projects` is noise).
   - Compare kuic's `receive` and `streams` instruction-count rows against
     `708a56dd79` (before
@@ -160,4 +162,4 @@ such as `relay_auth_refresh`, is not attributable this way.
 
 ## Related
 
-- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.x/post-022-followups.md) - sibling follow-ups from `#10768`
+- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.0/post-022-followups.md) - sibling follow-ups from `#10768`

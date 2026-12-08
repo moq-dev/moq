@@ -132,6 +132,9 @@ struct Inner {
 	config: Config,
 	mixer: Mutex<Mixer>,
 	next: AtomicU64,
+	/// [`Mixer::position`] as of the last advance, which wakes a positioned
+	/// channel playing out. Closed with the driver.
+	advanced: kio::Producer<u64>,
 }
 
 /// Everything [`Driver::advance`] touches, under one lock it holds for one block.
@@ -403,6 +406,7 @@ impl Bus {
 				closed: false,
 			}),
 			next: AtomicU64::new(0),
+			advanced: kio::Producer::new(0),
 		});
 		let driver = Driver {
 			inner: inner.clone(),
@@ -737,6 +741,11 @@ impl Driver {
 		sources.retain(|_, source| !source.closed());
 
 		*position += frames as u64;
+		let position = *position;
+		drop(mixer);
+		if let Ok(mut advanced) = self.inner.advanced.write() {
+			*advanced = position;
+		}
 	}
 
 	/// Frames advanced so far, which is the position of the next block.
@@ -747,6 +756,7 @@ impl Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
+		let _ = self.inner.advanced.close();
 		let mut mixer = self.inner.mixer.lock().unwrap();
 		mixer.closed = true;
 		for routed in mixer.mixes.iter().flatten() {
@@ -1247,26 +1257,88 @@ impl Positioned {
 	///
 	/// Refuses a NaN or infinite sample, as [`Live::write`] does.
 	pub fn write(&mut self, position: u64, data: &[u8]) -> Result<(), Error> {
+		self.place(position, data, false).map(|_| ())
+	}
+
+	/// The next frame the bus mixes, or `None` once the bus is gone.
+	pub(crate) fn mixed(&self) -> Option<u64> {
+		let bus = self.port.bus.upgrade()?;
+		let mixer = bus.mixer.lock().unwrap();
+		(!mixer.closed).then_some(mixer.position)
+	}
+
+	/// Resolves once the bus has mixed everything this channel queued, or is gone.
+	pub(crate) fn played(&self) -> impl Future<Output = ()> + Send + use<> {
+		let bus = self.port.bus.clone();
+		let (strip, id) = (key(&self.port.strip), self.port.id);
+		async move {
+			let Some(advanced) = bus.upgrade().map(|bus| bus.advanced.consume()) else {
+				return;
+			};
+			loop {
+				let seen = *advanced.read();
+				if !queued(&bus, strip, id) {
+					return;
+				}
+				let next = advanced.wait(|now| match **now != seen {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				});
+				if next.await.is_err() {
+					return;
+				}
+			}
+		}
+	}
+
+	/// [`write`](Self::write) as much of `data` as fits, returning how many of its
+	/// frames were mixed.
+	///
+	/// Without a stretch bound, the head the bus already mixed or this channel
+	/// already holds is cut. Either way, so is the tail past the bus's reach or
+	/// the channel's room. Checked under the mixer's lock, so the bus advancing
+	/// meanwhile only leaves more room.
+	pub(crate) fn write_within(&mut self, position: u64, data: &[u8]) -> Result<usize, Error> {
+		self.place(position, data, true)
+	}
+
+	/// Mix `data` at `position`, refusing it whole or, when `within`, cutting what
+	/// does not fit. Returns how many input frames were mixed.
+	fn place(&mut self, position: u64, data: &[u8], within: bool) -> Result<usize, Error> {
 		let pcm = self.port.pcm(data)?;
 		let pcm = match &self.port.remix {
 			Some(remix) => remix.process(&pcm).into(),
 			None => pcm,
 		};
 		if pcm.is_empty() {
-			return Ok(());
+			return Ok(0);
 		}
 		let Some(bus) = self.port.bus.upgrade() else {
-			return Ok(());
+			return Ok(0);
 		};
 		let channels = bus.config.layout.channels() as usize;
 		let reach = frames(bus.config.sample_rate, REACH) as u64;
-		let frames = (pcm.len() / channels) as u64;
+		let mut frames = (pcm.len() / channels) as u64;
+		let mut pcm = &pcm[..];
+		let mut position = position;
 
 		let mut mixer = bus.mixer.lock().unwrap();
 		if mixer.closed {
-			return Ok(());
+			return Ok(0);
 		}
 		let next = mixer.position;
+		if within {
+			// The tail past the reach, or past what a stretched channel has room for.
+			let mut fits = (next + reach).saturating_sub(position);
+			if let Some(stretched) = &self.stretch {
+				fits = fits.min(stretched.prod.vacant() as u64);
+			}
+			frames = frames.min(fits);
+			if frames == 0 {
+				return Ok(0);
+			}
+			pcm = &pcm[..frames as usize * channels];
+		}
 		if position.saturating_add(frames) > next + reach {
 			return Err(Error::Unsupported(format!(
 				"a write of {frames} frames at bus position {position} ends past {}, the reach from {next}",
@@ -1300,16 +1372,26 @@ impl Positioned {
 				stretching.start = position.max(next);
 				stretching.origin = stretching.start.wrapping_sub(stretching.ring.consumed() as u64);
 			}
-			let _ = stretched.prod.push(&pcm);
+			let _ = stretched.prod.push(pcm);
 			let due = stretching.clock(position.wrapping_add(frames));
 			stretched.prod.due_frame(due, stretched.bound);
-			return Ok(());
+			return Ok(frames as usize);
 		}
 
 		let Queue::Positioned(queue) = &mut feed.queue else {
 			unreachable!("a positioned channel feeds a positioned queue");
 		};
 		let end = next + (queue.len() / channels) as u64;
+		if within && position < end {
+			// The head the bus already mixed, or that overlaps this channel's audio.
+			let cut = (end - position).min(frames);
+			pcm = &pcm[cut as usize * channels..];
+			frames -= cut;
+			position = end;
+		}
+		if frames == 0 {
+			return Ok(0);
+		}
 		if position < next {
 			return Err(Error::Unsupported(format!(
 				"bus position {position} is already mixed, up to {next}"
@@ -1322,7 +1404,7 @@ impl Positioned {
 		}
 		queue.extend(std::iter::repeat_n(0.0, (position - end) as usize * channels));
 		queue.extend(pcm.iter().copied());
-		Ok(())
+		Ok(frames as usize)
 	}
 
 	/// This source's gain, mute, pan, delay, and meter.
@@ -1356,6 +1438,24 @@ impl Port {
 		}
 		Ok(pcm)
 	}
+}
+
+/// Whether channel `id` of strip `strip` still holds audio the bus has yet to mix.
+fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
+	let Some(bus) = bus.upgrade() else { return false };
+	let mixer = bus.mixer.lock().unwrap();
+	if mixer.closed {
+		return false;
+	}
+	let feed = mixer
+		.sources
+		.get(&strip)
+		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
+	feed.is_some_and(|feed| match &feed.queue {
+		Queue::Live(ring) => ring.available() > 0,
+		Queue::Positioned(queue) => !queue.is_empty(),
+		Queue::Stretched(stretching) => stretching.ring.available() > 0,
+	})
 }
 
 impl Drop for Port {

@@ -1,6 +1,7 @@
 //! Audio capture: a microphone via [`cpal`] (pure-Rust: CoreAudio / WASAPI /
-//! ALSA), system audio via ScreenCaptureKit on macOS or WASAPI process loopback
-//! on Windows, or one application's audio on Windows.
+//! ALSA), system audio via ScreenCaptureKit on macOS, WASAPI process loopback
+//! on Windows, or PipeWire on Linux, or one application's audio on Windows or
+//! Linux.
 //!
 //! [`Producer::open`] opens one source, and [`Producer::consume`] creates
 //! independent readers for bus channels and encoded tracks. Drive [`Producer::run`]
@@ -28,10 +29,19 @@ use crate::Error;
 mod buffer;
 mod fanout;
 pub use fanout::{Buffer, Consumer};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(
+	target_os = "macos",
+	target_os = "windows",
+	all(target_os = "linux", feature = "pipewire")
+))]
 mod channel;
 mod permission;
 
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(feature = "pipewire"), allow(dead_code, reason = "used by the PipeWire backend"))]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+mod pipewire;
 #[cfg(target_os = "macos")]
 mod screencapture;
 #[cfg(target_os = "windows")]
@@ -48,15 +58,25 @@ pub enum Source {
 	/// system default input.
 	Microphone(Option<String>),
 
-	/// System (desktop) audio: everything the machine is playing, minus this
-	/// process. Supported on macOS, where it needs the Screen Recording
-	/// permission since that's the API Apple exposes it through, and on Windows.
+	/// System (desktop) audio: everything the machine is playing. Supported on
+	/// macOS, where it needs the Screen Recording permission since that's the API
+	/// Apple exposes it through, and on Windows, both leaving out what this
+	/// process plays. On Linux, with the `pipewire` feature, it is the default
+	/// output's monitor, following the user to another output, and includes this
+	/// process: PipeWire mixes a sink before anyone can leave a stream out.
 	System,
 
 	/// One application's audio, by the id [`apps`] reports, including the
-	/// processes it started. Opening fails with [`Error::Device`] unless exactly
-	/// one instance of the application is running, and capture ends when that
-	/// instance exits. Windows only.
+	/// processes it started. Every stream it plays is mixed in, including those
+	/// it opens after capture starts. Windows, and Linux with the `pipewire`
+	/// feature.
+	///
+	/// On Windows, opening fails with [`Error::Device`] unless exactly one copy
+	/// of the application is running, and capture ends when that copy exits. On
+	/// Linux, every running copy (every sandbox of a Flatpak app, or every
+	/// process running the executable) is mixed into one capture, which ends when
+	/// the last of them exits. Wine and Proton run every Windows program through
+	/// one preloader executable, so all of them share one id.
 	App(String),
 }
 
@@ -77,9 +97,11 @@ const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// `sample_rate` and `channels` are requirements, not hints: a device that
 /// cannot capture the requested format fails with [`Error::Unsupported`] instead
-/// of opening at another one. Leave them `None` to take the device's default;
-/// the [`encode::Producer`](crate::encode::Producer) resamples and remixes to the
-/// codec format either way.
+/// of opening at another one. Leave them `None` to take a format a
+/// [`Bus`](crate::bus::Bus) or [`encode::Producer`](crate::encode::Producer)
+/// can remix: the device's default when it is mono or stereo, otherwise its
+/// mono or stereo format at another rate, otherwise
+/// [`Inputs::stereo(0, 1)`](Inputs::stereo). Either resamples to its own rate.
 ///
 /// `#[non_exhaustive]`: construct via [`Config::default`] and set fields, so
 /// new options can be added without breaking callers.
@@ -88,10 +110,20 @@ const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Config {
 	/// What to capture.
 	pub source: Source,
-	/// Samples per second the device must capture at. `None` takes its default.
+	/// Samples per second the device must capture at. `None` prefers its default.
 	pub sample_rate: Option<u32>,
-	/// Channels the device must capture. `None` takes its default.
+	/// Channels the device (or system or app audio) must capture, before
+	/// [`inputs`](Self::inputs) picks from them. `None` takes a format that
+	/// remixes, as above, or with inputs selected, the device's default when it
+	/// holds every one, else the fewest channels that do.
+	///
+	/// A count too small for `inputs` fails with [`Error::Unsupported`] before
+	/// any hardware opens.
 	pub channels: Option<u32>,
+	/// The captured channels to deliver. `None` delivers every channel captured,
+	/// except as above for a device opened without `channels` that has no mono
+	/// or stereo format.
+	pub inputs: Option<Inputs>,
 	/// Cancel the echo of what a speaker is playing, controlled by
 	/// [`Engine::canceller`](crate::playback::Engine::canceller).
 	///
@@ -104,6 +136,96 @@ pub struct Config {
 	/// Requires the `playback` feature.
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	pub aec: Option<crate::aec::Control>,
+}
+
+/// The captured channels [`Config::inputs`] delivers, in output order.
+///
+/// Channels are zero-based: an audio interface labels its inputs from 1, so
+/// its inputs 3 and 4 are `Inputs::stereo(2, 3)`, and a UI adds 1 to show
+/// them. A channel may repeat. Never empty.
+///
+/// moq-ffi and JS don't expose capture configuration. A binding adding it
+/// mirrors this as a non-empty list of zero-based channels, refused when empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inputs {
+	channels: Box<[u32]>,
+}
+
+impl Inputs {
+	/// Deliver one captured channel as mono.
+	pub fn mono(channel: u32) -> Self {
+		Self {
+			channels: Box::new([channel]),
+		}
+	}
+
+	/// Deliver two captured channels as stereo, left then right.
+	pub fn stereo(left: u32, right: u32) -> Self {
+		Self {
+			channels: Box::new([left, right]),
+		}
+	}
+
+	/// Deliver `channels` in order, failing with [`Error::Unsupported`] when the
+	/// list is empty or longer than a [`Layout`](crate::Layout) can count.
+	pub fn new(channels: impl Into<Vec<u32>>) -> Result<Self, Error> {
+		let channels = channels.into();
+		if channels.is_empty() {
+			return Err(Error::Unsupported("audio capture inputs must name at least one".into()));
+		}
+		if u32::try_from(channels.len()).is_err() {
+			return Err(Error::Unsupported(format!(
+				"audio capture inputs name {} channels, more than a layout can count",
+				channels.len()
+			)));
+		}
+		Ok(Self {
+			channels: channels.into(),
+		})
+	}
+
+	/// The zero-based captured channels, in output order.
+	pub fn channels(&self) -> &[u32] {
+		&self.channels
+	}
+
+	/// The delivered layout: one channel is mono, two are stereo, and more are
+	/// [`Discrete`](crate::Layout::Discrete), since inputs declare no speakers.
+	pub fn layout(&self) -> crate::Layout {
+		// `new` bounds the length to a nonzero u32.
+		let count = std::num::NonZeroU32::new(self.channels.len() as u32).expect("inputs are never empty");
+		match count.get() {
+			1 => crate::Layout::Mono,
+			2 => crate::Layout::Stereo,
+			_ => crate::Layout::Discrete(count),
+		}
+	}
+
+	/// The fewest captured channels holding every input. Counted in u64 so the
+	/// last input plus one cannot wrap.
+	fn width(&self) -> u64 {
+		self.channels.iter().max().map_or(0, |&last| u64::from(last) + 1)
+	}
+
+	/// Refuse a capture of `channels` channels that lacks an input.
+	fn fit(&self, channels: u32, source: &str) -> Result<(), Error> {
+		if u64::from(channels) >= self.width() {
+			return Ok(());
+		}
+		Err(Error::Unsupported(format!(
+			"audio capture inputs {:?} need {} channels; {source} captures {channels}",
+			self.channels,
+			self.width()
+		)))
+	}
+}
+
+impl TryFrom<Vec<u32>> for Inputs {
+	type Error = Error;
+
+	fn try_from(channels: Vec<u32>) -> Result<Self, Error> {
+		Self::new(channels)
+	}
 }
 
 /// One buffer read from a capture source.
@@ -146,7 +268,11 @@ impl Samples {
 	}
 
 	/// Samples from the ordinary async path that carry their capture time.
-	#[cfg(any(target_os = "windows", target_os = "macos"))]
+	#[cfg(any(
+		target_os = "windows",
+		target_os = "macos",
+		all(target_os = "linux", feature = "pipewire")
+	))]
 	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Instant) -> Self {
 		Self {
 			data,
@@ -214,7 +340,10 @@ fn opening_error(error: cpal::Error, device: &str, layout: Layout) -> Error {
 ///
 /// Backends stay private behind the shared capture producer.
 #[cfg_attr(
-	any(target_os = "windows", all(test, not(target_os = "macos"))),
+	any(
+		target_os = "windows",
+		all(test, not(target_os = "macos"), not(all(target_os = "linux", feature = "pipewire")))
+	),
 	expect(
 		clippy::large_enum_variant,
 		reason = "a loopback or synthetic stream holds less than a microphone; one enum per capture"
@@ -226,6 +355,8 @@ pub(crate) enum Stream {
 	System(screencapture::SystemAudio),
 	#[cfg(target_os = "windows")]
 	Loopback(wasapi::Loopback),
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	PipeWire(pipewire::Capture),
 	#[cfg(test)]
 	Test {
 		layout: Layout,
@@ -244,6 +375,8 @@ impl Stream {
 			Self::System(_) => None,
 			#[cfg(target_os = "windows")]
 			Self::Loopback(_) => None,
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::PipeWire(_) => None,
 		}
 	}
 
@@ -257,6 +390,8 @@ impl Stream {
 			Self::System(system) => system.layout(),
 			#[cfg(target_os = "windows")]
 			Self::Loopback(loopback) => loopback.layout(),
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::PipeWire(capture) => capture.layout(),
 		}
 	}
 
@@ -275,12 +410,36 @@ impl Stream {
 			Self::System(system) => Ok(system.read().await),
 			#[cfg(target_os = "windows")]
 			Self::Loopback(loopback) => loopback.read().await,
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			Self::PipeWire(capture) => capture.read().await,
+		}
+	}
+}
+
+/// The channels system or app audio captures when `Config::channels` is unset.
+const LOOPBACK_CHANNELS: u32 = 2;
+
+/// Refuse inputs the requested capture cannot hold, before opening hardware.
+///
+/// A microphone with no `channels` picks a format that holds its inputs, so only
+/// a pinned count can contradict them. System and app audio capture exactly the
+/// count asked for.
+fn validate(config: &Config) -> Result<(), Error> {
+	let Some(inputs) = &config.inputs else {
+		return Ok(());
+	};
+	match (&config.source, config.channels) {
+		(Source::Microphone(_), Some(channels)) => inputs.fit(channels, "the requested format"),
+		(Source::Microphone(_), None) => Ok(()),
+		(Source::System | Source::App(_), channels) => {
+			inputs.fit(channels.unwrap_or(LOOPBACK_CHANNELS), "loopback audio")
 		}
 	}
 }
 
 /// Open the capture source described by `config`.
 pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
+	validate(config)?;
 	match &config.source {
 		Source::Microphone(device) => Ok(Stream::Microphone(Microphone::open(device.as_deref(), config).await?)),
 		#[cfg(target_os = "macos")]
@@ -291,17 +450,33 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 		Source::System => Ok(Stream::Loopback(
 			wasapi::Loopback::open(wasapi::Target::System, config.sample_rate, config.channels).await?,
 		)),
-		#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		Source::System => Ok(Stream::PipeWire(
+			pipewire::Capture::open(pipewire::Target::System, config.sample_rate, config.channels).await?,
+		)),
+		#[cfg(all(target_os = "linux", not(feature = "pipewire")))]
 		Source::System => Err(Error::Unsupported(
-			"system audio capture is only supported on macOS and Windows".into(),
+			"system audio capture on Linux needs moq-audio's `pipewire` feature".into(),
+		)),
+		#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+		Source::System => Err(Error::Unsupported(
+			"system audio capture is only supported on macOS, Windows, and Linux".into(),
 		)),
 		#[cfg(target_os = "windows")]
 		Source::App(id) => Ok(Stream::Loopback(
 			wasapi::Loopback::open(wasapi::Target::App(id.clone()), config.sample_rate, config.channels).await?,
 		)),
-		#[cfg(not(target_os = "windows"))]
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		Source::App(id) => Ok(Stream::PipeWire(
+			pipewire::Capture::open(pipewire::Target::App(id.clone()), config.sample_rate, config.channels).await?,
+		)),
+		#[cfg(all(target_os = "linux", not(feature = "pipewire")))]
 		Source::App(_) => Err(Error::Unsupported(
-			"application audio capture is only supported on Windows".into(),
+			"application audio capture on Linux needs moq-audio's `pipewire` feature".into(),
+		)),
+		#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+		Source::App(_) => Err(Error::Unsupported(
+			"application audio capture is only supported on Windows and Linux".into(),
 		)),
 	}
 }
@@ -314,21 +489,31 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 pub struct Producer {
 	stream: Stream,
 	shared: fanout::Producer,
+	/// The captured channels each consumer receives, or `None` for all of them.
+	/// A microphone selects in its callback instead, ahead of echo cancellation.
+	select: Option<Select>,
 }
 
 impl Producer {
 	/// Open the selected device once and fix the layout for all consumers.
 	pub async fn open(config: Config) -> Result<Self, Error> {
 		let stream = open(&config).await?;
-		Self::from_stream(stream, config.source)
+		let inputs = match &stream {
+			Stream::Microphone(_) => None,
+			#[allow(unreachable_patterns, reason = "some targets capture only microphones")]
+			_ => config.inputs,
+		};
+		Self::from_stream(stream, config.source, inputs)
 	}
 
-	fn from_stream(stream: Stream, source: Source) -> Result<Self, Error> {
+	fn from_stream(stream: Stream, source: Source, inputs: Option<Inputs>) -> Result<Self, Error> {
 		let layout = stream.layout();
-		let mut input = crate::encode::Input::new(layout.sample_rate, device_layout(layout.channels)?);
+		let select = inputs.map(|inputs| Select::new(layout.channels, &inputs)).transpose()?;
+		let channels = select.as_ref().map_or(layout.channels, Select::channels);
+		let mut input = crate::encode::Input::new(layout.sample_rate, device_layout(channels)?);
 		input.format = crate::Format::F32;
 		let shared = fanout::Producer::new(input, source, stream.device().cloned());
-		Ok(Self { stream, shared })
+		Ok(Self { stream, shared, select })
 	}
 
 	/// Start an independent reader at the next captured buffer.
@@ -343,18 +528,31 @@ impl Producer {
 		// A gap reported by an empty buffer still belongs before the next samples.
 		let mut gap = false;
 		let mut dropped_samples = 0u64;
+		let mut selected = Vec::new();
 		let error = loop {
 			match self.stream.read().await {
 				Ok(Some(samples)) => {
 					gap |= samples.gap;
-					dropped_samples = dropped_samples.saturating_add(samples.dropped_samples);
+					let dropped = match &self.select {
+						Some(select) => select.samples(samples.dropped_samples),
+						None => samples.dropped_samples,
+					};
+					dropped_samples = dropped_samples.saturating_add(dropped);
 					if samples.data.is_empty() {
 						continue;
 					}
+					let data = match &self.select {
+						Some(select) => {
+							selected.clear();
+							select.extend(&samples.data, |sample| sample, &mut selected);
+							selected.as_slice()
+						}
+						None => samples.data.as_slice(),
+					};
 					// Return the callback pool allocation before publishing. A retained reader
 					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
-						data: samples.data.as_slice().into(),
+						data: data.into(),
 						captured: samples.captured,
 						gap: std::mem::take(&mut gap),
 					};
@@ -388,6 +586,44 @@ fn device_layout(channels: u32) -> Result<crate::Layout, Error> {
 	}
 }
 
+/// Picks [`Config::inputs`] out of each interleaved captured frame.
+pub(crate) struct Select {
+	/// Channels per captured frame.
+	stride: usize,
+	/// The captured channel feeding each delivered channel.
+	inputs: Box<[usize]>,
+}
+
+impl Select {
+	/// Refuse inputs a capture of `channels` channels lacks.
+	pub(crate) fn new(channels: u32, inputs: &Inputs) -> Result<Self, Error> {
+		inputs.fit(channels, "the opened source")?;
+		Ok(Self {
+			stride: channels as usize,
+			inputs: inputs.channels().iter().map(|&input| input as usize).collect(),
+		})
+	}
+
+	/// Channels per delivered frame.
+	pub(crate) fn channels(&self) -> u32 {
+		// `Inputs` bounds its length to a u32.
+		self.inputs.len() as u32
+	}
+
+	/// Append the selected channels of every whole frame in `data`, converted.
+	pub(crate) fn extend<T: Copy>(&self, data: &[T], convert: impl Fn(T) -> f32, output: &mut Vec<f32>) {
+		output.extend(
+			data.chunks_exact(self.stride)
+				.flat_map(|frame| self.inputs.iter().map(|&input| convert(frame[input]))),
+		);
+	}
+
+	/// The delivered samples standing for `samples` interleaved captured samples.
+	fn samples(&self, samples: u64) -> u64 {
+		(samples / self.stride as u64).saturating_mul(self.inputs.len() as u64)
+	}
+}
+
 /// An open microphone.
 ///
 /// Holds the live `cpal` stream, which keeps capturing until it is dropped.
@@ -399,7 +635,7 @@ pub(crate) struct Microphone {
 	/// The first buffer, captured during `open` to surface a permission failure
 	/// as an error rather than a silent hang.
 	pending: Option<Samples>,
-	/// The format cpal negotiated for this stream generation.
+	/// The format delivered for this stream generation, after input selection.
 	layout: Layout,
 	/// The concrete device selected for this stream generation.
 	device: Device,
@@ -460,36 +696,22 @@ impl Microphone {
 		// stream that silently delivers nothing. A no-op on other platforms.
 		permission::ensure_microphone_access().await?;
 
-		let (device, current, sample_format, stream_config) = resolve(selector, config)?;
+		let (device, current, negotiated) = resolve(selector, config)?;
+		let (sample_format, stream_config) = (negotiated.config.sample_format(), negotiated.config.config());
 		let sample_rate = stream_config.sample_rate;
-		let channels = u32::from(stream_config.channels);
-		let layout = Layout { sample_rate, channels };
-		let opening = |err| opening_error(err, &device.to_string(), layout);
-
-		// Claim the adaptive state and tell it what it is listening to before the
-		// first callback arrives, so the buffers it needs are allocated off the
-		// audio thread. The attachment moves into the callback writer and releases
-		// automatically when this stream tears down.
-		#[cfg(all(feature = "capture", feature = "playback"))]
-		let aec = config
-			.aec
-			.as_ref()
-			.map(|control| control.attach(sample_rate, channels))
-			.transpose()?;
-
-		let (mut writer, rx) = buffer::channel(
-			channels as usize,
+		let opened = Layout {
 			sample_rate,
-			#[cfg(all(feature = "capture", feature = "playback"))]
-			aec,
-		);
+			channels: u32::from(stream_config.channels),
+		};
+		let opening = |err| opening_error(err, &device.to_string(), opened);
+		let (layout, mut writer, rx) = pipeline(opened, negotiated.inputs.as_ref(), config)?;
 		let error_tx = kio::Producer::new(None);
 		let errors = error_tx.consume();
 		let mut reader = MicrophoneReader { rx, errors };
 
 		// The callback runs on cpal's realtime audio thread. Every format writes
 		// into the same preallocated bounded pool.
-		let mut clock = StreamClock::new(layout);
+		let mut clock = StreamClock::new(opened);
 		let stream = match sample_format {
 			cpal::SampleFormat::F32 => {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
@@ -505,6 +727,15 @@ impl Microphone {
 				device.build_input_stream(
 					stream_config,
 					move |data: &[i16], info| writer.write_i16(data, clock.capture(info, Instant::now(), data.len())),
+					move |err| stream_err(&errors, &gap, err),
+					None,
+				)
+			}
+			cpal::SampleFormat::I32 => {
+				let (errors, gap) = (error_tx.clone(), writer.gap());
+				device.build_input_stream(
+					stream_config,
+					move |data: &[i32], info| writer.write_i32(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -545,7 +776,7 @@ impl Microphone {
 			}
 		};
 
-		tracing::info!(device = %device, sample_rate, channels, "opened microphone");
+		tracing::info!(device = %device, sample_rate, opened = opened.channels, channels = layout.channels, "opened microphone");
 
 		Ok(Self {
 			_stream: stream,
@@ -565,6 +796,46 @@ impl Microphone {
 
 		self.reader.read().await
 	}
+}
+
+/// Build the callback's handoff for a device opened at `opened`, returning the
+/// layout it delivers.
+///
+/// The callback selects `inputs` ahead of echo cancellation, so the canceller and
+/// every reader see only the delivered channels: a multichannel interface
+/// delivering one input cancels echo as a mono microphone.
+fn pipeline(
+	opened: Layout,
+	inputs: Option<&Inputs>,
+	#[cfg_attr(
+		not(all(feature = "capture", feature = "playback")),
+		expect(unused_variables, reason = "only echo cancellation reads the config")
+	)]
+	config: &Config,
+) -> Result<(Layout, buffer::Writer, buffer::Reader), Error> {
+	let select = inputs.map(|inputs| Select::new(opened.channels, inputs)).transpose()?;
+	let channels = select.as_ref().map_or(opened.channels, Select::channels);
+	let sample_rate = opened.sample_rate;
+
+	// Claim the adaptive state and tell it what it is listening to before the
+	// first callback arrives, so the buffers it needs are allocated off the
+	// audio thread. The attachment moves into the callback writer and releases
+	// automatically when this stream tears down.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	let aec = config
+		.aec
+		.as_ref()
+		.map(|control| control.attach(sample_rate, channels))
+		.transpose()?;
+
+	let (writer, reader) = buffer::channel(
+		opened.channels as usize,
+		select,
+		sample_rate,
+		#[cfg(all(feature = "capture", feature = "playback"))]
+		aec,
+	);
+	Ok((Layout { sample_rate, channels }, writer, reader))
 }
 
 /// An audio input reported by [`devices`].
@@ -608,9 +879,12 @@ pub async fn devices() -> Result<Vec<Device>, Error> {
 pub struct App {
 	/// Opaque identifier that stays the same when the application restarts: pass
 	/// to [`Source::App`]. On Windows, a packaged app's application user model id,
-	/// otherwise the executable's path.
+	/// otherwise the executable's path. On Linux, a Flatpak's app id, otherwise
+	/// the executable's path, which for an AppImage is a mount that changes
+	/// every launch, so its id does not survive a restart.
 	pub id: String,
-	/// Human-readable name: the executable's file stem, e.g. "chrome".
+	/// Human-readable name: the executable's file stem, e.g. "chrome", or the
+	/// last part of a Flatpak app id.
 	pub name: String,
 }
 
@@ -621,15 +895,27 @@ impl App {
 	}
 }
 
-/// List the applications whose audio [`Source::App`] can capture: those with a
-/// running process that has opened an audio output, quiet or not, and exactly
-/// one running instance, so each opens. Windows only.
+/// List the applications whose audio [`Source::App`] can capture. On Windows,
+/// those with a running process that has opened an audio output, quiet or not,
+/// and exactly one running copy, so each opens. On Linux, with the `pipewire`
+/// feature, those with a playback stream open, each id once however many
+/// copies run.
 pub async fn apps() -> Result<Vec<App>, Error> {
 	#[cfg(target_os = "windows")]
 	{
 		wasapi::apps().await
 	}
-	#[cfg(not(target_os = "windows"))]
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	{
+		pipewire::apps().await
+	}
+	#[cfg(all(target_os = "linux", not(feature = "pipewire")))]
+	{
+		Err(Error::Unsupported(
+			"listing applications' audio on Linux needs moq-audio's `pipewire` feature".into(),
+		))
+	}
+	#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 	{
 		Err(Error::Unsupported("listing applications' audio".into()))
 	}
@@ -703,11 +989,8 @@ where
 		.map_err(|err| Error::Capture(format!("audio host thread failed: {err}")))?
 }
 
-/// Resolve the input device and its negotiated stream config from `config`.
-fn resolve(
-	selector: Option<&str>,
-	config: &Config,
-) -> Result<(cpal::Device, Device, cpal::SampleFormat, cpal::StreamConfig), Error> {
+/// Resolve the input device and the format to open it at from `config`.
+fn resolve(selector: Option<&str>, config: &Config) -> Result<(cpal::Device, Device, Opening), Error> {
 	let host = cpal::default_host();
 	let default = host.default_input_device().and_then(|device| device.id().ok());
 	let (device, id) = match selector {
@@ -742,52 +1025,120 @@ fn resolve(
 	let current = describe(&device, &id, Some(&id) == default.as_ref()).map_err(capture_err)?;
 
 	let supported = device.default_input_config().map_err(capture_err)?;
-	// Enumerate only for an override: the default needs no range check, and a
-	// host that cannot list its ranges can still open its default.
-	let supported = if config.sample_rate.is_none() && config.channels.is_none() {
-		supported
-	} else {
-		let ranges = device.supported_input_configs().map_err(capture_err)?;
-		negotiate(&device.to_string(), supported, ranges, config)?
-	};
-	Ok((device, current, supported.sample_format(), supported.config()))
+	let ranges = || Ok(device.supported_input_configs().map_err(capture_err)?.collect());
+	let opening = negotiate(&device.to_string(), supported, ranges, config)?;
+	Ok((device, current, opening))
 }
 
-/// Pick the device format matching `config`'s overrides from the `ranges` the
-/// device reports, refusing a format it cannot capture rather than substituting
-/// the nearest one.
+/// The device format to open, and which of its channels to deliver.
+#[derive(Debug, PartialEq)]
+struct Opening {
+	config: cpal::SupportedStreamConfig,
+	/// [`Config::inputs`], or the inputs chosen for a device with no format a mix
+	/// can remix.
+	inputs: Option<Inputs>,
+}
+
+/// Pick the device format for `config` from the `ranges` the device reports,
+/// refusing one it cannot capture rather than substituting the nearest one.
+///
+/// `ranges` is listed only when the default will not do, so a host that cannot
+/// list them can still open its default, as its first pair when it has more.
 fn negotiate(
 	device: &str,
 	default: cpal::SupportedStreamConfig,
-	ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+	ranges: impl FnOnce() -> Result<Vec<cpal::SupportedStreamConfigRange>, Error>,
 	config: &Config,
-) -> Result<cpal::SupportedStreamConfig, Error> {
-	// Compare in u32 so an out-of-range channel count matches nothing instead of
-	// wrapping when narrowed to cpal's u16.
-	let sample_rate = config.sample_rate.unwrap_or(default.sample_rate());
-	let channels = config.channels.unwrap_or(u32::from(default.channels()));
-	if sample_rate == default.sample_rate() && channels == u32::from(default.channels()) {
-		return Ok(default);
-	}
+) -> Result<Opening, Error> {
+	// The fewest channels holding every selected input. Counted in u64 so neither
+	// the last input nor a channel count beyond cpal's u16 can wrap.
+	let needed = config.inputs.as_ref().map_or(1, Inputs::width);
+	// With neither a channel count nor a selection, any count a mix can remix
+	// beats one it cannot: a microphone array declares no speaker positions.
+	let remixable = |channels: u32| config.channels.is_none() && config.inputs.is_none() && channels <= 2;
+	let fits = |channels: u32| match config.channels {
+		Some(wanted) => channels == wanted,
+		None => u64::from(channels) >= needed,
+	};
 
+	let auto = config.channels.is_none() && config.inputs.is_none();
+	// The first pair is the conventional main pair of an audio interface.
+	let opening = |opened: cpal::SupportedStreamConfig| {
+		let inputs = match &config.inputs {
+			None if auto && opened.channels() > 2 => Some(Inputs::stereo(0, 1)),
+			inputs => inputs.clone(),
+		};
+		Opening { config: opened, inputs }
+	};
+
+	let default_channels = u32::from(default.channels());
+	let default_opens = writable(default.sample_format())
+		&& fits(default_channels)
+		&& config.sample_rate.is_none_or(|rate| rate == default.sample_rate());
+	if default_opens && (!auto || remixable(default_channels)) {
+		return Ok(opening(default));
+	}
+	// Without overrides the default still captures as its first pair, so only a
+	// mono or stereo format from the ranges improves on it.
+	let fallback = (auto && default_opens).then_some(default);
+
+	let ranges = match (ranges(), &fallback) {
+		(Ok(ranges), _) => ranges,
+		(Err(err), Some(_)) => {
+			tracing::debug!(device, error = %err, "opening the default input format without its ranges");
+			Vec::new()
+		}
+		(Err(err), None) => return Err(err),
+	};
 	let mut usable: Vec<_> = ranges
 		.into_iter()
-		.filter(|range| writable(range.sample_format()))
+		// A range whose bounds are inverted names no rate to open.
+		.filter(|range| writable(range.sample_format()) && range.min_sample_rate() <= range.max_sample_rate())
 		.collect();
-	let preferred = |range: &cpal::SupportedStreamConfigRange| range.sample_format() == default.sample_format();
+	let rank = |range: &cpal::SupportedStreamConfigRange| {
+		let channels = u32::from(range.channels());
+		(
+			remixable(channels),
+			channels == default_channels,
+			// The default rate keeps the device's bandwidth, unless a rate is pinned.
+			config.sample_rate.is_none() && range.contains_rate(default.sample_rate()),
+			// Stereo over mono when remixing; otherwise the fewest channels to carry.
+			if remixable(channels) {
+				i64::from(channels)
+			} else {
+				-i64::from(channels)
+			},
+			// Keep the default's sample format when it can.
+			range.sample_format() == default.sample_format(),
+		)
+	};
 	let best = usable
 		.iter()
-		.filter(|range| u32::from(range.channels()) == channels && range.contains_rate(sample_rate))
-		// Keep the default's sample format when it can, then take cpal's preference.
-		.max_by(|a, b| {
-			preferred(a)
-				.cmp(&preferred(b))
-				.then_with(|| a.cmp_default_heuristics(b))
-		});
+		.filter(|range| {
+			fits(u32::from(range.channels())) && config.sample_rate.is_none_or(|rate| range.contains_rate(rate))
+		})
+		// Then take cpal's preference.
+		.max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp_default_heuristics(b)));
 	if let Some(best) = best {
-		return Ok(best.with_sample_rate(sample_rate));
+		let rate = config.sample_rate.unwrap_or_else(|| {
+			default
+				.sample_rate()
+				.clamp(best.min_sample_rate(), best.max_sample_rate())
+		});
+		return Ok(opening(best.with_sample_rate(rate)));
+	}
+	if let Some(default) = fallback {
+		return Ok(opening(default));
 	}
 
+	let rate = match config.sample_rate {
+		Some(rate) => format!("{rate} Hz"),
+		None => "any rate".to_string(),
+	};
+	let channels = match config.channels {
+		Some(channels) => format!("{channels} channels"),
+		None => format!("at least {needed} channels"),
+	};
 	usable.sort_by_key(|range| (range.channels(), range.min_sample_rate(), range.max_sample_rate()));
 	let supported: Vec<_> = usable
 		.iter()
@@ -807,7 +1158,7 @@ fn negotiate(
 		supported.join(", ")
 	};
 	Err(Error::Unsupported(format!(
-		"microphone {device} cannot capture {sample_rate} Hz with {channels} channels; it supports {supported}"
+		"microphone {device} cannot capture {rate} with {channels}; it supports {supported}"
 	)))
 }
 
@@ -815,7 +1166,7 @@ fn negotiate(
 fn writable(format: cpal::SampleFormat) -> bool {
 	matches!(
 		format,
-		cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::U16
+		cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::I32 | cpal::SampleFormat::U16
 	)
 }
 
@@ -971,6 +1322,7 @@ pub(crate) fn test_source_with(sample_rate: u32, channels: u32) -> (Producer, ki
 			samples: samples.clone(),
 		},
 		Source::default(),
+		None,
 	)
 	.unwrap();
 	(producer, samples)
@@ -1011,6 +1363,7 @@ mod tests {
 	fn reader() -> (buffer::Writer, kio::Producer<Option<cpal::Error>>, MicrophoneReader) {
 		let (tx, rx) = buffer::channel(
 			1,
+			None,
 			48_000,
 			#[cfg(all(feature = "capture", feature = "playback"))]
 			None,
@@ -1272,7 +1625,11 @@ mod tests {
 	const MIC: &str = "Test Mic";
 
 	fn default_config() -> cpal::SupportedStreamConfig {
-		cpal::SupportedStreamConfig::new(2, 48_000, cpal::SupportedBufferSize::Unknown, cpal::SampleFormat::F32)
+		supported(2, 48_000, cpal::SampleFormat::F32)
+	}
+
+	fn supported(channels: u16, rate: u32, format: cpal::SampleFormat) -> cpal::SupportedStreamConfig {
+		cpal::SupportedStreamConfig::new(channels, rate, cpal::SupportedBufferSize::Unknown, format)
 	}
 
 	fn range(channels: u16, min: u32, max: u32, format: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
@@ -1287,7 +1644,7 @@ mod tests {
 			range(2, 8_000, 48_000, cpal::SampleFormat::I16),
 			range(2, 44_100, 48_000, cpal::SampleFormat::F32),
 			// Unwritable formats are never picked, even when they match.
-			range(1, 96_000, 96_000, cpal::SampleFormat::I32),
+			range(1, 96_000, 96_000, cpal::SampleFormat::F64),
 		]
 	}
 
@@ -1299,7 +1656,27 @@ mod tests {
 		}
 	}
 
-	fn unsupported(result: Result<cpal::SupportedStreamConfig, Error>) -> String {
+	fn selecting(inputs: &[u32]) -> Config {
+		Config {
+			inputs: Some(Inputs::new(inputs).unwrap()),
+			..Default::default()
+		}
+	}
+
+	fn pick(
+		default: cpal::SupportedStreamConfig,
+		ranges: Vec<cpal::SupportedStreamConfigRange>,
+		config: &Config,
+	) -> Result<Opening, Error> {
+		negotiate(MIC, default, || Ok(ranges), config)
+	}
+
+	/// Negotiate a format that must not need the device's ranges.
+	fn pick_default(default: cpal::SupportedStreamConfig, config: &Config) -> Opening {
+		negotiate(MIC, default, || panic!("listed the ranges for the default"), config).unwrap()
+	}
+
+	fn unsupported(result: Result<Opening, Error>) -> String {
 		match result {
 			Err(Error::Unsupported(message)) => message,
 			other => panic!("expected an unsupported format, got {other:?}"),
@@ -1307,53 +1684,368 @@ mod tests {
 	}
 
 	#[test]
-	fn requesting_the_default_keeps_it() {
-		let config = negotiate(MIC, default_config(), [], &request(Some(48_000), Some(2))).unwrap();
-		assert_eq!(config, default_config());
+	fn a_remixable_default_opens_without_listing_ranges() {
+		for config in [Config::default(), request(Some(48_000), Some(2)), selecting(&[1])] {
+			let opening = pick_default(default_config(), &config);
+			assert_eq!(opening.config, default_config());
+			assert_eq!(opening.inputs, config.inputs);
+		}
 	}
 
 	#[test]
 	fn an_override_keeps_the_default_sample_format_when_it_can() {
-		let config = negotiate(MIC, default_config(), ranges(), &request(Some(44_100), None)).unwrap();
-		assert_eq!(config.sample_rate(), 44_100);
-		assert_eq!(config.channels(), 2);
-		assert_eq!(config.sample_format(), cpal::SampleFormat::F32);
+		let opening = pick(default_config(), ranges(), &request(Some(44_100), None)).unwrap();
+		assert_eq!(opening.config, supported(2, 44_100, cpal::SampleFormat::F32));
+		assert_eq!(opening.inputs, None);
 	}
 
 	#[test]
 	fn an_override_takes_another_sample_format_from_the_device_ranges() {
-		let config = negotiate(MIC, default_config(), ranges(), &request(None, Some(1))).unwrap();
-		assert_eq!(config.sample_rate(), 48_000);
-		assert_eq!(config.channels(), 1);
-		assert_eq!(config.sample_format(), cpal::SampleFormat::I16);
+		let opening = pick(default_config(), ranges(), &request(None, Some(1))).unwrap();
+		assert_eq!(opening.config, supported(1, 48_000, cpal::SampleFormat::I16));
 
-		let config = negotiate(MIC, default_config(), ranges(), &request(Some(16_000), None)).unwrap();
-		assert_eq!(config.sample_rate(), 16_000);
-		assert_eq!(config.channels(), 2);
-		assert_eq!(config.sample_format(), cpal::SampleFormat::I16);
+		let opening = pick(default_config(), ranges(), &request(Some(16_000), None)).unwrap();
+		assert_eq!(opening.config, supported(2, 16_000, cpal::SampleFormat::I16));
+	}
+
+	/// A request pinning a rate ranks ranges by the default's sample format, not by
+	/// whether they also hold the default rate.
+	#[test]
+	fn a_pinned_rate_keeps_the_default_sample_format() {
+		let ranges = vec![
+			range(2, 44_100, 44_100, cpal::SampleFormat::F32),
+			range(2, 8_000, 48_000, cpal::SampleFormat::I16),
+		];
+		let opening = pick(default_config(), ranges, &request(Some(44_100), None)).unwrap();
+		assert_eq!(opening.config, supported(2, 44_100, cpal::SampleFormat::F32));
+	}
+
+	/// A default the callback cannot convert is never opened directly: the same
+	/// layout in a writable format is.
+	#[test]
+	fn an_unwritable_default_opens_a_writable_format() {
+		let default = supported(2, 48_000, cpal::SampleFormat::F64);
+		let ranges = vec![
+			range(2, 48_000, 48_000, cpal::SampleFormat::F64),
+			range(2, 48_000, 48_000, cpal::SampleFormat::I32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(2, 48_000, cpal::SampleFormat::I32));
+	}
+
+	/// Without overrides, a multichannel default still opens as its first pair
+	/// when the host lists no usable range or cannot list them at all.
+	#[test]
+	fn a_multichannel_default_opens_without_usable_ranges() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let first_pair = Opening {
+			config: default,
+			inputs: Some(Inputs::stereo(0, 1)),
+		};
+		let failing = || Err(Error::Capture("no ranges".into()));
+		assert_eq!(
+			negotiate(MIC, default, failing, &Config::default()).unwrap(),
+			first_pair
+		);
+		assert_eq!(pick(default, Vec::new(), &Config::default()).unwrap(), first_pair);
+		// An inverted range names no rate, so it is skipped rather than clamped.
+		let inverted = vec![range(2, 48_000, 44_100, cpal::SampleFormat::F32)];
+		assert_eq!(pick(default, inverted, &Config::default()).unwrap(), first_pair);
+
+		// Overrides, or a default the callback cannot convert, still need the ranges.
+		assert!(negotiate(MIC, default, failing, &request(None, Some(2))).is_err());
+		let unwritable = supported(4, 48_000, cpal::SampleFormat::F64);
+		assert!(negotiate(MIC, unwritable, failing, &Config::default()).is_err());
+	}
+
+	/// The default rate outranks stereo over mono: 48 kHz mono keeps more of a
+	/// microphone than 16 kHz stereo.
+	#[test]
+	fn the_default_rate_outranks_stereo() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let ranges = vec![
+			range(2, 8_000, 16_000, cpal::SampleFormat::F32),
+			range(1, 48_000, 48_000, cpal::SampleFormat::F32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(1, 48_000, cpal::SampleFormat::F32));
+	}
+
+	/// A multichannel interface defaulting to four inputs opens its stereo format
+	/// rather than a layout no mix can remix.
+	#[test]
+	fn a_multichannel_default_opens_the_stereo_format() {
+		let default = supported(4, 48_000, cpal::SampleFormat::I32);
+		let ranges = vec![
+			range(4, 48_000, 48_000, cpal::SampleFormat::I16),
+			range(1, 48_000, 48_000, cpal::SampleFormat::I16),
+			range(2, 48_000, 48_000, cpal::SampleFormat::I16),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(2, 48_000, cpal::SampleFormat::I16));
+		assert_eq!(opening.inputs, None);
+	}
+
+	/// A device offering stereo or mono only away from its default rate opens one
+	/// there, the mix resampling it. The rate nearest the default within the
+	/// highest range keeps the most bandwidth.
+	#[test]
+	fn a_remixable_format_at_another_rate_beats_the_multichannel_default() {
+		let default = supported(6, 48_000, cpal::SampleFormat::F32);
+		let ranges = vec![
+			range(6, 48_000, 48_000, cpal::SampleFormat::F32),
+			range(1, 8_000, 16_000, cpal::SampleFormat::F32),
+			range(1, 96_000, 192_000, cpal::SampleFormat::F32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(1, 96_000, cpal::SampleFormat::F32));
+		assert_eq!(opening.inputs, None);
+	}
+
+	/// With no mono or stereo format at all, the first pair is delivered as stereo.
+	#[test]
+	fn a_device_without_a_remixable_format_delivers_its_first_pair() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let ranges = vec![
+			range(8, 48_000, 48_000, cpal::SampleFormat::F32),
+			range(4, 44_100, 48_000, cpal::SampleFormat::F32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, default);
+		assert_eq!(opening.inputs, Some(Inputs::stereo(0, 1)));
+	}
+
+	/// An explicit channel count is the caller's, so it is delivered whole.
+	#[test]
+	fn a_requested_channel_count_delivers_every_channel() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let opening = pick_default(default, &request(None, Some(4)));
+		assert_eq!(
+			opening,
+			Opening {
+				config: default,
+				inputs: None
+			}
+		);
+	}
+
+	#[test]
+	fn selected_inputs_open_the_fewest_channels_holding_them() {
+		let default = supported(2, 48_000, cpal::SampleFormat::F32);
+		let ranges = vec![
+			range(8, 48_000, 48_000, cpal::SampleFormat::F32),
+			range(4, 48_000, 48_000, cpal::SampleFormat::F32),
+			range(2, 48_000, 48_000, cpal::SampleFormat::F32),
+		];
+		let opening = pick(default, ranges, &selecting(&[3, 2])).unwrap();
+		assert_eq!(opening.config, supported(4, 48_000, cpal::SampleFormat::F32));
+		assert_eq!(opening.inputs, Some(Inputs::stereo(3, 2)));
+	}
+
+	#[test]
+	fn an_input_beyond_every_format_is_refused() {
+		let message = unsupported(pick(default_config(), ranges(), &selecting(&[0, 2])));
+		assert!(message.contains("any rate with at least 3 channels"), "{message}");
+
+		// The last input plus one must not wrap.
+		let message = unsupported(pick(default_config(), ranges(), &selecting(&[u32::MAX])));
+		assert!(message.contains("at least 4294967296 channels"), "{message}");
 	}
 
 	#[test]
 	fn an_unsupported_sample_rate_is_refused_with_context() {
-		let message = unsupported(negotiate(MIC, default_config(), ranges(), &request(Some(96_000), None)));
+		let message = unsupported(pick(default_config(), ranges(), &request(Some(96_000), None)));
 		assert!(message.contains(MIC), "{message}");
-		assert!(message.contains("96000 Hz with 2 channels"), "{message}");
+		assert!(message.contains("96000 Hz with at least 1 channels"), "{message}");
 		assert!(message.contains("1 channels at 8000-48000 Hz (i16)"), "{message}");
-		assert!(!message.contains("i32"), "{message}");
+		assert!(!message.contains("f64"), "{message}");
 	}
 
 	#[test]
 	fn a_channel_count_beyond_u16_does_not_wrap() {
 		// 65537 narrowed to u16 is 1, which the device supports.
-		let message = unsupported(negotiate(MIC, default_config(), ranges(), &request(None, Some(65_537))));
-		assert!(message.contains("48000 Hz with 65537 channels"), "{message}");
+		let message = unsupported(pick(default_config(), ranges(), &request(None, Some(65_537))));
+		assert!(message.contains("any rate with 65537 channels"), "{message}");
 	}
 
 	#[test]
 	fn a_device_with_no_usable_ranges_is_refused() {
-		let ranges = [range(1, 8_000, 48_000, cpal::SampleFormat::I32)];
-		let message = unsupported(negotiate(MIC, default_config(), ranges, &request(None, Some(1))));
+		let ranges = vec![range(1, 8_000, 48_000, cpal::SampleFormat::F64)];
+		let message = unsupported(pick(default_config(), ranges, &request(None, Some(1))));
 		assert!(message.contains("no usable format"), "{message}");
+	}
+
+	#[test]
+	fn inputs_are_never_empty_and_name_their_layout() {
+		assert_eq!(Inputs::mono(3).channels(), [3]);
+		assert_eq!(Inputs::mono(3).layout(), crate::Layout::Mono);
+		assert_eq!(Inputs::stereo(2, 3).channels(), [2, 3]);
+		assert_eq!(Inputs::stereo(2, 3).layout(), crate::Layout::Stereo);
+		assert_eq!(Inputs::new([1]).unwrap(), Inputs::mono(1));
+		assert_eq!(Inputs::try_from(vec![0, 1]).unwrap(), Inputs::stereo(0, 1));
+
+		let three = Inputs::new(vec![4, 0, 4]).unwrap();
+		assert_eq!(three.channels(), [4, 0, 4]);
+		assert_eq!(three.layout(), crate::Layout::Discrete(3.try_into().unwrap()));
+		assert_eq!(three.width(), 5);
+		assert_eq!(Inputs::mono(u32::MAX).width(), 1 << 32);
+
+		assert!(matches!(Inputs::new(Vec::new()), Err(Error::Unsupported(_))));
+		assert!(matches!(Inputs::try_from(Vec::new()), Err(Error::Unsupported(_))));
+	}
+
+	#[test]
+	fn selection_picks_inputs_from_every_frame() {
+		let select = Select::new(4, &Inputs::new([3, 0, 3]).unwrap()).unwrap();
+		let mut output = vec![9.0];
+		select.extend(
+			&[0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0],
+			|sample| sample,
+			&mut output,
+		);
+		assert_eq!(output, [9.0, 3.0, 0.0, 3.0, 13.0, 10.0, 13.0]);
+		// Eight dropped device samples are two frames, so six delivered samples.
+		assert_eq!(select.samples(8), 6);
+		// Saturates rather than wrapping when the selection outnumbers the frame.
+		let select = Select::new(1, &Inputs::new([0, 0]).unwrap()).unwrap();
+		assert_eq!(select.samples(u64::MAX), u64::MAX);
+
+		assert!(matches!(Select::new(4, &Inputs::mono(4)), Err(Error::Unsupported(_))));
+	}
+
+	fn loopback(channels: Option<u32>, inputs: Inputs) -> Config {
+		Config {
+			source: Source::System,
+			channels,
+			inputs: Some(inputs),
+			..Default::default()
+		}
+	}
+
+	/// A channel count too small for the inputs is refused before any hardware
+	/// opens: `open` returns without a device, so this runs on any host.
+	#[tokio::test]
+	async fn contradictory_inputs_are_refused_before_opening() {
+		let config = Config {
+			channels: Some(2),
+			inputs: Some(Inputs::mono(2)),
+			..request(None, None)
+		};
+		for config in [
+			config,
+			loopback(None, Inputs::stereo(1, 2)),
+			loopback(Some(1), Inputs::stereo(0, 1)),
+			Config {
+				source: Source::App("missing".into()),
+				..loopback(None, Inputs::mono(2))
+			},
+		] {
+			let message = match open(&config).await {
+				Err(Error::Unsupported(message)) => message,
+				Err(other) => panic!("expected an unsupported request, got {other:?}"),
+				Ok(_) => panic!("opened a contradictory request"),
+			};
+			assert!(message.contains("audio capture inputs"), "{message}");
+		}
+
+		// Inputs the default loopback width holds, or a microphone left free to
+		// pick its width, pass.
+		validate(&loopback(None, Inputs::stereo(1, 0))).unwrap();
+		validate(&loopback(Some(4), Inputs::mono(3))).unwrap();
+		validate(&selecting(&[7])).unwrap();
+		validate(&Config {
+			channels: Some(8),
+			..selecting(&[7])
+		})
+		.unwrap();
+	}
+
+	/// A four-input interface delivering mono or stereo cancels echo at the
+	/// delivered count: the canceller refuses the device's four channels, and only
+	/// selected samples reach it and the readers.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	#[tokio::test]
+	async fn echo_cancellation_attaches_at_the_delivered_channels() {
+		let control = crate::aec::Control::new(
+			std::sync::Arc::new(crate::playback::Shared::default()),
+			crate::aec::Config::default(),
+		)
+		.unwrap();
+		let opened = Layout {
+			sample_rate: 48_000,
+			channels: 4,
+		};
+		let config = Config {
+			aec: Some(control.clone()),
+			..Default::default()
+		};
+		assert!(pipeline(opened, None, &config).is_err());
+
+		// 512 frames: one 480-frame (10 ms) canceller block, 32 frames left pending.
+		let frames = vec![0.25f32; 512 * 4];
+		for (inputs, channels) in [(Inputs::mono(1), 1), (Inputs::stereo(2, 3), 2)] {
+			let (layout, mut writer, mut reader) = pipeline(opened, Some(&inputs), &config).unwrap();
+			assert_eq!(layout.channels, channels);
+
+			writer.write_f32(&frames, Instant::now());
+			assert_eq!(control.pending_samples(), 32 * channels as usize);
+			let samples = reader.recv().await.unwrap();
+			assert_eq!(samples.data.len(), 512 * channels as usize);
+			// Releases the attachment for the next pass.
+			drop(writer);
+		}
+	}
+
+	/// A selected pair reaches readers as stereo, the layout a bus remixes, and a
+	/// device gap stays counted in delivered samples.
+	#[tokio::test(start_paused = true)]
+	async fn a_selected_pair_is_delivered_as_stereo() {
+		let samples = kio::Queue::new();
+		let producer = Producer::from_stream(
+			Stream::Test {
+				layout: Layout {
+					sample_rate: 48_000,
+					channels: 4,
+				},
+				samples: samples.clone(),
+			},
+			Source::default(),
+			Some(Inputs::stereo(2, 3)),
+		)
+		.unwrap();
+		let mut reader = producer.consume();
+		assert_eq!(reader.input().layout, crate::Layout::Stereo);
+
+		let frames: Vec<f32> = (0..8).map(|sample| sample as f32).collect();
+		samples.try_push(Ok(Samples::plain(frames, false, 0))).unwrap();
+		tokio::select! {
+			result = producer.run() => panic!("capture stopped: {result:?}"),
+			buffer = reader.read() => assert_eq!(&*buffer.unwrap().data, [2.0, 3.0, 6.0, 7.0]),
+		}
+	}
+
+	fn four_inputs(inputs: Option<Inputs>) -> Producer {
+		let layout = Layout {
+			sample_rate: 48_000,
+			channels: 4,
+		};
+		let stream = Stream::Test {
+			layout,
+			samples: kio::Queue::new(),
+		};
+		Producer::from_stream(stream, Source::default(), inputs).unwrap()
+	}
+
+	/// A stereo bus refuses four discrete inputs, but takes one of them.
+	#[test]
+	fn a_selected_input_feeds_the_bus() {
+		let (bus, _driver) = crate::bus::Bus::new(crate::bus::Config::default()).unwrap();
+		let strip = crate::bus::Strip::default;
+		assert!(bus.capture(four_inputs(None).consume(), strip()).is_err());
+		assert!(
+			bus.capture(four_inputs(Some(Inputs::mono(1))).consume(), strip())
+				.is_ok()
+		);
 	}
 
 	#[test]

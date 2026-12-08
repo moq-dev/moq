@@ -61,10 +61,14 @@ capture = [
 playback = ["dep:cpal", "dep:tokio"]
 # Reach devices through the Linux sound server rather than its ALSA plugin, for
 # the server's own device names and routing. These customize cpal only when
-# `capture` or `playback` activates it, so a host flag alone pulls no audio I/O.
-# Off Linux and the BSDs they do nothing, so a dependent can enable them on
-# every platform.
-pipewire = ["cpal?/pipewire"]
+# `capture` or `playback` activates it. Off Linux and the BSDs they do nothing,
+# so a dependent can enable them on every platform.
+#
+# `pipewire` with `capture` also captures system and per-application audio on
+# Linux, which cpal does not expose. It links libpipewire-0.3 there, like
+# cpal's own PipeWire host, even without `capture` or `playback`: Cargo cannot
+# make a dependency need two features.
+pipewire = ["cpal?/pipewire", "dep:pipewire", "dep:libc"]
 pulseaudio = ["cpal?/pulseaudio"]
 
 [dependencies]
@@ -122,6 +126,14 @@ tracing = { workspace = true }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = "0.3.2"
 
+# Linux system and per-application audio, behind the `pipewire` feature: a
+# capture stream linked to the default sink's monitor or to an application's
+# playback streams. The same crate cpal's PipeWire host links. `libc` opens a
+# pidfd, so capture ends when the application exits rather than on a timer.
+[target.'cfg(target_os="linux")'.dependencies]
+libc = { workspace = true, optional = true }
+pipewire = { version = "0.10", optional = true }
+
 # macOS-only, and only pulled in by the `capture` feature (see above); a no-op on
 # other platforms. AVFoundation queries/requests the microphone TCC permission so
 # a denied mic fails fast instead of feeding silence into the capture loop.
@@ -155,7 +167,6 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Media
 windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
 kio = { workspace = true, features = ["sim"] }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
 # moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
@@ -163,13 +174,10 @@ moq-hls = { path = "../moq-hls", default-features = false, features = ["async"] 
 # Reads the jitter conformance corpus at doc/concept/audio-jitter/.
 serde = { workspace = true }
 serde_json = { workspace = true }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
-
-# The batching bench counts the instructions each case retires.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-perf-event2 = "0.7.4"
 
 [[bench]]
 name = "batches"

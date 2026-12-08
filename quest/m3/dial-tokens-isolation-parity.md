@@ -19,3 +19,7 @@ Caused by [moq-dev/moq#9515](https://github.com/moq-dev/moq/pull/9515) (7 rounds
 Tests: Rust and JS unit tests verifying multi-token `Dial::present` never leaks to a draining or subsequent dial, and verifying identical `Tokens::set` + `Dials` semantics in both languages.
 
 Public API: none (behavioral alignment). Wire: none.
+
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle the Rust/JS `Tokens::set` vs `Dials` rule (no-op vs breaking `Result` error) and whether Rust `Dial` gains an additive cancellation signal (verify: chosen API/behavior is recorded in Plan and this wait is deleted).

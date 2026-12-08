@@ -41,5 +41,5 @@ ships in no package.
 
 ## Required
 
-- [QUIC I/O boundary](/quest/m5/quic-io-boundary.md) - owns the transmit contract zero-copy sends build on
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - settles the caller-owned TX buffer and lease contract (2026-10-08 decision)
 - [A physical-NIC peer for the zero-copy sweep](/quest/m5/zero-copy-peer.md) - loopback only measures the forced copy
