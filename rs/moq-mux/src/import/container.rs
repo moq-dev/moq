@@ -45,7 +45,7 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 			ContainerImpl::Fmp4(decoder) => decoder.decode(data),
 			ContainerImpl::Mp4(decoder) => decoder.decode(data),
 			ContainerImpl::Mkv(decoder) => decoder.decode(data),
-			ContainerImpl::Ts(decoder) => Ok(decoder.decode(data)?),
+			ContainerImpl::Ts(decoder) => Ok(decoder.decode_at(data, None)?),
 			ContainerImpl::Flv(decoder) => decoder.decode(data),
 		}
 	}

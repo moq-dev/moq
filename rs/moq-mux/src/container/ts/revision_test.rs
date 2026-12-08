@@ -120,7 +120,7 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 			}
 			ticks += 40 * MS;
 		}
-		import.decode(&mux.bytes()).unwrap();
+		import.decode_at(&mux.bytes(), None).unwrap();
 		let export = match &mut export {
 			Some(export) => export,
 			None => {
@@ -143,7 +143,7 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 	}
 	let mut mux = Mux::default();
 	mux.packet(CLOCK_PID, Flags::pcr(ticks));
-	import.decode(&mux.bytes()).unwrap();
+	import.decode_at(&mux.bytes(), None).unwrap();
 	let _finished = import.finish().unwrap();
 	catalog.finish().unwrap();
 
