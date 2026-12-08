@@ -931,7 +931,8 @@ impl Producer {
 	/// as [`finish`](Self::finish) flushes them, so the end of the audio is heard, and the next
 	/// frame sets a fresh anchor no earlier than where the flushed audio ends. A capture that
 	/// still retains audio for a later subscriber drops its unencoded partial frame instead. See
-	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
+	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity). A flush that
+	/// fails ends the track with its cause, as a failed [`finish`](Self::finish) does.
 	///
 	/// Unlike [`reanchor`](Self::reanchor), the marker closes the open group where its last
 	/// packet ends, so subscribers hear the silence as declared from its start: the decoder
@@ -942,9 +943,11 @@ impl Producer {
 	/// expires unpublished, so a subscriber reading the replay hears the audio before the end.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
 		self.check()?;
-		// Retained capture audio is not encoded yet, so the partial frame after it can't go out
-		// first; it drops with the rest of the epoch's input.
-		if self.backlog.is_empty()
+		// Retained capture audio is not encoded yet, and an inactive capture retains what it
+		// encodes next, so the partial frame can't go out ahead of either; it drops with the rest
+		// of the epoch's input.
+		if self.active
+			&& self.backlog.is_empty()
 			&& let Err(cause) = self.flush_held()
 		{
 			// The codec already moved past what failed to publish, so nothing could follow it.
