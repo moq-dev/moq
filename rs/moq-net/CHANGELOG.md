@@ -15,7 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- Merge pull request #11134 from moq-dev/docs/changelog-0.22.0-headings
 - correct two shipped 0.22.0 entries against the released API
 - head the shipped 0.22.0 changelog entries under their versions
 - *(kio)* move the standalone locks to kio 0.7.1
