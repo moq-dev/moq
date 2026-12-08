@@ -187,10 +187,12 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
 live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
+announce_bytes = "16MiB"
 live_edges = "none"                  # No bound (the default).
 
 [limits.peer.quic]
@@ -231,6 +233,12 @@ for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
 Zero admits no entries of that kind, not unlimited entries.
+
+`announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
+An announcement may copy most of its path from another the session holds, so a few
+bytes on the wire can name a path of up to 4 KiB; past the bound the session closes
+with `TOO_MANY_REQUESTS` too. It takes bytes or a percentage of memory; a zero or
+`"none"` is refused.
 
 `live_edges` bounds the newest group of every track a session publishes to the
 relay. The cache keeps that group whatever its `capacity` or `headroom`, so a

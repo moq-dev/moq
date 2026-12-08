@@ -62,7 +62,7 @@ targets=(
     "moq-json codec" "moq-json table"
     "moq-mux catalog" "moq-mux containers" "moq-mux decode_clock" "moq-mux export" "moq-mux jitter"
     "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
-    "moq-net announce" "moq-net auth" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
+    "moq-net announce" "moq-net auth" "moq-net claims" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
     "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "kuic endpoint" "kuic receive" "kuic sent_packets" "kuic streams"

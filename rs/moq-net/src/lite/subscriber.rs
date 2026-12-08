@@ -26,6 +26,8 @@ use fills::{FillAsk, RangeFills, Recovery, Refusal};
 mod fit;
 pub(super) mod route_stream;
 mod routed;
+#[cfg(feature = "fuzz")]
+pub use routed::{ClaimBench, ClaimShape};
 
 pub(super) struct SubscriberConfig {
 	pub runtime: crate::clock::Deadlines,
@@ -55,6 +57,9 @@ pub(super) struct SubscriberConfig {
 	pub auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
 	pub announces: crate::session::Slots,
+	/// Bytes of path the peer's lite-07 claims may name at once
+	/// (`session::Limits::announce_bytes`).
+	pub announce_bytes: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -144,6 +149,8 @@ pub(super) struct Shared {
 	auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
 	pub(super) announces: crate::session::Slots,
+	/// Bytes of path the peer's lite-07 claims may name at once.
+	announce_bytes: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -714,6 +721,7 @@ impl Subscriber {
 			draining,
 			auth: config.auth,
 			announces: config.announces,
+			announce_bytes: config.announce_bytes,
 			viewers: config.viewers,
 			minted: Default::default(),
 		}))
@@ -5136,6 +5144,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut accept = UniAccept::new(subscriber, Vec::new());
@@ -5171,6 +5180,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut recv = DatagramRecv::new(subscriber);
@@ -5209,6 +5219,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut recv = DatagramRecv::new(subscriber.clone());
@@ -5273,6 +5284,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
@@ -5360,6 +5372,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let mut uni = UniServe {
@@ -5436,6 +5449,7 @@ mod tests {
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
 					announces: Default::default(),
+					announce_bytes: Default::default(),
 					viewers: Default::default(),
 				});
 				let track = track::Producer::new(
@@ -5544,6 +5558,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		subscriber.subscribes.lock().insert(
@@ -5604,6 +5619,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		subscriber.subscribes.lock().insert(
@@ -5737,6 +5753,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let pool = crate::cache::Pool::unbounded();
@@ -6028,6 +6045,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -6186,6 +6204,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -6258,6 +6277,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 
@@ -6350,6 +6370,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 
@@ -6484,6 +6505,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let track = track::Producer::new(
@@ -6559,6 +6581,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -6697,6 +6720,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut selection = crate::model::TestSelection::new();
@@ -6820,6 +6844,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -6918,6 +6943,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -7334,6 +7360,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		TrackServe {
@@ -8186,6 +8213,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -8284,6 +8312,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -8379,6 +8408,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: auth.clone(),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -8463,6 +8493,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -8540,6 +8571,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -8659,6 +8691,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -8733,6 +8766,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -8830,6 +8864,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 
@@ -8902,6 +8937,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -8959,6 +8995,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
@@ -9001,6 +9038,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 
@@ -9058,6 +9096,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		})
 	}
@@ -9702,6 +9741,7 @@ mod tests {
 			going_away: Default::default(),
 			auth,
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let broadcast = crate::broadcast::Info::new().produce().with_validity(validity);
@@ -9855,6 +9895,7 @@ mod tests {
 			going_away: Default::default(),
 			auth,
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -9919,6 +9960,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let subscribes = subscriber.subscribes.clone();
@@ -9992,6 +10034,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: auth.clone(),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let subscribes = subscriber.subscribes.clone();
@@ -10064,6 +10107,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let subscribes = subscriber.subscribes.clone();
@@ -10166,6 +10210,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let subscribes = subscriber.subscribes.clone();
@@ -10235,6 +10280,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let subscribes = subscriber.subscribes.clone();
@@ -10356,6 +10402,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let broadcast = crate::broadcast::Info::new().produce();
@@ -10444,6 +10491,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -10662,6 +10710,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -10741,6 +10790,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -10835,6 +10885,7 @@ mod tests {
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
 					announces: Default::default(),
+					announce_bytes: Default::default(),
 					viewers: Default::default(),
 				});
 				let serve = TrackServe {
@@ -10960,6 +11011,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -11032,6 +11084,7 @@ mod tests {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let mut probe = RecvBandwidth::new(subscriber);
@@ -11099,6 +11152,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let viewer = subscriber.viewers.watch(bandwidth::Rate::from_mbps(1)).unwrap();
@@ -11495,6 +11549,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -11590,6 +11645,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -11646,6 +11702,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let path = Path::from_static("pool");
@@ -11717,6 +11774,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut announced = Announced::default();
@@ -11770,6 +11828,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut announced = Announced::default();
@@ -11829,6 +11888,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -11890,6 +11950,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -11951,6 +12012,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -12027,6 +12089,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -12091,6 +12154,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -12140,6 +12204,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -12227,6 +12292,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		(subscriber, consumer)
@@ -12255,6 +12321,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -12360,6 +12427,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut prefix = AnnouncePrefix::new(
@@ -12501,6 +12569,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let snapshot = subscriber.origin.snapshot("");
@@ -12649,6 +12718,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		subscriber.peer_setup.set(lite::Setup::default()).unwrap();
@@ -13146,6 +13216,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let slots = crate::session::Slots::new(2);
@@ -13186,6 +13257,7 @@ mod tests {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let track = track::Producer::new(
