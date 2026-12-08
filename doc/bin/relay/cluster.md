@@ -243,6 +243,11 @@ dies, `local-b` fails over to its own, and `local-a` reaches the CDN through
 `local-b`. Several local relays with uplinks at one priority each pull their
 own copy over their own uplink, the cheapest first.
 
+While a mesh mixes versions, a peer or upstream link that negotiates a version
+older than moq-lite-07 ranks one step below its `priority` (a positive one
+counts as 0), so a route through an older relay ranks below any moq-lite-07
+path at the same priority but keeps its order among the older links.
+
 A client connected to both the CDN and a local relay ranks its sessions the
 same way: feed both sessions into one origin, give the CDN session's handle
 (`origin::Producer::with_priority` in Rust) a priority below every link on

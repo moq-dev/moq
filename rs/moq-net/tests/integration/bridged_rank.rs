@@ -1,17 +1,17 @@
 #![cfg(feature = "async")]
 
-//! A route a lite-07 relay learns over lite-06 keeps its link priority and its drain
-//! when the relay announces it on, end to end over real sessions.
+//! A route a lite-07 relay learns from a client over lite-06 keeps its link priority
+//! and its drain when the relay announces it on, end to end over real sessions.
 //!
 //! A publisher `P` pushes one broadcast to relays `A` and `B` over lite-06. A subscriber
 //! `S` dials both over lite-07, pricing `A` far cheaper, so `S` reads through `A` while
 //! the two rank alike. `A` demoting its link to `P`, or `P` sending `A` a GOAWAY, ranks
 //! `A`'s claim below `B`'s, which `S` sees only if `A` announces the claim as it ranks.
 //!
-//! A pre-lite-07 relay carries no route cost, so a peer or upstream link to one ranks at
-//! most `-1`: any pure lite-07 path wins over a cheaper detour through it, while a
-//! broadcast reachable only that way still bridges, and a client publishing directly
-//! over lite-06 keeps its rank.
+//! A peer or upstream link negotiating lite-06 ranks one step below its configured
+//! priority (at most `-1`): any pure lite-07 path wins over a cheaper detour through it,
+//! while a broadcast reachable only that way still bridges, the configured order among
+//! such links stays, and a client publishing directly over lite-06 keeps its rank.
 
 use crate::support;
 
@@ -116,8 +116,8 @@ async fn a_bridged_route_keeps_its_drain() {
 	assert!(via_b(&subscriber).await, "A's draining route ranks its claim below B's");
 }
 
-/// What every route through a direct moq-lite-07 path costs at least.
-const LITE07_COST: u64 = 100;
+/// What every route through the pricier link costs at least.
+const PRICEY: u64 = 100;
 
 /// `from` pushes everything it holds to `to`, which lands it through `to`'s handle (its
 /// link and priority) at `cost`.
@@ -155,18 +155,18 @@ fn cost_to_live(relay: &origin::Producer) -> u64 {
 }
 
 /// `P` publishes `live` and reaches relay `R` twice: once over a cheap moq-lite-06 link
-/// `R` takes as `old`, and once over a moq-lite-07 peer link ranked `lite07_priority`
-/// and priced [`LITE07_COST`]. Returns what `R`'s chosen route costs.
-async fn rank(old: (origin::Link, i8), lite07_priority: i8) -> u64 {
+/// `R` takes as `old`, and once over a `version` peer link ranked `priority` and priced
+/// [`PRICEY`]. Returns what `R`'s chosen route costs.
+async fn rank(old: (origin::Link, i8), (version, priority): (&str, i8)) -> u64 {
 	let publisher = produce_origin(1);
 	let relay = produce_origin(2);
 	let _broadcast = publisher.route("live", origin::RouteOptions::default()).unwrap();
 	let _old = feed(&publisher, handle(&relay, old.0, old.1), "moq-lite-06", 1).await;
-	let _lite07 = feed(
+	let _pricey = feed(
 		&publisher,
-		handle(&relay, origin::Link::Peer, lite07_priority),
-		"moq-lite-07",
-		LITE07_COST,
+		handle(&relay, origin::Link::Peer, priority),
+		version,
+		PRICEY,
 	)
 	.await;
 	settle().await;
@@ -178,7 +178,7 @@ async fn a_pre_lite07_relay_link_ranks_below_a_lite07_peer() {
 	for link in [origin::Link::Peer, origin::Link::Upstream] {
 		for priority in [0, 1] {
 			assert!(
-				rank((link, priority), 0).await >= LITE07_COST,
+				rank((link, priority), ("moq-lite-07", 0)).await >= PRICEY,
 				"a {link:?} moq-lite-06 link at {priority} ranks below the pricier moq-lite-07 peer"
 			);
 		}
@@ -188,15 +188,23 @@ async fn a_pre_lite07_relay_link_ranks_below_a_lite07_peer() {
 #[kio::test]
 async fn a_pre_lite07_relay_link_keeps_a_stronger_demotion() {
 	assert!(
-		rank((origin::Link::Peer, -5), -2).await >= LITE07_COST,
+		rank((origin::Link::Peer, -5), ("moq-lite-07", -2)).await >= PRICEY,
 		"a moq-lite-06 peer demoted to -5 ranks below a moq-lite-07 peer at -2"
+	);
+}
+
+#[kio::test]
+async fn pre_lite07_relay_links_keep_their_order() {
+	assert!(
+		rank((origin::Link::Upstream, -1), ("moq-lite-06", 0)).await >= PRICEY,
+		"a moq-lite-06 primary at 0 still outranks a cheaper moq-lite-06 backup at -1"
 	);
 }
 
 #[kio::test]
 async fn a_pre_lite07_client_publisher_keeps_its_rank() {
 	assert!(
-		rank((origin::Link::Local, 0), 0).await < LITE07_COST,
+		rank((origin::Link::Local, 0), ("moq-lite-07", 0)).await < PRICEY,
 		"a client publishing over moq-lite-06 ranks alike, so its cheaper link wins"
 	);
 }
@@ -222,15 +230,7 @@ async fn detour(direct: bool) -> u64 {
 		feed(&bridge, handle(&subscriber, origin::Link::Peer, 0), "moq-lite-07", 1).await,
 	];
 	if direct {
-		pairs.push(
-			feed(
-				&a,
-				handle(&subscriber, origin::Link::Peer, 0),
-				"moq-lite-07",
-				LITE07_COST,
-			)
-			.await,
-		);
+		pairs.push(feed(&a, handle(&subscriber, origin::Link::Peer, 0), "moq-lite-07", PRICEY).await);
 	}
 	settle().await;
 	cost_to_live(&subscriber)
@@ -239,7 +239,7 @@ async fn detour(direct: bool) -> u64 {
 #[kio::test]
 async fn a_lite07_path_beats_a_cheaper_detour_through_lite06() {
 	assert!(
-		detour(true).await >= LITE07_COST,
+		detour(true).await >= PRICEY,
 		"S keeps the pure moq-lite-07 path, however cheap the detour"
 	);
 }
@@ -247,7 +247,7 @@ async fn a_lite07_path_beats_a_cheaper_detour_through_lite06() {
 #[kio::test]
 async fn a_broadcast_behind_lite06_still_bridges() {
 	assert!(
-		detour(false).await < LITE07_COST,
+		detour(false).await < PRICEY,
 		"S reaches live through the moq-lite-06 bridge when no moq-lite-07 path exists"
 	);
 }

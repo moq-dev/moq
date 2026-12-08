@@ -698,17 +698,18 @@ impl Subscriber {
 		let self_origin = crate::Hop::from(config.origin.node());
 		let draining = crate::goaway::Draining::new(config.going_away, config.session.liveness());
 		// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
-		// a mesh: a pre-lite-07 relay carries no route cost, so a route it forwards would
-		// restart at the bare link cost and undercut every RTT-priced lite-07 path, pulling
-		// traffic through it. Capping such peer and upstream links at `Priority(-1)` ranks
-		// any pure lite-07 path first (priority decides before cost and a path keeps its
-		// lowest link's), while a broadcast reachable only through that relay still bridges.
-		// A stronger explicit demotion stays, and a client publishing directly
-		// (`Link::Local`) keeps its rank.
+		// a mesh: a pre-lite-07 link is priced at its declared or default cost rather than
+		// by RTT, so a route detouring through a pre-lite-07 relay undercuts RTT-priced
+		// lite-07 paths and pulls traffic through it. Ranking each link marked peer or
+		// upstream one step lower (non-positive priorities shift down, positive ones count
+		// as 0) puts any pure lite-07 path at the default rank first, since priority decides
+		// before cost and a path keeps its lowest link's, while a broadcast reachable only
+		// through that relay still bridges and the configured order among such links stays.
+		// A client publishing directly (`Link::Local`) keeps its rank.
 		let origin = match !config.version.has_routes() && config.origin.link() != origin::Link::Local {
 			true => {
-				let priority = config.origin.priority().min(origin::Priority::new(-1));
-				config.origin.with_priority(priority)
+				let priority = config.origin.priority().value().min(0).saturating_sub(1);
+				config.origin.with_priority(origin::Priority::new(priority))
 			}
 			false => config.origin,
 		};
