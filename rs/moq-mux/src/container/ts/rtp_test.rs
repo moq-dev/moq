@@ -43,6 +43,8 @@ struct Cbr {
 	unflagged: bool,
 	/// A PCR packet flagged corrupt, its PCR half a packet off.
 	corrupt: Option<u64>,
+	/// A packet without a PCR flagged corrupt.
+	errored: Option<u64>,
 	/// A PCR packet whose adaptation field runs a byte past the packet, its PCR half a packet off.
 	malformed: Option<u64>,
 }
@@ -58,6 +60,7 @@ impl Cbr {
 			jump: None,
 			unflagged: false,
 			corrupt: None,
+			errored: None,
 			malformed: None,
 		}
 	}
@@ -109,7 +112,8 @@ impl Cbr {
 				ext as u8,
 			]);
 		} else {
-			packet[..4].copy_from_slice(&[0x47, 0x01, 0x01, 0x10 | (i % 16) as u8]);
+			let tei = if self.errored == Some(i) { 0x80 } else { 0 };
+			packet[..4].copy_from_slice(&[0x47, tei | 0x01, 0x01, 0x10 | (i % 16) as u8]);
 			packet[4..12].copy_from_slice(&i.to_be_bytes());
 		}
 		packet
@@ -495,7 +499,7 @@ async fn a_clock_break_inside_a_run_sends_what_was_confirmed() {
 }
 
 /// A PCR in a packet the demodulator flagged corrupt is not read: half a packet off, it would
-/// otherwise fail the export as a multiplex off its rate.
+/// otherwise fail the export as a multiplex off its rate. The datagram carrying it is withheld.
 #[kio::test]
 async fn a_corrupt_pcr_is_not_read() {
 	let mut cbr = Cbr::new(26_000_000);
@@ -506,7 +510,31 @@ async fn a_corrupt_pcr_is_not_read() {
 	let b_cbr = Cbr { corrupt: None, ..cbr };
 	let mut b = Leg::new(b_cbr, cbr.rate, Duration::ZERO);
 	b.read(0..40_000, 61).unwrap();
-	assert_eq!(a.payloads().len(), b.payloads().len());
+	assert_eq!(a.payloads().len() + 1, b.payloads().len());
+	assert_agree(&b, &a, 5_000);
+}
+
+/// A datagram carrying a packet flagged corrupt is withheld, so a receiver merging the pair
+/// keeps the partner's intact copy, and the rest is sent alike.
+#[kio::test]
+async fn a_datagram_carrying_a_corrupt_packet_is_withheld() {
+	let mut cbr = Cbr::new(26_000_000);
+	cbr.errored = Some(20_003);
+	let mut a = Leg::new(cbr, cbr.rate, Duration::ZERO);
+	a.read(0..40_000, 61).unwrap();
+	let b_cbr = Cbr { errored: None, ..cbr };
+	let mut b = Leg::new(b_cbr, cbr.rate, Duration::ZERO);
+	b.read(0..40_000, 61).unwrap();
+	assert_agree(&b, &a, 5_000);
+	let missing: Vec<_> = b
+		.sent
+		.keys()
+		.filter(|sequence| !a.sent.contains_key(sequence))
+		.collect();
+	assert_eq!(missing.len(), 1, "{missing:?}");
+	assert!(stamps(&b.sent[missing[0]].payload).contains(&Some(20_003)));
+	assert_eq!(a.packetizer.withheld(), b.packetizer.withheld() + PACKETS as u64);
+	assert_eq!(a.packetizer.anchors(), 1);
 }
 
 /// A PCR in a malformed adaptation field is not read, as passthrough and the release do not:

@@ -206,8 +206,10 @@ phase crosses a packet boundary, it withholds, for the receiver to take from the
 other leg, as it does one already past its time when a PCR confirms it: the
 packets an anchoring waited on. A loss so costs a leg from the PCR before it
 until about 125 ms short of the eighth PCR after it, when it anchors again: at
-40 ms PCR intervals, about 195 ms. A packet flagged with a transport error, or
-whose adaptation field is malformed, is carried, but its PCR is not read.
+40 ms PCR intervals, about 195 ms. A datagram carrying a packet flagged with a
+transport error is withheld too, so the receiver keeps the partner's intact
+copy, and that packet's PCR is not read, nor one in a malformed adaptation
+field.
 
 A clock break that steps the PCR back, as a looped playout, a splice or an
 encoder restart does, re-anchors like one stepping forward: the sequence numbers

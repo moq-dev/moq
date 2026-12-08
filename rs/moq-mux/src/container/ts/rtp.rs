@@ -19,7 +19,8 @@
 //! place by less than a packet, or PCRs moving off their places in step with the packets
 //! counted, mean the multiplex does not run at `rate`, and fail the export: numbering it would
 //! split the pair silently. PCRs moving by whole packets alike, a loss repeating each interval,
-//! are a loss rather than a rate, and re-anchor.
+//! are a loss rather than a rate, and re-anchor. A datagram carrying a packet flagged with a
+//! transport error is withheld too, so the receiver keeps the partner's intact copy.
 //!
 //! A clock break that steps the PCR back, as a looped playout, a splice or an encoder restart
 //! does, re-anchors as one stepping forward does: the sequence numbers and timestamps jump
@@ -102,17 +103,28 @@ pub struct Packetizer {
 	withheld: u64,
 	anchors: u64,
 	steps_back: u64,
-	/// The span in packets and the deviation of each PCR in a row that moved off the one before
-	/// while anchoring.
-	moves: VecDeque<(u64, i128)>,
 	/// The stream index past the last datagram cut.
 	next: Option<i128>,
 }
 
 enum State {
-	/// Collecting consecutive PCRs that agree, the first one after the packets pending.
-	Acquiring(Vec<Mark>),
+	Acquiring {
+		/// Consecutive PCRs that agree, the first one after the packets pending.
+		marks: Vec<Mark>,
+		/// The span in packets and the deviation of each PCR in a row that moved off the one
+		/// before, across the anchorings they restarted.
+		moves: VecDeque<(u64, i128)>,
+	},
 	Anchored(Anchor),
+}
+
+impl State {
+	fn acquiring() -> Self {
+		Self::Acquiring {
+			marks: Vec::new(),
+			moves: VecDeque::new(),
+		}
+	}
 }
 
 /// A PCR, at its packet's offset.
@@ -165,7 +177,9 @@ impl Mark {
 		let wrap = u128::from(PCR_WRAP);
 		if (since % wrap).abs_diff(wrap / 2) < WRAP_MARGIN {
 			return Err(unsupported!(
-				"the MPEG-TS PCR sits half a 33-bit wrap from the wall clock, so legs could count its wraps apart"
+				"the MPEG-TS PCR sits half a 33-bit wrap from the wall clock, so legs could count its wraps apart; \
+				 a PCR locked to its source keeps this offset, so every attempt is refused until the source's \
+				 clock is reset or drifts a minute further"
 			)
 			.into());
 		}
@@ -206,12 +220,11 @@ impl Packetizer {
 			pid: None,
 			pushed: 0,
 			pending: VecDeque::new(),
-			state: State::Acquiring(Vec::new()),
+			state: State::acquiring(),
 			ready: VecDeque::new(),
 			withheld: 0,
 			anchors: 0,
 			steps_back: 0,
-			moves: VecDeque::new(),
 			next: None,
 		})
 	}
@@ -233,7 +246,7 @@ impl Packetizer {
 		for packet in packets {
 			// A packet flagged corrupt, or whose adaptation field is malformed, is counted, but its
 			// clock is not read.
-			let clock = packet_pid(packet) == pcr_pid && packet[1] & 0x80 == 0 && adaptation_valid(packet);
+			let clock = packet_pid(packet) == pcr_pid && !transport_error(packet) && adaptation_valid(packet);
 			if clock && discontinuity_indicator(packet) {
 				self.restart(released);
 			}
@@ -282,8 +295,7 @@ impl Packetizer {
 	fn restart(&mut self, now: Instant) {
 		self.cut(now);
 		self.withhold(self.pending.len());
-		self.state = State::Acquiring(Vec::new());
-		self.moves.clear();
+		self.state = State::acquiring();
 	}
 
 	fn withhold(&mut self, count: usize) {
@@ -305,12 +317,12 @@ impl Packetizer {
 		}
 	}
 
-	fn off_rate(&self, deviation: i128) -> crate::Error {
-		let nanos = deviation * 1_000_000_000 / (PCR_HZ as i128 * i128::from(self.rate));
+	fn off_rate(rate: u64, deviation: i128) -> crate::Error {
+		let nanos = deviation * 1_000_000_000 / (PCR_HZ as i128 * i128::from(rate));
 		unsupported!(
 			"an MPEG-TS PCR runs {nanos} ns off where {} b/s places its packet: the multiplex does not run \
 			 at --rtp-rate, or its PCRs wander more than a quarter packet",
-			self.rate
+			rate
 		)
 		.into()
 	}
@@ -323,19 +335,18 @@ impl Packetizer {
 	/// first up to any one sum to that one's PCR against the first, with only those two PCRs'
 	/// jitter: after a run of losses every such sum is whole packets within the quarter packet a
 	/// PCR may stray, while a drift's grows by its rate error each move and leaves whole packets.
-	fn drifting(&self) -> bool {
-		if self.moves.len() < ACQUIRE {
+	fn drifting(moves: &VecDeque<(u64, i128)>) -> bool {
+		if moves.len() < ACQUIRE {
 			return false;
 		}
-		let span: i128 = self.moves.iter().map(|(span, _)| i128::from(*span)).sum();
-		let deviation: i128 = self.moves.iter().map(|(_, deviation)| deviation).sum();
-		let proportional = self.moves.iter().all(|(packets, moved)| {
+		let span: i128 = moves.iter().map(|(span, _)| i128::from(*span)).sum();
+		let deviation: i128 = moves.iter().map(|(_, deviation)| deviation).sum();
+		let proportional = moves.iter().all(|(packets, moved)| {
 			(moved * span - deviation * i128::from(*packets)).unsigned_abs() <= (PACKET * span).unsigned_abs() / 4
 		});
 		let off_whole = |sum: i128| sum.rem_euclid(PACKET).min(PACKET - sum.rem_euclid(PACKET)) > PACKET / 4;
 		proportional
-			&& self
-				.moves
+			&& moves
 				.iter()
 				.scan(0, |sum, (_, moved)| {
 					*sum += moved;
@@ -348,7 +359,7 @@ impl Packetizer {
 	fn clock(&mut self, offset: u64, pcr: u64, wall: Wall, now: Instant) -> crate::Result<()> {
 		let rate = self.rate;
 		match &mut self.state {
-			State::Acquiring(marks) => {
+			State::Acquiring { marks, moves } => {
 				let mark = match marks.last() {
 					Some(last) => last.next(offset, pcr),
 					None => Mark::first(offset, pcr, wall)?,
@@ -357,18 +368,22 @@ impl Packetizer {
 				let deviation = first.map(|first| mark.residual(rate) - first.residual(rate));
 				match deviation.map(Self::judge) {
 					None => {}
-					Some(Judged::On) => self.moves.clear(),
-					Some(Judged::Off(deviation)) => return Err(self.off_rate(deviation)),
+					Some(Judged::On) => moves.clear(),
+					Some(Judged::Off(deviation)) => return Err(Self::off_rate(rate, deviation)),
 					Some(Judged::Moved) => {
 						let (first, deviation) = (first.expect("a PCR moved off one"), deviation.unwrap_or_default());
-						self.moves.push_back((offset - first.offset, deviation));
-						if self.moves.len() > ACQUIRE {
-							self.moves.pop_front();
+						moves.push_back((offset - first.offset, deviation));
+						if moves.len() > ACQUIRE {
+							moves.pop_front();
 						}
-						if self.drifting() {
-							return Err(self.off_rate(deviation));
+						if Self::drifting(moves) {
+							return Err(Self::off_rate(rate, deviation));
 						}
-						self.state = State::Acquiring(Vec::new());
+						let moves = std::mem::take(moves);
+						self.state = State::Acquiring {
+							marks: Vec::new(),
+							moves,
+						};
 						return self.clock(offset, pcr, wall, now);
 					}
 				}
@@ -382,7 +397,6 @@ impl Packetizer {
 					let anchor = Self::anchor(marks, rate)?;
 					self.state = State::Anchored(anchor);
 					self.anchors += 1;
-					self.moves.clear();
 				}
 			}
 			State::Anchored(anchor) => {
@@ -393,13 +407,13 @@ impl Packetizer {
 						anchor.last = mark;
 						anchor.confirmed = offset + 1;
 					}
-					Judged::Off(deviation) => return Err(self.off_rate(deviation)),
+					Judged::Off(deviation) => return Err(Self::off_rate(rate, deviation)),
 					// Packets lost or added, or a PCR within its jitter of the anchor that places its
 					// packet one over: a leg anchoring on it would number the stream apart.
 					Judged::On | Judged::Moved => {
 						self.cut(now);
 						self.withhold_before(offset);
-						self.state = State::Acquiring(Vec::new());
+						self.state = State::acquiring();
 						return self.clock(offset, pcr, wall, now);
 					}
 				}
@@ -437,7 +451,9 @@ impl Packetizer {
 	}
 
 	/// Cut every datagram the confirmed packets complete, withholding the packets of one begun
-	/// before them or already past its send time at `now`. A datagram behind one already cut,
+	/// before them, already past its send time at `now`, or carrying a packet flagged with a
+	/// transport error, which a receiver taking the first copy it gets could keep over the
+	/// partner's intact one. A datagram behind one already cut,
 	/// where a PCR stepped back, counts a step back, once, and is cut where its place is.
 	fn cut(&mut self, now: Instant) {
 		let State::Anchored(anchor) = &self.state else {
@@ -460,7 +476,8 @@ impl Packetizer {
 				return;
 			}
 			let released = self.pending[PACKETS - 1].1;
-			if released.saturating_add(HOLD) < now {
+			let errored = self.pending.range(..PACKETS).any(|(packet, _)| transport_error(packet));
+			if released.saturating_add(HOLD) < now || errored {
 				self.withhold(PACKETS);
 				continue;
 			}
@@ -512,4 +529,9 @@ pub fn ssrc(path: &str) -> u32 {
 
 fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
 	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
+}
+
+/// Whether the packet's `transport_error_indicator` is set.
+fn transport_error(packet: &[u8; TsPacket::SIZE]) -> bool {
+	packet[1] & 0x80 != 0
 }

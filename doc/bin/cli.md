@@ -562,7 +562,8 @@ time, as RTMP and browser publishers do, trails by the video's send-ahead on
 top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
-a stalled group once a newer one is ready.
+a stalled group once a newer one is ready. `export ts --passthrough --rtp` needs a
+nonzero delay to pace its datagrams by.
 FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once

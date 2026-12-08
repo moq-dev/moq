@@ -887,7 +887,7 @@ mod tests {
 
 	/// A run whose PCR fails the rate still queues what the PCRs before it confirmed, for
 	/// `finish` to send as the partner leg sends it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_rate_failure_queues_what_was_confirmed() {
 		const RATE: u128 = 26_000_000;
 		const WRAP: u128 = (1 << 33) * 300;

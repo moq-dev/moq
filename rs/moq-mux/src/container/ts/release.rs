@@ -97,8 +97,8 @@ pub struct Release {
 	skipped: u64,
 	/// The object going out, a run at a time.
 	spread: Option<Going>,
-	/// The PID whose PCRs placed the object going out.
-	spread_pid: Option<u16>,
+	/// The PID whose PCRs placed the run last returned.
+	pcr_pid: Option<u16>,
 	timer: Option<Pin<Box<Sleep>>>,
 	estimate_timer: Option<Pin<Box<Sleep>>>,
 	/// When a read last found nothing due: the output had caught up then ([`Self::shed`]).
@@ -143,6 +143,7 @@ struct Held {
 struct Going {
 	spread: Spread,
 	restart: u64,
+	pcr_pid: Option<u16>,
 	bill: moq_net::stats::Bill,
 }
 
@@ -336,7 +337,7 @@ impl Release {
 			lost: false,
 			skipped: 0,
 			spread: None,
-			spread_pid: None,
+			pcr_pid: None,
 			timer: None,
 			estimate_timer: None,
 			caught_up: None,
@@ -384,7 +385,7 @@ impl Release {
 	/// The PID whose PCRs placed the run last returned, as the catalog or the multiplex's PMT
 	/// named it when the run was read: a PMT read ahead that moves the clock does not change it.
 	pub fn pcr_pid(&self) -> Option<u16> {
-		self.spread_pid
+		self.pcr_pid
 	}
 
 	/// Snapshot how the release clock is keeping up with the source.
@@ -485,16 +486,17 @@ impl Release {
 				pcr_pid,
 				..
 			} = ready.item;
-			self.spread_pid = pcr_pid;
 			self.spread = Some(Going {
 				spread: Spread::new(frame, start, next),
 				restart,
+				pcr_pid,
 				bill,
 			});
 		}
 		if let Some(going) = self.spread.as_mut() {
 			let run = std::task::ready!(going.spread.poll_take(&mut self.timer, waiter, true));
 			self.discontinuity = going.restart;
+			self.pcr_pid = going.pcr_pid;
 			if going.spread.done() {
 				self.spread = None;
 				self.timer = None;
