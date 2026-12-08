@@ -704,7 +704,8 @@ impl Subscriber {
 		// upstream one step lower (non-positive priorities shift down, positive ones count
 		// as 0) puts any pure lite-07 path at the default rank first, since priority decides
 		// before cost and a path keeps its lowest link's, while a broadcast reachable only
-		// through that relay still bridges and the configured order among such links stays.
+		// through that relay still bridges and the configured order among such links stays
+		// (only positives, and -127 with -128, collapse).
 		// A client publishing directly (`Link::Local`) keeps its rank.
 		let origin = match !config.version.has_routes() && config.origin.link() != origin::Link::Local {
 			true => {
