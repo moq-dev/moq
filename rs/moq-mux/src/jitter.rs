@@ -233,9 +233,9 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		self.writing(key).forget(key);
 	}
 
-	/// Preview only the new publisher, leaving the old publisher free to feed and play. With
-	/// none of its frames due, fails and rejects the handoff once its acquisition proves a lag
-	/// [`Self::push`] would fail on, since the new publisher may push nothing more.
+	/// Preview only the new publisher, leaving the old publisher free to feed and play. Fails and
+	/// rejects the handoff once its acquisition proves a lag [`Self::push`] would fail on, before
+	/// any frame of it that is due, so a failing publisher is never committed.
 	pub fn poll_pending(&mut self, waiter: &kio::Waiter) -> Poll<Result<Ready<K, T>, Error>> {
 		let Some(handoff) = self.handoff.as_deref_mut() else {
 			return Poll::Pending;
@@ -243,14 +243,12 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		let Handoff::Pending(pending) = handoff else {
 			return Poll::Pending;
 		};
-		if let Poll::Ready(ready) = pending.engine.poll_available(waiter, Some(&pending.held)) {
-			return Poll::Ready(Ok(ready));
+		let polled = pending.engine.poll_available(waiter, Some(&pending.held));
+		if let Some(err) = pending.engine.failed.take() {
+			*handoff = Handoff::Rejected;
+			return Poll::Ready(Err(err));
 		}
-		let Some(err) = pending.engine.failed.take() else {
-			return Poll::Pending;
-		};
-		*handoff = Handoff::Rejected;
-		Poll::Ready(Err(err))
+		polled.map(Ok)
 	}
 
 	/// One issued item per track, keeping that track backpressured until video is stable.
