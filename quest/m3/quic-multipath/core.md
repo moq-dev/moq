@@ -126,13 +126,19 @@ What stays here, already built on the PR and reviewed there:
   (since ClientHello sends both parameters before knowing whether the server
   accepts multipath), while allowing `kuic::server::Config` to set both so a
   multipath-enabled relay keeps `receive_timestamps` on every single-path
-  `Conn<One>` connection and suppresses `receive_timestamps` per connection
-  when promoting to `Conn<Many>` (clearing `receive_timestamps::Log` on
-  `Conn<Many>` until [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md)
-  lands; note that `rustls::quic::ServerConnection::new` serializes server
-  transport parameters before parsing ClientHello). Rejected: failing loud on
-  server endpoint configs, which breaks single-path `Conn<One>` receive
-  timestamps on multipath relays; silently allowing clients to combine both.
+  `Conn<One>` connection. Because `rustls::quic::ServerConnection::new`
+  serializes server transport parameters before parsing ClientHello, a server
+  with both enabled still advertises `max_receive_timestamps_per_ack` on a
+  multipath handshake; to stay wire-compatible across rolling upgrades once
+  newer clients ship [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md),
+  include receive-side decoding of `PATH_ACK_RECEIVE_TIMESTAMPS` frames on
+  `Conn<Many>` here (processing their per-path ACK ranges and discarding the
+  trailing timestamp deltas until the follow-up consumes them), and drop
+  `receive_timestamps::Log` on **both** sides (client and server) upon
+  promotion to `Conn<Many>` so neither side emits timestamps on `Conn<Many>`
+  until the follow-up adds per-path emission. Rejected: failing loud on server
+  endpoint configs, which breaks single-path `Conn<One>` receive timestamps on
+  multipath relays; silently allowing clients to combine both.
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one verifies it under

@@ -10,10 +10,10 @@ Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ track `PATH_ACK_RECEIVE_TIME
 
 Guidance:
 
-- Implement `PATH_ACK_RECEIVE_TIMESTAMPS` frame encoding, decoding, and fuzz coverage on `Conn<Many>` per `draft-ietf-quic-receive-ts`, keeping a per-path `receive_timestamps::Log` behind the many-path route so `Conn<One>` pays zero memory or per-packet cost.
+- Build on `core.md`'s receive-side `PATH_ACK_RECEIVE_TIMESTAMPS` decoding (which already handles incoming ACK ranges for rolling-upgrade compatibility) by adding timestamp extraction, send-side `PATH_ACK_RECEIVE_TIMESTAMPS` encoding, and full fuzz coverage on `Conn<Many>` per `draft-ietf-quic-receive-ts`, keeping a per-path `receive_timestamps::Log` behind the many-path route so `Conn<One>` pays zero memory or per-packet cost.
 - Evaluate each endpoint's `max_receive_timestamps_per_ack` request independently once multipath is bilaterally negotiated: a peer that did not request timestamps itself still sends `PATH_ACK_RECEIVE_TIMESTAMPS` to a peer that did (for example a `Kbr` uplink to a relay running `Bbr` or `Cubic`).
 - Feed decoded per-path receive timestamps to that path's congestion controller via `kongest::Acked::received`.
-- Lift the client-side fail-loud validation error in `kuic::client::Config` that rejects `max_paths > 0` with `receive_timestamps.is_some()`, remove the server per-connection `Conn<Many>` suppression in `kuic`, and remove the client `max_paths > 0` skip in `moq-tokio` and `moq-uring` so `kongest::Factory::receive_timestamps` applies uniformly on multipath connections too.
+- Lift the client-side fail-loud validation error in `kuic::client::Config` that rejects `max_paths > 0` with `receive_timestamps.is_some()`, remove the `Conn<Many>` promotion drop of `receive_timestamps::Log` in `kuic`, and remove the client `max_paths > 0` skip in `moq-tokio` and `moq-uring` so `kongest::Factory::receive_timestamps` applies uniformly on multipath connections too.
 - Verify on the seeded multipath sim (asymmetric cellular + Wi-Fi uplink with downlink ACK jitter on one path, plus one-way timestamp requests where only the publisher requests timestamps) and extend frame and connection fuzz targets.
 - Measure under `just bench-kuic count` per `rs/kuic/AGENTS.md` confirming `Conn<One>` stays within the 1% bound.
 
