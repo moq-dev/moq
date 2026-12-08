@@ -32,10 +32,8 @@ as a break, which is why the binding additions wait too.
   `rs/moq-mux/src/container/fmp4/mod.rs`. Update what names either: the fMP4
   tests, `catalog/msf/consumer.rs`, `rs/libmoq/src/publish.rs`, and the tests
   in `rs/moq-ffi/src/error.rs` and `rs/moq-hls/src/export/rendition.rs`.
-- Keep moq-ffi's and libmoq's error mappings as they are (moq-ffi returns
-  `Codec` from a container's `write`, `Protocol` when the error carries a
-  peer's code, and `Mux` otherwise), so only the message prefix changes for
-  their callers; their CHANGELOGs say so.
+- Keep moq-ffi's and libmoq's error mappings as they are, so only the
+  message prefix changes for their callers; their CHANGELOGs say so.
 - moq-mux's CHANGELOG marks the rename breaking, naming `fmp4::Error`,
   `fmp4::Result`, and `Error::Cmaf`, and the PR's Impact section gives the
   before and after, which the breaking cut copies into `MIGRATE.md`.
