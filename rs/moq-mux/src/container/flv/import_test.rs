@@ -543,14 +543,15 @@ async fn avc_keyframe_decides_where_parameter_sets_live() {
 		let VideoCodec::H264(codec) = &video.codec else {
 			panic!("{:?}", video.codec);
 		};
-		assert_eq!(codec.inline, inline, "{}", video.codec);
+		assert_eq!(codec.in_band, inline, "{}", video.codec);
 		assert_eq!(video.description.as_deref(), Some(avcc().as_slice()));
 	}
 }
 
 /// A publisher that keeps changing its audio and video config replaces each track under a fresh
 /// name. A replaced track flushes its last frame and ends, and the importer retires it, so the HLS
-/// records it holds stay those of the live renditions. Dropping the importer ends and retires those.
+/// records it holds stay those of the live renditions. Finishing the importer ends those, and dropping
+/// it retires them.
 #[tokio::test(start_paused = true)]
 async fn config_churn_keeps_flat_state() {
 	const NALU: [u8; 9] = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
@@ -607,9 +608,9 @@ async fn config_churn_keeps_flat_state() {
 		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	drop(importer);
+	drop(importer.finish().unwrap());
 
-	for (track, label) in [(replaced, "replaced"), (live, "dropped")] {
+	for (track, label) in [(replaced, "replaced"), (live, "finished")] {
 		let mut track =
 			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let frame = track.read_frame().await.unwrap();
@@ -767,10 +768,10 @@ async fn import_reports_negative_pts_and_can_resume() {
 	let err = importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap_err();
 	assert!(matches!(
 		err,
-		crate::Error::NegativeFlvPts {
+		crate::Error::Flv(crate::container::flv::Error::NegativePts {
 			dts_ms: 0,
 			composition_time_ms: -1
-		}
+		})
 	));
 	importer.decode(&[]).unwrap();
 	let _finished = importer.finish().unwrap();
@@ -1434,5 +1435,88 @@ async fn aac_imports_to_a_microsecond_cmaf_track() {
 	assert_eq!(
 		published.remove(&name).unwrap(),
 		[0, 21_000, 42_000, 64_000, 85_000, 106_000]
+	);
+}
+
+/// An AVC tag of one length-prefixed access unit: an SEI carrying `pairs` as A/53 `cc_data`, then
+/// a slice.
+fn captioned_tag(out: &mut Vec<u8>, ms: u32, keyframe: bool, pairs: &[(u8, [u8; 2])]) {
+	let sei = crate::codec::cea608::sei(pairs);
+	let slice: &[u8] = match keyframe {
+		true => &[0x65, 0x88, 0x84, 0x21],
+		false => &[0x41, 0x9a, 0x02, 0x03],
+	};
+	let frame_type = match keyframe {
+		true => super::FRAME_TYPE_KEY,
+		false => super::FRAME_TYPE_INTER,
+	};
+	let mut body = vec![(frame_type << 4) | super::VIDEO_CODEC_AVC, super::AVC_NALU, 0, 0, 0];
+	for nal in [&sei[..], slice] {
+		body.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		body.extend_from_slice(nal);
+	}
+	write_tag(out, super::TAG_VIDEO, ms, &body);
+}
+
+/// FLV video's SEI captions publish as a `cea608` track per channel, while the video keeps them.
+#[tokio::test(start_paused = true)]
+async fn avc_sei_captions_become_cea608_tracks() {
+	let (mut input, _) = avc_session(&[]);
+	captioned_tag(&mut input, 0, true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])]);
+	captioned_tag(&mut input, 33, false, &[(0, [0xc8, 0x49]), (0, [0x80, 0x80])]);
+	captioned_tag(&mut input, 66, false, &[(0, [0x94, 0x2f])]);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"]);
+	let start = tracks["CC1"][0].0;
+	let cc1: Vec<_> = tracks["CC1"]
+		.iter()
+		.map(|(at, payload)| (at - start, payload.clone()))
+		.collect();
+	assert_eq!(
+		cc1,
+		[
+			(0, vec![0x94, 0x20]),
+			(33_000, vec![0xc8, 0x49]),
+			(66_000, vec![0x94, 0x2f])
+		]
+	);
+	assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])]);
+}
+
+/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+/// still arrives, and the caption track keeps the good pairs.
+#[tokio::test(start_paused = true)]
+async fn truncated_cc_data_keeps_media_flowing() {
+	let (mut input, _) = avc_session(&[]);
+	captioned_tag(&mut input, 0, true, &[(0, [0x94, 0x20])]);
+	let mut bad = Vec::new();
+	captioned_tag(&mut bad, 33, false, &[(0, [0xc1, 0xc2])]);
+	crate::codec::cea608::truncate(&mut bad);
+	input.extend_from_slice(&bad);
+	captioned_tag(&mut input, 66, false, &[(0, [0xc8, 0x49])]);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+	assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+	assert_eq!(
+		crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+		3
 	);
 }

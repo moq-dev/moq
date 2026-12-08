@@ -1,19 +1,23 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, type Manual } from "@moq/clock/test";
 import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmux";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
-import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/version.ts";
+import { ALPN, ALPN_05, ALPN_06, ALPN_07, ALPN_08_WIP, Version as Lite } from "../lite/version.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
-function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
+type Options = Omit<ConnectProps, "url">;
+// The options of a dial, which takes no supplied transport.
+type DialOptions = Omit<Options, "transport">;
+
+function connect(url: URL, props: Options = {}) {
 	return connectSession({ url, ...props });
 }
 
@@ -65,7 +69,7 @@ function stubWebTransport(transport: WebTransport) {
 
 // Connect through a stubbed `new WebTransport(...)`, returning the offered protocols and
 // the negotiated version.
-async function offered(alpn: string, props: Omit<ConnectProps, "url"> = {}) {
+async function offered(alpn: string, props: DialOptions = {}) {
 	const pair = createMockTransportPair(alpn);
 	let protocols: string[] | undefined;
 
@@ -84,9 +88,16 @@ test("WebTransport offers lite-07 first by default, falling back to lite-06", as
 	const { protocols, version } = await offered(ALPN_07);
 	expect(protocols?.slice(0, 2)).toEqual(["moq-lite-07", "moq-lite-06"]);
 	expect(version).toBe("moq-lite-07");
-	// The draft-23 port is partial, so it is offered only when named.
+	// lite-08 is in progress and the draft-23 port is partial, so each is offered only when named.
+	expect(protocols).not.toContain(ALPN_08_WIP);
 	expect(protocols).not.toContain(Ietf.ALPN.DRAFT_23);
 	expect(protocols).toContain(Ietf.ALPN.DRAFT_22);
+});
+
+test("a named lite-08-wip is offered first and negotiated", async () => {
+	const { protocols, version } = await offered(ALPN_08_WIP, { versions: ["moq-lite-08-wip", "moq-lite-07"] });
+	expect(protocols).toEqual([ALPN_08_WIP, ALPN_07]);
+	expect(version).toBe("moq-lite-08-wip");
 });
 
 test("a default offer negotiates lite-06 with an older server", async () => {
@@ -496,15 +507,29 @@ test("versions reject empty, duplicate, unsupported and ALPN spellings", async (
 
 test("the removed per-transport protocols fail loudly", async () => {
 	for (const props of [{ webtransport: { protocols: [ALPN_06] } }, { websocket: { protocols: [ALPN_06] } }]) {
-		await expect(connect(url, props as Omit<ConnectProps, "url">)).rejects.toThrow("protocols was removed");
+		await expect(connect(url, props as Options)).rejects.toThrow("protocols was removed");
 	}
 });
 
-test("urlAuth cannot reach a supplied transport, which never dials the URL", async () => {
-	const pair = createMockTransportPair(ALPN_05);
-	await expect(connect(url, { transport: pair.client, urlAuth: true, tokens: ["a"] })).rejects.toThrow(
-		"urlAuth cannot reach a supplied transport",
-	);
+test("a supplied transport warns that it ignores the dial's transport options", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => warn.mockRestore());
+	const pair = createMockTransportPair(ALPN_06);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client, websocket: { enabled: false } }),
+	]);
+	expect(warn).toHaveBeenCalledWith("webtransport and websocket options are ignored with a supplied transport");
+	client.abort();
+	server.abort();
+});
+
+test("a supplied transport refuses a spread credential or version list at runtime", async () => {
+	const transport = {} as WebTransport;
+	for (const extra of [{ urlAuth: true }, { versions: ["moq-lite-06"] }]) {
+		const spread: { transport: WebTransport } = { transport, ...extra };
+		await expect(connect(url, spread)).rejects.toThrow(TypeError);
+	}
 });
 
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
@@ -609,7 +634,7 @@ test("SETUP refuses a version the client did not name", async () => {
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
 	const pair = createMockTransportPair("");
-	const accepting = accept({ url, transport: pair.server, version: Lite.DRAFT_05 });
+	const accepting = accept({ url, transport: pair.server, versions: ["moq-lite-05"] });
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
@@ -617,12 +642,28 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
+test("a default server answers lite-08-wip in the moql SETUP only when listed", async () => {
+	for (const versions of [undefined, ["moq-lite-08-wip"]]) {
+		const pinned = versions === undefined ? undefined : Lite.DRAFT_08;
+		const pair = createMockTransportPair("");
+		const accepting = accept({ url, transport: pair.server, versions });
+		accepting.catch(() => {});
+		const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
+		await new ClientSetup([Lite.DRAFT_08, Lite.DRAFT_07]).encode(stream.writer);
+		const answer = await ServerSetup.decode(stream.reader);
+		expect(answer.version).toBe(pinned ?? Lite.DRAFT_07);
+		pair.client.close();
+	}
+});
+
 test("a peer without an ALPN is refused when no named version negotiates in SETUP", async () => {
+	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	await expect(connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } })).rejects.toThrow(
-		"server negotiated no protocol",
-	);
+	const connecting = connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } });
+	// The refusal waits out the grace a peer's close code gets.
+	await clock.drive(connecting.catch(() => {}));
+	await expect(connecting).rejects.toThrow("no version negotiates in SETUP");
 });
 
 // moq-transport negotiates only through its own ALPN, so the `moql` SETUP refuses every supported draft.
@@ -655,7 +696,7 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 });
 
 // The WebSocket subprotocols one connect() attempt asks a server for.
-async function websocketOffer(props: Omit<ConnectProps, "url">): Promise<string[]> {
+async function websocketOffer(props: DialOptions): Promise<string[]> {
 	// No WebTransport, so the WebSocket attempt goes at once.
 	stubTransport(undefined);
 	let offer: string[] = [];
@@ -685,6 +726,7 @@ test("the WebSocket fallback offers the same versions", async () => {
 	const defaults = await websocketOffer({});
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_06))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
+	expect(defaults.some((protocol) => protocol.endsWith(ALPN_08_WIP))).toBe(false);
 	expect(defaults.some((protocol) => protocol.endsWith(Ietf.ALPN.DRAFT_23))).toBe(false);
 
 	// Named, draft-23 rides qmux-01 like the other moq-transport drafts.
@@ -709,7 +751,7 @@ interface ReceiveWindows {
 
 // How many streams the WebSocket fallback lets a server open in each direction: a qmux
 // server accepts the dial and opens streams until the client's limit refuses one.
-async function websocketStreamLimits(props: Omit<ConnectProps, "url">) {
+async function websocketStreamLimits(props: DialOptions) {
 	// No WebTransport, so the WebSocket attempt goes at once.
 	stubTransport(undefined);
 	const accepted = Promise.withResolvers<Qmux>();
@@ -1374,7 +1416,7 @@ async function raceOnce(
 	target: URL,
 	webtransport: Dial,
 	websocket: WebSocketDial,
-	props: Omit<ConnectProps, "url"> = {},
+	props: Options = {},
 ): Promise<number[]> {
 	// `webSocketPlan` removes WebTransport; `webTransportPlan` puts a stub back over it.
 	const sockets = webSocketPlan(clock, () => websocket);
@@ -1426,4 +1468,18 @@ test("a WebTransport win restores the head start", async () => {
 	// WebSocket won last, so it dials at once, but WebTransport opens first and wins.
 	expect(await raceOnce(clock, target, { openWhen: sleep(Duration.millis(100)) }, "hang")).toEqual([0]);
 	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+});
+
+test("a moq-transport dial's requests carry SETUP's token, unless a Dials signer made it", () => {
+	const text = (token?: Uint8Array) => token && new TextDecoder().decode(token);
+	const setup = { url, setup: "jwt", connection: "jwt" };
+	expect(text(carried(setup, false).token)).toBe("jwt");
+	expect(carried(setup, false).pinned).toBe(false);
+	// A signed proof is presented once, in SETUP, and a token change brings nothing either.
+	expect(carried(setup, true)).toEqual({ pinned: true });
+	// A URL's own credential rides the requests, and a token change leaves it.
+	expect(carried({ url: authUrl, connection: SECRET }, false)).toEqual({
+		token: new TextEncoder().encode(SECRET),
+		pinned: true,
+	});
 });

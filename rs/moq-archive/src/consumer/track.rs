@@ -255,15 +255,6 @@ impl Live {
 		Ok(())
 	}
 
-	/// End the feed with `err` when serving the archive failed, the open group included, so
-	/// readers see why rather than a dropped producer.
-	pub fn abort(self, err: moq_net::Error) {
-		// Held through the track's abort, which ends the open group with `err` too.
-		let group = self.open.and_then(|mut open| open.feed.take());
-		let _ = self.producer.abort(err);
-		drop(group);
-	}
-
 	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
 	/// finishing, `None`, just past its newest stored group.
 	pub fn end(&mut self, end: Option<End>) -> Result<()> {
@@ -335,7 +326,7 @@ async fn look_up<S: ObjectStore>(
 			// The index dropped what the store pruned, at least the object found gone, which no
 			// listing adds back, so the search starts over on what it retains. Each retry drops an
 			// object for good, so only a store pruning what it lists faster than a GET keeps
-			// this going, at one LIST and GET per object it writes.
+			// this going, at a GET and at most two LISTs per object it writes.
 			Search::Pruned => {}
 			Search::Failed => break,
 		}
@@ -392,7 +383,8 @@ enum Read {
 	Failed,
 }
 
-/// Read an indexed object, reconciling the listing if retention deleted it.
+/// Read an indexed object, reconciling the listing when a failed read finds that retention
+/// deleted it.
 async fn load<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
@@ -402,14 +394,13 @@ async fn load<S: ObjectStore>(
 ) -> std::result::Result<Arc<Object>, Read> {
 	let err = match super::object(shared, path, start, timed).await {
 		Ok(object) => return Ok(object),
-		// Pruned since it was listed.
-		Err(Error::NotFound(_)) => match index::pruned(shared.store.inner(), index, start).await {
-			Ok(()) => return Err(Read::Missing),
-			Err(err) => err,
-		},
 		Err(err) => err,
 	};
-	tracing::warn!(%path, %err, "archived object is unavailable");
+	match index::pruned(shared.store.inner(), index, start).await {
+		Ok(true) => return Err(Read::Missing),
+		Ok(false) => tracing::warn!(%path, %err, "archived object is unavailable"),
+		Err(list) => tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list"),
+	}
 	Err(Read::Failed)
 }
 
@@ -616,16 +607,7 @@ async fn serve_stored<S: ObjectStore>(
 
 	let mut objects = Vec::with_capacity(holding.len());
 	for (start, path) in &holding {
-		let load = async {
-			let loaded = super::object(shared, path, *start, timed).await;
-			if let Err(Error::NotFound(_)) = loaded {
-				// Pruned since it was listed, and likely not alone.
-				if let Err(err) = index::pruned(shared.store.inner(), index, *start).await {
-					tracing::warn!(%path, %err, "archived track is unavailable to list");
-				}
-			}
-			loaded
-		};
+		let load = load(shared, index, *start, path, timed);
 		let unwanted = std::pin::pin!(fill.unwanted(key));
 		let loaded = match future::select(unwanted, std::pin::pin!(load)).await {
 			// Every reader narrowed past it: the fill moves on to the groups it still owes.
@@ -636,14 +618,13 @@ async fn serve_stored<S: ObjectStore>(
 			Ok(object) => objects.push(object),
 			// Retention pruning the newest object says nothing of a group the recording has yet
 			// to reach.
-			Err(Error::NotFound(_)) if ahead => return false,
-			Err(Error::NotFound(_)) => {
+			Err(Read::Missing) if ahead => return false,
+			Err(Read::Missing) => {
 				fill.drop_groups(sequence..sequence + 1);
 				return true;
 			}
-			Err(err) => {
-				// The store still lists it, so a later reader asks again.
-				tracing::warn!(%path, sequence, %err, "archived group is unavailable");
+			// The store still lists it, so a later reader asks again.
+			Err(Read::Failed) => {
 				let err = moq_net::Error::Stream(moq_net::StreamError::Internal);
 				fill.refuse_groups(key..key + 1, err);
 				return true;
@@ -733,19 +714,28 @@ async fn serve_stored<S: ObjectStore>(
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		latest = Some(timestamp);
 	}
 	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
 		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
-		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		fill.refuse_groups(
+			key..key + 1,
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		);
 		return true;
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {

@@ -1,7 +1,7 @@
 {
 	"name": "@moq/auth",
 	"type": "module",
-	"version": "0.2.2",
+	"version": "0.22.0",
 	"description": "Media over QUIC - the authorization contract: requests, grants, and the JWT that rides them",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
@@ -27,7 +27,7 @@
 	},
 	"devDependencies": {
 		"@types/bun": "^1.4.5",
-		"@types/node": "^26.6.7",
+		"@types/node": "^26.6.11",
 		"typescript": "7.0.2"
 	}
 }

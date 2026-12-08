@@ -3,10 +3,11 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
+import { AuthSession } from "../auth_session.ts";
 import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
@@ -18,6 +19,8 @@ import { RetiredTrackAlias } from "./aliases.ts";
 import type * as Cluster from "./cluster.ts";
 import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
+import * as Message from "./message.ts";
+import * as Namespace from "./namespace.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import type { Properties } from "./properties.ts";
@@ -752,6 +755,91 @@ async function subscribeTrack({
 	return { subscriber, track: consumer, pair };
 }
 
+/** The session credential `params` carry, as text. */
+function carried(params: Parameters): string | undefined {
+	const [token] = params.tokens;
+	return token === undefined ? undefined : new TextDecoder().decode(token.value);
+}
+
+/**
+ * A subscription carries the session credential on its SUBSCRIBE, and once the credential
+ * changes, REQUEST_UPDATE carries the new one: a previous-release acceptor renews only the
+ * request a token arrives on.
+ */
+test("a subscription carries and renews the session credential", async () => {
+	for (const version of VERSIONS) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, version, true);
+		const auth = new AuthSession({
+			requests: true,
+			peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+		});
+		auth.carry(new TextEncoder().encode("first"), false);
+		const subscriber = new Subscriber({ session, auth });
+		const consumer = subscriber.consume(Path.from("room")).track("video").subscribe();
+
+		const peer = await nextStream(pair.client, version);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		const subscribe = await Message.decode(peer.reader, async (r) => {
+			await r.u62();
+			await Namespace.decodeTrack(r);
+			return Parameters.decode(r, version, "subscribe");
+		});
+		expect(carried(subscribe)).toBe("first");
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS }).encode(peer.writer, version);
+
+		auth.renew(new TextEncoder().encode("second"));
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, version);
+		expect(carried(update.parameters)).toBe("second");
+		expect(update.parameters.subscriberPriority).toBeUndefined();
+
+		consumer.close();
+		auth.close();
+	}
+});
+
+/** A SUBSCRIBE_NAMESPACE carries the session credential, and renews it as a subscription does. */
+test("a SUBSCRIBE_NAMESPACE carries and renews the session credential", async () => {
+	for (const version of VERSIONS) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const session = new NativeSession(pair.server, version, true);
+		const auth = new AuthSession({
+			requests: true,
+			peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+		});
+		auth.carry(new TextEncoder().encode("first"), false);
+		const subscriber = new Subscriber({ session, auth });
+		const announced = subscriber.routes();
+
+		const peer = await nextStream(pair.client, version);
+		expect(await peer.reader.u53()).toBe(SubscribeNamespace.id);
+		const request = await Message.decode(peer.reader, async (r) => {
+			await r.u62();
+			await Namespace.decode(r);
+			return Parameters.decode(r, version, "subscribe-namespace");
+		});
+		expect(carried(request)).toBe("first");
+		await peer.writer.u53(RequestOk.id);
+		await new RequestOk({}).encode(peer.writer, version);
+
+		auth.renew(new TextEncoder().encode("second"));
+		expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
+		const update = await SubscribeUpdate.decode(peer.reader, version);
+		expect(carried(update.parameters)).toBe("second");
+		// The answer is read in place of an entry.
+		await peer.writer.u53(RequestOk.id);
+		await new RequestOk({}).encode(peer.writer, version);
+		await peer.writer.u53(SubscribeNamespaceEntry.id);
+		await new SubscribeNamespaceEntry({ suffix: Path.from("x") }).encode(peer.writer, version);
+		expect(await announced.next()).toMatchObject({ prefix: Path.from("x"), kind: "start" });
+
+		announced.close();
+		auth.close();
+	}
+});
+
 // A refusal already ended the request: a reset back would tell the publisher we failed. The
 // track fails with what the refusal asked for, so a relay can pass its Retry Interval on.
 test("a refused SUBSCRIBE or SUBSCRIBE_NAMESPACE ends its stream cleanly", async () => {
@@ -1303,9 +1391,9 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_2
 					const group = await ordered.nextGroup();
 					expect(group?.start).toBe(key);
 					if (!group) throw new Error("missing prefix group");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBeUndefined();
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBeUndefined();
 				}
 			} finally {
 				ordered.close();
@@ -1535,7 +1623,7 @@ test("a clear FIRST_OBJECT at object 0 is the whole group", async () => {
 	const group = await track.ordered().nextGroup();
 	expect(group?.start).toBe(3n);
 	if (!group) return;
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(2);
 
 	track.close();
@@ -1561,7 +1649,7 @@ test("an END_OF_GROUP status on a marked stream finishes the group", async () =>
 	expect(group?.start).toBe(3n);
 	if (!group) return;
 	for (let i = 0; i < 5; i++) {
-		expect(await group.readString()).toBe("object 0");
+		expect(await group.readFrame().then(frameText)).toBe("object 0");
 	}
 	expect(await group.readFrame()).toBeUndefined();
 	expect(await group.closed).toBeNull();
@@ -1803,7 +1891,7 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 
 	const group = await track.ordered().nextGroup();
 	if (!group) throw new Error("no group");
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(10);
 
 	await handled;
@@ -1863,7 +1951,7 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 				expect(stop.mock.calls).toEqual([]);
 				const group = await track.ordered().nextGroup();
 				expect(group?.frameCount).toBe(first ? 1 : 2);
-				expect(await group?.readString()).toBe("*");
+				expect(await group?.readFrame().then(frameText)).toBe("*");
 			} else {
 				expect(stop).toHaveBeenCalledTimes(1);
 				const err = stop.mock.calls[0][0];
@@ -2013,7 +2101,7 @@ const yieldTask = () => yieldNow();
 test("counted NAMESPACEs sync", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, activeCount: true });
+	const subscriber = new Subscriber({ session });
 
 	const announced = subscriber.routes();
 	const subscription = await answerCounted(pair.client, 2);
@@ -2049,63 +2137,23 @@ test("an uncounted answer syncs on the OK", async () => {
 	announced.close();
 });
 
-/** A count the negotiation did not promise, or a missing one it did, breaks the extension. */
-test("an ACTIVE_COUNT that does not match the negotiation closes the session", async () => {
-	for (const [negotiated, count] of [
-		[true, undefined],
-		[false, 0],
-	] as const) {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: negotiated });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		await answerCounted(pair.client, count);
-		await violationClosed(pair);
-	}
-});
-
 /** A violation on a namespace subscription closes the session through its request, once. */
 test("a namespace subscription closes the session once over a violation", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
+	const subscriber = new Subscriber({ session, quic: pair.server });
 	const warn = spyOn(console, "warn").mockImplementation(() => void 0);
 	onTestFinished(() => warn.mockRestore());
 	const close = spyOn(pair.server, "close");
 
 	subscriber.routes();
-	await answerCounted(pair.client, undefined);
+	const subscription = await answerCounted(pair.client, undefined);
+	// A NAMESPACE whose one field is empty, behind a two-byte length.
+	await subscription.writer.u53(SubscribeNamespaceEntry.id);
+	await subscription.writer.write(Uint8Array.of(0, 2, 1, 0));
 	await violationClosed(pair);
 	await yieldTask();
 	expect(close.mock.calls.filter(([info]) => info?.closeCode !== undefined)).toHaveLength(1);
-});
-
-/** A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault. */
-test.each(["done", "fin"] as const)("a counted set cut short by %s closes the session", async (cut) => {
-	{
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		const subscription = await answerCounted(pair.client, 2);
-		await inlineNamespace(subscription, Path.from("a"));
-		if (cut === "done") {
-			// The type alone is the violation, so the session may close before the rest is written.
-			await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
-			await new SubscribeNamespaceEntryDone({ suffix: Path.from("a") })
-				.encode(subscription.writer, VERSION)
-				.catch(() => undefined);
-		} else {
-			subscription.writer.close();
-		}
-		await violationClosed(pair);
-	}
 });
 
 test("a subscriber budget is not sent on moq-transport", async () => {

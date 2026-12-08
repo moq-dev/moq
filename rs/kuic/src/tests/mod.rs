@@ -484,13 +484,11 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 	struct TestController;
 
 	impl Controller for TestController {
-		fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-			Default::default()
-		}
+		fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-		fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+		fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-		fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+		fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 		fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -6609,13 +6607,11 @@ type MtuLog = Arc<Mutex<Vec<MtuEvent>>>;
 struct MtuRecorder(MtuLog);
 
 impl Controller for MtuRecorder {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7112,7 +7108,7 @@ fn application_close_in_initial_is_rejected() {
 	partial.finish(
 		&mut packet,
 		keys.header.local.as_ref(),
-		Some((0, keys.packet.local.as_ref())),
+		Some((crate::path::Id::ZERO, 0, keys.packet.local.as_ref())),
 	);
 
 	let event = client.handle(
@@ -7269,18 +7265,17 @@ impl PacingOnlyController {
 }
 
 impl Controller for PacingOnlyController {
-	fn on_sent(&mut self, sent: congestion::Sent) -> congestion::Packet {
+	fn on_sent(&mut self, sent: congestion::Sent, _packet: &mut congestion::Packet) {
 		self.pacer.on_sent(sent.now, sent.bytes, Self::RATE);
-		Default::default()
 	}
 
 	fn on_cwnd_limited(&mut self) {
 		self.cwnd_limited_reports.fetch_add(1, Ordering::Relaxed);
 	}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7359,13 +7354,11 @@ struct FixedQuantumController {
 }
 
 impl Controller for FixedQuantumController {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7526,22 +7519,21 @@ impl PacketRecorder {
 }
 
 impl Controller for PacketRecorder {
-	fn on_sent(&mut self, sent: congestion::Sent) -> congestion::Packet {
+	fn on_sent(&mut self, sent: congestion::Sent, _packet: &mut congestion::Packet) {
 		if let Some(rate) = self.pacing_rate {
 			self.pacer.on_sent(sent.now, sent.bytes, rate);
 		}
 		self.push(PacketEvent::Sent { at: sent.now });
-		Default::default()
 	}
 
-	fn on_ack(&mut self, ack: congestion::Ack<'_>) {
+	fn on_ack(&mut self, ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {
 		for acked in ack.packets {
 			self.push(PacketEvent::Acked { sent: acked.sent });
 		}
 		self.push(PacketEvent::AckDone { now: ack.now });
 	}
 
-	fn on_loss(&mut self, loss: congestion::Loss<'_>) {
+	fn on_loss(&mut self, loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {
 		for lost in loss.packets {
 			self.push(PacketEvent::Lost { sent: lost.sent });
 		}
@@ -7560,7 +7552,7 @@ impl Controller for PacketRecorder {
 		});
 	}
 
-	fn on_app_limited(&mut self, in_flight: u64) {
+	fn on_app_limited(&mut self, in_flight: u64, _delivery: &mut congestion::Delivery) {
 		self.push(PacketEvent::AppLimited { in_flight });
 	}
 

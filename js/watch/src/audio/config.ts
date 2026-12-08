@@ -1,7 +1,6 @@
 import { Duration } from "@moq/clock";
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import type * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 
 const OPUS_RATE = 48_000;
 const AAC_LC_FRAME_SAMPLES = 1024;
@@ -63,7 +62,7 @@ export function decoderDescription(codec: string, description: Uint8Array | unde
 	if (!description || codec !== "opus") return description;
 	if (!OPUS_HEAD.every((byte, index) => description[index] === byte)) return undefined;
 	// Validates the header's length.
-	Util.Opus.preSkip(description);
+	Catalog.Opus.preSkip(description);
 	const copy = description.slice();
 	// The two little-endian bytes after the version and channel count.
 	copy.fill(0, OPUS_HEAD.length + 2, OPUS_HEAD.length + 4);
@@ -75,7 +74,7 @@ export function decoderDescription(codec: string, description: Uint8Array | unde
  * with an AudioSpecificConfig is reckoned by its core's frame length and rate instead, which SBR
  * may double.
  *
- * Undefined for Opus, whose packets state their own duration (see `Util.Opus.packetSamples`), and
+ * Undefined for Opus, whose packets state their own duration (see `Catalog.Opus.packetSamples`), and
  * for codecs with no constant. Never learned from observed timestamps.
  */
 export function frameDuration(config: FrameConfig): Duration | undefined {
@@ -94,7 +93,7 @@ export function frameDuration(config: FrameConfig): Duration | undefined {
 export function packetDuration(codec: string, frame: Container.Frame): Duration | undefined {
 	if (frame.duration !== undefined && !frame.duration.isZero()) return frame.duration;
 	if (!codec.startsWith("opus")) return undefined;
-	const samples = Util.Opus.packetSamples(frame.payload);
+	const samples = Catalog.Opus.packetSamples(frame.payload);
 	return samples === undefined ? undefined : Duration.millis((samples * 1000) / OPUS_RATE);
 }
 
@@ -106,13 +105,15 @@ type FrameConfig = {
 };
 
 function frameSamples(config: FrameConfig): number | undefined {
-	switch (Util.Aac.objectType(config.codec)) {
+	switch (Catalog.Aac.objectType(config.codec)) {
 		case 2:
 			return AAC_LC_FRAME_SAMPLES;
 		// HE-AAC (v1 and v2) doubles the output rate of its AAC-LC core.
 		case 5:
 		case 29:
 			return AAC_HE_FRAME_SAMPLES;
+		case undefined:
+			break;
 	}
 	if (config.codec === "mp3") {
 		// MPEG-1 Layer III has 1152 samples per frame; MPEG-2/2.5 have 576.
@@ -124,14 +125,14 @@ function frameSamples(config: FrameConfig): number | undefined {
 // How long an AAC track's AudioSpecificConfig codes each frame, or undefined without an AAC-LC core.
 function aacFrameDuration(config: FrameConfig): Duration | undefined {
 	const description = config.description;
-	if (!description || Util.Aac.objectType(config.codec) === undefined) return undefined;
+	if (!description || Catalog.Aac.objectType(config.codec) === undefined) return undefined;
 	const bytes =
 		typeof description === "string"
-			? Util.Hex.toBytes(description)
+			? Catalog.Hex.toBytes(description)
 			: ArrayBuffer.isView(description)
 				? new Uint8Array(description.buffer, description.byteOffset, description.byteLength)
 				: new Uint8Array(description);
-	const asc = Util.Aac.parseConfig(bytes);
+	const asc = Catalog.Aac.parseConfig(bytes);
 	if (asc?.frameSamples === undefined) return undefined;
 	return Duration.millis((asc.frameSamples * 1000) / asc.coreSampleRate);
 }

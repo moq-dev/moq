@@ -33,10 +33,10 @@ export interface ConsumerProps {
 
 export namespace Cts {
 	export class Format implements Format_1 {
-		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
+		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
 		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
 		end(frame: Frame): Net.Clock.Duration | undefined;
-		readonly kind: "audio" | "video" | "data";
+		readonly kind: "audio" | "data" | "video";
 	}
 }
 
@@ -50,7 +50,7 @@ export interface Delay {
 export interface Format {
 	decode(payload: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
 	end?(frame: Frame): Net.Clock.Duration | undefined;
-	readonly kind?: "audio" | "video" | "data";
+	readonly kind?: "audio" | "data" | "video";
 }
 
 export interface Frame {
@@ -65,20 +65,18 @@ export const JOIN: Net.Clock.Duration;
 export namespace Legacy {
 	export { BufferedRange };
 	export { BufferedRanges };
-	export interface Finished {
-		abort(err: Error): void;
-	}
+	export interface Finished {}
 	export class Format implements Format_1 {
-		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
+		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
 		decode(frame: Uint8Array): Frame[];
 		end(frame: Frame): Net.Clock.Duration | undefined;
 		finishGroup(group: Net.Group.Producer, end?: Net.Clock.Duration): void;
-		readonly kind: "audio" | "video" | "data";
+		readonly kind: "audio" | "data" | "video";
 	}
 	export { Frame };
 	export class Producer {
 		constructor(track: Net.Track.Producer, format: Legacy.Format);
-		abort(err: Error): void;
+		close(): void;
 		cut(end?: Net.Clock.Duration): void;
 		discontinuity(endpoint?: Net.Clock.Duration): void;
 		encode(data: Uint8Array | Legacy.Source, pts: Net.Clock.Duration, keyframe: boolean): void;
@@ -94,29 +92,32 @@ export namespace Legacy {
 
 export namespace Loc {
 	export class Format implements Format_1 {
-		constructor(kind?: "audio" | "video" | "data");
-		decode(frame: Uint8Array): Frame[];
-		end(frame: Frame): Net.Clock.Duration | undefined;
-		readonly kind: "audio" | "video" | "data";
+		constructor(kind?: "audio" | "data" | "video");
+		decode(frame: Uint8Array): import("@moq/hang/container").Frame[];
+		end(frame: import("@moq/hang/container").Frame): Net.Clock.Duration | undefined;
+		readonly kind: "audio" | "data" | "video";
 	}
+	export interface Frame {
+		payload: Uint8Array;
+		timescale?: Net.Time.Timescale;
+		timestamp: number;
+	}
+	export function decode(buf: Uint8Array): Loc.Frame;
+	export function encode(frame: Loc.Frame): Uint8Array;
 }
 
 export const MAX_AGE: Net.Clock.Duration;
 
 export namespace Raw {
 	export class Format implements Format_1 {
-		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
+		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
 		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
 		end(frame: Frame): Net.Clock.Duration | undefined;
-		readonly kind: "audio" | "video" | "data";
+		readonly kind: "audio" | "data" | "video";
 	}
 }
 
 export type Read = {
-	frame: ReceivedFrame;
-	group: bigint;
-	kind: "frame";
-} | {
 	duration: Net.Clock.Duration;
 	kind: "gap";
 	timestamp: Net.Clock.Duration;
@@ -124,6 +125,10 @@ export type Read = {
 	end: Net.Clock.Duration;
 	group: bigint;
 	kind: "end";
+} | {
+	frame: ReceivedFrame;
+	group: bigint;
+	kind: "frame";
 };
 
 export interface ReceivedFrame extends Frame {

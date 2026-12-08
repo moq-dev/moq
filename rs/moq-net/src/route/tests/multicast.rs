@@ -269,6 +269,8 @@ impl RelaySim {
 			cost,
 			priority: 0,
 			upstream,
+			local: false,
+			view_local: false,
 			role,
 		}
 	}
@@ -784,7 +786,7 @@ fn the_router_carries_every_failure_on_every_shape() {
 
 /// The same at the quest's largest size, where the debounce still outlasts every failure.
 #[test]
-#[ignore = "a sweep; Nightly runs it from test/route-sweep.sh"]
+#[ignore = "a sweep; run nightly by just test route-sweep"]
 fn sweep_the_router_carries_every_failure_at_32_relays() {
 	carries(Arm::RELAY, 32);
 	assert_eq!(flaps(Arm::RELAY, 32), Vec::<String>::new());
@@ -1516,7 +1518,7 @@ fn a_relay_that_leaves_for_good_takes_its_floors() {
 /// other half, which never restarts, holds on average after each round of restarts. A
 /// restart clears a relay's own table, so a restarted relay's says nothing about growth.
 #[test]
-#[ignore = "a benchmark; Nightly runs it from test/route-bench.sh"]
+#[ignore = "a benchmark; run nightly by just test route-bench"]
 fn benchmark_relay_floor_growth() {
 	println!("shape,relays,links,replaced,floors_per_lasting_relay");
 	for relays in [12, 32] {

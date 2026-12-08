@@ -502,7 +502,9 @@ pub struct Ext {
 	pub mpegts: Mpegts,
 }
 
-impl CatalogExt for Ext {}
+/// How an importer reaches the `mpegts` section of a catalog extension: [`Catalog::mpegts_mut`]
+/// for one that carries it, or a function returning `None` for one that doesn't.
+pub(crate) type Access<E> = fn(&mut E) -> Option<&mut Mpegts>;
 
 /// An extension that can carry an `mpegts` catalog section.
 ///

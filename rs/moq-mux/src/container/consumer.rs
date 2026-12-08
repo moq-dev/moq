@@ -151,6 +151,10 @@ pub struct Consumer<F: Container> {
 	// How the cursor chooses its first group.
 	startup: Startup,
 
+	// Groups below this key were already read by an earlier reader of the track, so they are
+	// dropped as they arrive, before any start, gap, or backlog accounting sees them.
+	min_group: Option<u64>,
+
 	// How far behind the live edge the reader plays, before the warmup: see `Delay::min`. The start
 	// skip keeps the group covering the live edge less it, reading `None` as zero.
 	min_delay: Option<std::time::Duration>,
@@ -358,7 +362,9 @@ impl Pictures {
 /// A gap from the delivered `edge` to `resume`, in the resume's scale. Refused for an unscaled
 /// `resume`, which has no time to resume at.
 fn gap(edge: std::time::Duration, resume: Timestamp) -> Result<Item, moq_net::Error> {
-	let scale = resume.scale().ok_or(moq_net::Error::TimestampMismatch)?;
+	let scale = resume
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	// A next group may start before the edge (an overlapping endpoint), so the span bottoms out at zero.
 	let start = edge
 		.as_nanos()
@@ -438,7 +444,9 @@ impl Delay {
 					(Start::Live { min, .. }, _) => Start::Live { min, max: self.max },
 					(start, _) => start,
 				};
-				Range { start, ..*range }
+				let mut range = *range;
+				range.start = start;
+				range
 			})
 			.collect();
 		subscription.with_ranges(ranges)
@@ -499,7 +507,7 @@ fn widest(subscription: &moq_net::track::Subscription) -> Option<std::time::Dura
 	for range in &subscription.ranges {
 		let max = match range.start {
 			moq_net::track::Start::Live { max, .. } => max,
-			moq_net::track::Start::Oldest | moq_net::track::Start::Time(_) => None,
+			_ => None,
 		};
 		widest = widest.zip(max).map(|(widest, max)| widest.max(max));
 	}
@@ -603,6 +611,7 @@ impl<F: Container> Consumer<F> {
 			memory: Memory::new(DEFAULT_MAX_BUFFER),
 			gated: false,
 			startup: Startup::Earliest,
+			min_group: None,
 			min_delay: stated(&subscription),
 			warmup: std::time::Duration::ZERO,
 			warmed: None,
@@ -635,6 +644,13 @@ impl<F: Container> Consumer<F> {
 	pub(crate) fn continuing(mut self, reached: Reached) -> Self {
 		self.presented_end = reached.end;
 		self.cadence = reached.cadence;
+		self
+	}
+
+	/// Read only groups from `floor` on: a resubscription skips the groups an earlier reader of
+	/// the track already read, while its subscription keeps asking by its live budget.
+	pub(crate) fn floored(mut self, floor: u64) -> Self {
+		self.min_group = Some(floor);
 		self
 	}
 
@@ -927,7 +943,7 @@ impl<F: Container> Consumer<F> {
 					Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => {
 						let seq = group.group.start;
 						let ts = frame.timestamp;
-						let first = time(ts).ok_or(moq_net::Error::TimestampMismatch)?;
+						let first = time(ts).ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 						if let Some(floor) = self.floor
 							&& time(floor).is_some_and(|floor| first.as_micros() < floor.as_micros())
 						{
@@ -947,7 +963,7 @@ impl<F: Container> Consumer<F> {
 					}
 					Poll::Ready(Ok(Some(Event::FrameEnd { end, opens }))) => {
 						self.group = group.group.start;
-						let at = time(end).ok_or(moq_net::Error::TimestampMismatch)?;
+						let at = time(end).ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 						let bound = self.presented_end.map(|end| end + self.cadence.slack);
 						if std::mem::take(&mut self.unproven) && !pts_contiguous(bound, at) {
 							self.lose();
@@ -1346,6 +1362,12 @@ impl<F: Container> Consumer<F> {
 			self.join(waiter);
 
 			let group = match next {
+				Some(moq_net::track::Item::Group(group)) if self.min_group.is_some_and(|min| group.start < min) => {
+					continue;
+				}
+				Some(moq_net::track::Item::Gap { range, .. }) if self.min_group.is_some_and(|min| range.end <= min) => {
+					continue;
+				}
 				Some(moq_net::track::Item::Group(group)) => group,
 				// What the ordered reader gave up was never read, so it is backlog when produced before
 				// the subscription. Its landing is the latest group's, so a gap reaching past the join
@@ -1736,7 +1758,7 @@ impl<F: Container> GroupBuffer<F> {
 		let mut views = 0;
 		let first = self.buffered.len();
 		// Media is timed: a scale-less track's unscaled keys carry no time to present at.
-		let unscaled = || Failure::Decode(moq_net::Error::TimestampMismatch.into());
+		let unscaled = || Failure::Decode(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		for mut frame in frames {
 			if let Some(bound) = format.end(&frame) {
 				let end = time(bound).ok_or_else(unscaled)?;
@@ -2365,11 +2387,8 @@ mod tests {
 		let hour = Duration::from_secs(3600);
 		let info = hang::container::track_info(hang::catalog::PRIORITY.audio).with_max_age(hour);
 		let track = track_producer("data", info);
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(0),
-			end: None,
-			..Default::default()
-		}]);
+		let subscription = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
 			Wire::legacy(crate::container::Kind::Data),
@@ -2398,11 +2417,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_hole_before_a_terminal_data_marker_is_a_gap() {
 		let mut track = track_producer("data", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(0),
-			end: None,
-			..Default::default()
-		}]);
+		let subscription = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
 			Wire::legacy(crate::container::Kind::Data),
@@ -3055,11 +3071,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_malformed_marker_passed_by_a_skip_fails_the_reader() {
 		let mut track = track_producer("data", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(0),
-			end: None,
-			..Default::default()
-		}]);
+		let subscription = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
 			Wire::legacy(crate::container::Kind::Data),
@@ -3107,11 +3120,8 @@ mod tests {
 		for second in [Bytes::new(), Bytes::from_static(b"a")] {
 			for marker_first in [true, false] {
 				let mut track = track_producer("data", hang::container::track_info(hang::catalog::PRIORITY.audio));
-				let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-					start: moq_net::track::Start::Time(0),
-					end: None,
-					..Default::default()
-				}]);
+				let subscription = moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 				let mut reader = Consumer::new(
 					track.subscribe(subscription),
 					Wire::legacy(crate::container::Kind::Data),
@@ -4306,9 +4316,7 @@ mod tests {
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, &[ts(0), ts(10_000)]);
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		drop(track);
 
 		// The groups already here drain before the track's error, as in JS.
 		let mut frames = Vec::new();
@@ -4917,14 +4925,12 @@ mod tests {
 		assert_eq!(frame.timestamp, ts(5_000_000));
 	}
 
-	/// A group below the subscriber's range never arrives, so the start does not wait for it.
+	/// A group below the reader's floor is never handed out, so the start does not wait for it.
 	#[tokio::test]
 	async fn the_start_stops_at_the_subscriber_range() {
 		tokio::time::pause();
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let consumer_track = track
-			.subscribe(crate::container::test_util::live(Duration::from_millis(500)))
-			.with_range(5..);
+		let consumer_track = track.subscribe(crate::container::test_util::live(Duration::from_millis(500)));
 		let mut consumer = Playout::new(
 			Delay {
 				min: Some(Duration::from_millis(500)),
@@ -4932,10 +4938,11 @@ mod tests {
 			},
 			Duration::ZERO,
 		)
-		.consumer(consumer_track, Wire::legacy(crate::container::Kind::Data));
+		.consumer(consumer_track, Wire::legacy(crate::container::Kind::Data))
+		.floored(5);
 		assert!(
 			matches!(consumer.startup, Startup::Earliest),
-			"a local range names no start, so the start still reaches back"
+			"a local floor names no start, so the start still reaches back"
 		);
 
 		write_group(&mut track, &[ts(5_000_000)]);
@@ -5756,16 +5763,8 @@ mod tests {
 		tokio::time::pause();
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription = moq_net::track::Subscription::default().with_ranges([
-			moq_net::track::Range {
-				start: moq_net::track::Start::Time(0),
-				end: Some(0),
-				..Default::default()
-			},
-			moq_net::track::Range {
-				start: moq_net::track::Start::Time(1_000_000),
-				end: Some(1_000_000),
-				..Default::default()
-			},
+			moq_net::track::Range::from(moq_net::track::Start::Time(0)).with_end(0),
+			moq_net::track::Range::from(moq_net::track::Start::Time(1_000_000)).with_end(1_000_000),
 		]);
 		let mut consumer = Consumer::new(
 			track.subscribe(subscription),

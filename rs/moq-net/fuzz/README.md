@@ -73,7 +73,7 @@ Beyond "does not panic":
   end, where no block length is hidden, every byte is a frame, a header field, or a
   property block.
 - A request-stream message is its type, its draft's length field (a varint in draft-23,
-  two bytes in earlier drafts), and exactly that body. At most one GOAWAY migrates it.
+  two bytes in earlier drafts), and exactly that body. Any GOAWAY before it is skipped.
   The request and control stream readers agree on whether the body decodes and on the
   decoded message. The REQUEST\_UPDATE readers stop where the framing did.
 
@@ -82,7 +82,8 @@ actions: open or accept a stream, write raw bytes or a framed message, finish, r
 read, send a datagram, advance the clock, or close. A relay origin serves the peer beside a
 bystander that publishes a group a second over one session and reads it back over another.
 It all runs over the in-memory transport on the simulated clock with a fixed seed, so a
-failing input replays exactly. Beyond "does not panic":
+failing input replays the same simulated choices, though std hash order may still differ
+between processes. Beyond "does not panic":
 
 - The bystander reads every group it published, in order and byte for byte.
 - Once the peer is gone and the clock runs past every timeout, the origin is back to what

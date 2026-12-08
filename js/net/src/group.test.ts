@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { FrameTooLarge, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
-import { encodable } from "./flate/group.ts";
+import { Encoder } from "./flate/encoder.ts";
 import { Producer } from "./group.ts";
 import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { manual, textFrame } from "./mock.ts";
+import { frameText, manual, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
 
@@ -147,7 +147,7 @@ test("the last timed Object ID matches a fresh derivation", () => {
 // A join reads the cached group's moq-timestamp Object ID from the group itself, never replaying it
 // into a mirror, and agrees with what a mirror of it derives.
 test("a join reads the cached timed Object ID without mirroring the group", () => {
-	const producer = new TrackProducer("timed").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
+	const producer = new TrackProducer("timed", { timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
 	const subscriber = producer.subscribe({ ranges: [{}] });
 	const group = hooks.createEmpty(producer, 1000n);
 	const ids: (bigint | undefined)[] = [];
@@ -227,7 +227,7 @@ test("a group read late keeps the instant it joined, alone, on a track, or resum
 	using clock = manual();
 	const created = clock.now();
 	const alone = new Producer(0n);
-	const track = new TrackProducer("test");
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = track.subscribe();
 	const live = hooks.createEmpty(track, 0n);
 	live.writeFrame(textFrame("a"));
@@ -545,7 +545,7 @@ test("readable waits past replayed frames after adopting an open replacement", a
 		},
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	replacement.writeFrame(textFrame("zero"));
 	route.set(true);
 
@@ -586,7 +586,7 @@ test("done ignores replayed frames an adopted copy buffers", async () => {
 		}),
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	route.set(true);
 
 	const readable = consumer.readable();
@@ -608,11 +608,11 @@ test("buffered frames are still readable after the group closes", async () => {
 	producer.finish();
 
 	// Closing doesn't discard buffered frames; the blocking reader drains them before ending.
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	expect(await consumer.readFrame()).toBeUndefined();
 });
 
-test("a plain frame has no size cap, while a compressed one keeps its whole-frame guard", () => {
+test("a frame written whole has no size cap, compressed or not", async () => {
 	const producer = new Producer(0n);
 	producer.writeFrame({
 		payload: new Uint8Array(32 * 1024 * 1024 + 1),
@@ -621,49 +621,43 @@ test("a plain frame has no size cap, while a compressed one keeps its whole-fram
 	expect(hooks.groupFrameCount(producer)).toBe(1);
 	producer.finish();
 
+	// A compressed frame is the writer's own buffer too, encoded whole however large.
+	const size = 2 * 32 * 1024 * 1024;
 	const compressed = new Producer(1n);
 	hooks.bindGroupCompression(compressed, true);
-	expect(() =>
-		compressed.writeFrame({
-			payload: new Uint8Array(32 * 1024 * 1024 + 1),
-			timestamp: Timestamp.unscaled(compressed.start),
-		}),
-	).toThrow(FrameTooLarge);
-	expect(() =>
-		compressed.createFrame({ size: 32 * 1024 * 1024 + 1, timestamp: Timestamp.unscaled(compressed.start) }),
-	).toThrow(FrameTooLarge);
-	expect(hooks.groupFrameCount(compressed)).toBe(0);
+	const reader = compressed.consume();
+	// Each read before the next write, which sheds the frame before it from the full tail.
+	compressed.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(compressed.start) });
+	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
+	const streamed = compressed.createFrame({ size, timestamp: Timestamp.unscaled(compressed.start) });
+	streamed.write(new Uint8Array(size));
+	streamed.finish();
+	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
+	expect(hooks.groupFrameCount(compressed)).toBe(2);
 	compressed.finish();
+
+	// So is a frame written before the track chose compression.
+	const early = new Producer(2n);
+	early.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(early.start) });
+	hooks.bindGroupCompression(early, true);
+	expect(hooks.groupFrameCount(early)).toBe(1);
+	early.finish();
 });
 
-// The bound's soundness for incompressible input lives in flate/codec.test.ts; deflating 32 MiB of
-// noise here would cost seconds under load.
-test("a compressed frame is refused unless its worst-case slice fits a peer's frame cap", async () => {
+test("a received slice is capped by the plain size it declares", () => {
 	const MAX = 32 * 1024 * 1024;
-	let largest = MAX;
-	while (!encodable(largest)) largest--;
-	const compressed = new Producer(0n);
-	hooks.bindGroupCompression(compressed, true);
-	const reader = compressed.consume();
-	// Refused by size alone, even though zeros would compress far below the cap.
-	expect(() =>
-		compressed.writeFrame({
-			payload: new Uint8Array(largest + 1),
-			timestamp: Timestamp.unscaled(compressed.start),
-		}),
-	).toThrow(FrameTooLarge);
-	expect(() =>
-		compressed.createFrame({ size: largest + 1, timestamp: Timestamp.unscaled(compressed.start) }),
-	).toThrow(FrameTooLarge);
-	compressed.writeFrame({ payload: new Uint8Array(largest), timestamp: Timestamp.unscaled(compressed.start) });
-	const read = await hooks.readGroupFrame(reader, true);
-	expect(read?.frame.payload.byteLength).toBeLessThanOrEqual(MAX);
-	compressed.finish();
-
-	// A frame written before the track chose compression is held to the same cap.
-	const early = new Producer(1n);
-	early.writeFrame({ payload: new Uint8Array(largest + 1), timestamp: Timestamp.unscaled(early.start) });
-	expect(() => hooks.bindGroupCompression(early, true)).toThrow(FrameTooLarge);
+	const group = new Producer(0n);
+	hooks.bindGroupCompression(group, true);
+	const write = (size: number, inflated: number) =>
+		hooks.writeGroupFrame(
+			group,
+			{ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(group.start) },
+			inflated,
+		);
+	expect(() => write(10, MAX + 1)).toThrow(FrameTooLarge);
+	expect(() => write(Encoder.bound(1000) + 1, 1000)).toThrow(FrameTooLarge);
+	expect(hooks.groupFrameCount(group)).toBe(0);
+	group.abort();
 });
 
 test("closing a reader ends a whole read of a stalled frame", async () => {
@@ -1075,7 +1069,7 @@ test("a drained unfinished group fails with Old when its budget gives up", async
 	const expired = new Signal(false);
 	hooks.expireGroup(consumer, { expired: () => expired.peek(), changed: [expired] });
 
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	const pending = consumer.readFrame();
 	expired.set(true);
 

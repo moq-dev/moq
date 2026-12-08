@@ -2,7 +2,7 @@
 # Keep benchmark builds together while unrelated Nightly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-shared|rust-relay|rust-extra|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
@@ -11,7 +11,7 @@ fi
 # rust2 measures them (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-shared | rust-relay | rust-extra | rust-uring) report=rust ;;
+    rust-bench | rust-shared | rust-relay | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -149,12 +149,11 @@ case "$1" in
     rust-relay)
         criterion relay -p moq-relay --features test-support --bench session
         ;;
-    # Keep added coverage out of the rust-bench and rust-shared legs.
+    # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
+    # outgrew one hour, so it splits in two of about equal build time: rust-extra's
+    # unified build and audio-capture, and rust-standalone's targets that each need a
+    # build of their own.
     rust-extra)
-        criterion qmux --manifest-path rs/qmux/Cargo.toml --bench receive
-        criterion msf -p moq-msf --bench catalog
-        # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
-        criterion gst -p moq-gst --bench catalog
         # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
         # only Criterion estimates enter the trend report.
         criterion extra --no-fail-fast -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
@@ -163,8 +162,15 @@ case "$1" in
             --bench protect --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
             --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
+            --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264
         criterion audio-capture -p moq-audio --features capture --bench capture
+        ;;
+    rust-standalone)
+        criterion qmux --manifest-path rs/qmux/Cargo.toml --bench receive
+        criterion msf -p moq-msf --bench catalog
+        # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
+        criterion gst -p moq-gst --bench catalog
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
         # The concurrent cases' latency percentiles stay in the run's stdout.
         criterion auth --manifest-path rs/moq-auth/Cargo.toml --bench verify --bench jwt

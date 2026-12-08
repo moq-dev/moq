@@ -610,6 +610,13 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
+	/// What has yet to go into a record. An assembled record reaches the link unless the
+	/// connection fails, so a reset no longer takes it back, even while its flush is pending.
+	fn unsent(&self, offset: &send::Offset) -> u64 {
+		let sent = self.inner.lock().conn.send_stream(self.id).sent_len();
+		u64::from(*offset).saturating_sub(sent)
+	}
+
 	fn poll_write(&mut self, waiter: &kio::Waiter, mut buf: &[u8]) -> Poll<Result<usize, Error>> {
 		self.poll_write_buf(waiter, &mut buf)
 	}

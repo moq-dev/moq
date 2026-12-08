@@ -18,8 +18,8 @@ use moq_net::stats::{Presence, Traffic};
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
-	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
-	parse_bucket_track, parse_node_path, prefix_track, presence_track, totals_track,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, Totals,
+	TotalsFrame, Usage, parse_bucket_track, parse_node_path, prefix_track, presence_track,
 };
 
 /// Configuration for an [`Consumer`]. Construct with [`Config::new`] and chain
@@ -139,7 +139,7 @@ impl Consumer {
 	/// without a handshake.
 	pub fn totals(&self) -> TotalsConsumer {
 		TotalsConsumer {
-			inner: self.merged(totals_track().to_string()),
+			inner: self.merged(TOTALS_TRACK.to_string()),
 		}
 	}
 
@@ -373,6 +373,8 @@ impl Mergeable for Presence {
 			|| self.sessions_ended < prev.sessions_ended
 			|| self.sent_bytes < prev.sent_bytes
 			|| self.received_bytes < prev.received_bytes
+			// Lost to a node without it is no reset: the merged readout only stops knowing it.
+			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
 			|| self.routes.regressed(&prev.routes)
@@ -1553,8 +1555,7 @@ mod tests {
 	/// `<bucket>/bucket.<epoch>.json` track on `.stats/node/<node>`).
 	fn node_producer(origin: &origin::Producer, node: &str) -> Producer {
 		crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
+			produce::Config::new(origin.clone())
 				.with_node(Path::try_from(node.to_string()).unwrap())
 				.with_depth(1),
 		))
@@ -1658,8 +1659,8 @@ mod tests {
 	#[allow(dead_code, reason = "held for their drop, never read")]
 	struct NodeBroadcast {
 		source: origin::Route,
-		bucket: moq_json::snapshot::Producer<BucketFrame>,
-		track: track::Producer,
+		/// The bucket track and its writer, dropped to fail the node's reader.
+		writer: Option<(moq_json::snapshot::Producer<BucketFrame>, track::Producer)>,
 		frame: TrafficFrame,
 		epoch: Epoch,
 	}
@@ -1693,8 +1694,7 @@ mod tests {
 				.expect("create track");
 			let config = moq_json::snapshot::Config::default().with_deltas(false);
 			Self {
-				bucket: moq_json::snapshot::Producer::new(track.clone(), config),
-				track,
+				writer: Some((moq_json::snapshot::Producer::new(track.clone(), config), track)),
 				source,
 				frame: TrafficFrame::new(),
 				epoch,
@@ -1714,15 +1714,14 @@ mod tests {
 				epoch: self.epoch.clone(),
 				tiers: BTreeMap::from([(String::new(), bucket)]),
 			};
-			self.bucket.update(&frame, next_stamp(&self.track)).expect("publish");
+			let (bucket, track) = self.writer.as_mut().expect("traffic not failed");
+			bucket.update(&frame, next_stamp(track)).expect("publish");
 		}
 
-		/// Fail the node's reader while the broadcast stays announced.
-		fn fail_traffic(&self) {
-			self.track
-				.clone()
-				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-				.unwrap();
+		/// Fail the node's reader while the broadcast stays announced: the track, created upfront,
+		/// drops unfinished while read, so its reader reads `Dropped`.
+		fn fail_traffic(&mut self) {
+			self.writer = None;
 		}
 	}
 
@@ -1832,7 +1831,7 @@ mod tests {
 
 		node.lister.remove(broadcast::Kind::Track, node.name.clone()).unwrap();
 		node.lister.add(node.name.clone(), timed()).unwrap();
-		// The relist re-arms one retry. The in-process route resumes an aborted
+		// The relist re-arms one retry. The in-process route resumes a dropped
 		// track itself, so refusing that resume is what ends the read and spends
 		// the retry. Each newer snapshot re-arms it for one more copy; a copy
 		// holding only replays earns none.
@@ -1860,10 +1859,9 @@ mod tests {
 					assert!(update.is_pending(), "replayed {bytes} bytes at {stamp}");
 				}
 			}
-			track
-				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-				.unwrap();
-			node.refuse("the route to resume the aborted track");
+			drop(writer);
+			drop(track);
+			node.refuse("the route to resume the dropped track");
 		}
 		assert!(node.request().is_none(), "a replay re-armed the retry");
 	}
@@ -1879,10 +1877,9 @@ mod tests {
 		let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
 		writer.update(&node.snapshot(100), stamp).unwrap();
 		assert!(node.poll().is_ready());
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
-		node.refuse("the route to resume the aborted track");
+		drop(writer);
+		drop(track);
+		node.refuse("the route to resume the dropped track");
 
 		// The retry's copy replays the last snapshot, which re-arms nothing, then
 		// ends cleanly: the node waits for the listing's next offer, with nothing
@@ -2714,8 +2711,7 @@ mod tests {
 		// add to the old epoch's instead of regressing.
 		let origin = produce_origin();
 		let node = crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
+			produce::Config::new(origin.clone())
 				.with_node(Path::from_static("a"))
 				.with_depth(1)
 				.with_linger(Duration::ZERO),
@@ -2785,7 +2781,7 @@ mod tests {
 				.expect("create broadcast");
 			let track = source
 				.broadcast()
-				.create_track(totals_track(), timed())
+				.create_track(TOTALS_TRACK, timed())
 				.expect("create track");
 			let config = moq_json::snapshot::Config::default().with_deltas(false);
 			Self {

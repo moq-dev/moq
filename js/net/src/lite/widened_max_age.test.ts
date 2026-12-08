@@ -51,7 +51,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		// Group 5 ends at 6s, a full 3s behind the 9s edge.
@@ -105,7 +105,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		const reader = remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
@@ -150,7 +150,7 @@ test("a widening recovers the stale groups for a bounded lite-07 reader", async 
 
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
-		accept({ transport: pair.server, url, version: Version.DRAFT_07, publish: origin.consume() }),
+		accept({ transport: pair.server, url, versions: ["moq-lite-07"], publish: origin.consume() }),
 	]);
 	const remote = wireOf(client).consume(Path.from("room"));
 	// A live join reaching back to the oldest group, through group 4: a time start would be history,

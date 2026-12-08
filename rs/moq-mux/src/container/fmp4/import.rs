@@ -99,6 +99,38 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	deferred: Deferred,
 }
 
+/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
+/// while the SEI stays in the video.
+struct Captioned {
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+}
+
+/// The NAL length size, shape, and declared reorder depth of a track whose SEI can carry CEA-608
+/// captions.
+fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec, Option<u8>)> {
+	use crate::codec::cea608::Codec;
+	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
+		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
+			let reorder = avcc
+				.sequence_parameter_sets
+				.iter()
+				.filter_map(|sps| (Codec::H264.reorder)(sps))
+				.max();
+			Some((avcc.length_size as usize, Codec::H264, reorder))
+		}
+		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
+			let reorder = (hvcc.arrays.iter())
+				.filter(|array| array.nal_unit_type == 33)
+				.flat_map(|array| &array.nalus)
+				.filter_map(|sps| (Codec::H265.reorder)(sps))
+				.max();
+			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
+		}
+		_ => None,
+	}
+}
+
 /// The catalog entry for one passthrough track, whichever section it lives in.
 ///
 /// Both arms own the private catalog entry, so publishing what the estimator measured and retiring
@@ -149,6 +181,9 @@ struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
 	span: Option<(Timestamp, Timestamp)>,
 
 	output: Output<E>,
+
+	/// The CEA-608 captions in an H.264 or H.265 track's SEI.
+	captions: Option<Box<Captioned>>,
 }
 
 /// Where a track's samples are published.
@@ -280,7 +315,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		};
 	}
 
-	/// Close the open group and finish the track, or abort both with the cause when that fails.
+	/// Close the open group and finish the track, or give up the open group when that fails.
 	fn finish(&mut self) -> crate::Result<()> {
 		self.abort_writing();
 		let result: crate::Result<()> = (|| {
@@ -297,7 +332,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Ok(())
 		})();
 		if let Err(err) = result {
-			self.abort_track(err.reason());
+			self.give_up();
 			return Err(err);
 		}
 		// A track that ended before measuring declares what it saw, and no longer holds the join
@@ -310,18 +345,17 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		Ok(())
 	}
 
-	fn abort_track(&mut self, err: moq_net::Error) {
-		// A group closed by a cut is whole even if its successor never opens.
-		let held = match std::mem::take(&mut self.group) {
+	/// Give up the track's open group after a failure; the track drops unfinished with the importer.
+	fn give_up(&mut self) {
+		match std::mem::take(&mut self.group) {
+			// A group closed by a cut is whole even if its successor never opens.
 			Group::Closed { group, end } => {
 				let _ = finish_group(group, end, None);
-				Group::Empty
 			}
-			group => group,
-		};
-		// Hold an open group or frame until its track has propagated the abort.
-		let _ = self.track.clone().abort(err);
-		drop(held);
+			Group::Open { group, .. } => group.abort(),
+			Group::Writing { frame, .. } => frame.abort(),
+			Group::Empty => {}
+		}
 	}
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an importer about to drop it.
@@ -729,6 +763,22 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
 
+			let captions =
+				(kind == Kind::Video)
+					.then(|| captioned(trak))
+					.flatten()
+					.map(|(length_size, codec, reorder)| {
+						Box::new(Captioned {
+							scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+							captions: {
+								let mut captions =
+									crate::container::captions::Captions::new(self.catalog.clone(), codec);
+								captions.declare(reorder);
+								captions
+							},
+						})
+					});
+
 			self.tracks.insert(
 				track_id,
 				Fmp4Track {
@@ -743,6 +793,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					segment: None,
 					span: None,
 					output,
+					captions,
 				},
 			);
 		}
@@ -1064,7 +1115,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			profile: avcc.avc_profile_indication,
 			constraints: avcc.profile_compatibility,
 			level: avcc.avc_level_indication,
-			inline,
+			in_band: inline,
 		}
 		.into();
 		// An avc1 entry's SPS pins the size the decoder outputs, where the entry can disagree, as one
@@ -1098,7 +1149,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			profile_space: hvcc.general_profile_space,
 			profile_idc: hvcc.general_profile_idc,
 			profile_compatibility_flags: hvcc.general_profile_compatibility_flags,
-			tier_flag: hvcc.general_tier_flag,
+			tier: match hvcc.general_tier_flag {
+				true => hang::catalog::Tier::High,
+				false => hang::catalog::Tier::Main,
+			},
 			level_idc: hvcc.general_level_idc,
 			constraint_flags: hvcc.general_constraint_indicator_flags,
 		});
@@ -1462,6 +1516,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 										producer.burst(span.try_into()?)?;
 									}
 								}, _ => unreachable!());
+							}
+						}
+					}
+					if let Some(captioned) = &mut track.captions {
+						captioned.scanner.push(&data[..count]);
+						if complete {
+							let access = captioned.scanner.finish();
+							let sample = &pending.run.samples[*sample_index];
+							let offset = pending.placement.offset;
+							// The video already placed this sample on the catalog clock.
+							if let Ok(pts) = offset.apply(sample.timestamp) {
+								// A sample decoding when it presents still has a decode time to wait on; one
+								// before the clock's zero leaves only the presentation time.
+								let decode = match sample.decode() {
+									Some(decode) => offset.apply(decode).ok(),
+									None if sample.pts == sample.dts => Some(pts),
+									None => None,
+								};
+								captioned.captions.push(pts, decode, sample.sync, access);
 							}
 						}
 					}
@@ -2048,7 +2121,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// [`Finished::failed`] lists.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		let failed = self.finish_in_place()?;
-		Ok(Finished { import: self, failed })
+		Ok(Finished { _import: self, failed })
 	}
 
 	/// Returns the text tracks that failed rather than ended.
@@ -2073,20 +2146,27 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			true => Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof)),
 			false => Ok(()),
 		};
-		// End every track even on refusal, keeping the first error. A track whose finish fails
-		// aborts with the cause, so none is left open. A text cue nothing ended fails only its own
-		// track, which is reported rather than failing the input.
+		// End every track even on refusal, keeping the first error. A text cue nothing ended fails
+		// only its own track, which is reported rather than failing the input, and dropped now so
+		// its readers see it end unfinished rather than wait on it.
 		let mut failed = Vec::new();
-		for track in self.text.values_mut() {
-			match track.finish() {
-				Ok(true) => failed.push(track.producer.name().to_string()),
-				Ok(false) => {}
-				Err(err) => result = result.and(Err(err)),
+		self.text.retain(|_, track| match track.finish() {
+			Ok(true) => {
+				failed.push(track.producer.name().to_string());
+				false
 			}
-		}
+			Ok(false) => true,
+			Err(err) => {
+				result = std::mem::replace(&mut result, Ok(())).and(Err(err));
+				true
+			}
+		});
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.end();
+			}
 			result =
 				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
 		}
@@ -2097,25 +2177,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
 		}
 		result.map(|()| failed)
-	}
-
-	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
-	/// cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		// The frames still being written are held through their tracks' aborts, which end their
-		// groups with `err` too.
-		let body = self.body.take();
-		for track in std::mem::take(&mut self.text).into_values() {
-			track.producer.abort(err.clone());
-		}
-		// Dropping each track's rendition retires its catalog entry.
-		for track in std::mem::take(&mut self.tracks).into_values() {
-			media!(track.output, producer => producer.abort(err.clone()), mut passthrough => passthrough.abort_track(err.clone()));
-		}
-		drop(body);
 	}
 
 	/// Close the current group on every track, keying the groups after it at their own times: for
@@ -2139,6 +2200,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.text.values_mut() {
 			track.rejoin();
 			track.producer.cut(None)?;
+		}
+		for captioned in self.tracks.values_mut().filter_map(|track| track.captions.as_mut()) {
+			captioned.captions.rejoin();
 		}
 		for track in self.tracks.values_mut() {
 			// The next group opens on a sync sample, so video drops the samples before one.
@@ -2186,6 +2250,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		for track in self.tracks.values_mut() {
 			track.last_decode_time = None;
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.discontinuity();
+			}
 		}
 	}
 
@@ -2231,7 +2298,7 @@ struct Deferred {
 }
 
 /// An fMP4 import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -2242,47 +2309,30 @@ struct Deferred {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
+	/// Held so the tracks stay published until this drops.
+	_import: Import<E>,
 	failed: Vec<String>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 	/// The tracks that failed instead of ending cleanly, by name: a text cue no later fragment
-	/// ended fails only its own track with [`Error::UnendedTextSample`](super::Error::UnendedTextSample).
+	/// ended ([`Error::UnendedTextSample`](super::Error::UnendedTextSample)) drops only its own
+	/// track unfinished.
 	pub fn failed(&self) -> &[String] {
 		&self.failed
-	}
-
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
 	}
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again, as when an HLS import replaces this init segment's importer.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort(&mut self.tracks);
 		}
-		for track in self.text.values_mut() {
-			match track.finish() {
-				Ok(true) => tracing::warn!(
-					track = track.producer.name(),
-					"a dropped fMP4 text track held an unended cue"
-				),
-				Ok(false) => {}
-				Err(err) => tracing::warn!(%err, "failed to end a dropped fMP4 text track"),
-			}
-		}
 		for mut track in std::mem::take(&mut self.tracks).into_values() {
-			let ended = media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end());
+			media!(&mut track.output, _producer => {}, passthrough => passthrough.give_up());
 			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped fMP4 track");
-			}
 		}
 	}
 }
@@ -2818,7 +2868,7 @@ mod tests {
 	}
 
 	#[test]
-	fn an_abort_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
+	fn a_drop_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
 		use futures::FutureExt;
 
 		for successor in [None, Some(2_000)] {
@@ -2833,7 +2883,7 @@ mod tests {
 				// Its header was accepted, but no bytes opened the successor.
 				import.decode(&media_header(id, next, &[0], 64, Some(64))).unwrap();
 			}
-			import.abort(moq_net::Error::Transport("source failed".into()));
+			drop(import);
 			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
 			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_none());
 			assert_eq!(group.end(), Some(start(&consumer, 4_410)));
@@ -2841,7 +2891,7 @@ mod tests {
 	}
 
 	#[test]
-	fn abort_fails_an_open_or_writing_passthrough_group() {
+	fn a_drop_fails_an_open_or_writing_passthrough_group() {
 		use futures::FutureExt;
 
 		for bytes in [32, 64] {
@@ -2855,11 +2905,8 @@ mod tests {
 			} else {
 				assert!(group.read_frame().now_or_never().is_none());
 			}
-			import.abort(moq_net::Error::Transport("source failed".into()));
-			assert!(matches!(
-				group.read_frame().now_or_never(),
-				Some(Err(moq_net::Error::Transport(_)))
-			));
+			drop(import);
+			assert!(matches!(group.read_frame().now_or_never(), Some(Err(_))));
 			assert_eq!(group.end(), None);
 		}
 	}

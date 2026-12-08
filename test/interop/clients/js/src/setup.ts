@@ -2,6 +2,7 @@
 // <moq-watch-ui> player, or a refused session. The Playwright drivers (driver.ts for the interop
 // matrix, media.ts for the media-output and lifecycle checks, close.ts for the close code) poll the
 // state each role reports over the console or mirrors onto the DOM.
+import type * as Publish from "@moq/publish";
 import type MoqPublish from "@moq/publish/element";
 import type MoqWatch from "@moq/watch/element";
 import { refused, refusedWebSocket } from "./close";
@@ -69,14 +70,19 @@ if (role === "finish-publish" || role === "finish-subscribe") {
 	document.body.appendChild(el);
 	// So the driver can wait for the session to close before closing the browser.
 	watchResources();
+	// The DOMException name a source ended with: a refused permission reads as `dismissed`.
+	const failure = (state: Publish.Source.State | undefined): string | undefined => {
+		if (state?.kind !== "ended") return undefined;
+		if (state.reason === "dismissed") return "NotAllowedError";
+		return state.reason === "error" ? state.error.name : state.reason;
+	};
 	// Report the public source state the way players report samples. See CAPTURE_EVENT.
 	const sample = () => {
-		type CaptureSource = { out: { source: { peek(): unknown }; error?: { peek(): Error | undefined } } };
-		const video = el.sources.video.peek() as CaptureSource | undefined;
-		const audio = el.sources.audio.peek() as CaptureSource | undefined;
+		const video = el.sources.video.peek();
+		const audio = el.sources.audio.peek();
 		const state: CaptureState = {
-			videoError: video?.out.error?.peek()?.name,
-			audioError: audio?.out.error?.peek()?.name,
+			videoError: failure(video?.out.state.peek()),
+			audioError: failure(audio?.out.state.peek()),
 			videoActive: video?.out.source.peek() !== undefined,
 			audioActive: audio?.out.source.peek() !== undefined,
 		};

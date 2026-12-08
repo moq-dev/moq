@@ -1,6 +1,7 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
@@ -22,7 +23,7 @@ async function drain(track: Track.Subscriber): Promise<number[]> {
 }
 
 test("plaintext roundtrip in order", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 5; n++) producer.append({ n }, key());
 	producer.finish();
@@ -31,7 +32,7 @@ test("plaintext roundtrip in order", async () => {
 });
 
 test("compressed roundtrip in order", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 20; n++) producer.append({ n }, key());
 	producer.finish();
@@ -39,11 +40,11 @@ test("compressed roundtrip in order", async () => {
 	expect(await drain(track.subscribe())).toEqual(Array.from({ length: 20 }, (_, n) => n));
 });
 
-test("a record whose worst-case slice outgrows the frame cap is refused, leaving the track open", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+test("a record past the frame cap is refused, leaving the track open", async () => {
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<string>({ track });
-	// 32 MiB of JSON fits the plain cap, but its DEFLATE bound does not.
-	expect(() => producer.append("x".repeat(32 * 1024 * 1024 - 2), key())).toThrow(
+	// One byte of JSON past 32 MiB, with its quotes.
+	expect(() => producer.append("x".repeat(32 * 1024 * 1024 - 1), key())).toThrow(
 		expect.objectContaining({ code: StreamCode.FrameTooLarge }),
 	);
 	producer.append("small", key());
@@ -54,7 +55,7 @@ test("a record whose worst-case slice outgrows the frame cap is refused, leaving
 });
 
 test("the whole log rides one group, never rolled", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 50; n++) producer.append({ n }, key());
 	producer.finish();
@@ -70,7 +71,7 @@ test("the whole log rides one group, never rolled", async () => {
 test("records with embedded newlines round-trip (JSON escapes the newline)", async () => {
 	// Each record is its own frame (one JSON object), and JSON.stringify escapes control characters,
 	// so a string value containing a newline round-trips cleanly.
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<{ s: string }>({ track });
 	const value = { s: "line1\nline2\ttab" };
 	for (let i = 0; i < 4; i++) producer.append(value, key());
@@ -91,7 +92,7 @@ test("a second group is reported while the first is still open", async () => {
 	// first, so the read reports that rather than handing back the remainder as a continuous log.
 	// A boundary-only check would never look at the track again while the first group is open, so
 	// this parks forever without the eager check. Written by hand because this producer never rolls.
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
 	const encode = (record: Rec) => new TextEncoder().encode(JSON.stringify(record));
 
 	// Both groups stay open, the way a publisher writing to two at once leaves them.
@@ -116,7 +117,7 @@ test("a second group is reported while the first is still open", async () => {
 
 for (const compress of [false, true]) {
 	test(`a schema that reads again waits its turn (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		producer.append({ n: 1 }, key());
 		producer.finish();
@@ -136,18 +137,18 @@ for (const compress of [false, true]) {
 }
 
 test("a failed track preserves its error", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer({ track: track.subscribe() });
 	const next = consumer.next();
 	const failure = new Error("source failed");
-	track.abort(failure);
+	hooks.abortTrack(track, failure);
 	await expect(next).rejects.toBe(failure);
 });
 
 test("overlapping reads take turns rather than share the first one's group", async () => {
 	// Run at once, both calls would await the same in-flight `recvGroup`, and the loser would take
 	// the winner's group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const first = consumer.next();
@@ -183,7 +184,7 @@ async function pendingReactions(run: () => Promise<void>): Promise<number> {
 // A blocked read races the frame against the track's next group, which stays pending for the whole
 // log. Racing it per record must not leave a reaction behind on it each time.
 test("blocked reads leave nothing behind on the pending group read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	const subscriber = track.subscribe();
 	const consumer = new Consumer<Rec>({ track: subscriber });
@@ -202,7 +203,7 @@ test("blocked reads leave nothing behind on the pending group read", async () =>
 });
 
 test("a scale-less log opens its group at the first key, and every record carries it", async () => {
-	const track = new Track.Producer("test").accept({});
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<number>({ track });
 	producer.append(1, Time.Timestamp.unscaled(4n));
 	producer.append(2, Time.Timestamp.unscaled(9n));
@@ -216,7 +217,7 @@ test("a scale-less log opens its group at the first key, and every record carrie
 });
 
 test("each record reads back with its capture timestamp", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, compression: "deflate" });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, compression: "deflate" });
 	const producer = new Producer<number>({ track });
 	producer.append(1, Time.Timestamp.fromMillis(1_000));
 	producer.append(2, Time.Timestamp.fromMillis(2_000));
@@ -233,7 +234,7 @@ test("each record reads back with its capture timestamp", async () => {
 
 for (const compress of [false, true]) {
 	test(`a stream has no record ceiling (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		for (let n = 0; n < 9000; n++) producer.append({ n }, key());
 		producer.finish();
@@ -243,7 +244,7 @@ for (const compress of [false, true]) {
 	});
 
 	test(`a live stream passes several tails and refuses a truncated replay (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });
@@ -263,7 +264,7 @@ for (const compress of [false, true]) {
 }
 
 test("a finished log appends nothing", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	producer.finish();
@@ -271,22 +272,49 @@ test("a finished log appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
-	const track = new Track.Producer("test");
+// Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
+// without turning the completed log into a failed one.
+test("appending after finish fails without failing the log", async () => {
+	const track = new Track.Producer("test", {});
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.finish();
+
+	expect(() => producer.append({ n: 1 }, key())).toThrow("track is closed");
+	expect(() => producer.finish()).not.toThrow();
+	expect(await drain(track.subscribe())).toEqual([0]);
+});
+
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
+	producer.close();
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+});
+
+// Mirrors the Rust `a_rejected_record_does_not_open_a_group`: a record that can't be encoded ends the
+// log, releasing the track so a reader waiting for the first record ends, and every later call
+// reports the cause.
+test("a record that fails to encode ends the log and reports its cause", async () => {
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer<unknown>({ track: track.subscribe() });
+	const producer = new Producer<unknown>({ track });
+	const next = consumer.next();
+
+	expect(() => producer.append({ n: 1n }, key())).toThrow(TypeError);
+	await expect(next).rejects.toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.append({ n: 2 }, key())).toThrow(TypeError);
+	expect(() => producer.finish()).toThrow(TypeError);
 });
 
 test("closing a consumer ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
 	consumer.close();
@@ -296,16 +324,16 @@ test("closing a consumer ends a pending read", async () => {
 });
 
 test("closing a consumer after the track fails still ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });
 
 test("closing a consumer while a buffered record is in flight ends the read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());

@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.25](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.24...moq-archive-v0.0.25) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.24](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.23...moq-archive-v0.0.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.23](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.22...moq-archive-v0.0.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.22](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.21...moq-archive-v0.0.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.21](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.20...moq-archive-v0.0.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.20](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.19...moq-archive-v0.0.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.19](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.18...moq-archive-v0.0.19) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.18](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.17...moq-archive-v0.0.18) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.17](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.16...moq-archive-v0.0.17) - 2026-10-22
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.16](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.15...moq-archive-v0.0.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.15](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.14...moq-archive-v0.0.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.14](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.13...moq-archive-v0.0.14) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.13](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.12...moq-archive-v0.0.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.0.12](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.11...moq-archive-v0.0.12) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net
+
 ## [0.0.11](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.10...moq-archive-v0.0.11) - 2026-10-05
 
 ### Other

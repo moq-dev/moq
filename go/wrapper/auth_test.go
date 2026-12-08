@@ -33,7 +33,7 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	defer cancel()
 
 	const version = "moq-lite-07"
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerVersions(version))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", Versions: []string{version}, TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,9 +56,10 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	}()
 
 	client, err := moq.Dial(ctx, "https://"+server.LocalAddr(), moq.ClientConfig{
-		TLS:      moq.ClientTLS{Insecure: true},
-		Versions: []string{version},
-		Once:     true,
+		TLS:            moq.ClientTLS{Insecure: true},
+		Versions:       []string{version},
+		Once:           true,
+		Implementation: "authtest/1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -67,8 +68,8 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 
 	select {
 	case got := <-implementation:
-		if got == nil || !strings.HasPrefix(*got, "moq-go/") {
-			t.Fatalf("peer implementation = %v, want a moq-go/ prefix", got)
+		if got == nil || !strings.HasPrefix(*got, "authtest/1 moq-go/") {
+			t.Fatalf("peer implementation = %v, want the caller's token ahead of moq-go/", got)
 		}
 	case <-ctx.Done():
 		t.Fatal("no request")
@@ -109,7 +110,7 @@ func TestSessionCredentialLifecycle(t *testing.T) {
 	defer cancel()
 
 	const version = "moq-lite-07"
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerVersions(version))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", Versions: []string{version}, TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

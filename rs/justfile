@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz --exclude moq-loc-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz"
 
 default:
     just check
@@ -83,6 +83,8 @@ lint *args:
     done
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
+    run just rs bans & pids+=($!)
+    run python3 sh/rs/arch.py & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
@@ -172,6 +174,8 @@ macos-test:
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
+    # AudioToolbox decodes every conformance vector it advertises, against FFmpeg's references.
+    run just rs test -p moq-audio --lib -E 'test(/^decode::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
     # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
     run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
@@ -244,11 +248,9 @@ x11-bench-ci:
 # moq-video's MediaCodec code is `#[cfg(target_os = "android")]`. Needs an NDK,
 # which the dev shell lacks, so android.yml runs it outside Nix with the
 # workspace-hack disabled (`cargo hakari disable && cargo update --workspace`).
-# Do the same locally, then restore Cargo.lock and rs/workspace-hack. `check` rather
-# than a denying clippy: the capture plumbing is dead on a target without a
-# capture backend.
+# Do the same locally, then restore Cargo.lock and rs/workspace-hack.
 
-# Compile the Android backends, which the host-target check skips, and assert the
+# Lint the Android backends, which the host-target clippy skips, and assert the
 # moq-ffi library links logcat (`Log::init` is silent on Android without it) and
 # MediaCodec (without it, video falls back to OpenH264), and carries its whole
 # C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
@@ -257,7 +259,7 @@ x11-bench-ci:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
@@ -270,6 +272,11 @@ android *args:
 [positional-arguments]
 android-test *args:
     sh/rs/android-test.sh "$@"
+
+# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
+# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
+bans:
+    cargo deny --locked --log-level error check bans
 
 # Audit dependencies against deny.toml. Nightly: advisories land without a diff.
 audit:
@@ -462,6 +469,14 @@ miri-seeds seeds="8":
 tsan:
     bash sh/rs/tsan.sh
 
+# Prove moq-net's Kani harnesses (`#[cfg(kani)] mod proofs`): the varint codecs, the
+# `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
+# body, each for every input up to its stated bound. Needs `cargo install --locked
+# kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
+# finishing in minutes is narrowed, never given a longer timeout.
+kani:
+    cargo kani -p moq-net --features fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+
 # Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
 sweep:
     for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
@@ -502,6 +517,11 @@ rung-disable:
 # flake's pinned nightly. The gate's rs lint phase runs it when moq-net is selected; Nightly runs it too.
 send-depth:
     bash sh/rs/send-depth.sh
+
+# Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
+# build's MIR. The gate's rs lint phase runs it when kuic is selected.
+frame-drop:
+    bash sh/rs/frame-drop.sh
 
 # Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
 [positional-arguments]

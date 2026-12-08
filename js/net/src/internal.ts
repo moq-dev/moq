@@ -13,7 +13,7 @@ import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
-import type { Consumer as FrameConsumer, Producer as FrameProducer } from "./frame.ts";
+import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -958,6 +958,11 @@ interface Hooks {
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
+	/**
+	 * End a datagram track with `error` for its consumers: a refused request or a session's wire
+	 * reset. Not public, since an accepted track stops only by `close()`. Assigned by `datagram.ts`.
+	 */
+	abortDatagrams: (producer: datagram.Producer, error: Error) => void;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
 	/**
@@ -975,6 +980,8 @@ interface Hooks {
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
+	pendingTrack: (name: string) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
@@ -1004,6 +1011,11 @@ interface Hooks {
 	 * as a dead route. Assigned by `track.ts`.
 	 */
 	releaseTrack: (producer: Producer) => void;
+	/**
+	 * Close a track with `error` for its subscribers: a refused request or a session's wire reset.
+	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
+	 */
+	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/**
@@ -1055,6 +1067,11 @@ interface Hooks {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** Whether the received feed left a scoped drop that its copy can still recover. */
 	hasScopedDrops: (producer: Producer) => boolean;
 	/**
@@ -1709,8 +1726,6 @@ interface Hooks {
 	 * Rust `group::Handle::abort`; assigned by `group.ts`.
 	 */
 	abortGroup: (group: GroupProducer, error: Error) => void;
-	/** Fail a frame and its group with `error`, as {@link abortGroup} does; assigned by `frame.ts`. */
-	abortFrame: (frame: FrameProducer, error: Error) => void;
 	/** Whether a group's bytes after its first frame exceed `ratio` times the first frame. */
 	overRefresh: (group: GroupProducer, ratio: number) => boolean;
 	/** Keep a mirror of a group accepted unverified below its track's eviction watermark out of media-time expiry. */
@@ -1804,8 +1819,6 @@ interface Hooks {
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */
 	onClosed: (producer: BroadcastProducer, fn: () => void) => Dispose;
-	/** Reserve an on-demand track without listing it or enabling a request handler. */
-	reserveUnlistedTrack: (producer: BroadcastProducer, name: string) => Request;
 	/**
 	 * Answer an info lookup from the accepted copy of `name` a broadcast holds open, holding the copy
 	 * until `hold` aborts; undefined with no such copy. Assigned by `broadcast.ts`.

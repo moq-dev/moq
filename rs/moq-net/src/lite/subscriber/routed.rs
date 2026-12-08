@@ -339,6 +339,8 @@ impl Routed {
 			upstream: !forwards
 				|| subscriber.origin.link() == crate::origin::Link::Upstream
 				|| answering.is_some_and(|origin| origin.upstream()),
+			local: subscriber.origin.link() == crate::origin::Link::Local,
+			view_local: answering.is_some_and(|origin| origin.local_view()),
 			role,
 		};
 		let stream = (node.connect(subscriber.peer_setup.tag(), port))
@@ -487,7 +489,12 @@ impl Routed {
 	/// session serves it or the node's reader lets it go.
 	fn orphan(&mut self) {
 		for ((origin, path, identity), mut served) in self.served.drain() {
-			let unavailable = served.route.route.clone().with_available(false);
+			// No longer any showing's closest way, so it never holds back a live one.
+			let lane = crate::origin::Lane {
+				primary: false,
+				..served.route.route.lane.clone()
+			};
+			let unavailable = served.route.route.clone().with_available(false).with_lane(lane);
 			served.route.update(unavailable);
 			served.route.dynamic.disown();
 			let left = Left(served.route.dynamic.clone());

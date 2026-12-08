@@ -183,6 +183,10 @@ module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowr
 # its own install lock so it can run beside js.
 module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|test/lib/|test/justfile$)' \
     tools='bun uv'
+# The video-quality pop metric and grade, on rows built by hand: the scoring itself
+# needs the corpus and minutes of CPU, so it runs nightly.
+module video_quality '^test/video-quality/' \
+    tools='python3'
 module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/kt/|doc/lib/samples\.sh$)' \
     tools='cargo gradle java ktfmt' compiles=check fix
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
@@ -274,6 +278,13 @@ module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
+# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
+# diff, so it runs those rather than the Rust build.
+module deny '^deny\.toml$' \
+    tools='cargo cargo-deny'
+# No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
+module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.py$' \
+    tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
@@ -436,6 +447,7 @@ step() {
         check:quest) run bash sh/quest.sh check ;;
         check:tooling) run just gh test ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
+        check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)
@@ -478,6 +490,8 @@ step() {
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
+        check:deny) run just rs bans ;;
+        check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
             run python3 sh/coverage-tables.py js/room/verify/README.md

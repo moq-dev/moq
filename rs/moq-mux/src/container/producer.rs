@@ -24,12 +24,12 @@ fn timestamp_before(left: moq_net::Timestamp, right: moq_net::Timestamp) -> bool
 	}
 }
 
-/// Refuse a frame without a time with [`TimestampMismatch`](moq_net::Error::TimestampMismatch):
+/// Refuse a frame without a time with [`TimestampMismatch`](moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)):
 /// media is timed, and a scale-less track's [unscaled](moq_net::Timestamp::unscaled) key is not.
 fn timed(timestamp: moq_net::Timestamp, duration: Option<moq_net::Timestamp>) -> Result<(), moq_net::Error> {
 	match timestamp.scale().is_some() && duration.is_none_or(|duration| duration.scale().is_some()) {
 		true => Ok(()),
-		false => Err(moq_net::Error::TimestampMismatch),
+		false => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)),
 	}
 }
 
@@ -44,12 +44,19 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 	if at == source && at.scale() == source.scale() {
 		return Ok(());
 	}
-	let scale = at.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-	let moved = |t: moq_net::Timestamp| t.convert(scale).map_err(|_| moq_net::Error::TimestampMismatch);
+	let scale = at
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let moved = |t: moq_net::Timestamp| {
+		t.convert(scale)
+			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+	};
 	let offset = moved(frame.timestamp)?
 		.checked_sub(moved(decode)?)
-		.map_err(|_| moq_net::Error::TimestampMismatch)?;
-	frame.timestamp = at.checked_add(offset).map_err(|_| moq_net::Error::TimestampMismatch)?;
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	frame.timestamp = at
+		.checked_add(offset)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	Ok(())
 }
 
@@ -131,6 +138,9 @@ pub struct Producer<C: Container, R = ()> {
 	/// Dropped before the track, so a handler asked for the track again finds the name free.
 	rendition: Option<Box<dyn Rendition<R>>>,
 	inner: moq_net::track::Producer,
+	/// Whether [`Self::fail`] gave the track up: it can no longer be finished, and stays open
+	/// only until this producer drops.
+	failed: bool,
 	container: C,
 	group: Option<Open>,
 	buffer: Vec<Frame>,
@@ -275,6 +285,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	/// declared size commits no memory, and one past the group's limit is refused up front. A
 	/// buffering producer, or CMAF, whose `moof` describes the payload, cannot stream.
 	pub(crate) fn open(&mut self, mut frame: Frame, size: usize) -> crate::Result<Streamed> {
+		self.check_failed()?;
 		if !self.buffer_duration.is_zero() || self.container.prefix(frame.timestamp)?.is_none() {
 			return Err(crate::Error::UnsupportedContainer("a streamed frame".into()));
 		}
@@ -315,7 +326,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 			.and_then(|group| group.latest());
 		let transport = match latest {
 			Some(latest) if timestamp < latest => match self.container.decode_order() {
-				true => return Err(moq_net::Error::TimestampMismatch.into()),
+				true => return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 				false => latest,
 			},
 			_ => timestamp,
@@ -323,7 +334,10 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		let prefix = (self.container.prefix(frame.timestamp)?)
 			.ok_or_else(|| crate::Error::UnsupportedContainer("a streamed frame".into()))?;
 		let open = self.group.take().expect("prepare opens a group");
-		let total = prefix.len().checked_add(size).ok_or(moq_net::Error::FrameTooLarge)?;
+		let total = prefix
+			.len()
+			.checked_add(size)
+			.ok_or(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))?;
 		let info = moq_net::frame::Info {
 			timestamp: transport,
 			size: total as u64,
@@ -468,6 +482,7 @@ impl<C: Container> Producer<C> {
 			bandwidth: None,
 			rendition: None,
 			sent: None,
+			failed: false,
 		}
 	}
 }
@@ -514,9 +529,38 @@ where
 			bandwidth: None,
 			rendition: Some(Box::new(rendition)),
 			sent: None,
+			failed: false,
 		}
 	}
 
+	fn publish_estimate(&mut self) -> crate::Result<()> {
+		let reading = self.estimator.reading();
+		if let Some(member) = self.member.as_mut() {
+			member.report(reading.interval);
+		}
+		if let Some(rendition) = self.rendition.as_mut() {
+			rendition.estimate(reading)?;
+		}
+		Ok(())
+	}
+
+	/// The catalog key owned by this producer.
+	pub fn name(&self) -> &str {
+		self.rendition
+			.as_ref()
+			.map_or(self.inner.name(), |rendition| rendition.name())
+	}
+
+	/// A watch-only handle to this track's subscriber demand.
+	pub fn demand(&self) -> moq_net::track::Demand {
+		self.inner.demand()
+	}
+}
+
+impl<C: Container, R: crate::catalog::Published> Producer<C, R>
+where
+	crate::Error: From<C::Error>,
+{
 	/// Publish or replace this track's catalog config.
 	///
 	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
@@ -559,29 +603,6 @@ where
 			None => Ok(crate::start::next(&self.inner, rendition.timestamp(None)?)?.1),
 		}
 	}
-
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
-		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
-		}
-		if let Some(rendition) = self.rendition.as_mut() {
-			rendition.estimate(reading)?;
-		}
-		Ok(())
-	}
-
-	/// The catalog key owned by this producer.
-	pub fn name(&self) -> &str {
-		self.rendition
-			.as_ref()
-			.map_or(self.inner.name(), |rendition| rendition.name())
-	}
-
-	/// A watch-only handle to this track's subscriber demand.
-	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.demand()
-	}
 }
 
 impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
@@ -601,7 +622,7 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
 		next.buffer_duration = self.buffer_duration;
 		next.set(config)?;
-		self.end_with(None)?;
+		self.finish_in_place()?;
 		*self = next;
 		Ok(())
 	}
@@ -632,6 +653,20 @@ impl<R> std::ops::Deref for Guard<'_, R> {
 impl<R> std::ops::DerefMut for Guard<'_, R> {
 	fn deref_mut(&mut self) -> &mut Self::Target {
 		self.config.as_mut().expect("config is present until commit")
+	}
+}
+
+impl<C: Container, R> Drop for Producer<C, R> {
+	/// A group a keyframe closed while buffering is whole, so it ends at its own End rather than
+	/// dropping with the unfinished one after it.
+	fn drop(&mut self) {
+		if let Some(Open {
+			previous: Some(Closing { group, end }),
+			..
+		}) = self.group.take()
+		{
+			let _ = group.finish_at(end.value());
+		}
 	}
 }
 
@@ -780,6 +815,13 @@ where
 		&self.inner
 	}
 
+	/// The start of the newest group the track holds, in its timescale, a discontinuity's marker
+	/// included: a group starting below it would be a rewind.
+	pub(crate) fn newest_start(&self) -> Option<moq_net::Timestamp> {
+		let scale = self.inner.info().timescale?;
+		moq_net::Timestamp::new(self.inner.largest()?.group, scale).ok()
+	}
+
 	/// The exclusive presentation end earlier groups have reached, if any.
 	///
 	/// A source with no timestamp of its own (a section, a PES without PTS) lands on it. It is
@@ -829,6 +871,7 @@ where
 	/// carries the latest presentation time so far in the group, which never decreases either,
 	/// while the payload keeps the frame's own.
 	pub fn write(&mut self, mut frame: Frame) -> crate::Result<()> {
+		self.check_failed()?;
 		timed(frame.timestamp, frame.duration)?;
 		if !self.container.decode_order() {
 			frame.decode = None;
@@ -1494,31 +1537,23 @@ where
 	/// Finish the track, flushing any buffered frames and closing any open group, and return
 	/// the [`Finished`] track.
 	///
-	/// A finish that fails ends the track with the cause instead, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
-		self.end_with(None)?;
+		self.finish_in_place()?;
 		Ok(Finished { producer: self })
 	}
 
-	/// Flush and end the track, cleanly or aborted with `err`, for an owner that keeps this producer.
-	/// An aborted track releases its rendition: nobody can subscribe to it, so the catalog stops
-	/// advertising it while the owner still holds this producer.
-	pub(crate) fn end_with(&mut self, err: Option<moq_net::Error>) -> crate::Result<()> {
+	/// Flush and finish the track, for an owner that keeps this producer. A track that cannot
+	/// close its last group is [given up](Self::fail) instead.
+	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
+		self.check_failed()?;
 		if let Err(cause) = self.cut(None) {
-			// A track that cannot close its last group ends with the cause rather than staying open.
-			let _ = self.inner.clone().abort(cause.reason());
-			self.rendition = None;
+			// A track that cannot close its last group must not read as complete.
+			self.fail();
 			return Err(cause);
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
-		match err {
-			None => drop(self.inner.clone().finish()?),
-			Some(err) => {
-				let aborted = self.inner.clone().abort(err);
-				self.rendition = None;
-				aborted?;
-			}
-		}
+		drop(self.inner.clone().finish()?);
 		let published = self.publish_estimate();
 		// A track that ended before measuring declares what it saw, and no longer holds the join
 		// interval back.
@@ -1532,24 +1567,30 @@ where
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
 	pub(crate) fn end(&mut self) -> crate::Result<()> {
-		if self.inner.finished().is_some() || self.inner.is_closed() {
+		if self.failed || self.inner.finished().is_some() || self.inner.is_closed() {
 			return Ok(());
 		}
-		self.end_with(None)
+		self.finish_in_place()
 	}
 
-	/// Abort the track and any open group with the given error.
-	///
-	/// The counterpart to [`Self::finish`] for a failed teardown: consumers observe
-	/// `err` instead of the generic [`moq_net::Error::Dropped`] a bare drop surfaces,
-	/// so the real cause (a disconnect, a decode failure) reaches them. Any buffered
-	/// frames are discarded, not flushed. Consumes the producer.
-	pub fn abort(mut self, err: moq_net::Error) {
+	/// Refuse a write once [`Self::fail`] gave the track up.
+	fn check_failed(&self) -> crate::Result<()> {
+		match self.failed {
+			true => Err(moq_net::Error::Closed.into()),
+			false => Ok(()),
+		}
+	}
+
+	/// Give up the track after a failure, for an owner that keeps this producer: buffered frames
+	/// are discarded, the open group ends short, and the rendition leaves the catalog, since the
+	/// track can no longer be finished. The track itself ends when this producer drops.
+	pub(crate) fn fail(&mut self) {
+		self.failed = true;
 		self.buffer.clear();
-		// Held through the track's abort, which ends the open group with `err` too.
-		let group = self.take_group();
-		let _ = self.inner.abort(err);
-		drop(group);
+		if let Some(group) = self.take_group() {
+			group.abort();
+		}
+		self.rendition = None;
 	}
 
 	/// Create a consumer for this track.
@@ -1559,7 +1600,7 @@ where
 }
 
 /// A media track whose producer [finished](Producer::finish) it: every frame is written, and it
-/// can still be read or aborted, but not written to.
+/// can still be read, but not written to.
 ///
 /// Dropping it releases the track like dropping a [`Producer`]: it leaves its broadcast's listing,
 /// and a catalog rendition it owns leaves the catalog.
@@ -1602,12 +1643,6 @@ where
 	/// [`Producer::estimate`].
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.producer.estimate()
-	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean
-	/// end [`Producer::finish`] declared instead once every group below it finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.producer.abort(err);
 	}
 }
 
@@ -1755,10 +1790,10 @@ mod tests {
 		assert_eq!(groups[1].0, ms(93), "{groups:?}");
 	}
 
-	/// Aborting while the group a keyframe closed still waits for the next one's start finishes
-	/// that group at its own End: it was whole, so its readers see it end rather than the abort.
+	/// Dropping while the group a keyframe closed still waits for the next one's start finishes
+	/// that group at its own End: it was whole, so its readers see it end rather than the drop.
 	#[tokio::test]
-	async fn an_abort_finishes_the_buffered_group_before() {
+	async fn a_drop_finishes_the_buffered_group_before() {
 		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -1777,7 +1812,7 @@ mod tests {
 			producer.write(frame(ms * 1000, keyframe)).unwrap();
 		}
 		let mut group = reader.recv_group().await.unwrap().expect("the first group");
-		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(producer);
 
 		while group.read_frame().await.unwrap().is_some() {}
 		let end = moq_net::Timestamp::from_millis(100)
@@ -1972,16 +2007,16 @@ mod tests {
 		);
 	}
 
-	/// A rendition ended in error leaves the catalog at once, even while its owner keeps the
-	/// producer: its track is aborted, so nobody could subscribe to it.
+	/// A rendition given up leaves the catalog at once, even while its owner keeps the producer:
+	/// its track can no longer be finished.
 	#[test]
-	fn an_aborted_rendition_leaves_the_catalog() {
+	fn a_failed_rendition_leaves_the_catalog() {
 		let (_broadcast, catalog, tracks) = renditions(&["failed", "live"]);
 		let Ok([mut failed, _live]) = <[_; 2]>::try_from(tracks) else {
 			unreachable!("two renditions")
 		};
 		failed.write(frame(1_000_000, true)).unwrap();
-		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
+		failed.fail();
 		let renditions = catalog.snapshot().video.renditions;
 		assert!(!renditions.contains_key("failed"));
 		assert!(renditions.contains_key("live"));
@@ -2171,7 +2206,7 @@ mod tests {
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
-				true => Err(moq_net::Error::FrameTooLarge.into()),
+				true => Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into()),
 				false => Ok(()),
 			}
 		}
@@ -2211,7 +2246,7 @@ mod tests {
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
-				true => Err(moq_net::Error::FrameTooLarge.into()),
+				true => Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into()),
 				false => Wire::legacy(crate::container::Kind::Video).write(group, frames),
 			}
 		}

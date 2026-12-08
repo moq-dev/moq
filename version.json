@@ -1,6 +1,6 @@
 {
-	"minor": null,
-	"phase": null,
+	"minor": "0.22",
+	"phase": "additive",
 	"exemptions": {
 		"rust": ["kio", "kio-macros", "kongest", "kuic", "kuic-sock", "qmux"],
 		"npm": ["@moq/qmux"],

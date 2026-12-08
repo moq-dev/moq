@@ -253,8 +253,10 @@ impl Refresh {
 			}
 	}
 
-	/// The connection credential's grant. moq-net adds every grant issued to an AUTH token
-	/// itself, and keeps a request token's grant to that request alone.
+	/// The connection credential's grant. moq-net adds every grant issued to a session token
+	/// itself, an AUTH token or one a moq-transport read or discovery carried, so each renews
+	/// the session; a route token's grant on a PUBLISH_NAMESPACE or PUBLISH stays with the
+	/// requests naming it.
 	///
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
@@ -1424,7 +1426,7 @@ mod tests {
 		let (client, supervising) = sessions(lease).await;
 		assert!(matches!(
 			added(&client.auth(), "token").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
@@ -1451,7 +1453,7 @@ mod tests {
 		let (client, supervising) = sessions(lease.unwrap()).await;
 		assert!(matches!(
 			added(&client.auth(), "replacement").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		assert!(admissions.next().now_or_never().is_none());
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));

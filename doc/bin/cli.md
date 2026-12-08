@@ -105,6 +105,20 @@ MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 [`cmaf`](/concept/hang#container) instead, keeping the source's exact sample
 timing.
 
+With FFmpeg and GPAC installed, publish a 12-second test picture, two AAC
+tracks, and English WebVTT captions through `moq import fmp4`. Start the
+[local relay](/setup/dev) first.
+
+```bash
+just pub audio-languages http://localhost:4443
+# While it runs, read the catalog from another terminal.
+moq --connect http://localhost:4443 --broadcast audio-languages.hang fetch catalog.json | jq
+```
+
+The two tones stand in for English and Spanish audio. The source MP4 tags
+them `eng` and `spa`. The importer currently lists the audio renditions
+without `lang` and reports the WebVTT language as the ISO 639-2 code `eng`.
+
 `import rtsp` pulls an IP camera's H.264 or H.265 video and AAC audio without
 re-encoding. RTP rides the RTSP connection, so run it on the camera's network
 and the camera needs no inbound port. Credentials go in the URL
@@ -200,7 +214,8 @@ moq ... play --video off --metrics play.ndjson   # log what the speaker played
 ```
 
 Decodes H.264, H.265, and AV1 video with the platform hardware decoder where
-available, and Opus, PCM, and AAC-LC audio in software. The opt-in `openh264`
+available, and Opus, PCM, and AAC-LC audio in software. On macOS, AudioToolbox
+decodes AAC instead, HE-AAC and multichannel included, and adds AC-3, E-AC-3, MP3, and FLAC audio. The opt-in `openh264`
 feature adds software H.264, which a host without a hardware decoder needs, and
 the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
 libvpx. The log
@@ -249,7 +264,8 @@ cargo install moq-cli --no-default-features --features play,openh264
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
-moq ... import capture --display --system-audio          # share a screen with its sound (macOS)
+moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows)
+moq ... import capture --window 39193 --app-audio 'C:\Program Files\Mozilla Firefox\firefox.exe'   # one window with one app's sound (Windows)
 moq ... import capture --window 39193 --audio off        # one window (macOS, Windows, X11)
 moq ... import capture --window --audio off              # system window picker (Linux Portal)
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265

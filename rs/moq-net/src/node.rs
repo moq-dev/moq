@@ -71,12 +71,4 @@ impl fmt::Display for NodeId {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn zero_names_no_node() {
-		assert_eq!(NodeId::new(0), None);
-		assert_eq!(NodeId::new(7).map(NodeId::get), Some(7));
-	}
-}
+mod tests;
