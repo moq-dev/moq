@@ -234,7 +234,10 @@ fn resolve(
 	limits.announces = announces;
 	// Announcements always hold their paths, so their bytes are always bounded.
 	let key = format!("{section}.announce_bytes");
-	let bytes = (announce_bytes.resolve_nonzero(&key)?).with_context(|| format!("{key} must be a byte count"))?;
+	// A session always holds its claims' paths, so "none" is no bound here either.
+	let bytes = (announce_bytes.resolve()?)
+		.filter(|bytes| *bytes > 0)
+		.with_context(|| format!("{key} = {announce_bytes} is refused: write a size above zero"))?;
 	limits.announce_bytes = usize::try_from(bytes).with_context(|| format!("{key} is too large"))?;
 	// Zero live edges would shed every track's newest group, never what a relay wants.
 	limits.live_edges = live_edges.resolve_nonzero(&format!("{section}.live_edges"))?;
@@ -287,6 +290,7 @@ mod tests {
 			};
 			let err = client.resolve().unwrap_err().to_string();
 			assert!(err.contains("limits.client.announce_bytes"), "{err}");
+			assert!(!err.contains("write \"none\""), "{err}");
 		}
 	}
 

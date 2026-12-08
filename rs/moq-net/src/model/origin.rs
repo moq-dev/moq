@@ -6331,7 +6331,7 @@ impl Entries {
 	}
 
 	/// The routes of `identity`.
-	fn of(&self, identity: &Identity) -> impl Iterator<Item = &RouteEntry> {
+	fn of(&self, identity: &Identity) -> impl Iterator<Item = &RouteEntry> + Clone {
 		(self.identities.get(identity).into_iter().flatten()).filter_map(|id| self.by_id.get(id))
 	}
 
@@ -6351,28 +6351,59 @@ impl Entries {
 	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
 	/// first in [`Self::ranking`] order that no route of its identity supersedes and that is
 	/// no standby to its showing's closest way (see [`Epochs`] and [`Closest`]), among the
-	/// routes `visible` admits. Walks only the routes ranked above it, and the few of each
-	/// one's identity.
+	/// routes `visible` admits. Walks only the routes ranked above it, and scans each one's
+	/// identity once however many of its routes rank.
 	fn best(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		let superseded = |entry: &RouteEntry| {
-			self.of(&entry.identity)
-				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
+		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
+		for (_, _, (_, _, Reverse(id))) in &self.ranked {
+			let Some(entry) = self.by_id.get(id) else { continue };
+			if !visible(entry) {
+				continue;
+			}
+			let showing = showings
+				.entry(&entry.identity)
+				.or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
+			if showing.superseded(entry) {
+				continue;
+			}
+			let standby = entry.node.is_some() && !entry.lane.primary;
+			if !standby || !showing.primaries.contains(&entry.lane.lifecycle) {
+				return Some(entry);
+			}
+		}
+		None
+	}
+}
+
+/// What [`Entries::best`] needs of one identity's visible routes.
+struct Showing<'a> {
+	/// The newest epoch of each claimed prefix.
+	newest: HashMap<&'a str, u64>,
+	/// The lifecycles with a primary route nothing supersedes.
+	primaries: HashSet<u64>,
+}
+
+impl<'a> Showing<'a> {
+	fn new(routes: impl Iterator<Item = &'a RouteEntry> + Clone, visible: impl Fn(&RouteEntry) -> bool) -> Self {
+		let mut newest = HashMap::new();
+		for route in routes.clone().filter(|route| visible(route)) {
+			let epoch = newest.entry(route.claimed()).or_insert(route.epoch);
+			*epoch = (*epoch).max(route.epoch);
+		}
+		let mut showing = Self {
+			newest,
+			primaries: HashSet::new(),
 		};
-		let ranked = self
-			.ranked
-			.iter()
-			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id));
-		ranked
-			.filter(|entry| visible(entry) && !superseded(entry))
-			.find(|entry| {
-				let standby = entry.node.is_some() && !entry.lane.primary;
-				!standby
-					|| !self.of(&entry.identity).any(|other| {
-						other.node.is_some()
-							&& other.lane.primary && other.lane.lifecycle == entry.lane.lifecycle
-							&& visible(other) && !superseded(other)
-					})
-			})
+		let primaries = routes
+			.filter(|route| route.node.is_some() && route.lane.primary && visible(route) && !showing.superseded(route))
+			.map(|route| route.lane.lifecycle)
+			.collect();
+		showing.primaries = primaries;
+		showing
+	}
+
+	fn superseded(&self, entry: &RouteEntry) -> bool {
+		self.newest.get(entry.claimed()).is_some_and(|newest| *newest > entry.epoch)
 	}
 }
 
@@ -7175,7 +7206,7 @@ impl OriginState {
 	/// copy whose session has yet to take a newer epoch would otherwise be left as the
 	/// fallback. See [`Claim::retire`].
 	///
-	/// Returns whether it retired any live copy.
+	/// Returns whether it retired any copy (one not retired already, live or not).
 	fn retire_copies(&mut self, entry: &RouteEntry) -> bool {
 		let Some(node) = entry.node else {
 			return false;
