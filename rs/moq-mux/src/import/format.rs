@@ -121,14 +121,14 @@ impl StreamFormat {
 pub enum ContainerFormat {
 	/// Fragmented MP4 / CMAF.
 	Fmp4,
-	/// Regular MP4, with its `moov` before or after its media, or fragmented.
-	Mp4,
 	/// Matroska / WebM.
 	Mkv,
 	/// MPEG-2 transport stream.
 	Ts,
 	/// Flash Video, as used by RTMP.
 	Flv,
+	/// Regular MP4, with its `moov` before or after its media, or fragmented.
+	Mp4,
 }
 
 /// Any format an importer handles, and the kind of import it selects.
@@ -271,7 +271,7 @@ kind_format!(VideoFormat, Video,
 	Av01 => "av01", Vp8 => "vp8", Vp9 => "vp9");
 
 kind_format!(ContainerFormat, Container,
-	Fmp4 => "fmp4", Mp4 => "mp4", Mkv => "mkv", Ts => "ts", Flv => "flv");
+	Fmp4 => "fmp4", Mkv => "mkv", Ts => "ts", Flv => "flv", Mp4 => "mp4");
 
 impl AudioFormat {
 	/// The suffix of a track named after this format, such as `.opus` in `0.opus`.

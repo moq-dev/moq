@@ -106,8 +106,10 @@ MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 [`cmaf`](/concept/hang#container) instead, keeping the source's exact sample
 timing.
 
-`import mp4` reads a regular MP4 the same way, applying each track's edit list,
-and reads a fragmented one too. A file with its `moov` first
+`import mp4` splits a regular MP4's audio and video the same way, applying
+each track's edit list, and reads a fragmented one too. It extracts no
+captions and skips subtitle tracks, so a captioned or subtitled fragmented file
+goes through `import fmp4`. A file with its `moov` first
 (`-movflags +faststart`) publishes as it streams in. One with its `moov` last,
 as most recorders write it, publishes nothing until the `moov` arrives. The
 import holds up to 64 MiB of media until then, and refuses a file with more.

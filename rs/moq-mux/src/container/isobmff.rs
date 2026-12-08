@@ -355,8 +355,8 @@ pub enum Error {
 	#[error("not an unfinished mp4 recording: {0}")]
 	Unrepairable(&'static str),
 
-	/// A regular MP4's `moov` is larger than a file reader holds.
-	#[error("moov declares {0} bytes, more than the {MAX_MOOV_BYTES} a file reader accepts")]
+	/// A regular MP4's `moov` is larger than an MP4 reader or import holds.
+	#[error("moov declares {0} bytes, more than the {MAX_MOOV_BYTES} accepted")]
 	MoovTooLarge(u64),
 
 	/// A box the reader needs runs past the end of the file.
@@ -385,9 +385,10 @@ pub enum Error {
 	ExternalData,
 
 	/// A regular MP4 streamed into an import holds more media ahead of its `moov` than the
-	/// import holds.
+	/// import holds. Remux it with the `moov` first, or read it through a seekable
+	/// [`mp4::Reader`](crate::container::mp4::Reader), which seeks to the `moov`.
 	#[error(
-		"more than {MAX_PENDING_BYTES} bytes of media precede the moov; read the file through a seekable mp4::Reader"
+		"more than {MAX_PENDING_BYTES} bytes of media precede the moov; remux with `ffmpeg -movflags +faststart` to move it first"
 	)]
 	MediaBeforeMoov,
 

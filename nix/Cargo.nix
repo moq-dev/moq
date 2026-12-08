@@ -20520,6 +20520,11 @@ rec {
             requiredFeatures = [ ];
           }
           {
+            name = "mp4";
+            path = "fuzz_targets/mp4.rs";
+            requiredFeatures = [ ];
+          }
+          {
             name = "mp4_repair";
             path = "fuzz_targets/mp4_repair.rs";
             requiredFeatures = [ ];

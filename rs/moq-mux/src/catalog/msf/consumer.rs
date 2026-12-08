@@ -496,7 +496,7 @@ fn cmaf_video_description(track: &moq_msf::Track, init: &[u8], codec: &VideoCode
 		}
 		return Ok(Some(description.freeze()));
 	}
-	Err(crate::container::isobmff::Error::MissingCodec.into())
+	Err(crate::container::fmp4::Error::MissingCodec.into())
 }
 
 fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<DerivedAudio> {
@@ -914,7 +914,7 @@ mod test {
 			assert!(
 				matches!(
 					from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()),
-					Err(crate::Error::Isobmff(crate::container::isobmff::Error::MissingCodec))
+					Err(crate::Error::Cmaf(crate::container::fmp4::Error::MissingCodec))
 				),
 				"{codec} init must not match {opposite}"
 			);
@@ -929,7 +929,7 @@ mod test {
 		let err = from_msf::<()>(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()).unwrap_err();
 		assert!(matches!(
 			err,
-			crate::Error::Isobmff(crate::container::isobmff::Error::MissingCodec)
+			crate::Error::Cmaf(crate::container::fmp4::Error::MissingCodec)
 		));
 
 		let stub = base64::engine::general_purpose::STANDARD.encode(b"not an init segment");

@@ -21,6 +21,9 @@ pub use export::*;
 pub use import::*;
 pub use muxer::*;
 
+/// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
+pub use crate::container::isobmff::{Error, Result};
+
 /// The largest text sample [`Import`] holds whole.
 ///
 /// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
@@ -86,7 +89,6 @@ use mp4_atom::Atom;
 
 use moq_net::Timestamp;
 
-use crate::container::isobmff::{Error, Result};
 use crate::container::{Container, Frame};
 
 /// The media carried by a CMAF track.

@@ -1614,7 +1614,7 @@ async fn a_rendition_joining_after_the_init_fails() {
 	let (_audio, name) = add_opus(&mut live);
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackAdded(added)) if *added == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackAdded(added)) if *added == name),
 		"{err:?}"
 	);
 }
@@ -1734,7 +1734,7 @@ async fn a_spare_rendition_fails_once_its_medium_ends_cleanly() {
 	let _finished = audio.finish().unwrap();
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackAdded(added)) if *added == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackAdded(added)) if *added == name),
 		"{err:?}"
 	);
 }
@@ -1829,7 +1829,7 @@ async fn a_changed_sample_entry_fails() {
 		.channel_count = 1;
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -1891,7 +1891,7 @@ async fn a_later_opus_head_settles_the_guess() {
 	describe_audio(&mut live, &name, opus_head(2, 120));
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -1986,7 +1986,7 @@ async fn an_opus_head_fails(channels: u32, head: Bytes) {
 	drop(catalog);
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -2070,7 +2070,7 @@ async fn a_changed_catalog_description_fails() {
 		.description = Some(avcc(&[0x68, 0xce, 0x3c, 0x81]));
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -2254,7 +2254,7 @@ async fn an_incompatible_return_fails() {
 		.insert(name.clone(), config);
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -2348,7 +2348,7 @@ async fn a_track_that_never_describes_itself_fails() {
 
 		let err = error_now(&mut exporter).await;
 		assert!(
-			matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackUndescribed(names)) if *names == [video]),
+			matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackUndescribed(names)) if *names == [video]),
 			"{err:?}"
 		);
 	}
@@ -2389,7 +2389,7 @@ async fn an_absorbed_parameter_set_starts_the_wait() {
 
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackUndescribed(names)) if *names == [video]),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackUndescribed(names)) if *names == [video]),
 		"{err:?}"
 	);
 }
@@ -2643,7 +2643,7 @@ async fn a_changed_catalog_profile_fails() {
 	}
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(changed)) if *changed == name),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(changed)) if *changed == name),
 		"{err:?}"
 	);
 }
@@ -2957,7 +2957,7 @@ async fn a_rendition_moved_to_another_sample_entry_fails() {
 	}
 	let err = error_now(&mut exporter).await;
 	assert!(
-		matches!(&err, crate::Error::Isobmff(crate::container::isobmff::Error::TrackChanged(name)) if name == Moving::RENDITION),
+		matches!(&err, crate::Error::Cmaf(crate::container::fmp4::Error::TrackChanged(name)) if name == Moving::RENDITION),
 		"{err:?}"
 	);
 }

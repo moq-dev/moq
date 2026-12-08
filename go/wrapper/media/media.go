@@ -448,12 +448,6 @@ func Fmp4ContainerFormat() *ContainerFormat {
 	return ffi.MoqContainerFormatFmp4()
 }
 
-// Mp4ContainerFormat selects a regular MP4, its moov before or after its media, or a fragmented
-// one, split into one frame per sample.
-func Mp4ContainerFormat() *ContainerFormat {
-	return ffi.MoqContainerFormatMp4()
-}
-
 // MkvContainerFormat selects Matroska / WebM.
 func MkvContainerFormat() *ContainerFormat {
 	return ffi.MoqContainerFormatMkv()
@@ -549,7 +543,7 @@ func (c *ContainerProducer) Write(payload []byte) error {
 
 // Cut declares that the next chunk starts a new segment, rolling a group on
 // every track. An fMP4 source carrying styp atoms declares its own, so this is
-// only needed when it doesn't; MP4, MKV, TS, and FLV ignore it.
+// only needed when it doesn't; MKV, TS, and FLV ignore it.
 func (c *ContainerProducer) Cut() error {
 	return c.inner.Cut()
 }

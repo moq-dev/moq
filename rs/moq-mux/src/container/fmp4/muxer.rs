@@ -819,7 +819,7 @@ mod tests {
 		// Muxer isn't Debug, so match the Result rather than unwrap_err() it.
 		assert!(matches!(
 			video_muxer().with_timescale(too_large),
-			Err(crate::Error::Isobmff(Error::TimescaleTooLarge(_)))
+			Err(crate::Error::Cmaf(Error::TimescaleTooLarge(_)))
 		));
 
 		// The largest scale the field can hold is still accepted.
@@ -838,7 +838,7 @@ mod tests {
 		config.framerate = Some(5_000_000.0); // 5e9 ticks, past u32::MAX
 		let err = Muxer::video(&config).unwrap().init().unwrap_err();
 		assert!(
-			matches!(err, crate::Error::Isobmff(Error::TimescaleTooLarge(_))),
+			matches!(err, crate::Error::Cmaf(Error::TimescaleTooLarge(_))),
 			"got {err:?}"
 		);
 	}

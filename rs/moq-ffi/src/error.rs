@@ -740,7 +740,7 @@ mod tests {
 
 	#[test]
 	fn protocol_codes_survive_container_errors() {
-		let error = moq_mux::Error::Isobmff(moq_mux::container::isobmff::Error::Moq(
+		let error = moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(
 			moq_net::StreamError::Unknown(31).into(),
 		));
 		let MoqError::Protocol { details } = MoqError::from(error) else {

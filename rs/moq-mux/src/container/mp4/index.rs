@@ -571,13 +571,6 @@ fn describe(trak: &mp4_atom::Trak, video: bool, self_contained: &[bool]) -> Resu
 	if external {
 		return Err(Error::ExternalData.into());
 	}
-	if !config::supported(entry) {
-		return Err(match entry {
-			mp4_atom::Codec::Unknown(kind, _) => Error::UnknownCodec(kind.to_string()),
-			entry => Error::unsupported_codec(entry),
-		}
-		.into());
-	}
 	Ok(match video {
 		true => Config::Video(config::video(entry, Container::Legacy)?),
 		false => Config::Audio(config::audio(entry, Container::Legacy)?),
@@ -1079,8 +1072,8 @@ enum State {
 	/// presentation when the first sample at or after the start isn't a keyframe.
 	Waiting { preroll: Option<(i64, Vec<Sample>)> },
 	/// The presentation opened at the keyframe at media time `opening`. `held` are the pictures
-	/// since the last one presenting before the edit's end, which present at or after it: a
-	/// picture decoding after them may still present before the end and reference them.
+	/// since the opening or the last one presenting before the edit's end, which present at or
+	/// after it: a picture decoding after them may still present before the end and reference them.
 	Presenting { opening: i64, held: Vec<Sample> },
 	/// The presentation ended at the edit's end.
 	Ended,
@@ -1088,11 +1081,9 @@ enum State {
 
 /// What [`Presenter::present`] made of a sample.
 pub(super) enum Presented {
-	/// The sample presents, and was added with the pictures held before it.
+	/// The sample presents, and was added with the pictures held before it, or it presents at or
+	/// after the edit's end and is held until a picture decoding after it presents before the end.
 	Kept,
-	/// The sample presents at or after the edit's end, and is held until a picture decoding after
-	/// it presents before the end.
-	Held,
 	/// The sample presents nothing yet: it is empty, a leading picture, or before the edit's start
 	/// or the keyframe the presentation opens at, where it may still join the opening.
 	Skipped,
@@ -1124,8 +1115,9 @@ impl Presenter {
 	///
 	/// A picture presenting at or after the edit's end is held, and published with the next one
 	/// that presents before the end, which may reference it, so B-frames before the end are kept.
-	/// A keyframe past the end, or more held pictures than a decoder reorders, ends the
-	/// presentation.
+	/// That holds for the first picture at or after the start too, which opens the presentation
+	/// as one before the end would. A keyframe past the end, or more held pictures than a decoder
+	/// reorders, ends the presentation.
 	pub fn present(&mut self, raw: Raw, out: &mut impl Extend<Sample>) -> Result<Presented> {
 		if raw.size == 0 && !matches!(self.state, State::Ended) {
 			return Ok(Presented::Skipped);
@@ -1165,24 +1157,33 @@ impl Presenter {
 				}
 				Ok(Presented::Skipped)
 			}
-			State::Waiting { .. } if past_end => {
-				self.state = State::Ended;
-				Ok(Presented::Ended)
-			}
 			State::Waiting { preroll } => {
 				let opening = match (raw.keyframe, preroll.take()) {
+					(true, _) if past_end => {
+						self.state = State::Ended;
+						return Ok(Presented::Ended);
+					}
 					(true, _) => raw.pts,
 					(false, Some((opening, samples))) => {
 						out.extend(samples);
 						opening
 					}
+					(false, None) if past_end => {
+						self.state = State::Ended;
+						return Ok(Presented::Ended);
+					}
 					(false, None) => return Ok(Presented::Skipped),
 				};
-				out.extend([sample]);
-				self.state = State::Presenting {
-					opening,
-					held: Vec::new(),
+				// A picture past the end opens the presentation held, as in `Presenting`, so the
+				// B-frames decoding after it that present before the end still decode.
+				let held = match past_end {
+					true => vec![sample],
+					false => {
+						out.extend([sample]);
+						Vec::new()
+					}
 				};
+				self.state = State::Presenting { opening, held };
 				Ok(Presented::Kept)
 			}
 			State::Presenting { opening, .. } if presented.is_none() && raw.pts < *opening => Ok(Presented::Skipped),
@@ -1192,7 +1193,7 @@ impl Presenter {
 					return Ok(Presented::Ended);
 				}
 				held.push(sample);
-				Ok(Presented::Held)
+				Ok(Presented::Kept)
 			}
 			State::Presenting { held, .. } => {
 				out.extend(held.drain(..).chain([sample]));
@@ -1473,9 +1474,9 @@ pub(super) mod tests {
 	}
 
 	/// Six pictures 40 ms apart in decode order presenting at 0, 120, 40, 80, 240, and 160 ms, the
-	/// first and the last of them keyframes, with an edit ending at 100 ms. The picture at 120 ms
-	/// decodes before the B-frames at 40 and 80 ms, which reference it.
-	pub(crate) fn b_frames_cut_by_an_edit() -> Vec<u8> {
+	/// first and the last of them keyframes, with an edit from `start` to 100 ms. The picture at
+	/// 120 ms decodes before the B-frames at 40 and 80 ms, which reference it.
+	pub(crate) fn b_frames_cut_by_an_edit(start: u64) -> Vec<u8> {
 		let mut tables = stbl(6);
 		tables.stts.entries[0].sample_delta = 40;
 		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
@@ -1488,7 +1489,9 @@ pub(super) mod tests {
 				.into(),
 		});
 		let mut data = mdat(6);
-		video(moov(tables, vec![edit(100, Some(0))])).encode(&mut data).unwrap();
+		video(moov(tables, vec![edit(100 - start, Some(start))]))
+			.encode(&mut data)
+			.unwrap();
 		data
 	}
 
@@ -1496,8 +1499,17 @@ pub(super) mod tests {
 	/// against, and the pictures past the end with none after them presenting before it are not.
 	#[test]
 	fn b_frames_before_the_edit_end_are_kept() {
-		let tracks = index(b_frames_cut_by_an_edit()).unwrap();
+		let tracks = index(b_frames_cut_by_an_edit(0)).unwrap();
 		assert_eq!(pts(&tracks[0].samples), [0, 120, 40, 80]);
+	}
+
+	/// An edit shorter than a keyframe interval, starting between keyframes, whose first picture at
+	/// or after its start presents past its end, opens with the keyframe before the start and keeps
+	/// the B-frames that decode after that picture and present before the end.
+	#[test]
+	fn a_short_edit_between_keyframes_keeps_its_b_frames() {
+		let tracks = index(b_frames_cut_by_an_edit(40)).unwrap();
+		assert_eq!(pts(&tracks[0].samples), [0, 80, 0, 40]);
 	}
 
 	/// Durations for fewer or more samples than the sizes list are refused, as are composition
@@ -1510,7 +1522,7 @@ pub(super) mod tests {
 			tables.stts.entries[0].sample_count = timed;
 			assert!(matches!(
 				index_plain(3, &moov(tables, Vec::new())),
-				Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
+				Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 			));
 		}
 		for (offsets, ok) in [(2, false), (3, true), (4, true)] {
@@ -1524,10 +1536,7 @@ pub(super) mod tests {
 			let result = index_plain(3, &moov(tables, Vec::new()));
 			assert_eq!(result.is_ok(), ok, "{offsets} offsets: {result:?}");
 			if !ok {
-				assert!(matches!(
-					result,
-					Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
-				));
+				assert!(matches!(result, Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))));
 			}
 		}
 
@@ -1537,7 +1546,7 @@ pub(super) mod tests {
 		// The third sample lies where the `moov` does.
 		assert!(matches!(
 			index_plain(2, &trimmed),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 	}
 
@@ -1578,19 +1587,19 @@ pub(super) mod tests {
 		};
 		assert!(matches!(
 			index_plain(3, &moov(huge, Vec::new())),
-			Err(crate::Error::Isobmff(Error::TooManyFileSamples(_)))
+			Err(crate::Error::Cmaf(Error::TooManyFileSamples(_)))
 		));
 		let mut past = stbl(3);
 		past.stco = Some(mp4_atom::Stco { entries: vec![1 << 30] });
 		assert!(matches!(
 			index_plain(3, &moov(past, Vec::new())),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 		let mut short = stbl(3);
 		short.stsc.entries[0].samples_per_chunk = 2;
 		assert!(matches!(
 			index_plain(3, &moov(short, Vec::new())),
-			Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
+			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 		));
 	}
 
@@ -1607,7 +1616,7 @@ pub(super) mod tests {
 			reader.skipped(),
 			[Skipped {
 				id: 1,
-				error: crate::Error::Isobmff(Error::MultipleCodecs),
+				error: crate::Error::Cmaf(Error::MultipleCodecs),
 				..
 			}]
 		));
@@ -1762,7 +1771,7 @@ pub(super) mod tests {
 			assert!(
 				matches!(
 					index(data),
-					Err(crate::Error::Isobmff(Error::NonMonotonicDecodeTime { .. }))
+					Err(crate::Error::Cmaf(Error::NonMonotonicDecodeTime { .. }))
 				),
 				"{fragments:?}"
 			);
@@ -1889,7 +1898,7 @@ pub(super) mod tests {
 		assert_eq!(pts(&tracks[0].samples), [0, 100, 200]);
 
 		data.extend_from_slice(&[0, 0, 1, 0, b'm', b'o', b'o', b'v', 0, 0]);
-		assert!(matches!(index(data), Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))));
+		assert!(matches!(index(data), Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))));
 	}
 
 	/// A `moov` declaring more than the file holds is refused before any of it is read.
@@ -1898,7 +1907,7 @@ pub(super) mod tests {
 		let mut data = mp4_box(b"moov", &[]);
 		data[..4].copy_from_slice(&[0, 0, 0, 1]);
 		data.extend_from_slice(&(fmp4::MAX_MOOV_BYTES + 17).to_be_bytes());
-		assert!(matches!(index(data), Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))));
+		assert!(matches!(index(data), Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))));
 	}
 
 	/// Where the box `kind` starts in `data`, at or after `from`.
@@ -2021,7 +2030,7 @@ pub(super) mod tests {
 		for (tables, samples) in [(one_chunk, 2), (later_chunk, 2), (huge, 10_000), (no_sizes, 1)] {
 			let result = index_plain(samples, &moov(tables, Vec::new()));
 			assert!(
-				matches!(result, Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))),
+				matches!(result, Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))),
 				"{result:?}"
 			);
 		}
@@ -2044,7 +2053,7 @@ pub(super) mod tests {
 		tables.stsc.entries[0].sample_description_index = 2;
 		assert!(matches!(
 			index_plain(3, &moov(tables.clone(), Vec::new())),
-			Err(crate::Error::Isobmff(Error::InvalidSampleTable(_)))
+			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 		));
 		tables.stsc.entries[0].sample_description_index = 0;
 		assert_eq!(index_plain(3, &moov(tables, Vec::new())).unwrap().len(), 3);
@@ -2097,7 +2106,7 @@ pub(super) mod tests {
 		moov(tables.clone(), Vec::new()).encode(&mut data).unwrap();
 		assert!(matches!(
 			index(data),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 
 		// The same samples in a `free` box.
@@ -2105,7 +2114,7 @@ pub(super) mod tests {
 		moov(stbl(4), Vec::new()).encode(&mut data).unwrap();
 		assert!(matches!(
 			index(data),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 
 		// The `moov` first and an `mdat` declaring four samples of which three arrived.
@@ -2154,7 +2163,7 @@ pub(super) mod tests {
 		assert!(matches!(
 			reader.skipped(),
 			[Skipped {
-				error: crate::Error::Isobmff(Error::ExternalData),
+				error: crate::Error::Cmaf(Error::ExternalData),
 				..
 			}]
 		));

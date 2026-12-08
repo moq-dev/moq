@@ -54,9 +54,10 @@ use crate::container::isobmff::Error;
 /// beyond those is refused with [`AudioBehindKeyframes`](Error::AudioBehindKeyframes) rather
 /// than grouped wrongly, until it catches up to a keyframe still kept.
 ///
-/// Audio in a file without video, before the video's first keyframe, or past its last once the
-/// video has nothing more queued or listed, opens a group each second, each of eight frames at
-/// least, so a short video beside long audio still leaves a late joiner near the live edge.
+/// Audio in a file without video, before the video's first keyframe, or past the last picture the
+/// video queued or listed, opens a group each second, each of eight frames at least, so a short
+/// video beside long audio still leaves a late joiner near the live edge, wherever the file stores
+/// the two.
 pub struct Import<E: CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
@@ -187,7 +188,7 @@ impl Output {
 				return Ok(false);
 			}
 			Presented::Skipped if !raw.charged => allowance.take(1)?,
-			Presented::Kept | Presented::Held | Presented::Skipped => {}
+			Presented::Kept | Presented::Skipped => {}
 		}
 		if self
 			.samples
@@ -567,7 +568,8 @@ impl<E: CatalogExt> Import<E> {
 				(Media::Video(_), _) => sample.keyframe,
 				(Media::Audio(_), video) => {
 					// The video keyframe the sample follows, `None` before the video's first one or in a
-					// file without video, and whether the video has none queued or listed after it.
+					// file without video, and whether the video has nothing queued or listed that presents
+					// after it.
 					let (follows, exhausted) = match video {
 						Some(video) => {
 							tracks[video].reach(source, file.lookahead, &mut file.allowance)?;
@@ -575,7 +577,15 @@ impl<E: CatalogExt> Import<E> {
 							let keyframes = &followed.keyframes;
 							let passed = keyframes.partition_point(|keyframe| at_or_before(*keyframe, source));
 							let latest = passed.checked_sub(1).map(|at| keyframes[at]);
-							let exhausted = passed == keyframes.len() && followed.samples.is_empty();
+							// Judged by time rather than by what is queued: a file storing its audio before
+							// its video queues the rest of the video, which may all present before this
+							// sample. `reach` stops at the first picture presenting after it, so the last
+							// one queued tells.
+							let timescale = followed.declared.timescale;
+							let exhausted = passed == keyframes.len()
+								&& followed.samples.back().is_none_or(|last| {
+									last.timestamp(timescale).is_ok_and(|last| at_or_before(last, source))
+								});
 							let track = &mut tracks[index];
 							let follows = match latest {
 								// It caught up to a keyframe still kept.
@@ -949,16 +959,10 @@ pub struct Finished<E: CatalogExt = ()> {
 }
 
 impl<E: CatalogExt> Drop for Import<E> {
-	/// End each track, then retire its HLS records: every track takes a fresh name, so nothing
-	/// publishes it again.
+	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
+	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
-		for mut track in self.file.tracks.take().into_iter().flatten() {
-			let ended = track.media.end();
-			drop(track);
-			if let Err(err) = ended {
-				tracing::warn!(%err, "failed to end a dropped MP4 track");
-			}
-		}
+		drop(self.file.tracks.take());
 	}
 }
 
@@ -1151,7 +1155,7 @@ mod tests {
 		}
 		assert!(matches!(
 			import.decode(&[0]),
-			Err(crate::Error::Isobmff(Error::MediaBeforeMoov))
+			Err(crate::Error::Cmaf(Error::MediaBeforeMoov))
 		));
 	}
 
@@ -1187,11 +1191,11 @@ mod tests {
 		);
 		assert!(matches!(
 			import.finish(),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 
 		let (import, ..) = self::import();
-		assert!(matches!(import.finish(), Err(crate::Error::Isobmff(Error::NoMoov))));
+		assert!(matches!(import.finish(), Err(crate::Error::Cmaf(Error::NoMoov))));
 	}
 
 	/// The most samples a small `moov` may declare, each a byte of audio lasting two seconds,
@@ -1287,7 +1291,7 @@ mod tests {
 		let (mut import, ..) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Isobmff(Error::MultipleCodecs))
+			Err(crate::Error::Cmaf(Error::MultipleCodecs))
 		));
 	}
 
@@ -1304,7 +1308,7 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Isobmff(Error::BackwardsDataOffset))
+			Err(crate::Error::Cmaf(Error::BackwardsDataOffset))
 		));
 	}
 
@@ -1581,7 +1585,7 @@ mod tests {
 			let (mut import, _catalog, _consumer) = import();
 			let err = import.decode(&data).unwrap_err();
 			assert!(
-				matches!(err, crate::Error::Isobmff(Error::AudioBehindKeyframes)),
+				matches!(err, crate::Error::Cmaf(Error::AudioBehindKeyframes)),
 				"resuming at {resume} ms: {err:?}"
 			);
 		}
@@ -1763,16 +1767,19 @@ mod tests {
 	}
 
 	/// B-frames decoding after a picture past the edit's end that present before it are
-	/// published, with the pictures they decode against, as the reader indexes them.
+	/// published, with the pictures they decode against, as the reader indexes them, also when the
+	/// edit starts between keyframes and that picture is the first at or after its start.
 	#[tokio::test(start_paused = true)]
 	async fn b_frames_before_the_edit_end_are_published() {
-		let data = super::super::index::tests::b_frames_cut_by_an_edit();
-		let mut expected = from_zero(indexed(&data));
-		let mut tracks = streamed(&data, 7).await;
-		assert_eq!(expected[0].len(), 4);
-		groups(&mut expected[0]);
-		groups(&mut tracks[0]);
-		assert_eq!(tracks, expected);
+		for start in [0, 40] {
+			let data = super::super::index::tests::b_frames_cut_by_an_edit(start);
+			let mut expected = from_zero(indexed(&data));
+			let mut tracks = streamed(&data, 7).await;
+			assert_eq!(expected[0].len(), 4, "an edit from {start} ms");
+			groups(&mut expected[0]);
+			groups(&mut tracks[0]);
+			assert_eq!(tracks, expected, "an edit from {start} ms");
+		}
 	}
 
 	/// A `moof` arriving before the media of the one before it is refused, so fragments pointing
@@ -1787,7 +1794,7 @@ mod tests {
 		let (mut import, _catalog, _consumer) = import();
 		assert!(matches!(
 			import.decode(&data),
-			Err(crate::Error::Isobmff(Error::SampleOutsideMedia { .. }))
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
 	}
 
@@ -1892,7 +1899,7 @@ mod tests {
 			import.decode(suffix).unwrap();
 			let result = import.finish();
 			assert_eq!(
-				matches!(result, Err(crate::Error::Isobmff(Error::BoxPastEnd(_)))),
+				matches!(result, Err(crate::Error::Cmaf(Error::BoxPastEnd(_)))),
 				refused,
 				"{suffix:?}"
 			);
@@ -2001,35 +2008,92 @@ mod tests {
 	}
 
 	/// Audio past the end of a shorter video, or before the video's first keyframe, opens a group
-	/// each second rather than one for the rest of the file.
+	/// each second rather than one for the rest of the file, whether the file stores the audio
+	/// after the video or before it.
 	#[tokio::test(start_paused = true)]
 	async fn audio_without_a_keyframe_to_follow_groups_by_the_second() {
 		use super::super::index::tests::{edit, video};
 
-		// Ten 100 ms video samples with keyframes 500 ms apart, delayed by `delay` ms, stored
-		// before thirty 100 ms audio samples.
+		// Ten 100 ms video samples with keyframes 500 ms apart, delayed by `delay` ms, and thirty
+		// 100 ms audio samples, stored after the video or before it.
 		for (delay, expected) in [
 			(0, [0, 500_000, 1_500_000, 2_500_000]),
 			(2000, [0, 1_000_000, 2_000_000, 2_500_000]),
 		] {
-			let edits = match delay {
-				0 => Vec::new(),
-				delay => vec![edit(delay, None), edit(0, Some(0))],
-			};
-			let mut tables = stbl(10);
-			tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
-			let mut file = video(moov(tables, edits));
-			let mut audio = moov(stbl(30), Vec::new()).trak.remove(0);
-			audio.tkhd.track_id = 2;
-			audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
-				entries: vec![8 + 10 * SIZE],
-			});
-			file.trak.push(audio);
-			let mut data = mdat(40);
-			file.encode(&mut data).unwrap();
+			for audio_first in [false, true] {
+				let edits = match delay {
+					0 => Vec::new(),
+					delay => vec![edit(delay, None), edit(0, Some(0))],
+				};
+				let (video_at, audio_at) = match audio_first {
+					false => (8, 8 + 10 * SIZE),
+					true => (8 + 30 * SIZE, 8),
+				};
+				let mut tables = stbl(10);
+				tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+				tables.stco = Some(mp4_atom::Stco {
+					entries: vec![video_at],
+				});
+				let mut file = video(moov(tables, edits));
+				let mut audio = moov(stbl(30), Vec::new()).trak.remove(0);
+				audio.tkhd.track_id = 2;
+				audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
+					entries: vec![audio_at],
+				});
+				file.trak.push(audio);
+				let mut data = mdat(40);
+				file.encode(&mut data).unwrap();
 
-			let mut tracks = streamed(&data, data.len()).await;
-			assert_eq!(groups(&mut tracks[1]), expected, "video delayed by {delay} ms");
+				let mut tracks = streamed(&data, data.len()).await;
+				assert_eq!(
+					groups(&mut tracks[1]),
+					expected,
+					"video delayed by {delay} ms, audio first: {audio_first}"
+				);
+			}
+		}
+	}
+
+	/// Dropping an import before its input ended leaves every track unfinished, so a subscriber
+	/// can't take what arrived for the whole file. Only [`Import::finish`] ends them.
+	#[tokio::test(start_paused = true)]
+	async fn dropping_an_unfinished_import_leaves_its_tracks_unfinished() {
+		let data = include_bytes!("test_data/faststart.mp4");
+		let (mut import, catalog, consumer) = import();
+		import.decode(&data[..data.len() * 3 / 4]).unwrap();
+		let snapshot = catalog.snapshot();
+		let renditions = snapshot
+			.video
+			.renditions
+			.iter()
+			.map(|(name, config)| (name, crate::catalog::hang::Wire::try_from(config).unwrap()))
+			.chain(
+				snapshot
+					.audio
+					.renditions
+					.iter()
+					.map(|(name, config)| (name, crate::catalog::hang::Wire::try_from(config).unwrap())),
+			)
+			.collect::<Vec<_>>();
+		assert_eq!(renditions.len(), 2, "both tracks published before the drop");
+		let mut readers = Vec::new();
+		for (name, container) in renditions {
+			let replay = crate::container::test_util::within(std::time::Duration::from_secs(3600));
+			let track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
+			readers.push((name.clone(), crate::container::Consumer::new(track, container)));
+		}
+		drop(import);
+		for (name, mut reader) in readers {
+			let end = loop {
+				match kio::clock::timeout(std::time::Duration::from_secs(5), reader.read_frame())
+					.await
+					.expect("the dropped import ended its tracks")
+				{
+					Ok(Some(_)) => {}
+					end => break end,
+				}
+			};
+			assert!(end.is_err(), "{name} must end unfinished, not as a whole file: {end:?}");
 		}
 	}
 

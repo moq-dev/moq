@@ -3872,7 +3872,7 @@ mod tests {
 		let lite = over_lite(&moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(net_errors(&moq_mux::Error::Moq(lite.clone())).any(is_cache_miss));
 		assert!(net_errors(&moq_mux::Error::Hang(hang::Error::Moq(lite.clone()))).any(is_cache_miss));
-		assert!(net_errors(&moq_mux::Error::Isobmff(moq_mux::container::isobmff::Error::Moq(lite))).any(is_cache_miss));
+		assert!(net_errors(&moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(lite))).any(is_cache_miss));
 
 		let denied = moq_net::Error::Stream(moq_net::StreamError::Unauthorized);
 		assert!(!net_errors(&moq_mux::Error::Moq(denied.clone())).any(is_cache_miss));

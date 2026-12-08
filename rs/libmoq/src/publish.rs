@@ -711,7 +711,7 @@ impl Publish {
 				let failed = !finished.failed().is_empty();
 				children.keep(Child::Container(id), finished);
 				match failed {
-					true => Err(moq_mux::Error::from(moq_mux::container::isobmff::Error::UnendedTextSample).into()),
+					true => Err(moq_mux::Error::from(moq_mux::container::fmp4::Error::UnendedTextSample).into()),
 					false => Ok(()),
 				}
 			}

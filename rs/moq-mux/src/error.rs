@@ -45,8 +45,8 @@ pub enum Error {
 	ForeignBroadcast,
 
 	/// Error reading, importing, or writing fragmented or regular MP4, or CMAF fragments.
-	#[error("isobmff: {0}")]
-	Isobmff(#[from] crate::container::isobmff::Error),
+	#[error("cmaf: {0}")]
+	Cmaf(#[from] crate::container::isobmff::Error),
 
 	/// Error importing or exporting MPEG-TS.
 	#[error("ts: {0}")]

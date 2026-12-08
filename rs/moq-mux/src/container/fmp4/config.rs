@@ -19,24 +19,6 @@ pub(crate) fn sample_entry(trak: &mp4_atom::Trak) -> Result<&mp4_atom::Codec> {
 	}
 }
 
-/// Whether [`video`] or [`audio`] describes `codec`, rather than refusing it as unknown or
-/// unsupported. A malformed entry of a supported codec still fails there.
-pub(crate) fn supported(codec: &mp4_atom::Codec) -> bool {
-	match codec {
-		mp4_atom::Codec::Avc1(_)
-		| mp4_atom::Codec::Avc3(_)
-		| mp4_atom::Codec::Hev1(_)
-		| mp4_atom::Codec::Hvc1(_)
-		| mp4_atom::Codec::Vp08(_)
-		| mp4_atom::Codec::Vp09(_)
-		| mp4_atom::Codec::Av01(_)
-		| mp4_atom::Codec::Opus(_)
-		| mp4_atom::Codec::Flac(_) => true,
-		mp4_atom::Codec::Mp4a(mp4a) => mp4a.esds.es_desc.dec_config.object_type_indication == AAC,
-		_ => false,
-	}
-}
-
 /// The MPEG-4 Audio object type indication, which AAC's `esds` carries.
 const AAC: u8 = 0x40;
 

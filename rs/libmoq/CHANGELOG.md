@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `MOQ_CONTAINER_FORMAT_MP4` publishes a regular MP4, with its `moov` before or after its media, or a fragmented one, through `moq_publish_container`. A file with more than 64 MiB of media before a trailing `moov` is refused; `-movflags +faststart` moves the `moov` to the front.
-
 ### Fixed
 
 - A video, audio, or raw track consumer of a rendition whose catalog names a sibling broadcast on a cold on-demand path follows the claim onto the job it started, instead of failing once the job announces.
