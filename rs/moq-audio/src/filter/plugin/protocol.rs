@@ -225,13 +225,11 @@ fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 )]
 fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 	use std::os::windows::ffi::OsStringExt;
-	if bytes.len() % 2 != 0 {
+	let (pairs, odd) = bytes.as_chunks::<2>();
+	if !odd.is_empty() {
 		return Err(invalid("a path of an odd number of bytes".into()));
 	}
-	let wide: Vec<u16> = bytes
-		.chunks_exact(2)
-		.map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-		.collect();
+	let wide: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
 	Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
 }
 
