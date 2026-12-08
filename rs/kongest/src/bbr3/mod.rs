@@ -566,12 +566,6 @@ pub(crate) struct Bbr3 {
     /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
     /// receive timestamps hand `bw_delay` to the delay bound.
     rtt_step_down: Option<RttStepDown>,
-    /// Whether an application-limited flow without a standing queue skips a due ProbeRTT
-    /// (QUICHE's `kBBR8` / `probe_rtt_skipped_if_similar_rtt_`), enabled by [`Config::kbr`].
-    probe_rtt_skip: bool,
-    /// Whether `Metrics::bandwidth_estimate` and `probe_inflight` read the application-limited
-    /// aged bandwidth window, enabled by [`Config::kbr`].
-    aged_bw_estimate: bool,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
 }
@@ -614,7 +608,8 @@ struct StepDownRound {
     max_bw: f64,
     /// Whether a packet was declared lost.
     loss: bool,
-    /// Whether every ACK arrived in ProbeBW_DOWN, CRUISE, or REFILL, so no probe fed it.
+    /// Whether every ACK arrived in ProbeBW_DOWN, CRUISE, or REFILL with a sample that wasn't
+    /// application-limited, so neither a probe nor the application shaped the round.
     steady: bool,
 }
 
@@ -769,25 +764,29 @@ impl Bbr3 {
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
             rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
-            probe_rtt_skip: config.probe_rtt_skip,
-            aged_bw_estimate: config.aged_bw_estimate,
             #[cfg(feature = "_ablation")]
             ablation: config.ablation.clone(),
         }
     }
 
-    /// The application-limited aged estimate, or infinite when the config doesn't age it (as
-    /// vanilla BBR3 doesn't), so every minimum it joins falls back to BBR.max_bw.
+    /// The application-limited aged estimate, or infinite with the `_ablation` feature's
+    /// [`Config::aged_estimate`] off, so every minimum it joins falls back to BBR.max_bw.
     fn aged_bw(&self) -> f64 {
-        if !self.aged_bw_estimate {
+        #[cfg(feature = "_ablation")]
+        if self.ablation.no_aged_estimate {
             return f64::INFINITY;
         }
         self.aged_bw_filter.max()
     }
 
-    /// Whether an application-limited flow skips a due ProbeRTT, which [`Config::kbr`] enables.
+    /// Whether an application-limited flow may skip a due ProbeRTT, which only the
+    /// `_ablation` feature's [`Config::probe_rtt_skip`] turns off.
     fn skips_probe_rtt(&self) -> bool {
-        self.probe_rtt_skip && self.probe_rtt_skip_app_limited
+        #[cfg(feature = "_ablation")]
+        if self.ablation.no_probe_rtt_skip {
+            return false;
+        }
+        self.probe_rtt_skip_app_limited
     }
 
     /// equivalent to BBRUpdateModelAndState <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.3>
@@ -2061,9 +2060,10 @@ impl Bbr3 {
     /// queue shrank:
     /// - if it shrank, the queue was self-inflicted and `bw_delay` stays until `ProbeBW_UP` lifts
     ///   it;
-    /// - if it did not shrink (or loss occurred under a queue), a competing loss-based flow or a
-    ///   propagation-RTT route change holds the RTT up, so `bw_delay` is immediately lifted and
-    ///   the detector stands down until a lossless round sees the queue clear.
+    /// - if it did not shrink (or loss occurred under a queue before then), a competing
+    ///   loss-based flow or a propagation-RTT route change holds the RTT up, so `bw_delay` is
+    ///   lifted and the detector stands down until a lossless round sees the queue clear;
+    /// - if a probe or the application shaped the round, the trial ends with the cut in place.
     ///
     /// `prior_state` is the BBR state before this ACK's model steps, which the round it closes
     /// ran in.
@@ -2081,12 +2081,13 @@ impl Bbr3 {
             detector.round.min_rtt = Some(detector.round.min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
         }
         detector.round.max_bw = detector.round.max_bw.max(rs.delivery_rate);
-        detector.round.steady &= matches!(
-            prior_state,
-            BbrState::ProbeBw(
-                ProbeBwSubstate::Down | ProbeBwSubstate::Cruise | ProbeBwSubstate::Refill
-            )
-        );
+        detector.round.steady &= !rs.is_app_limited
+            && matches!(
+                prior_state,
+                BbrState::ProbeBw(
+                    ProbeBwSubstate::Down | ProbeBwSubstate::Cruise | ProbeBwSubstate::Refill
+                )
+            );
 
         let min_rtt = self.min_rtt.as_secs_f64();
         let clear = min_rtt * STEP_DOWN_CLEAR_RTT_RATIO;
@@ -2094,24 +2095,25 @@ impl Bbr3 {
             && detector.round.loss
             && rs.rtt.as_secs_f64() > clear
         {
+            // A verified cut stays: only a tentative one may be the competing flow's queue.
+            if matches!(
+                detector.phase,
+                StepDownPhase::Cut { .. } | StepDownPhase::Verifying { .. }
+            ) {
+                self.lift_bw_delay();
+            }
             detector.phase = StepDownPhase::StandingDown;
-            self.lift_bw_delay();
         }
 
         if self.round_start {
             let round = std::mem::take(&mut detector.round);
-            detector.phase = self.step_down_round(detector.phase, round, rs.is_app_limited);
+            detector.phase = self.step_down_round(detector.phase, round);
         }
         self.rtt_step_down = Some(detector);
     }
 
     /// Advances the RTT-based detector's `phase` over the round that just closed.
-    fn step_down_round(
-        &mut self,
-        phase: StepDownPhase,
-        round: StepDownRound,
-        app_limited: bool,
-    ) -> StepDownPhase {
+    fn step_down_round(&mut self, phase: StepDownPhase, round: StepDownRound) -> StepDownPhase {
         let min_rtt = self.min_rtt.as_secs_f64();
         let clear = min_rtt * STEP_DOWN_CLEAR_RTT_RATIO;
         // A round without an RTT sample says nothing of the queue.
@@ -2128,7 +2130,10 @@ impl Bbr3 {
                     StepDownPhase::StandingDown
                 }
             }
-            StepDownPhase::Verifying { prev_rtt, .. } => {
+            // A probe or an application-limited spell moves the queue on its own, so the trial
+            // ends without a verdict and the cut stays until a probe raises it.
+            StepDownPhase::Verifying { .. } if !round.steady => StepDownPhase::default(),
+            StepDownPhase::Verifying { prev_rtt } => {
                 if round_rtt < prev_rtt.as_secs_f64() * STEP_DOWN_DRAIN_RATIO || round_rtt <= clear
                 {
                     StepDownPhase::default()
@@ -2142,7 +2147,7 @@ impl Bbr3 {
                     && round_min_rtt.saturating_sub(self.min_rtt) > STEP_DOWN_MIN_QUEUE;
                 let bw_depressed =
                     round.max_bw > 0.0 && round.max_bw < STEP_DOWN_BW_RATIO * self.bw;
-                if !(round.steady && !app_limited && queue_grown && bw_depressed) {
+                if !(round.steady && queue_grown && bw_depressed) {
                     return StepDownPhase::default();
                 }
                 let rounds = rounds.saturating_add(1);
@@ -2522,8 +2527,6 @@ pub struct Config {
     pacing_margin_percent: Option<f64>,
     default_cwnd_gain: Option<f64>,
     delay_bound: bool,
-    probe_rtt_skip: bool,
-    aged_bw_estimate: bool,
     rtt_step_down: bool,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
@@ -2533,22 +2536,25 @@ pub struct Config {
 #[cfg(feature = "_ablation")]
 #[derive(Debug, Clone, Default)]
 struct Ablation {
+    /// Never skip a due ProbeRTT for an application-limited flow, as the draft does
+    no_probe_rtt_skip: bool,
+    /// Report and probe from BBR.max_bw alone, without the application-limited aged filter
+    no_aged_estimate: bool,
     /// Counts each ProbeRTT entry
     probe_rtt_entries: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(feature = "_ablation")]
 impl Config {
-    /// Whether an application-limited flow may skip a due ProbeRTT; on in [`Config::kbr`].
+    /// Whether an application-limited flow may skip a due ProbeRTT; on by default.
     pub fn probe_rtt_skip(&mut self, value: bool) -> &mut Self {
-        self.probe_rtt_skip = value;
+        self.ablation.no_probe_rtt_skip = !value;
         self
     }
 
-    /// Whether the reported estimate ages with application-limited samples; on in
-    /// [`Config::kbr`].
+    /// Whether the reported estimate ages with application-limited samples; on by default.
     pub fn aged_estimate(&mut self, value: bool) -> &mut Self {
-        self.aged_bw_estimate = value;
+        self.ablation.no_aged_estimate = !value;
         self
     }
 
@@ -2560,24 +2566,19 @@ impl Config {
 }
 
 impl Config {
-    /// KBR: BBRv3 tuned for live media.
+    /// KBR: MoQ's BBR3 ([`Config::default`]) plus an RTT-based step-down for live media.
     ///
-    /// Built on the same BBRv3 engine as [`Config::default`], with three live-media extensions:
-    /// - skips a due ProbeRTT while application-limited without a standing queue (QUICHE `kBBR8` /
-    ///   `probe_rtt_skipped_if_similar_rtt_`),
-    /// - ages `Metrics::bandwidth_estimate` with application-limited samples so encoders track
-    ///   current capacity rather than holding a stale peak, and
-    /// - detects lossless bottleneck capacity drops from round-level RTT and delivery rate,
-    ///   draining the queue within ~1–2 s while standing down under competing loss-based traffic
-    ///   or propagation-RTT route changes.
+    /// Without receive timestamps, BBR3 holds its bandwidth estimate for up to two probe cycles
+    /// after a lossless capacity drop, so the bottleneck queue grows for seconds. KBR detects the
+    /// drop from round-level RTT and delivery rate and drains the queue within about 2 s, standing
+    /// down under competing loss-based traffic or a propagation-RTT route change.
     pub fn kbr() -> Self {
         Self {
-            probe_rtt_skip: true,
-            aged_bw_estimate: true,
             rtt_step_down: true,
             ..Self::default()
         }
     }
+
     /// Brake when the peer's receive timestamps show the bottleneck queue growing.
     ///
     /// A trend line over the forward delay, as GoogCC fits one, detects the queue growing. BBR3
@@ -2625,8 +2626,6 @@ impl Default for Config {
             pacing_margin_percent: None,
             default_cwnd_gain: None,
             delay_bound: false,
-            probe_rtt_skip: false,
-            aged_bw_estimate: false,
             rtt_step_down: false,
             #[cfg(feature = "_ablation")]
             ablation: Ablation::default(),
@@ -4046,8 +4045,8 @@ mod test {
         // bottleneck serialization time for one MSS-sized packet
         let btl_service_ns: u64 = (MSS as f64 / BW * 1e9).round() as u64;
 
-        // Drive KBR (MoQ's default configuration, which skips due ProbeRTT while app-limited).
-        let mut bbr = Driver::new(Arc::new(Config::kbr()), MSS as u16);
+        // Drive the production default configuration.
+        let mut bbr = Driver::new(Arc::new(Config::default()), MSS as u16);
         assert_eq!(bbr.state, BbrState::Startup);
 
         let base = Instant::now();
@@ -7696,11 +7695,6 @@ mod test {
         Sim::new(Config::default(), 1200, 1e6, 10 * MS)
     }
 
-    /// A scripted `Sim` configured with [`Config::kbr`] (live-media extensions on).
-    fn scripted_kbr() -> Sim {
-        Sim::new(Config::kbr(), 1200, 1e6, 10 * MS)
-    }
-
     /// The first ACK's sample reaches the model: 1200 bytes in 10ms is 120 KB/s.
     #[test]
     fn first_ack_sample_reaches_max_bw() {
@@ -7976,15 +7970,7 @@ mod test {
     /// A scripted `Sim` in PROBE_DOWN after a loss-free probe measured 12 MB/s over a 10ms RTT,
     /// a 100-packet BDP, with the probe's feedback still arriving.
     fn probed() -> Sim {
-        probed_with(scripted())
-    }
-
-    /// Same as [`probed`], configured with [`Config::kbr`].
-    fn probed_kbr() -> Sim {
-        probed_with(scripted_kbr())
-    }
-
-    fn probed_with(mut sim: Sim) -> Sim {
+        let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
         sim.bbr.full_bw_reached = true;
         sim.bbr.check_probe_loss = true;
@@ -8183,7 +8169,7 @@ mod test {
     /// after two of them, while BBR.max_bw keeps pacing a backlog at the probed rate.
     #[test]
     fn app_limited_flow_ages_the_estimate() {
-        let mut sim = probed_kbr();
+        let mut sim = probed();
         let cycle = APP_LIMITED_CYCLE.as_nanos() as u64;
         // Rounds of 10 packets every 10ms deliver 1.2 MB/s, each after the application ran dry.
         let mut now = 20 * MS;
@@ -8504,7 +8490,7 @@ mod test {
     /// of the window that expired, so BBR.min_rtt follows a base RTT that rose within two windows.
     #[test]
     fn app_limited_skips_probe_rtt() {
-        let mut sim = probed_kbr();
+        let mut sim = probed();
         assert_eq!(sim.bbr.min_rtt, Duration::from_millis(10));
         let rtt = |send_ns| {
             if send_ns < 1000 * MS {
@@ -8531,7 +8517,7 @@ mod test {
     fn congested_interval_enters_probe_rtt() {
         for ce in [false, true] {
             for (rtt_us, entries) in [(20_000, 1), (11_300, 1), (11_200, 0), (10_000, 0)] {
-                let mut sim = probed_kbr();
+                let mut sim = probed();
                 sim.send(10 * MS, 1);
                 match ce {
                     true => sim.ack_ce(20 * MS, [sim.pn - 1]),
@@ -8555,7 +8541,7 @@ mod test {
     #[test]
     fn spurious_loss_keeps_the_probe_rtt_skip() {
         for (earlier, restart, entries) in [(false, false, 0), (true, false, 1), (true, true, 0)] {
-            let mut sim = probed_kbr();
+            let mut sim = probed();
             if earlier {
                 sim.send(10 * MS, 1);
                 sim.lose(20 * MS, sim.pn - 1);
@@ -9307,18 +9293,11 @@ mod test {
         );
     }
 
-    /// Vanilla `Config::default()` keeps draft-07 BBR3 behavior: no ProbeRTT skip, no aged
-    /// app-limited bandwidth estimate, and no RTT-based lossless step-down.
+    /// Only [`Config::kbr`] runs the RTT step-down; `Config::default()` is MoQ's BBR3 as before.
     #[test]
-    fn default_bbr3_keeps_draft_behavior() {
-        let mut sim = probed();
-        assert!(sim.bbr.rtt_step_down.is_none());
-        assert!(!sim.bbr.probe_rtt_skip);
-        assert!(!sim.bbr.aged_bw_estimate);
-
-        // App-limited rounds still enter ProbeRTT when min_rtt expires.
-        let entries = pipeline(&mut sim, 10 * MS, 15_000 * MS, |_| 10 * MS, true);
-        assert!(entries > 0, "vanilla BBR3 must still enter ProbeRTT");
+    fn default_bbr3_runs_no_rtt_step_down() {
+        assert!(scripted().bbr.rtt_step_down.is_none());
+        assert!(cruising_kbr(Config::kbr(), 40).bbr.rtt_step_down.is_some());
     }
 
     /// A KBR `Sim` cruising in ProbeBW at 500 KB/s over a `min_rtt_ms` path, which the step-down
@@ -9443,6 +9422,34 @@ mod test {
         sim.ack(t, [sim.pn - 1], false);
         assert!(sim.bbr.bw_delay.is_infinite(), "bw_delay must be lifted");
         assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+    }
+
+    /// A loss under the queue after a cut was verified stands the detector down but keeps the
+    /// cut, which only a probe raises.
+    #[test]
+    fn rtt_step_down_keeps_a_verified_cut_on_loss() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        step_round(&mut sim, &mut t, 120);
+        step_round(&mut sim, &mut t, 100);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::Watching { rounds: 0 }));
+        sim.send(t, 2);
+        sim.lose(t + 50 * MS, sim.pn - 2);
+        t += 100 * MS;
+        sim.ack(t, [sim.pn - 1], false);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+        assert!(sim.bbr.bw_delay.is_finite(), "a verified cut must stay");
+    }
+
+    /// A probe during the verification round ends the trial without a verdict, keeping the cut.
+    #[test]
+    fn rtt_step_down_keeps_a_cut_a_probe_interrupts() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::Verifying { .. }));
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::Watching { rounds: 0 }));
+        assert!(sim.bbr.bw_delay.is_finite(), "an interrupted trial keeps its cut");
     }
 
     /// A round that ran in ProbeBW_UP never counts toward a cut, even when its last ACK ends the

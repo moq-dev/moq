@@ -80,12 +80,14 @@ func DeflateCompression() *Compression {
 	return ffi.MoqCompressionDeflate()
 }
 
-// KBRCongestionControl is KBR, the default: BBR v3 tuned for live media.
+// KBRCongestionControl is KBR, the default: BBR v3 that also steps down when a lossless
+// capacity drop builds a queue.
 func KBRCongestionControl() *CongestionControl {
 	return ffi.MoqCongestionControlKbr()
 }
 
-// BBRCongestionControl is vanilla BBR v3 without MoQ's live-media extensions.
+// BBRCongestionControl is BBR v3 without KBR's step-down: it keeps queues short and the send
+// rate steady.
 func BBRCongestionControl() *CongestionControl {
 	return ffi.MoqCongestionControlBbr()
 }

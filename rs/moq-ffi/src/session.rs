@@ -161,14 +161,15 @@ pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
 
 #[uniffi::export]
 impl MoqCongestionControl {
-	/// KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited,
-	/// aged bandwidth estimate, and RTT-based lossless step-down).
+	/// KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a
+	/// queue, read from the round trip time.
 	#[uniffi::constructor]
 	pub fn kbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Kbr))
 	}
 
-	/// BBR v3: tracks delivery rate and RTT without MoQ's live-media extensions.
+	/// BBR v3 without KBR's step-down: keeps queues short and the send rate steady enough for
+	/// an encoder to track.
 	#[uniffi::constructor]
 	pub fn bbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))

@@ -24,7 +24,7 @@ use super::{Ablation, CLIENT, Lost, MAX_DATAGRAMS, Outgoing, Read, SERVER, SERVE
 pub enum Congestion {
 	/// KBR, MoQ's default, with the given extension turned off
 	Kbr(Ablation),
-	/// Vanilla draft-07 BBR3
+	/// MoQ's BBR3 (`CongestionControl::Bbr`), without KBR's RTT step-down
 	Bbr3,
 	Cubic,
 }

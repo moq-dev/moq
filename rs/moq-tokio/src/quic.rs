@@ -97,11 +97,12 @@ pub(crate) struct Forward {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
-	/// KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited,
-	/// aged bandwidth estimate, and RTT-based lossless capacity-drop step-down).
+	/// KBR, the default: [`Self::Bbr`] that also steps down when a lossless capacity drop builds
+	/// a queue, read from the round trip time, so the queue drains in about 2 s.
 	#[default]
 	Kbr,
-	/// BBR v3: draft-ietf-ccwg-bbr-07 / Linux BBRv3 without MoQ's live-media extensions.
+	/// BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which
+	/// keeps queues short and the send rate steady enough for an encoder to track.
 	Bbr,
 	/// CUBIC: grows until it drops packets, so the send rate sawtooths.
 	/// Throughput-oriented, and the default on most stacks.
@@ -129,12 +130,12 @@ impl CongestionControl {
 		(
 			"kbr",
 			Self::Kbr,
-			"KBR, the default: BBR v3 tuned for live media (ProbeRTT skip when application-limited, aged bandwidth estimate, and RTT-based lossless step-down).",
+			"KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a queue, read from the round trip time.",
 		),
 		(
 			"bbr",
 			Self::Bbr,
-			"BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, without MoQ's live-media extensions.",
+			"BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
 		),
 		(
 			"cubic",

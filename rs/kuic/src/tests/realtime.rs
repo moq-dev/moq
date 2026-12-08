@@ -340,7 +340,7 @@ fn delay_bound_keeps_a_shorter_queue() {
 	);
 }
 
-/// On the gate's seed, KBR steps down and drains the queue faster than vanilla BBR3 over
+/// On the gate's seed, KBR steps down and drains the queue faster than BBR3 over
 /// cellular-step, without needing receive timestamps
 #[test]
 fn kbr_keeps_a_shorter_queue() {
@@ -348,7 +348,7 @@ fn kbr_keeps_a_shorter_queue() {
 	let bbr3 = run(&STEP, &BBR3, 1, false);
 	let kbr = run(&STEP, &KBR, 1, false);
 	let (bbr3, kbr) = (bbr3.queue(WARMUP..END, 0.95), kbr.queue(WARMUP..END, 0.95));
-	assert!(kbr < bbr3, "p95 queue {kbr:?} with KBR, {bbr3:?} with vanilla BBR3");
+	assert!(kbr < bbr3, "p95 queue {kbr:?} with KBR, {bbr3:?} with BBR3");
 }
 
 /// The comparison's table, over every preset, candidate, and [`SEEDS`], alone and beside CUBIC

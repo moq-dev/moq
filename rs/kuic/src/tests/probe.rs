@@ -74,7 +74,7 @@ fn frame_size(scenario: &Scenario, index: u64) -> u64 {
 /// The congestion controller the media's connection runs
 #[derive(Clone, Copy)]
 enum Congestion {
-	/// KBR: BBR3 with MoQ's live-media extensions (ProbeRTT skip, aged estimate, RTT step-down)
+	/// KBR: BBR3 with the RTT step-down
 	Kbr,
 	/// BBR3 with the delay bound, reading the receive timestamps it asks for
 	DelayBound,

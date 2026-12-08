@@ -93,7 +93,7 @@ pub enum Variant {
 	KuicKbrNoSkip,
 	/// kuic's KBR reporting BBR.max_bw without the application-limited aged estimate
 	KuicKbrNoAged,
-	/// kuic's vanilla draft-07 BBR3, without any of KBR's live-media extensions
+	/// kuic's BBR3 (`bbr`, the default before KBR), without KBR's RTT step-down
 	KuicBbr3,
 	KuicCubic,
 	NoqBbr3,

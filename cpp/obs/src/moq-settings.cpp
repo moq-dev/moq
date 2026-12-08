@@ -248,7 +248,8 @@ const std::vector<Field> &Fields()
 		// QUIC transport.
 		f.push_back(Choose(QUIC_CONGESTION_CONTROL, "Congestion control",
 				   {{"Automatic", AUTO}, {"KBR", "kbr"}, {"BBR", "bbr"}, {"CUBIC", "cubic"}}, false,
-				   "KBR, the default, is BBR v3 tuned for live media. BBR is vanilla BBR v3. "
+				   "KBR, the default, is BBR v3 that also steps down on a growing queue. BBR is "
+				   "the same without that step-down. "
 				   "CUBIC chases throughput instead."));
 		f.push_back(Number(QUIC_MAX_STREAMS, "Max concurrent streams",
 				   static_cast<long long>(d.quic.max_streams.value_or(0)), 1, 65536, 1,
