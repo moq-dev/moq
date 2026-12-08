@@ -6403,7 +6403,9 @@ impl<'a> Showing<'a> {
 	}
 
 	fn superseded(&self, entry: &RouteEntry) -> bool {
-		self.newest.get(entry.claimed()).is_some_and(|newest| *newest > entry.epoch)
+		self.newest
+			.get(entry.claimed())
+			.is_some_and(|newest| *newest > entry.epoch)
 	}
 }
 

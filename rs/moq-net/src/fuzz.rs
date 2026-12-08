@@ -21,11 +21,11 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
-/// Lite-07 publisher run loops for the publisher bench.
-pub use crate::lite::{CoverageBench, UpdateBench};
 /// Lite-07 claims and request edits for the claims bench.
 #[cfg(feature = "fuzz")]
 pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
+/// Lite-07 publisher run loops for the publisher bench.
+pub use crate::lite::{CoverageBench, UpdateBench};
 
 use bytes::Bytes;
 
