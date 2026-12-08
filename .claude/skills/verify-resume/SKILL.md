@@ -35,23 +35,23 @@ Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`
 
 ## Coverage
 
-Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and StaleRecover alike. Run `git log 8d3c0ab006.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `8d3c0ab00669a57d359b00da7b47d7dbb53632c1`, for ResumeReader and StaleRecover alike. Run `git log 8d3c0ab006.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
-| `rs/moq-net/src/model/resume.rs` `Reader::sync`, `boundary`, `Copy::cap` (copy reuse, new copy at the boundary, replaced copies capped) | `Sync`, `Boundary`, `Cap`, `Serve` |
-| `rs/moq-net/src/model/resume.rs` `Reader::backfill`, `backfill_gaps`, `rescan_drains`, `Copy::drains`, `Copy::may_drain` | `Backfill`, `BackfillGaps`, `Rescan`, `DrainsBy` |
-| `rs/moq-net/src/model/resume.rs` `Reader::poll_first`, `deliverable`, `take`, `Copy::done` | `Poll`, `Pass`, `Scan`, `Peek`, `Deliverable`, `Take` |
-| `rs/moq-net/src/model/track.rs` `Cursor::poll_recv_with` (Group Order pick) | `Peek` |
-| `rs/moq-net/src/model/resume.rs` `Reader::let_go`, `Copy::retains` | `LetGo`, `Retains` |
-| `rs/moq-net/src/model/resume.rs` `Reader::poll_end` | `PollEnd` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::sync`, `boundary`; `rs/moq-net/src/model/resume/copy.rs` `Copy::cap` (copy reuse, new copy at the boundary, replaced copies capped) | `Sync`, `Boundary`, `Cap`, `Serve` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::backfill`, `backfill_gaps`, `rescan_drains`; `rs/moq-net/src/model/resume/copy.rs` `Copy::drains`, `Copy::may_drain` | `Backfill`, `BackfillGaps`, `Rescan`, `DrainsBy` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_first`, `deliverable`, `take`; `rs/moq-net/src/model/resume/copy.rs` `Copy::done` | `Poll`, `Pass`, `Scan`, `Peek`, `Deliverable`, `Take` |
+| `rs/moq-net/src/model/track/cursor.rs` `Cursor::poll_recv_with` (Group Order pick) | `Peek` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::let_go`; `rs/moq-net/src/model/resume/copy.rs` `Copy::retains` | `LetGo`, `Retains` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_end` | `PollEnd` |
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |
-| `rs/moq-net/src/model/track.rs` `TrackState::is_complete`, `may_land`, `max_key`, `Consumer::latest_key`, `Consumer::poll_arrived`, `track::Subscriber::has_unread_group`, `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
-| `rs/moq-net/src/model/track.rs` `TrackState::evict_group` | `Evict`, `Arrived` |
-| `rs/moq-net/src/model/resume.rs` `Reader::skipped_in`, `Copy::skipped_in`, `rs/moq-net/src/model/skips.rs` `Skips::learn` (from `Reader::sync` and `let_go`; `Reader::keep_floor_skips` is left out) | `Known`, `kept` in `Sync` and `LetGo` |
-| `rs/moq-net/src/model/track.rs` `TrackState::skip_groups` | `Skip` |
-| `rs/moq-net/src/model/resume.rs` `Recover::undelivered`, `outgrows_judging`, `poll_serving` (StaleRecover) | `Recover` |
-| `rs/moq-net/src/model/track.rs` `Producer::judge_under`, `Consumer::judged_under`, `settles` (StaleRecover) | `Retune`, `Reset`, `Recover` |
+| `rs/moq-net/src/model/track/state.rs` `is_complete`, `may_land`; `rs/moq-net/src/model/track.rs` `max_key`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::latest_key`, `Consumer::poll_arrived`; `rs/moq-net/src/model/track/subscriber.rs` `track::Subscriber::has_unread_group`; `rs/moq-net/src/model/track/producer.rs` `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
+| `rs/moq-net/src/model/track/state.rs` `evict_group` | `Evict`, `Arrived` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::skipped_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::skipped_in`; `rs/moq-net/src/model/skips.rs` `Skips::learn` (from `Reader::sync` and `let_go`; `Reader::keep_floor_skips` is left out) | `Known`, `kept` in `Sync` and `LetGo` |
+| `rs/moq-net/src/model/track/state.rs` `skip_groups` | `Skip` |
+| `rs/moq-net/src/model/resume/recover.rs` `Recover::undelivered`, `outgrows_judging`, `poll_serving` (StaleRecover) | `Recover` |
+| `rs/moq-net/src/model/track/producer.rs` `Producer::judge_under`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::judged_under`; `rs/moq-net/src/model/track/expiry.rs` `settles` (StaleRecover) | `Retune`, `Reset`, `Recover` |
 | `rs/moq-net/src/lite/subscriber.rs` `narrowest` (StaleRecover) | `Reset` (`Recorded`) |
 
 ## Not covered
