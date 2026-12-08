@@ -1056,6 +1056,8 @@ struct Floor<K> {
 struct Place {
 	sync: bool,
 	leading: bool,
+	/// A frame of its track dropped after one had gone out, and this is the first queued since.
+	after_loss: bool,
 }
 
 /// Which frames a track admits to its queue.
@@ -1087,6 +1089,8 @@ struct Track<T> {
 	admit: Admit,
 	/// Whether a frame of it has gone out. Until one has, a loss takes everything it holds.
 	started: bool,
+	/// A frame dropped since it started, so the next it queues follows a loss.
+	lost: bool,
 }
 
 impl<K: Ord + Clone, T> Engine<K, T> {
@@ -1550,6 +1554,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			generation,
 			admit: Admit::Flowing,
 			started: false,
+			lost: false,
 		});
 		track.restart = arrival.restart;
 		track.decode = arrival.decode;
@@ -1584,6 +1589,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					Place {
 						sync: arrival.sync,
 						leading: arrival.leading,
+						after_loss: std::mem::take(&mut track.lost),
 					},
 				));
 				self.horizon = self.horizon.max(Some(deadline));
@@ -1597,7 +1603,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		};
 		match push {
 			Push::Queued => {}
-			_ if track.started => self.dropped += 1,
+			_ if track.started => {
+				self.dropped += 1;
+				track.lost = true;
+			}
 			// A leading frame of the sync frame the track starts at, which stays queued.
 			_ if track.admit != Admit::Waiting => self.trimmed += 1,
 			_ => {
@@ -2109,6 +2118,17 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	{
 		let (_, _, _, item, ..) = self.tracks.get(key)?.queue.front()?;
 		Some(item)
+	}
+
+	/// Whether the next frame queued of `key` follows one this buffer dropped after the track
+	/// started, such as what a lag's hold made late.
+	pub fn follows_loss<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+	where
+		K: Borrow<Q>,
+	{
+		(self.tracks.get(key))
+			.and_then(|track| track.queue.front())
+			.is_some_and(|(.., place)| place.after_loss)
 	}
 
 	/// Whether `key` has a frame waiting, queued or held for a clock still being acquired.
@@ -5242,6 +5262,45 @@ mod tests {
 		}
 		drain(&mut buffer, &waiter);
 		assert_eq!(buffer.clock.map(|clock| clock.generation), Some(0), "the hold settled");
+	}
+
+	/// A hold that settles and drops what a stall made late marks the first frame it queues
+	/// after them as following a loss, not the next frame read.
+	#[kio::test]
+	async fn a_settled_hold_marks_the_frame_after_its_drops() {
+		let start = kio::clock::now();
+		let mut buffer = Buffer::new(Duration::from_secs(2));
+		let waiter = kio::Waiter::noop();
+		for k in 0..100 {
+			let at = start.saturating_add(Duration::from_millis(k * 100));
+			kio::clock::sleep_until(at).await;
+			drain(&mut buffer, &waiter);
+			buffer.push(1, arrival(at, k * 100, "on time")).unwrap();
+		}
+		// The stall releases its backlog at once: 10.0 s to 10.4 s miss their deadlines.
+		let at = start.saturating_add(Duration::from_millis(12_500));
+		kio::clock::sleep_until(at).await;
+		drain(&mut buffer, &waiter);
+		for k in 100..110 {
+			buffer.push(1, arrival(at, k * 100, "backlog")).unwrap();
+		}
+		assert!(buffer.provisional(), "the late frame opens a hold");
+		let mut after = Vec::new();
+		for k in 105..110 {
+			kio::clock::sleep_until(start.saturating_add(Duration::from_millis(k * 100 + 2_000))).await;
+			while let Poll::Ready(next) = buffer.poll_next(&waiter) {
+				let ready = next.expect("no poll error");
+				after.push((ready.decode, ready.place.after_loss));
+			}
+		}
+		let first = Decode::from_nanos(10_500_000_000);
+		assert_eq!(buffer.dropped(), 5);
+		assert_eq!(
+			after.first(),
+			Some(&(first, true)),
+			"the frame after the drops follows a loss"
+		);
+		assert!(after[1..].iter().all(|(_, lost)| !lost), "{after:?}");
 	}
 
 	/// A forgotten track leaves no suspicion of its own to judge the next track of its key by.

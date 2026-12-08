@@ -41,8 +41,7 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// source that paused and resumed where it stopped, the clock re-anchors a delay behind it and
 /// nothing is lost; otherwise the late objects are dropped and counted, and the output shows a
 /// continuity error there, since nothing is rewritten, and carries on with the next object. A
-/// lag that holds again before the re-anchored clock has steered fails with
-/// [`Error::Lag`](crate::Error::Lag). A PCR clock
+/// lag re-anchoring cannot fix fails with [`Error::Lag`](crate::Error::Lag). A PCR clock
 /// break opens a new clock. The bytes carry the break as the source sent it.
 ///
 /// A [`Follower`](super::Follower) carries it across its broadcast's returns and, when
@@ -80,9 +79,6 @@ pub struct Release {
 	/// object dropped late, or a switch of track, so the next one read is no successor to spread
 	/// up to.
 	lost: bool,
-	/// The objects the jitter buffer had dropped when the last one was read, so those a held
-	/// lag drops when it settles count as a loss too.
-	dropped: u64,
 	/// The track's gaps when the last object was read.
 	skipped: u64,
 	/// The object going out, a run at a time.
@@ -266,7 +262,6 @@ impl Release {
 			delay,
 			jitter,
 			lost: false,
-			dropped: 0,
 			skipped: 0,
 			spread: None,
 			timer: None,
@@ -372,7 +367,7 @@ impl Release {
 					self.jitter.front_deadline().zip(
 						self.jitter
 							.peek(&())
-							.filter(|held| !held.after_loss)
+							.filter(|held| !held.after_loss && !self.jitter.follows_loss(&()))
 							.map(|held| held.frame.timestamp),
 					),
 				),
@@ -427,8 +422,7 @@ impl Release {
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
-				let lost = std::mem::take(&mut self.lost) || self.jitter.dropped() > self.dropped;
-				self.dropped = self.jitter.dropped();
+				let lost = std::mem::take(&mut self.lost);
 				let arrived = arrived.max(self.subscribed);
 				let arrival = Arrival {
 					arrived,
