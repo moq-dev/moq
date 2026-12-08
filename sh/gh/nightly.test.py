@@ -332,7 +332,7 @@ class NightlyTest(unittest.TestCase):
             self.assertIn(argument, shared)
         self.assertIn("moq-stats/bench,kuic/fuzz", shared)
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
-        _, calls = self.run_group("rust-extra")
+        _, calls = self.run_group("rust-standalone")
         manifests = [
             run[run.index("--manifest-path") + 1] for run in self.swole_cargo(calls) if "--manifest-path" in run
         ]

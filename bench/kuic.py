@@ -8,8 +8,9 @@ The head is this checkout's working tree; the base defaults to its merge-base wi
 `compare` adds the benches' code size and, when a count or `.text` moved (or with `--hardware`),
 the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, each
 against the A/A spread over copies of both sides' binaries, time per call from `swole bench`'s
-paired change against its noise floor, and the paired QUIC relay rounds against their A/A. It prints the Markdown a PR pastes under
-`## Validation` and exits 1 on a miss, or 2 on a number it refuses to stand behind.
+paired change against its noise floor, and the paired QUIC relay rounds against their A/A. It
+prints the Markdown a PR pastes under `## Validation` and exits 1 on a miss, or 2 on a number it
+refuses to stand behind.
 """
 
 import argparse

@@ -137,7 +137,8 @@ class Hardware(unittest.TestCase):
     def test_timed_rows_miss_only_when_swole_finds_them_slower(self):
         def benchmark(verdict):
             side = {"time": {"value": 100.0, "unit": "ns"}}
-            return {"base": side, "head": side, "change": {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}}
+            change = {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}
+            return {"base": side, "head": side, "change": change}
 
         verdicts = ["slower"] + ["unchanged"] * (len(kuic.TIMING_ROWS) - 1)
         report = {"benchmarks": {name: benchmark(v) for name, v in zip(kuic.TIMING_ROWS, verdicts)}}
