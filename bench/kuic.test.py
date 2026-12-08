@@ -18,19 +18,26 @@ def report(rows):
     return {"benchmarks": benchmarks}
 
 
-STREAMS = "rs/kuic/benches/streams.rs::benches::bench_write_size::send_write_size::window_64k[bytes_64]"
-RECEIVE = "rs/kuic/benches/receive.rs::benches::bench_lease::receive_lease::read/streams_256[packets_16]"
-HANDSHAKE = "rs/kuic/benches/endpoint.rs::benches::bench_handshake::endpoint_handshake::plaintext"
-SENT = "rs/kuic/benches/sent_packets.rs::group::benches::sent_packets/bulk_sender"
-SCHEDULE = "rs/kuic/benches/streams.rs::benches::bench_schedule::schedule::pop[groups_1_queued_1]"
+STREAMS = "rs/kuic/benches/streams.rs::send_write_size[window_64k/bytes_64]"
+RECEIVE = "rs/kuic/benches/receive.rs::receive_lease[read/streams_256/packets_16]"
+HANDSHAKE = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext"
+SENT = "rs/kuic/benches/sent_packets.rs::typical_connection"
+SCHEDULE = "rs/kuic/benches/streams.rs::schedule::pop[groups_1_queued_1]"
 
 
 class Names(unittest.TestCase):
-    def test_criterion_id_from_swole_name(self):
-        self.assertEqual(kuic.criterion_id(STREAMS), "send_write_size/window_64k/bytes_64")
-        self.assertEqual(kuic.criterion_id(RECEIVE), "receive_lease/read/streams_256/packets_16")
-        self.assertEqual(kuic.criterion_id(HANDSHAKE), "endpoint_handshake/plaintext")
-        self.assertEqual(kuic.criterion_id(SENT), "sent_packets/bulk_sender")
+    def test_row_id_from_swole_name(self):
+        self.assertEqual(kuic.row_id(STREAMS), "send_write_size[window_64k/bytes_64]")
+        self.assertEqual(kuic.row_id(HANDSHAKE), "endpoint_handshake::plaintext")
+        self.assertEqual(kuic.row_id(SENT), "typical_connection")
+
+    def test_local_name_keeps_the_file(self):
+        self.assertEqual(kuic.local(SCHEDULE), "streams.rs::schedule::pop[groups_1_queued_1]")
+        self.assertEqual(kuic.local(SENT), "sent_packets.rs::typical_connection")
+
+    def test_timing_rows_name_counted_targets(self):
+        for name in kuic.TIMING_ROWS:
+            self.assertIn(kuic.target(name), kuic.TARGETS)
 
     def test_target_from_swole_name(self):
         self.assertEqual(kuic.target(RECEIVE), "receive")
@@ -38,28 +45,28 @@ class Names(unittest.TestCase):
 
 class Bounds(unittest.TestCase):
     def judge(self, rows, touched=frozenset()):
-        return {kuic.criterion_id(r.name): r for r in kuic.rows(report(rows), set(touched))}
+        return {kuic.row_id(r.name): r for r in kuic.rows(report(rows), set(touched))}
 
     def test_a_row_over_one_percent_misses(self):
         result = self.judge({STREAMS: (1000, 1011), RECEIVE: (1000, 1010)})
-        self.assertTrue(result["send_write_size/window_64k/bytes_64"].miss)
-        self.assertFalse(result["receive_lease/read/streams_256/packets_16"].miss)
+        self.assertTrue(result["send_write_size[window_64k/bytes_64]"].miss)
+        self.assertFalse(result["receive_lease[read/streams_256/packets_16]"].miss)
 
     def test_a_faster_row_passes(self):
-        self.assertFalse(self.judge({STREAMS: (1000, 500)})["send_write_size/window_64k/bytes_64"].miss)
+        self.assertFalse(self.judge({STREAMS: (1000, 500)})["send_write_size[window_64k/bytes_64]"].miss)
 
     def test_a_control_row_moves_only_with_its_code(self):
         untouched = self.judge({SENT: (1000, 1001), SCHEDULE: (1000, 1000)})
-        self.assertTrue(untouched["sent_packets/bulk_sender"].miss)
-        self.assertFalse(untouched["schedule/pop/groups_1_queued_1"].miss)
-        touched = self.judge({SENT: (1000, 1005)}, {"sent_packets/"})
-        self.assertFalse(touched["sent_packets/bulk_sender"].miss)
-        self.assertEqual(touched["sent_packets/bulk_sender"].bound, "≤ +1.00%")
+        self.assertTrue(untouched["typical_connection"].miss)
+        self.assertFalse(untouched["schedule::pop[groups_1_queued_1]"].miss)
+        touched = self.judge({SENT: (1000, 1005)}, {"sent_packets.rs::"})
+        self.assertFalse(touched["typical_connection"].miss)
+        self.assertEqual(touched["typical_connection"].bound, "≤ +1.00%")
 
     def test_rows_one_side_lacks_are_not_judged(self):
         result = self.judge({STREAMS: (None, 1000), RECEIVE: (1000, None)})
-        self.assertEqual(result["send_write_size/window_64k/bytes_64"].bound, "head only")
-        self.assertEqual(result["receive_lease/read/streams_256/packets_16"].bound, "removed")
+        self.assertEqual(result["send_write_size[window_64k/bytes_64]"].bound, "head only")
+        self.assertEqual(result["receive_lease[read/streams_256/packets_16]"].bound, "removed")
         self.assertFalse(any(r.miss for r in result.values()))
 
     def test_no_rows_is_refused(self):
@@ -67,8 +74,8 @@ class Bounds(unittest.TestCase):
             kuic.rows({"benchmarks": {}}, set())
 
     def test_touched_controls(self):
-        self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/sent_packets.rs"]), {"sent_packets/"})
-        self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/slots.rs"]), {"sent_packets/"})
+        self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/sent_packets.rs"]), {"sent_packets.rs::"})
+        self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/slots.rs"]), {"sent_packets.rs::"})
         self.assertEqual(kuic.touched_controls(["Cargo.lock"]), set(kuic.CONTROLS))
         self.assertEqual(kuic.touched_controls(["Cargo.toml"]), set(kuic.CONTROLS))
         self.assertEqual(kuic.touched_controls(["rs/kuic/src/connection/mod.rs"]), set())
@@ -126,6 +133,18 @@ class Hardware(unittest.TestCase):
         unavailable = {"metrics": {"cpu_us_per_frame": {"delta_pct": None, "status": "unavailable: no host samples"}}}
         with self.assertRaisesRegex(kuic.Refused, "unavailable"):
             kuic.relay_cases("chat-quic: " + json.dumps(unavailable))
+
+    def test_timed_rows_miss_only_when_swole_finds_them_slower(self):
+        def benchmark(verdict):
+            side = {"time": {"value": 100.0, "unit": "ns"}}
+            return {"base": side, "head": side, "change": {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}}
+
+        verdicts = ["slower"] + ["unchanged"] * (len(kuic.TIMING_ROWS) - 1)
+        report = {"benchmarks": {name: benchmark(v) for name, v in zip(kuic.TIMING_ROWS, verdicts)}}
+        self.assertEqual([t.miss for t in kuic.timed(report)], [v == "slower" for v in verdicts])
+        del report["benchmarks"][kuic.TIMING_ROWS[0]]["change"]["verdict"]
+        with self.assertRaisesRegex(kuic.Refused, "no change with a verdict"):
+            kuic.timed(report)
 
     def test_a_relay_case_misses_only_past_its_aa(self):
         rounds = {"chat-quic": (2.0, 1.0, 3.0, True), "fanout-quic": (6.0, 5.0, 7.0, True)}

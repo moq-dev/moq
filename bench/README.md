@@ -489,23 +489,27 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    work. It copies each side's binaries `--copies` times (default 3), so the
    kernel places each copy's pages anew. For `receive_lease`'s large read,
    `send_write_counted`, the 64-byte `send_write_size` write, and the plaintext
-   handshake, it runs every copy under `perf stat` `--repetitions` times
-   (default 10), rotating which copy goes first. That yields user-space cycles
+   handshake's targets (`receive`, `streams`, `endpoint`), it runs every copy
+   under `perf stat` `--repetitions` times (default 10), rotating which copy
+   goes first. swole's harness runs no single row outside swole
+   ([kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276)), so each
+   run calls every row of its target once after its setup, and its count
+   compares only as a ratio between copies. That yields user-space cycles
    and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
    `ic_cache_fill_sys`) per instruction, with branch misses,
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
-   Then it times each of those rows and `connection_blocked` with normal
-   Criterion runs, base and head alternating, comparing Criterion's thread-CPU
-   estimate per iteration. Last, `bench/run.sh --relay <base>` over QUIC runs
-   the paired relay rounds, then `bench/run.sh --relay <head>` runs them again
+   Then `swole bench` times each of those rows and `connection_blocked`
+   paired, the counted base against the head, and a row misses when swole's
+   verdict, which weighs the change against its noise floor, is `slower`. Last, `bench/run.sh <base>` over QUIC runs
+   the paired relay rounds, then `bench/run.sh <head>` runs them again
    with the head's commit on both sides as their A/A. A figure's A/A is the
    wider spread between the copies of one side; the head's median over its
    copies may not exceed the base's by more than that. A relay case misses
    when every pair finds it slower in CPU per frame, by more than its A/A's
    widest pair.
 4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
-   run of its worst row, once a side in Criterion's test mode, lists the
-   functions whose instructions moved most. `nm` lists the functions whose size
+   run of its target, every row once a side, lists the functions whose
+   instructions moved most. `nm` lists the functions whose size
    moved.
 
 It refuses rather than reports when a build could reuse another tree's
