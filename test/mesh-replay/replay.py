@@ -1415,8 +1415,9 @@ COLUMNS = (
 
 NOTE = (
     "Quiet is how long after the fault ended until the last route or announce message moved, once "
-    "every link up before the fault was back and nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
-    "its live broadcast read a group sent after the fault; `-` never settled. Message counts are "
+    "every link up before the fault was back and nothing more moved for the script's quiet window, "
+    "and Fed until every reader whose relay shows its live broadcast read a group sent after the "
+    "fault; `-` never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
     "forwarded either way, QUIC's framing and retransmissions included, so the media readers pull "
     "through the event too. Route counts "
