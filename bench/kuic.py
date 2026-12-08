@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md's Performance rule asks.
+"""Measure a kuic change against a base commit (see rs/kuic/AGENTS.md and bench/README.md).
 
-    bench/kuic.py count   [--base REV]   # instructions of every counted row, and their bounds
+    bench/kuic.py count   [--base REV]   # per-PR instruction counts of every counted row, and their bounds
     bench/kuic.py compare [--base REV] [--hardware] [--copies N] [--repetitions N] [--cpu N]
 
 The head is this checkout's working tree; the base defaults to its merge-base with origin/main.
-`compare` adds the benches' code size and, when a count or `.text` moved (or with `--hardware`),
-the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, each
-against the A/A spread over copies of both sides' binaries, time per call from `swole bench`'s
-paired change against its noise floor, and the paired QUIC relay rounds against their A/A. It
-prints the Markdown a PR pastes under `## Validation` and exits 1 on a miss, or 2 on a number it
+`count` is what PRs run under `rs/kuic/AGENTS.md`. `compare` adds the benches' code size and,
+when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
+pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction
+under `perf stat`, each against the A/A spread over copies of both sides' binaries, time per call
+from `swole bench`'s paired change against its noise floor, and the paired QUIC relay rounds
+against their A/A. It prints the Markdown table and exits 1 on a miss, or 2 on a number it
 refuses to stand behind.
 """
 
@@ -29,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
-# The bounds rs/kuic/AGENTS.md sets, in one place.
+# Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
@@ -63,7 +64,7 @@ REPEAT_LIMIT = 0.03
 # swole (kixel-ai/swole#276), so a run with no arguments calls each of the target's rows once after
 # its setup: a count holds every row and setup, and compares only as a ratio between copies.
 COUNTER_TARGETS = ("receive", "streams", "endpoint")
-# The rows `swole bench` times paired (rs/kuic/AGENTS.md), by swole name.
+# The rows `swole bench` times paired (bench/README.md), by swole name.
 TIMING_ROWS = tuple(
     f"rs/kuic/benches/{name}"
     for name in (

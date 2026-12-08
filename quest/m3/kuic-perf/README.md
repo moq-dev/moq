@@ -2,9 +2,11 @@
 
 ## Goal
 
-Every change to kuic is measured against its merge-base before it merges,
-by one rule and one command, and a change that makes kuic slower is tied to
-the PR that made it. Work on kuic, starting with
+Every change to kuic has its instruction cost measured against its merge-base
+before it merges, by one rule and one command (`just bench-kuic count`), and a
+change that adds instructions is tied to the PR that made it. Hardware
+benchmarks (`just bench-kuic compare --hardware`) are planned nightly and run
+before releases rather than on every PR. Work on kuic, starting with
 [the multipath epic](/quest/m3/quic-multipath/README.md)'s protocol port and
 the children after it, then builds on a figure it can trust.
 
@@ -47,13 +49,25 @@ rejection of a kuic-scoped, post-merge count, and wins for kuic; the
 Nightly batch count still covers every other crate, and kuic for any
 landing the landing count missed or failed to count.
 
+Decided 2026-12-08 (maintainer, triggered by
+[moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
+✅ drop the per-PR hardware benchmark requirement from `rs/kuic/AGENTS.md`
+(superseding the 2026-11-30 PR-time hardware-counter and wall-clock rule
+above). PRs run exact Callgrind instruction counts (`just bench-kuic count`,
+on any x86-64 Linux host); hardware benchmarks (`just bench-kuic compare
+--hardware`) are planned nightly ([kuic hardware series](/quest/m4/perf/kuic-series.md))
+and run before releases ([Performance audit](/quest/m3/audit-perf.md) and
+`RELEASE.md`), with pre-release runs providing hardware coverage until the
+dedicated nightly runner is active (rejected: requiring `just bench-kuic
+compare` on `g14` for every change).
+
 **Where the rule lives.** Crate rules live in a nested `AGENTS.md`
 (`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules
 were the upstream-port notes in `rs/kuic/README.md` and CONTRIBUTING's
-Forks section. The planning PR proposes `rs/kuic/AGENTS.md` with the rule
-as its Performance section, for the maintainers to edit there. It is
-written to stand on what exists today, so it binds from the day it lands;
-`just bench-kuic` now runs it as one command (`bench/README.md`, kuic).
+Forks section. `rs/kuic/AGENTS.md` holds the per-PR instruction-count rule
+(`just bench-kuic count`), while `just bench-kuic compare` (`bench/README.md`,
+kuic) runs the code-size and hardware pass for nightly benchmarks, pre-release
+audits, or on-demand investigation.
 
 **Why counts are not enough**, measured planning the multipath route seam
 ([moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010), Evidence):
@@ -85,9 +99,10 @@ when one attribute moved.
   paired rounds, and [loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   plans the rule for refusing a run another process disturbed.
 
-**The procedure by hand**, which `just bench-kuic` now runs, kept for the
-measurements behind each step. Hold the benchmark lock (`bench/lock.sh`)
-for the hardware and wall-clock parts.
+**The procedure by hand**, which `just bench-kuic` now runs (step 1 in
+`count` for every PR; steps 2 to 4 in `compare` for nightly, pre-release, and
+on-demand hardware runs), kept for the measurements behind each step. Hold the
+benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
 
 1. **Instructions.** With the guards `sh/rs/instructions.sh` sets: no
    `mbx` and no incremental build, a target directory of its own so no

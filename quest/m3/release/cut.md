@@ -97,9 +97,9 @@ release-plz skip a crate until its published contents change.
 
 Status (2026-12-06): the `0.22.0` cut is published, and `phase` is `additive`.
 The re-split below moved to
-[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md)
+[resplit-milestones](/quest/0.22.0/resplit-milestones/README.md)
 ([moq-dev/moq#10907](https://github.com/moq-dev/moq/pull/10907)), whose
-[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
 quest retires this file.
 
 This cut carries stats epochs, so it drops
