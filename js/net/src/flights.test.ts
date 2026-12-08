@@ -2,14 +2,16 @@
 // and hands over to the live copy once within reach. Mirrors the Rust `group::Consumer::board`,
 // `track::hand_over`, and `rs/moq-net/tests/integration/flights.rs`.
 import { expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
 import { acceptFlight, flightFrame } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
-import { Timestamp } from "./time.ts";
+import { Timescale, Timestamp } from "./time.ts";
 import { type FillGroups, type InfoInit, type Requests, Producer as TrackProducer } from "./track.ts";
 
 const MIB = 1024 * 1024;
@@ -209,6 +211,144 @@ test.each(["old", "refused", "dropped", "unanswered", "none"] as const)(
 		track.close();
 	},
 );
+
+// A flight a relay accepted before its upstream answered, which then fails before bringing the
+// rider's frame, is the refusal it was: Old stands, anything else leaves the shed and asks for a
+// new group, as the Rust `flight_failed` maps it.
+test.each(["old", "failed"] as const)(
+	"flights: a flight failing before its rider's frame refuses it (%p)",
+	async (kind) => {
+		const { track } = live({ refresh: { ratio: 0 } });
+		const requests = track.requests();
+		const reader = history(track);
+		const late = defined(await reader.recvGroup());
+		const reading = late.readFrame();
+		const fill = await nextFill(requests);
+		const flight = defined(acceptFlight(fill));
+		fill.close();
+		hooks.abortGroup(flight, new StreamError(kind === "old" ? StreamCode.Old : StreamCode.NotFound));
+		await expect(reading).rejects.toMatchObject({ code: kind === "old" ? StreamCode.Old : StreamCode.Evicted });
+		expect(hooks.demandAsked(track.demand()).peek()).toBe(kind === "old" ? undefined : 1n);
+		reader.close();
+		requests.close();
+		track.close();
+	},
+);
+
+// With no handler to fly it, a handed-out group whose copy shed its front has failed already, so a
+// publisher reports it as the hole it is rather than handing it out.
+test("flights: a shed group with no handler is failed when handed out", async () => {
+	const { track } = live();
+	const reader = history(track);
+	const late = defined(await reader.recvGroup());
+	expect(late.closed.peek()).toMatchObject({ code: StreamCode.Evicted });
+	reader.close();
+	track.close();
+});
+
+// A reader waiting on a flight is stalled like one waiting on frames, so its budget gives up on it
+// once the live edge moves past, as the Rust `poll_boarding` judges the wait.
+test("flights: a rider's budget gives up on a flight that never comes", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		clock.jump(Duration.millis(10_000));
+		const track = new TrackProducer("data", { timescale: Timescale.MILLI, maxAge: Duration.millis(5000) });
+		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.fromMillis(0) });
+		for (let index = 1; index < FRAMES; index++)
+			group.writeFrame({ payload: numbered(index), timestamp: Timestamp.fromMillis(0) });
+		const requests = track.requests();
+		const reader = track.subscribe();
+		const late = defined(await reader.recvGroup());
+		const reading = late.readFrame();
+		const fill = await nextFill(requests);
+		expect(fill.isWanted(0n)).toBe(true);
+		// The edge moves on past the group the rider waits on.
+		clock.jump(Duration.millis(1000));
+		track.writeFrame({ payload: numbered(0), timestamp: Timestamp.fromMillis(1000) });
+		await expect(reading).rejects.toMatchObject({ code: StreamCode.Old });
+		// It left the flight, which nobody waits on now.
+		expect(fill.isWanted(0n)).toBe(false);
+		fill.close();
+		reader.close();
+		requests.close();
+		track.close();
+	} finally {
+		installed.close();
+	}
+});
+
+// A flight its handler writes from frame 0 for a rider at a later frame never buffers the frames
+// before the rider's, so writing them past the flight's tail sheds no rider whose frame it holds.
+test("flights: a flight written from below its rider's frame keeps the rider", async () => {
+	const track = new TrackProducer("data", { maxAge: null });
+	const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+	const requests = track.requests();
+	const reader = history(track);
+	const behind = defined(await reader.recvGroup());
+	expect(await readIndex(behind)).toBe(0);
+	for (let index = 1; index < 35; index++) {
+		write(group, index);
+		expect(await readIndex(behind)).toBe(index);
+	}
+	for (let index = 35; index < 80; index++) write(group, index);
+
+	const next = behind.readFrameIndex();
+	const fill = await nextFill(requests);
+	expect(flightFrame(fill)).toBe(35);
+	// The public answer starts at frame 0, and runs past the flight's tail before the rider reads.
+	const flight = defined(fill.accept(0n));
+	fill.close();
+	for (let index = 0; index < 40; index++) write(flight, index);
+	expect((await next)?.index).toBe(35);
+	expect(await readIndex(behind)).toBe(36);
+	// No second flight was asked.
+	const another = requests.requestedFill();
+	expect(await Promise.race([another.then(() => "asked"), yieldNow().then(() => "none")])).toBe("none");
+
+	reader.close();
+	requests.close();
+	track.close();
+	await another;
+});
+
+// A finished group the cache reclaims while its reader still has frames to read is no clean end:
+// the reader reads the rest on a flight rather than seeing the group end short.
+test("flights: a finished group the cache reclaims mid-read reads its rest on a flight", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		const track = new TrackProducer("data", { maxAge: null });
+		const requests = track.requests();
+		const reader = history(track);
+		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+		write(group, 1);
+		group.finish();
+		const held = defined(await reader.recvGroup());
+		expect(await readIndex(held)).toBe(0);
+
+		// Idle past the cache window, then a newer group's write reclaims it.
+		clock.jump(DEFAULT_EXPIRY.saturatingAdd(Duration.millis(200)));
+		track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(1n) });
+
+		const reading = held.readFrameIndex();
+		const fill = await nextFill(requests);
+		expect([fill.start, flightFrame(fill)]).toEqual([0n, 1]);
+		const flight = defined(acceptFlight(fill));
+		fill.close();
+		write(flight, 1);
+		flight.finish();
+		expect((await reading)?.index).toBe(1);
+		expect(await held.readFrame()).toBeUndefined();
+		expect(await held.closed).toBeNull();
+
+		reader.close();
+		requests.close();
+		track.close();
+	} finally {
+		installed.close();
+	}
+});
 
 // A reader that gives up while it waits on a flight withdraws it, so its handler stops.
 test("flights: a rider leaving before the answer withdraws the flight", async () => {

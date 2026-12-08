@@ -1833,10 +1833,11 @@ interface Hooks {
 	flyGroup: (group: GroupConsumer, flights: Flights) => void;
 	/**
 	 * Make an evicted mirror terminal while its track timeline still contains it, failing its
-	 * unread content with `lost`. Whether the mirror is released too: not when its group reads
+	 * unread content with `lost`. `copy` is the cached copy reclaimed, which a reader that rode a
+	 * flight back onto it reads too. Whether the mirror is released too: not when its group reads
 	 * on, or may yet, from another copy.
 	 */
-	evictGroup: (group: GroupConsumer, lost: Error) => boolean;
+	evictGroup: (group: GroupConsumer, lost: Error, copy: GroupProducer) => boolean;
 	/** Record a cache access on a group a reader takes, restarting its idle window. */
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */

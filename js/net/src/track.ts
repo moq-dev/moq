@@ -933,7 +933,8 @@ type Wire = {
 };
 
 // End flight `group` once its last rider leaves, so its handler's next write fails and it stops
-// serving: the riders board as the handler accepts it, before this first looks.
+// serving: the riders board as the handler accepts it, before this first looks. Settles once the
+// flight ends either way.
 async function abandon(group: GroupProducer): Promise<void> {
 	await Promise.resolve();
 	const demand = group.demand();
@@ -1664,7 +1665,8 @@ export class Producer {
 				const flights = this.#flights.get(key) ?? [];
 				flights.push(group);
 				this.#flights.set(key, flights);
-				void abandon(group);
+				// Forgotten once it ends, so the track holds no flight's frames past its riders.
+				void abandon(group).then(() => this.#ridden(key));
 				return group;
 			},
 			closed: () => this.#state.closed.peek() !== undefined,
@@ -2861,7 +2863,7 @@ export class Producer {
 		const lost = new TooFarBehind();
 		EVICTED.add(lost);
 		if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, lost);
-		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost));
+		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost, entry.group));
 		this.#unlink(entry);
 		for (const mirror of mirrors) mirror.close();
 	}

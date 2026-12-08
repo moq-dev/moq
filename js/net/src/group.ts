@@ -684,9 +684,10 @@ export class Producer {
 		return this.#appended - start <= ADMIT;
 	}
 
-	// A mirror holding what this copy still buffers, teeing in later writes, for a reader boarding
-	// at frame `from`, which drops the frames before it. Undefined once the copy no longer holds
-	// that frame whole, or failed.
+	// A mirror holding what this copy still buffers from frame `from`, teeing in later writes, for a
+	// reader boarding there. It never buffers the frames before it, so a copy written from below
+	// sheds the reader only once it sheds the reader's own frame. Undefined once the copy no longer
+	// holds that frame whole, or failed.
 	#mirrorAt(from: number): GroupState | undefined {
 		const state = this.#state;
 		const closed = state.closed.peek();
@@ -702,7 +703,8 @@ export class Producer {
 		dst.charge = state.charge;
 		dst.track = state.track;
 		dst.created = state.created;
-		dst.index = dst.offset = state.index;
+		dst.offset = state.index;
+		dst.index = Math.max(state.index, from);
 		dst.total.set(state.index);
 		for (const frame of state.frames.peek()) appendFrame(dst, frame);
 		dst.total.set(state.total.peek());
@@ -1381,6 +1383,9 @@ export class Consumer {
 	// further along (see `#handOver`).
 	#copy?: Producer;
 	#aboard = false;
+	// The frame it boarded its flight at, until it hands over off a flight: a flight that fails
+	// before this reader reads past it brought it nothing (see `#refused`).
+	#boardedAt?: number;
 	// The flight it waits on, once nothing held its frame.
 	#flying?: Flying;
 	// Nothing could board it past the shed of the copy it reads, which then stands.
@@ -1495,14 +1500,17 @@ export class Consumer {
 		const verdict = this.#verdict.peek();
 		if (verdict) return verdict;
 		const closed = this.#state.closed.peek();
-		return closed instanceof Error && !this.#recovers(closed) ? closed : undefined;
+		if (!(closed instanceof Error) || this.#recovers(closed)) return undefined;
+		return this.#refused(closed)?.error ?? closed;
 	}
 
 	// Whether a failure of the copy being read may still be continued: on a flight past a shed
 	// front, or from another route.
 	#recovers(failed: Error): boolean {
+		// A shed no handler can fly is a failure, as the Rust `board` finds nothing without handlers.
+		const flies = this.#flying !== undefined || this.#flights?.flies() === true;
 		return (
-			this.#boards() ||
+			(this.#boards() && flies) ||
 			(!this.#verdict.peek() && !this.#torn() && this.#recover?.wants({ kind: "failed", error: failed }) === true)
 		);
 	}
@@ -1547,6 +1555,7 @@ export class Consumer {
 		this.#state = next;
 		this.#copy = group;
 		this.#aboard = flight;
+		this.#boardedAt = flight ? index : undefined;
 		this.#grounded = false;
 		this.#skip = Math.max(this.#skip, index);
 		// Drop the frames before it now, so the copy shedding them never sheds this reader.
@@ -1579,6 +1588,14 @@ export class Consumer {
 		if (!this.#boards()) return false;
 		const flights = this.#flights as Flights;
 		let flying = this.#flying;
+		// The copy read shows no stall the budget can judge, so it judges the wait for a flight itself,
+		// as the Rust `poll_boarding` does.
+		if (this.#stale()) {
+			this.#flying = undefined;
+			flying?.leave();
+			this.#refresh();
+			return true;
+		}
 		if (!flying) {
 			if (read.boarded) {
 				this.#ground();
@@ -1599,7 +1616,15 @@ export class Consumer {
 			}
 			this.#flying = flying;
 		}
-		while (this.#flying === flying && !flying.done()) await Signal.race(flying.changed, this.#wake);
+		while (this.#flying === flying && !flying.done()) {
+			if (this.#stale()) {
+				this.#flying = undefined;
+				flying.leave();
+				this.#refresh();
+				return true;
+			}
+			await Signal.race(flying.changed, this.#wake, ...(this.#expiry?.changed ?? []));
+		}
 		// Given up meanwhile: look again.
 		if (this.#flying !== flying) return true;
 		this.#flying = undefined;
@@ -1620,6 +1645,22 @@ export class Consumer {
 	#ground(): void {
 		this.#grounded = true;
 		this.#flights?.shed();
+		this.#refresh();
+	}
+
+	// How the flight this reader is aboard failing with `closed` ends it, when it failed before
+	// bringing the reader's frame: as a refusal, since a relay accepts a flight before its upstream
+	// answers. `Old` stands, anything else leaves the shed, as the Rust `flight_failed` maps it.
+	#refused(closed: Error): { error: Error; stale: boolean } | undefined {
+		if (!this.#aboard || this.#state.shed || this.#boardedAt !== this.#index()) return undefined;
+		const stale = closed instanceof StreamError && closed.code === StreamCode.Old;
+		return { error: stale ? closed : evicted(), stale };
+	}
+
+	// End this reader as its flight's refusal, `refused`, says, asking for a new group unless stale.
+	#refuse(refused: { error: Error; stale: boolean }): void {
+		if (!refused.stale) this.#flights?.shed();
+		this.#fail(refused.error);
 		this.#refresh();
 	}
 
@@ -1742,7 +1783,7 @@ export class Consumer {
 		};
 		hooks.readGroupFrame = (group, compressed, from = 0, header = false) =>
 			group.#readFrame(from, compressed, true, header);
-		hooks.evictGroup = (group, lost) => group.#evict(lost);
+		hooks.evictGroup = (group, lost, copy) => group.#evict(lost, copy);
 		hooks.refreshGroup = (group) => group.#state.charge?.touch();
 		hooks.flyGroup = (group, flights) => {
 			group.#flights = flights;
@@ -1758,8 +1799,13 @@ export class Consumer {
 	// A reader that took every frame still fails with Old: the producer never finished
 	// the group, so a clean end would pass the prefix off as the whole group.
 	#expire(): boolean {
-		if (this.#verdict.peek()) return false;
 		if (this.#state.closed.peek() instanceof Error) return false;
+		return this.#stale();
+	}
+
+	// Fail this reader `Old` once its budget gave up on the group. Returns true if it just did.
+	#stale(): boolean {
+		if (this.#verdict.peek()) return false;
 		if (!this.#expiry?.expired()) return false;
 
 		this.#staleUnder = this.#expiry.budget?.();
@@ -1778,20 +1824,40 @@ export class Consumer {
 		return this.#verdict.peek() as Error;
 	}
 
-	#evict(lost: Error): boolean {
-		// A group read on from another copy is that copy's to reclaim.
-		if (this.#state !== this.#mirrored) return false;
+	// The cache reclaims `copy`, which this reader was handed out of, failing what it has left to
+	// read with `lost`.
+	#evict(lost: Error, copy: Producer): boolean {
+		// A group read on from another copy is that copy's to reclaim, unless it rode back onto this one.
+		if (this.#state !== this.#mirrored && (this.#copy !== copy || this.#aboard)) return false;
 		const frames = this.#bufferedFrames();
 		const state = this.#state;
+		const closed = state.closed.peek();
 		// A reader still owed frames reads them from a flight instead, as from a shed front, while a
-		// handler can serve one.
-		const owed = frames.length > 0 || state.closed.peek() !== null;
+		// handler can serve one: the group is open, which the eviction itself just aborted, or
+		// finished with frames unread. One its publisher failed stays failed.
+		const owed = closed === undefined || closed === lost || (closed === null && frames.length > 0);
+		// The budget giving up first is the more specific reason, so no flight is asked for it.
+		if (owed) this.#stale();
 		if (owed && this.#flights?.flies() && !this.#released && !this.#verdict.peek()) {
 			state.cacheBytes = 0;
 			state.flate = undefined;
 			state.frames.set(new Queue());
-			state.shed = true;
-			if (state.closed.peek() === undefined) state.closed.set(evicted());
+			if (closed === null) {
+				// A finished copy's clean close stands, so read on from a shed one past the frames read.
+				const next = new GroupState(this.start);
+				next.index = next.offset = this.#index();
+				next.total.set(next.index);
+				next.compressed = state.compressed;
+				next.track = state.track;
+				next.created = state.created;
+				next.shed = true;
+				next.closed.set(evicted());
+				this.#created ??= state.created;
+				this.#state = next;
+			} else {
+				state.shed = true;
+				if (closed === undefined) state.closed.set(evicted());
+			}
 			this.#refresh();
 			return false;
 		}
@@ -1809,8 +1875,8 @@ export class Consumer {
 		this.#state.flate = undefined;
 		this.#state.frames.set(new Queue());
 		// A failed copy holds nothing more to reclaim, and its recovery may still continue the group.
-		const closed = this.#state.closed.peek();
-		return !(closed instanceof Error && this.#recovers(closed));
+		const failed = this.#state.closed.peek();
+		return !(failed instanceof Error && this.#recovers(failed));
 	}
 
 	// The next change a parked read waits for.
@@ -1906,6 +1972,7 @@ export class Consumer {
 		this.#state = next;
 		this.#copy = undefined;
 		this.#aboard = false;
+		this.#boardedAt = undefined;
 		this.#expiry = replacement.expiry;
 		this.#skip = index;
 		this.#refresh();
@@ -1947,6 +2014,8 @@ export class Consumer {
 		const frames = this.#bufferedFrames();
 		const front = frames.first;
 		if (!front) {
+			// A shed nothing can fly stands at once, even for a read that never waits.
+			if (this.#state.shed && !this.#flying && this.#boards() && !this.#flights?.flies()) this.#ground();
 			const pending = take === "header" ? this.#pendingHeader() : undefined;
 			if (!pending) return undefined;
 			this.#state.index = this.#delivered = pending.index + 1;
@@ -2048,6 +2117,11 @@ export class Consumer {
 			if (this.#ready()) return;
 			const closed = this.#state.closed.peek();
 			if (closed instanceof Error && this.#state.shed && (await this.#board(read))) continue;
+			const refused = closed instanceof Error ? this.#refused(closed) : undefined;
+			if (refused) {
+				this.#refuse(refused);
+				continue;
+			}
 			if (closed instanceof Error && (await this.#resume({ kind: "failed", error: closed }))) continue;
 			if (closed === null && (await this.#readOn(false))) continue;
 			if (closed !== undefined) {
@@ -2125,6 +2199,11 @@ export class Consumer {
 				if (this.#state.shed && (await this.#board(boarding, from))) {
 					// Closed while it waited on a flight: it ends there, as a reader closed mid-wait does.
 					if (this.#released && this.#state.shed) return undefined;
+					continue;
+				}
+				const refused = this.#refused(closed);
+				if (refused) {
+					this.#refuse(refused);
 					continue;
 				}
 				if (await this.#resume({ kind: "failed", error: closed })) continue;

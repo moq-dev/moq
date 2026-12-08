@@ -291,9 +291,10 @@ export class FillState {
 	/**
 	 * Join or queue a flight of group `key` from frame `frame` for `rider`, as the Rust
 	 * `FillState::fly` does: a fill answered with a copy of its own, which no reader joins by key,
-	 * since a copy shed past its readers holds nothing for one asking earlier. A rider joins a flight
-	 * still out from the same group starting at or below its frame, whose copy brings its frame too,
-	 * and skips ahead to it. Undefined while no handler is open to answer it.
+	 * since a copy shed past its readers holds nothing for one asking earlier. Where Rust joins only a
+	 * flight from the same frame, a rider here joins one still out from the same group starting at or
+	 * below its frame, whose copy brings its frame too, and skips ahead to it. Undefined while no
+	 * handler is open to answer it.
 	 */
 	fly(key: bigint, frame: number, rider: Rider): Flying | undefined {
 		if (this.#handlers === 0 || this.#track.closed()) return undefined;
@@ -883,7 +884,9 @@ export class FillGroups {
 		acceptFlight = (fill, info) => {
 			const pending = fill.#pending;
 			if (pending.flight === undefined) throw new Error("not a flight");
-			return fillOps.accept(fill.#state, pending, pending.start, info, pending.flight);
+			const group = fillOps.accept(fill.#state, pending, pending.start, info, pending.flight);
+			if (group) hooks.keyGroup(group);
+			return group;
 		};
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
 	}

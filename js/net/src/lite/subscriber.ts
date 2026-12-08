@@ -2511,6 +2511,9 @@ export class Subscriber {
 		let group: netGroup.Producer | undefined;
 		try {
 			group = acceptFlight(fill);
+		} catch (err) {
+			// Such as the track closing since the flight was asked: refuse this one alone, and serve on.
+			fill.refuseGroups(key, key + 1n, err instanceof Error ? err : new Error(String(err)));
 		} finally {
 			fill.close();
 		}
