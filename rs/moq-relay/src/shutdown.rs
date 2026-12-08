@@ -456,12 +456,14 @@ impl Observer {
 		tokio::pin!(drain);
 		// An accepted session counted after the last one left holds the link again, until it
 		// leaves too. One counted once the drain has closed the link is left to its own GOAWAY.
+		// Polled before the drain, as `drain_dialed` does, so a session counted in the same
+		// wakeup the link goes idle holds it rather than racing its close.
 		let res = loop {
 			tokio::select! {
 				biased;
+				() = self.accepted_open(), if hold.is_none() => hold = Some(holder.hold()),
 				res = &mut drain => break res,
 				() = self.accepted_left(), if hold.is_some() => hold = None,
-				() = self.accepted_open(), if hold.is_none() => hold = Some(holder.hold()),
 			}
 		};
 		if let Err(err) = res {
@@ -1043,6 +1045,82 @@ mod tests {
 			.unwrap();
 		peer_side.abort();
 		dialed_side.abort();
+	}
+
+	/// A link this relay dialed holds for an accepted session counted in the same wakeup
+	/// the link goes idle, rather than starting its close under that session.
+	#[tokio::test(start_paused = true)]
+	async fn a_relay_dialed_link_holds_for_a_session_counted_as_it_goes_idle() {
+		use futures::FutureExt;
+		const DRAIN: Duration = Duration::from_secs(600);
+		let (trigger, shutdown) = Observer::new(DRAIN);
+
+		// The relay's side publishes `b`; its peer reads `b/t` through the link.
+		let published = moq_tokio::origin::spawn();
+		let route = published.route("b", moq_net::origin::RouteOptions::default()).unwrap();
+		let _track = route
+			.broadcast()
+			.create_track("t", moq_net::track::Info::default())
+			.unwrap();
+		let (network, mut dials) = moq_tokio::sim::Network::new();
+		let mut config = moq_tokio::client::Config::default();
+		config.sim = Some(moq_tokio::client::Sim::Network(network));
+		let client = config.init().unwrap().with_publisher(published.consume());
+		let connecting =
+			tokio::spawn(async move { client.connect("https://peer/".parse::<url::Url>().unwrap()).await });
+
+		let dial = dials.next().await.expect("a dial");
+		let version = *dial.versions().iter().next().expect("a dial offers a version");
+		let mut link_config = moq_net::transport::memory::Config::default();
+		link_config.protocol = Some(version.alpn().to_string());
+		let server_link = dial.accept(link_config);
+		let peer = moq_tokio::origin::spawn();
+		let peer_side = tokio::spawn({
+			let peer = peer.clone();
+			async move {
+				let handshake = moq_net::Server::new()
+					.with_versions(version.into())
+					.handshake(moq_net::clock::Instant::now(), server_link)
+					.await
+					.unwrap();
+				let (_session, driver) = handshake.with_subscriber(peer).ok().await.unwrap();
+				let _ = moq_net::clock::run(driver).await;
+			}
+		});
+		let link = connecting.await.unwrap().expect("dialed");
+		let broadcast = peer
+			.consume()
+			.follow("b", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.expect("announced");
+		let reader = broadcast.track("t").unwrap().subscribe(None).await.unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		let serving = shutdown.serve_link();
+		trigger.start();
+		let drain = serving.drain_link(link);
+		tokio::pin!(drain);
+		// The GOAWAY goes out, and with no accepted session the link holds only for the reader.
+		assert!((&mut drain).now_or_never().is_none(), "closed the link under a reader");
+
+		// The reader leaves while the drain is not polled, so its next poll sees the link
+		// idle and a newly counted session together.
+		drop(reader);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let accepted = shutdown.serve();
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), &mut drain).await.is_err(),
+			"closed the link under a session counted as it went idle"
+		);
+
+		drop(accepted);
+		kio::clock::timeout(Duration::from_secs(1), drain)
+			.await
+			.expect("the link outlived every accepted session");
+		peer_side.abort();
 	}
 
 	#[tokio::test(start_paused = true)]

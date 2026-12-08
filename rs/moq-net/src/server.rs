@@ -1007,6 +1007,18 @@ impl Handshake {
 		self.configure(|server| server.subscribe = Some(subscribe))
 	}
 
+	/// Publish nothing to the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not read.
+	pub fn without_publisher(self) -> Self {
+		self.configure(|server| server.publish = None)
+	}
+
+	/// Subscribe to nothing from the connected client, clearing any origin the [`Server`]
+	/// builder set, such as for a session whose grant may not publish.
+	pub fn without_subscriber(self) -> Self {
+		self.configure(|server| server.subscribe = None)
+	}
+
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-session default.
 	///

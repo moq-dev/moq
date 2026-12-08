@@ -1812,26 +1812,96 @@ pub(crate) struct StatsPaths {
 }
 
 /// An accepted session admitted with its lease, scoped origins, stats, and limits,
-/// from [`Cluster::scope`].
-///
-/// Hand [`publisher`](Self::publisher) to the session's `with_subscriber` and
-/// [`subscriber`](Self::subscriber) to its `with_publisher` (a relay subscribes to
-/// what its client publishes), along with [`stats`](Self::stats) and
-/// [`limits`](Self::limits), then hold it with
-/// [`connection::supervise`](crate::supervise) and the [`lease`](Self::lease).
-#[non_exhaustive]
+/// from [`Cluster::scope`]. Run the session with [`serve`](Self::serve).
 pub struct Admitted {
 	/// The live authorization that must be held for the session's lifetime.
-	pub lease: auth::Lease,
+	pub(crate) lease: auth::Lease,
 	/// Where an admitted publisher writes its broadcasts.
-	pub publisher: Option<origin::Producer>,
+	pub(crate) publisher: Option<origin::Producer>,
 	/// Where an admitted subscriber reads broadcasts.
-	pub subscriber: Option<origin::Consumer>,
+	pub(crate) subscriber: Option<origin::Consumer>,
 	/// The session's root and tier attribution.
-	pub stats: moq_net::stats::Session,
+	pub(crate) stats: moq_net::stats::Session,
 	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
 	/// link, [`Options::client`]'s otherwise.
-	pub limits: moq_net::session::Limits,
+	pub(crate) limits: moq_net::session::Limits,
+	/// The drain [`serve`](Self::serve) counts the session in.
+	pub(crate) shutdown: crate::shutdown::Observer,
+	/// This relay's identity, which only a session dialing the relay itself declares.
+	pub(crate) own_node: moq_net::NodeId,
+}
+
+impl Admitted {
+	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
+	/// link, [`Options::client`]'s otherwise.
+	pub fn limits(&self) -> moq_net::session::Limits {
+		self.limits
+	}
+
+	/// Answers `handshake` and runs the session until it closes, as the relay runs
+	/// the sessions it accepts itself.
+	///
+	/// Refuses a session declaring this relay's own identity, a dial of itself. Serves
+	/// the session the admitted origins, stats, and limits, and clears the origin of a
+	/// direction it was not admitted for, by its grant or its SETUP role, so one set on
+	/// the [`moq_net::Server`] never reaches a session that may not use it. Counts the session in the relay's drain before the
+	/// SETUP reply, abandons a reply still pending at the drain's deadline, then holds
+	/// the session with [`supervise`](crate::supervise), which brings re-checks,
+	/// revocation, and the drain's GOAWAY. Pass the `registration` from
+	/// [`Registry::register`](crate::session::Registry::register) to have a push on the
+	/// internal listener re-check it, or `None` for a session not in that table.
+	pub async fn serve(
+		self,
+		handshake: moq_net::server::Handshake,
+		registration: Option<crate::session::Registration>,
+	) -> anyhow::Result<()> {
+		let Self {
+			lease,
+			publisher,
+			subscriber,
+			stats,
+			limits,
+			shutdown,
+			own_node,
+		} = self;
+		if let Some(id) = handshake.declared_node().filter(|id| *id == own_node) {
+			handshake.close(moq_net::SessionError::Internal.into());
+			anyhow::bail!("refused a session declaring this relay's own identity {id}");
+		}
+
+		// A relay subscribes to what its client publishes, and publishes what it reads.
+		let handshake = handshake.with_stats(stats).with_limits(limits);
+		let handshake = match subscriber {
+			Some(subscriber) => handshake.with_publisher(subscriber),
+			None => handshake.without_publisher(),
+		};
+		let mut handshake = match publisher {
+			Some(publisher) => handshake.with_subscriber(publisher),
+			None => handshake.without_subscriber(),
+		};
+		// A grant that no longer holds is refused, so the session records why it ended.
+		let lease = match lease.preparing(handshake.auth(), handshake.requests(), handshake.role()) {
+			Ok(lease) => lease,
+			Err(err) => {
+				handshake.close(moq_net::SessionError::from(&err).into());
+				return Err(err.into());
+			}
+		};
+		// Counted before the reply, and the reply bounded by the deadline, so a peer
+		// stalling it neither slips past the drain nor holds it open.
+		let serving = shutdown.serve();
+		let Some(reply) = shutdown.until_deadline(handshake.ok()).await else {
+			anyhow::bail!("the SETUP reply was still pending at the drain deadline");
+		};
+		let (session, driver) = reply?;
+		// Joined, so the driver runs for as long as the session is supervised.
+		let (result, _) = futures::future::join(
+			crate::supervise(session, lease, serving, registration),
+			moq_net::clock::run(driver),
+		)
+		.await;
+		result
+	}
 }
 
 impl std::fmt::Debug for Admitted {
@@ -1851,12 +1921,20 @@ impl std::fmt::Debug for Admitted {
 /// [`moq_net::Client`] the embedder dials with.
 ///
 /// It counts in the relay's drain from the moment it is taken, as the relay's own
-/// dialed links do. Once [`Relay::shutdown`](crate::Relay::shutdown) starts, pass
-/// the live session to [`drain`](Self::drain); dropping it releases the count, such
-/// as when no session is up between reconnects. Never count a dialed link with
+/// dialed links do, and the drain waits for that count with no deadline: one never
+/// drained or dropped keeps [`Relay::run`](crate::Relay::run) from returning. Once
+/// [`Relay::shutdown`](crate::Relay::shutdown) starts, stop redialing the link, then
+/// pass the live session to [`drain`](Self::drain), or drop the link if no session is
+/// up; a session redialed after that runs uncounted and is cut off when the relay
+/// exits. When the peer drains, [`Session::draining`](moq_net::Session::draining)
+/// signals its GOAWAY: dial a replacement and close the old session, or the peer's
+/// drain holds it to its deadline and counts it as forced.
+///
+/// Never count a dialed link with
 /// [`Observer::serve`](crate::shutdown::Observer::serve): the drain waits for such a
 /// session to leave, and a neighbour never leaves a link, so every drain would run
 /// to its deadline.
+#[must_use = "the relay's drain waits until this is drained or dropped"]
 #[non_exhaustive]
 pub struct PeerLink {
 	/// Every route this relay offers the peer, hidden ones included.
@@ -2112,17 +2190,15 @@ impl Cluster {
 	/// For a session the embedder accepts itself, such as one on a transport the
 	/// relay has no listener for: take the lease from [`auth::Auth::admit`], or from
 	/// [`auth::Lease::new`] for a grant the embedder decided, such as a `peer` grant
-	/// for a cluster peer it authenticated. Then take the session's count with
-	/// [`Observer::serve`](crate::shutdown::Observer::serve) before the SETUP reply,
-	/// and hold the session with [`connection::supervise`](crate::supervise),
-	/// which brings revocation, re-checks, and the shutdown drain's GOAWAY.
+	/// for a cluster peer it authenticated, then run the session with
+	/// [`Admitted::serve`].
 	///
-	/// The origins are fixed to the admitted grant, so they enforce it from the first
-	/// request. The relay's own listeners widen them to every path instead, since a
-	/// network session also checks each request against its live grant, which an
-	/// in-band AUTH may change; an embedder's session has no such check until a
-	/// re-check re-authorizes it. A re-check narrows the session in place, but a grant
-	/// wider than the admitted one takes a new session.
+	/// The origins are fixed to the admitted grant. The relay's own listeners widen
+	/// them to every path instead, leaving each request to the session's check against
+	/// its live grant, so an in-band AUTH can widen what the session reaches. An
+	/// embedder's session is checked the same way, but its fixed origins bound it: a
+	/// re-check or in-band AUTH narrows what it reaches in place, and a grant wider than
+	/// the admitted one takes a new session.
 	///
 	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
 	/// `request` asks for nor, without one, either direction.
@@ -2183,6 +2259,8 @@ impl Cluster {
 			publisher,
 			subscriber,
 			stats,
+			shutdown: self.shared.shutdown.clone(),
+			own_node: self.origin.node(),
 		})
 	}
 

@@ -868,6 +868,16 @@ impl crate::incoming::Incoming for Request {
 		self
 	}
 
+	fn without_publisher(mut self) -> Self {
+		self.handshake = self.handshake.without_publisher();
+		self
+	}
+
+	fn without_subscriber(mut self) -> Self {
+		self.handshake = self.handshake.without_subscriber();
+		self
+	}
+
 	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)> {
 		let Self {
 			handle,

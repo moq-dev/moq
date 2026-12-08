@@ -201,6 +201,7 @@ impl<R: Incoming> Serving<R> {
 			subscriber,
 			stats,
 			limits,
+			..
 		} = admitted;
 
 		// Accept the connection.
@@ -208,15 +209,17 @@ impl<R: Incoming> Serving<R> {
 		// We publish the tracks the client is allowed to subscribe to.
 		// We subscribe to the tracks the client is allowed to publish.
 		//
-		// moq-net defaults the unset side to a fresh no-op origin, which is fine for a
-		// publish-only or subscribe-only session.
-		let mut request = request.with_stats(stats).with_limits(limits);
-		if let Some(subscriber) = subscriber {
-			request = request.with_publisher(subscriber);
-		}
-		if let Some(publisher) = publisher {
-			request = request.with_subscriber(publisher);
-		}
+		// A side the grant does not allow is cleared, never left to whatever the
+		// server's config set, so a publish-only session cannot read.
+		let request = request.with_stats(stats).with_limits(limits);
+		let request = match subscriber {
+			Some(subscriber) => request.with_publisher(subscriber),
+			None => request.without_publisher(),
+		};
+		let mut request = match publisher {
+			Some(publisher) => request.with_subscriber(publisher),
+			None => request.without_subscriber(),
+		};
 		// A grant that no longer holds is refused, so the session records why it ended.
 		let lease = match lease.preparing(request.auth(), request.requests(), request.role()) {
 			Ok(lease) => lease,

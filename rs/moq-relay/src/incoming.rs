@@ -71,6 +71,10 @@ pub(crate) trait Incoming: Sized {
 	fn with_limits(self, limits: moq_net::session::Limits) -> Self;
 	fn with_publisher(self, publish: moq_net::origin::Consumer) -> Self;
 	fn with_subscriber(self, subscribe: moq_net::origin::Producer) -> Self;
+	/// Publish nothing, clearing any origin the server's config set.
+	fn without_publisher(self) -> Self;
+	/// Subscribe to nothing, clearing any origin the server's config set.
+	fn without_subscriber(self) -> Self;
 
 	/// Answer the SETUP. A MoQ failure comes back as a bare [`moq_net::Error`].
 	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)>;
@@ -148,6 +152,14 @@ impl Incoming for moq_tokio::server::Request {
 		moq_tokio::server::Request::with_subscriber(self, subscribe)
 	}
 
+	fn without_publisher(self) -> Self {
+		moq_tokio::server::Request::without_publisher(self)
+	}
+
+	fn without_subscriber(self) -> Self {
+		moq_tokio::server::Request::without_subscriber(self)
+	}
+
 	async fn ok(self) -> anyhow::Result<(moq_net::Session, Self::Driver)> {
 		match moq_tokio::server::Request::ok(self).await {
 			Ok(session) => Ok((session, ())),
@@ -219,6 +231,16 @@ impl Incoming for Accepted {
 
 	fn with_subscriber(mut self, subscribe: moq_net::origin::Producer) -> Self {
 		self.handshake = self.handshake.with_subscriber(subscribe);
+		self
+	}
+
+	fn without_publisher(mut self) -> Self {
+		self.handshake = self.handshake.without_publisher();
+		self
+	}
+
+	fn without_subscriber(mut self) -> Self {
+		self.handshake = self.handshake.without_subscriber();
 		self
 	}
 

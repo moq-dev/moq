@@ -3,14 +3,15 @@
 //! [`Cluster::peer_link`](moq_relay::cluster::Cluster::peer_link), and the accepting
 //! side admits the session under a grant naming the link, through a lease,
 //! [`Cluster::scope`](moq_relay::cluster::Cluster::scope), and
-//! [`supervise`](moq_relay::supervise).
+//! [`Admitted::serve`](moq_relay::cluster::Admitted::serve).
 
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use moq_auth::Link;
 use moq_net::frame::Frame;
-use moq_net::transport::memory;
+use moq_net::transport::{memory, poll};
 use moq_relay::cluster::{self, Cluster, PeerLink};
 use moq_relay::{auth, shutdown};
 
@@ -54,38 +55,43 @@ impl Node {
 			.expect("create broadcast")
 	}
 
-	/// Accepts `link` as a session under a grant to everything that names `granted`,
-	/// as an embedder does: a lease, [`Cluster::scope`], a drain count taken before
-	/// the SETUP reply, and [`moq_relay::supervise`]. Returns the session's limits.
+	/// Accepts `link` as a session under a grant to everything that names `granted`.
+	/// Returns the session's limits.
 	fn accept(&self, link: memory::Session, granted: Option<Link>) -> moq_net::session::Limits {
 		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		grant.link = granted;
+		let server = moq_net::Server::new().with_versions(newest().into());
+		self.serve(link, grant, None, server).0
+	}
+
+	/// Accepts `link` from `server` under `grant`, as an embedder does: a lease,
+	/// [`Cluster::scope`], and [`Admitted::serve`](cluster::Admitted::serve). Returns
+	/// the session's limits and what `serve` returned.
+	fn serve(
+		&self,
+		link: memory::Session,
+		grant: moq_auth::Grant,
+		role: Option<moq_auth::Role>,
+		server: moq_net::Server,
+	) -> (
+		moq_net::session::Limits,
+		kio::clock::sim::JoinHandle<anyhow::Result<()>>,
+	) {
 		let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).expect("lease");
-		let request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
+		let mut request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
+		request.role = role;
 		let admitted = self.cluster.scope(lease, &request).expect("scoped");
-		let limits = admitted.limits;
-		let shutdown = self.shutdown.clone();
+		let limits = admitted.limits();
 		// The accepting side runs on its own task: from lite-05 on, the SETUP it waits
 		// for is written by the dialer's driver, which runs once `connect` returns.
-		drop(kio::clock::sim::spawn(async move {
-			let server = moq_net::Server::new().with_versions(newest().into());
+		let served = kio::clock::sim::spawn(async move {
 			let handshake = server
 				.handshake(moq_net::clock::Instant::now(), link)
 				.await
 				.expect("handshake");
-			let serving = shutdown.serve();
-			let mut handshake = handshake.with_stats(admitted.stats).with_limits(admitted.limits);
-			if let Some(subscriber) = admitted.subscriber {
-				handshake = handshake.with_publisher(subscriber);
-			}
-			if let Some(publisher) = admitted.publisher {
-				handshake = handshake.with_subscriber(publisher);
-			}
-			let (session, driver) = handshake.ok().await.expect("accepted link");
-			drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
-			let _ = moq_relay::supervise(session, admitted.lease, serving, None).await;
-		}));
-		limits
+			admitted.serve(handshake, None).await
+		});
+		(limits, served)
 	}
 
 	/// Dials `acceptor` over a fresh in-memory session, this side running a
@@ -294,4 +300,222 @@ async fn a_dialed_link_leaves_the_drain_once_accepted_sessions_have() {
 	let left = left.lock().unwrap().expect("the client left");
 	assert!(closed >= left, "the link closed before the accepted session left");
 	assert!(closed.saturating_duration_since(started) < DRAIN / 2);
+}
+
+/// A session admitted to publish only reads nothing, even from a [`moq_net::Server`]
+/// that publishes an origin to every session by default: neither under a grant that
+/// may only publish, nor as a publisher under a grant that may also read, where only
+/// the cleared origin keeps the default from it.
+#[kio::test]
+async fn a_publisher_reads_nothing_through_a_default_origin() {
+	let all = moq_auth::Prefix::all;
+	for (grant, role) in [
+		(moq_auth::Grant::new(all(), moq_auth::Prefixes::new()), None),
+		(moq_auth::Grant::new(all(), all()), Some(moq_auth::Role::Publisher)),
+	] {
+		let relay = Node::new();
+		let default = moq_relay::sim::origin();
+		let _secret = default
+			.route("secret", moq_net::origin::RouteOptions::default())
+			.expect("create broadcast");
+
+		let version = newest();
+		let mut config = memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (dialing, accepting) = memory::pair(config);
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_publisher(&default);
+		let (_, _served) = relay.serve(accepting, grant, role, server);
+
+		let mine = moq_relay::sim::origin();
+		let _mine = mine
+			.route("mine", moq_net::origin::RouteOptions::default())
+			.expect("create broadcast");
+		let seen = moq_relay::sim::origin();
+		let learned = record(seen.consume().with_hidden(true).routes());
+		let (_session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(mine.consume())
+			.with_subscriber(seen.clone())
+			.connect(moq_net::clock::Instant::now(), dialing)
+			.await
+			.expect("connect");
+		drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+
+		// The session runs: what the client publishes reaches the relay.
+		routed(&relay.cluster.origin, "mine").await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let learned = learned.lock().unwrap();
+		assert!(
+			!learned.iter().any(|(path, _)| path == "secret"),
+			"{role:?}: a publisher read the server's default origin: {learned:?}"
+		);
+	}
+}
+
+/// The accepting half of an in-memory link whose peer never reads what this side
+/// writes on the streams it accepts, as a client withholding flow control.
+struct Unread(memory::Session);
+
+/// A stream [`Unread`] accepted: every write waits forever.
+struct UnreadSend(memory::SendStream);
+
+impl poll::SendStream for UnreadSend {
+	type Error = memory::Error;
+	type Group = poll::Ungrouped;
+	type Offset = u64;
+
+	fn offset(&self) -> u64 {
+		self.0.offset()
+	}
+
+	fn poll_write(&mut self, _: &kio::Waiter, _: &[u8]) -> Poll<Result<usize, memory::Error>> {
+		Poll::Pending
+	}
+
+	fn set_priority(&mut self, priority: i64) {
+		self.0.set_priority(priority);
+	}
+
+	fn set_group(&mut self, group: &poll::Ungrouped) {
+		match *group {}
+	}
+
+	fn finish(&mut self) -> Result<(), memory::Error> {
+		self.0.finish()
+	}
+
+	fn reset(&mut self, code: u32) {
+		self.0.reset(code);
+	}
+
+	fn reset_at(&mut self, offset: &u64, code: u32) {
+		self.0.reset_at(offset, code);
+	}
+
+	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), memory::Error>> {
+		self.0.poll_closed(waiter)
+	}
+}
+
+impl poll::Session for Unread {
+	type SendStream = UnreadSend;
+	type RecvStream = memory::RecvStream;
+	type Error = memory::Error;
+
+	fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<memory::RecvStream, memory::Error>> {
+		self.0.poll_accept_uni(waiter)
+	}
+
+	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(UnreadSend, memory::RecvStream), memory::Error>> {
+		self.0
+			.poll_accept_bi(waiter)
+			.map_ok(|(send, recv)| (UnreadSend(send), recv))
+	}
+
+	fn poll_open_uni(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<UnreadSend, memory::Error>> {
+		self.0.poll_open_uni(waiter, options).map_ok(UnreadSend)
+	}
+
+	fn poll_open_bi(
+		&self,
+		waiter: &kio::Waiter,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Poll<Result<(UnreadSend, memory::RecvStream), memory::Error>> {
+		self.0
+			.poll_open_bi(waiter, options)
+			.map_ok(|(send, recv)| (UnreadSend(send), recv))
+	}
+
+	fn send_group(&self, priority: i64) -> Option<poll::Ungrouped> {
+		self.0.send_group(priority)
+	}
+
+	fn send_datagram(
+		&self,
+		payload: bytes::Bytes,
+		options: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Result<(), memory::Error> {
+		self.0.send_datagram(payload, options)
+	}
+
+	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, memory::Error>> {
+		self.0.poll_recv_datagram(waiter)
+	}
+
+	fn max_datagram_size(&self) -> usize {
+		self.0.max_datagram_size()
+	}
+
+	fn protocol(&self) -> Option<&str> {
+		self.0.protocol()
+	}
+
+	fn address(&self) -> moq_net::transport::Address {
+		self.0.address()
+	}
+
+	fn close(&self, code: u32, reason: &str) {
+		self.0.close(code, reason);
+	}
+
+	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<memory::Error> {
+		self.0.poll_closed(waiter)
+	}
+}
+
+/// A moq-lite-02 client that never takes the SETUP reply ends at the drain deadline:
+/// the session is counted before the reply, and the reply is abandoned then, so the
+/// drain returns on time even with the server's own accept timeout far later.
+#[kio::test]
+async fn a_stalled_setup_reply_ends_at_the_drain_deadline() {
+	let relay = Node::new();
+	let version: moq_net::Version = "moq-lite-02".parse().unwrap();
+	let mut config = memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (dialing, accepting) = memory::pair(config);
+	let server = moq_net::Server::new()
+		.with_versions(version.into())
+		.with_timeout(Some(DRAIN * 10));
+	let grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+	let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).expect("lease");
+	let request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
+	let admitted = relay.cluster.scope(lease, &request).expect("scoped");
+	let served = kio::clock::sim::spawn(async move {
+		let handshake = server
+			.handshake(moq_net::clock::Instant::now(), Unread(accepting))
+			.await
+			.expect("handshake");
+		admitted.serve(handshake, None).await
+	});
+	drop(kio::clock::sim::spawn(async move {
+		let _ = moq_net::Client::new()
+			.with_versions(version.into())
+			.connect(moq_net::clock::Instant::now(), dialing)
+			.await;
+	}));
+
+	// Counted while the reply is stuck.
+	let mut tally = relay.shutdown.clone();
+	kio::clock::timeout(TIMEOUT, async {
+		while tally.tally().open < 1 {
+			tally.changed().await;
+		}
+	})
+	.await
+	.expect("the session was never counted");
+
+	let started = kio::clock::Instant::now();
+	relay.trigger.start();
+	kio::clock::timeout(DRAIN + Duration::from_secs(1), relay.shutdown.drained())
+		.await
+		.expect("a stalled SETUP reply held the drain past its deadline");
+	assert!(started.elapsed() >= DRAIN, "drained before the deadline");
+	let served = served.await.expect("serve task");
+	assert!(served.is_err(), "a stalled reply was answered");
 }
