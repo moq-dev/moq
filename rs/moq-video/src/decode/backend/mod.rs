@@ -339,7 +339,6 @@ const NAMED_ONLY: &[Candidate] = &[
 		open: probe::Refusing::open,
 		drives: Drives::Own,
 	},
-	#[cfg(not(apple))]
 	Candidate {
 		name: probe::BLOCKING_FLUSH_NAME,
 		supports: |c| matches!(c, Codec::H264),
