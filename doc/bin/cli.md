@@ -579,7 +579,8 @@ time, as RTMP and browser publishers do, trails by the video's send-ahead on
 top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
-a stalled group once a newer one is ready.
+a stalled group once a newer one is ready. `export ts --passthrough --rtp` needs a
+nonzero delay to pace its datagrams by.
 FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
@@ -595,8 +596,9 @@ re-anchored clock has settled, a track that does while the others keep sending,
 or one that keeps falling further behind, ends the export with an error, so a
 supervisor can restart it.
 
-`export ts --passthrough` writes the source's packets back out unchanged; see
-[passthrough](/bin/ts#passthrough-mode).
+`export ts --passthrough` writes the source's packets back out unchanged, or
+with `--rtp udp://HOST:PORT --rtp-rate BPS` sends them as RTP for an ST 2022-7
+pair; see [passthrough](/bin/ts#passthrough-mode).
 
 A stdout export ends when its catalog ends and its media has drained, so
 finishing only the media tracks leaves it waiting for catalog updates.
@@ -648,7 +650,7 @@ viewer could publish beneath: a segment holding `*`, or past 32 segments.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports. `play --echo <name>` also reports decoder and playout counters.
+exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
 Archive imports replay the recorded tracks verbatim, including any publisher
