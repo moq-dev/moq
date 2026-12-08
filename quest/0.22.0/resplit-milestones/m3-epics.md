@@ -3,16 +3,9 @@
 ## Goal
 
 Every unclaimed quest in `quest/m1/` (4 files) and every unclaimed non-release
-<<<<<<< HEAD:quest/0.22.0/resplit-milestones/m3-epics.md
-epic in `quest/m3/` (32 epics, excluding `quest/m3/release/`) whose `Required`
-prerequisites have moved or sit in the same batch is classified and moved into
-`0`, `0.22.0`, `0.22.x`, `0.23`, `0.24`, or `parked`.
-=======
 epic in `quest/m3/` (listed under Scope, excluding `quest/m3/release/`) whose
-`Required` prerequisites have moved or sit in the same batch is classified and moved into
-`0-urgent`, `0.22.x`, `0.22.x-later`, `0.23.0`, `0.23.0-wire`, `0.24.0`, or
-`parked`.
->>>>>>> 7a9b6bbae86fb419cdef76e837194895167e278e:quest/0.22.x/resplit-milestones/m3-epics.md
+`Required` prerequisites have moved or sit in the same batch is classified and
+moved into `0`, `0.22.0`, `0.22.x`, `0.23`, `0.24`, or `parked`.
 
 ## Plan
 
