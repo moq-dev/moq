@@ -167,9 +167,10 @@ pub enum Error {
 		limit: f64,
 	},
 
-	/// An export's source fell a delay behind again, and stayed there as a pause does, before
-	/// the clock re-acquired on its last lag had steered once.
-	#[error("the source keeps falling behind the delay after the clock re-acquired on its lag")]
+	/// An export's source fell a delay behind in a way re-anchoring the clock cannot fix: again
+	/// before the clock re-anchored on its last lag had steered, on some tracks while the others
+	/// kept sending, or further with every frame.
+	#[error("the source fell behind the delay in a way re-anchoring the clock cannot fix")]
 	Lag,
 
 	/// A publisher an export handed off from queued media after its handoff deadline.

@@ -571,8 +571,9 @@ than the delay and resumes where it stopped loses nothing: the export holds its
 late frames for up to the delay, then re-anchors the clock a delay behind the
 frames after the pause. A stall whose backlog catches up keeps the clock and
 drops what it made late. A source that falls that far behind again before the
-re-anchored clock has settled, or a track that does while the others keep
-sending, ends the export with an error, so a supervisor can restart it.
+re-anchored clock has settled, a track that does while the others keep sending,
+or one that keeps falling further behind, ends the export with an error, so a
+supervisor can restart it.
 
 `export ts --passthrough` writes the source's packets back out unchanged; see
 [passthrough](/bin/ts#passthrough-mode).

@@ -16,9 +16,10 @@ pub(crate) enum Error {
 	/// The source's clock runs further off ours than the output's may follow.
 	#[error("the source's clock runs {ppm:+.1} ppm off ours, past the {limit:.0} ppm the output's may follow")]
 	Drift { ppm: f64, limit: f64 },
-	/// The source fell a delay behind again, and stayed there as a pause does, before the clock
-	/// re-acquired for its last lag had steered once.
-	#[error("the source keeps falling behind the delay after the clock re-acquired on its lag")]
+	/// The source fell a delay behind in a way re-acquiring the clock cannot fix: again before the
+	/// clock re-acquired on its last lag had steered, on some tracks while the others kept
+	/// sending, or further with every frame.
+	#[error("the source fell behind the delay in a way re-anchoring the clock cannot fix")]
 	Lag,
 	/// A publisher handed off from queued a frame after its handoff deadline.
 	#[error("a retired publisher queued after its handoff deadline")]

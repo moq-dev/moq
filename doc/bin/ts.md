@@ -249,9 +249,9 @@ late frames for up to `--delay` to tell the pause from a network stall, then
 re-anchors its clock a delay behind the frames after it, so the output pauses
 where the source did. A stall whose backlog catches up instead keeps the clock
 and drops what it made late. A source that falls that far behind again before
-the re-anchored clock has settled, or a track that does while the others keep
-sending, ends the export with an error, so a supervisor can restart it rather
-than lose every frame.
+the re-anchored clock has settled, a track that does while the others keep
+sending, or one that keeps falling further behind, ends the export with an
+error, so a supervisor can restart it rather than lose every frame.
 
 Damage in the source is the importer's concern, not MoQ's. In semantic mode a
 lost packet, or one the receiver flagged with the transport error indicator, is
