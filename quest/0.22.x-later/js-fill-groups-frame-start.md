@@ -2,7 +2,7 @@
 
 ## Goal
 
-`@moq/net` exposes `FillGroups.frameStart(key: bigint): number`, mirroring Rust's `FillGroups::frame_start`, gives fill handlers a public way to accept a flight's group from that frame as the `## Waiting` decision settles, and retires the internal `flightFrame`/`acceptFlight` hooks from [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (merged).
+`@moq/net` exposes `FillGroups.frameStart(key: bigint): number`, mirroring Rust's `FillGroups::frame_start`, gives fill handlers a public way to accept a flight's group from that frame as the `## Waiting` decision settles, retiring the internal `flightFrame`/`acceptFlight` hooks unless that decision keeps them, from [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) (merged).
 
 ## Plan
 
@@ -10,7 +10,7 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [moq-dev/moq#10999](https://g
 - ✅ Plan in `0.22.x-later` waiting on [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990) as an additive public API (rejected: closing and keeping internal flight hooks; changing `FillGroups.start` to a `Position` in `0.23.0`).
 
 Implementation guidance:
-- Mirror Rust's `rs/moq-net/src/model/track/fill.rs:1191-1193,1227-1229,1717-1730` (`FillGroups::frame_start` and automatic flight start inside `FillGroups::accept`):
+- Mirror Rust's `rs/moq-net/src/model/track/fill.rs:1191-1193,1227-1229,1717-1730` (`FillGroups::frame_start`; Rust's automatic flight start inside `FillGroups::accept` waits on the `## Waiting` decision):
   - Add `frameStart(key: bigint): number` to `FillGroups` in `js/net/src/fill.ts` returning the rider's starting frame for `key` (0 for keys after the start group).
   - Replace the internal `acceptFlight`/`flightFrame` hooks from `#10990` with the public accept shape the `## Waiting` decision picks. Until it is settled, `FillGroups.accept(key, info?)` keeps starting from frame 0, which existing handlers (such as the archive handler) rely on.
 - Add unit tests exercising a fill handler opening a flight at a non-zero `frameStart(key)` and verifying zero-frame behavior on subsequent groups.
