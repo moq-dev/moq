@@ -37,8 +37,8 @@ ops bucket). The [questline](/quest/README.md) states the rule.
 
 Moved here: audit-instructions, front-drop-with-next-group, go-module-proxy,
 mediacodec-resume-after-flush, owed-group-pass-over,
-quic-ack-packing-and-pto-duplication, quic-path-return, split-moq-net-tests,
-tracks-limit, ts-unpadded-audio-buffer, and vr-demo-try from m1;
+quic-ack-packing-and-pto-duplication, quic-path-return, split-moq-net-tests
+(deleted 2026-12-07, its remaining move did not pay), tracks-limit, ts-unpadded-audio-buffer, and vr-demo-try from m1;
 js-listing-synced-order and release-attest-backport from m0; and
 hls-group-end-timing from m2.
 

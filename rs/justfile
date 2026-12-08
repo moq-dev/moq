@@ -251,11 +251,9 @@ x11-bench-ci:
 # moq-video's MediaCodec code is `#[cfg(target_os = "android")]`. Needs an NDK,
 # which the dev shell lacks, so android.yml runs it outside Nix with the
 # workspace-hack disabled (`cargo hakari disable && cargo update --workspace`).
-# Do the same locally, then restore Cargo.lock and rs/workspace-hack. `check` rather
-# than a denying clippy: the capture plumbing is dead on a target without a
-# capture backend.
+# Do the same locally, then restore Cargo.lock and rs/workspace-hack.
 
-# Compile the Android backends, which the host-target check skips, and assert the
+# Lint the Android backends, which the host-target clippy skips, and assert the
 # moq-ffi library links logcat (`Log::init` is silent on Android without it) and
 # MediaCodec (without it, video falls back to OpenH264), and carries its whole
 # C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
@@ -264,7 +262,7 @@ x11-bench-ci:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType

@@ -234,6 +234,44 @@ export const RequestSchema = z.discriminatedUnion("event", [
 export type Request = z.infer<typeof RequestSchema>;
 
 /**
+ * The fields of a {@link Grant} as the wire spells them, before {@link GrantSchema} checks them.
+ * `corpus.test.ts` checks its keys, read through {@link GrantSchema}'s input, against the corpus
+ * `fields` list Rust checks too. Not exported: `index.ts` re-exports this module with `*`.
+ */
+const GrantWireSchema = z.strictObject({
+	/** What the session may publish, relative to the root; see {@link PublishSchema}. */
+	publish: z.optional(PublishSchema),
+	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
+	subscribe: z.optional(WrittenAccessSchema),
+	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
+	root: z.optional(z.string()),
+	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
+	mounts: z.optional(z.record(z.string(), z.string())),
+	/** When the session closes, as whole unix seconds. */
+	expires: z.optional(UnixSecondsSchema),
+	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
+	revalidate: z.optional(z.int().check(z.positive())),
+	/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
+	tier: z.optional(TierSchema),
+	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
+	label: z.optional(PathSchema),
+	/**
+	 * How the session, another relay, links into the cluster; absent for a client. A `peer`'s
+	 * announcements entered the cluster elsewhere, and it discovers hidden routes without asking;
+	 * an `upstream` is a peer that is never offered a route learned from another upstream.
+	 * A client certificate alone is not a link.
+	 */
+	link: z.optional(LinkSchema),
+	/**
+	 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
+	 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
+	 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
+	 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
+	 */
+	peer: z.optional(z.boolean()),
+});
+
+/**
  * What a session may do, as the auth server answered.
  *
  * A 2xx carrying one of these admits; anything else refuses. A grant that names
@@ -254,50 +292,17 @@ export type Request = z.infer<typeof RequestSchema>;
  * beside any `link` for a relay before 0.22, as the Rust crate does; `peer: false` alone is dropped.
  */
 export const GrantSchema = z.pipe(
-	z
-		.strictObject({
-			/** What the session may publish, relative to the root; see {@link PublishSchema}. */
-			publish: z.optional(PublishSchema),
-			/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
-			subscribe: z.optional(WrittenAccessSchema),
-			/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
-			root: z.optional(z.string()),
-			/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
-			mounts: z.optional(z.record(z.string(), z.string())),
-			/** When the session closes, as whole unix seconds. */
-			expires: z.optional(UnixSecondsSchema),
-			/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
-			revalidate: z.optional(z.int().check(z.positive())),
-			/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
-			tier: z.optional(TierSchema),
-			/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
-			label: z.optional(PathSchema),
-			/**
-			 * How the session, another relay, links into the cluster; absent for a client. A `peer`'s
-			 * announcements entered the cluster elsewhere, and it discovers hidden routes without asking;
-			 * an `upstream` is a peer that is never offered a route learned from another upstream.
-			 * A client certificate alone is not a link.
-			 */
-			link: z.optional(LinkSchema),
-			/**
-			 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
-			 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
-			 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
-			 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
-			 */
-			peer: z.optional(z.boolean()),
-		})
-		.check(
-			z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
-				message: "a grant must name something",
-			}),
-			z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
-				message: "a grant that asks to be revalidated must expire",
-			}),
-			z.refine((grant) => grant.link === undefined || grant.peer !== false, {
-				message: "a grant that names a link must not say it is not a peer",
-			}),
-		),
+	GrantWireSchema.check(
+		z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
+			message: "a grant must name something",
+		}),
+		z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
+			message: "a grant that asks to be revalidated must expire",
+		}),
+		z.refine((grant) => grant.link === undefined || grant.peer !== false, {
+			message: "a grant that names a link must not say it is not a peer",
+		}),
+	),
 	z.transform(linked),
 );
 /** A value parsed by {@link GrantSchema}. */

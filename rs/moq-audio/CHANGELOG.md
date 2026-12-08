@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `Bus::tap` reads one source's own samples as `bus::Block`s stamped on the bus clock, as they enter the bus before the strip's sync delay, pan, gain, and mute, so a caller can time an event in that source (such as a clap, to calibrate `Strip::set_delay`). A tap that falls behind skips as a mix's `Reader` does; a source with no tap costs nothing extra.
 - `encode::Codec::Aac` encodes on Windows through Media Foundation's AAC encoder, in mono, stereo, or 5.1. A sample rate, layout, or bitrate outside the encoder's table is refused at construction, naming what it offers; an unset bitrate takes the lowest offered at or above 64 kbps per channel.
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
@@ -29,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stamps that stay over 100 ms behind for a second, such as a suspended host,
   re-anchor so the gap lands in the PTS; over 100 ms ahead, input is dropped
   until they catch up.
+- `encode::Options::clock` takes an `encode::Clock`: `Host` gives an
+  application running its own capture loop the same drift correction as
+  `publish_capture`, with `Producer::new` or `Producer::requested` and each
+  buffer stamped with its capture time on the host clock, and needs no
+  `capture` feature. `Samples`, the default, advances by the sample count.
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.

@@ -34,7 +34,6 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 ## Required
 
 - [Release cut](/quest/m3/release/cut.md) - `0.22.0` ships before this breaking crate split starts
-- [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - moves black-box suites out of `moq-net`'s unit-test target before the wire code moves (the inline tests already live in their own files since [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872))
 - [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - extracts `kixel-net` below `moq-net` and decouples `Session` before moving MoQ wire/session engines up into `moq-wire`
 
 ## Related

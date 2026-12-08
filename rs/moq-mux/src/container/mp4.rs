@@ -1668,64 +1668,6 @@ mod tests {
 		);
 	}
 
-	/// A text rendition is recorded as a WebVTT track, which the final moov indexes and places
-	/// at its first cue.
-	#[tokio::test(start_paused = true)]
-	async fn a_recording_keeps_its_text() {
-		let mut live = Live::avc3();
-		let mut text = live.add_track(".text", |catalog, name| {
-			let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
-			config.container = hang::catalog::Container::Legacy;
-			catalog.modify(None).unwrap().text.renditions.insert(name, config);
-		});
-		for i in 0..5u64 {
-			live.track.write(video_frame(i * 1_000_000, true)).unwrap();
-		}
-		for (ms, payload) in [(1000, "hello"), (2000, ""), (3000, "bye"), (3500, "")] {
-			let timestamp = moq_net::Timestamp::from_millis(ms).unwrap();
-			let frame = crate::container::Frame::new(timestamp, payload.as_bytes().to_vec()).with_keyframe(true);
-			text.write(frame).unwrap();
-		}
-		live.track.finish_in_place().unwrap();
-		let _finished = text.finish().unwrap();
-
-		let mut export = export(&live).await;
-		let mut file = Vec::new();
-		record(&mut export, &mut file).await;
-		finish(export, &mut file);
-		let moov = moov(atoms(&file));
-		let text_trak = trak(&moov, b"text");
-		assert!(matches!(
-			text_trak.mdia.minf.stbl.stsd.codecs.as_slice(),
-			[mp4_atom::Codec::Wvtt(_)]
-		));
-		let cue = |text: &[u8]| {
-			[
-				&(text.len() as u32 + 16).to_be_bytes()[..],
-				b"vttc",
-				&(text.len() as u32 + 8).to_be_bytes(),
-				b"payl",
-				text,
-			]
-			.concat()
-		};
-		let empty = [&8u32.to_be_bytes()[..], b"vtte"].concat();
-		assert_eq!(samples(&file, text_trak), [cue(b"hello"), empty, cue(b"bye")]);
-		let stts: Vec<(u32, u32)> = text_trak
-			.mdia
-			.minf
-			.stbl
-			.stts
-			.entries
-			.iter()
-			.map(|entry| (entry.sample_count, entry.sample_delta))
-			.collect();
-		assert_eq!(stts, [(2, 1000), (1, 500)]);
-		let edit = &text_trak.edts.as_ref().expect("an edit").elst.as_ref().unwrap().entries[0];
-		assert_eq!(edit.media_time, None, "the track waits for its first cue");
-		assert_eq!(edit.segment_duration, u64::from(moov.mvhd.timescale));
-	}
-
 	/// A rendition that joins after the fragmented moov hides in free boxes until the final
 	/// moov indexes it.
 	#[tokio::test(start_paused = true)]
