@@ -3,8 +3,8 @@
 ## Goal
 
 Every unclaimed quest in `quest/m1/` (4 files) and every unclaimed non-release
-epic in `quest/m3/` (32 epics, excluding `quest/m3/release/`) whose `Required`
-prerequisites have moved or sit in the same batch is classified and moved into
+epic in `quest/m3/` (listed under Scope, excluding `quest/m3/release/`) whose
+`Required` prerequisites have moved or sit in the same batch is classified and moved into
 `0-urgent`, `0.22.x`, `0.22.x-later`, `0.23.0`, `0.23.0-wire`, `0.24.0`, or
 `parked`.
 
