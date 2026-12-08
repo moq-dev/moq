@@ -231,8 +231,9 @@ credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
 cannot verify a presented token; both refuse it as unsupported. A session an
-[embedded transport](#embedded-transports) verified accepts in-band tokens, and
-each `attach` carries the connection's `identity` beside the attached `token`. On moq-transport,
+[embedded transport](#embedded-transports) verified accepts in-band tokens only
+under a decider that verifies tokens; identity alone does not change the refusal for
+public rules. Each `attach` carries the connection's `identity` beside the attached `token`. On moq-transport,
 a request's `AUTHORIZATION TOKEN` is a session credential. Each distinct token on a
 `SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, or `SUBSCRIBE_NAMESPACE`, or on a
 `REQUEST_UPDATE` for one, is verified once per session, and its grant joins the
