@@ -768,6 +768,7 @@ struct Ways<N> {
 
 /// What changed at a router since its caller last asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Changes<I> {
 	/// The forwarding nodes whose selected route changed.
 	pub routes: BTreeSet<NodeName>,
@@ -789,6 +790,7 @@ impl<I> Default for Changes<I> {
 
 /// One claim a request for a broadcast may follow from a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Way<N, A> {
 	/// The forwarding node that announces the claim.
 	pub origin: NodeName,

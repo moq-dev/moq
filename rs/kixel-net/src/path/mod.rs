@@ -9,7 +9,7 @@
 mod parts;
 mod prefix;
 
-pub use parts::{Parts, escape, is_segment, parts, unescape};
+pub use parts::{Parts, escape, parts, unescape};
 pub use prefix::{InvalidPrefix, Prefix, Prefixes};
 
 use std::fmt::{self, Display};
@@ -304,12 +304,39 @@ impl Path {
 	/// ```
 	pub fn head(&self, n: usize) -> Option<Path> {
 		let end = self.head_len(n)?;
-		let s = self.as_str();
-		// A run of whole segments of a valid path is itself valid.
-		Some(match &self.0 {
-			Repr::Static(s) => Path(Repr::Static(&s[..end])),
-			_ => Path(Repr::copy_bounded(&s[..end])),
+		Some(self.slice_to(end))
+	}
+
+	/// The first `n` segments joined with `rest`, built with at most one allocation, or
+	/// `None` if the path has fewer than `n` segments. Fails like [`Path::join`].
+	///
+	/// # Examples
+	/// ```
+	/// use kixel_net::Path;
+	///
+	/// let path = Path::from_static("foo/bar/baz");
+	/// let rest = Path::from_static("qux");
+	/// assert_eq!(path.head_join(2, &rest).unwrap()?.as_str(), "foo/bar/qux");
+	/// assert_eq!(path.head_join(0, &rest).unwrap()?.as_str(), "qux");
+	/// assert!(path.head_join(4, &rest).is_none());
+	/// # Ok::<(), kixel_net::path::Error>(())
+	/// ```
+	pub fn head_join(&self, n: usize, rest: &Path) -> Option<Result<Path, Error>> {
+		let end = self.head_len(n)?;
+		Some(match (end == 0, rest.is_empty()) {
+			(true, _) => Ok(rest.clone()),
+			(false, true) => Ok(self.slice_to(end)),
+			(false, false) => Self::concat(&self.as_str()[..end], rest.as_str()),
 		})
+	}
+
+	// The first `end` bytes, which end on a segment boundary.
+	fn slice_to(&self, end: usize) -> Path {
+		// A run of whole segments of a valid path is itself valid.
+		match &self.0 {
+			Repr::Static(s) => Path(Repr::Static(&s[..end])),
+			_ => Path(Repr::copy_bounded(&self.as_str()[..end])),
+		}
 	}
 
 	/// The remainder after skipping the first `n` segments, or `None` if the path has fewer.

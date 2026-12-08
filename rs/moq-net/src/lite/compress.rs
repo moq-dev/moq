@@ -48,8 +48,7 @@ fn resolve(base: Option<&Path>, path: PathRef) -> Result<Option<Path>, Error> {
 		return Ok(Some(path.rest));
 	};
 	let keep = usize::try_from(path.keep).map_err(|_| Error::ProtocolViolation)?;
-	let head = base.head(keep).ok_or(Error::ProtocolViolation)?;
-	let suffix = head.join(&path.rest);
+	let suffix = base.head_join(keep, &path.rest).ok_or(Error::ProtocolViolation)?;
 	Ok(suffix
 		.ok()
 		.filter(|suffix| crate::path::wire_depth(suffix) <= Path::MAX_PARTS))
