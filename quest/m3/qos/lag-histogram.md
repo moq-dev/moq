@@ -97,12 +97,9 @@ mid-group counting only the unacknowledged frames as `dropped`, an
 unsupported backend leaving both fields absent, and a far-future timestamp
 clearing at the next group.
 
-Public API: additive `Traffic` fields (reusing `stats::Histogram` from `qos-publisher-timeliness.md`). Wire: the stats JSON gains the egress fields.
+Public API: additive `Traffic` fields reusing `moq_net::stats::Histogram`
+and its edges, which publisher timeliness added, re-exported by `moq-stats`. Wire: the stats JSON gains the egress fields.
 Update `doc/concept/stats.md` and the stats section of
 `doc/bin/relay/config.md`.
 
 Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and remaining quests): [moq-dev/moq#8266](https://github.com/moq-dev/moq/pull/8266) makes `stats::Registry::report` take `now` and the handle's arguments `#[non_exhaustive]` before the cut, so this adds fields and is not breaking.
-
-## Required
-
-- [Publisher timeliness at relay ingest](/quest/m3/qos-publisher-timeliness.md) - introduces the shared `stats::Histogram` type and bucket edges reused here

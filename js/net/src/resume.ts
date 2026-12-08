@@ -48,6 +48,7 @@
  */
 import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { type Dispose, type Getter, race, Signal } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import * as broadcast from "./broadcast.ts";
 import { Delivered } from "./delivered.ts";
 import { samePlaced } from "./demand.ts";
@@ -513,9 +514,14 @@ interface Copy {
  * copy parks past the end of a bounded window: the logical reader judges that end across its
  * copies; see {@link Reader.exhausted}.
  */
-function subscribe(wire: BroadcastWire, name: string, subscription: track.Subscription): track.Subscriber {
+function subscribe(
+	wire: BroadcastWire,
+	name: string,
+	subscription: track.Subscription,
+	audience: Audience | undefined,
+): track.Subscriber {
 	try {
-		return hooks.parked(wire.subscribe(name, subscription));
+		return hooks.parked(wire.subscribe(name, subscription, audience));
 	} catch (err) {
 		const failed = hooks.pendingTrack(name);
 		hooks.abortTrack(failed, err instanceof Error ? err : new Error(String(err)));
@@ -642,10 +648,22 @@ class Reader implements ResumeSource {
 	#record: (info: track.Info, source: Source) => void;
 	/** The first frame of each group the reader reads whole from, applied to every copy; see `hooks.wholeGroups`. */
 	#whole?: (key: bigint) => number | undefined;
+	/** The connection whose subscription this is, which every copy counts in. */
+	readonly #audience?: Audience;
 
-	/** `parent` is the newest copy of the reader this one forks, if any. */
-	constructor(route: Route, shell: ResumeShell, record: (info: track.Info, source: Source) => void, parent?: Copy) {
+	/**
+	 * `parent` is the newest copy of the reader this one forks, if any; `audience` is the connection
+	 * whose subscription this is, which every copy counts in.
+	 */
+	constructor(
+		route: Route,
+		shell: ResumeShell,
+		record: (info: track.Info, source: Source) => void,
+		parent?: Copy,
+		audience?: Audience,
+	) {
 		this.route = route;
+		this.#audience = audience;
 		this.#shell = shell;
 		this.within = {
 			contains: (key) => this.#inWindow(key),
@@ -769,7 +787,7 @@ class Reader implements ResumeSource {
 			source,
 			// The wire request carries the floor from the first message: some sessions read the
 			// demand only once.
-			sub: subscribe(route.view(source), route.name, this.#wire(asked)),
+			sub: subscribe(route.view(source), route.name, this.#wire(asked), this.#audience),
 			...asked,
 			replaced: false,
 			lease: 0,
@@ -796,7 +814,7 @@ class Reader implements ResumeSource {
 			{
 				generation: serving.generation - 1,
 				source: incumbent,
-				sub: subscribe(route.view(incumbent), route.name, this.#wire(asked)),
+				sub: subscribe(route.view(incumbent), route.name, this.#wire(asked), this.#audience),
 				...asked,
 				replaced: true,
 				lease: 0,
@@ -821,7 +839,7 @@ class Reader implements ResumeSource {
 			const copy: Copy = {
 				generation: route.generation,
 				source,
-				sub: subscribe(route.view(source), route.name, this.#wire(asked)),
+				sub: subscribe(route.view(source), route.name, this.#wire(asked), this.#audience),
 				...asked,
 				replaced: false,
 				lease: 0,
@@ -1280,7 +1298,7 @@ class Reader implements ResumeSource {
 			{
 				generation: newest.generation,
 				source: newest.source,
-				sub: subscribe(this.route.view(newest.source), this.route.name, this.#wire(backfill)),
+				sub: subscribe(this.route.view(newest.source), this.route.name, this.#wire(backfill), this.#audience),
 				...backfill,
 				// Bounded from the start: everything it may deliver is older than what the reader
 				// already read, so it is waited for no longer than the reader's budget.
@@ -3378,7 +3396,7 @@ class Recover implements GroupRecover {
 	 * Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a group
 	 * it reset or dropped as too old may have been judged under: that verdict settles a reader only as a stale
 	 * drop does (see {@link settles}), and the route still delivers the group to a request under the
-	 * reader's own terms. A cache only makes things faster. Mirrors the Rust
+	 * reader's own terms: caching never breaks stream correctness. Mirrors the Rust
 	 * `Recover::outgrows_judging`.
 	 */
 	#outgrowsJudging(copy: Copy): boolean {
@@ -4349,13 +4367,14 @@ export class Front {
 	}
 
 	/** Subscribe the logical track `name`, or its metadata copy when `meta`. */
-	subscribe(name: string, options?: track.Subscription, meta = false): track.Subscriber {
+	subscribe(name: string, options?: track.Subscription, meta = false, audience?: Audience): track.Subscriber {
 		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 		const route = this.#route(name, meta);
 		const subscriber = hooks.resumeSubscriber(
 			name,
 			options,
-			(shell) => new Reader(route, shell, (info, source) => this.#record(name, info, source)),
+			(shell) =>
+				new Reader(route, shell, (info, source) => this.#record(name, info, source), undefined, audience),
 		);
 		// Only a payload subscription opens a standby: a fetch or a metadata reader, such as a
 		// downstream standby, holds the track without one.
@@ -4600,7 +4619,7 @@ class FrontConsumer extends broadcast.Consumer {
 			publishesTrack: (name) => front.publishesTrack(name),
 			tracks: view.tracks,
 			lister: view.lister,
-			subscribe: (name, options) => front.subscribe(name, options),
+			subscribe: (name, options, audience) => front.subscribe(name, options, false, audience),
 			resolveTrackInfo: (name, hold) => front.resolveTrackInfo(name, hold),
 			largest: (name, timescale) => front.largest(name, false, timescale),
 			cached: (name) => front.cached(name),
@@ -4610,7 +4629,7 @@ class FrontConsumer extends broadcast.Consumer {
 		// apart either way. Both copies claim the same properties, so info is asked once.
 		const meta: BroadcastWire = {
 			...routed,
-			subscribe: (name, options) => front.subscribe(name, options, true),
+			subscribe: (name, options, audience) => front.subscribe(name, options, true, audience),
 			largest: (name) => front.largest(name, true),
 			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
 		};

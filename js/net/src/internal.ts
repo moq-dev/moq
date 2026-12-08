@@ -7,12 +7,14 @@
  */
 import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
 import type { Delivered, Judged } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import type { Flying } from "./fill.ts";
 import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
@@ -20,6 +22,7 @@ import * as Identity from "./identity.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
+	Consumer,
 	Demand,
 	Groups,
 	Info,
@@ -715,6 +718,24 @@ export interface Arriving {
 	release(): void;
 }
 
+/**
+ * What a handed-out group's reader boards once the copy it reads shed the frame it reads next,
+ * given by the track that handed it out. The counterpart of the Rust `track::board`.
+ */
+export interface Flights {
+	/** The copies of the group a reader may ride: the track's cached copy, then each flight still read. */
+	copies(): Iterable<{ group: GroupProducer; flight: boolean }>;
+	/**
+	 * Ask the track's handlers for a flight of the group from frame `frame`, boarding it with `board`
+	 * once a handler accepts it. Undefined while no handler can serve one.
+	 */
+	fly(frame: number, board: (flight: GroupProducer) => void): Flying | undefined;
+	/** Whether a handler is open to serve a flight now. */
+	flies(): boolean;
+	/** The shed stands: ask the track's publisher for a new group, where the track opts into it. */
+	shed(): void;
+}
+
 /** A candidate copy of a group, committed only once the read can use it. */
 export interface Replacement {
 	readonly group: GroupConsumer;
@@ -1038,6 +1059,15 @@ interface Hooks {
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
+	/**
+	 * How many subscriptions each audience holds on the track, whether or not they want it now.
+	 * Mirrors the Rust `Demand::poll_state_in`; assigned by `track.ts`.
+	 */
+	demandSeated: (demand: Demand) => Getter<ReadonlyMap<Audience, number>>;
+	/** {@link Producer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	subscribeIn: (producer: Producer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
+	/** {@link Consumer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	consumeIn: (consumer: Consumer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
@@ -1468,8 +1498,8 @@ interface Hooks {
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
-	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
-	 * makes things faster; mirrors the Rust publisher's `position_group`. `frameOf` answering
+	 * up once none can supply them. Through a front, each route copy asks its own fill. Caching
+	 * never breaks stream correctness; mirrors the Rust publisher's `position_group`. `frameOf` answering
 	 * undefined takes the group as held. Returns the subscriber.
 	 */
 	wholeGroups: (subscriber: Subscriber, frameOf: (key: bigint) => number | undefined) => Subscriber;
@@ -1819,14 +1849,18 @@ interface Hooks {
 		from?: number,
 		header?: boolean,
 	) => Promise<ReadGroupFrame | undefined>;
-	/** Notify the owning track when a reader reaches its shed front. */
-	onShedRead: (group: GroupConsumer, notify: () => void) => void;
+	/**
+	 * What a handed-out group's reader boards past a shed front, and asks for when nothing serves it.
+	 * Assigned by `group.ts`.
+	 */
+	flyGroup: (group: GroupConsumer, flights: Flights) => void;
 	/**
 	 * Make an evicted mirror terminal while its track timeline still contains it, failing its
-	 * unread content with `lost`. Whether the mirror is released too: not when its group reads
+	 * unread content with `lost`. `copy` is the cached copy reclaimed, which a reader that rode a
+	 * flight back onto it reads too. Whether the mirror is released too: not when its group reads
 	 * on, or may yet, from another copy.
 	 */
-	evictGroup: (group: GroupConsumer, lost: Error) => boolean;
+	evictGroup: (group: GroupConsumer, lost: Error, copy: GroupProducer) => boolean;
 	/** Record a cache access on a group a reader takes, restarting its idle window. */
 	refreshGroup: (group: GroupConsumer) => void;
 	/** Call `fn` synchronously when an open broadcast closes, from any handle. */

@@ -702,7 +702,7 @@ New children:
 - `Fuzz (session_lite)`: [a long max-age subscription costs work linear in history](/quest/m3/ci/nightly/fuzz-fill-history.md).
   Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
   `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
-- `Tests (test drill-sensitivity)`: [the backpressure drill misses subscriber-leaks-broadcasts](/quest/m3/ci/nightly/drill-leaks-broadcasts.md),
+- `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
   bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
 - `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.

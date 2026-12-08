@@ -9,7 +9,7 @@ UDP packets sent/received, ACK and PING counts, bytes-per-packet efficiency, and
 Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit + user packet-count tracking request):
 
 - ✅ Goal confirmed across `kuic` sim tests/benches, `moq-bench`, and `scale-sim` (rejected: `kuic` tests/benches only; drop).
-- ✅ No separate keep-alive quest: native `kuic` re-arms `Timer::KeepAlive` on every packet it receives (including ACK-only), skips a probe when it sent something ack-eliciting within the interval, and resets `Timer::Idle` on every received packet, and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) derives the probe and `Stale` from `idle_timeout` and `ping_interval`; add a zero-PING assertion for active one-way and bidirectional sessions here (rejected: also changing QMux's 1 s `QX_PING` probe now).
+- ✅ No separate keep-alive quest: native `kuic` re-arms each path's `PathTimer::KeepAlive` on every packet it receives (including ACK-only), skips a probe when it sent something ack-eliciting within the interval, and resets `Timer::Idle` on every received packet, and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) derives the probe and `Stale` from `idle_timeout` and `ping_interval`; add a zero-PING assertion for active one-way and bidirectional sessions here (rejected: also changing QMux's 1 s `QX_PING` probe now).
 - Joins `m4` as test, benchmark, and `moq-bench` reporting infrastructure after the 0.22 cut.
 
 Guidance:

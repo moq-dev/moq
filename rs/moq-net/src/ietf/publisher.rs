@@ -794,7 +794,8 @@ fn jitter(delay: Duration) -> Duration {
 /// Where one announce loop's advertisements go.
 enum Target {
 	/// Inline NAMESPACE entries on the SUBSCRIBE_NAMESPACE stream that asked for them.
-	Inline(Stream<Transport, Version>),
+	// Boxed, so the request-per-advertisement loop doesn't carry a stream's worth of padding.
+	Inline(Box<Stream<Transport, Version>>),
 	/// Each advertisement on its own unsolicited PUBLISH_NAMESPACE request.
 	Requests,
 }
@@ -803,7 +804,7 @@ impl Target {
 	/// The SUBSCRIBE_NAMESPACE stream this loop answers, if any.
 	fn stream(&mut self) -> Option<&mut Stream<Transport, Version>> {
 		match self {
-			Self::Inline(stream) => Some(stream),
+			Self::Inline(stream) => Some(stream.as_mut()),
 			Self::Requests => None,
 		}
 	}
@@ -6233,7 +6234,7 @@ impl NamespaceServe {
 							gate,
 							..
 						} = open;
-						let mut ns = Namespaces::new(peer, Target::Inline(stream));
+						let mut ns = Namespaces::new(peer, Target::Inline(Box::new(stream)));
 						ns.gate = Some(gate);
 						ns.hidden = hidden;
 						let run = Box::new(NamespaceLoop::new(&publisher, announced, prefix, ns, initial));
