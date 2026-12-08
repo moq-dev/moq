@@ -197,8 +197,8 @@ impl Slot {
 /// ([`group::CACHE_OVERHEAD`]).
 ///
 /// One [`Slot`] under its key in `lookup`, its key in `visible`, its start in
-/// `starts` once frame 0 arrives, a hint in each of `arrival` and `evict`, plus at most one
-/// group let go of above it in `departed`. Doubled
+/// `starts` once frame 0 arrives, a hint in each of `arrival` and `eviction.order`, plus at most one
+/// group let go of above it in `eviction.departed`. Doubled
 /// because the containers run half empty in the worst case: a
 /// `BTreeMap` node sits between half and fully packed, and a `VecDeque` holds up to
 /// twice the entries in it. Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is
@@ -211,8 +211,8 @@ pub(in super::super) const CACHE_OVERHEAD: u64 = 2
 		+ size_of::<(u64, u32)>()
 		+ size_of::<(u64, Departed)>()) as u64;
 
-/// Heap the track keeps per run of its drop set: the run and its reason in `drops`, at most
-/// one coalesced run in each of `dropped` and `gone`, and its two entries in `drops_changes`. Doubled for half-full `BTreeMap` nodes, as
+/// Heap the track keeps per run of its drop set: the run and its reason in `drops.map`, at most
+/// one coalesced run in each of `drops.keys` and `drops.gone`, and its two entries in `drops.changes`. Doubled for half-full `BTreeMap` nodes, as
 /// [`CACHE_OVERHEAD`] is. Billed to the pool, so a peer fragmenting its drops into runs costs
 /// what the cache would hold, never more.
 pub(in super::super) const RUN_OVERHEAD: u64 = 2
@@ -232,7 +232,7 @@ pub(super) fn reached(key: u64, time: u64, end: Option<u64>) -> u64 {
 	}
 }
 
-/// Heap the track keeps per entry of its drop set's expiry index, `drops_born`, doubled as
+/// Heap the track keeps per entry of its drop set's expiry index, `drops.born`, doubled as
 /// [`RUN_OVERHEAD`] is.
 pub(in super::super) const BORN_OVERHEAD: u64 = 2 * size_of::<(ops::Range<u64>, u64)>() as u64;
 

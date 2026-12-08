@@ -3888,12 +3888,12 @@ impl TrackState {
 			.map(|(_, slot)| slot)
 	}
 
-	/// The lowest key below `fin` in [`Self::cut`] still unresolved, so `fin` cannot settle clean.
+	/// The lowest key below `fin` in [`Eviction::cut`] still unresolved, so `fin` cannot settle clean.
 	pub(super) fn cut_below(&self, fin: u64) -> Option<u64> {
 		self.cut_from().filter(|&key| key < fin)
 	}
 
-	/// The lowest key in [`Self::cut`] still unresolved: no copy of it since restored every frame
+	/// The lowest key in [`Eviction::cut`] still unresolved: no copy of it since restored every frame
 	/// the track promised ([`Self::restores`]), and it was not given up for good. Each step
 	/// passes a cached slot or a hole's run.
 	pub(super) fn cut_from(&self) -> Option<u64> {
@@ -3924,7 +3924,7 @@ impl TrackState {
 		(self.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.finished_holding(frames)))
 	}
 
-	/// Move [`Self::cut`]'s low end past the keys resolved now, before the cache or the drops
+	/// Move [`Eviction::cut`]'s low end past the keys resolved now, before the cache or the drops
 	/// forget what resolved them.
 	pub(super) fn retire_cut(&mut self) {
 		self.eviction.cut = match (self.cut_from(), self.eviction.cut.take()) {
@@ -4239,7 +4239,7 @@ impl TrackState {
 			// An abort after the end settled keeps the clean end; until then a group below it
 			// may still abort, which would cut the track off, so wait for each slot to settle
 			// ([`Slot::is_settled`]). One whose last serving copy aborts, even once reclaimed
-			// ([`Self::cut`]), leaves the outcome to the track's own abort or drop.
+			// ([`Eviction::cut`]), leaves the outcome to the track's own abort or drop.
 			if self.outcome.aborted().is_none()
 				&& let Some(fin) = self.final_key()
 			{

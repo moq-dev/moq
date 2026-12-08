@@ -26,12 +26,21 @@ pub(super) struct Eviction {
 	/// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
 	/// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
 	/// resolves once a copy of it finishes whole or it is given up for good, which retires the
-	/// low end past it while the record still shows it ([`TrackState::retire_cut`]).
+	/// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
+	/// nothing grows with the groups given up. The cost: a key inside it that resolved and left
+	/// the cache before the low end reached it, as when two cuts resolve out of key order, still
+	/// holds the end, so a later track abort reports its error rather than a clean end.
 	pub(super) cut: Option<ops::RangeInclusive<u64>>,
 	/// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	/// so one at most per cached group and one below them all. It is still the immediate
 	/// successor of the group below it, which a read judges by and a time start past it is
 	/// not placed in (see [`TrackState::departed_above`]).
+	///
+	/// That bound is deliberate: keeping every departure a reader's disjoint ranges might
+	/// judge by would grow with eviction history rather than with the cache. A reader whose
+	/// ranges skip the lowest departure in a gap judges the group below that gap by the next
+	/// cached group instead, and so may find it fresh where it was stale. That needs a reader
+	/// with several ranges plus a group evicted, fetched back, and evicted again between them.
 	pub(super) departed: BTreeMap<u64, Departed>,
 	/// The newest live group the cache let go of, by key, and its newest frame: the live edge a
 	/// join measures stays where its publisher reached once the cache lets the newest group go.

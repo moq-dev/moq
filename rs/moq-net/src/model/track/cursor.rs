@@ -1056,7 +1056,7 @@ pub(super) struct DropCursor {
 	/// What [`Record::pending`] last folded in; see [`Scan`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) scanned: Option<Scan>,
-	/// The [`TrackState::drops_changes`] revision [`Record::pending`] folded in.
+	/// The [`Drops::changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) seen: u64,
 	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew

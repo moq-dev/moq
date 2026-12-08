@@ -938,7 +938,7 @@ pub(crate) struct TrackState {
 	routes: Option<super::resume::Consumer>,
 }
 
-/// A live group the cache let go of; see [`TrackState::departed`].
+/// A live group the cache let go of; see [`Eviction::departed`].
 #[derive(Clone, Copy, Debug)]
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.

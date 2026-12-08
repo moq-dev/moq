@@ -40,19 +40,28 @@ pub(super) struct Upstream {
 	/// How readers learn where the live feed is; see [`Subscriber::knows_edge`].
 	pub(super) edge: EdgeSource,
 	/// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the
-	/// time it asked from (0 for the oldest group).
+	/// time it asked from (0 for the oldest group): a copy holding part of the track cannot tell
+	/// which group contains a time it holds no group at, so a reader's time start it can't place
+	/// asks its upstream with a range of its own (see [`Subscriptions::asks`](demand::Subscriptions::asks)). Replaced whole as
+	/// the ranges change, so it holds at most one entry per time asked from.
 	pub(super) time_starts: BTreeMap<u64, TimeStart>,
 	/// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges
-	/// asking each live join, by its lag and end.
+	/// asking each live join, by its lag and end: only that answer places a reader's join, the
+	/// live edge being the upstream's (see [`Subscriptions::joins`](demand::Subscriptions::joins)). Holds only the joins its
+	/// live ranges still ask.
 	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), JoinAnswer>,
 	/// Counts changes to how a time start is placed other than by groups arriving or drops:
 	/// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
 	pub(super) placing: u64,
 	/// Whether the cache reflects the live feed: readers get nothing from it while it does
-	/// not, since how stale it is cannot be told; fetches still do.
+	/// not, since how stale it is cannot be told; fetches still do. A track is live from
+	/// creation, and only a session's copy goes idle: when its upstream subscription ends
+	/// with the copy still held, until the route's answer shows in the cache.
 	pub(super) feed: Feed,
 	/// The groups a subscription upstream feeds this copy. Set only by the session, from its
-	/// own state, never judged from the cache.
+	/// own state, never judged from the cache. A bounded read's holes in history the copy
+	/// reached that no subscription feeds are misses at once, with nothing to wait for (see
+	/// [`TrackState::immediate_misses`] and `Misses::judge`).
 	pub(super) fed: Fed,
 	/// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
 	/// judges it again.
