@@ -230,7 +230,7 @@ fn importer() -> Importer {
 /// Import all of `input` and finish, for the counters.
 fn ingest(programs: u16, input: &[u8]) -> moq_mux::container::ts::stats::Snapshot {
 	let (mut importer, _driver) = importer();
-	importer.decode(input).unwrap();
+	importer.decode_at(input, None).unwrap();
 	let finished = importer.finish().unwrap();
 	assert_eq!(finished.broadcasts().len(), usize::from(programs));
 	finished.stats()
@@ -251,7 +251,7 @@ fn refill(ingest: &mut Ingest) {
 fn decode(ingest: &mut Ingest) -> Importer {
 	let (mut programs, driver) = ingest.importer.take().expect("refilled before each call");
 	for chunk in ingest.input.chunks(188 * ingest.packets) {
-		programs.decode(chunk).unwrap();
+		programs.decode_at(chunk, None).unwrap();
 	}
 	(programs, driver)
 }

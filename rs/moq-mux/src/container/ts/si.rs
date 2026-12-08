@@ -1025,19 +1025,19 @@ mod tests {
 		// an unplaced whole PES is.
 		mux.section(0x11, &sdt);
 		mux.packet(0x1ff, Flags::pcr(0));
-		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 		let row = &import.stats().streams[&0x11];
 		assert_eq!((row.track.as_str(), row.unplaced), (".si", 1));
 		// Past it, SI ages from the first PCR before any interval measures the rate.
 		mux.section(0x11, &sdt);
-		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.contains_key(&0x11));
 		assert_eq!(import.stats().streams[&0x11].unplaced, 1);
 		// Accepted PCR intervals move the program clock; no video PTS or host time passes.
 		for n in 1..=51 {
 			mux.packet(0x1ff, Flags::pcr(n * 40 * 27_000));
-			import.decode(&std::mem::take(&mut mux.out)).unwrap();
+			import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		}
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 	}
@@ -1056,7 +1056,7 @@ mod tests {
 		mux.packet(0x1ff, Flags::pcr(0));
 		mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x1ff, &[], 0);
 		mux.section(0x11, &psi::section(0x42, 1, 0, 0, 0, &[0, 1, 0xff]));
-		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.contains_key(&0x11));
 	}
 
@@ -1078,7 +1078,7 @@ mod tests {
 			.pmt(0x20, 1, 0x1ff, &[], 0)
 			.packet(0x1ff, Flags::pcr(0))
 			.section(0x11, &sdt);
-		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 		let row = &import.stats().streams[&0x11];
 		assert_eq!((row.track.as_str(), row.damaged, row.unplaced), (".si", 1, 0));

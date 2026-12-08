@@ -26,10 +26,10 @@ pub(super) struct Demux {
 	position: u64,
 	/// Packets framed so far, every PID and null stuffing included.
 	packets: u64,
-	/// When each pushed input chunk not yet wholly framed arrived, oldest first, with the input
-	/// offset it ends at. A packet is stamped with the chunk that completed it, so input held
-	/// back for a later call keeps its own arrival.
-	arrivals: VecDeque<(u64, kio::clock::Instant)>,
+	/// When each pushed input chunk not yet wholly framed arrived, and when the transport says it
+	/// was sent, oldest first, with the input offset it ends at. A packet is stamped with the chunk
+	/// that completed it, so input held back for a later call keeps its own arrival.
+	arrivals: VecDeque<(u64, kio::clock::Instant, Option<kio::clock::Wall>)>,
 	health: Multiplex,
 	pat: PatReader,
 	/// PAT sections dropped for a bad CRC.
@@ -47,6 +47,9 @@ pub(super) struct Demux {
 pub(super) struct Packet<'a> {
 	pub pkt: &'a [u8; TsPacket::SIZE],
 	pub arrival: kio::clock::Instant,
+	/// When the transport says the chunk that completed it was sent, as `arrival` is when that
+	/// chunk arrived.
+	pub sent: Option<kio::clock::Wall>,
 	pub pid: u16,
 	/// The packet's offset in the input.
 	pub offset: u64,
@@ -68,6 +71,8 @@ pub(super) struct Pcr {
 	pub sample: Sample,
 	/// [`Packet::count`] of the packet carrying it.
 	pub count: u64,
+	/// The send time of the packet carrying it.
+	pub sent: Option<kio::clock::Wall>,
 }
 
 impl Demux {
@@ -79,12 +84,12 @@ impl Demux {
 		}
 	}
 
-	/// Append input; [`next`](Self::next) frames it.
-	pub fn push(&mut self, data: &[u8]) {
+	/// Append input, sent at `sent` when the transport says; [`next`](Self::next) frames it.
+	pub fn push(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) {
 		self.scratch.extend_from_slice(data);
 		if !data.is_empty() {
 			let end = self.position + self.scratch.len() as u64;
-			self.arrivals.push_back((end, kio::clock::Instant::now()));
+			self.arrivals.push_back((end, kio::clock::Instant::now(), sent));
 		}
 	}
 
@@ -99,6 +104,13 @@ impl Demux {
 		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
 		let continuation = self.health.packet(pkt);
 
+		// Chunks that ended before this packet did are framed already: forget them.
+		let end = offset + TsPacket::SIZE as u64;
+		while self.arrivals.len() > 1 && self.arrivals[0].0 < end {
+			self.arrivals.pop_front();
+		}
+		let &(_, arrival, sent) = self.arrivals.front().expect("a packet was pushed");
+
 		// A retransmission repeats a clock sample rather than taking a new one, and a packet the
 		// demodulator flagged corrupt has an adaptation field as untrustworthy as its payload.
 		if continuation != Continuation::Duplicate
@@ -107,14 +119,16 @@ impl Demux {
 			&& adaptation_valid(pkt)
 			&& let Some(ticks) = pcr(pkt)
 		{
+			let sample = Sample {
+				at: offset + PCR_OFFSET,
+				ticks,
+			};
 			self.pcrs.insert(
 				pid,
 				Pcr {
-					sample: Sample {
-						at: offset + PCR_OFFSET,
-						ticks,
-					},
+					sample,
 					count: self.packets,
+					sent,
 				},
 			);
 		}
@@ -131,16 +145,10 @@ impl Demux {
 			self.sections.extend(sections.into_iter().map(Bytes::from));
 		}
 
-		// Chunks that ended before this packet did are framed already: forget them.
-		let end = offset + TsPacket::SIZE as u64;
-		while self.arrivals.len() > 1 && self.arrivals[0].0 < end {
-			self.arrivals.pop_front();
-		}
-		let arrival = self.arrivals.front().expect("a packet was pushed").1;
-
 		Some(Packet {
 			pkt,
 			arrival,
+			sent,
 			pid,
 			offset,
 			count: self.packets,
@@ -174,9 +182,19 @@ impl Demux {
 		self.pat.clone()
 	}
 
-	/// The input pushed but not yet framed: what [`next`](Self::next) would read on.
-	pub fn remainder(&self) -> Bytes {
-		Bytes::copy_from_slice(&self.scratch[self.off..])
+	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where
+	/// the chunks it was pushed in meet, each with when it was sent.
+	pub fn remainder(&self) -> Vec<(Bytes, Option<kio::clock::Wall>)> {
+		let mut at = self.off;
+		let mut chunks = Vec::new();
+		for &(end, _, sent) in &self.arrivals {
+			let end = usize::try_from(end - self.position).expect("an offset in the pushed input");
+			if end > at {
+				chunks.push((Bytes::copy_from_slice(&self.scratch[at..end]), sent));
+				at = end;
+			}
+		}
+		chunks
 	}
 
 	/// Drop the framed input, keeping a trailing partial packet for the next push.
@@ -186,7 +204,7 @@ impl Demux {
 		self.position += self.off as u64;
 		self.off = 0;
 		// Input a resync skipped frames no packet, so its chunks would otherwise linger.
-		while self.arrivals.front().is_some_and(|&(end, _)| end <= self.position) {
+		while self.arrivals.front().is_some_and(|&(end, ..)| end <= self.position) {
 			self.arrivals.pop_front();
 		}
 	}
@@ -232,7 +250,7 @@ mod test {
 	async fn junk_keeps_no_arrival_history() {
 		let mut demux = super::Demux::default();
 		for _ in 0..100 {
-			demux.push(&[0; 1_000]);
+			demux.push(&[0; 1_000], None);
 			while demux.next().is_some() {}
 			demux.drain();
 		}

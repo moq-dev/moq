@@ -107,7 +107,7 @@ fn importer(assembly: &mut Assembly) {
 #[bench(args = cases(), setup = assembly, before = importer, bytes = |case: Case| case.size)]
 fn ts_video(assembly: &mut Assembly) {
 	let (mut import, _catalog) = assembly.import.take().expect("an importer");
-	import.decode(&assembly.data).unwrap();
+	import.decode_at(&assembly.data, None).unwrap();
 	let _finished = import.finish().unwrap();
 }
 

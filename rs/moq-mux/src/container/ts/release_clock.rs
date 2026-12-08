@@ -47,6 +47,8 @@ pub(super) struct Timed {
 	pub restart: u64,
 	pub after_loss: bool,
 	pub provisional: bool,
+	/// The PID of the PCR that opens the run, or before any, the one the tables name.
+	pub pcr_pid: Option<u16>,
 }
 
 struct Input {
@@ -258,6 +260,7 @@ impl Clock {
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
 				provisional: false,
+				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
 			},
 		));
 		input.from = input.cursor;

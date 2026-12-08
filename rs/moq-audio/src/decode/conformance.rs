@@ -406,7 +406,7 @@ fn import(
 	let source: Box<dyn std::any::Any> = match vector.container {
 		Container::Ts(bytes) => {
 			let mut importer = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());
-			importer.decode(bytes).unwrap();
+			importer.decode_at(bytes, None).unwrap();
 			Box::new(importer.finish().unwrap())
 		}
 		Container::Cmaf(bytes) => {
