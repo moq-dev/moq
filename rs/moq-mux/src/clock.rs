@@ -27,8 +27,9 @@
 //!
 //! A container importer publishes its stream's own timestamps. The first to receive a frame before
 //! anything fixes the clock places the mapping so that frame is live on arrival, or at its send
-//! time for a [`ts::Republish`](crate::container::ts::Republish) told it with `set_lag` (as SRT
-//! does); any other shifts onto the clock (see [`catalog::Timebase`](crate::catalog::Timebase)).
+//! time for an MPEG-TS import told it, as SRT does (see
+//! [`ts::Import::decode_at`](crate::container::ts::Import::decode_at)); any other shifts onto the
+//! clock (see [`catalog::Timebase`](crate::catalog::Timebase)).
 
 use kio::clock::Wall;
 use std::{

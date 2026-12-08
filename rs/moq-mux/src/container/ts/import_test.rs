@@ -28,7 +28,7 @@ fn import_ts(data: &[u8]) -> crate::catalog::hang::Catalog {
 
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(data);
-	import.decode(&buf).unwrap();
+	import.decode_at(&buf, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
@@ -45,7 +45,7 @@ fn import_ts_ext(data: &[u8]) -> crate::catalog::hang::Catalog<crate::container:
 	.unwrap();
 
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	import.decode(data).unwrap();
+	import.decode_at(data, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	catalog.snapshot()
@@ -86,7 +86,7 @@ async fn public_container_preserves_loc_for_ts() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let reserved = catalog.reserve();
 	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
-	import.decode(data).unwrap();
+	import.decode_at(data, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	let snapshot = catalog.snapshot();
@@ -239,7 +239,7 @@ async fn import_opus_frames() {
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-	import.decode(&BytesMut::from(&data[..])).unwrap();
+	import.decode_at(&BytesMut::from(&data[..]), None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	let name = catalog
@@ -298,7 +298,7 @@ async fn opus_catalog_carries_the_anchored_clock() {
 	// Packet by packet, so a snapshot published at the PMT is seen before the PES replaces it.
 	let mut published = Vec::new();
 	for pkt in data.chunks(188) {
-		import.decode(pkt).unwrap();
+		import.decode_at(pkt, None).unwrap();
 		published.extend(clocks.drain());
 	}
 	let _finished = import.finish().unwrap();
@@ -428,7 +428,7 @@ fn resyncs_across_chunk_boundaries() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	for chunk in misaligned.chunks(100) {
-		import.decode(&BytesMut::from(chunk)).unwrap();
+		import.decode_at(&BytesMut::from(chunk), None).unwrap();
 	}
 	let _finished = import.finish().unwrap();
 
@@ -455,7 +455,7 @@ async fn import_export_import_roundtrip() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	let buf = BytesMut::from(&data[..]);
-	import.decode(&buf).unwrap();
+	import.decode_at(&buf, None).unwrap();
 	let _finished = import.finish().unwrap();
 
 	// Re-export to TS. `import` and `catalog` stay alive so the exporter can
@@ -506,7 +506,7 @@ async fn survives_midstream_join() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import
-		.decode(&BytesMut::from(&buf[..]))
+		.decode_at(&BytesMut::from(&buf[..]), None)
 		.expect("a mid-stream join must not abort the demux");
 	let _finished = import.finish().unwrap();
 
@@ -559,7 +559,7 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	.unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 	import
-		.decode(&BytesMut::from(&data[..]))
+		.decode_at(&BytesMut::from(&data[..]), None)
 		.expect("a dirty mid-stream join must not abort the demux");
 	let _finished = import.finish().unwrap();
 
@@ -692,10 +692,8 @@ async fn import_stream_sent(chunks: &[(&[u8], Option<std::time::Duration>)]) -> 
 
 	let before = kio::clock::wall();
 	for &(data, lag) in chunks {
-		if let Some(lag) = lag {
-			import.set_sent(kio::clock::wall().checked_sub(lag));
-		}
-		import.decode(data).unwrap();
+		let sent = lag.map(|lag| kio::clock::wall().checked_sub(lag).expect("a send time"));
+		import.decode_at(data, sent).unwrap();
 	}
 	let after = kio::clock::wall();
 	let _finished = import.finish().unwrap();
@@ -875,11 +873,11 @@ fn sample(ts: &[u8], at: &[std::time::Duration]) -> Vec<crate::container::ts::st
 			* timed(ts)
 				.position(|(now, _)| now >= at)
 				.expect("the fixture reaches it");
-		import.decode(&ts[done..end]).unwrap();
+		import.decode_at(&ts[done..end], None).unwrap();
 		samples.push(import.stats());
 		done = end;
 	}
-	import.decode(&ts[done..]).unwrap();
+	import.decode_at(&ts[done..], None).unwrap();
 	samples.push(import.stats());
 	samples
 }

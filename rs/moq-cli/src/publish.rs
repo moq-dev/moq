@@ -215,8 +215,8 @@ impl PublishDecoder {
 				import.decode(frames)?;
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
-			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
-			Self::TsPrograms(d) => d.decode(chunk)?,
+			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
+			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
 			Self::Flv(d) => d.decode(chunk)?,
 		}
@@ -1665,7 +1665,7 @@ pub(crate) mod tests {
 
 		// Add the real video/audio (moves `broadcast` into the importer).
 		let mut import = Import::new(broadcast.broadcast().clone(), reserved);
-		import.decode(&BytesMut::from(BBB)).unwrap();
+		import.decode_at(&BytesMut::from(BBB), None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		// `catalog`, the producers, and `import` stay alive: the exporter subscribes to
@@ -1779,7 +1779,7 @@ pub(crate) mod tests {
 		let config = moq_mux::catalog::Config::default().with_catalog(Catalog::<tscat::Ext>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
-		import.decode(&BytesMut::from(&output[..])).unwrap();
+		import.decode_at(&BytesMut::from(&output[..]), None).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 

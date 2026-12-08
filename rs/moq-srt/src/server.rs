@@ -578,8 +578,8 @@ pub(crate) async fn serve_publish(
 		while let Some((sent, bytes)) = socket.recv().await {
 			// TSBPD releases a payload one receive latency after the sender sent it. Counting the
 			// clock from the send time keeps that latency out of the broadcast's wall clock.
-			publisher.set_lag(Instant::now().saturating_duration_since(sent));
-			publisher.feed(bytes)?;
+			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
+			publisher.feed(bytes, sent)?;
 		}
 		Ok(())
 	}

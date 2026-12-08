@@ -134,10 +134,10 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// its offset onto the catalog clock.
 	timebase: crate::catalog::Timebase<E>,
 
-	/// Frames the input [`decode`](Self::decode) reads. [`Programs`](super::Programs) runs one
+	/// Frames the input [`decode_at`](Self::decode_at) reads. [`Programs`](super::Programs) runs one
 	/// parser for every program instead and hands each its packets.
 	demux: Demux,
-	/// Watches the input [`decode`](Self::decode) reads for a clock step that ends the identity.
+	/// Watches the input [`decode_at`](Self::decode_at) reads for a clock step that ends the identity.
 	steps: super::step::Steps,
 	/// PIDs whose route changed while handling the current packet, for the parser to restart.
 	restarts: Vec<u16>,
@@ -244,9 +244,6 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	scrambled: HashSet<u16>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
-	/// When the transport says the input decoded next was sent, for the demux to stamp its packets
-	/// with; see [`set_sent`](Self::set_sent).
-	sent: Option<kio::clock::Wall>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
@@ -336,31 +333,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			described: false,
 			scrambled: HashSet::new(),
 			input: crate::container::Input::Open,
-			sent: None,
 		}
-	}
-
-	/// Record when the input decoded next was sent, as a transport that holds it (SRT's receive
-	/// latency) knows. Each packet keeps the send time of the input that completed it, and the
-	/// first timestamp places the timebase at its packet's send time instead of at its arrival
-	/// here, keeping that hold out of the wall clock, however long the packet waited to be read.
-	/// Set through [`Republish::set_lag`](super::Republish::set_lag).
-	pub(super) fn set_sent(&mut self, sent: Option<kio::clock::Wall>) {
-		self.sent = sent;
 	}
 
 	/// Anchor the timebase on `pts`, placing the first at `sent`, the send time of the packet
 	/// carrying it, if one is known.
 	fn anchor(&mut self, pts: Timestamp, sent: Option<kio::clock::Wall>) -> Result<Offset> {
-		// A refusal (an unset host wall clock) leaves the timebase to its arrival.
-		if let (None, Some(sent)) = (self.timebase.offset(), sent)
-			&& self.timebase.place(pts, sent).is_ok()
-		{
-			// A send time before a pinned clock's zero leaves the first timestamp unmappable. Refuse
-			// it here: a data-only program shifts no frame by it, and would drop its sections instead.
-			let offset = self.timebase.anchor(pts)?;
-			offset.apply(pts)?;
-			return Ok(offset);
+		if let (None, Some(sent)) = (self.timebase.offset(), sent) {
+			match self.timebase.place(pts, sent) {
+				Ok(_) => {
+					// A send time before a pinned clock's zero leaves the first timestamp unmappable.
+					// Refuse it here: a data-only program shifts no frame by it, and would drop its
+					// sections instead.
+					let offset = self.timebase.anchor(pts)?;
+					offset.apply(pts)?;
+					return Ok(offset);
+				}
+				// An unset host wall clock refuses the placement, leaving the clock to arrival.
+				Err(err) => tracing::debug!(?sent, %err, "send time refused; anchoring the clock at arrival"),
+			}
 		}
 		Ok(self.timebase.anchor(pts)?)
 	}
@@ -368,7 +359,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Shift this program's timestamps through `timebase`, a timestamp base of the catalog `reserved`
 	/// belongs to, instead of a fresh one: importers of one source share its offset.
 	///
-	/// Set it before the first [`decode`](Self::decode), which may anchor the timebase.
+	/// Set it before the first [`decode_at`](Self::decode_at), which may anchor the timebase.
 	pub fn with_timebase(mut self, timebase: crate::catalog::Timebase<E>) -> Self {
 		self.timebase = timebase;
 		self
@@ -483,34 +474,56 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	///
 	/// [`Republish`](super::Republish) carries on past each restart into a new identity, on a
 	/// path of an origin.
-	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
-		match self.decode_or_restart(data)? {
+	///
+	/// `sent` is when the transport says `data` was sent, as one that holds input (SRT's receive
+	/// latency) knows. Each packet keeps the send time of the chunk that completed it, and the
+	/// first timestamp places the clock at its packet's send time instead of at its arrival here,
+	/// keeping that hold out of the wall clock. Without one, the clock starts at arrival. On a
+	/// clock pinned with [`Config::with_clock`](crate::catalog::Config::with_clock), a send time
+	/// before the clock's zero fails the decode.
+	pub fn decode_at(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<()> {
+		match self.decode_or_restart(data, sent)? {
 			None => Ok(()),
 			Some(restart) => Err(Error::Restarted(restart.step)),
 		}
+	}
+
+	/// [`decode_at`](Self::decode_at) with no send time.
+	#[deprecated(note = "use `decode_at(data, None)`")]
+	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
+		self.decode_at(data, None)
 	}
 
 	/// No input follows: read what a step still being judged held, returning a restart it
 	/// reaches, as [`decode_or_restart`](Self::decode_or_restart) does.
 	pub(super) fn settle(&mut self) -> Result<Option<super::Restart>> {
 		match self.steps.settle() {
-			true => self.decode_or_restart(&[]),
+			true => self.decode_or_restart(&[], None),
 			false => Ok(None),
 		}
 	}
 
-	/// [`decode`](Self::decode), returning a restart as a value with the input from the step on,
-	/// for [`Republish`](super::Republish) to read into a new identity.
-	pub(super) fn decode_or_restart(&mut self, data: &[u8]) -> Result<Option<super::Restart>> {
+	/// [`decode_at`](Self::decode_at), returning a restart as a value with the input from the step
+	/// on, for [`Republish`](super::Republish) to read into a new identity.
+	pub(super) fn decode_or_restart(
+		&mut self,
+		data: &[u8],
+		sent: Option<kio::clock::Wall>,
+	) -> Result<Option<super::Restart>> {
 		self.input.check()?;
 		let mut demux = std::mem::take(&mut self.demux);
-		let result = self.decode_with(&mut demux, data);
+		let result = self.decode_with(&mut demux, data, sent);
 		self.demux = demux;
 		result
 	}
 
-	fn decode_with(&mut self, demux: &mut Demux, data: &[u8]) -> Result<Option<super::Restart>> {
-		demux.push(data, self.sent);
+	fn decode_with(
+		&mut self,
+		demux: &mut Demux,
+		data: &[u8],
+		sent: Option<kio::clock::Wall>,
+	) -> Result<Option<super::Restart>> {
+		demux.push(data, sent);
 		// Route one whole packet at a time, so a PMT is parsed (and any PID it declares
 		// registered) before the packets that follow it in the same chunk route.
 		loop {
@@ -1203,7 +1216,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// Register a section-framed verbatim PID (SCTE-35 or other private sections):
-	/// intercepted (see [`Self::decode`]) with a verbatim track when the catalog
+	/// intercepted (see [`Self::decode_at`]) with a verbatim track when the catalog
 	/// carries the `mpegts` section, dropped as `Ignored` when it can't.
 	fn ensure_section(&mut self, pid: Pid, stream_type: u8, descriptors: &[catalog::Descriptor]) -> Result<()> {
 		if self.supports_mpegts && self.pcr_pid.is_none() {
@@ -1828,7 +1841,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	///
 	/// Every PAT is checked, so a program added mid-stream ends an unselected import, a
 	/// selected program that disappears ends a selected one; media already published stays. A
-	/// PAT naming the program under another identity never reaches a [`decode`](Self::decode),
+	/// PAT naming the program under another identity never reaches a [`decode_at`](Self::decode_at),
 	/// which restarts at it, so only an import reading one program of several refuses it.
 	pub(super) fn handle_pat(&mut self, pat: &psi::Pat) -> Result<()> {
 		let Some((entry, alone)) = select(self.program, pat)? else {
@@ -1894,7 +1907,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	///
 	/// Input held while a step was judged is read first, failing with
 	/// [`Restarted`](Error::Restarted) if it reaches one, since this import would drop the
-	/// broadcast after it. A step [`decode`](Self::decode) already reported ends the identity
+	/// broadcast after it. A step [`decode_at`](Self::decode_at) already reported ends the identity
 	/// there instead. A finish that fails drops every track unfinished, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
@@ -2061,7 +2074,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut import: moq_mux::container::ts::Finished) {
-/// import.decode(b"").unwrap();
+/// import.decode_at(b"", None).unwrap();
 /// # }
 /// ```
 #[must_use = "dropping it releases the tracks and their catalog renditions"]
@@ -5130,7 +5143,7 @@ pub(super) mod test {
 		});
 
 		tokio::time::advance(super::stats::Log::INTERVAL).await;
-		import.decode(&[]).unwrap();
+		import.decode_at(&[], None).unwrap();
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()
@@ -5490,7 +5503,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pes_packet(PCR_PID, 90_000));
 		bytes.extend_from_slice(&pcr_packet(PCR_PID, 27_000_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		assert_eq!(
@@ -5585,7 +5598,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pes_packet(PCR_PID, 90_000));
 		bytes.extend_from_slice(&pcr_packet(PCR_PID, 27_000_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let first = kio::clock::timeout(Duration::from_secs(10), updates.next())
@@ -5614,7 +5627,7 @@ pub(super) mod test {
 		let mut bytes = bytes::BytesMut::new();
 		bytes.extend_from_slice(&synth_pmt(&[(StreamType::Dts8ChannelLosslessAudio, 0x21)], true));
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
-		import.decode(&bytes).unwrap(); // must not abort on the private section
+		import.decode_at(&bytes, None).unwrap(); // must not abort on the private section
 
 		assert!(
 			import.sections.is_empty(),
@@ -5668,7 +5681,7 @@ pub(super) mod test {
 			],
 			false,
 		));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		assert!(
 			matches!(import.streams.get(&pid), Some(super::Stream::Ignored)),
 			"pre-CUEI PMT routes the PID to Ignored"
@@ -5687,7 +5700,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pes_packet(PCR_PID, 90_000));
 		bytes.extend_from_slice(&pcr_packet(PCR_PID, 27_000_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
 		assert!(
 			!import.streams.contains_key(&pid),
@@ -5755,7 +5768,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&video_pes(VIDEO, 0, 90_000, None, &[0, 0, 1, 0xb3, 0, 0, 1, 0]));
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pcr_packet(VIDEO, 27_000_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
 		let stats = import.stats();
 		assert_eq!(stats.streams[&VIDEO].class, super::stats::Class::Video);
@@ -5841,19 +5854,25 @@ pub(super) mod test {
 			],
 			true,
 		));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
 		// Private before video: no clock yet.
-		import.decode(pes_packet(PRIVATE_PID, 1_000).as_slice()).unwrap();
+		import
+			.decode_at(pes_packet(PRIVATE_PID, 1_000).as_slice(), None)
+			.unwrap();
 		assert!(import.last_pts.is_none(), "a private PES must not start the clock");
 
 		// Video sets the clock.
-		import.decode(pes_packet(VIDEO_PID, 90_000).as_slice()).unwrap();
+		import
+			.decode_at(pes_packet(VIDEO_PID, 90_000).as_slice(), None)
+			.unwrap();
 		let after_video = import.last_pts;
 		assert!(after_video.is_some(), "MPEG-2 video PTS must set the clock");
 
 		// Private after video: must NOT overwrite it.
-		import.decode(pes_packet(PRIVATE_PID, 270_000).as_slice()).unwrap();
+		import
+			.decode_at(pes_packet(PRIVATE_PID, 270_000).as_slice(), None)
+			.unwrap();
 		assert_eq!(
 			import.last_pts, after_video,
 			"a later private PES must not overwrite the clock"
@@ -5872,10 +5891,10 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg2Video, VIDEO_PID)], true))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg2Video, VIDEO_PID)], true), None)
 			.unwrap();
 		import
-			.decode(pes_packet(VIDEO_PID, PTS_SECS * 90_000).as_slice())
+			.decode_at(pes_packet(VIDEO_PID, PTS_SECS * 90_000).as_slice(), None)
 			.unwrap();
 
 		let now = catalog.clock().now().as_micros().unwrap() / 1_000_000;
@@ -6000,7 +6019,7 @@ pub(super) mod test {
 				bytes.extend_from_slice(&cue_packet);
 			}
 		}
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let exporter = crate::container::ts::export_test::open_ts(
@@ -6112,31 +6131,32 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(
-				&[
-					(StreamType::AdtsAac, AUDIO),
-					(StreamType::Mpeg2Video, VIDEO),
-					(StreamType::AdtsAac, OTHER),
-				],
-				false,
-			))
+			.decode_at(
+				&synth_pmt(
+					&[
+						(StreamType::AdtsAac, AUDIO),
+						(StreamType::Mpeg2Video, VIDEO),
+						(StreamType::AdtsAac, OTHER),
+					],
+					false,
+				),
+				None,
+			)
 			.unwrap();
 		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
 		frame.extend_from_slice(&[0; 8]);
 		for i in 0..4 {
 			import
-				.decode(&audio_pes_packet(
-					AUDIO,
-					i,
-					90_000 + u64::from(i) * 4180,
-					&frame.repeat(2),
-				))
+				.decode_at(
+					&audio_pes_packet(AUDIO, i, 90_000 + u64::from(i) * 4180, &frame.repeat(2)),
+					None,
+				)
 				.unwrap();
 		}
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 		let jitter = catalog.snapshot().audio.renditions[&name].jitter.unwrap();
 		import
-			.decode(&audio_pes_packet(OTHER, 0, 900_000, &frame.repeat(2)))
+			.decode_at(&audio_pes_packet(OTHER, 0, 900_000, &frame.repeat(2)), None)
 			.unwrap();
 		let snapshot = catalog.snapshot();
 		let other = snapshot
@@ -6148,9 +6168,9 @@ pub(super) mod test {
 			.1;
 		assert_eq!(other.jitter.unwrap().as_nanos().div_ceil(1_000_000), 47);
 		assert_eq!(jitter.as_nanos().div_ceil(1_000_000), 186);
-		import.decode(&pes_packet(VIDEO, 110_000)).unwrap();
+		import.decode_at(&pes_packet(VIDEO, 110_000), None).unwrap();
 		import
-			.decode(&audio_pes_packet(AUDIO, 4, 110_000, &frame.repeat(2)))
+			.decode_at(&audio_pes_packet(AUDIO, 4, 110_000, &frame.repeat(2)), None)
 			.unwrap();
 		assert_eq!(catalog.snapshot().audio.renditions[&name].jitter, Some(jitter));
 	}
@@ -6161,11 +6181,13 @@ pub(super) mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&synth_pmt(&[(StreamType::AdtsAac, PID)], false)).unwrap();
+		import
+			.decode_at(&synth_pmt(&[(StreamType::AdtsAac, PID)], false), None)
+			.unwrap();
 		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
 		frame.extend_from_slice(&[0; 8]);
 		import
-			.decode(&audio_pes_packet(PID, 0, 90_000, &frame.repeat(7)))
+			.decode_at(&audio_pes_packet(PID, 0, 90_000, &frame.repeat(7)), None)
 			.unwrap();
 		let initial = catalog
 			.snapshot()
@@ -6184,7 +6206,7 @@ pub(super) mod test {
 		for i in 0..60 {
 			let pts = 90_000 + (7 + i) * 1024 * 90_000 / 44_100;
 			import
-				.decode(&audio_pes_packet(PID, ((i + 1) % 16) as u8, pts, &frame))
+				.decode_at(&audio_pes_packet(PID, ((i + 1) % 16) as u8, pts, &frame), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -6200,16 +6222,22 @@ pub(super) mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&synth_pmt(&[(StreamType::AdtsAac, PID)], false)).unwrap();
+		import
+			.decode_at(&synth_pmt(&[(StreamType::AdtsAac, PID)], false), None)
+			.unwrap();
 		let mut frame = super::adts::write_header(2, 44_100, 2, 8).unwrap().to_vec();
 		frame.extend_from_slice(&[0; 8]);
 		let mut first = frame.repeat(2);
 		first.extend_from_slice(&frame[..10]);
-		import.decode(&audio_pes_packet(PID, 0, 90_000, &first)).unwrap();
+		import
+			.decode_at(&audio_pes_packet(PID, 0, 90_000, &first), None)
+			.unwrap();
 		let mut second = frame[10..].to_vec();
 		second.extend_from_slice(&frame.repeat(6));
 		// A timestamp jump must not turn time spent waiting for input into publisher jitter.
-		import.decode(&audio_pes_packet(PID, 1, 900_000, &second)).unwrap();
+		import
+			.decode_at(&audio_pes_packet(PID, 1, 900_000, &second), None)
+			.unwrap();
 		let snapshot = catalog.snapshot();
 		let jitter = snapshot.audio.renditions.values().next().unwrap().jitter.unwrap();
 		assert_eq!(jitter.as_nanos().div_ceil(1_000_000), 163);
@@ -6297,7 +6325,7 @@ pub(super) mod test {
 			));
 		}
 
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let snap = catalog.snapshot();
@@ -6352,7 +6380,7 @@ pub(super) mod test {
 		}
 		bytes.extend_from_slice(&audio_pes_packet(AAC_PID, 0, 270_000, &aac));
 
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let snap = catalog.snapshot();
@@ -6418,7 +6446,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		let restart = import
-			.decode_or_restart(&bytes::BytesMut::from(&looped[..]))
+			.decode_or_restart(&bytes::BytesMut::from(&looped[..]), None)
 			.unwrap()
 			.expect("a loop wrap is a restart");
 		assert!(
@@ -6490,23 +6518,29 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::H264, VIDEO_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// A keyframe cut in half by the wrap: the PES declares more than this packet carries.
 		let whole = annexb_au(true);
 		import
-			.decode(audio_pes_open(VIDEO_PID, 0, 90_000, whole.len() + 32, &whole[..28]).as_slice())
+			.decode_at(
+				audio_pes_open(VIDEO_PID, 0, 90_000, whole.len() + 32, &whole[..28]).as_slice(),
+				None,
+			)
 			.unwrap();
 		// The wrap completes the open PES with unrelated bytes, and continuity gives it away.
 		import
-			.decode(ts_continuation(VIDEO_PID, 12, &whole[28..]).as_slice())
+			.decode_at(ts_continuation(VIDEO_PID, 12, &whole[28..]).as_slice(), None)
 			.unwrap();
 		// A clean keyframe after it, which is what the track should carry.
 		import
-			.decode(audio_pes_packet(VIDEO_PID, 13, 270_000, &whole).as_slice())
+			.decode_at(audio_pes_packet(VIDEO_PID, 13, 270_000, &whole).as_slice(), None)
 			.unwrap();
 		import
-			.decode(audio_pes_packet(VIDEO_PID, 14, 450_000, &annexb_au(false)).as_slice())
+			.decode_at(
+				audio_pes_packet(VIDEO_PID, 14, 450_000, &annexb_au(false)).as_slice(),
+				None,
+			)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -6558,11 +6592,11 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg1Audio, PID)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg1Audio, PID)], false), None)
 			.unwrap();
 		// The last stream's config arrives 760 ms after a cut; its PES ends at 1.2 s.
 		tokio::time::advance(Duration::from_millis(760)).await;
-		import.decode(&packets[0]).unwrap();
+		import.decode_at(&packets[0], None).unwrap();
 		assert!(
 			matches!(
 				consumer
@@ -6575,7 +6609,7 @@ pub(super) mod test {
 		);
 		for packet in &packets[1..] {
 			tokio::time::advance(Duration::from_millis(440) / (packets.len() - 1) as u32).await;
-			import.decode(packet).unwrap();
+			import.decode_at(packet, None).unwrap();
 		}
 		let _finished = import.finish().unwrap();
 		let name = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
@@ -6607,22 +6641,22 @@ pub(super) mod test {
 			let consumer = broadcast.consume();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			import.decode(&synth_pmt(&[(stream_type, PID)], false)).unwrap();
+			import
+				.decode_at(&synth_pmt(&[(stream_type, PID)], false), None)
+				.unwrap();
 			let (split, next) = (frame(0xbb), frame(0xcc));
 			import
-				.decode(&audio_pes_packet(
-					PID,
-					0,
-					90_000,
-					&[frame(0xaa), split[..20].to_vec()].concat(),
-				))
+				.decode_at(
+					&audio_pes_packet(PID, 0, 90_000, &[frame(0xaa), split[..20].to_vec()].concat()),
+					None,
+				)
 				.unwrap();
 			// Two seconds on, the next PES finishes the split frame only in its second piece.
 			let rest = [&split[20..], &next[..]].concat();
 			import
-				.decode(&audio_pes_open(PID, 1, 180_000, rest.len(), &rest[..20]))
+				.decode_at(&audio_pes_open(PID, 1, 180_000, rest.len(), &rest[..20]), None)
 				.unwrap();
-			import.decode(&ts_continuation(PID, 2, &rest[20..])).unwrap();
+			import.decode_at(&ts_continuation(PID, 2, &rest[20..]), None).unwrap();
 			let _finished = import.finish().unwrap();
 			let frames = read_audio_frames(&consumer, &catalog).await;
 			assert_eq!(
@@ -6650,7 +6684,9 @@ pub(super) mod test {
 			let consumer = broadcast.consume();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			import.decode(&synth_pmt(&[(stream_type, PID)], false)).unwrap();
+			import
+				.decode_at(&synth_pmt(&[(stream_type, PID)], false), None)
+				.unwrap();
 			let (b, c) = (frame(0xbb), frame(0xcc));
 			// The second PES finishes `b` but holds too little of `c` to confirm it.
 			for (cc, pts, payload) in [
@@ -6658,7 +6694,9 @@ pub(super) mod test {
 				(1, 180_000, [&b[20..], &c[..3]].concat()),
 				(2, 270_000, [&c[3..], &frame(0xdd)[..]].concat()),
 			] {
-				import.decode(&audio_pes_packet(PID, cc, pts, &payload)).unwrap();
+				import
+					.decode_at(&audio_pes_packet(PID, cc, pts, &payload), None)
+					.unwrap();
 			}
 			let _finished = import.finish().unwrap();
 			let frames = read_audio_frames(&consumer, &catalog).await;
@@ -6687,25 +6725,24 @@ pub(super) mod test {
 			let consumer = broadcast.consume();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			import.decode(&synth_pmt(&[(stream_type, PID)], false)).unwrap();
+			import
+				.decode_at(&synth_pmt(&[(stream_type, PID)], false), None)
+				.unwrap();
 			let (a, b, c, d) = (frame(0xaa), frame(0xbb), frame(0xcc), frame(0xdd));
 			// The first PES ends 40 bytes into `b`.
 			import
-				.decode(&audio_pes_open(
-					PID,
-					0,
-					90_000,
-					a.len() + 40,
-					&[&a[..], &b[..20]].concat(),
-				))
+				.decode_at(
+					&audio_pes_open(PID, 0, 90_000, a.len() + 40, &[&a[..], &b[..20]].concat()),
+					None,
+				)
 				.unwrap();
-			import.decode(&ts_continuation(PID, 1, &b[20..40])).unwrap();
+			import.decode_at(&ts_continuation(PID, 1, &b[20..40]), None).unwrap();
 			// The next PES, half a second on, opens with 20 more bytes of `b`.
 			let rest = [&b[60..], &c[..], &d[..]].concat();
 			import
-				.decode(&audio_pes_open(PID, 2, 135_000, 20 + rest.len(), &b[40..60]))
+				.decode_at(&audio_pes_open(PID, 2, 135_000, 20 + rest.len(), &b[40..60]), None)
 				.unwrap();
-			import.decode(&ts_continuation(PID, 3, &rest)).unwrap();
+			import.decode_at(&ts_continuation(PID, 3, &rest), None).unwrap();
 			let _finished = import.finish().unwrap();
 			let frames = read_audio_frames(&consumer, &catalog).await;
 			let step = if stream_type == StreamType::AdtsAac {
@@ -6739,19 +6776,21 @@ pub(super) mod test {
 				let consumer = broadcast.consume();
 				let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 				let mut import = super::Import::new(broadcast, catalog.reserve());
-				import.decode(&synth_pmt(&[(stream_type, PID)], false)).unwrap();
+				import
+					.decode_at(&synth_pmt(&[(stream_type, PID)], false), None)
+					.unwrap();
 				let recovered = [frame(0xcc), frame(0xdd)].concat();
 				let junk = vec![0; if carry { 40 } else { 8 }];
 				let declared = 40 + junk.len() + recovered.len();
 				import
-					.decode(&audio_pes_open(PID, 0, 90_000, declared, &frame(0xaa)[..40]))
+					.decode_at(&audio_pes_open(PID, 0, 90_000, declared, &frame(0xaa)[..40]), None)
 					.unwrap();
 				if carry {
-					import.decode(&ts_continuation(PID, 1, &junk)).unwrap();
-					import.decode(&ts_continuation(PID, 2, &recovered)).unwrap();
+					import.decode_at(&ts_continuation(PID, 1, &junk), None).unwrap();
+					import.decode_at(&ts_continuation(PID, 2, &recovered), None).unwrap();
 				} else {
 					import
-						.decode(&ts_continuation(PID, 1, &[junk, recovered].concat()))
+						.decode_at(&ts_continuation(PID, 1, &[junk, recovered].concat()), None)
 						.unwrap();
 				}
 				let _finished = import.finish().unwrap();
@@ -6785,7 +6824,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false), None)
 			.unwrap();
 
 		// The same frame in stereo: the mode bits clear.
@@ -6795,11 +6834,17 @@ pub(super) mod test {
 			frame
 		};
 		let mono = [mp2_frame(0xAA), mp2_frame(0xBB)].concat();
-		import.decode(&audio_pes_packet(MP2_PID, 0, 90_000, &mono)).unwrap();
+		import
+			.decode_at(&audio_pes_packet(MP2_PID, 0, 90_000, &mono), None)
+			.unwrap();
 		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 		let both = [stereo(0xCC), stereo(0xDD)].concat();
-		import.decode(&audio_pes_packet(MP2_PID, 1, 180_000, &both)).unwrap();
-		import.decode(&audio_pes_packet(MP2_PID, 2, 270_000, &both)).unwrap();
+		import
+			.decode_at(&audio_pes_packet(MP2_PID, 1, 180_000, &both), None)
+			.unwrap();
+		import
+			.decode_at(&audio_pes_packet(MP2_PID, 2, 270_000, &both), None)
+			.unwrap();
 
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.audio.renditions.len(), 1, "the mono track is retired");
@@ -6841,7 +6886,7 @@ pub(super) mod test {
 			90_000,
 			&[frame(48_000), frame(48_000)].concat(),
 		));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 
 		mux.out.clear();
@@ -6854,7 +6899,7 @@ pub(super) mod test {
 				&[frame(44_100), frame(44_100)].concat(),
 			));
 		}
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.audio.renditions.len(), 1, "the 48 kHz track is retired");
 		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
@@ -6891,20 +6936,20 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		let mut opening = mp2_frame(0xAA);
 		opening.extend_from_slice(&mp2_frame(0xBB)[..40]);
 		import
-			.decode(audio_pes_open(MP2_PID, 0, 90_000, 144, &opening).as_slice())
+			.decode_at(audio_pes_open(MP2_PID, 0, 90_000, 144, &opening).as_slice(), None)
 			.unwrap();
 		import
-			.decode(ts_continuation(MP2_PID, 12, &mp2_frame(0xCC)[..32]).as_slice())
+			.decode_at(ts_continuation(MP2_PID, 12, &mp2_frame(0xCC)[..32]).as_slice(), None)
 			.unwrap();
 		let mut normal = mp2_frame(0xDD);
 		normal.extend_from_slice(&mp2_frame(0xEE));
 		import
-			.decode(audio_pes_packet(MP2_PID, 13, 270_000, &normal).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 13, 270_000, &normal).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -6928,7 +6973,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// Two good frames to lock onto (a frame is confirmed by the one after it, and two
 		// 72-byte frames is all one TS packet holds), then a frame whose sync word lost a
@@ -6936,7 +6981,7 @@ pub(super) mod test {
 		let mut payload = mp2_frame(0xAA);
 		payload.extend_from_slice(&mp2_frame(0xBB));
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice(), None)
 			.unwrap();
 
 		let mut damaged = mp2_frame(0x11);
@@ -6944,10 +6989,10 @@ pub(super) mod test {
 		let mut hit = damaged.clone();
 		hit.extend_from_slice(&mp2_frame(0xCC));
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &hit).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &hit).as_slice(), None)
 			.expect("a damaged frame header is not fatal");
 		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xDD)).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xDD)).as_slice(), None)
 			.unwrap();
 		import.finish_in_place().unwrap();
 
@@ -6991,23 +7036,23 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// PES 1 ends mid-frame, leaving a tail the wrap will never complete.
 		let mut cut = mp2_frame(0xAA);
 		cut.truncate(40);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &cut).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &cut).as_slice(), None)
 			.unwrap();
 		// PES 2 is the top of the file again: the tail splices onto its first frame.
 		let mut wrapped = mp2_frame(0xCC);
 		wrapped.extend_from_slice(&mp2_frame(0xDD));
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &wrapped).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &wrapped).as_slice(), None)
 			.expect("a splice is not fatal");
 		// One more PES to show the wrap costs nothing after it.
 		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xEE)).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xEE)).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7045,23 +7090,23 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// A whole frame, then one cut mid-frame by the wrap. The first vouches for where the
 		// tail begins, which is what made the join look trustworthy.
 		let mut payload = mp2_frame(0xAA);
 		payload.extend_from_slice(&mp2_frame(0xBB)[..40]);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice(), None)
 			.unwrap();
 		// The top of the file again: the tail splices onto its first frame.
 		let mut wrapped = mp2_frame(0xCC);
 		wrapped.extend_from_slice(&mp2_frame(0xDD));
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &wrapped).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &wrapped).as_slice(), None)
 			.expect("a splice is not fatal");
 		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xEE)).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xEE)).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7090,20 +7135,20 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// Two frames so the first is confirmed and published: live edge is 90_000 ticks.
 		let mut first = mp2_frame(0xAA);
 		first.extend_from_slice(&mp2_frame(0xBB));
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &first).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &first).as_slice(), None)
 			.unwrap();
 
 		// A join a millisecond behind the live edge.
 		let mut join = mp2_frame(0xDD);
 		join.extend_from_slice(&mp2_frame(0xEE));
 		let err = import
-			.decode(audio_pes_packet(MP2_PID, 1, 89_910, &join).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 89_910, &join).as_slice(), None)
 			.and_then(|_| import.finish_in_place())
 			.expect_err("a PES PTS below the live edge is a restart");
 		assert!(is_rewind(&err), "{err:?}");
@@ -7122,17 +7167,20 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		let mut payload = mp2_frame(0xAA);
 		payload.extend_from_slice(&mp2_frame(0xBB)[..40]);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice(), None)
 			.unwrap();
 		// The rest of the split frame and nothing else, so the stream ends with it joined,
 		// whole, and unconfirmed.
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &mp2_frame(0xBB)[40..]).as_slice())
+			.decode_at(
+				audio_pes_packet(MP2_PID, 1, 270_000, &mp2_frame(0xBB)[40..]).as_slice(),
+				None,
+			)
 			.unwrap();
 		import.finish_in_place().unwrap();
 
@@ -7179,14 +7227,14 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// Two good frames to lock onto, then a damaged one with an intact header planted 8
 		// bytes into its payload for the scan to find, then two more good ones.
 		let mut payload = mp2_frame(0xAA);
 		payload.extend_from_slice(&mp2_frame(0xBB));
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &payload).as_slice(), None)
 			.unwrap();
 
 		let mut damaged = mp2_frame(0x11);
@@ -7195,10 +7243,10 @@ pub(super) mod test {
 		let mut hit = damaged.clone();
 		hit.extend_from_slice(&mp2_frame(0xCC));
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &hit).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &hit).as_slice(), None)
 			.unwrap();
 		import
-			.decode(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xDD)).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 2, 450_000, &mp2_frame(0xDD)).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7227,7 +7275,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// Join mid-frame: a fragment that happens to open with a valid MP2 header. It declares
 		// 72 bytes but only 40 arrive before the real stream, so the frame it claims ends
@@ -7236,13 +7284,13 @@ pub(super) mod test {
 		let mut joined = mp2_frame(0)[..4].to_vec();
 		joined.resize(40, 0x11);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &joined).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &joined).as_slice(), None)
 			.unwrap();
 		// The real stream, which does chain.
 		let mut real = mp2_frame(0xCC);
 		real.extend_from_slice(&mp2_frame(0xDD));
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &real).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &real).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7272,7 +7320,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// The largest frame MPEG-1 Layer II can declare (384 kbps at 32 kHz), dribbled in 4
 		// bytes at a time so it is rescanned 432 times. Billing each pass would charge ~364
@@ -7281,12 +7329,15 @@ pub(super) mod test {
 		frame.resize(1728, 0xAA);
 		for (i, chunk) in frame.chunks(4).enumerate() {
 			import
-				.decode(audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, chunk).as_slice())
+				.decode_at(
+					audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, chunk).as_slice(),
+					None,
+				)
 				.expect("a slowly arriving frame must not exhaust the resync budget");
 		}
 		// Enough of the next frame to confirm the boundary.
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 270_000, &frame[..4]).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 270_000, &frame[..4]).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7319,18 +7370,18 @@ pub(super) mod test {
 			&[(StreamType::AdtsAac, AAC_PID), (StreamType::Mpeg1Audio, MP2_PID)],
 			false,
 		);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// MP2 carries a single frame, which nothing can ever confirm, so it is dropped and
 		// the importer for that PID is never built.
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &mp2_frame(0xAA)).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &mp2_frame(0xAA)).as_slice(), None)
 			.unwrap();
 		// AAC resolves normally.
 		let mut aac = adts_frame(40, 0xCC);
 		aac.extend_from_slice(&adts_frame(40, 0xDD));
 		import
-			.decode(audio_pes_packet(AAC_PID, 0, 90_000, &aac).as_slice())
+			.decode_at(audio_pes_packet(AAC_PID, 0, 90_000, &aac).as_slice(), None)
 			.unwrap();
 		import.finish_in_place().unwrap();
 
@@ -7391,7 +7442,7 @@ pub(super) mod test {
 			90_000,
 			&[bare.as_slice(), &bare, &bare].concat(),
 		));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		assert_eq!(import.stats().streams[&AAC_PID].damaged, 0, "a join is not damage");
 
 		let first = kio::clock::timeout(Duration::from_millis(10), updates.next())
@@ -7407,7 +7458,7 @@ pub(super) mod test {
 		let with = frame(&pce);
 		let cc = mux.cc(AAC_PID);
 		let late = audio_pes_packet(AAC_PID, cc, 180_000, &[with.as_slice(), &bare, &with, &bare].concat());
-		import.decode(&late).unwrap();
+		import.decode_at(&late, None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let audio = loop {
@@ -7468,7 +7519,7 @@ pub(super) mod test {
 		let cc = mux.cc(AAC_PID);
 		mux.out
 			.extend(audio_pes_packet(AAC_PID, cc, 90_000, &[with, bare.clone()].concat()));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		let first = catalog.snapshot().audio.renditions.keys().next().unwrap().clone();
 
 		mux.out.clear();
@@ -7479,7 +7530,7 @@ pub(super) mod test {
 			let cc = mux.cc(AAC_PID);
 			mux.out.extend(audio_pes_packet(AAC_PID, cc, pts, &unit.concat()));
 		}
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.audio.renditions.len(), 1, "the quad track is retired");
@@ -7510,7 +7561,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// A valid MP2 header every 16 bytes, none of which is ever a real frame boundary:
 		// the frames they declare are 72 bytes long, which never lands on another header.
@@ -7523,7 +7574,12 @@ pub(super) mod test {
 			.collect();
 
 		let err = (0..1000)
-			.map(|i| import.decode(audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, &junk).as_slice()))
+			.map(|i| {
+				import.decode_at(
+					audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, &junk).as_slice(),
+					None,
+				)
+			})
 			.find_map(Result::err)
 			.expect("an unparseable stream must still fail");
 		assert!(
@@ -7545,7 +7601,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		// Two 96-byte MP2 frames with distinct payloads; frame A is cut at byte 50.
 		let mut frame_a = vec![0xFF, 0xFD, 0x14, 0x00];
@@ -7556,10 +7612,10 @@ pub(super) mod test {
 		let mut second = frame_a[50..].to_vec();
 		second.extend_from_slice(&frame_b);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &frame_a[..50]).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &frame_a[..50]).as_slice(), None)
 			.unwrap();
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 270_000, &second).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 270_000, &second).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7591,7 +7647,7 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		let pmt = synth_pmt(&[(StreamType::Mpeg1Audio, MP2_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 
 		let mut frame_a = vec![0xFF, 0xFD, 0x14, 0x00];
 		frame_a.resize(96, 0x55);
@@ -7602,11 +7658,11 @@ pub(super) mod test {
 		let mut first = frame_a.clone();
 		first.extend_from_slice(&frame_b[..2]);
 		import
-			.decode(audio_pes_packet(MP2_PID, 0, 90_000, &first).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 0, 90_000, &first).as_slice(), None)
 			.unwrap();
 		// PES 2: the rest of frame B, under a far-off PTS that must NOT apply to it.
 		import
-			.decode(audio_pes_packet(MP2_PID, 1, 900_000, &frame_b[2..]).as_slice())
+			.decode_at(audio_pes_packet(MP2_PID, 1, 900_000, &frame_b[2..]).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -7654,7 +7710,7 @@ pub(super) mod test {
 		let at = bytes.len() as u64 + 5;
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pcr_packet(VIDEO_PID, 29_700_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 		let expected = 1_000_000 + (at - (2 * 188 + 10)) * 100_000 / (3 * 188);
 		let _finished = import.finish().unwrap();
 
@@ -7791,7 +7847,7 @@ pub(super) mod test {
 		));
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE)); // a private section on 0x21
 		bytes.extend_from_slice(&pes_packet(VIDEO_PID, 90_000)); // valid video after it
-		import.decode(&bytes).unwrap(); // must NOT abort
+		import.decode_at(&bytes, None).unwrap(); // must NOT abort
 
 		assert!(
 			import.last_pts.is_some(),
@@ -7899,13 +7955,13 @@ pub(super) mod test {
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, DATA_PID)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, DATA_PID)], false), None)
 			.unwrap();
 		assert_eq!(catalog.snapshot().ext.mpegts.tracks.len(), 1, "the PMT was read");
 		assert_eq!(clocks.drain(), vec![], "the PMT alone publishes nothing");
 
 		import
-			.decode(&audio_pes_packet(DATA_PID, 0, 3_600 * 90_000, &[0xDE, 0xAD]))
+			.decode_at(&audio_pes_packet(DATA_PID, 0, 3_600 * 90_000, &[0xDE, 0xAD]), None)
 			.unwrap();
 		assert_eq!(
 			catalog.snapshot().sync.clock,
@@ -7915,7 +7971,9 @@ pub(super) mod test {
 		assert_eq!(clocks.drain(), vec![], "nothing places the PES");
 		assert_eq!(import.stats().streams[&DATA_PID].unplaced, 1);
 
-		import.decode(&pcr_packet(DATA_PID, 7_200 * 27_000_000)).unwrap();
+		import
+			.decode_at(&pcr_packet(DATA_PID, 7_200 * 27_000_000), None)
+			.unwrap();
 		let anchored = catalog.snapshot().sync.clock.expect("a clock");
 		assert_ne!(anchored, provisional, "the first PCR anchors the clock");
 		let published = clocks.drain();
@@ -8018,7 +8076,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 
-		let err = import.decode(&two_programs()).unwrap_err();
+		let err = import.decode_at(&two_programs(), None).unwrap_err();
 		let super::Error::MultiplePrograms { programs } = err else {
 			panic!("a multiplex refusal: {err}");
 		};
@@ -8032,11 +8090,13 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg1Audio, 0x0061)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg1Audio, 0x0061)], false), None)
 			.unwrap();
-		import.decode(&mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB])).unwrap();
+		import
+			.decode_at(&mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]), None)
+			.unwrap();
 
-		let err = import.decode(&two_programs()).unwrap_err();
+		let err = import.decode_at(&two_programs(), None).unwrap_err();
 		assert!(matches!(err, super::Error::MultiplePrograms { .. }), "{err}");
 		assert_eq!(
 			catalog.snapshot().audio.renditions.len(),
@@ -8051,7 +8111,7 @@ pub(super) mod test {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve()).with_program(2);
-		import.decode(&two_programs()).unwrap();
+		import.decode_at(&two_programs(), None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		let snapshot = catalog.snapshot();
@@ -8078,7 +8138,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve()).with_program(3);
 
-		let err = import.decode(&two_programs()).unwrap_err();
+		let err = import.decode_at(&two_programs(), None).unwrap_err();
 		let super::Error::MissingProgram { program, programs } = &err else {
 			panic!("a missing program: {err}");
 		};
@@ -8193,7 +8253,7 @@ pub(super) mod test {
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
 		data.extend(mp2_pes(0x0062, 0, 90_000, [0xCC, 0xDD]));
 
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		import.finish_in_place().unwrap();
 		assert_eq!(catalog.snapshot().audio.renditions.len(), 2, "both streams publish");
 		assert_eq!(import.stats().crc_error, 0);
@@ -8211,7 +8271,7 @@ pub(super) mod test {
 		));
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
 
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		let _finished = import.finish().unwrap();
 		assert_eq!(catalog.snapshot().audio.renditions.len(), 1);
 	}
@@ -8220,13 +8280,13 @@ pub(super) mod test {
 	fn a_program_listed_in_a_pats_second_packet_is_selected() {
 		let (catalog, import) = psi_import();
 		let mut import = import.with_program(50);
-		import.decode(&fifty_programs()).unwrap();
+		import.decode_at(&fifty_programs(), None).unwrap();
 		let _finished = import.finish().unwrap();
 		assert_eq!(catalog.snapshot().audio.renditions.len(), 1, "program 50 publishes");
 
 		// Unselected, the whole PAT is what refuses the input.
 		let (_, mut import) = psi_import();
-		let err = import.decode(&fifty_programs()).unwrap_err();
+		let err = import.decode_at(&fifty_programs(), None).unwrap_err();
 		let super::Error::MultiplePrograms { programs } = err else {
 			panic!("a multiplex refusal: {err}");
 		};
@@ -8247,7 +8307,7 @@ pub(super) mod test {
 		let mut data = psi_packets(0, &mut pat_cc, &[], &pat);
 		data.extend(psi_packets(0x0100, &mut pmt_cc, &[], &pmt));
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		let units = import.stats().streams[&0x0061].units;
 
 		// Read, this PAT would end the unselected import with a second program, and this PMT
@@ -8257,7 +8317,7 @@ pub(super) mod test {
 		data.extend(psi_packets(0, &mut pat_cc, &[], &pat));
 		data.extend(psi_packets(0x0100, &mut pmt_cc, &[], &pmt));
 		data.extend(mp2_pes(0x0061, 1, 180_000, [0xAA, 0xBB]));
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 
 		assert_eq!(
 			catalog.snapshot().audio.renditions.len(),
@@ -8274,7 +8334,7 @@ pub(super) mod test {
 
 		let mut data = psi_packets(0x0100, &mut pmt_cc, &[], &pmt_section(1, 2, &two));
 		data.extend(mp2_pes(0x0062, 0, 180_000, [0xCC, 0xDD]));
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		import.finish_in_place().unwrap();
 		assert_eq!(
 			catalog.snapshot().audio.renditions.len(),
@@ -8297,7 +8357,7 @@ pub(super) mod test {
 		));
 		data.extend(mp2_pes(0x0061, 0, 90_000, [0xAA, 0xBB]));
 
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		import.finish_in_place().unwrap();
 		assert!(catalog.snapshot().audio.renditions.is_empty());
 		assert_eq!(import.stats().crc_error, 1);
@@ -8328,7 +8388,7 @@ pub(super) mod test {
 			&[(StreamType::Mpeg1Audio, PCR_PID), (StreamType::Mpeg1Audio, PEER_PID)],
 			false,
 		);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 		(consumer, catalog, import)
 	}
 
@@ -8337,14 +8397,17 @@ pub(super) mod test {
 		let (_, _, mut import) = two_stream_import();
 		let payload = mp2_frame(0xAA);
 		import
-			.decode(audio_pes_open(PEER_PID, 0, 90_000, payload.len() * 2, &payload[..20]).as_slice())
+			.decode_at(
+				audio_pes_open(PEER_PID, 0, 90_000, payload.len() * 2, &payload[..20]).as_slice(),
+				None,
+			)
 			.unwrap();
 		assert!(!import.published);
 		assert!(!import.pending.is_empty());
 		// The break routes once the stream shows it is no rewind.
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		import
-			.decode(mp2_pes(PEER_PID, 1, 20 * 90_000, [0xCC, 0xDD]).as_slice())
+			.decode_at(mp2_pes(PEER_PID, 1, 20 * 90_000, [0xCC, 0xDD]).as_slice(), None)
 			.unwrap();
 		assert!(import.pending.is_empty(), "old PES survived the timebase reset");
 	}
@@ -8354,7 +8417,7 @@ pub(super) mod test {
 		let (_, _, mut import) = two_stream_import();
 		import.last_pts = Some(Timestamp::from_micros(45_000_000).unwrap());
 		import.published = true;
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		assert!(import.last_pts.is_none(), "SI clock belongs to the old timebase");
 	}
 
@@ -8371,7 +8434,7 @@ pub(super) mod test {
 		.unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(
+			.decode_at(
 				synth_pmt(
 					&[
 						(StreamType::Mpeg2Video, PCR_PID),
@@ -8380,23 +8443,36 @@ pub(super) mod test {
 					true,
 				)
 				.as_slice(),
+				None,
 			)
 			.unwrap();
 		// Each era resumes a second on, since a track's group starts only move forward.
-		import.decode(pcr_packet(PCR_PID, 24_300_000).as_slice()).unwrap();
-		import.decode(packet(true, 0, 0, &CUE).as_slice()).unwrap();
-		import.decode(pes_packet(PCR_PID, 90_000).as_slice()).unwrap();
-		import.decode(pcr_packet(PCR_PID, 27_000_000).as_slice()).unwrap();
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
-		import.decode(pcr_packet(PCR_PID, 51_300_000).as_slice()).unwrap();
-		import.decode(packet(true, 1, 0, &CUE).as_slice()).unwrap();
-		import.decode(pes_packet(PCR_PID, 180_000).as_slice()).unwrap();
-		import.decode(pcr_packet(PCR_PID, 54_000_000).as_slice()).unwrap();
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
-		import.decode(pcr_packet(PCR_PID, 78_300_000).as_slice()).unwrap();
-		import.decode(packet(true, 2, 0, &CUE).as_slice()).unwrap();
-		import.decode(pes_packet(PCR_PID, 270_000).as_slice()).unwrap();
-		import.decode(pcr_packet(PCR_PID, 81_000_000).as_slice()).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 24_300_000).as_slice(), None)
+			.unwrap();
+		import.decode_at(packet(true, 0, 0, &CUE).as_slice(), None).unwrap();
+		import.decode_at(pes_packet(PCR_PID, 90_000).as_slice(), None).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 27_000_000).as_slice(), None)
+			.unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 51_300_000).as_slice(), None)
+			.unwrap();
+		import.decode_at(packet(true, 1, 0, &CUE).as_slice(), None).unwrap();
+		import.decode_at(pes_packet(PCR_PID, 180_000).as_slice(), None).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 54_000_000).as_slice(), None)
+			.unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 78_300_000).as_slice(), None)
+			.unwrap();
+		import.decode_at(packet(true, 2, 0, &CUE).as_slice(), None).unwrap();
+		import.decode_at(pes_packet(PCR_PID, 270_000).as_slice(), None).unwrap();
+		import
+			.decode_at(pcr_packet(PCR_PID, 81_000_000).as_slice(), None)
+			.unwrap();
 		let _finished = import.finish().unwrap();
 		let name = track_on(&catalog.snapshot().ext.mpegts, 0x21);
 		let (frames, breaks) = read_breaks(&consumer, &name, crate::container::Kind::Data).await;
@@ -8423,12 +8499,11 @@ pub(super) mod test {
 				.with_clock(clock.clone());
 			let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			import.set_sent(kio::clock::wall().checked_sub(lag));
 			let mut mux = Mux::default();
 			mux.pat(&[(1, 0x20)])
 				.pmt(0x20, 1, PCR_PID, &[(0x05, 0x21)], 0)
 				.packet(PCR_PID, Flags::pcr(40 * MS));
-			import.decode(&mux.bytes())
+			import.decode_at(&mux.bytes(), kio::clock::wall().checked_sub(lag))
 		};
 		decode(std::time::Duration::from_secs(1)).expect("sent after the clock's zero");
 		decode(std::time::Duration::from_secs(60)).expect_err("sent before the clock's zero");
@@ -8469,8 +8544,7 @@ pub(super) mod test {
 		let clock = |lag| {
 			let (catalog, mut import) = sent_import();
 			for (data, lag) in [(pcr, lag), (pmt, secs(20))] {
-				import.set_sent(kio::clock::wall().checked_sub(lag));
-				import.decode(data).unwrap();
+				import.decode_at(data, kio::clock::wall().checked_sub(lag)).unwrap();
 			}
 			clock_wall(&catalog)
 		};
@@ -8500,19 +8574,16 @@ pub(super) mod test {
 			// The clock with the held input sent `lag` ago.
 			let clock = |lag| {
 				let (catalog, mut import) = sent_import();
-				import.set_sent(kio::clock::wall().checked_sub(lag));
-				import.decode(held).unwrap();
+				import.decode_at(held, kio::clock::wall().checked_sub(lag)).unwrap();
 				assert!(import.timebase.offset().is_none(), "the PES is held");
 				match end {
 					"false step" => {
-						import.set_sent(kio::clock::wall().checked_sub(secs(5)));
-						import.decode(false_step).unwrap();
+						import
+							.decode_at(false_step, kio::clock::wall().checked_sub(secs(5)))
+							.unwrap();
 					}
-					// As `Republish::finish` reads it, told no send time.
-					_ => {
-						import.set_sent(None);
-						assert!(import.settle().unwrap().is_none());
-					}
+					// As `Republish::finish` reads it, with no send time.
+					_ => assert!(import.settle().unwrap().is_none()),
 				}
 				assert!(import.timebase.offset().is_some(), "the PES was read");
 				clock_wall(&catalog)
@@ -8538,14 +8609,14 @@ pub(super) mod test {
 			.packet(PCR_PID, Flags::pcr(WRAP - 40 * MS))
 			.section(0x21, &CUE)
 			.packet(PCR_PID, Flags::pcr(40 * MS));
-		import.decode(&mux.bytes()).unwrap();
+		import.decode_at(&mux.bytes(), None).unwrap();
 		assert!(import.timebase.offset().is_some());
 		assert!(!import.media_clock);
 		let mut mux = Mux::default();
 		mux.pmt(0x20, 1, PCR_PID, &[(0x02, 0x100), (0x05, 0x21)], 0)
 			.pes(0x100, Flags::default(), 9_000)
 			.fill(0x100, 1);
-		import.decode(&mux.bytes()).unwrap();
+		import.decode_at(&mux.bytes(), None).unwrap();
 		assert!(import.media_clock);
 		assert_eq!(
 			import.last_pts.unwrap(),
@@ -8568,13 +8639,16 @@ pub(super) mod test {
 			.unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
 			import
-				.decode(&synth_pmt(
-					&[
-						(StreamType::Mpeg2Video, PCR_PID),
-						(StreamType::Dts8ChannelLosslessAudio, 0x21),
-					],
-					true,
-				))
+				.decode_at(
+					&synth_pmt(
+						&[
+							(StreamType::Mpeg2Video, PCR_PID),
+							(StreamType::Dts8ChannelLosslessAudio, 0x21),
+						],
+						true,
+					),
+					None,
+				)
 				.unwrap();
 			if clock == "shared offset" {
 				// A sibling importer can anchor the shared timebase before this source has PTS.
@@ -8583,11 +8657,11 @@ pub(super) mod test {
 					.anchor(Timestamp::from_micros(1_000_000).unwrap())
 					.unwrap();
 			} else if clock == "clock break" {
-				import.decode(&pes_packet(PCR_PID, 90_000)).unwrap();
-				import.decode(&clock_break_packet(PCR_PID)).unwrap();
+				import.decode_at(&pes_packet(PCR_PID, 90_000), None).unwrap();
+				import.decode_at(&clock_break_packet(PCR_PID), None).unwrap();
 			}
-			import.decode(&pcr_packet(PCR_PID, 27_000_000)).unwrap();
-			import.decode(&packet(true, 0, 0, &CUE)).unwrap();
+			import.decode_at(&pcr_packet(PCR_PID, 27_000_000), None).unwrap();
+			import.decode_at(&packet(true, 0, 0, &CUE), None).unwrap();
 			if clock == "none" {
 				let err = import.finish_in_place().unwrap_err();
 				assert!(
@@ -8619,17 +8693,20 @@ pub(super) mod test {
 		.unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(
-				&[
-					(StreamType::Mpeg2Video, PCR_PID),
-					(StreamType::Dts8ChannelLosslessAudio, 0x21),
-				],
-				true,
-			))
+			.decode_at(
+				&synth_pmt(
+					&[
+						(StreamType::Mpeg2Video, PCR_PID),
+						(StreamType::Dts8ChannelLosslessAudio, 0x21),
+					],
+					true,
+				),
+				None,
+			)
 			.unwrap();
-		import.decode(&pcr_packet(PCR_PID, 27_000_000)).unwrap();
+		import.decode_at(&pcr_packet(PCR_PID, 27_000_000), None).unwrap();
 		// A section no media timestamp ever places.
-		import.decode(&packet(true, 0, 0, &CUE)).unwrap();
+		import.decode_at(&packet(true, 0, 0, &CUE), None).unwrap();
 		let name = catalog.snapshot().ext.mpegts.tracks.keys().next().unwrap().clone();
 		let mut track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 
@@ -8648,7 +8725,7 @@ pub(super) mod test {
 			matches!(&retried, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{retried}"
 		);
-		let refused = import.decode(&pcr_packet(PCR_PID, 54_000_000)).unwrap_err();
+		let refused = import.decode_at(&pcr_packet(PCR_PID, 54_000_000), None).unwrap_err();
 		assert!(
 			matches!(&refused, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{refused}"
@@ -8667,17 +8744,20 @@ pub(super) mod test {
 		.unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(
-				&[
-					(StreamType::Mpeg2Video, PCR_PID),
-					(StreamType::Dts8ChannelLosslessAudio, 0x21),
-				],
-				true,
-			))
+			.decode_at(
+				&synth_pmt(
+					&[
+						(StreamType::Mpeg2Video, PCR_PID),
+						(StreamType::Dts8ChannelLosslessAudio, 0x21),
+					],
+					true,
+				),
+				None,
+			)
 			.unwrap();
-		import.decode(&pcr_packet(PCR_PID, 27_000_000)).unwrap();
-		import.decode(&packet(true, 0, 0, &CUE)).unwrap();
-		let err = import.decode(&clock_break_packet(PCR_PID)).unwrap_err();
+		import.decode_at(&pcr_packet(PCR_PID, 27_000_000), None).unwrap();
+		import.decode_at(&packet(true, 0, 0, &CUE), None).unwrap();
+		let err = import.decode_at(&clock_break_packet(PCR_PID), None).unwrap_err();
 		assert!(matches!(&err, super::Error::Malformed(msg) if msg.contains("clock break without a media timestamp")));
 		assert_eq!(import.sections[&0x21].held.len(), 1);
 		assert!(!import.published);
@@ -8687,15 +8767,17 @@ pub(super) mod test {
 	async fn duplicate_payload_clock_packet_declares_one_break() {
 		let (consumer, catalog, mut import) = two_stream_import();
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		let flagged = flag_discontinuity(mp2_pes(PCR_PID, 1, 180_000, [0xCC, 0xDD]));
-		import.decode(flagged.as_slice()).unwrap();
-		import.decode(flagged.as_slice()).unwrap();
+		import.decode_at(flagged.as_slice(), None).unwrap();
+		import.decode_at(flagged.as_slice(), None).unwrap();
 		for pid in [PCR_PID, PEER_PID] {
 			let cc = if pid == PCR_PID { 2 } else { 1 };
 			import
-				.decode(mp2_pes(pid, cc, 270_000, [0xEE, 0xFF]).as_slice())
+				.decode_at(mp2_pes(pid, cc, 270_000, [0xEE, 0xFF]).as_slice(), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -8708,17 +8790,22 @@ pub(super) mod test {
 	async fn incomplete_media_does_not_declare_another_break() {
 		let (consumer, catalog, mut import) = two_stream_import();
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		import
-			.decode(audio_pes_packet(PEER_PID, 1, 180_000, &mp2_frame(0xCC)[..20]).as_slice())
+			.decode_at(
+				audio_pes_packet(PEER_PID, 1, 180_000, &mp2_frame(0xCC)[..20]).as_slice(),
+				None,
+			)
 			.unwrap();
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		for pid in [PCR_PID, PEER_PID] {
 			let cc = if pid == PCR_PID { 1 } else { 2 };
 			import
-				.decode(mp2_pes(pid, cc, 270_000, [0xEE, 0xFF]).as_slice())
+				.decode_at(mp2_pes(pid, cc, 270_000, [0xEE, 0xFF]).as_slice(), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -8735,15 +8822,17 @@ pub(super) mod test {
 		let (consumer, catalog, mut import) = two_stream_import();
 
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		// The encoder restarts: the clock declares the break and the media resumes 20 s
 		// ahead. Within the track's 30 s max age, so a subscribe still reaches
 		// back to the first frame; the exported-clock tests cover the 30 s leap itself.
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		for pid in [PCR_PID, PEER_PID] {
 			import
-				.decode(mp2_pes(pid, 1, 90_000 + 20 * 90_000, [0xCC, 0xDD]).as_slice())
+				.decode_at(mp2_pes(pid, 1, 90_000 + 20 * 90_000, [0xCC, 0xDD]).as_slice(), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -8766,16 +8855,16 @@ pub(super) mod test {
 
 		for pid in [PCR_PID, PEER_PID] {
 			import
-				.decode(mp2_pes(pid, 0, 45 * 90_000, [0xAA, 0xBB]).as_slice())
+				.decode_at(mp2_pes(pid, 0, 45 * 90_000, [0xAA, 0xBB]).as_slice(), None)
 				.unwrap();
 		}
 		let mut after = clock_break_packet(PCR_PID);
-		import.decode(&after).unwrap();
+		import.decode_at(&after, None).unwrap();
 		after.extend(mp2_pes(PCR_PID, 1, 90_000, [0xCC, 0xDD]));
-		import.decode(&after[188..]).unwrap();
+		import.decode_at(&after[188..], None).unwrap();
 		after.extend(mp2_pes(PEER_PID, 1, 90_000, [0xCC, 0xDD]));
 		let restart = import
-			.decode_or_restart(&after[2 * 188..])
+			.decode_or_restart(&after[2 * 188..], None)
 			.unwrap()
 			.expect("a restart below the live edge is a new broadcast");
 		assert_eq!(
@@ -8900,7 +8989,7 @@ pub(super) mod test {
 		for i in 0..64 {
 			let pts = i * 900 * 90_000;
 			import
-				.decode(&mp2_pes(PCR_PID, i as u8, pts % (1 << 33), [1, 2]))
+				.decode_at(&mp2_pes(PCR_PID, i as u8, pts % (1 << 33), [1, 2]), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -8921,7 +9010,7 @@ pub(super) mod test {
 			&[(StreamType::Mpeg1Audio, PCR_PID), (StreamType::Mpeg1Audio, PEER_PID)],
 			false,
 		);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
+		import.decode_at(&bytes::BytesMut::from(&pmt[..]), None).unwrap();
 		// Five minutes short of the wrap, then ten minutes on.
 		let first = WRAP - 300 * 90_000;
 		let jump = 600 * 90_000;
@@ -8932,7 +9021,7 @@ pub(super) mod test {
 			}
 			let pts = first + i * STEP + if i >= 10 { jump } else { 0 };
 			data.extend(source_pes(i, pts % WRAP));
-			import.decode(&data).unwrap();
+			import.decode_at(&data, None).unwrap();
 			tokio::time::advance(Duration::from_millis(144)).await;
 		}
 		let _finished = import.finish().unwrap();
@@ -8950,7 +9039,7 @@ pub(super) mod test {
 	async fn a_stream_behind_the_first_wrap_steps_back() {
 		let (consumer, catalog, mut import) = two_stream_import();
 		for i in 0..10 {
-			import.decode(&source_pes(i, 4_000 + i * STEP)).unwrap();
+			import.decode_at(&source_pes(i, 4_000 + i * STEP), None).unwrap();
 			tokio::time::advance(Duration::from_millis(144)).await;
 		}
 		import.finish_in_place().unwrap();
@@ -9009,15 +9098,15 @@ pub(super) mod test {
 			import.streams.remove(&pid);
 			import.ensure_stream(pid, StreamType::AdtsAac as u8, &[]).unwrap();
 			let first = pes_fragment(0x50, true, 0, &header[..7]);
-			import.decode(&first).unwrap();
+			import.decode_at(&first, None).unwrap();
 			if damage == "duplicate" {
-				import.decode(&first).unwrap();
+				import.decode_at(&first, None).unwrap();
 			}
 			let mut next = pes_fragment(0x50, false, if damage == "loss" { 2 } else { 1 }, &header[7..]);
 			if damage == "discontinuity" {
 				next[5] = 0x80;
 			}
-			import.decode(&next).unwrap();
+			import.decode_at(&next, None).unwrap();
 			if damage == "duplicate" {
 				let super::Stream::Aac(stream) = &import.streams[&pid] else {
 					panic!("an AAC stream");
@@ -9172,20 +9261,23 @@ pub(super) mod test {
 		.unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(
-				&[
-					(StreamType::AdtsAac, 0x50),
-					(StreamType::Dts8ChannelLosslessAudio, 0x21),
-				],
-				true,
-			))
+			.decode_at(
+				&synth_pmt(
+					&[
+						(StreamType::AdtsAac, 0x50),
+						(StreamType::Dts8ChannelLosslessAudio, 0x21),
+					],
+					true,
+				),
+				None,
+			)
 			.unwrap();
-		import.decode(&pcr_packet(0x50, 27_000_000)).unwrap();
+		import.decode_at(&pcr_packet(0x50, 27_000_000), None).unwrap();
 		for i in 0..super::STAGING_UNITS_MAX {
-			import.decode(&packet(true, (i % 16) as u8, 0, &CUE)).unwrap();
+			import.decode_at(&packet(true, (i % 16) as u8, 0, &CUE), None).unwrap();
 		}
 		let err = import
-			.decode(&packet(true, (super::STAGING_UNITS_MAX % 16) as u8, 0, &CUE))
+			.decode_at(&packet(true, (super::STAGING_UNITS_MAX % 16) as u8, 0, &CUE), None)
 			.unwrap_err();
 		assert!(err.to_string().contains(&format!(
 			"TS staging exceeds {} buffered units",
@@ -9196,8 +9288,8 @@ pub(super) mod test {
 			import.staging.bytes.load(super::Ordering::Relaxed),
 			CUE.len() * super::STAGING_UNITS_MAX
 		);
-		import.decode(&pes_packet(0x50, 90_000)).unwrap();
-		import.decode(&pcr_packet(0x50, 29_700_000)).unwrap();
+		import.decode_at(&pes_packet(0x50, 90_000), None).unwrap();
+		import.decode_at(&pcr_packet(0x50, 29_700_000), None).unwrap();
 		assert!(import.sections[&0x21].held.is_empty());
 		assert_eq!(import.staging.bytes.load(super::Ordering::Relaxed), 0);
 		assert_eq!(import.staging.units.load(super::Ordering::Relaxed), 0);
@@ -9284,20 +9376,20 @@ pub(super) mod test {
 			&[],
 			&pmt_section(1, 0, &[(MP2, PCR_PID, &[])]),
 		));
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 
 		let first = WRAP - 10 * STEP;
 		for i in 0..20 {
 			if i == 15 {
 				let both = [(MP2, PCR_PID, &[][..]), (MP2, PEER_PID, &[][..])];
 				let revision = psi_packets(0x0100, &mut pmt_cc, &[], &pmt_section(1, 1, &both));
-				import.decode(&revision).unwrap();
+				import.decode_at(&revision, None).unwrap();
 			}
 			let mut data = source_pes(i, (first + i * STEP) % WRAP);
 			if i < 15 {
 				data.truncate(188);
 			}
-			import.decode(&data).unwrap();
+			import.decode_at(&data, None).unwrap();
 			tokio::time::advance(Duration::from_millis(144)).await;
 		}
 		let _finished = import.finish().unwrap();
@@ -9432,7 +9524,7 @@ pub(super) mod test {
 		super::Import<Ext>,
 	)> {
 		let (consumer, catalog, mut import) = import_new();
-		import.decode(data)?;
+		import.decode_at(data, None)?;
 		import.finish_in_place()?;
 		Ok((consumer, catalog, import))
 	}
@@ -9441,7 +9533,7 @@ pub(super) mod test {
 	fn import_restart(data: &[u8]) -> crate::container::ts::Restart {
 		let (_consumer, _catalog, mut import) = import_new();
 		import
-			.decode_or_restart(data)
+			.decode_or_restart(data, None)
 			.unwrap()
 			.expect("the import carried on past a restart")
 	}
@@ -9859,7 +9951,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&mux.out[..resume_at])
+			.decode_at(&mux.out[..resume_at], None)
 			.expect("damage must stay local to the unit");
 		assert_eq!(import.demux.held(), 0, "every damaged packet must be consumed");
 		assert!(
@@ -9867,7 +9959,7 @@ pub(super) mod test {
 			"no damaged PES remains"
 		);
 		import
-			.decode(&mux.out[resume_at..])
+			.decode_at(&mux.out[resume_at..], None)
 			.expect("next keyframe must recover");
 		import.finish_in_place().unwrap();
 		let row = &import.stats().streams[&VIDEO];
@@ -9907,8 +9999,8 @@ pub(super) mod test {
 			let consumer = broadcast.consume();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			let before = import.decode(&mux.out[..damaged_at]).map(|_| import.last_pts);
-			let err = import.decode(&mux.out[damaged_at..]).expect_err(damage);
+			let before = import.decode_at(&mux.out[..damaged_at], None).map(|_| import.last_pts);
+			let err = import.decode_at(&mux.out[damaged_at..], None).expect_err(damage);
 			assert!(err.to_string().contains(cause), "{damage}: {err}");
 			assert_eq!(import.last_pts, before.unwrap(), "{damage} moved the clock");
 			let stats = import.stats();
@@ -9948,7 +10040,7 @@ pub(super) mod test {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&mux.out)
+			.decode_at(&mux.out, None)
 			.expect("a NAL's lost start is loss, not a decode error");
 		import.finish_in_place().unwrap();
 		let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
@@ -9988,7 +10080,9 @@ pub(super) mod test {
 			let consumer = broadcast.consume();
 			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
-			let err = import.decode(&mux.out).expect_err("an undecodable NAL ends the import");
+			let err = import
+				.decode_at(&mux.out, None)
+				.expect_err("an undecodable NAL ends the import");
 			assert!(err.to_string().contains("forbidden"), "{err}");
 			let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
 			let frames = read_track(&consumer, &name, crate::container::Kind::Video).await;
@@ -10053,7 +10147,9 @@ pub(super) mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&data).expect_err("a malformed SPS ends the import");
+		import
+			.decode_at(&data, None)
+			.expect_err("a malformed SPS ends the import");
 		assert_eq!(import.stats().streams[&VIDEO].units, 2);
 	}
 
@@ -10110,7 +10206,7 @@ pub(super) mod test {
 				let mut broadcast = moq_net::broadcast::Info::new().produce();
 				let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 				let mut import = super::Import::new(broadcast, catalog.reserve());
-				import.decode(&mux.out).unwrap();
+				import.decode_at(&mux.out, None).unwrap();
 				import.pcr_pid = Some(Pid::new(PCR).unwrap());
 				import.streams.insert(Pid::new(IGNORED).unwrap(), Stream::Ignored);
 				let last_pts = import.last_pts;
@@ -10122,9 +10218,9 @@ pub(super) mod test {
 				packet[5..5 + field.len()].copy_from_slice(field);
 				let case = format!("pid={pid} control={control:b} length={length}");
 				if pid == IGNORED {
-					import.decode(&packet).expect(&case);
+					import.decode_at(&packet, None).expect(&case);
 				} else {
-					let err = import.decode(&packet).expect_err(&case);
+					let err = import.decode_at(&packet, None).expect_err(&case);
 					assert!(err.to_string().contains("adaptation field"), "{case}: {err}");
 				}
 				assert_eq!(import.last_pts, last_pts, "{case} moved the clock");
@@ -10149,15 +10245,15 @@ pub(super) mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		import.pcr_pid = Some(Pid::new(PCR).unwrap());
-		import.decode(&pcr_packet(PCR, 27_000_000)).unwrap();
+		import.decode_at(&pcr_packet(PCR, 27_000_000), None).unwrap();
 
 		// The largest base, and an extension of 511.
 		let mut packet = pcr_packet(PCR, 0);
 		packet[6..12].fill(0xff);
 		assert_eq!(super::pcr(&packet.clone().try_into().unwrap()), None);
-		let err = import.decode(&packet).unwrap_err();
+		let err = import.decode_at(&packet, None).unwrap_err();
 		assert!(err.to_string().contains("adaptation field"), "{err}");
 	}
 
@@ -10185,7 +10281,7 @@ pub(super) mod test {
 		damaged[start + 6..start + 19].fill(0);
 		data.extend(damaged);
 		let err = import
-			.decode(&data)
+			.decode_at(&data, None)
 			.expect_err("a malformed PES header ends the import");
 		assert!(err.to_string().contains("PES header on PID"), "{err}");
 		assert_eq!(import.stats().streams[&VIDEO].damaged, 0);
@@ -10220,7 +10316,7 @@ pub(super) mod test {
 		flagged[1] |= 0x40;
 		flagged[3] |= 1;
 		data.extend(flagged);
-		import.decode(&data).unwrap();
+		import.decode_at(&data, None).unwrap();
 		import.finish_in_place().unwrap();
 		assert_eq!(
 			import.stats().streams[&VIDEO].units,
@@ -10246,7 +10342,7 @@ pub(super) mod test {
 		packet[start + 4..start + 6].fill(0);
 		let mut data = synth_pmt(&[(StreamType::H264, VIDEO)], false);
 		data.extend(packet);
-		import.decode(&data).expect("the PES has not ended yet");
+		import.decode_at(&data, None).expect("the PES has not ended yet");
 		import.finish_in_place().expect_err("the final AU does not decode");
 		assert!(catalog.snapshot().video.renditions.is_empty());
 	}
@@ -10275,7 +10371,9 @@ pub(super) mod test {
 		for (cc, payload) in [(0, good.as_slice()), (1, bad.as_slice()), (2, good.as_slice())] {
 			data.extend(video_pes(VIDEO, cc, 90_000 + u64::from(cc) * FRAME, None, payload));
 		}
-		import.decode(&data).expect_err("a malformed Opus PES ends the import");
+		import
+			.decode_at(&data, None)
+			.expect_err("a malformed Opus PES ends the import");
 		assert_eq!(import.stats().streams[&VIDEO].units, 1, "only the PES ahead of it");
 	}
 
@@ -10322,7 +10420,7 @@ pub(super) mod test {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		import.finish_in_place().unwrap();
 		assert_eq!(import.stats().streams[&VIDEO].damaged, 1);
 
@@ -10792,14 +10890,14 @@ pub(super) mod test {
 			let mut updates = catalog.consume().unwrap();
 			let mut import = super::Import::new(broadcast, catalog.reserve());
 			import
-				.decode(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false))
+				.decode_at(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false), None)
 				.unwrap();
 			// A program with no media stream is anchored by its first PCR.
 			let mut first_pcr = pcr_packet(PCR_PID, 0);
 			for _ in 0..99 {
 				first_pcr.extend_from_slice(&super::super::export::NULL_PACKET);
 			}
-			import.decode(&first_pcr).unwrap();
+			import.decode_at(&first_pcr, None).unwrap();
 			let waiter = kio::Waiter::noop();
 			let std::task::Poll::Ready(Ok(Some(moq_json::Timed { value: first, .. }))) = updates.poll_next(&waiter)
 			else {
@@ -10813,7 +10911,7 @@ pub(super) mod test {
 				for _ in 0..stuffing {
 					bytes.extend_from_slice(&super::super::export::NULL_PACKET);
 				}
-				import.decode(&bytes).unwrap();
+				import.decode_at(&bytes, None).unwrap();
 			}
 			let mut latest = None;
 			while let std::task::Poll::Ready(Ok(Some(update))) = updates.poll_next(&waiter) {
@@ -10843,14 +10941,14 @@ pub(super) mod test {
 		let mut updates = catalog.consume().unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg2PacketizedData, PCR_PID)], false), None)
 			.unwrap();
 		// A program with no media stream is anchored by its first PCR.
 		let mut first_pcr = pcr_packet(PCR_PID, 0);
 		for _ in 0..99 {
 			first_pcr.extend_from_slice(&super::super::export::NULL_PACKET);
 		}
-		import.decode(&first_pcr).unwrap();
+		import.decode_at(&first_pcr, None).unwrap();
 		let waiter = kio::Waiter::noop();
 		let std::task::Poll::Ready(Ok(Some(moq_json::Timed { value: first, .. }))) = updates.poll_next(&waiter) else {
 			panic!("a measured catalog waited for a window");
@@ -10862,7 +10960,7 @@ pub(super) mod test {
 			for _ in 0..99 {
 				bytes.extend_from_slice(&super::super::export::NULL_PACKET);
 			}
-			import.decode(&bytes).unwrap();
+			import.decode_at(&bytes, None).unwrap();
 		}
 		assert_eq!(
 			catalog.snapshot().ext.mpegts.mux_rate,
@@ -10887,7 +10985,7 @@ pub(super) mod test {
 		.unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
 		import
-			.decode(&synth_pmt(&[(StreamType::Mpeg1Audio, PCR_PID)], false))
+			.decode_at(&synth_pmt(&[(StreamType::Mpeg1Audio, PCR_PID)], false), None)
 			.unwrap();
 
 		// 40 ms PCR intervals; `stuffing(i)` packets of null padding after the i-th clock.
@@ -10899,7 +10997,7 @@ pub(super) mod test {
 				for _ in 0..stuffing(i) {
 					bytes.extend_from_slice(&super::super::export::NULL_PACKET);
 				}
-				import.decode(&bytes).unwrap();
+				import.decode_at(&bytes, None).unwrap();
 				ticks += INTERVAL;
 			}
 		};
@@ -10918,7 +11016,7 @@ pub(super) mod test {
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");
 
-		import.decode(&clock_break_packet(PCR_PID)).unwrap();
+		import.decode_at(&clock_break_packet(PCR_PID), None).unwrap();
 		assert_eq!(rate(), None, "a time-base break clears the record at once");
 	}
 
@@ -10930,13 +11028,18 @@ pub(super) mod test {
 		let (consumer, catalog, mut import) = two_stream_import();
 
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		import
-			.decode(flag_discontinuity(mp2_pes(PEER_PID, 5, 180_000, [0xCC, 0xDD])).as_slice())
+			.decode_at(
+				flag_discontinuity(mp2_pes(PEER_PID, 5, 180_000, [0xCC, 0xDD])).as_slice(),
+				None,
+			)
 			.unwrap();
 		import
-			.decode(mp2_pes(PCR_PID, 1, 180_000, [0xCC, 0xDD]).as_slice())
+			.decode_at(mp2_pes(PCR_PID, 1, 180_000, [0xCC, 0xDD]).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -10952,11 +11055,13 @@ pub(super) mod test {
 		let (consumer, catalog, mut import) = two_stream_import();
 
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		// cc 1 -> 7 on the clock's own PID.
 		import
-			.decode(mp2_pes(PCR_PID, 7, 180_000, [0xCC, 0xDD]).as_slice())
+			.decode_at(mp2_pes(PCR_PID, 7, 180_000, [0xCC, 0xDD]).as_slice(), None)
 			.unwrap();
 		let _finished = import.finish().unwrap();
 
@@ -10974,9 +11079,11 @@ pub(super) mod test {
 		const FIELD: u64 = 1 << 33;
 		for pid in [PCR_PID, PEER_PID] {
 			import
-				.decode(mp2_pes(pid, 0, FIELD - 90_000, [0xAA, 0xBB]).as_slice())
+				.decode_at(mp2_pes(pid, 0, FIELD - 90_000, [0xAA, 0xBB]).as_slice(), None)
 				.unwrap();
-			import.decode(mp2_pes(pid, 1, 90_000, [0xCC, 0xDD]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 1, 90_000, [0xCC, 0xDD]).as_slice(), None)
+				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
 
@@ -10998,14 +11105,16 @@ pub(super) mod test {
 		let (consumer, catalog, mut import) = two_stream_import();
 
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		for _ in 0..4 {
-			import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+			import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		}
 		for pid in [PCR_PID, PEER_PID] {
 			import
-				.decode(mp2_pes(pid, 1, 180_000, [0xCC, 0xDD]).as_slice())
+				.decode_at(mp2_pes(pid, 1, 180_000, [0xCC, 0xDD]).as_slice(), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -11023,15 +11132,17 @@ pub(super) mod test {
 		let (consumer, catalog, mut import) = two_stream_import();
 
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		// transport_error_indicator, on a clock packet that also sets the discontinuity flag.
 		let mut corrupt = clock_break_packet(PCR_PID);
 		corrupt[1] |= 0x80;
-		import.decode(corrupt.as_slice()).unwrap();
+		import.decode_at(corrupt.as_slice(), None).unwrap();
 		for pid in [PCR_PID, PEER_PID] {
 			import
-				.decode(mp2_pes(pid, 1, 180_000, [0xCC, 0xDD]).as_slice())
+				.decode_at(mp2_pes(pid, 1, 180_000, [0xCC, 0xDD]).as_slice(), None)
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -11048,9 +11159,11 @@ pub(super) mod test {
 	async fn a_break_before_any_media_is_ignored() {
 		let (consumer, catalog, mut import) = two_stream_import();
 
-		import.decode(clock_break_packet(PCR_PID).as_slice()).unwrap();
+		import.decode_at(clock_break_packet(PCR_PID).as_slice(), None).unwrap();
 		for pid in [PCR_PID, PEER_PID] {
-			import.decode(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice()).unwrap();
+			import
+				.decode_at(mp2_pes(pid, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
+				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
 
@@ -11103,7 +11216,7 @@ pub(super) mod test {
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(&bytes::BytesMut::from(before)).unwrap();
+		import.decode_at(&bytes::BytesMut::from(before), None).unwrap();
 
 		// Retain the complete stimulus span, the 30 s leap included: less sheds earlier
 		// groups and their boundary. Queued media is drained on its deadlines, without
@@ -11118,7 +11231,7 @@ pub(super) mod test {
 		// boundary goes out first, as it would live.
 		let (frames, before_flags) = exported_discontinuities(&mut exporter).await;
 		assert!(frames > 0, "media before the boundary must reach the output");
-		import.decode(&bytes::BytesMut::from(after)).unwrap();
+		import.decode_at(&bytes::BytesMut::from(after), None).unwrap();
 		let _finished = import.finish().unwrap();
 		let (frames, after_flags) = exported_discontinuities(&mut exporter).await;
 		assert!(frames > 0, "media after the boundary must reach the output");
@@ -11211,7 +11324,7 @@ pub(super) mod test {
 			&[],
 			&pmt_section(1, 0, &[(0x06, PID, &[5, 4, b'O', b'p', b'u', b's'])]),
 		));
-		import.decode(&tables).unwrap();
+		import.decode_at(&tables, None).unwrap();
 		assert!(
 			published.poll_next(&kio::Waiter::noop()).is_pending(),
 			"the clock is not anchored"
@@ -11219,7 +11332,7 @@ pub(super) mod test {
 		let body = [0x7f, 0xe0, 3, 0xf8, 0xff, 0xfe];
 		let mut header = vec![0, 0, 1, 0xbd, 0, 8 + body.len() as u8, 0x80, 0x80, 5];
 		header.extend_from_slice(&pes_timestamp(2, 90_000));
-		import.decode(&pes_fragment(PID, true, 0, &header)).unwrap();
+		import.decode_at(&pes_fragment(PID, true, 0, &header), None).unwrap();
 		let std::task::Poll::Ready(Ok(Some(moq_json::Timed { value: first, .. }))) =
 			published.poll_next(&kio::Waiter::noop())
 		else {
@@ -11235,7 +11348,7 @@ pub(super) mod test {
 			catalog.snapshot().sync.clock,
 			"the first snapshot carries the anchored clock"
 		);
-		import.decode(&pes_fragment(PID, false, 1, &body)).unwrap();
+		import.decode_at(&pes_fragment(PID, false, 1, &body), None).unwrap();
 		let _finished = import.finish().unwrap();
 	}
 
@@ -11357,7 +11470,7 @@ pub(super) mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
-		import.decode(data).unwrap();
+		import.decode_at(data, None).unwrap();
 		let _finished = import.finish().unwrap();
 		catalog.snapshot()
 	}
@@ -11569,7 +11682,7 @@ pub(super) mod test {
 				pcr_packet(PCR_PID, 32_400_000),
 			]
 			.concat();
-			import.decode(&data).unwrap();
+			import.decode_at(&data, None).unwrap();
 			let track = consumer
 				.track(&name)
 				.unwrap()
@@ -11660,8 +11773,12 @@ pub(super) mod test {
 
 		import.handle_pmt(pmt(b"eng\0")).unwrap();
 		// The legacy path publishes once a later PES confirms the frames before it.
-		import.decode(&mp2_pes(AUDIO_PID, 0, 90_000, [0xAA, 0xBB])).unwrap();
-		import.decode(&mp2_pes(AUDIO_PID, 1, 180_000, [0xAA, 0xBB])).unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 0, 90_000, [0xAA, 0xBB]), None)
+			.unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 1, 180_000, [0xAA, 0xBB]), None)
+			.unwrap();
 		let before = catalog.snapshot();
 		let old = before
 			.audio
@@ -11680,8 +11797,12 @@ pub(super) mod test {
 		);
 		assert!(between.ext.mpegts.tracks.is_empty(), "the old entry left the catalog");
 
-		import.decode(&mp2_pes(AUDIO_PID, 2, 270_000, [0xCC, 0xDD])).unwrap();
-		import.decode(&mp2_pes(AUDIO_PID, 3, 360_000, [0xCC, 0xDD])).unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 2, 270_000, [0xCC, 0xDD]), None)
+			.unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 3, 360_000, [0xCC, 0xDD]), None)
+			.unwrap();
 		let after = catalog.snapshot();
 		let new = after
 			.audio
@@ -11800,11 +11921,11 @@ pub(super) mod test {
 		mux.pat(&[(1, 0x20)])
 			.pmt(0x20, 1, PCR_PID, &[], 0)
 			.packet(PCR_PID, Flags::pcr(100 * MS).discontinuity());
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		assert!(import.mux_rate.started());
 		mux.out.clear();
 		mux.packet(PCR_PID, Flags::pcr(140 * MS));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		assert_eq!(import.liveness.now(), Some(40 * MS));
 	}
 
@@ -11824,16 +11945,16 @@ pub(super) mod test {
 		mux.pat(&[(1, 0x20)])
 			.pmt(0x20, 1, PCR_PID, &[], 0)
 			.packet(PCR_PID, Flags::pcr(500 * MS));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		mux.out.clear();
 		mux.packet(PCR_PID, Flags::pcr(0));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		mux.out.clear();
 		let programs: Vec<_> = (1..=60).map(|n| (n, 0x30 + n)).collect();
 		mux.pat_in(2, &programs).pmt(0x31, 1, 0x101, &[], 0);
-		import.decode(&mux.out[..188]).unwrap();
+		import.decode_at(&mux.out[..188], None).unwrap();
 		let restart = import
-			.decode_or_restart(&mux.out[188..])
+			.decode_or_restart(&mux.out[188..], None)
 			.unwrap()
 			.expect("new transport stream");
 		assert_eq!(restart.rest(), &mux.out[188..]);
@@ -11857,7 +11978,7 @@ pub(super) mod test {
 					.pmt(0x20, 1, PCR_PID, &[(MP2, 0x61)], 0)
 					.packet(PCR_PID, Flags::pcr(500 * MS));
 				mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xaa, 0xbb]));
-				import.decode(&std::mem::take(&mut mux.out)).unwrap();
+				import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 				if !pmt_first {
 					mux.packet(PCR_PID, Flags::pcr(0));
 				}
@@ -11866,8 +11987,8 @@ pub(super) mod test {
 				mux.out
 					.extend(mp2_pes(0x62, 0, if stepped { 45_000 } else { 93_600 }, [0xaa, 0xbb]));
 				let split = if pmt_first { 188 } else { 376 };
-				assert!(import.decode_or_restart(&mux.out[..split]).unwrap().is_none());
-				let restart = import.decode_or_restart(&mux.out[split..]).unwrap();
+				assert!(import.decode_or_restart(&mux.out[..split], None).unwrap().is_none());
+				let restart = import.decode_or_restart(&mux.out[split..], None).unwrap();
 				assert_eq!(restart.is_some(), stepped, "PMT first: {pmt_first}");
 				if let Some(restart) = restart {
 					assert!(matches!(
@@ -11895,7 +12016,10 @@ pub(super) mod test {
 			let (pts, pcr) = if rewind { (45_000, MS) } else { (1_890_000, 20_500 * MS) };
 			mux.out.extend(mp2_pes(0x62, 0, pts, [0xcc, 0xdd]));
 			mux.packet(0x111, Flags::pcr(pcr).discontinuity());
-			let step = import.decode_or_restart(&mux.out).unwrap().map(|restart| restart.step);
+			let step = import
+				.decode_or_restart(&mux.out, None)
+				.unwrap()
+				.map(|restart| restart.step);
 			if rewind {
 				assert!(matches!(step, Some(super::super::Step::Rewind { flagged: true, .. })));
 			} else {
@@ -11917,7 +12041,7 @@ pub(super) mod test {
 		mux.out.extend(mp2_pes(0x61, 1, 45_000, [0xcc, 0xdd]));
 		mux.pat(&[(0, 0x10)]).packet(PCR_PID, Flags::pcr(0));
 		assert!(matches!(
-			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			import.decode_or_restart(&mux.out, None).unwrap().map(|r| r.step),
 			Some(super::super::Step::Rewind { flagged: false, .. })
 		));
 	}
@@ -11940,7 +12064,7 @@ pub(super) mod test {
 		pkt[3] |= 0x20;
 		pkt[4..12].copy_from_slice(&[7, 0x10, 0, 0, 0, 0, 0x7e, 0]);
 		assert!(matches!(
-			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			import.decode_or_restart(&mux.out, None).unwrap().map(|r| r.step),
 			Some(super::super::Step::Rewind { flagged: false, .. })
 		));
 	}
@@ -11958,7 +12082,7 @@ pub(super) mod test {
 			.pmt_at(1, 0x20, 2, PCR_PID, &[(MP2, 0x62, &[])], 0);
 		mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
 		assert!(matches!(
-			import.decode_or_restart(&mux.out).unwrap().map(|r| r.step),
+			import.decode_or_restart(&mux.out, None).unwrap().map(|r| r.step),
 			Some(super::super::Step::Rewind { flagged: false, .. })
 		));
 	}
@@ -11980,7 +12104,7 @@ pub(super) mod test {
 			}
 			mux.pmt_at(1, 0x20, 1, 0x1fff, &[(MP2, 0x62, &[])], 0);
 			mux.out.extend(mp2_pes(0x62, 0, 45_000, [0xcc, 0xdd]));
-			assert_eq!(import.decode_or_restart(&mux.out).unwrap().is_some(), pcr_voted);
+			assert_eq!(import.decode_or_restart(&mux.out, None).unwrap().is_some(), pcr_voted);
 			if !pcr_voted {
 				assert_eq!(import.demux.held(), 0);
 			}
@@ -12002,7 +12126,7 @@ pub(super) mod test {
 		mux.out.extend(mp2_pes(0x63, 0, 45_000, [0xaa, 0xbb]));
 		mux.out.extend(mp2_pes(0x64, 0, 45_000, [0xcc, 0xdd]));
 		mux.packet(PCR_PID, Flags::pcr(800 * MS));
-		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
+		assert!(import.decode_or_restart(&mux.out, None).unwrap().is_none());
 		assert_eq!(import.demux.held(), 0);
 	}
 
@@ -12017,7 +12141,7 @@ pub(super) mod test {
 			.pes(0x120, Flags::default(), 90_000)
 			.packet(PCR_PID, Flags::pcr(0))
 			.pes(0x120, Flags::default(), 45_000);
-		assert!(import.decode_or_restart(&mux.out).unwrap().is_none());
+		assert!(import.decode_or_restart(&mux.out, None).unwrap().is_none());
 	}
 
 	/// A PAT that moves the PMT to another PID moves the import with it: the catalog records
@@ -12046,7 +12170,7 @@ pub(super) mod test {
 		let mut mux = Mux::default();
 		mux.pat(&[(1, 0x100)]).pmt(0x100, 1, 0x61, &[(MP2, 0x61)], 0);
 		mux.out.extend(mp2_pes(0x61, 0, 90_000, [0xAA, 0xBB]));
-		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		import.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(pmt_pid(), Some(0x100));
 
 		mux.pat(&[(1, 0x200)])
@@ -12054,7 +12178,7 @@ pub(super) mod test {
 			.pmt(0x100, 1, 0x61, &[], 0);
 		mux.out.extend(mp2_pes(0x61, 1, 108_000, [0xAA, 0xBB]));
 		mux.out.extend(mp2_pes(0x62, 0, 108_000, [0xCC, 0xDD]));
-		import.decode(&mux.out).unwrap();
+		import.decode_at(&mux.out, None).unwrap();
 		let _finished = import.finish().unwrap();
 		assert_eq!(pmt_pid(), Some(0x200));
 		assert_eq!(
@@ -12085,7 +12209,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pcr_packet(VIDEO_PID, 29_700_000));
 		bytes.extend_from_slice(&synth_pmt(&streams[..1], true));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
 		let row = &import.stats().streams[&0x21];
 		assert_eq!((row.units, row.quiet), (1, None));
@@ -12111,9 +12235,9 @@ pub(super) mod test {
 		bytes.extend_from_slice(&pcr_packet(VIDEO_PID, 27_000_000));
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&pcr_packet(VIDEO_PID, 29_700_000));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
-		let err = import.decode(&synth_pmt(&streams[..1], true)).unwrap_err();
+		let err = import.decode_at(&synth_pmt(&streams[..1], true), None).unwrap_err();
 		assert!(
 			matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{err:#}"
@@ -12145,7 +12269,7 @@ pub(super) mod test {
 		bytes.extend_from_slice(&pes_packet(VIDEO_PID, 99_000));
 		bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
 		bytes.extend_from_slice(&synth_pmt(&streams[..1], true));
-		import.decode(&bytes).unwrap();
+		import.decode_at(&bytes, None).unwrap();
 
 		let row = &import.stats().streams[&0x21];
 		assert_eq!((row.units, row.unplaced), (0, 1));
@@ -12180,8 +12304,12 @@ pub(super) mod test {
 		};
 
 		import.handle_pmt(pmt(&[MP2])).unwrap();
-		import.decode(&mp2_pes(AUDIO_PID, 0, 90_000, [0xAA, 0xBB])).unwrap();
-		import.decode(&mp2_pes(AUDIO_PID, 1, 180_000, [0xAA, 0xBB])).unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 0, 90_000, [0xAA, 0xBB]), None)
+			.unwrap();
+		import
+			.decode_at(&mp2_pes(AUDIO_PID, 1, 180_000, [0xAA, 0xBB]), None)
+			.unwrap();
 		import.handle_pmt(pmt(&[0x05])).unwrap();
 		import.handle_pmt(pmt(&[])).unwrap();
 
@@ -12218,9 +12346,11 @@ pub(super) mod test {
 		let (mut head, second) = (mp2_frame(0xAA), mp2_frame(0xBB));
 		head.extend_from_slice(&second[..36]);
 		import.handle_pmt(pmt(vec![audio])).unwrap();
-		import.decode(&audio_pes_packet(PCR_PID, 0, 90_000, &head)).unwrap();
 		import
-			.decode(&audio_pes_packet(PCR_PID, 1, 92_160, &second[36..]))
+			.decode_at(&audio_pes_packet(PCR_PID, 0, 90_000, &head), None)
+			.unwrap();
+		import
+			.decode_at(&audio_pes_packet(PCR_PID, 1, 92_160, &second[36..]), None)
 			.unwrap();
 		assert_eq!(import.stats().streams[&PCR_PID].unconfirmed, 0);
 		import.handle_pmt(pmt(Vec::new())).unwrap();

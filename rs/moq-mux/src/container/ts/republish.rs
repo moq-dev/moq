@@ -16,7 +16,7 @@ use crate::catalog;
 /// it is announced, so one announced any sooner would be asked for tracks it cannot serve yet.
 ///
 /// A change of source is a [`Step`]: the source's clock moving onto another timeline, or its PAT
-/// naming another program, as [`Import::decode`] judges it. [`decode`](Self::decode) then
+/// naming another program, as [`Import::decode_at`] judges it. [`decode_at`](Self::decode_at) then
 /// finishes the identity before the step, withdrawing it, and opens the next under a new
 /// identity, returning the step as [`Republished`]. Nothing crosses it but the measured mux rate:
 /// the new catalog records it from its first media rather than holding for a fresh measurement
@@ -28,9 +28,6 @@ pub struct Republish {
 	/// The input after the last step, which the current identity has not read yet, oldest first,
 	/// each chunk with when the transport says it was sent.
 	held: VecDeque<(Bytes, Option<kio::clock::Wall>)>,
-	/// When the transport says the input passed to the next [`decode`](Self::decode) was sent,
-	/// from [`set_lag`](Self::set_lag).
-	sent: Option<kio::clock::Wall>,
 }
 
 /// The source changed, so [`Republish`] finished the identity before the change and opened the
@@ -144,7 +141,6 @@ impl Republish {
 			target,
 			identity,
 			held: VecDeque::new(),
-			sent: None,
 		})
 	}
 
@@ -171,20 +167,6 @@ impl Republish {
 		self.identity.route.identity()
 	}
 
-	/// Tell the importer the input passed to the next [`decode`](Self::decode) was sent `lag` ago,
-	/// as a transport that holds it (SRT's receive latency) knows, so call it before each chunk.
-	/// Each identity's first timestamp places its clock at the send time of the input that carried
-	/// it, instead of at its arrival. Input held while a step is judged keeps the send time of each
-	/// chunk it came in, so the identity opened at the step starts at its own first timestamp's send
-	/// time, however long the step was judged. On a clock pinned with
-	/// [`Config::with_clock`](catalog::Config::with_clock), a send time before the clock's zero
-	/// fails the decode.
-	pub fn set_lag(&mut self, lag: std::time::Duration) {
-		// Only a host wall clock reading less than `lag` past 1970 leaves no send time. It is
-		// unset, so a placement on it would be refused and the clock start at arrival anyway.
-		self.sent = kio::clock::wall().checked_sub(lag);
-	}
-
 	/// Demux a chunk of the multiplex into the current identity, announcing it once its catalog
 	/// goes out. A trailing partial packet is retained for the next call.
 	///
@@ -193,8 +175,13 @@ impl Republish {
 	/// the start of the next call. Call again, with no data if there is none, until it returns
 	/// `None`. A failure to finish the identity before the step returns that failure, with the
 	/// next identity current.
-	pub fn decode(&mut self, data: &[u8]) -> Result<Option<Republished>> {
-		let sent = self.sent.take();
+	///
+	/// `sent` is when the transport says `data` was sent, as one that holds input (SRT's receive
+	/// latency) knows; see [`Import::decode_at`]. Each identity's first timestamp places its clock
+	/// at the send time of the input that carried it, instead of at its arrival. Input held while
+	/// a step is judged keeps the send time of each chunk it came in, so the identity opened at the
+	/// step starts at its own first timestamp's send time, however long the step was judged.
+	pub fn decode_at(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<Option<Republished>> {
 		// Behind held input, `data` queues with its own send time, so a step in it starts the next
 		// identity there.
 		let data = if self.held.is_empty() || data.is_empty() {
@@ -211,11 +198,16 @@ impl Republish {
 		self.feed(data, sent)
 	}
 
+	/// [`decode_at`](Self::decode_at) with no send time.
+	#[deprecated(note = "use `decode_at(data, None)`")]
+	pub fn decode(&mut self, data: &[u8]) -> Result<Option<Republished>> {
+		self.decode_at(data, None)
+	}
+
 	/// Demux `data`, sent at `sent`, into the current identity, or republish at the step it
 	/// reaches.
 	fn feed(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<Option<Republished>> {
-		self.identity.import.set_sent(sent);
-		let Some(restart) = self.identity.import.decode_or_restart(data)? else {
+		let Some(restart) = self.identity.import.decode_or_restart(data, sent)? else {
 			self.identity.announce_if_listed()?;
 			return Ok(None);
 		};
@@ -262,7 +254,7 @@ impl Republish {
 	/// unfinished.
 	pub fn finish(mut self) -> Result<Finished> {
 		loop {
-			let next = match self.decode(&[]) {
+			let next = match self.decode_at(&[], None) {
 				Ok(None) => self.settle(),
 				next => next,
 			};
@@ -342,10 +334,8 @@ mod tests {
 
 	/// Decode `data`, sent `lag` ago when given, returning whether it republished.
 	fn decode(republish: &mut Republish, data: &[u8], lag: Option<std::time::Duration>) -> bool {
-		if let Some(lag) = lag {
-			republish.set_lag(lag);
-		}
-		republish.decode(data).unwrap().is_some()
+		let sent = lag.map(|lag| kio::clock::wall().checked_sub(lag).expect("a send time"));
+		republish.decode_at(data, sent).unwrap().is_some()
 	}
 
 	/// Whether `stats` counts a delivered unit.
@@ -353,7 +343,7 @@ mod tests {
 		stats.streams.values().any(|stream| stream.units > 0)
 	}
 
-	/// A switch to an encoder whose clock started hours earlier comes back from `decode` as a
+	/// A switch to an encoder whose clock started hours earlier comes back from `decode_at` as a
 	/// value. The identity before it finishes, and the next opens under a new identity, its
 	/// catalog carrying the measured mux rate, hidden until that catalog goes out. However the
 	/// input is split, the next identity reads it from the step on.
@@ -370,7 +360,7 @@ mod tests {
 			.unwrap()
 		};
 		let mut measured = open();
-		assert!(measured.decode(CLIP).unwrap().is_none());
+		assert!(measured.decode_at(CLIP, None).unwrap().is_none());
 		let rate = measured.catalog().snapshot().ext.mpegts.mux_rate;
 		assert!(rate.is_some(), "the clip measures a rate");
 
@@ -381,7 +371,7 @@ mod tests {
 			let first = republish.identity();
 			let mut republished = Vec::new();
 			for piece in data.chunks(chunk) {
-				let mut next = republish.decode(piece).unwrap();
+				let mut next = republish.decode_at(piece, None).unwrap();
 				while let Some(step) = next {
 					assert!(
 						!republish.identity.route.is_announced(),
@@ -393,7 +383,7 @@ mod tests {
 						"{chunk}: the next catalog carries the measured rate"
 					);
 					republished.push(step);
-					next = republish.decode(&[]).unwrap();
+					next = republish.decode_at(&[], None).unwrap();
 				}
 			}
 			let [step] = &republished[..] else {
@@ -424,11 +414,11 @@ mod tests {
 	async fn a_switch_places_the_next_clock_at_the_send_time() {
 		let switched = shift(CLIP, |_| -SWITCH);
 		let mut found = open();
-		assert!(found.decode(CLIP).unwrap().is_none());
+		assert!(found.decode_at(CLIP, None).unwrap().is_none());
 		// Split at the packet that decides the step, so judging it waits on the second part.
 		let decided = switched
 			.chunks(188)
-			.position(|packet| found.decode(packet).unwrap().is_some())
+			.position(|packet| found.decode_at(packet, None).unwrap().is_some())
 			.expect("a switch");
 		let (holding, after) = switched.split_at(decided * 188);
 
@@ -460,12 +450,12 @@ mod tests {
 	async fn a_step_in_input_held_while_judging_keeps_its_chunks_send_time() {
 		let switched = shift(CLIP, |_| -SWITCH);
 		let mut found = open();
-		assert!(found.decode(CLIP).unwrap().is_none());
+		assert!(found.decode_at(CLIP, None).unwrap().is_none());
 		// Split at the packet that decides the step, so judging it waits on the second part, which
 		// goes forward to the first encoder again.
 		let decided = switched
 			.chunks(188)
-			.position(|packet| found.decode(packet).unwrap().is_some())
+			.position(|packet| found.decode_at(packet, None).unwrap().is_some())
 			.expect("a switch");
 		let (holding, after) = switched.split_at(decided * 188);
 		let mut after = after.to_vec();
@@ -493,7 +483,7 @@ mod tests {
 		);
 	}
 
-	/// Input passed to `decode` while held input is still being read keeps its own send time: a
+	/// Input passed to `decode_at` while held input is still being read keeps its own send time: a
 	/// step in it starts the identity after it at that send time, not at the held input's.
 	#[kio::test]
 	async fn input_queued_behind_held_input_keeps_its_send_time() {
@@ -543,10 +533,10 @@ mod tests {
 		)
 		.unwrap();
 		let first = republish.identity.route.clone();
-		let step = republish.decode(&data).unwrap().expect("a switch");
+		let step = republish.decode_at(&data, None).unwrap().expect("a switch");
 		assert!(matches!(step.step, Step::Rewind { .. }), "{step:?}");
 		assert!(!first.is_announced(), "the first identity never went out");
-		assert!(republish.decode(&[]).unwrap().is_none());
+		assert!(republish.decode_at(&[], None).unwrap().is_none());
 		let finished = republish.finish().unwrap();
 		assert!(delivered(&finished.stats()));
 	}
@@ -563,7 +553,7 @@ mod tests {
 		)
 		.unwrap();
 		let first = republish.identity();
-		let decoded = republish.decode(&flagged_switch()).unwrap();
+		let decoded = republish.decode_at(&flagged_switch(), None).unwrap();
 		assert!(matches!(
 			decoded.unwrap().step,
 			Step::Identity {
@@ -599,7 +589,7 @@ mod tests {
 			catalog::Config::default(),
 		)
 		.unwrap();
-		republish.decode(&data).unwrap().expect("a switch");
+		republish.decode_at(&data, None).unwrap().expect("a switch");
 		// The next identity's media tracks only exist within the finish, so read its catalog, which
 		// drops with them.
 		let mut catalog = republish
