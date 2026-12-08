@@ -6354,24 +6354,39 @@ impl Entries {
 	/// routes `visible` admits. Walks only the routes ranked above it, and scans each one's
 	/// identity once however many of its routes rank.
 	fn best(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
-		for (_, _, (_, _, Reverse(id))) in &self.ranked {
-			let Some(entry) = self.by_id.get(id) else { continue };
-			if !visible(entry) {
-				continue;
-			}
-			let showing = showings
-				.entry(&entry.identity)
-				.or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
-			if showing.superseded(entry) {
-				continue;
-			}
-			let standby = entry.node.is_some() && !entry.lane.primary;
-			if !standby || !showing.primaries.contains(&entry.lane.lifecycle) {
-				return Some(entry);
-			}
+		let mut ranked = (self.ranked.iter())
+			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
+			.filter(|entry| visible(entry));
+		// The first candidate usually wins, so check it in place, allocating nothing.
+		let first = ranked.next()?;
+		if self.wins(first, &visible) {
+			return Some(first);
 		}
-		None
+		// Past it, scan each identity once however many of its routes rank.
+		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
+		ranked.find(|entry| {
+			let showing =
+				(showings.entry(&entry.identity)).or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
+			showing.wins(entry)
+		})
+	}
+
+	/// Whether the visible `entry` wins among its identity's routes: no route supersedes it,
+	/// and it is no standby to its showing's closest way.
+	fn wins(&self, entry: &RouteEntry, visible: &impl Fn(&RouteEntry) -> bool) -> bool {
+		let superseded = |entry: &RouteEntry| {
+			self.of(&entry.identity)
+				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
+		};
+		let standby = entry.node.is_some() && !entry.lane.primary;
+		!superseded(entry)
+			&& (!standby
+				|| !self.of(&entry.identity).any(|other| {
+					other.node.is_some()
+						&& other.lane.primary
+						&& other.lane.lifecycle == entry.lane.lifecycle
+						&& visible(other) && !superseded(other)
+				}))
 	}
 }
 
@@ -6406,6 +6421,12 @@ impl<'a> Showing<'a> {
 		self.newest
 			.get(entry.claimed())
 			.is_some_and(|newest| *newest > entry.epoch)
+	}
+
+	/// [`Entries::wins`], from what this identity's scan kept.
+	fn wins(&self, entry: &RouteEntry) -> bool {
+		let standby = entry.node.is_some() && !entry.lane.primary;
+		!self.superseded(entry) && (!standby || !self.primaries.contains(&entry.lane.lifecycle))
 	}
 }
 
