@@ -18,7 +18,13 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wires a relay's copy of a timed track keeps its timescale on. A lite-06 copy holds
 /// unscaled timestamps, which sample nothing.
-const VERSIONS: &[&str] = &["moq-lite-07", "moq-transport-18", "moq-transport-20", "moq-transport-22", "moq-transport-23"];
+const VERSIONS: &[&str] = &[
+	"moq-lite-07",
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+];
 
 /// How often the publisher starts a group.
 const PACE: Duration = Duration::from_millis(100);
@@ -63,12 +69,15 @@ impl Chain {
 		options.client_subscribe = Some(viewer.clone());
 		let egress = connect_mock(options).await;
 
-		let route = publisher
-			.route("live", origin::RouteOptions::hidden())
-			.unwrap();
+		let route = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
 		let video = route
 			.broadcast()
-			.create_track("video", Info::default().with_timescale(moq_net::Timescale::MILLI).with_max_age(None))
+			.create_track(
+				"video",
+				Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(None),
+			)
 			.unwrap();
 		// Untimed, as a catalog is: it ingests but never samples the timeline.
 		let catalog = route
@@ -159,7 +168,10 @@ async fn a_viewer_leaving_and_returning_counts_no_stall() {
 			let remote = chain.remote().await;
 
 			let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-			let (at, ()) = tokio::join!(chain.publish(Duration::ZERO, Duration::from_secs(2)), read_until(&mut video, 1));
+			let (at, ()) = tokio::join!(
+				chain.publish(Duration::ZERO, Duration::from_secs(2)),
+				read_until(&mut video, 1)
+			);
 			drop(video);
 			let at = chain.publish(at, gap).await;
 
@@ -167,8 +179,14 @@ async fn a_viewer_leaving_and_returning_counts_no_stall() {
 			tokio::join!(chain.publish(at, Duration::from_secs(2)), read_until(&mut video, 1));
 
 			let traffic = ingress(&registry);
-			assert!(traffic.drift.total() > 0, "{version} after {gap:?}: the relay sampled the feed");
-			assert_eq!(traffic.stalls, 0, "{version} after {gap:?}: the publisher never stopped");
+			assert!(
+				traffic.drift.total() > 0,
+				"{version} after {gap:?}: the relay sampled the feed"
+			);
+			assert_eq!(
+				traffic.stalls, 0,
+				"{version} after {gap:?}: the publisher never stopped"
+			);
 		}
 	}
 }
@@ -189,7 +207,10 @@ async fn a_paused_track_beside_a_subscribed_catalog_counts_no_stall() {
 			.unwrap()
 			.unwrap();
 		let mut video = remote.track("video").unwrap().subscribe(None).await.unwrap();
-		let (at, ()) = tokio::join!(chain.publish(Duration::ZERO, Duration::from_secs(2)), read_until(&mut video, 1));
+		let (at, ()) = tokio::join!(
+			chain.publish(Duration::ZERO, Duration::from_secs(2)),
+			read_until(&mut video, 1)
+		);
 		drop(video);
 		let at = chain.publish(at, Duration::from_secs(30)).await;
 
@@ -221,7 +242,12 @@ async fn a_history_fill_stays_out_of_drift() {
 		let late = |traffic: &stats::Traffic| traffic.drift.total() - traffic.drift.buckets()[0];
 		let traffic = ingress(&registry);
 		assert!(traffic.drift.total() > 0, "{version}: the relay sampled the feed");
-		assert_eq!(late(&traffic), 0, "{version}: a paced feed is on time: {:?}", traffic.drift);
+		assert_eq!(
+			late(&traffic),
+			0,
+			"{version}: a paced feed is on time: {:?}",
+			traffic.drift
+		);
 
 		let back = remote.track("video").unwrap();
 		let subscription = Subscription::default()
@@ -232,7 +258,12 @@ async fn a_history_fill_stays_out_of_drift() {
 			let _ = kio::clock::timeout(Duration::from_secs(2), read_until(&mut history, u64::MAX)).await;
 		});
 		let traffic = ingress(&registry);
-		assert_eq!(late(&traffic), 0, "{version}: history is no late frame: {:?}", traffic.drift);
+		assert_eq!(
+			late(&traffic),
+			0,
+			"{version}: history is no late frame: {:?}",
+			traffic.drift
+		);
 		drop(live);
 	}
 }
