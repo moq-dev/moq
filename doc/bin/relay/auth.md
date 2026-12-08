@@ -557,15 +557,16 @@ GOAWAY pointing back at itself and keeps serving the session on its current
 grant, in-band credentials included, as a shutdown drains it, until the client
 leaves or the drain deadline passes: `drain_timeout` from the revocation, or
 the deadline of a shutdown already under way. At a zero `drain_timeout` the
-GOAWAY leaves no time to act on it and the session closes at once with
-`GoawayTimeout`. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
+session closes at once with `GoawayTimeout`, likely before the GOAWAY reaches
+the client. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
 to the same deadline and then closed, as in a shutdown drain. The connection
 grant's `expires` does not cut that drain short, though a request token's grant
 still ends its request at its own `expires`. Once the connection credential has
 left the session, for example because its grant expired while in-band
-credentials kept the session open, a later `Reconnect` drains nothing.
+credentials kept the session open, a later `Reconnect` on it drains nothing.
 Revoking an in-band credential's lease with `Reconnect` withdraws only that
-credential, as any other reason does. Otherwise the relay closes the
+credential, as any other reason does, unless it is the last credential holding
+the session, which then drains the same way. Otherwise the relay closes the
 session at the grant's `expires`, and a connection whose admission is still
 unanswered at its `listen.timeout` handshake deadline is closed; a token
 presented in band is refused after ten seconds. `Admission::attached()` marks a token presented

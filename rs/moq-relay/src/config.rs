@@ -114,8 +114,8 @@ pub struct Config {
 	/// have all left; a second signal exits immediately. A lease revoked with
 	/// `reconnect` drains its session the same way while the relay keeps running.
 	/// Zero closes sessions at once on shutdown, with no GOAWAY they would have no
-	/// time to act on; a reconnect still sends one, then closes the session with
-	/// `GoawayTimeout`. Defaults to 10 seconds.
+	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,
+	/// likely before its GOAWAY is written. Defaults to 10 seconds.
 	#[usage(
 		name = "drain-timeout",
 		long = "drain-timeout",

@@ -498,9 +498,10 @@ impl Lease {
 	///
 	/// Once the relay answers the session's AUTH requests itself, each of
 	/// these ends only that credential's grant; the lease ends when no credential remains.
-	/// The exception is the connection lease revoked with [`lease::Reason::Reconnect`]:
-	/// it ends the lease at once, with that reason, while attachments are still live,
-	/// and [`supervise`](crate::supervise) drains the session rather than closing it.
+	/// The exception is the connection lease, or the last credential left, revoked with
+	/// [`lease::Reason::Reconnect`]: it ends the lease at once, with that reason, while
+	/// attachments are still live, and [`supervise`](crate::supervise) drains the session
+	/// rather than closing it.
 	pub async fn ended(&mut self) -> lease::Reason {
 		self.outcome().await.reason()
 	}
@@ -642,11 +643,10 @@ impl Lease {
 /// How a lease stopped covering its session.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Ended {
-	/// The connection lease was revoked with [`lease::Reason::Reconnect`]: the session
-	/// drains as a shutdown would, keeping every grant until it leaves or the drain
-	/// deadline closes it. An in-band credential revoked with it is only withdrawn, like
-	/// any other revocation, and so is one that ends with it after the connection lease
-	/// already left the session.
+	/// The connection lease, or the session's last credential, was revoked with
+	/// [`lease::Reason::Reconnect`]: the session drains as a shutdown would, keeping
+	/// every grant until it leaves or the drain deadline closes it. Any other in-band
+	/// credential revoked with it is only withdrawn, like any other revocation.
 	Drain,
 	/// The lease ended for this reason and the session closes with it.
 	Close(lease::Reason),

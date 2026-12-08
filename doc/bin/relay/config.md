@@ -496,8 +496,7 @@ listener is unaffected.
 `drain_timeout` is also the grace a session gets when its lease is revoked with
 `reconnect` (see [Authentication](/bin/relay/auth#in-process)): it is sent the
 same GOAWAY, back to this relay, and closed at the end of the window. At zero
-it is still sent the GOAWAY but has no time to act on it, and is closed at once with
-`GoawayTimeout`.
+it is closed at once with `GoawayTimeout`, likely before the GOAWAY reaches it.
 
 The relay exits as soon as every admitted connection and dialed link has left, or immediately on
 a second signal. When the window ends, it stops waiting for connections still

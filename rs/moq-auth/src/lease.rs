@@ -40,7 +40,8 @@ pub enum Reason {
 	/// its lifetime is reached or its credential must be presented again. For a
 	/// connection's lease, the relay drains the session with a GOAWAY back to itself
 	/// instead of cutting it off, so the client reconnects within the relay's drain
-	/// timeout while still served; an in-band credential's lease is only withdrawn.
+	/// timeout while still served. An in-band credential's lease is only withdrawn,
+	/// unless it is the last one holding the session, which drains the same way.
 	Reconnect,
 	/// The session ended for its own reason, named by whoever closed it.
 	Session(String),
