@@ -27,15 +27,14 @@ Follow the shared rubric and mechanical rules in
 Scope:
 - `quest/m1/*.md` (all 3 quests: `audit-ci.md`, `audit-invariants.md`,
   `kt-ffi-secrets-backport.md`; skip claimed ones).
-- All 32 subdirectories under `quest/m3/` **except** `quest/m3/release/` (owned
+- All 29 subdirectories under `quest/m3/` **except** `quest/m3/release/` (owned
   by [release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)):
-  `agent`, `agent-instructions`, `c`, `cache-routing`, `ci`, `cluster-routing`,
-  `embedder-slots`, `formal-invariants`, `idle-conn-memory`, `interop-green`,
-  `kixel-net`, `kuic-cc-sim`, `kuic-perf`, `landing-counts`, `layers`,
-  `obs-moq-video`, `one-port`, `probe`, `proxy`, `qos`, `quic-multipath`,
-  `route-health`, `stats`, `transcribe`, `ts-export-bugs`, `ts-import-bugs`,
-  `ts-verify`, `unbounded-groups`, `vendor-sync`, `video-frame-drops`,
-  `video-quality`, `webrtc`.
+  `agent`, `agent-instructions`, `c`, `cache-routing`, `ci`, `embedder-slots`,
+  `formal-invariants`, `idle-conn-memory`, `interop-green`, `kixel-net`,
+  `kuic-cc-sim`, `kuic-perf`, `landing-counts`, `layers`, `obs-moq-video`,
+  `one-port`, `probe`, `proxy`, `qos`, `quic-multipath`, `route-health`, `stats`,
+  `transcribe`, `ts-verify`, `unbounded-groups`, `vendor-sync`,
+  `video-frame-drops`, `video-quality`, `webrtc`.
 
 Concrete placement checks:
 - Read each epic's `README.md` and children before choosing its target
@@ -43,10 +42,9 @@ Concrete placement checks:
   wire (`0.23.0-wire`).
 - Leave `kixel-net/` and `c/` if their `Required` links still point to
   `/quest/m3/release/cut.md` or `/quest/m3/ffi-exporter.md`, and leave any epic
-  that currently has an open claim PR (`agent`, `cluster-routing`,
-  `obs-moq-video`, `quic-multipath`, `transcribe`, `ts-export-bugs`,
-  `ts-import-bugs`, `unbounded-groups`, `video-quality`, or `m1/audit-ci`,
-  `m1/audit-invariants`) unless its claim has already merged or closed.
+  that currently has an open claim PR (`agent`, `obs-moq-video`,
+  `quic-multipath`, `transcribe`, `unbounded-groups`, `video-quality`, or
+  `m1/audit-ci`, `m1/audit-invariants`) unless its claim has already merged or closed.
 - Move with `quest mv` and verify with `quest check` and `just check`. Record
   any skipped epics/quests (and why) in the PR body so the closing sweep picks
   them up cleanly.
