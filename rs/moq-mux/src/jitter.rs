@@ -921,11 +921,6 @@ struct Steer<K> {
 	/// How far each track's phase has been rebased since the clock was acquired, in seconds: a
 	/// lag on top of it is judged as the lag the source has fallen behind in all.
 	absorbed: BTreeMap<K, f64>,
-	/// The tracks whose last hold a late frame opened found the lag growing
-	/// ([`Verdict::Growth`]), until they catch up within [`STEP`] or a later hold of them does
-	/// not: a next hold that grows on one of them is a source falling further behind without
-	/// end, which no clock fixes. Kept per track, so another track's steering clears nothing.
-	grew: BTreeSet<K>,
 }
 
 /// A track lagging a suspected step in the source's phase, while the step is judged.
@@ -939,6 +934,11 @@ struct Suspect {
 	latest: f64,
 	/// How far its latest frame lagged the one before the step, in seconds.
 	lag: f64,
+	/// Its last hold a late frame opened found the lag growing ([`Verdict::Growth`]): a next
+	/// hold that grows on it is a source falling further behind without end, which no clock
+	/// fixes. Whatever ends the suspicion ends this with it, and another track's steering
+	/// clears nothing.
+	grew: bool,
 }
 
 impl<K> Default for Steer<K> {
@@ -954,7 +954,6 @@ impl<K> Default for Steer<K> {
 			suspect: BTreeMap::new(),
 			shifted: BTreeMap::new(),
 			absorbed: BTreeMap::new(),
-			grew: BTreeSet::new(),
 		}
 	}
 }
@@ -1432,17 +1431,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			};
 			if verdict != Verdict::Pause || kept_sending || clock.resynced {
 				let grew = verdict == Verdict::Growth;
-				let again = grew && acquire.tracks.keys().any(|key| self.steer.grew.contains(key));
+				let again = grew
+					&& (acquire.tracks.keys())
+						.any(|key| self.steer.suspect.get(key).is_some_and(|suspect| suspect.grew));
 				if verdict == Verdict::Pause || again {
 					self.failed = Some(Error::Lag);
 				}
-				for key in acquire.tracks.keys() {
-					match grew {
-						true => self.steer.grew.insert(key.clone()),
-						false => self.steer.grew.remove(key),
-					};
-				}
-				self.settle(acquire, clock);
+				self.settle(acquire, clock, grew);
 				return;
 			}
 		}
@@ -1490,8 +1485,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// Queue what a late frame's acquisition held back on the `clock` it was opened on, dropping
 	/// what is late there. A track whose last frame held still lags the step stays suspected
 	/// from its frame before it, so its next frames are judged against that again and kept out
-	/// of the fit, rather than taken as the track's new phase.
-	fn settle(&mut self, acquire: Acquire<K, T>, clock: Clock) {
+	/// of the fit, rather than taken as the track's new phase, and keeps whether the hold
+	/// found its lag growing.
+	fn settle(&mut self, acquire: Acquire<K, T>, clock: Clock, grew: bool) {
 		let Opened::Lag(from) = acquire.opened else {
 			unreachable!("only a late frame's acquisition settles back on its clock");
 		};
@@ -1516,7 +1512,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		for (key, (lag, latest)) in lagging {
 			if lag <= step {
 				self.steer.suspect.remove(&key);
-				self.steer.grew.remove(&key);
 				continue;
 			}
 			let before = from[&key];
@@ -1526,9 +1521,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				since: latest,
 				latest,
 				lag,
+				grew,
 			});
 			suspect.latest = latest;
 			suspect.lag = lag;
+			suspect.grew = grew;
 		}
 	}
 
@@ -1824,14 +1821,18 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// would hand the rate to one whose send-ahead wanders. A frame lagging its track's last by
 	/// more than [`STEP`] of the delay starts one; the track's frames are then judged against
 	/// its last frame before the step, and clear it once they catch up within that, as a
-	/// stall's backlog does, or once the track falls silent for a [`STEER`]. One that holds for
-	/// half the [`RATE_WINDOW`], longer than any spell of queueing the envelope passes over, is
-	/// the source's new phase, and that track's fit is rebased onto it.
+	/// stall's backlog does, or once the track falls silent for a [`STEER`] with no hold holding
+	/// it. One that holds for half the [`RATE_WINDOW`], longer than any spell of queueing the
+	/// envelope passes over, is the source's new phase, and that track's fit is rebased onto it.
 	fn suspected(&mut self, key: &K, arrival: &Arrival<T>, now: f64, generation: u64) -> bool {
 		let step = self.delay.as_secs_f64() * STEP;
 		let tracks = &self.tracks;
+		// A track the hold under way holds is not silent: its frames are held, not queued.
+		let held =
+			|suspected: &K| (self.acquire.as_ref()).is_some_and(|acquire| acquire.tracks.contains_key(suspected));
 		self.steer.suspect.retain(|suspected, _| {
 			suspected == key
+				|| held(suspected)
 				|| tracks
 					.get(suspected)
 					.is_some_and(|track| arrival.arrived.saturating_duration_since(track.arrived) < STEER)
@@ -1845,7 +1846,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				suspect.latest = now;
 				if suspect.lag <= step {
 					self.steer.suspect.remove(key);
-					self.steer.grew.remove(key);
 				}
 			}
 			None => {
@@ -1861,6 +1861,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 						since: now,
 						latest: now,
 						lag: lag(track.arrived, track.decode),
+						grew: false,
 					};
 					self.steer.suspect.insert(key.clone(), suspect);
 				}
@@ -2161,7 +2162,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.steer.suspect.remove(key);
 		self.steer.shifted.remove(key);
 		self.steer.absorbed.remove(key);
-		self.steer.grew.remove(key);
 	}
 
 	/// When the frame that goes out next is due, if one is queued.
@@ -4278,6 +4278,58 @@ mod tests {
 		);
 		// Within the second growing hold: before 30 s of media went in.
 		assert!(run.pushed < 2 * 10 * 30, "failed only after {} frames", run.pushed);
+	}
+
+	/// A lag that grows through one hold, then skips 1 s of media to come back within the
+	/// delay, still lags 1.8 s. That lag lasts until it is rebased as the source's new phase,
+	/// which ends the suspicion and the growth it saw with it. A growing stall long after that
+	/// is the first in a row: it drops what it made late rather than fail.
+	#[tokio::test(start_paused = true)]
+	async fn a_rebased_lag_forgets_its_growth() {
+		let run = stepped(
+			0.0,
+			341.5,
+			|_, sent| match sent {
+				_ if sent < 20.0 => 0.0,
+				// Growing until the hold it opened ends, 2 s after the first late frame.
+				_ if sent < 21.8 => 2.5 + (sent - 20.0) / 9.0,
+				_ if sent < 340.0 => 2.8,
+				_ => 3.8 + (sent - 340.0) / 9.0,
+			},
+			|_, sent| if sent >= 21.8 { 1.0 } else { 0.0 },
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}, {} dropped", run.err, run.dropped);
+		assert!(run.dropped > 0, "the growing stalls dropped nothing");
+	}
+
+	/// A lag that grows through one hold on one track, which then falls silent for longer
+	/// than a [`STEER`] while the other keeps sending, and comes back within the delay. The
+	/// silence ends the suspicion and the growth it saw. A growing stall on that track later
+	/// is the first in a row: it drops what it made late rather than fail.
+	#[tokio::test(start_paused = true)]
+	async fn a_silenced_lag_forgets_its_growth() {
+		let run = paced(
+			LAGGED,
+			10.0,
+			0.0,
+			41.5,
+			|track, sent| match (track, sent) {
+				(2, _) => 0.0,
+				_ if sent < 20.0 => 0.0,
+				_ if sent < 21.8 => 2.5 + (sent - 20.0) / 9.0,
+				// Its next frame reaches us 2.4 s after the last held, 3.6 s of media later.
+				_ if sent < 40.0 => 5.0,
+				_ => 7.5 + (sent - 40.0) / 9.0,
+			},
+			|track, sent| match track == 1 && sent >= 21.8 {
+				true => 3.5,
+				false => 0.0,
+			},
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}, {} dropped", run.err, run.dropped);
+		assert!(run.dropped > 0, "the growing stalls dropped nothing");
 	}
 
 	/// The same lag, from a source that closes before the hold it opens is judged: the poll
