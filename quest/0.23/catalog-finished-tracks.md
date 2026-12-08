@@ -43,7 +43,7 @@ past it).
 
 This builds on [hang rendition windows](/quest/0.23/hang-rendition-window.md),
 which owns the field shape (`start`, `end`, `timescale`), entry `version: 5`,
-the retention cutoff, and playhead-aware selection. It sits in `0.23.0-wire`
+the retention cutoff, and playhead-aware selection. It sits in `0.23`
 beside it, since `RELEASE.md` counts any change to the hang catalog JSON as a
 wire change.
 

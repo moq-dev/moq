@@ -6,7 +6,7 @@
 
 ## Plan
 
-Auto-planned 2026-12-07 from [moq-dev/moq#11094](https://github.com/moq-dev/moq/issues/11094) under the [questline](/quest/README.md) test-flake policy. Placed in [test-flakes-6](/quest/0.22.x/test-flakes-6/README.md) because it was observed in local runs on a loaded host (3 of 9 runs while testing [moq-dev/moq#10979](https://github.com/moq-dev/moq/pull/10979), confirmed on `main` too; escalate to `0-urgent` if a Nightly or release check hits it).
+Auto-planned 2026-12-07 from [moq-dev/moq#11094](https://github.com/moq-dev/moq/issues/11094) under the [questline](/quest/README.md) test-flake policy. Placed in [test-flakes-6](/quest/0.22.x/test-flakes-6/README.md) because it was observed in local runs on a loaded host (3 of 9 runs while testing [moq-dev/moq#10979](https://github.com/moq-dev/moq/pull/10979), confirmed on `main` too; escalate to `0` if a Nightly or release check hits it).
 
 Verified state on `main`:
 - `test/ts/run.sh:846` paces input in real time via `tsp -I file "$1" -P regulate --pcr-synchronous --wait-min 5 | moq ... import ts`, and `test/ts/run.sh:1088-1097` runs `test/ts/decode.py`.

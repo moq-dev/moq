@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-mux` removes the unused `impl From<mpeg2ts::Error> for container::ts::Error` and drops `mpeg2ts` from `rs/moq-mux/Cargo.toml` and `Cargo.lock` once `version.json` opens `phase = "api"`.
+`moq-mux` removes the unused `impl From<mpeg2ts::Error> for container::ts::Error` and drops `mpeg2ts` from `rs/moq-mux/Cargo.toml` and `Cargo.lock` once `version.json` opens `phase = "breaking"`.
 
 Non-goals: changing any runtime MPEG-TS behavior (internal usage already moved to `kodecs-mpegts`).
 
@@ -10,7 +10,7 @@ Non-goals: changing any runtime MPEG-TS behavior (internal usage already moved t
 
 [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) moves all internal MPEG-TS parsing, scheduling, and packet writing in `moq-mux` and `moq-cli` onto `kodecs-mpegts` during `phase = "additive"`, leaving `mpeg2ts` in `rs/moq-mux/Cargo.toml` solely so the shipped public `impl From<mpeg2ts::Error> for ts::Error` (`rs/moq-mux/src/container/ts/error.rs:109`) does not break `just api-diff --deny` on `0.22.x`.
 
-In `0.23.0` (`phase = "api"`):
+In `0.23` (`phase = "breaking"`):
 1. Delete `impl From<mpeg2ts::Error> for Error` from `rs/moq-mux/src/container/ts/error.rs`.
 2. Remove `mpeg2ts` from `rs/moq-mux/Cargo.toml`, regenerate `Cargo.lock` and `nix/Cargo.nix`, and verify `mpeg2ts` no longer appears in the workspace dependency graph.
 3. Document the removed `From<mpeg2ts::Error>` impl in `BREAKING.md` / `rs/moq-mux/MIGRATE.md`.

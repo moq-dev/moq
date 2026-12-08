@@ -90,13 +90,18 @@ post-publication PR targeting `main` that sets `version.json`
          omitting it once `c-publish.md` has finished, and dropping the
          finished cut `Required`) -> stays in `<v+1>`.
        - Low-priority work nobody waits on yet -> `<v+2>`.
+     - Move any remaining quests still open in `0.22.0` and `0.22.x` (such as
+       `test-flakes-N`, `interop-green`, still-relevant fixes/additive work, or
+       deferred items) into `<v>.0` / `<v>.x` (or `<v+2>` if deferred) so the
+       retired patch milestones empty cleanly and never linger ahead of
+       `<v>.0`.
      - Move the recurring on-demand cut into `<v>.0/release/cut.md` and create
        the new non-breaking cut gate in `<v>.x/cut-gate/` so both `<v>.0` and
        `<v>.x` are populated.
      - Update `<v+1>/README.md` to the breaking-milestone role and add the
        successor milestone gates before running `quest rm`:
-       - `<v+1>`: `## Parked` (`phase = "additive"`) plus `## Required` on
-         `<v>.0` and `<v>.x` (both removed when leaving `phase = "additive"`).
+       - `<v+1>`: `## Parked` (`phase = "breaking"`) plus `## Required` on
+         `<v>.0` and `<v>.x` (both removed when opening `phase = "breaking"`).
        - `<v+2>`: `## Required` on `<v+1>`.
      - Create the successor cycle cut `/quest/<v+2>/cycle-cut.md` (requiring
        `<v+1>` and `<v>.x/cut-gate/README.md`), repoint

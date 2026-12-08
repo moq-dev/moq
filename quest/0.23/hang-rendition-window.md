@@ -42,7 +42,7 @@ Guidance:
 - **Hang draft & catalog schemas (`drafts/draft-lcurley-moq-hang.md`,
   `rs/hang`, `js/hang`):**
   - Target `moq-hang-05` (`moq-hang-04` already shipped in `0.22.0`; add the
-    `moq-hang-05` changelog entry when the `0.23.0-wire` phase opens).
+    `moq-hang-05` changelog entry when the `0.23` breaking phase opens).
   - Add optional `start`, `end`, and `timescale` to `CommonExtensions` for
     audio, video, and text renditions (`start` inclusive, `end` exclusive, in
     `timescale` units where omitted `timescale` means `1000` ms; refuse

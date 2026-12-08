@@ -78,7 +78,7 @@ drops it.
 
 ## Waiting
 
-- moq-dev/moq: the release cut, `/quest/0.22.x/release/cut.md`, does not exist yet
+- moq-dev/moq: the release cut, `/quest/0.22.0/release/cut.md`, does not exist yet
   (`resplit-milestones` creates it); once it does, replace this item with a
   `## Required` link to it, since this audit measures what the release ships.
 - moq-dev/moq: `@moq/libav` is unpublished

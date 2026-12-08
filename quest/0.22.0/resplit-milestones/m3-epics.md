@@ -9,16 +9,26 @@ prerequisites have moved or sit in the same batch is classified and moved into
 
 ## Plan
 
-Settled decisions (2026-12-06, maintainer `/quest-plan`; simplified 2026-12-08):
-- ✅ Version-named milestones without `-later` or `-wire`: `0` (release blockers,
-  replacing `0-urgent`), `0.22.0` (patch-safe fixes and release ports), `0.22.x`
-  (patch-safe additive features, scale, and hardening), `0.23` (breaking API and
-  wire changes together, blocked on `0.22.0` and `0.22.x` and parked while
-  `phase = "additive"`), `0.24` (next cycle, blocked on `0.23`), and `parked`
-  (rejected: keeping `m0`-`m5`; splitting `0.22.x-later` or `0.23.0-wire`).
+Settled decisions (2026-12-06, maintainer `/quest-plan`):
+- ✅ Version-named milestones in two-wave `0.22.x` (`0.22.x` high-priority
+  additive features/fixes, `0.22.x-later` second-wave additive + scale +
+  hardening), then `0.23.0` (breaking API, parked until `phase = "api"`),
+  `0.23.0-wire` (breaking wire, parked until `phase = "wire"`), `0.24.0`, and
+  `parked` (rejected: keeping `m0`-`m5`; single `0.22.x` wave; `later` instead
+  of `0.24.0`; combining `0.23.0` and `0.23.0-wire`).
 - ✅ Re-split decoupled from [moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802)
   into batched triage quests (rejected: one 790-file PR; keeping re-split inside
   `#10802`).
+
+Superseded 2026-12-08 (maintainer, [moq-dev/moq#11169](https://github.com/moq-dev/moq/pull/11169)):
+- ✅ Simplify milestones to `0` (release blockers, replacing `0-urgent`),
+  `0.22.0` (patch-safe fixes and release ports), `0.22.x` (patch-safe additive
+  features, scale, and hardening), `0.23` (all breaking API and wire changes
+  together, blocked on `0.22.0` and `0.22.x` and parked until
+  `phase = "breaking"`), `0.24` (next cycle, blocked on `0.23`), and `parked`,
+  and collapse `RELEASE.md` / `version.json` to two phases (`additive` and
+  `breaking`) (rejected: keeping `-later` and `-wire`; dropping `0` and gating
+  `release` on `0.22.0`; keeping a separate mid-cycle API phase).
 
 Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md).

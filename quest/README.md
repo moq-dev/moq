@@ -43,10 +43,11 @@ order, digits before letters), so finished version directories retire with
   catalog/container format breaks including `kixel-01-wip` and
   `moq-lite-08-wip`). Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or
-  defers selected `0.22` work, moves `version.json` out of `phase = "additive"`,
-  and removes `## Parked` and `## Required` (leaving `0.22.0` and `0.22.x` open
-  for `release` backport ports, the recurring on-demand `release/cut.md`,
-  `cut-gate/`, and signal-only flakes until `0.23` publishes).
+  defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
+  sets `version.json` `phase = "breaking"`, and removes `## Parked` and
+  `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
+  ports, the recurring on-demand `release/cut.md`, `cut-gate/`, and signal-only
+  flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
@@ -111,8 +112,8 @@ suites gate no release). Work that can only run after a release, such as archivi
 once a package publishes, joins m3, so it never holds the release it waits on
 (a quest parked in m0 still holds every release). The `release` branch's merge queue (to be renamed
 `stable` under kixel-ai/quest's main/stable contract) and every publisher are
-to refuse a release while `main`'s `quest/0-urgent/` holds any quest, through moq's
-own `0-urgent` gate in the [release checks](/quest/m3/ci/release-checks.md), since
+to refuse a release while `main`'s `quest/0/` holds any quest, through moq's
+own `0` gate in the [release checks](/quest/m3/ci/release-checks.md), since
 kixel-ai/quest dropped its `quest check --release` on 2026-12-04. Kixel Quest's
 `quest land` is to file a red release check, a red Nightly batch suite
 the release checks also run, or a red kuic landing count, in m0 (a signal-only suite files in m3, below), as kixel-ai/quest's
