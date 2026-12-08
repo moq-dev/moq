@@ -8,10 +8,12 @@ A new public `rs/kixel-net` crate in the `moq-dev/moq` workspace owns the media-
 
 Decided 2026-12-06 (maintainer, `/quest-plan`): ✅ start `rs/kixel-net` inside the `moq-dev/moq` workspace (extracting to a standalone repo later once the API stabilizes) with `moq-net` depending on `kixel-net` (never the reverse) and one crate holding both the sans-IO router (`default = []`) and async link layer (`async` feature) (rejected: creating `kixel-ai/kixel-net` immediately; splitting `kixel-route` and `kixel-link` into separate crates upfront; making `kixel-net` depend on `moq-net`).
 
+Amended 2026-12-07 (maintainer, `/quest-plan`): ✅ supersede the one-crate async link layer choice above: keep `rs/kixel-net` strictly sans-IO foundation primitives and `route/` below `moq-net` (matching [moq-dev/moq#11083](https://github.com/moq-dev/moq/pull/11083)), and assign the async `kixel-00-wip` link driver and wire codec to a sibling crate (`rs/kixel-wire`, beside `rs/moq-wire`) in [wire.md](/quest/m3/kixel-net/wire.md) so wire edits never trigger a 41-crate rebuild cascade through `moq-net`.
+
 This quest makes no wire changes, so it can land during `phase = "api"` (after the `0.22.0` cut) ahead of the `kixel-00-wip` wire quests.
 
 Steps:
-- Create `rs/kixel-net` (MIT OR Apache-2.0, `default = []` sans-IO + `async` + `fuzz`/`test-support` features mirroring `moq-net`).
+- Create `rs/kixel-net` (MIT OR Apache-2.0, strictly sans-IO foundation primitives and `route/` with `default = []`, `fuzz`/`test-support` features, and no async link driver or `kixel-00-wip` codec; those live in sibling `rs/kixel-wire`).
 - Move `Path`/`Prefix`/`Prefixes`, `Identity`, `NodeId`, `transport` (poll traits and `memory` transport), `auth` (grants/permits), `goaway`, `probe`, `clock`, and `route/` (`mod.rs`, `relay.rs`, `node.rs`, `prefix.rs`, `reader.rs`, tests, and route benches/verification hooks) from `rs/moq-net` into `rs/kixel-net`.
 - Keep `kixel-net` strictly media-agnostic: no broadcasts, tracks, groups, frames, caches, or IETF MoQ types. Keep `route::Item` generic so `moq-net` and future services attach their own claim attributes.
 - Update `rs/moq-net`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-relay`, and workspace dependents to import or re-export the shared primitives from `kixel-net`. Verify `moq-lite-07` wire behavior and all existing route, fuzz, and interop tests pass unchanged.

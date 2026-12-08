@@ -25,7 +25,7 @@ Public API: none (internal consumer/format expansion in `moq-archive`). Stored f
 
 ## Required
 
-- [Public metadata-copy serving and ordered skip items](/quest/0.22.x/moq-net-meta-serving.md) - provides public metadata-copy opt-in, `write_header`, and `Ordered` skip items
+- [Public metadata-copy serving and ordered metadata reader](/quest/0.22.x/moq-net-meta-serving.md) - provides public metadata-copy opt-in and `write_header`
 
 ## Related
 

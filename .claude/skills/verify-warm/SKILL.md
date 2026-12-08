@@ -30,7 +30,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/wa
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`. Run `git log 7cab21e65b.. -- rs/moq-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
+Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`. Run `git log 7cab21e65b.. -- rs/moq-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; settling and retiring this model happens in `quest/m3/cache-routing/warm-model-kla.md` and porting it into the relay happens in `quest/m3/cache-routing/warm-kixel-impl.md`.
 
 | Code | Model |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Android camera capture reports combined sensor and display rotation in the hang catalog and updates it when device orientation changes, exposed through a mutable runtime control handle in `moq-video` and the shared capture handle in `moq-ffi` (and all seven language wrappers), so portrait phone capture plays upright like browser capture.
+Android camera capture reports combined sensor and display rotation in the hang catalog and updates it when device orientation changes, exposed through a mutable runtime control handle in `moq-video` and the shared capture handle in `moq-ffi` (and its language wrappers, excluding retiring `0.22.x` `rs/libmoq`), so portrait phone capture plays upright like browser capture.
 
 Non-goals: screen capture ([moq-dev/moq#10900](https://github.com/moq-dev/moq/issues/10900)) or iOS capture.
 
@@ -16,7 +16,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ require [moq-ffi-capture](/q
 
 Steps:
 - Add a typed quarter-turn `Rotation` enum (`Deg0`, `Deg90`, `Deg180`, `Deg270`, documenting clockwise vs counter-clockwise mapping to `hang::catalog` `rotation`) and an additive rotation setter on `moq-video`'s capture publication/control handle (`rs/moq-video/src/encode/capture.rs`), combining display rotation with Camera2 sensor orientation (front vs back facing) and publishing catalog updates when orientation changes.
-- Expose the platform-neutral rotation setter on the shared `moq-ffi` capture handle and mirror across all seven language wrappers per Cross-Package Sync.
+- Expose the platform-neutral rotation setter on the shared `moq-ffi` capture handle and mirror across all `moq-ffi` language wrappers (`kt/`, `swift/`, `py/moq-rs`, `go/`, `dart/`, `cpp/moq/`, and unreleased `c/moq`; retiring `rs/libmoq` excluded) per Cross-Package Sync.
 - Cover orientation math and catalog updates with host unit tests plus an on-device check. Run `just check` and `just test interop --all`.
 
 Public API: additive typed rotation enum and runtime rotation setter on `moq-video` capture handle, `moq-ffi`, and language wrappers. Wire: none.

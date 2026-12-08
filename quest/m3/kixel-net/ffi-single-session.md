@@ -6,7 +6,7 @@ Update `rs/moq-ffi`, `rs/libmoq`, and every language wrapper (`py/`, `swift/`, `
 
 ## Plan
 
-Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split the 6-language `moq-ffi` wrapper rollout out of [single-session moq-net](/quest/m3/kixel-net/single-session.md) so the core Rust/JS routing trait refactor lands independently without an `[XL]` cross-language diff (rejected: keeping all 6 language wrappers bundled inside `single-session.md`).
+Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split the 7-language `moq-ffi` wrapper rollout out of [single-session moq-net](/quest/m3/kixel-net/single-session.md) so the core Rust/JS routing trait refactor lands independently without an `[XL]` cross-language diff (rejected: keeping all 7 language wrappers bundled inside `single-session.md`).
 
 Steps:
 - Adapt `rs/moq-ffi` and `rs/libmoq` to `moq-net`'s updated `Session` / single-session API without exposing `kixel-net` gossip or unicast primitives.

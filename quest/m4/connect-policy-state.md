@@ -24,7 +24,7 @@ design problem. moq-tokio's `Retired` then `Offline` double write briefly
 publishes an aborted session.
 
 It makes `Reconnect` and `moq-tokio` the single state-machine shape that
-[moq-net-reconnect-warm](/quest/m3/formal-invariants/retire-handover-tla.md)
+[retire-handover-tla](/quest/m3/formal-invariants/retire-handover-tla.md)
 checks directly via `kla` (superseding the deleted `reconnect-trace-validation.md`
 on 2026-11-28).
 

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Collapse `moq-uring`'s per-packet RX/TX copy, stats-snapshot, `SendHdr` zeroing, and task-wakeup overhead to bring combined `kuic` + `moq-uring` transport CPU down to ~3k to 6k instructions/frame on `chat`/`fanout` and lift single-core bulk GSO video throughput to 15 to 40+ Gbps/core, while defining the caller-owned TX buffer lease contract needed by registered TX buffers and `SENDMSG_ZC`.
+Collapse `moq-uring`'s per-packet RX/TX copy, stats-snapshot, `SendHdr` zeroing, and task-wakeup overhead to bring combined `kuic` + `moq-uring` transport CPU down to ~3k to 6k instructions/frame on `chat`/`fanout` and lift single-core bulk GSO video throughput to 15 to 40+ Gbps/core, coordinating its transmit buffer boundary with [QUIC I/O boundary](/quest/m5/quic-io-boundary.md).
 
 ## Plan
 
@@ -12,7 +12,7 @@ Workstreams (measure each with `just bench-runtime` and `just bench-profile inst
 - **Zero-copy RX (`rs/moq-uring/src/quic/driver/endpoint.rs:312`):** Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())`), keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
 - **Lazy stats (`rs/moq-uring/src/quic/driver/connection.rs:892`, `endpoint.rs:363`):** Stop snapshotting `conn.stats()` and BBR3 metrics on every RX/TX; compute/export lazily or per tick.
 - **Cached `SendHdr` & worker-fused TX (`rs/moq-uring/src/udp.rs:1245-1354`):** Cache `SendHdr`/`sockaddr_storage`/CMSG templates per transmit path (keeping local handle, destination, and interface metadata together and refreshing on multipath route switches) instead of zeroing per `sendmsg`. Drive `poll_transmit` directly from the worker's fanout batch instead of bouncing through 2,000 separate `kio::Tasks` `Driver` wakeups.
-- **Caller-owned TX buffer lease contract:** Define `poll_transmit` writing into caller-owned TX pool buffers with stable ownership so [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md), [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [the runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) build on one interface.
+- **Transmit buffer contract coordination:** Coordinate `poll_transmit`'s caller-owned TX buffer contract with [QUIC I/O boundary](/quest/m5/quic-io-boundary.md) (which owns that contract for [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md), [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [the runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md)) rather than inventing a competing transmit interface here.
 
 Acceptance:
 - Before/after `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers`), `just bench-runtime`, and `just test interop --all`, validating cached transmit metadata across multipath path switches.
@@ -29,6 +29,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md) - builds on the caller-owned TX buffer lease contract
-- [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md) - builds on the same TX buffer lease contract
-- [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - shares the caller-owned TX buffer contract
+- [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - single owner of the caller-owned `poll_transmit` buffer contract shared by `#3204`, `#3201`, and `quic-sansio-driver`
+- [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md) - registers TX pool buffers atop `quic-io-boundary.md`
+- [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md) - zero-copy sends atop `quic-io-boundary.md`
+- [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - shares the `quic-io-boundary.md` transmit contract

@@ -6,7 +6,7 @@ When a subscriber updates a subscription's priority or group order (via `SUBSCRI
 
 ## Plan
 
-Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split receive-stream re-ranking out of [broadcast fairness](/quest/m5/broadcast-fairness.md) into this standalone `[S]` `m4` quest because it requires neither broadcast/tenant fairness nor auth tenant identities.
+Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split receive-stream re-ranking out of [broadcast fairness](/quest/m5/broadcast-fairness.md) into this standalone `[S]` `0.24.0` quest because it requires neither broadcast/tenant fairness nor auth tenant identities.
 
 Scope:
 - Update `rs/moq-net` (`src/priority.rs` and `lite/subscriber.rs` / `ietf/subscriber.rs`) to update active receive-stream lease ranks on `SUBSCRIBE_UPDATE` priority or group-order changes.

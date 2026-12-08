@@ -8,12 +8,7 @@ reinvent decryption and physical-name mapping.
 
 ## Plan
 
-Decided 2026-10-20 (maintainer): the shape is the moq-net consumer traits.
-`moq_e2ee::broadcast::Consumer` and its track and group consumers implement
-them ([net-wrap](/quest/m5/net-wrap/README.md)), so a Rust player, the CLI,
-and `@moq/watch` open an encrypted broadcast as they open any other,
-because every reader already takes the traits. Kept in m2 (decided
-2026-10-17).
+Decided 2026-12-07 (maintainer, `/quest-plan`): the speculative `net-wrap` generic-trait epic was deleted; how `moq_e2ee::broadcast::Consumer` and `@moq/e2ee` connect to Rust players, the CLI, and `@moq/watch` (especially given async WebCrypto in `js/e2ee` vs synchronous `@moq/net`) is gated on the integration design in [e2ee README](/quest/m5/e2ee/README.md) (`## Waiting`).
 
 What remains here:
 
@@ -32,10 +27,13 @@ What remains here:
 - Rust and JS only (decided 2026-10-20, maintainer): the e2ee publisher has
   no moq-ffi half either, so an FFI consumer waits for a quest that adds both.
 
-Public API: an e2ee consumer entry point in `moq-e2ee` and `@moq/e2ee`.
+Public API: an e2ee consumer entry point in `moq-e2ee` and `@moq/e2ee` (exact player integration shape TBD in [e2ee README](/quest/m5/e2ee/README.md)).
 Wire: none.
+
+## Waiting
+
+- Maintainer (action): run the dedicated `/quest-plan` session tracked on [e2ee README](/quest/m5/e2ee/README.md) to settle how `moq-e2ee` / `@moq/e2ee` connects to Rust players, the CLI, and `@moq/watch` now that `net-wrap` was deleted (verify: integration shape and `Public API:` are recorded here and this wait is deleted).
 
 ## Required
 
-- [Wrapper traits over moq-net](/quest/m5/net-wrap/README.md) - Rust and JS readers take the traits the e2ee consumer implements
 - [Rust protected publisher seams](/quest/m5/e2ee/rust-publish.md) - the producer this mirrors

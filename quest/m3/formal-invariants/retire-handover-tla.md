@@ -11,7 +11,7 @@ Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev
 Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ rename from stale `moq-net-reconnect-warm.md` and narrow strictly to finite `Handover.tla` parity via `kla::live` (keeping Agda `rs/moq-net/verify/route-algebra/` intact and dropping open-ended route-layer audits here).
 
 Scope:
-- Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kla` / `kla::live` across every `Handover*.cfg` scenario (including `Dials.cfg`), asserting handover liveness and preserving negative witness tests for any open findings until fixed.
+- Check `moq_net::Reconnect` (and its `moq_tokio::Connection` lifecycle boundary) directly with `kla` / `kla::live` across **every** `rs/moq-net/verify/reconnect/*.cfg` scenario (`Handover.cfg`, `Dials.cfg`, and `RestartHandoff.cfg`, including `Restart::Handoff` keeping a draining predecessor serving during restart), asserting all eight invariants (`NoStaleSession`, `StatusTruthful`, `ConnectedMeansEstablished`, `OfflineMeansNothingServes`, `NoOrphan`, `PresenceBalanced`, `FirstWalkFailsFast`, `RedirectFollowed`) plus handover liveness and preserving negative witness tests for any open findings until fixed.
 - Delete `rs/moq-net/verify/reconnect/` and `.agents/skills/verify-reconnect/` and remove its Nightly `tla` matrix leg. Fix small non-breaking counterexamples inline; file issues for larger ones.
 
 Public API: none. Wire: none.

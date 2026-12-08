@@ -10,8 +10,8 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split `rs/kongest` Kani arit
 
 Scope:
 - Add bounded Kani harnesses (wired into Nightly `just rs kani`) for `bbr3`, `cubic`, `gcc`, and `scream` verifying:
-  - No integer overflow, underflow, or division by zero in `on_ack`, `on_congestion_event`, RTT updates, and pacing-rate computation for arbitrary inputs.
-  - Congestion window stays within `[min_cwnd, max_cwnd]` and pacing rate stays non-zero after any sequence of ACK/loss/ECN events.
+  - No integer overflow, underflow, NaN/Inf propagation, or division by zero in `Controller::on_sent`, `on_ack`, `on_loss`, `on_ce`, `on_mtu_update`, RTT updates, and `pace()` across arbitrary inputs.
+  - `Controller::window()` stays non-zero and at or above each controller's configured minimum window floor (never collapsing to zero or wrapping) and pacing intervals remain finite after any sequence of ACK/loss/ECN events.
 - Fix small non-breaking arithmetic bugs inline with unit regressions; file issues for larger ones.
 
 Public API: none. Wire: none.

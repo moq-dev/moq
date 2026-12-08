@@ -63,5 +63,5 @@ the same workloads.
 
 ## Related
 
-- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - coordinates the `kuic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
+- [Zero-copy RX, cached SendHdr templates, and worker-fused TX in moq-uring](/quest/m4/relay-fast-path/uring-driver-fast-path.md) - coordinates the `kuic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
 - [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches its ceiling

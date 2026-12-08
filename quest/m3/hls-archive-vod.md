@@ -2,9 +2,9 @@
 
 ## Goal
 
-`moq-hls` renders VOD (`#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST` on finished tracks) and `[start, end)` range playlists over archived broadcasts by lazily indexing only the requested rendition over a metadata-only subscription (backed by [moq-archive-meta-reads](/quest/m3/moq-archive-meta-reads.md) and [hls-metadata-indexing](/quest/m3/hls-metadata-indexing.md)), replaying historical catalog snapshots for mid-recording codec changes, and computing VOD `EXT-X-TARGETDURATION` as `ceil(max(EXTINF))` instead of `2 * segment_length`.
+`moq-hls` renders VOD (`#EXT-X-PLAYLIST-TYPE:VOD` + `#EXT-X-ENDLIST` on finished tracks) and `[start, end)` range playlists over archived broadcasts by lazily indexing only the requested rendition over a metadata-only subscription (backed by [moq-archive-meta-reads](/quest/0.22.x-later/moq-archive-meta-reads.md) and [hls-metadata-indexing](/quest/m3/hls-metadata-indexing.md)), replaying historical catalog snapshots for mid-recording codec changes, and computing VOD `EXT-X-TARGETDURATION` as `ceil(max(EXTINF))` instead of `2 * segment_length`.
 
-Non-goals: `moq-net` metadata-serving APIs ([moq-net-meta-serving](/quest/0.22.x/moq-net-meta-serving.md)), `moq-archive` ranged header reads and v3 decoding ([moq-archive-meta-reads](/quest/m3/moq-archive-meta-reads.md)), or flipping `moq-archive` writers to v3 skips ([moq-archive-v3-skip-writes](/quest/m4/moq-archive-v3-skip-writes.md)).
+Non-goals: `moq-net` metadata-serving APIs ([moq-net-meta-serving](/quest/0.22.x/moq-net-meta-serving.md)), `moq-archive` ranged header reads and v3 decoding ([moq-archive-meta-reads](/quest/0.22.x-later/moq-archive-meta-reads.md)), or flipping `moq-archive` writers to v3 skips ([moq-archive-v3-skip-writes](/quest/m4/moq-archive-v3-skip-writes.md)).
 
 ## Plan
 
@@ -12,7 +12,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit):
 - ✅ Gate archive/VOD indexing in `moq-hls` on metadata-only subscriptions ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) backed by header-only archive reads so playlist rendering never downloads media payloads for catalog-described renditions (rejected: lazy per-rendition full-object scan; synthetic fixed-grid VOD playlist; deferring).
 - ✅ Compute VOD `EXT-X-TARGETDURATION` from the scanned metadata as `ceil(max(EXTINF))` (keeping `2 * segment_length` only for live sliding playlists).
 
-Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ narrow this quest strictly to `rs/moq-hls` VOD/`[start, end)` playlist rendering, historical catalog replay, and storage-traffic tests, requiring both [hls-metadata-indexing](/quest/m3/hls-metadata-indexing.md) and [moq-archive-meta-reads](/quest/m3/moq-archive-meta-reads.md), fixing the stale `Container::Cts` note (`gridded()` rejects `Cts`), and updating `archive_tests.rs`'s zero-payload fixture from `VP8` (which keeps probing) to `avc1`/`hvc1` with `description`.
+Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ narrow this quest strictly to `rs/moq-hls` VOD/`[start, end)` playlist rendering, historical catalog replay, and storage-traffic tests, requiring both [hls-metadata-indexing](/quest/m3/hls-metadata-indexing.md) and [moq-archive-meta-reads](/quest/0.22.x-later/moq-archive-meta-reads.md), fixing the stale `Container::Cts` note (`gridded()` rejects `Cts`), and updating `archive_tests.rs`'s zero-payload fixture from `VP8` (which keeps probing) to `avc1`/`hvc1` with `description`.
 
 Scope (`rs/moq-hls`):
 - **VOD and `[start, end)` playlist mode (`Broadcaster` / `Rendition` / `Server`):**
@@ -33,7 +33,7 @@ Public API: additive VOD and `[start, end)` range playlist API in `moq-hls`. Wir
 ## Required
 
 - [Index unwatched HLS renditions over metadata-only subscriptions](/quest/m3/hls-metadata-indexing.md) - establishes the metadata-only `WatchMedia`, probing, and marker rules reused here
-- [moq-archive header-only reads and v3 decoding](/quest/m3/moq-archive-meta-reads.md) - provides ranged frame-table reads and container-agnostic metadata serving in `moq-archive`
+- [moq-archive header-only reads and v3 decoding](/quest/0.22.x-later/moq-archive-meta-reads.md) - provides ranged frame-table reads and container-agnostic metadata serving in `moq-archive`
 
 ## Related
 

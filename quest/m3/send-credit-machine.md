@@ -39,7 +39,7 @@ verification tooling nobody waits on.
   specs under `rs/moq-net/verify/` (rejected: keeping `.tla` specs alongside
   `kio::model`). Delete `.agents/skills/verify-credit/` once both
   `SendCredit.tla` and `ReceiveCredit.tla`
-  ([quic-and-congestion](/quest/m3/formal-invariants/retire-receive-credit-tla.md))
+  ([retire-receive-credit-tla](/quest/m3/formal-invariants/retire-receive-credit-tla.md))
   are retired.
 - ✅ The checker comes from kio's `model` feature (`rs/kio/src/model.rs`), a
   dev-dependency (rejected: a copy in moq-net, which every later consumer

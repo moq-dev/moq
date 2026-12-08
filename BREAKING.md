@@ -62,7 +62,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 #### 1.6 `libmoq` final 0.22 ABI fixes before `moq-c` replacement
 
-- `libmoq` 0.22 is the last release of the hand-written C API before `rust2-ffi`'s generated `moq-c` replaces it (`quest/m3/ffi-exporter.md`).
+- `libmoq` 0.22 is the last release of the hand-written C API before `rust2-ffi`'s generated `moq-c` replaces it (`quest/m3/ffi-exporter/switch-bindings.md`).
 - Decided 2026-12-04 (maintainer, reversing this section's earlier additive-only rule): the final 0.22 line fixes four ABI bugs, breaking callers built against `libmoq-v0.6.28` ([moq-dev/moq#10688](https://github.com/moq-dev/moq/pull/10688)): `moq_bandwidth_consumer_changed(consumer, on_status, user_data)` argument order, an untimed NULL/zeroed `moq_track_info` (`timescale_present` removed), one `moq_encode_audio` / `moq_encode_video` shape, and a single `MOQ_ERROR_NOT_FOUND` for the nine handle-specific codes.
 - `#9922`'s `moq_session_request_reject` ABI break stays dropped, and `binding-zero-timeouts.md` still skips `libmoq`.
 - Exception (maintainer, 2026-12-01): [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) drops `moq_publish_group_abort`'s `error_code` argument to mirror the error-less group abort everywhere; a stale caller fails to compile rather than misbehaving (§3.9).

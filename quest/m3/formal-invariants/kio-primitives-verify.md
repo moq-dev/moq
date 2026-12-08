@@ -9,7 +9,7 @@ Concrete lost-wakeup freedom and `unsafe` safety invariants across `rs/kio` prim
 Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split `rs/kio` proofs out of monolithic `kio-uring-tokio.md` into its own crate-scoped quest.
 
 Scope:
-- **`kla::live` (`cargo nextest`):** lost-wakeup freedom (every parked waiter wakes before its producer drops or publishes the state it waited on) and cancel/drop close-before-drop ordering for `channel`, `queue`, `watch`, `waiter`, and `producer`/`consumer`.
+- **`kla::live` (`cargo nextest`):** lost-wakeup freedom (once a value change or producer closure is published, no registered waiter remains parked without notification) and cancel/drop close-before-drop ordering for `channel`, `queue`, `watch`, `waiter`, and `producer`/`consumer`.
 - **Verus (`rs/kio/verify/`, Nightly `just rs verify`, Linux only):** prove safety invariants of remaining `unsafe` blocks outside `log.rs` (or eliminate `unsafe` where safe Rust matches measured performance).
 
 Public API: none. Wire: none.

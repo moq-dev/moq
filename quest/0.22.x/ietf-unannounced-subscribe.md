@@ -10,7 +10,7 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ split direct unannounced `mo
 
 Steps:
 - Allow a `moq-net` (`rs/moq-net`) and `@moq/net` (`js/net`) consumer talking to a `moq-transport` peer to target a named broadcast path directly when no announcement arrived (and when `SUBSCRIBE_NAMESPACE` is unsupported or refused), using additive options/entry points safe under `phase = "additive"`.
-- Update `moq-cli` and `doc/` Standards page to remove the `0.22` announcements-required limitation once direct unannounced `SUBSCRIBE` works.
+- Update `moq-cli` and `doc/` Standards page to remove the `0.22.0` announcements-required limitation once direct unannounced `SUBSCRIBE` works, and delete [ietf-require-announcements-doc](/quest/m3/ietf-require-announcements-doc.md) (closing `#10674`) in the same PR if it is still open.
 - Add Rust and JS integration tests verifying direct unannounced `SUBSCRIBE` and `FETCH` against a `moq-transport` server that emits no `PUBLISH_NAMESPACE` and refuses `SUBSCRIBE_NAMESPACE`. Run `just check` and `just test interop --all`.
 
 Public API: additive (patch-safe in `0.22.x`). Wire: none (standard `moq-transport` behavior).

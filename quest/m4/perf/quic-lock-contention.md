@@ -23,15 +23,13 @@ and leases that hold the lock.
   slope. Compare CPU per Gbps with moq-uring, which keeps a connection on
   one core and has no such lock.
 - **Packet dispatch.** The endpoint task demuxes each received datagram into
-  an unbounded channel to its connection's task, with a wake per packet
+  a channel to its connection's task, with a wake per packet
   (`driver/endpoint.rs`, the receive loop), and endpoint events flow back the
   same way. Count channel sends, wakes, and cross-thread hand-offs per packet.
-  The channel is unbounded, and stream credit does not bound encrypted
-  datagrams waiting before the connection task processes them. Measure its
-  depth and bytes when a peer's ingress outruns its connection task (lock
-  wait included). If it grows, bound it by design at the packet boundary
-  (batch dispatch, or backpressure into the socket read) rather than with a
-  queue cap that drops (2026-10-27 audit, maintainer).
+  Bounding the currently unbounded ingress queue (`driver/events.rs:66-75`) as a
+  memory-safety / DoS fix is owned separately by
+  [tokio-ingress-bound](/quest/0.22.x-later/tokio-ingress-bound.md) so it lands
+  without waiting on this contention profile.
 
 Levers, only where the profile shows a cost:
 
@@ -64,4 +62,5 @@ staging queue and batch dispatch should need none.
 
 ## Related
 
+- [Bound moq-tokio QUIC ingress queue](/quest/0.22.x-later/tokio-ingress-bound.md) - owns the `driver/events.rs` ingress safety bound extracted from this quest
 - [Relay allocations](/quest/m4/perf/relay-allocs.md) - the allocation profile of the same workload

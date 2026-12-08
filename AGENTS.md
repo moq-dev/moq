@@ -20,7 +20,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 
 - Design for the best long-term API rather than settling for an awkward additive shape: during `phase = "additive"`, introduce the target API additively and deprecate the superseded API when both can coexist under their intended names (removing it in `phase = "api"`), and defer in-place replacements to `phase = "api"` (or `phase = "wire"` when coupled to a wire change).
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
-- Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
+- Code outside `moq-net` and `moq-wire` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
 - Keep package boundaries modular; prefer a module in an existing package over a one-off package.
 - Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery and from grants that exclude hidden paths.
 - Enforce policy where the object is created, not checked (signer bounds token lifetime; verifier accepts valid tokens). Don't add `allow-*` opt-out flags; generalize the rule.
@@ -29,7 +29,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 
 - PRs target `main` (breaking API changes allowed). `release` is what ships; touch it only to cut a release or backport a fix/benchmark (`RELEASE.md`).
 - Wire changes stay backwards compatible with *published* drafts/versions; unpublished `-wip` versions change freely. The newest and previous relay releases must interoperate side-by-side during rollouts (clearly mark temporary migration shims for deletion next bump).
-- Ask before planning or building work a large live-media platform wouldn't use (robotics, AI agents, P2P, TCP tunnels): that belongs in `kixel-ai/kixel.ai` (generic mesh/link primitives in `kixel-net` incubate here until extracted, while unicast forwarding stays opt-in/embedder-only outside default `moq-relay`).
+- Ask before planning or building work a large live-media platform wouldn't use (robotics, AI agents, P2P, TCP tunnels): that belongs in `kixel-ai/kixel.ai` (generic mesh/link primitives in `kixel-net` and `kixel-wire` incubate here until extracted, while unicast forwarding stays opt-in/embedder-only outside default `moq-relay`).
 - Build output may live outside the checkout and get wiped; never put scratch in `target/`. `just check` and `just fix` cover only what the branch changed.
 
 # Cross-Package Sync
