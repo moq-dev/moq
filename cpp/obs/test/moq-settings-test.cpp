@@ -338,7 +338,17 @@ int main()
 		moq::ClientConfig config;
 		const std::string refused = MoQSettings::Configure(&settings, config);
 		CHECK(refused.find(algorithm) != std::string::npos);
-		CHECK(refused.find("pick BBR or CUBIC") != std::string::npos);
+		CHECK(refused.find("pick KBR, BBR, or CUBIC") != std::string::npos);
+	}
+	{
+		obs_data settings;
+		MoQSettings::Defaults(&settings);
+		settings.bools["advanced"] = true;
+		settings.strings["quic_congestion_control"] = "kbr";
+		moq::ClientConfig config;
+		CHECK(MoQSettings::Configure(&settings, config).empty());
+		CHECK(config.quic.congestion_control);
+		CHECK(config.quic.congestion_control->eq(moq::CongestionControl::kbr()));
 	}
 	printf("unknown congestion control refused: ok\n");
 

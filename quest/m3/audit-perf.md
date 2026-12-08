@@ -161,4 +161,4 @@ such as `relay_auth_refresh`, is not attributable this way.
 
 ## Related
 
-- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.x/post-022-followups.md) - sibling follow-ups from `#10768`
+- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.0/post-022-followups.md) - sibling follow-ups from `#10768`

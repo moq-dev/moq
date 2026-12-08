@@ -1144,7 +1144,7 @@ them.
 The Instructions workflow and Nightly upload what they measured as
 `kixel-metrics` artifacts, which [Kixel Quest](https://kixel.quest) reads when
 the run finishes and turns a regression into an investigation quest in
-`quest/0-urgent/`. It bisects one to the landing that caused it by dispatching the
+`quest/0/`. It bisects one to the landing that caused it by dispatching the
 Instructions workflow on a `kixel-bisect/<run>/<commit>` branch, with its
 `benchmarks` input naming the suspects, so each step builds and counts only
 those. A step at a commit lacking some suspects counts the rest

@@ -43,10 +43,10 @@ the alias: lifting them together makes `*` an ordinary path byte.
 
 ## Waiting
 
-- Maintainer: open the API or wire phase of the cycle after 0.22, before step 1 lands. A
+- Maintainer: open the breaking phase of the cycle after 0.22, before step 1 lands. A
   change landed in that cycle's additive phase would ship in a 0.22 patch, which a relay or
   verifier from before 0.22 reads narrower. Check: `version.json` reads `"minor": "0.22"`
-  and `"phase"` is `"api"` or `"wire"`.
+  and `"phase"` is `"breaking"`.
 - Maintainer: decide what step 2 does with a `/**` spelling nothing re-mints. A key scope
   0.22 wrote, or a token it signed with no `exp`, keeps `foo/**` until someone rewrites it,
   and deleting the read refuses it. Recommended: delete the read everywhere, with a
