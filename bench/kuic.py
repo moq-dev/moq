@@ -1,0 +1,862 @@
+#!/usr/bin/env python3
+"""Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md's Performance rule asks.
+
+    bench/kuic.py count   [--base REV]   # instructions of every counted row, and their bounds
+    bench/kuic.py compare [--base REV] [--hardware] [--copies N] [--repetitions N] [--cpu N]
+
+The head is this checkout's working tree; the base defaults to its merge-base with origin/main.
+`compare` adds the benches' code size and, when a count or `.text` moved (or with `--hardware`),
+the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, time
+per iteration from normal Criterion runs, and the paired QUIC relay rounds, each against the
+A/A spread over copies of both sides' binaries. It prints the Markdown a PR pastes under
+`## Validation` and exits 1 on a miss, or 2 on a number it refuses to stand behind.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGE = "kuic"
+TARGETS = ("endpoint", "receive", "sent_packets", "streams")
+
+# The bounds rs/kuic/AGENTS.md sets, in one place.
+# A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
+ROW_BOUND = 0.01
+# Rows of benches that run no connection code, by name prefix, and the sources each measures: they
+# move only when the change touched those sources, or what builds them, and are then held to ROW_BOUND.
+CONTROLS = {
+    "schedule/": ("rs/kuic/src/connection/streams/schedule.rs",),
+    "sent_packets/": (
+        "rs/kuic/src/connection/sent_packets.rs",
+        "rs/kuic/src/connection/slots.rs",
+        "rs/kuic/src/connection/spaces.rs",
+    ),
+}
+# What builds every bench: dependencies, the release profile (LTO, codegen units), the toolchain, and the count.
+BUILD_INPUTS = (
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "flake.lock",
+    "rs/kuic/Cargo.toml",
+    "sh/rs/instructions.sh",
+)
+
+# Where a binary's pages land moved cycles per instruction by up to 9%, and refills by up to 12%,
+# between byte-identical copies on the measurement host; a wider A/A means the host was not quiet.
+AA_LIMIT = 0.15
+# Repetitions of one binary agreed within 0.6% on a quiet host; wider means something disturbed them.
+REPEAT_LIMIT = 0.03
+
+# The rows the hardware pass runs (rs/kuic/AGENTS.md): (bench target, Criterion id).
+COUNTER_ROWS = (
+    ("receive", "receive_lease/read/streams_256/packets_16"),
+    ("streams", "send_write_counted/streams_1/bytes_16384"),
+    ("streams", "send_write_size/streams_1/bytes_64"),
+    ("endpoint", "endpoint_handshake/plaintext"),
+)
+# Criterion times only its routine, so the timing runs can also take the blocked-writer row.
+TIMING_ROWS = COUNTER_ROWS + (("streams", "connection_blocked/live_64/churn_256"),)
+# User space only, no more than the five counters the measurement host has free. AMD's refill
+# events, since the generic L1-icache-load-misses differed by up to 13% between identical copies.
+EVENTS = ("instructions:u", "cycles:u", "branch-misses:u", "ic_cache_fill_l2:u", "ic_cache_fill_sys:u")
+# Reported beside the judged figures, never judged: they move between copies too much to.
+REPORTED = ("stalled-cycles-frontend:u", "iTLB-load-misses:u")
+
+
+class Refused(Exception):
+    """A number the run cannot stand behind; it names the cause and prints no table."""
+
+
+def log(message):
+    print(f"kuic.py: {message}", file=sys.stderr, flush=True)
+
+
+def run(command, **kwargs):
+    log("$ " + " ".join(map(str, command)))
+    return subprocess.run(command, check=True, **kwargs)
+
+
+def git(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def change(base, head):
+    return head / base - 1
+
+
+def pct(value):
+    return f"{value * 100:+.2f}%"
+
+
+# ---- Inputs -----------------------------------------------------------------------------------
+
+
+def environment():
+    """The build environment both sides share: plain Cargo, no wrapper, no incremental artifacts."""
+    for name in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        if os.environ.get(name):
+            raise Refused(f"{name} is set, so a build could reuse another tree's artifacts; unset it")
+    if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
+        raise Refused("CARGO_ENCODED_RUSTFLAGS is set, which overrides the remapped RUSTFLAGS; set RUSTFLAGS instead")
+    # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
+    # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
+    env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
+    cargo_home = os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")).rstrip("/")
+    flags = os.environ.get("RUSTFLAGS", "")
+    env["RUSTFLAGS"] = f"{flags + ' ' if flags else ''}--remap-path-prefix={cargo_home}=/cargo"
+    return env
+
+
+def target_root(tree):
+    # Resolved against the tree, as Cargo resolves a relative one against its working directory.
+    return tree / (os.environ.get("CARGO_TARGET_DIR") or "target")
+
+
+def bench_only(paths):
+    """Whether a commit touches nothing but benches, so it can apply to the base."""
+    return bool(paths) and all(re.match(r"rs/[^/]+/benches/", path) for path in paths)
+
+
+def touched_controls(paths):
+    """The control prefixes whose code, or the build that compiles it, the change touched."""
+    if any(path in BUILD_INPUTS for path in paths):
+        return set(CONTROLS)
+    return {prefix for prefix, sources in CONTROLS.items() if any(source in paths for source in sources)}
+
+
+@dataclass
+class Sides:
+    base: str  # the commit named or found
+    counted: str  # the base actually measured: `base` plus the head's bench-only commits
+    head: str
+    dirty: bool
+    applied: list = field(default_factory=list)
+    unapplied: str = ""
+    changed: list = field(default_factory=list)
+    tree: Path | None = None  # a worktree of `counted`, for the native build
+
+
+def resolve(base_arg, scratch):
+    head = git("rev-parse", "HEAD")
+    dirty = bool(git("status", "--porcelain", "--untracked-files=no"))
+    if base_arg:
+        base = git("rev-parse", "--verify", f"{base_arg}^{{commit}}")
+    else:
+        try:
+            base = git("merge-base", "HEAD", "origin/main")
+        except subprocess.CalledProcessError:
+            raise Refused("no merge-base with origin/main; fetch it or pass --base") from None
+    changed = git("diff", "--name-only", base).splitlines()
+    sides = Sides(base=base, counted=base, head=head, dirty=dirty, changed=changed)
+
+    tree = scratch / "base"
+    git("worktree", "add", "--detach", str(tree), base)
+    sides.tree = tree
+    commits = git("rev-list", "--reverse", f"{base}..HEAD").split()
+    bench = [c for c in commits if bench_only(git("diff-tree", "--no-commit-id", "--name-only", "-r", c).split())]
+    if bench:
+        identity = dict(os.environ, GIT_COMMITTER_NAME="kuic.py", GIT_COMMITTER_EMAIL="kuic.py@localhost")
+        result = subprocess.run(
+            ["git", "cherry-pick", "--allow-empty", *bench], cwd=tree, env=identity, capture_output=True, text=True
+        )
+        if result.returncode:
+            subprocess.run(["git", "cherry-pick", "--abort"], cwd=tree, capture_output=True)
+            sides.unapplied = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "conflict"
+            log(
+                f"the head's bench-only commits do not apply to the base ({sides.unapplied}); "
+                "rows they add compare at the head only"
+            )
+        else:
+            sides.counted = git("rev-parse", "HEAD", cwd=tree)
+            sides.applied = bench
+    return sides
+
+
+# ---- Instructions -----------------------------------------------------------------------------
+
+
+@dataclass
+class Row:
+    name: str
+    base: int | None
+    head: int | None
+    bound: str = ""  # what the row is held to
+    miss: bool = False
+
+    @property
+    def moved(self):
+        return self.base is not None and self.head is not None and self.base != self.head
+
+
+def count(sides, scratch):
+    report = scratch / "instructions.json"
+
+    def attempt():
+        command = [ROOT / "sh/rs/instructions.sh", "compare", sides.counted, "--package", PACKAGE, "--report", report]
+        run(command, stdout=sys.stderr)
+
+    try:
+        attempt()
+    except subprocess.CalledProcessError as err:
+        if not sides.applied:
+            raise Refused(
+                f"the instruction count failed (exit {err.returncode}): a side did not build or count; see above"
+            ) from None
+        # A bench-only commit can apply cleanly yet use code an earlier commit of the head added.
+        log("the count failed with the head's bench-only commits on the base; counting without them")
+        git("checkout", "--detach", sides.base, cwd=sides.tree)
+        sides.counted, sides.applied, sides.unapplied = sides.base, [], "they do not build on the base"
+        try:
+            attempt()
+        except subprocess.CalledProcessError as err:
+            raise Refused(
+                f"the instruction count failed (exit {err.returncode}): a side did not build or count; see above"
+            ) from None
+    return rows(json.loads(report.read_text()), touched_controls(sides.changed))
+
+
+def criterion_id(name):
+    """The Criterion id of a row swole names by its function's path.
+
+    `.../streams.rs::benches::bench_write_size::send_write_size::window_64k[bytes_64]` is
+    `send_write_size/window_64k/bytes_64`; a `c.bench_function` row's last segment is its whole id.
+    """
+    path = name.split("::")[1:]
+    last = re.sub(r"\[(.*)\]$", r"/\1", path[-1])
+    return last if len(path) < 2 or path[-2] == "benches" else f"{path[-2]}/{last}"
+
+
+def target(name):
+    """The bench target a swole row name lives in."""
+    return name.split("::", 1)[0].rsplit("/", 1)[-1].removesuffix(".rs")
+
+
+def rows(report, touched):
+    """Each counted row's instructions both sides, judged against the bounds."""
+    result = []
+    for name, sides in sorted(report["benchmarks"].items()):
+        value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
+        row = Row(name, value("base"), value("head"))
+        control = next((prefix for prefix in CONTROLS if criterion_id(name).startswith(prefix)), None)
+        if row.base is None or row.head is None:
+            row.bound = "head only" if row.base is None else "removed"
+        elif control and control not in touched:
+            row.bound = "unmoved (control)"
+            row.miss = row.moved
+        else:
+            row.bound = f"≤ {pct(ROW_BOUND)}"
+            # Compared as a difference, so exactly the bound is inside it.
+            row.miss = row.head - row.base > ROW_BOUND * row.base
+        result.append(row)
+    if not result:
+        raise Refused("the count reported no kuic rows")
+    return result
+
+
+def callgrind(binaries, bench, row, scratch):
+    """Per-function instructions of one run of `row` on each side, by Callgrind, largest changes first."""
+    profile = {}
+    for side, binary in binaries.items():
+        out = scratch / f"callgrind.{side}.{bench}"
+        # Without --bench, Criterion runs the row once, as a test: the same work on each side.
+        run(
+            [
+                "nix",
+                "run",
+                "--inputs-from",
+                ROOT,
+                "swole#valgrind",
+                "--",
+                "--tool=callgrind",
+                "--quiet",
+                f"--callgrind-out-file={out}",
+                binary,
+                "--exact",
+                row,
+            ],
+            stdout=subprocess.DEVNULL,
+            cwd=ROOT,
+        )
+        text = subprocess.run(
+            [
+                "nix",
+                "shell",
+                "--inputs-from",
+                ROOT,
+                "swole#valgrind",
+                "--command",
+                "callgrind_annotate",
+                "--inclusive=no",
+                "--threshold=100",
+                str(out),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        ).stdout
+        profile[side] = functions(text)
+    names = set(profile["base"]) | set(profile["head"])
+    deltas = [(profile["head"].get(n, 0) - profile["base"].get(n, 0), n) for n in names]
+    return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
+
+
+def functions(annotate):
+    """callgrind_annotate's per-function Ir, summed over any file a function appears under."""
+    result = {}
+    for line in annotate.splitlines():
+        match = re.match(r"\s*([\d,]+)\s+(?:\([^)]*\)\s+)?(?:[^:]*:)?(\S.*?)(?:\s+\[[^\]]*\])?$", line)
+        if match and "PROGRAM TOTALS" not in line:
+            result[match[2]] = result.get(match[2], 0) + int(match[1].replace(",", ""))
+    return result
+
+
+# ---- Code size --------------------------------------------------------------------------------
+
+
+def build(tree, side, env):
+    """Build the counted bench targets natively, in a target directory of this side's own."""
+    # Under the head's target directory, so the base's build outlives the scratch worktree it built from.
+    target = target_root(Path.cwd()) / f"kuic-perf-{side}"
+    # Each tree's own path, like Cargo's home, leaves its binaries' data, not their code. The release
+    # profile strips symbols, which attribution reads; stripping happens after linking, so the code is the same.
+    side_env = dict(
+        env, RUSTFLAGS=f"{env['RUSTFLAGS']} --remap-path-prefix={tree}=/moq", CARGO_PROFILE_BENCH_STRIP="none"
+    )
+    command = [
+        "cargo",
+        "bench",
+        "--locked",
+        "-p",
+        PACKAGE,
+        "--features",
+        f"{PACKAGE}/fuzz",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+        "--target-dir",
+        str(target),
+    ]
+    for name in TARGETS:
+        command += ["--bench", name]
+    log(f"building the {side}'s benches in {target}")
+    result = subprocess.run(command, cwd=tree, env=side_env, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise Refused(f"the {side} does not build its kuic benches (cargo exit {result.returncode}); see above")
+    binaries = {}
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            if message["target"]["name"] in TARGETS and "bench" in message["target"]["kind"]:
+                binaries[message["target"]["name"]] = Path(message["executable"])
+    return binaries
+
+
+def text_size(binary):
+    out = subprocess.run(["size", "-A", str(binary)], check=True, capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0] == ".text":
+            return int(parts[1])
+    raise Refused(f"{binary} has no .text section")
+
+
+def symbols(binary):
+    """Each kuic function's size, as `nm` reads the symbol build."""
+    out = subprocess.run(
+        ["nm", "-S", "-C", "--defined-only", str(binary)], check=True, capture_output=True, text=True
+    ).stdout
+    result = {}
+    for line in out.splitlines():
+        parts = line.split(" ", 3)
+        if len(parts) == 4 and parts[2] in "tTwW" and "kuic" in parts[3]:
+            name = re.sub(r"::h[0-9a-f]{16}$", "", parts[3])
+            result[name] = result.get(name, 0) + int(parts[1], 16)
+    return result
+
+
+def bloat(base, head):
+    """The functions whose size moved most between two builds of one bench."""
+    a, b = symbols(base), symbols(head)
+    deltas = [(b.get(n, 0) - a.get(n, 0), n) for n in set(a) | set(b)]
+    return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
+
+
+# ---- Hardware ---------------------------------------------------------------------------------
+
+
+def cpus(text):
+    result = set()
+    for part in filter(None, text.strip().split(",")):
+        first, _, last = part.partition("-")
+        result.update(range(int(first), int(last or first) + 1))
+    return result
+
+
+def pick_cpu(requested):
+    """One core of the fastest type, an isolated one where the host sets some aside, never CPU 0."""
+    system = Path("/sys/devices/system/cpu")
+    # Online, not this process's affinity, which leaves out the CPUs `isolcpus=` sets aside.
+    allowed = cpus((system / "online").read_text())
+    if requested is not None:
+        if requested not in allowed:
+            raise Refused(f"CPU {requested} is not online")
+        return requested
+    isolated = cpus((system / "isolated").read_text()) & allowed if (system / "isolated").exists() else set()
+    pool = isolated or (allowed - {0}) or allowed
+
+    def speed(cpu):
+        path = system / f"cpu{cpu}/cpufreq/cpuinfo_max_freq"
+        return int(path.read_text()) if path.exists() else 0
+
+    fastest = max(map(speed, pool))
+    # The last of the fastest type: interrupts and housekeeping favor the first CPUs.
+    return max(cpu for cpu in pool if speed(cpu) == fastest)
+
+
+def siblings(cpu):
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+    return cpus(path.read_text()) - {cpu} if path.exists() else set()
+
+
+class Watch:
+    """How busy the pinned CPU's SMT siblings were since the pass started, which names why a pass was noisy."""
+
+    def __init__(self, cpu):
+        self.cpus = sorted(siblings(cpu))
+        self.start = self.sample()
+
+    def sample(self):
+        times = {}
+        for line in Path("/proc/stat").read_text().splitlines():
+            name, *fields = line.split()
+            if name.startswith("cpu") and name[3:].isdigit() and int(name[3:]) in self.cpus:
+                values = list(map(int, fields))
+                times[int(name[3:])] = (sum(values), values[3] + values[4])  # total, idle + iowait
+        return times
+
+    def describe(self):
+        now = self.sample()
+        parts = []
+        for cpu in self.cpus:
+            total = now[cpu][0] - self.start[cpu][0]
+            idle = now[cpu][1] - self.start[cpu][1]
+            if total:
+                parts.append(f"CPU {cpu}, its SMT sibling, was {1 - idle / total:.0%} busy")
+        return f" ({'; '.join(parts)})" if parts else ""
+
+
+def perf_stat(binary, events, args, cpu, scratch):
+    """One pinned `perf stat` run's counts by event, refusing any event the kernel multiplexed."""
+    out = scratch / "perf.csv"
+    subprocess.run(
+        ["perf", "stat", "-x,", "-o", str(out), "-e", ",".join(events), "--", str(binary), *args],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    return parse_perf(out.read_text(), events)
+
+
+def parse_perf(text, events):
+    counts = {}
+    for line in text.splitlines():
+        parts = line.split(",")
+        if len(parts) < 5 or line.startswith("#"):
+            continue
+        value, event, running = parts[0], parts[2], parts[4]
+        if value in ("<not counted>", "<not supported>"):
+            raise Refused(f"perf could not count {event} on this host")
+        if running and float(running) < 100.0:
+            raise Refused(
+                f"{event} ran {running}% of the time, multiplexed with other events: "
+                "free a counter (the NMI watchdog holds one)"
+            )
+        counts[event] = float(value)
+    missing = [e for e in events if e not in counts]
+    if missing:
+        raise Refused(f"perf reported no count for {', '.join(missing)}")
+    return counts
+
+
+@dataclass
+class Figure:
+    """One metric of one row, every copy of each side, judged against their A/A spread."""
+
+    row: str
+    metric: str
+    base: list  # each base copy's median over repetitions
+    head: list
+    judged: bool = True
+
+    @property
+    def noise(self):
+        return max(spread(self.base), spread(self.head))
+
+    @property
+    def change(self):
+        return change(statistics.median(self.base), statistics.median(self.head))
+
+    @property
+    def miss(self):
+        return self.judged and self.change > self.noise
+
+
+def spread(values):
+    return (max(values) - min(values)) / min(values) if min(values) > 0 else 0.0
+
+
+def copies(binaries, n, scratch):
+    """n copies of each side's bench binaries, each its own file so the kernel places its pages anew."""
+    result = []
+    for side in ("base", "head"):
+        for i in range(n):
+            directory = scratch / f"{side}-{i}"
+            directory.mkdir()
+            result.append(
+                (side, {name: Path(shutil.copy2(path, directory / name)) for name, path in binaries[side].items()})
+            )
+    return result
+
+
+def check_events():
+    listed = subprocess.run(["perf", "list", "--no-desc"], capture_output=True, text=True).stdout
+    for event in EVENTS + REPORTED:
+        name = event.split(":")[0]
+        if name.startswith("ic_cache_fill") and name not in listed:
+            raise Refused(f"this CPU has no {name} event: the hardware pass counts AMD Zen's instruction-cache refills")
+
+
+def counters(sets, cpu, repetitions, scratch, watch):
+    """Cycles, refills, and branch misses per instruction for every counter row, A/A'd over the copies."""
+    figures = []
+    for bench, row in COUNTER_ROWS:
+        args = ["--bench", "--profile-time", "2", "--exact", row]
+        runs = {i: [] for i in range(len(sets))}
+        reported = {}
+        for repetition in range(repetitions):
+            # Rotate which binary goes first, so none always runs on the coolest or warmest host.
+            order = list(range(len(sets)))
+            order = order[repetition % len(order) :] + order[: repetition % len(order)]
+            for i in order:
+                runs[i].append(perf_stat(sets[i][1][bench], EVENTS, args, cpu, scratch))
+        for i, (_, binaries) in enumerate(sets):
+            # A fixed-duration pass runs its own number of iterations, so it counts its own instructions.
+            reported[i] = perf_stat(binaries[bench], REPORTED + ("instructions:u",), args, cpu, scratch)
+        log(f"counted {row}")
+        per = {
+            "cycles/instruction": lambda c: c["cycles:u"] / c["instructions:u"],
+            "icache refills/instruction": lambda c: (
+                (c["ic_cache_fill_l2:u"] + c["ic_cache_fill_sys:u"]) / c["instructions:u"]
+            ),
+            "branch misses/instruction": lambda c: c["branch-misses:u"] / c["instructions:u"],
+        }
+        for metric, f in per.items():
+            medians = {}
+            for i, samples in runs.items():
+                values = [f(c) for c in samples]
+                if spread(values) > REPEAT_LIMIT and metric != "branch misses/instruction":
+                    raise Refused(
+                        f"{row}: repetitions of one binary spread {spread(values):.1%} in {metric}, "
+                        f"past {REPEAT_LIMIT:.0%}: the host was not quiet{watch.describe()}"
+                    )
+                medians[i] = statistics.median(values)
+            figures.append(
+                side_figure(row, metric, sets, medians, judged=metric != "branch misses/instruction", watch=watch)
+            )
+        for event in REPORTED:
+            medians = {i: reported[i][event] / reported[i]["instructions:u"] for i in runs}
+            figures.append(
+                side_figure(row, f"{event.split(':')[0]}/instruction", sets, medians, judged=False, watch=watch)
+            )
+    return figures
+
+
+def side_figure(row, metric, sets, medians, judged, watch):
+    figure = Figure(
+        row,
+        metric,
+        [medians[i] for i, (side, _) in enumerate(sets) if side == "base"],
+        [medians[i] for i, (side, _) in enumerate(sets) if side == "head"],
+        judged,
+    )
+    if judged and figure.noise > AA_LIMIT:
+        raise Refused(
+            f"{row}: copies of one side spread {figure.noise:.1%} in {metric}, "
+            f"past {AA_LIMIT:.0%}: the host was not quiet{watch.describe()}"
+        )
+    return figure
+
+
+def timing(sets, cpu, scratch, watch):
+    """Criterion's thread-CPU estimate per iteration, every copy, base and head alternating."""
+    figures = []
+    order = [
+        i
+        for pair in zip(*([i for i, (s, _) in enumerate(sets) if s == side] for side in ("base", "head")))
+        for i in pair
+    ]
+    for bench, row in TIMING_ROWS:
+        estimates = {}
+        for i in order:
+            home = scratch / f"criterion-{i}"
+            shutil.rmtree(home, ignore_errors=True)
+            subprocess.run(
+                [str(sets[i][1][bench]), "--bench", "--exact", row],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                env=dict(os.environ, CRITERION_HOME=str(home)),
+                preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
+            )
+            estimates[i] = criterion_estimate(home)
+        log(f"timed {row}")
+        figures.append(side_figure(row, "time/iteration (ns)", sets, estimates, judged=True, watch=watch))
+    return figures
+
+
+def criterion_estimate(home):
+    found = list(home.glob("**/new/estimates.json"))
+    if len(found) != 1:
+        raise Refused(f"Criterion left {len(found)} estimates under {home}, not one")
+    estimates = json.loads(found[0].read_text())
+    return (estimates.get("slope") or estimates["mean"])["point_estimate"]
+
+
+def relay(sides):
+    """The paired QUIC relay rounds, head against base and, for their A/A, head against its own commit."""
+    return judge_relay(relay_rounds(sides.base), relay_rounds(sides.head))
+
+
+def relay_rounds(base):
+    env = dict(os.environ, BENCH_TRANSPORTS="quic")
+    # run.sh measures the checkout it lives in, which is the head's.
+    result = subprocess.run([Path.cwd() / "bench/run.sh", "--relay", base], env=env, stdout=subprocess.PIPE, text=True)
+    sys.stderr.write(result.stdout)
+    if result.returncode:
+        raise Refused(f"the relay rounds failed (exit {result.returncode}); see above")
+    return relay_cases(result.stdout)
+
+
+def relay_cases(output):
+    """Each case's CPU per frame: (median paired change, lowest, highest, whether every pair agreed on its sign)."""
+    cases = {}
+    for line in output.splitlines():
+        match = re.match(r"(\S+): (\{.*\})$", line)
+        if not match:
+            continue
+        metric = json.loads(match[2]).get("metrics", {}).get("cpu_us_per_frame")
+        if metric is None:
+            continue
+        if metric.get("delta_pct") is None:
+            raise Refused(f"{match[1]}: the relay rounds have no CPU per frame ({metric.get('status')})")
+        low, high = metric["range_pct"]
+        cases[match[1]] = (metric["delta_pct"], low, high, metric["status"] == "consistent sign")
+    if not cases:
+        raise Refused("the relay rounds reported no CPU per frame")
+    return cases
+
+
+def judge_relay(rounds, aa):
+    """A case misses when every pair finds it slower, by more than its A/A's widest pair."""
+    result = []
+    for case, (delta, low, high, consistent) in sorted(rounds.items()):
+        if case not in aa:
+            raise Refused(f"the relay A/A has no {case}")
+        _, aa_low, aa_high, _ = aa[case]
+        noise = max(abs(aa_low), abs(aa_high))
+        result.append((case, delta, low, high, noise, consistent and low > 0 and delta > noise))
+    return result
+
+
+# ---- Lock -------------------------------------------------------------------------------------
+
+
+def lock():
+    """Hold the host's benchmark lock for the rest of this process (bench/lock.sh)."""
+    if os.environ.get("BENCH_LOCK_HELD"):
+        return
+    fd = os.open("/tmp/moq-bench.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    subprocess.run(
+        [sys.executable, ROOT / "bench/lock.py", "/tmp/moq-bench.lock", str(fd), str(os.getpid()), *sys.argv],
+        check=True,
+        pass_fds=[fd],
+    )
+    os.environ["BENCH_LOCK_HELD"] = "1"
+
+
+# ---- Report -----------------------------------------------------------------------------------
+
+
+def host():
+    model = next(
+        (
+            line.split(":", 1)[1].strip()
+            for line in Path("/proc/cpuinfo").read_text().splitlines()
+            if line.startswith("model name")
+        ),
+        "unknown CPU",
+    )
+    return f"{os.uname().nodename} ({model})"
+
+
+def markdown(sides, counted, sizes, hardware, relays, attribution, command):
+    lines = ["### kuic performance", ""]
+    base = sides.base[:12] + (
+        f" + {len(sides.applied)} bench-only commit(s) as {sides.counted[:12]}" if sides.applied else ""
+    )
+    lines += [
+        f"- Base: {base}",
+        f"- Head: {sides.head[:12]}{' (dirty tree)' if sides.dirty else ''}",
+        f"- Host: {host()}",
+        f"- Command: `{command}`",
+    ]
+    if sides.unapplied:
+        lines.append(
+            f"- The head's bench-only commits did not apply to the base ({sides.unapplied}); "
+            "rows they add are head only"
+        )
+    moved = [r for r in counted if r.moved or r.miss or r.base is None or r.head is None]
+    lines += ["", f"#### Instructions ({len(counted)} rows, {len(moved)} moved)", ""]
+    if moved:
+        lines += ["| row | base | head | change | bound | |", "|---|---:|---:|---:|---|---|"]
+        for r in moved:
+            delta = pct(change(r.base, r.head)) if r.base and r.head is not None else ""
+            lines.append(
+                f"| {target(r.name)}: {criterion_id(r.name)} | {r.base or ''} | {r.head or ''} | {delta} | "
+                f"{r.bound} | {'**miss**' if r.miss else 'ok'} |"
+            )
+    else:
+        lines.append("No row moved.")
+    if sizes:
+        lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
+        for name, (a, b) in sorted(sizes.items()):
+            lines.append(f"| {name} | {a} | {b} | {pct(change(a, b))} |")
+    if hardware is not None:
+        lines += [
+            "",
+            f"#### Hardware (CPU {hardware['cpu']}, {hardware['copies']} copies a side, "
+            f"{hardware['repetitions']} repetitions)",
+            "",
+            "| row | metric | base | head | change | A/A | |",
+            "|---|---|---:|---:|---:|---:|---|",
+        ]
+        for f in hardware["figures"]:
+            verdict = ("**miss**" if f.miss else "ok") if f.judged else "reported"
+            lines.append(
+                f"| {f.row} | {f.metric} | {statistics.median(f.base):.4g} | {statistics.median(f.head):.4g} | "
+                f"{pct(f.change)} | ±{f.noise:.2%} | {verdict} |"
+            )
+    elif sizes:
+        lines += ["", "Hardware: skipped, since no count and no `.text` moved."]
+    if relays:
+        lines += [
+            "",
+            "#### Relay over QUIC (CPU µs per frame, paired rounds)",
+            "",
+            "| case | median | range | A/A | |",
+            "|---|---:|---:|---:|---|",
+        ]
+        for case, delta, low, high, noise, miss in relays:
+            verdict = "**miss**" if miss else "ok"
+            lines.append(f"| {case} | {delta:+.2f}% | {low:+.2f}% to {high:+.2f}% | ±{noise:.2f}% | {verdict} |")
+    for title, rows_ in attribution:
+        if not rows_:
+            continue
+        lines += ["", f"#### {title}", "", "| change | function |", "|---:|---|"]
+        lines += [f"| {d:+} | `{n}` |" for d, n in rows_]
+    return "\n".join(lines) + "\n"
+
+
+# ---- Main -------------------------------------------------------------------------------------
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=("count", "compare"))
+    parser.add_argument("--base", help="the base commit (default: the merge-base with origin/main)")
+    parser.add_argument("--hardware", action="store_true", help="run the hardware pass even when nothing moved")
+    parser.add_argument("--copies", type=int, default=3, help="copies of each side's binaries for the A/A (default 3)")
+    parser.add_argument("--repetitions", type=int, default=10, help="perf stat runs of each copy and row (default 10)")
+    parser.add_argument("--cpu", type=int, help="the CPU every hardware run pins to (default: the last of the fastest)")
+    parser.add_argument("--out", type=Path, help="also write the Markdown here")
+    args = parser.parse_args(argv)
+    if args.copies < 2 or args.repetitions < 3:
+        parser.error("an A/A needs at least 2 copies a side and 3 repetitions")
+    command = "bench/kuic.py " + " ".join(argv if argv is not None else sys.argv[1:])
+
+    scratch = Path(tempfile.mkdtemp(prefix="kuic-perf-"))
+    sides = None
+    try:
+        env = environment()
+        if args.mode == "compare":
+            # Its builds and counts would load the host under another session's hardware pass.
+            lock()
+        sides = resolve(args.base, scratch)
+        counted = count(sides, scratch)
+        missed = [r for r in counted if r.miss]
+        sizes, hardware, relays, attribution = {}, None, [], []
+        binaries = {}
+        # A miss is attributed in either mode, so the native builds run for one in `count` too.
+        if args.mode == "compare" or missed:
+            binaries = {"base": build(sides.tree, "base", env), "head": build(Path.cwd(), "head", env)}
+        both = [name for name in TARGETS if name in binaries.get("base", {}) and name in binaries.get("head", {})]
+        for bench in sorted({target(r.name) for r in missed} & set(both)):
+            # The bench's worst miss stands for it: one Callgrind run a side takes a while.
+            worst = max((r for r in missed if target(r.name) == bench), key=lambda r: change(r.base, r.head))
+            row = criterion_id(worst.name)
+            attribution.append(
+                (
+                    f"Instructions by function, one run of {bench}: {row} (Callgrind)",
+                    callgrind({s: binaries[s][bench] for s in ("base", "head")}, bench, row, scratch),
+                )
+            )
+        if args.mode == "compare":
+            sizes = {name: (text_size(binaries["base"][name]), text_size(binaries["head"][name])) for name in both}
+            moved = any(r.moved for r in counted) or any(a != b for a, b in sizes.values())
+            if moved or args.hardware:
+                if sides.dirty:
+                    raise Refused("the relay A/A runs the head's commit against itself; commit the working tree first")
+                check_events()
+                cpu = pick_cpu(args.cpu)
+                log(f"hardware pass on CPU {cpu}, its SMT siblings {sorted(siblings(cpu)) or 'none'} left idle")
+                sets = copies(binaries, args.copies, scratch)
+                watch = Watch(cpu)
+                figures = counters(sets, cpu, args.repetitions, scratch, watch) + timing(sets, cpu, scratch, watch)
+                hardware = dict(cpu=cpu, copies=args.copies, repetitions=args.repetitions, figures=figures)
+                relays = relay(sides)
+        if missed or (hardware and any(f.miss for f in hardware["figures"])):
+            for bench in both:
+                attribution.append(
+                    (f"Size by function, {bench} (bytes)", bloat(binaries["base"][bench], binaries["head"][bench]))
+                )
+        text = markdown(sides, counted, sizes, hardware, relays, attribution, command)
+        print(text, end="")
+        if args.out:
+            args.out.write_text(text)
+        misses = len(missed) + sum(f.miss for f in (hardware or {}).get("figures", [])) + sum(c[5] for c in relays)
+        if misses:
+            log(f"{misses} figure(s) outside their bound")
+            return 1
+        return 0
+    except (Refused, subprocess.SubprocessError, OSError) as why:
+        # A step that failed measured nothing, so it refuses rather than reading as a miss.
+        log(f"refused: {why}")
+        return 2
+    finally:
+        if sides and sides.tree:
+            subprocess.run(["git", "worktree", "remove", "--force", str(sides.tree)], capture_output=True)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

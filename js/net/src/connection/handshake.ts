@@ -1,6 +1,7 @@
 import { Duration } from "@moq/clock";
 import type { Getter } from "@moq/signals";
 import type * as Auth from "../auth.ts";
+import type { Audience } from "../bandwidth.ts";
 import { closeReason, ProtocolViolation, StreamError } from "../error.ts";
 import { Cost, randomHop } from "../hop.ts";
 import { IetfSessionCode } from "../ietf/error.ts";
@@ -68,6 +69,8 @@ export type SessionProps = {
 	implementation: string;
 	/** The PROBE target to send a peer that advertised `Increase`. */
 	probeTarget?: Getter<number>;
+	/** The connection whose allocator counts the subscriptions the session serves. */
+	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it. */
 	liveness?: Getter<Liveness.Liveness>;
 } & Link;
