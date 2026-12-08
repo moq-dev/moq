@@ -528,7 +528,8 @@ mod tests {
 		}
 	}
 
-	/// 6.1 has no channelConfiguration, and a synthesized ASC names no program config element.
+	/// The encoder writes no 6.1 description: it declares channelConfiguration 11 nowhere, and a
+	/// synthesized ASC names no program config element.
 	#[test]
 	fn six_point_one_is_refused() {
 		let err = Encoder::new(&aac(Layout::SixPointOne)).err().expect("6.1 refused");

@@ -279,7 +279,7 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 			| Layout::SevenPointOne
 	) {
 		return Err(Error::Unsupported(format!(
-			"aac has no channelConfiguration for {layout:?}; use mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1"
+			"aac encoding declares no channelConfiguration for {layout:?}; use mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1"
 		)));
 	}
 

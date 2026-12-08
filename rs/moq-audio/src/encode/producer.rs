@@ -665,7 +665,7 @@ impl Producer {
 	/// Stamp one codec frame, then encode it now or keep it in the backlog.
 	fn publish_frame(&mut self, anchor: Anchor, samples: &[f32]) -> Result<(), Error> {
 		let stamp = self.stamp(anchor)?;
-		let end = Self::timestamp(anchor, self.frames_produced, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, self.frames_produced)?;
 		let reset = std::mem::take(&mut self.reset_pending);
 		let discontinuity = std::mem::take(&mut self.pending_discontinuity);
 		if self.active && self.backlog.is_empty() {
@@ -820,7 +820,7 @@ impl Producer {
 		}
 		let channels = self.encoder.codec_channels() as usize;
 		let frames = self.frames_produced + (self.pending.len() / channels) as u64;
-		let end = Self::timestamp(anchor, frames, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, frames)?;
 		if self.backlog.expired(end, now) {
 			self.reanchor();
 		}
@@ -851,6 +851,16 @@ impl Producer {
 			at: timestamp_us.max(self.stamped.saturating_add(priming_us)),
 			clock: timestamp_us.max(self.stamped),
 		}
+	}
+
+	/// When the input `frames` samples past the anchor was captured, which retention ages from:
+	/// the room the anchor made for codec priming holds no input, so it extends no retention.
+	fn input_end(&self, anchor: Anchor, frames: u64) -> Result<Timestamp, Error> {
+		let input = Anchor {
+			at: anchor.clock,
+			..anchor
+		};
+		Self::timestamp(input, frames, 0, self.encoder.codec_rate())
 	}
 
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
@@ -1886,6 +1896,25 @@ mod tests {
 		assert!(producer.backlog.is_empty());
 		assert!(!producer.encoder.started());
 		let _finished = producer.finish().unwrap();
+	}
+
+	/// A zero-epoch AAC timeline starts its packets 44 ms late to make room for the priming, but
+	/// its input was captured on time, so retention ages from the capture clock.
+	#[test]
+	fn retention_ignores_the_priming_room() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let input = Input::new(48_000, Layout::Mono);
+		let options = Options {
+			config: Config::from_input(crate::encode::Codec::Aac, &input),
+			..Options::default()
+		};
+		let _stub = crate::encode::backend::stub::install();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		producer.set_active(false, Timestamp::ZERO).unwrap();
+		producer.write(&pcm_frame(&[0.1; 1024], 0)).unwrap();
+		// 1024 frames at 48 kHz end at 21_333 us, not 65_333 us.
+		assert_eq!(producer.backlog_deadline(), Some(Duration::from_micros(30_021_333)));
 	}
 
 	/// A replay that published the audio before a break, then lost the frame carrying the break to
