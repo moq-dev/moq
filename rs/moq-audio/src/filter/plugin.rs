@@ -6,7 +6,7 @@
 //! arrives and the chain emits audio a fixed delay later, taking the host's
 //! answer if it has come back and the unfiltered block if it has not. A plugin
 //! that keeps missing, or takes over 20 s of the source's audio to load, is
-//! stopped and shows as [`Status::Failed`](super::Status::Failed). A plugin's
+//! stopped and shows as [`Status::Failed`]. A plugin's
 //! own processing delay (a lookahead, say) adds to the chain's, and the
 //! unfiltered blocks follow it too, so a late answer swaps in audio from the
 //! same instant.
@@ -180,7 +180,7 @@ impl Plugin {
 /// --features plugin-host --bin moq-audio-plugin-host`), and ships it beside
 /// its own. An application that
 /// ships a single executable can point this at itself instead, with arguments
-/// that make its `main` call [`serve`] (with the `plugin-host` feature) first thing.
+/// that make its `main` call `serve` (with the `plugin-host` feature) first thing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Host {
