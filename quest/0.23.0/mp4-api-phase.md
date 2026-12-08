@@ -32,19 +32,21 @@ as a break, which is why the binding additions wait too.
   `rs/moq-mux/src/container/fmp4/mod.rs`. Update what names either: the fMP4
   tests, `catalog/msf/consumer.rs`, `rs/libmoq/src/publish.rs`, and the tests
   in `rs/moq-ffi/src/error.rs` and `rs/moq-hls/src/export/rendition.rs`.
-- moq-ffi and libmoq still map it to a `Mux` error carrying any transport
-  code, so only the message prefix changes for their callers; their
-  CHANGELOGs say so.
+- Keep moq-ffi's and libmoq's error mappings as they are (moq-ffi returns
+  `Codec` from a container's `write`, `Protocol` when the error carries a
+  peer's code, and `Mux` otherwise), so only the message prefix changes for
+  their callers; their CHANGELOGs say so.
 - moq-mux's CHANGELOG marks the rename breaking, naming `fmp4::Error`,
-  `fmp4::Result`, and `Error::Cmaf`, and `MIGRATE.md` gets the before and
-  after.
+  `fmp4::Result`, and `Error::Cmaf`, and the PR's Impact section gives the
+  before and after, which the breaking cut copies into `MIGRATE.md`.
 - Bindings: map the new C constant in `container_format_from_u32`, add a
   libmoq test publishing `rs/moq-mux/src/container/mp4/test_data/faststart.mp4`
   through it, add the moq-ffi constructor to its format list test, and list
   MP4 among the formats each binding's `cut` doc says ignore it. Each
   `doc/lib/*/index.md` gives the 64 MiB bound on media before a trailing
   `moov` and the `ffmpeg -movflags +faststart` remux. The PR's head before the
-  takeover carried a version of all of it:
+  takeover carried a version of all of it, reachable after
+  `git fetch origin pull/9598/head`:
   `git diff e7bb456626 9403b71a4a -- rs/libmoq rs/moq-ffi rs/moq-hls go py swift doc/lib`.
 - Run `just test interop --all` for the moq-ffi change.
 
