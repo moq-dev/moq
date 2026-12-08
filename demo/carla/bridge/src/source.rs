@@ -196,10 +196,10 @@ impl Source {
 			allocation_size,
 			format: self.inner.format,
 		};
-		// SAFETY: the caller upholds `Slot::new`'s contract, as this function's
+		// Slot contract: the caller upholds `Slot::new`'s contract, as this function's
 		// requires, and its teardown order stands in for the owner guard.
-		let slot = unsafe { Slot::new(Handles { memory, timeline }, image, ()) }
-			.with_context(|| format!("import slot {index}"))?;
+		let slot =
+			Slot::new(Handles { memory, timeline }, image, ()).with_context(|| format!("import slot {index}"))?;
 		slots.states[index] = State::Idle {
 			slot,
 			previous: Previous::Fresh,
@@ -403,11 +403,11 @@ impl Job {
 	/// frame, and every encoder's read of it, has finished on the GPU.
 	pub fn publish(mut self) -> Result<vulkan::Frame> {
 		let slot = self.slot.take().expect("job published twice");
-		// SAFETY: `Source::submit`'s caller released the image to
+		// Slot contract: `Source::submit`'s caller released the image to
 		// VK_QUEUE_FAMILY_EXTERNAL in GENERAL before signalling `ready`, and
 		// leaves it alone until `acquire` hands the slot back as `Encoded`,
 		// which makes it wait for `complete` and reacquire first.
-		let result = unsafe { slot.publish(self.timeline) };
+		let result = slot.publish(self.timeline);
 		let mut slots = self.source.slots.lock();
 		let published = match result {
 			Ok((frame, completion)) => {

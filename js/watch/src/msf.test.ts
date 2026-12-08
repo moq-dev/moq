@@ -260,7 +260,7 @@ test("custom roles map only when the codec identifies text", () => {
 		const catalog = toHang({ tracks: [{ name: "track", packaging: "legacy", role, codec: "opus" }] });
 		expect(catalog.text).toBeUndefined();
 	}
-	for (const codec of ["utf8", "transcript"]) {
+	for (const codec of ["utf8", "transcript", "cea608"]) {
 		const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec }] });
 		expect(text.text?.renditions.text?.role).toBe("commentary");
 		expect(text.text?.renditions.text?.format).toBe(codec);

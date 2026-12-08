@@ -21,6 +21,10 @@ pub enum SubscribeFormat {
 	H264,
 	/// H.265 Annex-B elementary stream (no container).
 	H265,
+	/// One text rendition as a WebVTT file.
+	Vtt,
+	/// One text rendition as a SubRip file.
+	Subrip,
 	/// MPEG-TS (transport stream).
 	Ts,
 	/// FLV (Flash Video / RTMP).
@@ -121,6 +125,10 @@ pub struct SelectArgs {
 	/// Select audio (on by default); off leaves video only.
 	#[usage(long, value_enum)]
 	pub audio: Option<Mode>,
+
+	/// Pick the text rendition with this exact name (`fmp4`, `mp4`, `mkv`, `vtt`, and `subrip`).
+	#[usage(long)]
+	pub text_name: Option<String>,
 }
 
 impl SelectArgs {
@@ -170,11 +178,21 @@ impl SelectArgs {
 			selection = selection.audio(audio);
 		}
 
+		if let Some(name) = &self.text_name {
+			selection = selection.text(select::Text::default().name(name));
+		}
+
 		selection
 	}
 
 	/// The first selection flag passed, to name it when a sink can't honor it.
 	pub(crate) fn flag(&self) -> Option<&'static str> {
+		self.media_flag()
+			.or_else(|| self.text_name.is_some().then_some("--text-name"))
+	}
+
+	/// The first flag passed that selects video or audio, for a sink with neither.
+	pub(crate) fn media_flag(&self) -> Option<&'static str> {
 		[
 			(self.video_name.is_some(), "--video-name"),
 			(self.video_codec.is_some(), "--video-codec"),
@@ -251,7 +269,9 @@ impl SubscribeArgs {
 		match self.format {
 			SubscribeFormat::H264 => Some(VideoCodecKind::H264),
 			SubscribeFormat::H265 => Some(VideoCodecKind::H265),
-			SubscribeFormat::Fmp4
+			SubscribeFormat::Vtt
+			| SubscribeFormat::Subrip
+			| SubscribeFormat::Fmp4
 			| SubscribeFormat::Mp4
 			| SubscribeFormat::Mkv
 			| SubscribeFormat::Ts
@@ -361,6 +381,8 @@ impl Subscribe {
 			SubscribeFormat::Mkv => self.run_mkv().await,
 			SubscribeFormat::H264 => self.run_h264().await,
 			SubscribeFormat::H265 => self.run_h265().await,
+			SubscribeFormat::Vtt => self.run_vtt().await,
+			SubscribeFormat::Subrip => self.run_subrip().await,
 			SubscribeFormat::Ts => self.run_ts().await,
 			SubscribeFormat::Flv => self.run_flv().await,
 		}
@@ -502,6 +524,32 @@ impl Subscribe {
 			stdout.flush().await?;
 		}
 
+		Ok(())
+	}
+
+	/// Write one text rendition as a WebVTT sidecar.
+	async fn run_vtt(self) -> anyhow::Result<()> {
+		let mut stdout = tokio::io::stdout();
+		let stream = self.stream().await?;
+		let mut vtt = moq_mux::container::vtt::Export::new(self.source, stream)
+			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay));
+		while let Some(chunk) = vtt.next().await? {
+			stdout.write_all(&chunk).await?;
+			stdout.flush().await?;
+		}
+		Ok(())
+	}
+
+	/// Write one text rendition as a SubRip sidecar.
+	async fn run_subrip(self) -> anyhow::Result<()> {
+		let mut stdout = tokio::io::stdout();
+		let stream = self.stream().await?;
+		let mut srt = moq_mux::container::srt::Export::new(self.source, stream)
+			.with_delay(Delay::default().with_min(None).with_max(self.args.max_delay));
+		while let Some(chunk) = srt.next().await? {
+			stdout.write_all(&chunk).await?;
+			stdout.flush().await?;
+		}
 		Ok(())
 	}
 
