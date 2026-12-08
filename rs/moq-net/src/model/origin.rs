@@ -973,7 +973,7 @@ impl<'a> Epochs<'a> {
 /// dearer way and back, which a reader sees as two moves. Once the closest way leaves the
 /// candidates, as when its session closes, the others rank as usual. Built in linear time, like
 /// [`Epochs`], so ranking stays linear; a set with no other way allocates nothing.
-struct Closest<'a>(HashMap<u64, &'a Identity>);
+struct Closest<'a>(HashSet<(u64, &'a Identity)>);
 
 impl<'a> Closest<'a> {
 	fn of(candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Self {
@@ -987,7 +987,7 @@ impl<'a> Closest<'a> {
 					.map(|entry| (entry.lane.lifecycle, &entry.identity))
 					.collect(),
 			),
-			false => Self(HashMap::new()),
+			false => Self(HashSet::new()),
 		}
 	}
 
@@ -996,7 +996,7 @@ impl<'a> Closest<'a> {
 		!self.0.is_empty()
 			&& entry.node.is_some()
 			&& !entry.lane.primary
-			&& self.0.get(&entry.lane.lifecycle) == Some(&&entry.identity)
+			&& self.0.contains(&(entry.lane.lifecycle, &entry.identity))
 	}
 }
 
@@ -3277,7 +3277,7 @@ impl Announcing {
 				stale,
 				retired: false,
 			});
-			shared.sync_route(prefix, Gone::End);
+			shared.sync_changed(prefix, Gone::End, Changed::Added(id));
 			entries.push((prefix.clone(), id));
 		}
 		drop(shared);
@@ -3828,52 +3828,54 @@ impl AnnounceProducer {
 			let stamp = shared.next_route;
 			shared.next_route += 1;
 			// Each entry keeps its advertised prefix; only the metadata moves.
-			let Some(entry) = shared.routes.entry_mut(prefix, *id) else {
-				return Err(Error::Closed);
-			};
-			let held = (
-				entry.live(),
-				entry.specificity(),
-				route_rank(entry),
-				entry.identity.clone(),
-				entry.epoch,
-			);
-			if let Some(identity) = &route.identity {
-				// Another stream: what its server was asked, or answered, for the old one is
-				// not its own. Under the table lock, so no front sees the new identity while
-				// an old answer can still land. A higher epoch of the same one continues it.
-				if *identity != entry.identity
-					&& let Some(server) = &entry.server
-				{
-					released.extend(server.lock().renew());
-				}
-				entry.identity = identity.clone();
-				entry.epoch = route.epoch;
-			}
-			entry.hops = route.hops.clone();
-			entry.stale = stale;
-			entry.cost = route.cost;
-			entry.auth = route.auth.clone();
-			entry.via = route.via;
-			entry.peer_node = route.peer_node;
-			entry.node = route.node;
-			entry.lane = Lane {
-				above: route.lane.above.saturating_add(entry.below),
-				..route.lane.clone()
-			};
-			entry.draining = route.draining;
-			entry.available = route.available;
-			entry.marked = route.marked;
-			entry.advertised = true;
-			if held
-				!= (
-					true,
+			let edited = shared.routes.edit(prefix, *id, |entry| {
+				let held = (
+					entry.live(),
 					entry.specificity(),
 					route_rank(entry),
 					entry.identity.clone(),
 					entry.epoch,
-				) {
-				entry.since = stamp;
+				);
+				if let Some(identity) = &route.identity {
+					// Another stream: what its server was asked, or answered, for the old one is
+					// not its own. Under the table lock, so no front sees the new identity while
+					// an old answer can still land. A higher epoch of the same one continues it.
+					if *identity != entry.identity
+						&& let Some(server) = &entry.server
+					{
+						released.extend(server.lock().renew());
+					}
+					entry.identity = identity.clone();
+					entry.epoch = route.epoch;
+				}
+				entry.hops = route.hops.clone();
+				entry.stale = stale;
+				entry.cost = route.cost;
+				entry.auth = route.auth.clone();
+				entry.via = route.via;
+				entry.peer_node = route.peer_node;
+				entry.node = route.node;
+				entry.lane = Lane {
+					above: route.lane.above.saturating_add(entry.below),
+					..route.lane.clone()
+				};
+				entry.draining = route.draining;
+				entry.available = route.available;
+				entry.marked = route.marked;
+				entry.advertised = true;
+				if held
+					!= (
+						true,
+						entry.specificity(),
+						route_rank(entry),
+						entry.identity.clone(),
+						entry.epoch,
+					) {
+					entry.since = stamp;
+				}
+			});
+			if edited.is_none() {
+				return Err(Error::Closed);
 			}
 			shared.sync_route(prefix, Gone::End);
 			shared.prune_withdrawn(prefix);
@@ -3903,7 +3905,12 @@ impl AnnounceProducer {
 				return false;
 			};
 			let depth = prefix.parts().count();
-			let mut at = table.routes.at(prefix).filter(|other| other.id != *id && other.live());
+			// Only a handler's job and its claim invert, so a prefix without one is skipped
+			// whatever else it holds.
+			let Some(node) = table.routes.node(prefix).filter(|node| node.jobs > 0) else {
+				return false;
+			};
+			let mut at = node.iter().filter(|other| other.id != *id && other.live());
 			match (&entry.job, &entry.server) {
 				(Some(claim), _) => at.any(|other| {
 					other.server.as_ref().is_some_and(|server| server.is_clone(claim))
@@ -3988,17 +3995,19 @@ impl AnnounceProducer {
 		let guard = self.guard.lock().take();
 		let mut released = Vec::new();
 		for (prefix, id) in &self.entries {
-			let Some(entry) = shared.routes.entry_mut(prefix, *id) else {
-				continue;
-			};
-			if !entry.advertised {
-				continue;
+			let withdrawn = shared.routes.edit(prefix, *id, |entry| {
+				if !entry.advertised {
+					return false;
+				}
+				entry.advertised = false;
+				if let Some(server) = &entry.server {
+					released.extend(server.lock().renew());
+				}
+				true
+			});
+			if withdrawn == Some(true) {
+				shared.sync_route(prefix, Gone::End);
 			}
-			entry.advertised = false;
-			if let Some(server) = &entry.server {
-				released.extend(server.lock().renew());
-			}
-			shared.sync_route(prefix, Gone::End);
 		}
 		drop(shared);
 		drop(guard);
@@ -4024,9 +4033,8 @@ impl AnnounceProducer {
 				continue;
 			};
 			servers.extend(entry.server.clone());
-			if let Retract::Retired { .. } = how {
-				shared.retire_copies(&entry);
-			}
+			// Retiring copies changes what other routes show, so every cursor looks again.
+			let retired = matches!(how, Retract::Retired { .. }) && shared.retire_copies(&entry);
 			// A peer remains reachable while any of its sessions advertises this
 			// prefix. Remove this session's route before testing the remaining
 			// claims, under the same lock, so overlapping withdrawals cannot
@@ -4039,19 +4047,21 @@ impl AnnounceProducer {
 			if matches!(how, Retract::Withdrawn | Retract::Retired { ended: true })
 				&& let Some(&peer) = entry.hops.iter().last()
 				&& peer != Hop::UNKNOWN
-				&& !shared
-					.routes
-					.at(prefix)
-					.any(|other| other.live() && (other.hops.iter().last() == Some(&peer) || same_claim(other)))
-			{
+				&& !shared.routes.node(prefix).is_some_and(|node| {
+					node.sent_by(&peer) || node.of(&entry.identity).any(|other| other.live() && same_claim(other))
+				}) {
 				shared.withdrawn.entry(prefix.clone()).or_default().insert(peer);
-				shared.restale(prefix);
+				shared.restale(prefix, peer);
 			}
 			let gone = match how {
 				Retract::Lost | Retract::Retired { ended: false } => Gone::Offline,
 				Retract::Ended | Retract::Withdrawn | Retract::Retired { ended: true } => Gone::End,
 			};
-			shared.sync_route(&entry.prefix, gone);
+			let changed = match retired {
+				true => Changed::Any,
+				false => Changed::Removed(&entry),
+			};
+			shared.sync_changed(&entry.prefix, gone, changed);
 			shared.prune_withdrawn(&entry.prefix);
 		}
 		drop(shared);
@@ -6205,7 +6215,7 @@ struct RouteTable {
 #[derive(Default)]
 struct RouteNode {
 	/// Routes announced exactly at this prefix.
-	entries: Vec<RouteEntry>,
+	entries: Entries,
 	/// Cursors with an interest head at this prefix (see [`TableCursor::heads`]).
 	cursors: Vec<ConsumerId>,
 	/// Cursors at this node or below. An announcement walks only the subtrees
@@ -6229,6 +6239,218 @@ struct RouteNode {
 	/// covers or uncovers walks only the subtrees holding one.
 	interests_below: usize,
 	children: HashMap<String, RouteNode>,
+}
+
+/// The routes announced at one prefix, indexed so that a route arriving, changing, or
+/// leaving costs work in what it changes, never in every route held there: a peer may
+/// stack as many claims at one path as its announce cap allows.
+#[derive(Default)]
+struct Entries {
+	/// Every route, by id.
+	by_id: BTreeMap<u64, RouteEntry>,
+	/// The live routes in the order a cursor presenting this prefix ranks them (see
+	/// [`Entries::ranking`]).
+	ranked: BTreeSet<Ranking>,
+	/// Every route by identity: the epochs and closest ways that rank a route are among
+	/// its identity's.
+	identities: HashMap<Identity, BTreeSet<u64>>,
+	/// The live routes by the last hop of their chain: the peer they came from.
+	senders: HashMap<Hop, BTreeSet<u64>>,
+	/// Every route by each hop of its chain: the ones a withdrawal through a hop marks stale.
+	hops: HashMap<Hop, BTreeSet<u64>>,
+	/// How many routes a handler's job serves.
+	jobs: usize,
+}
+
+/// Where a live route ranks among those at its own prefix: the most specific claim (the
+/// least above it), then one that serves the prefix, then its [`route_order`].
+type Ranking = (u8, bool, RouteOrder);
+
+impl Entries {
+	fn ranking(entry: &RouteEntry) -> Option<Ranking> {
+		entry.live().then(|| {
+			(
+				entry.lane.above,
+				!entry.serves(&entry.prefix),
+				route_order(&entry.prefix, entry),
+			)
+		})
+	}
+
+	fn index(&mut self, entry: &RouteEntry) {
+		if let Some(ranking) = Self::ranking(entry) {
+			self.ranked.insert(ranking);
+			if let Some(sender) = entry.hops.iter().last() {
+				self.senders.entry(*sender).or_default().insert(entry.id);
+			}
+		}
+		self.identities
+			.entry(entry.identity.clone())
+			.or_default()
+			.insert(entry.id);
+		for hop in entry.hops.iter() {
+			self.hops.entry(*hop).or_default().insert(entry.id);
+		}
+		self.jobs += usize::from(entry.job.is_some());
+	}
+
+	fn unindex(&mut self, entry: &RouteEntry) {
+		fn take<K: std::hash::Hash + Eq>(map: &mut HashMap<K, BTreeSet<u64>>, key: &K, id: u64) {
+			if let Some(ids) = map.get_mut(key) {
+				ids.remove(&id);
+				if ids.is_empty() {
+					map.remove(key);
+				}
+			}
+		}
+		if let Some(ranking) = Self::ranking(entry) {
+			self.ranked.remove(&ranking);
+			if let Some(sender) = entry.hops.iter().last() {
+				take(&mut self.senders, sender, entry.id);
+			}
+		}
+		take(&mut self.identities, &entry.identity, entry.id);
+		for hop in entry.hops.iter() {
+			take(&mut self.hops, hop, entry.id);
+		}
+		self.jobs -= usize::from(entry.job.is_some());
+	}
+
+	fn is_empty(&self) -> bool {
+		self.by_id.is_empty()
+	}
+
+	fn iter(&self) -> impl Iterator<Item = &RouteEntry> + Clone {
+		self.by_id.values()
+	}
+
+	fn get(&self, id: u64) -> Option<&RouteEntry> {
+		self.by_id.get(&id)
+	}
+
+	fn insert(&mut self, entry: RouteEntry) {
+		self.index(&entry);
+		if let Some(old) = self.by_id.insert(entry.id, entry) {
+			// Route ids are never reused.
+			debug_assert!(false, "route {} inserted twice", old.id);
+			self.unindex(&old);
+		}
+	}
+
+	fn remove(&mut self, id: u64) -> Option<RouteEntry> {
+		let entry = self.by_id.remove(&id)?;
+		self.unindex(&entry);
+		Some(entry)
+	}
+
+	/// Change the route `id` in place, re-indexing it.
+	fn edit<R>(&mut self, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
+		let mut entry = self.by_id.remove(&id)?;
+		self.unindex(&entry);
+		let result = f(&mut entry);
+		self.index(&entry);
+		self.by_id.insert(id, entry);
+		Some(result)
+	}
+
+	/// The routes of `identity`.
+	fn of(&self, identity: &Identity) -> impl Iterator<Item = &RouteEntry> + Clone {
+		(self.identities.get(identity).into_iter().flatten()).filter_map(|id| self.by_id.get(id))
+	}
+
+	/// The ids of the routes whose chain passes through `hop`.
+	fn through(&self, hop: &Hop) -> Vec<u64> {
+		self.hops
+			.get(hop)
+			.map(|ids| ids.iter().copied().collect())
+			.unwrap_or_default()
+	}
+
+	/// Whether a live route came from `peer`: the last hop of its chain.
+	fn sent_by(&self, peer: &Hop) -> bool {
+		self.senders.contains_key(peer)
+	}
+
+	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
+	/// first in [`Self::ranking`] order that no route of its identity supersedes and that is
+	/// no standby to its showing's closest way (see [`Epochs`] and [`Closest`]), among the
+	/// routes `visible` admits. Walks only the routes ranked above it, and scans each one's
+	/// identity once however many of its routes rank.
+	fn best(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		let mut ranked = (self.ranked.iter())
+			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
+			.filter(|entry| visible(entry));
+		// The first candidate usually wins, so check it in place, allocating nothing.
+		let first = ranked.next()?;
+		if self.wins(first, &visible) {
+			return Some(first);
+		}
+		// Past it, scan each identity once however many of its routes rank.
+		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
+		ranked.find(|entry| {
+			let showing =
+				(showings.entry(&entry.identity)).or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
+			showing.wins(entry)
+		})
+	}
+
+	/// Whether the visible `entry` wins among its identity's routes: no route supersedes it,
+	/// and it is no standby to its showing's closest way.
+	fn wins(&self, entry: &RouteEntry, visible: &impl Fn(&RouteEntry) -> bool) -> bool {
+		let superseded = |entry: &RouteEntry| {
+			self.of(&entry.identity)
+				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
+		};
+		let standby = entry.node.is_some() && !entry.lane.primary;
+		!superseded(entry)
+			&& (!standby
+				|| !self.of(&entry.identity).any(|other| {
+					other.node.is_some()
+						&& other.lane.primary
+						&& other.lane.lifecycle == entry.lane.lifecycle
+						&& visible(other) && !superseded(other)
+				}))
+	}
+}
+
+/// What [`Entries::best`] needs of one identity's visible routes.
+struct Showing<'a> {
+	/// The newest epoch of each claimed prefix.
+	newest: HashMap<&'a str, u64>,
+	/// The lifecycles with a primary route nothing supersedes.
+	primaries: HashSet<u64>,
+}
+
+impl<'a> Showing<'a> {
+	fn new(routes: impl Iterator<Item = &'a RouteEntry> + Clone, visible: impl Fn(&RouteEntry) -> bool) -> Self {
+		let mut newest = HashMap::new();
+		for route in routes.clone().filter(|route| visible(route)) {
+			let epoch = newest.entry(route.claimed()).or_insert(route.epoch);
+			*epoch = (*epoch).max(route.epoch);
+		}
+		let mut showing = Self {
+			newest,
+			primaries: HashSet::new(),
+		};
+		let primaries = routes
+			.filter(|route| route.node.is_some() && route.lane.primary && visible(route) && !showing.superseded(route))
+			.map(|route| route.lane.lifecycle)
+			.collect();
+		showing.primaries = primaries;
+		showing
+	}
+
+	fn superseded(&self, entry: &RouteEntry) -> bool {
+		self.newest
+			.get(entry.claimed())
+			.is_some_and(|newest| *newest > entry.epoch)
+	}
+
+	/// [`Entries::wins`], from what this identity's scan kept.
+	fn wins(&self, entry: &RouteEntry) -> bool {
+		let standby = entry.node.is_some() && !entry.lane.primary;
+		!self.superseded(entry) && (!standby || !self.primaries.contains(&entry.lane.lifecycle))
+	}
 }
 
 /// What a [`Watch`] observes: bumped by every change to a route covering its
@@ -6801,21 +7023,18 @@ impl RouteTable {
 		self.covering(path).any(|entry| entry.id == id && entry.live())
 	}
 
-	/// The routes announced exactly at `prefix`.
-	fn at(&self, prefix: &Path) -> impl Iterator<Item = &RouteEntry> + Clone {
-		self.root
-			.find(prefix.parts())
-			.into_iter()
-			.flat_map(|node| node.entries.iter())
+	/// The routes announced exactly at `prefix`, indexed.
+	fn node(&self, prefix: &Path) -> Option<&Entries> {
+		self.root.find(prefix.parts()).map(|node| &node.entries)
 	}
 
 	/// The routes announced exactly at `prefix`, for a change in place.
-	fn at_mut(&mut self, prefix: &Path) -> impl Iterator<Item = &mut RouteEntry> {
-		let mut node = Some(&mut self.root);
+	fn node_mut(&mut self, prefix: &Path) -> Option<&mut Entries> {
+		let mut node = &mut self.root;
 		for part in prefix.parts() {
-			node = node.and_then(|node| node.children.get_mut(part));
+			node = node.children.get_mut(part)?;
 		}
-		node.into_iter().flat_map(|node| node.entries.iter_mut())
+		Some(&mut node.entries)
 	}
 
 	/// Every route in the table, for the teardown.
@@ -6828,34 +7047,23 @@ impl RouteTable {
 	/// Add a route at its prefix, creating the nodes down to it.
 	fn insert(&mut self, entry: RouteEntry) {
 		let node = self.root.reach(entry.prefix.parts(), Below::NONE);
-		node.entries.push(entry);
+		node.entries.insert(entry);
 	}
 
 	/// The route `id` announced at `prefix`.
 	fn entry(&self, prefix: &Path, id: u64) -> Option<&RouteEntry> {
-		let mut node = &self.root;
-		for part in prefix.parts() {
-			node = node.children.get(part)?;
-		}
-		node.entries.iter().find(|entry| entry.id == id)
+		self.node(prefix)?.get(id)
 	}
 
-	/// The route `id` announced at `prefix`, for a re-price in place.
-	fn entry_mut(&mut self, prefix: &Path, id: u64) -> Option<&mut RouteEntry> {
-		let mut node = &mut self.root;
-		for part in prefix.parts() {
-			node = node.children.get_mut(part)?;
-		}
-		node.entries.iter_mut().find(|entry| entry.id == id)
+	/// Change the route `id` announced at `prefix` in place.
+	fn edit<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
+		self.node_mut(prefix)?.edit(id, f)
 	}
 
 	/// Take the route `id` out of `prefix`, pruning the nodes it leaves empty.
 	fn remove(&mut self, prefix: &Path, id: u64) -> Option<RouteEntry> {
 		self.root
-			.edit(prefix.parts(), Below::NONE, |node| {
-				let index = node.entries.iter().position(|entry| entry.id == id)?;
-				Some(node.entries.swap_remove(index))
-			})
+			.edit(prefix.parts(), Below::NONE, |node| node.entries.remove(id))
 			.flatten()
 	}
 
@@ -6948,6 +7156,16 @@ impl RouteTable {
 	}
 }
 
+/// What changed at a prefix for [`OriginState::sync_changed`].
+enum Changed<'a> {
+	/// Anything: every cursor looks again.
+	Any,
+	/// Only the route with this id arrived.
+	Added(u64),
+	/// Only this route left.
+	Removed(&'a RouteEntry),
+}
+
 /// The origin's shared state: the route table, the announce cursors observing
 /// it, and the remotely-served fronts.
 ///
@@ -7033,35 +7251,47 @@ impl OriginState {
 	/// forwarding node, identity and showing ([`Lane::lifecycle`]), at any epoch, since a
 	/// copy whose session has yet to take a newer epoch would otherwise be left as the
 	/// fallback. See [`Claim::retire`].
-	fn retire_copies(&mut self, entry: &RouteEntry) {
+	///
+	/// Returns whether it retired any copy (one not retired already, live or not).
+	fn retire_copies(&mut self, entry: &RouteEntry) -> bool {
 		let Some(node) = entry.node else {
-			return;
+			return false;
 		};
-		for other in self.routes.at_mut(&entry.prefix) {
-			if other.node == Some(node)
-				&& other.identity == entry.identity
-				&& other.lane.lifecycle == entry.lane.lifecycle
-			{
-				other.retired = true;
-			}
+		let Some(entries) = self.routes.node_mut(&entry.prefix) else {
+			return false;
+		};
+		let copies: Vec<u64> = (entries.of(&entry.identity))
+			.filter(|other| other.node == Some(node) && other.lane.lifecycle == entry.lane.lifecycle && !other.retired)
+			.map(|other| other.id)
+			.collect();
+		for id in &copies {
+			entries.edit(*id, |other| other.retired = true);
 		}
+		!copies.is_empty()
 	}
 
-	/// Recompute which entries at `prefix` are stale after its withdrawals changed.
-	fn restale(&mut self, prefix: &Path) {
+	/// Recompute which entries at `prefix` are stale after the withdrawal through `peer`
+	/// began or ended: only the routes whose chain passes through it can change.
+	fn restale(&mut self, prefix: &Path, peer: Hop) {
 		let peers = self.withdrawn.get(prefix);
+		let Some(entries) = self.routes.node_mut(prefix) else {
+			return;
+		};
 		let mut changed = false;
-		for entry in self.routes.at_mut(prefix) {
-			let stale = peers.is_some_and(|peers| entry.hops.iter().any(|hop| peers.contains(hop)));
-			if entry.stale != stale {
-				entry.stale = stale;
-				changed = true;
-				// Back in contention, it ranks as newly arrived.
-				if entry.live() {
-					entry.since = self.next_route;
-					self.next_route += 1;
+		for id in entries.through(&peer) {
+			let next_route = &mut self.next_route;
+			entries.edit(id, |entry| {
+				let stale = peers.is_some_and(|peers| entry.hops.iter().any(|hop| peers.contains(hop)));
+				if entry.stale != stale {
+					entry.stale = stale;
+					changed = true;
+					// Back in contention, it ranks as newly arrived.
+					if entry.live() {
+						entry.since = *next_route;
+						*next_route += 1;
+					}
 				}
-			}
+			});
 		}
 		if changed {
 			self.sync_route(prefix, Gone::End);
@@ -7075,7 +7305,7 @@ impl OriginState {
 		if let Some(sender) = hops.iter().last()
 			&& self.withdrawn.get_mut(prefix).is_some_and(|peers| peers.remove(sender))
 		{
-			self.restale(prefix);
+			self.restale(prefix, *sender);
 			self.prune_withdrawn(prefix);
 		}
 	}
@@ -7088,21 +7318,8 @@ impl OriginState {
 		let Some(peers) = self.withdrawn.get_mut(prefix) else {
 			return;
 		};
-		if peers.len() <= 1 {
-			// The common case is already linear and needs no temporary allocation.
-			peers.retain(|peer| self.routes.at(prefix).any(|entry| entry.hops.contains(peer)));
-		} else {
-			let mut unreferenced = peers.clone();
-			for entry in self.routes.at(prefix) {
-				if unreferenced.is_empty() {
-					break;
-				}
-				for hop in entry.hops.iter() {
-					unreferenced.remove(hop);
-				}
-			}
-			peers.retain(|peer| !unreferenced.contains(peer));
-		}
+		let entries = self.routes.node(prefix);
+		peers.retain(|peer| entries.is_some_and(|entries| entries.hops.contains_key(peer)));
 		if peers.is_empty() {
 			self.withdrawn.remove(prefix);
 		}
@@ -7112,45 +7329,32 @@ impl OriginState {
 	/// every cursor it can present on. Called after an entry covering `prefix`
 	/// was added, updated, or removed.
 	fn sync_route(&mut self, prefix: &Path, gone: Gone) {
+		self.sync_changed(prefix, gone, Changed::Any);
+	}
+
+	/// [`Self::sync_route`] after `changed`, when given, was the only route at `prefix` to
+	/// arrive or leave: a cursor that cannot see it ranks nothing differently, since a route
+	/// it cannot see neither wins nor supersedes, so it is skipped. A peer stacking claims
+	/// at a path its own session's cursors never show then costs those cursors nothing.
+	fn sync_changed(&mut self, prefix: &Path, gone: Gone, changed: Changed<'_>) {
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
-		let mut candidates = None;
+		let changed = match changed {
+			Changed::Any => None,
+			Changed::Added(id) => routes.entry(prefix, id),
+			Changed::Removed(entry) => Some(entry),
+		};
 		for id in routes.cursors_touching(prefix) {
 			let Some(cursor) = self.cursors.get_mut(&id) else {
 				continue;
 			};
+			if changed.is_some_and(|changed| !cursor.visible(changed)) {
+				continue;
+			}
 			if let Some(presented) = cursor.presented(prefix) {
-				if presented.is_empty() {
-					// A cursor root can collapse several covering prefixes into one.
-					Self::sync_cursor(routes, cursor, &presented, gone);
-				} else {
-					// Every non-root presentation refers to this exact prefix. Rank
-					// its routes once, then take each cursor's first eligible visible entry.
-					let candidates = candidates.get_or_insert_with(|| {
-						// All of one prefix, so the most specific claim is the least above it.
-						// Ranked as [`TableCursor::best`] ranks a replayed row.
-						let mut entries: Vec<_> = routes
-							.at(prefix)
-							.map(|entry| {
-								(
-									(entry.lane.above, !entry.serves(prefix), route_order(prefix, entry)),
-									entry,
-								)
-							})
-							.collect();
-						entries.sort_unstable_by_key(|(order, _)| *order);
-						entries
-					});
-					let visible = candidates
-						.iter()
-						.map(|(_, entry)| *entry)
-						.filter(|entry| cursor.visible(entry));
-					let epochs = Epochs::of(visible.clone());
-					let mut eligible = visible.filter(|entry| !epochs.superseded(entry));
-					let closest = Closest::of(eligible.clone());
-					let best = eligible.find(|entry| !closest.standby(entry));
-					cursor.update(&presented, best, gone);
-				}
+				// A cursor root can collapse several covering prefixes into one; any other
+				// presentation is of this exact prefix, whose ranking the table keeps.
+				Self::sync_cursor(routes, cursor, &presented, gone);
 			}
 		}
 		// The fronts and requesters under the prefix re-select from the table.
@@ -7277,7 +7481,8 @@ impl OriginState {
 			true => cursor.best(&cursor.root, routes.covering(&cursor.root)),
 			false => {
 				let absolute = cursor.root.rejoin(presented);
-				cursor.best(&absolute, routes.at(&absolute))
+				(routes.node(&absolute))
+					.and_then(|entries| entries.best(|entry| cursor.visible(entry) && entry.authorizes(&absolute)))
 			}
 		};
 
@@ -8640,9 +8845,8 @@ impl Consumer {
 		}
 		let full = self.scope.resolve(&full)?;
 		let table = self.shared.lock();
-		table
-			.routes
-			.at(&full)
+		(table.routes.node(&full).into_iter())
+			.flat_map(|entries| entries.iter())
 			.filter(|entry| entry.local)
 			.min_by_key(|entry| (entry.lane.above, route_order(&entry.prefix, entry)))
 			.and_then(|entry| entry.source.clone())
