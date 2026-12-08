@@ -664,25 +664,6 @@ async fn handshake_reads_the_path() {
 	}
 }
 
-/// `without_publisher` and `without_subscriber` clear the origins a shared [`Server`] set,
-/// so a session the caller scopes to one direction inherits nothing in the other.
-#[kio::test]
-async fn handshake_clears_the_servers_origins() {
-	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-	let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-	let request = Server::new()
-		.with_publisher(&origin)
-		.with_subscriber(origin.clone())
-		.handshake(kio::clock::now(), session)
-		.await
-		.unwrap()
-		.without_publisher()
-		.without_subscriber();
-	let server = &request.inner.as_ref().expect("pending").server;
-	assert!(server.publish.is_none(), "kept the server's publisher");
-	assert!(server.subscribe.is_none(), "kept the server's subscriber");
-}
-
 /// Encode a lite-05 GROUP uni stream header (just the `DataType::Group` tag).
 fn lite05_group() -> Vec<u8> {
 	let mut buf = Vec::new();

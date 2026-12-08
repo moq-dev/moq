@@ -1869,6 +1869,11 @@ impl Admitted {
 			anyhow::bail!("refused a session declaring this relay's own identity {id}");
 		}
 
+		// The SETUP's role narrows the session as the request's role did in `scope`, which
+		// an embedder may have called before it read the SETUP.
+		let role = handshake.role();
+		let subscriber = subscriber.filter(|_| role != Some(moq_net::setup::Role::Publisher));
+		let publisher = publisher.filter(|_| role != Some(moq_net::setup::Role::Subscriber));
 		// A relay subscribes to what its client publishes, and publishes what it reads.
 		let handshake = handshake.with_stats(stats).with_limits(limits);
 		let handshake = match subscriber {
