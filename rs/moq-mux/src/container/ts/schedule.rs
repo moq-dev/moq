@@ -1563,13 +1563,6 @@ impl Schedule {
 		if !self.grid {
 			return;
 		}
-		// Under a mux rate a revision's copy has a deadline and cannot know of a repeat coming, so
-		// it may find one still in Bsys: only tables Bsys takes three times over (a packet each
-		// of PAT and PMT) repeat, so a copy of up to 1,160 bytes still fits beside one, and a
-		// larger one waits at most the repeat's 38 ms drain.
-		if self.rate.is_some() && 3 * psi.packets.len() as u128 > BSYS {
-			return;
-		}
 		self.repeated = Some(period);
 		let packets = psi.packets.clone();
 		let by = (index + 1) * PCR_INTERVAL.as_nanos();
@@ -2685,28 +2678,35 @@ mod tests {
 		assert!(failed.is_empty(), "{failed:#?}");
 	}
 
-	/// The slots a copy of a one-packet PAT and PMT stays in Bsys under a mux `rate`, which a copy
-	/// due meanwhile adds nothing to.
-	fn padded_drain(rate: Option<u64>) -> u128 {
-		rate.map_or(0, |_| 2)
+	/// The slots a copy of a PAT and a `count`-packet PMT stays in Bsys under a mux `rate`, at
+	/// its Rsys floor, which a copy due meanwhile adds nothing to.
+	fn padded_drain(rate: Option<u64>, count: usize) -> u128 {
+		let drain = ((1 + count) * TsPacket::SIZE) as u128 * 8 * 1_000_000_000 / system_rate(0);
+		rate.map_or(0, |_| drain.div_ceil(PCR_INTERVAL.as_nanos()))
 	}
 
 	/// With the clock running, the grid repeats the tables in force each [`TABLE_REPEAT`]
 	/// between the copies the media leads, and only while media is still to go out, whether
-	/// drained to the source's horizon or to the end, as at a switch.
+	/// drained to the source's horizon or to the end, as at a switch. A PMT spanning several
+	/// packets repeats too, padded or not, well inside TR 101 290's 500 ms.
 	#[test]
 	fn the_grid_repeats_the_tables_while_media_flows() {
 		let horizons = [None, Some(slot(ms(4_000)))];
-		for (rate, known) in [None, Some(RATE)]
+		for (rate, known, count) in [None, Some(RATE)]
 			.into_iter()
 			.flat_map(|rate| horizons.map(|known| (rate, known)))
+			.flat_map(|(rate, known)| [1, 2, 6].map(|count| (rate, known, count)))
 		{
 			let mut schedule = Schedule::new(Duration::ZERO);
 			schedule.set_rate(rate);
 			schedule.set_tables(100);
 			schedule.set_clock(1);
 			schedule.set_buffer(1, VIDEO);
-			set_psi(&mut schedule);
+			schedule.set_psi(Psi {
+				packets: marked_tables(1, count),
+				flagged: None,
+				clock: 1,
+			});
 			for ms in (0..2_000).step_by(40) {
 				if ms % 1_000 == 0 {
 					schedule.lead(Tables {
@@ -2727,16 +2727,24 @@ mod tests {
 					last = slot.index;
 				}
 			}
-			assert!(pats.len() > 2, "{rate:?} {known:?}: the grid repeats the tables");
+			assert!(
+				pats.len() > 2,
+				"{rate:?} {known:?} {count}: the grid repeats the tables"
+			);
 			for pair in pats.windows(2) {
+				let apart = pair[1] - pair[0];
 				assert!(
-					pair[1] - pair[0] <= REPEAT_SLOTS + padded_drain(rate),
-					"{rate:?} {known:?}: tables {pair:?} slots apart"
+					apart <= REPEAT_SLOTS + padded_drain(rate, count),
+					"{rate:?} {known:?} {count}: tables {pair:?} slots apart"
+				);
+				assert!(
+					apart * PCR_INTERVAL.as_nanos() < Duration::from_millis(500).as_nanos(),
+					"{rate:?} {known:?} {count}: past TR 101 290's limit"
 				);
 			}
 			assert!(
 				*pats.last().unwrap() <= last,
-				"{rate:?} {known:?}: the clock runs on with no tables"
+				"{rate:?} {known:?} {count}: the clock runs on with no tables"
 			);
 		}
 	}
@@ -2778,7 +2786,7 @@ mod tests {
 		assert!(pats.len() > 2, "the grid repeats the tables");
 		for pair in pats.windows(2) {
 			assert!(
-				pair[1] - pair[0] <= REPEAT_SLOTS + padded_drain(Some(RATE)),
+				pair[1] - pair[0] <= REPEAT_SLOTS + padded_drain(Some(RATE), 1),
 				"tables {pair:?} slots apart"
 			);
 		}

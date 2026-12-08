@@ -32,6 +32,8 @@ use super::Version;
 #[cfg(test)]
 mod accounting_model;
 pub(super) mod routed;
+#[cfg(feature = "fuzz")]
+pub use routed::RequestBench;
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.

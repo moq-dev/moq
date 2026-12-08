@@ -4,8 +4,9 @@
 
 The fMP4 and MP4 exporters write a `ttml` text rendition as an IMSC1 (`stpp`)
 track carrying each TTML document, so its styling survives the export.
-Today they leave `ttml` out; Matroska, HLS/DASH, and the `moq export vtt` and
-`moq export subrip` sidecars already convert it to WebVTT or SubRip cues.
+Once [text export](/quest/0.23.0/text-export.md) re-lands, they leave `ttml`
+out while Matroska, HLS/DASH, and the `moq export vtt` and `moq export subrip`
+sidecars convert it to WebVTT or SubRip cues.
 
 ## Plan
 
@@ -23,7 +24,8 @@ does not reach the recorded file. Once mp4-atom releases an `Stpp` codec:
 - Bump `mp4-atom` in the workspace `Cargo.toml`.
 - Write an `stpp` `trak` for `ttml` beside `wvtt::trak` in
   `rs/moq-mux/src/container/fmp4/`, with the TTML namespace, and accept `ttml`
-  where `wvtt::supports` gates text tracks today. Each catalog frame is one
+  where `wvtt::supports` gates text tracks (both return with
+  [text export](/quest/0.23.0/text-export.md)). Each catalog frame is one
   sample carrying the TTML document, retimed only as ISO/IEC 14496-30
   requires (the inverse of the `ttml::rewrite` that `fmp4::Import` applies
   when it reads `stpp`).
@@ -39,3 +41,7 @@ Public API: `ttml` renditions in the fMP4/MP4 output. Wire: none.
 - kixelated/mp4-atom: an `Stpp` sample entry codec in a released version
   ([kixelated/mp4-atom#282](https://github.com/kixelated/mp4-atom/issues/282));
   check the issue and the crate's releases on crates.io.
+
+## Required
+
+- [Re-land WebVTT and SubRip text export](/quest/0.23.0/text-export.md) - the `wvtt` writer and text path in the fMP4 exporter this extends

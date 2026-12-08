@@ -26,6 +26,11 @@ use crate::{
 
 use super::{AnnouncedRoute, Subscriber};
 
+#[cfg(feature = "fuzz")]
+mod bench;
+#[cfg(feature = "fuzz")]
+pub use bench::{ClaimBench, ClaimShape};
+
 /// A prefix this session asked the peer for, by its Prefix ID.
 struct Asked {
 	/// Absolute.
@@ -58,6 +63,8 @@ struct WireClaim {
 	/// The absolute paths the node holds it at (see [`Routed::filing`]): none when the
 	/// session may carry nothing beneath it.
 	filed: Vec<Path>,
+	/// The bytes of its path, charged to the session's budget while it lives.
+	_bytes: crate::session::Slot,
 }
 
 /// A change to the claim with an Announce ID, waiting for the floor that closes its batch.
@@ -201,6 +208,8 @@ pub(in crate::lite) struct Routed {
 	decoder: lite::AnnounceDecoder,
 	/// The session's announce cap: one slot per live route and claim.
 	slots: crate::session::Slots,
+	/// The session's budget for the bytes of its claims' paths.
+	bytes: crate::session::Slots,
 	held: Vec<crate::session::Slot>,
 	served: HashMap<ServedKey, ServedClaim>,
 	/// Served claims whose request queue woke since the last pass.
@@ -376,6 +385,7 @@ impl Routed {
 			pending: Batch::default(),
 			decoder: Default::default(),
 			slots: subscriber.announces.clone(),
+			bytes: subscriber.announce_bytes.clone(),
 			held: Vec::new(),
 			served: HashMap::new(),
 			ready: Default::default(),
@@ -694,6 +704,11 @@ impl Routed {
 						.acquire()
 						.inspect_err(|_| self.cause = Some(RouteClose::Other))?,
 				);
+				// A few bytes naming a base can resolve to a long path, so what it holds is
+				// charged by the path, not by the message.
+				let bytes = (self.bytes)
+					.take(relative.as_ref().map_or(0, |relative| relative.len()))
+					.inspect_err(|_| self.cause = Some(RouteClose::Other))?;
 				let wire = WireClaim {
 					path,
 					relative,
@@ -701,6 +716,7 @@ impl Routed {
 					claim,
 					origin: None,
 					filed: Vec::new(),
+					_bytes: bytes,
 				};
 				self.claims.insert(id, wire);
 				self.changed(id, true)?;

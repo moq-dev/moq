@@ -33,8 +33,7 @@
 //!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
 //! higher-level crate we trust. The backend is `!Send` and a direct `Encoder` is
-//! thread-bound with it; only the Apple `Sink::Inner` keeps the serialized
-//! `Send` wrapper, safe because `Sink` serializes every call.
+//! thread-bound with it; a `Sink` builds, drives, and drops it on its own thread.
 
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};

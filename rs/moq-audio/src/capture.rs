@@ -121,9 +121,10 @@ pub(crate) struct Samples {
 	/// Known number of interleaved input samples lost before this buffer.
 	dropped_samples: u64,
 
-	/// When the first sample was captured, or `None` when the host did not report
-	/// a usable capture time and the buffer should be stamped at arrival.
-	pub captured: Option<Instant>,
+	/// When the first sample was captured. A source without a usable host capture time stamps
+	/// the buffer when it receives it, not when the fan-out reads it, so a buffer held while a
+	/// publication is muted still reads as captured before the unmute.
+	pub captured: Instant,
 
 	/// Returns the allocation to the microphone callback after every downstream
 	/// borrower is done with it. `None` for non-cpal capture sources.
@@ -131,21 +132,22 @@ pub(crate) struct Samples {
 }
 
 impl Samples {
-	/// Samples whose allocation belongs to the ordinary async path.
-	#[cfg(any(test, target_os = "macos"))]
+	/// Test samples stamped now, as a source without host capture times stamps a buffer when it
+	/// receives it.
+	#[cfg(test)]
 	pub(crate) fn plain(data: Vec<f32>, gap: bool, dropped_samples: u64) -> Self {
 		Self {
 			data,
 			gap,
 			dropped_samples,
-			captured: None,
+			captured: Instant::now(),
 			recycle: None,
 		}
 	}
 
 	/// Samples from the ordinary async path that carry their capture time.
-	#[cfg(target_os = "windows")]
-	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Option<Instant>) -> Self {
+	#[cfg(any(target_os = "windows", target_os = "macos"))]
+	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Instant) -> Self {
 		Self {
 			data,
 			gap,
@@ -160,7 +162,7 @@ impl Samples {
 		data: Vec<f32>,
 		gap: bool,
 		dropped_samples: u64,
-		captured: Option<Instant>,
+		captured: Instant,
 		recycle: ringbuf::HeapProd<Vec<f32>>,
 	) -> Self {
 		Self {
@@ -336,8 +338,7 @@ impl Producer {
 
 	/// Deliver capture until the device stops or fails, reporting the same error to every reader.
 	///
-	/// Dropping this future releases the device. On macOS, run it on a local
-	/// task because ScreenCaptureKit owns Objective-C handles across awaits.
+	/// Dropping this future releases the device.
 	pub async fn run(mut self) -> Result<(), Error> {
 		// A gap reported by an empty buffer still belongs before the next samples.
 		let mut gap = false;
@@ -354,7 +355,7 @@ impl Producer {
 					// can own an Arc indefinitely without starving the realtime buffer pool.
 					let buffer = Buffer {
 						data: samples.data.as_slice().into(),
-						captured: samples.captured.unwrap_or_else(Instant::now),
+						captured: samples.captured,
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
@@ -369,13 +370,14 @@ impl Producer {
 	}
 }
 
-/// Native device futures must remain spawnable wherever the backend permits it.
-#[cfg(not(target_os = "macos"))]
+/// Native device futures must remain spawnable on every backend.
 #[allow(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&Producer::open(config));
 	is_send(&producer.run());
+	is_send(&devices());
+	is_send(&apps());
 }
 
 /// A channel count alone cannot identify the speakers of a microphone array.
@@ -487,13 +489,13 @@ impl Microphone {
 
 		// The callback runs on cpal's realtime audio thread. Every format writes
 		// into the same preallocated bounded pool.
-		let mut clock = StreamClock::default();
+		let mut clock = StreamClock::new(layout);
 		let stream = match sample_format {
 			cpal::SampleFormat::F32 => {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[f32], info| writer.write_f32(data, clock.capture(info, Instant::now())),
+					move |data: &[f32], info| writer.write_f32(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -502,7 +504,7 @@ impl Microphone {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[i16], info| writer.write_i16(data, clock.capture(info, Instant::now())),
+					move |data: &[i16], info| writer.write_i16(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -511,7 +513,7 @@ impl Microphone {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
 					stream_config,
-					move |data: &[u16], info| writer.write_u16(data, clock.capture(info, Instant::now())),
+					move |data: &[u16], info| writer.write_u16(data, clock.capture(info, Instant::now(), data.len())),
 					move |err| stream_err(&errors, &gap, err),
 					None,
 				)
@@ -843,24 +845,52 @@ const MAX_DRIFT: u32 = 1_000;
 /// callback's instant by its delivery delay. The estimate is the earliest arrival the stream
 /// clock predicts: a late callback cannot move it later, and it creeps by up to [`MAX_DRIFT`] so
 /// a slow stream clock is still followed. Only an open's first callback, with nothing earlier to
-/// predict it, carries its own delivery delay.
+/// predict it, carries its own delivery delay; every estimate still trails capture by the shortest
+/// delay a callback was delivered with, since nothing measures that floor.
 #[derive(Default)]
 struct StreamClock {
 	/// The estimated instant of the last usable callback, and its stream timestamp.
 	anchor: Option<(Instant, cpal::StreamInstant)>,
+	/// The stream's layout, which sizes a callback the host timestamp cannot place.
+	channels: usize,
+	sample_rate: u32,
 }
 
 impl StreamClock {
-	/// The instant the callback's first sample was captured, for a callback running at `now`.
-	///
-	/// `None` when the host timestamp cannot name one: the capture mark is after the
-	/// callback, or the delay is not a device buffer. The caller then stamps arrival.
-	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant) -> Option<Instant> {
-		let timestamp = info.timestamp();
-		self.place(timestamp.callback, timestamp.capture, now)
+	fn new(layout: Layout) -> Self {
+		Self {
+			anchor: None,
+			channels: layout.channels as usize,
+			sample_rate: layout.sample_rate,
+		}
 	}
 
-	fn place(&mut self, callback: cpal::StreamInstant, capture: cpal::StreamInstant, now: Instant) -> Option<Instant> {
+	/// The instant the first of `samples` interleaved samples was captured, for a callback
+	/// running at `now`.
+	///
+	/// When the host timestamp cannot name one (the capture mark is after the callback, or
+	/// the delay is not a device buffer), the callback is placed to end at `now`, as
+	/// [`unstamped`] places any buffer without a capture time.
+	fn capture(&mut self, info: &cpal::InputCallbackInfo, now: Instant, samples: usize) -> Instant {
+		let frames = samples.checked_div(self.channels).unwrap_or(0);
+		let length = span(frames, self.sample_rate);
+		let timestamp = info.timestamp();
+		self.place(timestamp.callback, timestamp.capture, now, length)
+			.unwrap_or_else(|| unstamped(now, None, frames, self.sample_rate))
+	}
+
+	/// The instant a callback's first sample was captured, for a callback of `length` running
+	/// at `now`, or `None` when the host timestamp cannot name one.
+	///
+	/// Every sample arrived by `now`, so the buffer starts no later than `length` before it,
+	/// even when the host marks the capture nearer the callback than the buffer is long.
+	fn place(
+		&mut self,
+		callback: cpal::StreamInstant,
+		capture: cpal::StreamInstant,
+		now: Instant,
+		length: Duration,
+	) -> Option<Instant> {
 		let delay = callback.checked_duration_since(capture)?;
 		if delay > MAX_CAPTURE_DELAY {
 			return None;
@@ -871,8 +901,29 @@ impl StreamClock {
 		});
 		let at = predicted.map_or(now, |predicted| predicted.min(now));
 		self.anchor = Some((at, callback));
-		at.checked_sub(delay)
+		let start = at.checked_sub(delay)?;
+		Some(now.checked_sub(length).map_or(start, |latest| start.min(latest)))
 	}
+}
+
+/// How long `frames` frames at `sample_rate` last, zero at no rate.
+fn span(frames: usize, sample_rate: u32) -> Duration {
+	let Some(micros) = (frames as u128 * 1_000_000).checked_div(u128::from(sample_rate)) else {
+		return Duration::ZERO;
+	};
+	Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+}
+
+/// The instant the first of `frames` frames at `sample_rate` was captured, for a buffer that
+/// carries no usable capture time and was read at `read`.
+///
+/// Every sample was captured by the read, so the buffer is placed to end there, or at `next`,
+/// the start of the buffer read after it, when that is earlier. The estimate still runs late
+/// by the buffer's delivery delay, but it never places audio received before an unmute, or
+/// queued behind audio that was, after the unmute.
+fn unstamped(read: Instant, next: Option<Instant>, frames: usize, sample_rate: u32) -> Instant {
+	let end = next.map_or(read, |next| next.min(read));
+	end.checked_sub(span(frames, sample_rate)).unwrap_or(end)
 }
 
 /// End capture on a fatal stream error. One the stream survives, such as an overrun, may still
@@ -996,7 +1047,7 @@ mod tests {
 		drop(old_reader);
 
 		fail(&old_errors, "stale");
-		new_samples.write_f32(&[1.0], None);
+		new_samples.write_f32(&[1.0], Instant::now());
 		let samples = new_reader.read().await.unwrap().unwrap();
 		assert_eq!(samples.data, vec![1.0]);
 	}
@@ -1031,10 +1082,10 @@ mod tests {
 	#[tokio::test]
 	async fn a_survived_overrun_marks_the_next_buffer_as_a_gap() {
 		let (mut samples, errors, mut reader) = reader();
-		samples.write_f32(&[1.0], None);
+		samples.write_f32(&[1.0], Instant::now());
 		stream_err(&errors, &samples.gap(), cpal::Error::new(cpal::ErrorKind::Xrun));
-		samples.write_f32(&[2.0], None);
-		samples.write_f32(&[3.0], None);
+		samples.write_f32(&[2.0], Instant::now());
+		samples.write_f32(&[3.0], Instant::now());
 
 		let gaps: Vec<bool> = [
 			reader.read().await.unwrap().unwrap(),
@@ -1052,30 +1103,104 @@ mod tests {
 		cpal::StreamInstant::from_millis(millis)
 	}
 
+	/// A callback the host timestamp cannot place, even one larger than a pool buffer, ends
+	/// where it arrived, so no piece of it reads as captured after the arrival and an unmute
+	/// after it skips all of it.
+	#[tokio::test]
+	async fn an_unplaceable_callback_ends_where_it_arrived() {
+		let mut clock = StreamClock::new(Layout {
+			sample_rate: 48_000,
+			channels: 1,
+		});
+		// A capture mark after the callback names no capture instant.
+		let info = cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+			callback: stream(10),
+			capture: stream(11),
+		});
+		let (mut writer, _errors, mut reader) = reader();
+		let arrived = Instant::now().saturating_add(Duration::from_secs(1));
+		// Two pool buffers, 170.666 ms at 48 kHz.
+		let input = vec![0.25f32; 8_192];
+		writer.write_f32(&input, clock.capture(&info, arrived, input.len()));
+
+		let first = reader.rx.recv().await.unwrap();
+		let second = reader.rx.recv().await.unwrap();
+		assert_eq!(
+			first.captured,
+			arrived.checked_sub(Duration::from_micros(170_666)).unwrap()
+		);
+		assert_eq!(
+			second.captured,
+			first.captured.saturating_add(Duration::from_micros(85_333))
+		);
+		assert!(
+			second.captured < arrived,
+			"the callback's tail reads as captured after it arrived"
+		);
+	}
+
+	/// A buffer without a capture time ends when it was read, or where the next one starts
+	/// if that is earlier.
+	#[test]
+	fn an_unstamped_buffer_ends_by_its_read_and_the_next_buffer() {
+		let read = Instant::now().saturating_add(Duration::from_secs(1));
+		let ten = Duration::from_millis(10);
+		assert_eq!(unstamped(read, None, 480, 48_000), read.checked_sub(ten).unwrap());
+		let next = read.checked_sub(ten * 5).unwrap();
+		assert_eq!(unstamped(read, Some(next), 480, 48_000), next.checked_sub(ten).unwrap());
+		assert_eq!(
+			unstamped(read, Some(read.saturating_add(ten)), 480, 48_000),
+			read.checked_sub(ten).unwrap()
+		);
+		assert_eq!(unstamped(read, None, 480, 0), read, "a buffer of no rate has no length");
+	}
+
 	#[test]
 	fn a_capture_timestamp_is_the_first_sample_not_the_callback() {
 		let now = Instant::now();
-		let placed = StreamClock::default().place(stream(1_000), stream(980), now).unwrap();
+		let placed = StreamClock::default()
+			.place(stream(1_000), stream(980), now, Duration::ZERO)
+			.unwrap();
 		assert_eq!(now - placed, Duration::from_millis(20));
+	}
+
+	/// A host that marks the capture nearer the callback than the buffer is long would place
+	/// the buffer's tail after it arrived, so it is placed to end at the arrival instead.
+	#[test]
+	fn a_buffer_ends_no_later_than_its_arrival() {
+		let now = Instant::now().saturating_add(Duration::from_secs(1));
+		let length = Duration::from_millis(10);
+		let placed = StreamClock::default().place(stream(1_000), stream(996), now, length);
+		assert_eq!(placed, now.checked_sub(length));
+
+		let placed = StreamClock::default().place(stream(1_000), stream(980), now, length);
+		assert_eq!(placed, now.checked_sub(Duration::from_millis(20)));
 	}
 
 	#[test]
 	fn a_capture_mark_after_the_callback_is_unusable() {
 		let now = Instant::now();
-		assert!(StreamClock::default().place(stream(10), stream(11), now).is_none());
+		assert!(
+			StreamClock::default()
+				.place(stream(10), stream(11), now, Duration::ZERO)
+				.is_none()
+		);
 	}
 
 	#[test]
 	fn an_uptime_sized_capture_delay_is_unusable() {
 		let now = Instant::now();
-		let placed = StreamClock::default().place(stream(60_000), cpal::StreamInstant::ZERO, now);
+		let placed = StreamClock::default().place(stream(60_000), cpal::StreamInstant::ZERO, now, Duration::ZERO);
 		assert!(placed.is_none());
 	}
 
 	#[test]
 	fn a_zero_capture_delay_stamps_the_callback() {
 		let now = Instant::now();
-		assert_eq!(StreamClock::default().place(stream(5), stream(5), now), Some(now));
+		assert_eq!(
+			StreamClock::default().place(stream(5), stream(5), now, Duration::ZERO),
+			Some(now)
+		);
 	}
 
 	/// A callback the scheduler runs late is placed where the stream clock says its samples
@@ -1086,11 +1211,19 @@ mod tests {
 		let mut clock = StreamClock::default();
 		for millis in [0, 10, 20] {
 			let at = start.saturating_add(Duration::from_millis(millis));
-			assert_eq!(clock.place(stream(millis), stream(millis), at), Some(at));
+			assert_eq!(
+				clock.place(stream(millis), stream(millis), at, Duration::ZERO),
+				Some(at)
+			);
 		}
 
 		// Captured at 25 ms, stamped by the host at 30 ms, run at 55 ms.
-		let placed = clock.place(stream(30), stream(25), start.saturating_add(Duration::from_millis(55)));
+		let placed = clock.place(
+			stream(30),
+			stream(25),
+			start.saturating_add(Duration::from_millis(55)),
+			Duration::ZERO,
+		);
 		let creep = Duration::from_millis(10) / MAX_DRIFT;
 		assert_eq!(
 			placed,
@@ -1098,7 +1231,10 @@ mod tests {
 		);
 
 		let on_time = start.saturating_add(Duration::from_millis(40));
-		assert_eq!(clock.place(stream(40), stream(40), on_time), Some(on_time));
+		assert_eq!(
+			clock.place(stream(40), stream(40), on_time, Duration::ZERO),
+			Some(on_time)
+		);
 	}
 
 	/// An open's first callback has nothing to predict it, so a late one is placed at its run
@@ -1108,10 +1244,13 @@ mod tests {
 		let start = Instant::now();
 		let mut clock = StreamClock::default();
 		let late = start.saturating_add(Duration::from_millis(30));
-		assert_eq!(clock.place(stream(0), stream(0), late), Some(late));
+		assert_eq!(clock.place(stream(0), stream(0), late, Duration::ZERO), Some(late));
 
 		let on_time = start.saturating_add(Duration::from_millis(40));
-		assert_eq!(clock.place(stream(40), stream(40), on_time), Some(on_time));
+		assert_eq!(
+			clock.place(stream(40), stream(40), on_time, Duration::ZERO),
+			Some(on_time)
+		);
 	}
 
 	/// A stream clock running slower than `Instant`, within the drift bound, is followed instead
@@ -1123,7 +1262,10 @@ mod tests {
 		// 500 ppm slow: 10 ms on the stream clock is 10.005 ms of `Instant`.
 		for index in 0..10_000u64 {
 			let at = start.saturating_add(Duration::from_micros(10_005 * index));
-			assert_eq!(clock.place(stream(10 * index), stream(10 * index), at), Some(at));
+			assert_eq!(
+				clock.place(stream(10 * index), stream(10 * index), at, Duration::ZERO),
+				Some(at)
+			);
 		}
 	}
 

@@ -104,6 +104,12 @@ name = "announce"
 harness = false
 required-features = ["fuzz"]
 
+# Reaches a lite-07 session's route layer through the `fuzz` module.
+[[bench]]
+name = "claims"
+harness = false
+required-features = ["fuzz"]
+
 # Reaches the crate-private session snapshot through the `fuzz` module.
 [[bench]]
 name = "synced"

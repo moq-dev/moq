@@ -96,7 +96,7 @@ use kio::clock::Instant;
 
 use crate::Path;
 
-use super::prefix::{ancestors, below, within_any, within_set};
+use super::prefix::{ancestors, below, heads, within_any, within_set};
 use super::reader::Reader;
 use super::{Error, Event, Id, Item, Key, MAX_COST, MAX_HOPS, Metric, Rev, Shown};
 
@@ -1340,28 +1340,41 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// tree or nothing, since it forwards for every node behind it.
 	pub fn edit(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
 		let state = self.peers.get(&peer).ok_or(Error::UnknownNeighbor)?;
-		let old = state.asks.clone();
-		let mut new = old.clone();
+		// Checked against what the edit changes alone: the prefixes asked for already never
+		// nest, so an edit costs what it carries, however many the peer asks for.
+		let asks = &state.asks;
+		let mut removing: BTreeSet<&str> = BTreeSet::new();
 		for prefix in &edit.remove {
-			if !new.remove(prefix) {
+			if !asks.contains(prefix) || !removing.insert(prefix.as_str()) {
 				return Err(Error::UnknownPrefix);
 			}
 		}
+		let held = |prefix: &str| asks.contains(prefix) && !removing.contains(prefix);
+		let mut adding: BTreeSet<Path> = BTreeSet::new();
 		for prefix in &edit.add {
-			if within_any(prefix, &new) || within_set(&new, prefix).next().is_some() {
+			let above = heads(prefix).any(|head| held(head) || adding.contains(head));
+			let below = within_set(asks, prefix).any(|below| !removing.contains(below.as_str()))
+				|| within_set(&adding, prefix).next().is_some();
+			if above || below {
 				return Err(Error::Nested);
 			}
-			new.insert(prefix.clone());
+			adding.insert(prefix.clone());
 		}
+		let was_empty = asks.is_empty();
+		let is_empty = asks.len() - removing.len() + adding.len() == 0;
 		let routing = state.routing().is_some();
-		if routing && !new.is_empty() && new != BTreeSet::from([Path::empty()]) {
+		let whole = asks.len() - removing.len() + adding.len() == 1 && (held("") || adding.contains(""));
+		if routing && !is_empty && !whole {
 			return Err(Error::Partial);
 		}
 		self.out.push((peer, Msg::Edited));
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
-		state.asks = new.clone();
+		for prefix in &edit.remove {
+			state.asks.remove(prefix);
+		}
+		state.asks.extend(adding);
 		if routing {
-			match (old.is_empty(), new.is_empty()) {
+			match (was_empty, is_empty) {
 				(true, false) => {
 					self.routing.insert(peer);
 					self.fresh.insert(peer);

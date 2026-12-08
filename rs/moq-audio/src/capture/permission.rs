@@ -48,8 +48,11 @@ const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Trigger the system prompt and await the user's answer. Unbundled CLIs usually
 /// get auto-denied without UI, which we surface as the same clear error.
+///
+/// A plain fn so the future holds only the reply channel, not `media`, which is
+/// not `Sync`.
 #[cfg(target_os = "macos")]
-async fn request_access(media: &objc2_av_foundation::AVMediaType) -> Result<(), Error> {
+fn request_access(media: &objc2_av_foundation::AVMediaType) -> impl Future<Output = Result<(), Error>> + Send + use<> {
 	use std::sync::Mutex;
 
 	use objc2_av_foundation::AVCaptureDevice;
@@ -58,22 +61,26 @@ async fn request_access(media: &objc2_av_foundation::AVMediaType) -> Result<(), 
 	// queue. Bridge it to a oneshot we await, so the prompt doesn't block a
 	// runtime worker and a cancelled capture drops cleanly mid-prompt.
 	let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-	let tx = Mutex::new(Some(tx));
-	let handler = block2::RcBlock::new(move |granted: objc2::runtime::Bool| {
-		if let Some(tx) = tx.lock().unwrap().take() {
-			let _ = tx.send(granted.as_bool());
+	// The completion block is not `Send`; scope it so it is released before the await.
+	{
+		let tx = Mutex::new(Some(tx));
+		let handler = block2::RcBlock::new(move |granted: objc2::runtime::Bool| {
+			if let Some(tx) = tx.lock().unwrap().take() {
+				let _ = tx.send(granted.as_bool());
+			}
+		});
+		unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
+	}
+
+	async move {
+		match kio::clock::timeout(PROMPT_TIMEOUT, rx).await {
+			Ok(Ok(true)) => Ok(()),
+			Ok(Ok(false)) => Err(denied()),
+			// Prompt dismissed without a decision, or the callback never fired within
+			// the window: don't hard-fail, fall through to the stream open and let the
+			// first-buffer timeout catch a real hang.
+			Ok(Err(_)) | Err(_) => Ok(()),
 		}
-	});
-
-	unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
-
-	match kio::clock::timeout(PROMPT_TIMEOUT, rx).await {
-		Ok(Ok(true)) => Ok(()),
-		Ok(Ok(false)) => Err(denied()),
-		// Prompt dismissed without a decision, or the callback never fired within
-		// the window: don't hard-fail, fall through to the stream open and let the
-		// first-buffer timeout catch a real hang.
-		Ok(Err(_)) | Err(_) => Ok(()),
 	}
 }
 

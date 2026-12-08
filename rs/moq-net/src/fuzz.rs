@@ -21,6 +21,9 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
+/// Lite-07 claims and request edits for the claims bench.
+#[cfg(feature = "fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -1110,6 +1113,19 @@ impl ProbeTarget {
 			std::task::Poll::Ready(target) => Some(target.as_bps()),
 			std::task::Poll::Pending => None,
 		}
+	}
+}
+
+/// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
+/// counts the subscription as its own reader, for the bandwidth bench.
+pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
+	let scope = crate::stats::Session::default()
+		.with_audience(allocator.audience())
+		.egress(crate::Path::default());
+	let pending = track.consume().with_stats(scope).subscribe(None).into_inner();
+	match pending.poll_ok(&kio::Waiter::noop()) {
+		std::task::Poll::Ready(Ok(subscriber)) => subscriber,
+		_ => panic!("a local track resolves at once"),
 	}
 }
 

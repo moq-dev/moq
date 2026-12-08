@@ -71,6 +71,8 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod opus;
 mod pcm;
 mod resample;

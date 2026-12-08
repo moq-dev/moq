@@ -71,7 +71,10 @@ scopes tenants by hostname can read `host`; it is just as client-chosen.
 `{"reason":"expired","root":"rooms/123","tier":"edge"}`. The reason is
 `refused`, `forbidden`, `expired`, or `malformed` (the token does not parse);
 unknown reason strings read as `refused`.
-A legacy plain-text 401 or 403 still reads as `refused`. Optional `root` and
+A 401 without a JSON reason reads as `refused` (no valid credential), and a 403
+without one as `forbidden` (a valid credential that does not reach this path).
+An auth server that answers a plain 403 for a credential it cannot verify is
+counted as `forbidden`: answer 401 or a JSON `reason` instead. Optional `root` and
 `tier` attribute refusal counters, with an absent tier using the default.
 Only name a root from a verified credential, including an expired token whose
 signature and key scope were verified. Never copy the unverified dialed path
@@ -79,7 +82,7 @@ into `root`: that would let callers create unbounded stats entries.
 Anything else,
 including a timeout, refuses and logs an error, so
 nothing is admitted because the server was down. A grant that names nothing
-refuses, and so does one already expired: expiry is exact, with no grace for
+refuses as `forbidden`, and one already expired refuses as `expired`: expiry is exact, with no grace for
 clock skew, so keep the auth server's clock in sync. A 2xx the relay cannot
 read or accept (an unknown field, a `revalidate` without `expires`, an invalid
 `tier` or `label`) is logged as the server's fault and refuses the session for
@@ -544,7 +547,26 @@ admissions itself, without the HTTP: leave `[auth]` empty and take
 refusal. Pass the shared `moq_auth::Refusal` in `auth::Error::Refused` to
 `Admission::refuse`, using the same verified-root rule as an HTTP server.
 A fixed lease never changes; a `lease::Producer` the application keeps
-re-checks, updates, and revokes on its own clock. The relay still closes the
+re-checks, updates, and revokes on its own clock. Revoking a connection's
+lease with `lease::Reason::Reconnect` asks the session to move to a fresh one
+instead, such as when a bound on its lifetime is reached or its credential must
+be presented again, and `revoke` returns `Reconnect` as the lease's end unless
+the session closed it first, in which case it returns the session's reason.
+While the connection credential is still in the session, the relay sends a
+GOAWAY pointing back at itself and keeps serving the session on its current
+grant, in-band credentials included, as a shutdown drains it, until the client
+leaves or the drain deadline passes: `drain_timeout` from the revocation, or
+the deadline of a shutdown already under way. At a zero `drain_timeout` the
+session closes at once with `GoawayTimeout`, likely before the GOAWAY reaches
+the client. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
+to the same deadline and then closed, as in a shutdown drain. The connection
+grant's `expires` does not cut that drain short, though a request token's grant
+still ends its request at its own `expires`. Once the connection credential has
+left the session, for example because its grant expired while in-band
+credentials kept the session open, a later `Reconnect` on it drains nothing.
+Revoking an in-band credential's lease with `Reconnect` withdraws only that
+credential, as any other reason does, unless it is the last credential holding
+the session, which then drains the same way. Otherwise the relay closes the
 session at the grant's `expires`, and a connection whose admission is still
 unanswered at its `listen.timeout` handshake deadline is closed; a token
 presented in band is refused after ten seconds. `Admission::attached()` marks a token presented

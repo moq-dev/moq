@@ -1941,6 +1941,8 @@ fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>>
 pub struct Producer {
 	handle: Handle,
 	stats: stats::Meter,
+	/// The track's timeline at ingest, which a live group's frames sample.
+	timing: stats::Timing,
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2150,6 +2152,7 @@ impl Producer {
 				alive,
 			},
 			stats: stats::Meter::default(),
+			timing: stats::Timing::default(),
 		}
 	}
 
@@ -2166,6 +2169,13 @@ impl Producer {
 	/// written. Called by a tagged [`track::Producer`] when it creates the group.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter.with_group();
+		self
+	}
+
+	/// Sample the track's ingress `timing` with this group's frames: only a live group
+	/// does, since a fetched one arrives behind the track's clock by design.
+	pub(super) fn with_timing(mut self, timing: stats::Timing) -> Self {
+		self.timing = timing;
 		self
 	}
 
@@ -2284,6 +2294,9 @@ impl Producer {
 			Stored::Header { size, fields } => (Bytes::new(), Some(size), fields),
 		};
 		let timestamp = self.handle.track.rescale_in(timestamp, self.handle.info.start)?;
+		if declared.is_none() {
+			self.stats.opened(&self.timing, self.handle.info.start, timestamp);
+		}
 		if payload.len() as u64 > MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
@@ -2312,10 +2325,11 @@ impl Producer {
 		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
 		state.trim(size.saturating_add(metadata_bytes));
 		let inflated = if state.sized() { inflated } else { 0 };
+		let created = super::clock::now();
 		let frame = Cached {
 			timestamp,
 			payload: payload.into(),
-			created: super::clock::now(),
+			created,
 		};
 		let object_id = fields.as_ref().map_or(state.next_index as u64, |fields| fields.id);
 		let mut entry = Entry {
@@ -2327,6 +2341,9 @@ impl Producer {
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
 			return Err(self.abort_conflict(state, err));
+		}
+		if declared.is_none() {
+			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		}
 		if metadata_bytes > 0 {
 			state.relay().bytes += metadata_bytes;
@@ -2364,6 +2381,8 @@ impl Producer {
 		if declared.is_none() {
 			self.stats.frames(1);
 			self.stats.bytes(size);
+			self.stats
+				.completed(&self.timing, self.handle.info.start, timestamp, size, created);
 		}
 		Ok(())
 	}
@@ -2571,6 +2590,7 @@ impl Producer {
 	fn open_frame(&mut self, header: frame::Header) -> Result<(frame::Info, FrameBuf, Option<frame::Admission>)> {
 		let frame = header.info;
 		let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
+		self.stats.opened(&self.timing, self.handle.info.start, timestamp);
 		check_size(frame.size, header.inflated)?;
 		// Only a compressed group takes a stored slice, and every frame a local producer
 		// streams into one is plain until it commits.
@@ -2617,6 +2637,7 @@ impl Producer {
 			}
 			None => FrameBuf::admitted(frame.size as usize, self.handle.cache.frames()),
 		};
+		self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		let now = state.charge.record_write();
 		state.partial = Some(Partial {
 			timestamp,
@@ -2731,6 +2752,7 @@ impl Producer {
 		}
 		// Stamped once readable, so a slow DEFLATE above counts against its lateness.
 		frame.created = super::clock::now();
+		let arrived = (frame.timestamp, frame.payload.len() as u64, frame.created);
 		let owner = partial
 			.as_ref()
 			.filter(|partial| !partial.scratch && state.content.is_some())
@@ -2760,6 +2782,9 @@ impl Producer {
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt and age idle content out, reusing the tick above.
 		self.handle.cache.settle(now);
+		let (timestamp, bytes, created) = arrived;
+		self.stats
+			.completed(&self.timing, self.handle.info.start, timestamp, bytes, created);
 		Ok(())
 	}
 
@@ -3844,14 +3869,34 @@ impl Handle {
 		}
 	}
 
-	/// Pin the group while a fill holds it for a reader, or stop: see [`cache::Charge::hold`].
-	/// Through a read guard, so holding wakes no consumer.
-	pub(super) fn cache_hold(&self, held: bool) {
-		let state = self.state.read();
-		state.charge.hold(held);
-		// Frames a sibling copy wrote first bill that copy, so it is held with this one.
-		if let Some(content) = &state.content {
-			content.siblings.update(&state.charge);
+	/// Mark the group as a fill holding it, a consumer pinning it, or its track's floor keeping
+	/// it does, or stop: see [`cache::Charge::mark`]. A fill's hold goes through a read guard,
+	/// so holding wakes no consumer; a pin or floor moves the group's access sample, which
+	/// takes the write guard, as demoting does. A no-op once the group is closed, whose
+	/// charge cleared every mark.
+	pub(super) fn cache_mark(&self, mark: cache::Mark, on: bool) {
+		match mark {
+			cache::Mark::Held => {
+				let state = self.state.read();
+				state.charge.hold(on);
+				// Frames a sibling copy wrote first bill that copy, so it is marked with this one.
+				if let Some(content) = &state.content {
+					content.siblings.update(&state.charge);
+				}
+			}
+			cache::Mark::Pinned | cache::Mark::Floor => {
+				// Marks change only under the track lock, so a copy already as asked takes no
+				// write, which would wake its readers: removing a slot clears every mark.
+				if self.state.read().charge.marked(mark) == on {
+					return;
+				}
+				if let Ok(mut state) = self.state.write() {
+					state.charge.mark(mark, on);
+					if let Some(content) = &state.content {
+						content.siblings.update(&state.charge);
+					}
+				}
+			}
 		}
 	}
 

@@ -179,6 +179,49 @@ class ArchLintTest(unittest.TestCase):
             ],
         )
 
+    def test_workspace_inheritance(self):
+        inherit = {
+            "Cargo.toml": BASE["Cargo.toml"]
+            + '[workspace.dependencies]\nkio = { path = "rs/kio" }\nkio-macros = { path = "rs/kio/macros" }\n',
+            "rs/kio/Cargo.toml": package("kio", "[dependencies]\nkio-macros = { workspace = true }\n"),
+            "rs/moq-net/Cargo.toml": package("moq-net", "[dependencies]\nkio = { workspace = true }\n"),
+            "rs/moq-relay/Cargo.toml": BASE["rs/moq-relay/Cargo.toml"].replace(
+                'kio = { path = "../kio" }', "kio = { workspace = true }"
+            ),
+        }
+        relay = inherit["rs/moq-relay/Cargo.toml"]
+        self.assertEqual(self.run_arch(inherit), [])
+
+        # A member that pins the dependency itself fails.
+        errors = self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": BASE["rs/moq-relay/Cargo.toml"]})
+        self.assertEqual(
+            errors, ["error: rs/moq-relay/Cargo.toml: [dependencies] `kio` must use `{ workspace = true }`"]
+        )
+
+        # Path-only dev-dependencies are exempt; a versioned one is not.
+        dev = relay + '[dev-dependencies]\nkio-macros = { path = "../kio/macros" }\n'
+        self.assertEqual(self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev}), [])
+        dev = dev.replace('{ path = "../kio/macros" }', '{ version = "0.0.0", path = "../kio/macros" }')
+        errors = self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev})
+        self.assertEqual(
+            errors, ["error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must use `{ workspace = true }`"]
+        )
+
+        # Target-specific tables are checked too.
+        hang = package("hang", "[target.'cfg(unix)'.dependencies]\nkio-macros = { path = \"../kio/macros\" }\n")
+        errors = self.run_arch(inherit | {"rs/hang/Cargo.toml": hang})
+        self.assertEqual(
+            errors,
+            [
+                "error: rs/hang/Cargo.toml: [target.'cfg(unix)'.dependencies] `kio-macros` "
+                "must use `{ workspace = true }`"
+            ],
+        )
+
+        # Turning off default features the root entry keeps is exempt, since inheritance cannot express it.
+        hang = package("hang", '[dependencies]\nkio-macros = { path = "../kio/macros", default-features = false }\n')
+        self.assertEqual(self.run_arch(inherit | {"rs/hang/Cargo.toml": hang}), [])
+
 
 if __name__ == "__main__":
     unittest.main()

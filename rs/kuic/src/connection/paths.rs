@@ -1,12 +1,15 @@
-use std::{cmp, net::SocketAddr};
+use std::{cmp, collections::VecDeque, mem, net::SocketAddr};
 
 use tracing::trace;
 
 use super::{
+	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
+	route::Route,
 	spaces::{PacketSpace, SentPacket},
+	timer::{PathTimer, PathTimerTable},
 };
-use crate::{Duration, Instant, TIMER_GRANULARITY, congestion, packet::SpaceId, transport};
+use crate::{ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, packet::SpaceId, transport};
 
 use qlog::events::{ExData, quic::RecoveryMetricsUpdated};
 
@@ -178,6 +181,12 @@ impl PathData {
 		self.mtud.current_mtu()
 	}
 
+	/// Whether the congestion window has no room for another datagram
+	pub(super) fn window_full(&self) -> bool {
+		let room = self.congestion.window().saturating_sub(self.in_flight.bytes);
+		room < u64::from(self.current_mtu())
+	}
+
 	/// Account for transmission of `packet` with number `pn` in `space`
 	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
 		self.in_flight.insert(&packet);
@@ -224,6 +233,213 @@ impl PathData {
 
 	pub(super) fn generation(&self) -> u64 {
 		self.generation
+	}
+}
+
+/// A path of the connection: loss recovery, congestion, and the 4-tuple it runs on
+///
+/// Without multipath, path 0 is the only one, and the connection runs exactly as RFC 9000 has it.
+pub(super) struct Path<R: Route> {
+	/// The 4-tuple it runs on now
+	pub(super) data: PathData,
+	/// The 4-tuple before a migration and the CID it used, boxed since most paths never migrate
+	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
+	pub(super) timers: PathTimerTable,
+	/// Responses to PATH_CHALLENGE frames received on it
+	pub(super) responses: PathResponses,
+	/// The number of times a PTO has been sent without receiving an ack.
+	pub(super) pto_count: u32,
+	/// Whether a packet from the peer has authenticated on it since its last ack-eliciting 1-RTT
+	/// packet went out. Kept in event order: a packet handled and one sent in the same poll share
+	/// an instant.
+	pub(super) heard_since_sent: bool,
+	/// A probe timed out with the peer unheard since the packet it probed for went out, so the
+	/// path may have been down: the next packet heard brings the next probe forward.
+	pub(super) probe_when_heard: bool,
+	/// Whether the most recently received packet had an ECN codepoint set
+	pub(super) receiving_ecn: bool,
+	/// Whether the last transmit on it ran out of data because there was no outgoing application
+	/// data
+	pub(super) app_limited: bool,
+	/// Outgoing spin bit state
+	pub(super) spin: bool,
+	/// A PING-only probe is owed that skips the congestion window and pacer
+	pub(super) keep_alive_probe: bool,
+	/// The time we send next bundled ACK
+	///
+	/// The goal is to wait long enough for the peer to acknowledge our previous bundled ACK (see
+	/// `next_bundled_ack_delay`). A packet-count threshold would over- or under-shoot this
+	/// depending on how fast we happen to be sending, so a time threshold is used instead.
+	pub(super) next_bundled_ack_time: Option<Instant>,
+	/// Since when its congestion controller has held back data ready to send, and how
+	pub(super) congestion_wait: Option<(Instant, CongestionLimit)>,
+	/// The packet numbers of the latest [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES)
+	/// keep-alive probes, oldest first; the next one forgets the oldest, so a peer that never
+	/// acknowledges leaves no more than that many in the sent history
+	pub(super) keep_alive_probes_sent: VecDeque<u64>,
+	pub(super) stats: PathStats,
+	/// What only its route keeps
+	pub(super) route: R::PathState,
+}
+
+/// What a route keeps for each path beyond what every route does
+pub(crate) trait PathState: std::fmt::Debug {
+	fn new(now: Instant) -> Self;
+	/// Whether the path may still carry packets
+	fn is_open(&self) -> bool;
+	/// An authenticated packet arrived on the path at `now`
+	fn on_heard(&mut self, now: Instant);
+	/// When the peer was last heard on the path, given when it was on any, `connection`
+	fn heard(&self, connection: Instant) -> Instant;
+	/// The earliest of the route's own timers for the path
+	fn next_timeout(&self) -> Option<Instant>;
+	/// Stop the route's own timers for the path
+	fn stop_timers(&mut self);
+}
+
+/// A one-path connection keeps nothing more: its one path is open while the connection lives
+/// and is heard whenever the connection is
+impl PathState for () {
+	#[inline(always)]
+	fn new(_: Instant) -> Self {}
+
+	#[inline(always)]
+	fn is_open(&self) -> bool {
+		true
+	}
+
+	#[inline(always)]
+	fn on_heard(&mut self, _: Instant) {}
+
+	#[inline(always)]
+	fn heard(&self, connection: Instant) -> Instant {
+		connection
+	}
+
+	#[inline(always)]
+	fn next_timeout(&self) -> Option<Instant> {
+		None
+	}
+
+	#[inline(always)]
+	fn stop_timers(&mut self) {}
+}
+
+impl<R: Route> Path<R> {
+	pub(super) fn new(data: PathData, route: R::PathState) -> Self {
+		Self {
+			data,
+			prev: None,
+			timers: PathTimerTable::default(),
+			responses: PathResponses::default(),
+			pto_count: 0,
+			heard_since_sent: false,
+			probe_when_heard: false,
+			receiving_ecn: false,
+			app_limited: false,
+			spin: false,
+			keep_alive_probe: false,
+			next_bundled_ack_time: None,
+			congestion_wait: None,
+			keep_alive_probes_sent: VecDeque::new(),
+			stats: PathStats::default(),
+			route,
+		}
+	}
+
+	/// Whether it may still carry packets: always without multipath
+	#[inline(always)]
+	pub(super) fn is_open(&self) -> bool {
+		self.route.is_open()
+	}
+
+	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
+	/// there, otherwise the current one
+	pub(super) fn sent_data(&mut self, generation: u64) -> &mut PathData {
+		match self.prev.as_deref_mut() {
+			Some((_, prev)) if prev.generation() == generation => prev,
+			_ => &mut self.data,
+		}
+	}
+
+	/// Update counters to account for a packet becoming acknowledged, lost, or abandoned
+	pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
+		// Visit the 4-tuples from newest to oldest to find the one `packet` was sent on
+		if !self.data.remove_in_flight(packet)
+			&& let Some((_, prev)) = self.prev.as_deref_mut()
+		{
+			prev.remove_in_flight(packet);
+		}
+	}
+
+	/// Take `info`, which the peer acknowledged, out of flight, returning what the congestion
+	/// controller hears of it
+	///
+	/// It hears nothing while the current 4-tuple validates, so the ACKs of older ones still coming
+	/// in are ignored, nor of a packet another 4-tuple sent, which carries that one's state.
+	pub(super) fn on_acked(&mut self, info: &SentPacket, received: Option<Duration>) -> Option<congestion::Acked> {
+		self.remove_in_flight(info);
+		info.congestion
+			.filter(|_| self.data.challenge.is_none() && info.path_generation == self.data.generation())
+			.map(|packet| {
+				let mut acked = congestion::Acked::new(info.time_sent, info.size, packet);
+				acked.received = received;
+				acked
+			})
+	}
+
+	/// Heard from the peer at its current address: a probe timeout that waited for that fires now
+	///
+	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_BACKOFF_EXPONENT` times
+	/// its base, so after an outage the backed-off timer can leave a path that is back idle for
+	/// seconds. A packet that acknowledged anything new has already reset the backoff, and one
+	/// that migrated the connection left a path with nothing in flight to probe for.
+	pub(super) fn on_heard(&mut self, now: Instant, closed: bool) {
+		self.heard_since_sent = true;
+		if mem::take(&mut self.probe_when_heard)
+			&& self.pto_count > 0
+			&& self.data.in_flight.ack_eliciting > 0
+			&& !closed
+		{
+			self.timers.set(PathTimer::LossDetection, now);
+		}
+	}
+
+	/// Accrue the congestion wait up to `now`, ending it once its limit clears or at `end`, as
+	/// when the 4-tuple that imposed it is replaced
+	pub(super) fn observe_congestion(&mut self, now: Instant, end: bool) {
+		if let Some((since, limit)) = self.congestion_wait {
+			// A wait ends once its limit clears, whether or not a transmit follows at once, as
+			// one may not while a driver's send buffers are full.
+			let (until, cleared) = match limit {
+				CongestionLimit::Window => (now, end || !self.data.window_full()),
+				CongestionLimit::Pacing { until } => (now.min(until), end || now >= until),
+			};
+			let total = match limit {
+				CongestionLimit::Window => &mut self.stats.cwnd_blocked,
+				CongestionLimit::Pacing { .. } => &mut self.stats.pacing_blocked,
+			};
+			*total += until.saturating_duration_since(since);
+			self.congestion_wait = (!cleared).then_some((until, limit));
+		}
+	}
+
+	/// The earliest of its timers, if any is set
+	#[inline]
+	pub(super) fn next_timeout(&self) -> Option<Instant> {
+		let route = self.route.next_timeout();
+		match self.timers.next_timeout() {
+			Some(at) => Some(route.map_or(at, |route| route.min(at))),
+			None => route,
+		}
+	}
+
+	/// Stop each of its timers
+	pub(super) fn stop_timers(&mut self) {
+		for timer in PathTimer::VALUES {
+			self.timers.stop(timer);
+		}
+		self.route.stop_timers();
 	}
 }
 
