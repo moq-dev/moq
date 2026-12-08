@@ -30,9 +30,9 @@ appears until the second policy needs one.
 
 Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ extend this quest to
 explicitly compare stream-pinned scheduling against packet-level striping on
-unequal-RTT links, and keep NAT mappings refreshed on active unidirectional
-paths when return ACKs ride a faster path (rejected: leaving stream affinity out
-of the striping comparison; dropping active-path NAT keep-alive).
+unequal-RTT links, and count cross-path `PATH_ACK`s toward per-path liveness
+when return ACKs ride a faster path (rejected: leaving stream affinity out of
+the striping comparison; dropping cross-path liveness).
 
 What needs judgment, to settle by measurement rather than up front:
 
@@ -46,10 +46,14 @@ What needs judgment, to settle by measurement rather than up front:
   80 ms into 80 ms without paying [redundancy](/quest/m4/quic-multipath-redundancy.md)'s
   2x byte overhead.
 - Acknowledgments go on the fastest live path, so one slow path does not
-  delay the others' loss detection. Because an active slower upload path then
-  carries outgoing packets without seeing return ACKs on its own tuple, ensure
-  active unidirectional paths also keep their NAT bindings refreshed (not only
-  `Backup` paths) so a quiet return direction cannot silently drop the path.
+  delay the others' loss detection. Outbound data on an active slower upload
+  path already refreshes its NAT mapping, but because `core.md` resets a path's
+  idle/stale deadline only when a packet is received on that path, routing all
+  `PATH_ACK`s over the fastest path would starve the slower path's liveness and
+  mark it `Stale` (and PINGs on the slower path would not help if their ACKs
+  also returned on the fastest path). Count a `PATH_ACK` acknowledging packets
+  sent on path P, received on any path, as liveness (resetting stale/idle) for
+  path P; keep NAT keep-alive PINGs for `Backup` paths only.
 - Pacing and bandwidth probing (`bandwidth_probe.rs`) run per path.
 - The receiver's reassembly is bounded as today; reordering across paths
   must not grow what a peer can make it hold.

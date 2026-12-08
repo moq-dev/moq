@@ -121,10 +121,18 @@ What stays here, already built on the PR and reviewed there:
   the endpoint, and frames convert at the boundary, and on the one-path
   route anything but path 0 is the unknown-path error.
 - **No silent `receive_timestamps` mismatch** (decided 2026-12-08, maintainer,
-  `/quest-plan`): ✅ fail loud in `kuic::transport::Config` validation when both
-  `max_paths > 0` and `receive_timestamps.is_some()` are set, until
-  [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md) lands
-  (rejected: silently ignoring `receive_timestamps` on `Conn<Many>`).
+  `/quest-plan`): ✅ fail loud in `kuic::client::Config` validation when a
+  client configures both `max_paths > 0` and `receive_timestamps.is_some()`
+  (since ClientHello sends both parameters before knowing whether the server
+  accepts multipath), while allowing `kuic::server::Config` to set both so a
+  multipath-enabled relay keeps `receive_timestamps` on every single-path
+  `Conn<One>` connection and suppresses `receive_timestamps` per connection
+  when promoting to `Conn<Many>` (clearing `receive_timestamps::Log` on
+  `Conn<Many>` until [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md)
+  lands; note that `rustls::quic::ServerConnection::new` serializes server
+  transport parameters before parsing ClientHello). Rejected: failing loud on
+  server endpoint configs, which breaks single-path `Conn<One>` receive
+  timestamps on multipath relays; silently allowing clients to combine both.
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one verifies it under
