@@ -20,6 +20,7 @@ use crate::{
 	crypto::Keys,
 	frame,
 	packet::{PacketNumber, SpaceId},
+	path::Id as PathId,
 	range_set::ArrayRangeSet,
 	shared::IssuedCid,
 };
@@ -79,9 +80,9 @@ pub(super) struct PacketSpace {
 }
 
 impl PacketSpace {
-	/// The bytes a 1-RTT packet spends on its header and AEAD tag, for this space's keys,
-	/// `rem_cids`' active CID, and `pn`, or the largest packet number encoding without one
-	pub(super) fn overhead_1rtt(&self, rem_cids: &CidQueue, pn: Option<u64>) -> usize {
+	/// The bytes a 1-RTT packet spends on its header and AEAD tag, for this space's keys, a
+	/// `cid_len`-byte connection ID, and `pn`, or the largest packet number encoding without one
+	pub(super) fn overhead_1rtt(&self, cid_len: usize, pn: Option<u64>) -> usize {
 		let pn_len = match pn {
 			Some(pn) => PacketNumber::new(pn, self.largest_acked_packet.unwrap_or(0)).len(),
 			// Upper bound
@@ -90,7 +91,7 @@ impl PacketSpace {
 		// All supported cipher suites use 16-byte tags before negotiation chooses one.
 		let tag_len = self.crypto.as_ref().map_or(16, |keys| keys.packet.local.tag_len());
 		// 1 byte for flags
-		1 + rem_cids.active().len() + pn_len + tag_len
+		1 + cid_len + pn_len + tag_len
 	}
 
 	pub(super) fn new(now: Instant) -> Self {
@@ -375,7 +376,8 @@ pub(crate) struct Retransmits {
 	pub(super) stream_data_blocked: FxHashSet<StreamId>,
 	pub(super) crypto: VecDeque<frame::Crypto>,
 	pub(super) new_cids: Vec<IssuedCid>,
-	pub(super) retire_cids: Vec<u64>,
+	/// Each retired remote CID, by its path and sequence number
+	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
@@ -398,7 +400,8 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
-	pub(super) fn retire_cids(&mut self, cids: Range<u64>) -> Result<(), TransportError> {
+	/// Queue the retirement of the peer's `cids` on `path`
+	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		let num = cids.end.saturating_sub(cids.start);
 		if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
@@ -407,7 +410,7 @@ impl Retransmits {
 			));
 		}
 
-		self.retire_cids.extend(cids);
+		self.retire_cids.extend(cids.map(|seq| (path, seq)));
 		Ok(())
 	}
 

@@ -4,7 +4,32 @@ use std::collections::VecDeque;
 use rustc_hash::FxHashSet;
 use tracing::{debug, trace};
 
-use crate::{Duration, Instant, TransportError, shared::IssuedCid};
+use crate::{Duration, Instant, TransportError, cid_queue::CidQueue, shared::IssuedCid};
+
+/// One path's connection IDs, both ends'
+pub(super) struct Cids {
+	/// This end's, which the peer sends to
+	pub(super) local: CidState,
+	/// The peer's, once it issued one for this path
+	pub(super) remote: Option<CidQueue>,
+}
+
+impl Cids {
+	/// Path 0's queue of the peer's connection IDs, which starts with the one the peer chose during
+	/// the handshake
+	pub(super) fn remote(&self) -> &CidQueue {
+		self.remote
+			.as_ref()
+			.expect("path 0 starts with the peer's handshake CID")
+	}
+
+	/// [`Self::remote`] to change
+	pub(super) fn remote_mut(&mut self) -> &mut CidQueue {
+		self.remote
+			.as_mut()
+			.expect("path 0 starts with the peer's handshake CID")
+	}
+}
 
 /// Local connection ID management
 pub(super) struct CidState {
