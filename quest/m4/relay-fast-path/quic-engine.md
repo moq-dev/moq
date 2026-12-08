@@ -30,7 +30,7 @@ Workstreams (measure each performance sub-change with `rs/kuic/benches/`, `just 
 Acceptance:
 
 - Before/after `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`), `just bench-runtime`, `just rs quic-sim`, and `just test interop --all`.
-- Repeat [the kuic performance rule](/rs/kuic/AGENTS.md)'s measurement on both routes (multipath disabled, and negotiated with one path against its own budget) and validate transmit metadata on a connection with two paths as it changes paths.
+- Repeat [the kuic performance rule](/rs/kuic/AGENTS.md)'s instruction count (`just bench-kuic count`) on both routes (multipath disabled, and negotiated with one path against its own budget) and validate transmit metadata on a connection with two paths as it changes paths.
 - Target: transport layer drops from ~50k to ~3k to 6k instructions/frame, and `moq-tokio` inherits all `kuic` state-machine and crypto wins.
 
 Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break). Wire: none.

@@ -51,7 +51,9 @@ path's spaces), and keep out the hot-path splits
 
 It changes no behavior, so verify it as the path route does: the whole kuic
 suite and every drill mutation, `one_path_layout`, and no counted row more
-than 1% over the merge-base with hardware counters against A/A copies.
+than 1% over the merge-base (`just bench-kuic count`, per `rs/kuic/AGENTS.md`;
+hardware counters run before release and in the planned nightly series, not per
+PR).
 Splitting one array into two moves the fields each packet touches, so read
 the receive, send, and `endpoint_tls/one_rtt` rows; `packet_crypto.rs`
 changes, so count the real-crypto rows. The outside review is a
@@ -60,7 +62,7 @@ duplicate detection.
 
 ## Hosts
 
-- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+- linux - acceptance counts instructions under Valgrind
 
 ## Related
 

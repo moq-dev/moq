@@ -440,15 +440,21 @@ from other host work.
 
 ### kuic
 
-`rs/kuic/AGENTS.md` asks every change kuic can run per packet to be measured
-against its merge-base with `main` before it merges. One command does it, from
-the head's checkout on x86-64 Linux (`count` alone on any host swole's `sim`
-runs on):
+`rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
+count instructions against its merge-base with `main` (`count`, on any x86-64
+Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
+perf counters, Criterion timing, and paired QUIC relay rounds) are not required
+per PR. A nightly kuic hardware series is planned (`quest/m4/perf/kuic-series.md`);
+until that dedicated runner is active, pre-release runs (`RELEASE.md`) provide
+kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
+hardware sampling is never skipped when counts and `.text` are unchanged; keep
+plain `compare` for conditional on-demand investigations:
 
 ```bash
-nix develop --command just bench-kuic compare                 # base: merge-base with origin/main
-nix develop --command just bench-kuic compare --base <commit>  # a landing's parent, or another base
-nix develop --command just bench-kuic count                    # the instruction count and its bounds alone
+nix develop --command just bench-kuic count                                     # per-PR instruction count and bounds
+nix develop --command just bench-kuic compare --hardware --base origin/release  # pre-release hardware comparison
+nix develop --command just bench-kuic compare --hardware --base <commit>        # planned nightly hardware run
+nix develop --command just bench-kuic compare --base <commit>                   # conditional on-demand investigation
 ```
 
 It prints the Markdown a PR pastes under `## Validation`: both commits, the
@@ -1096,7 +1102,7 @@ The endpoint handshake row starts 64 fresh client/server pairs with plaintext
 crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
 only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
-`just bench-kuic` compares the full counted `endpoint`, `receive`,
+`just bench-kuic count` compares the full counted `endpoint`, `receive`,
 `sent_packets`, and `streams` targets, including `connection_blocked`, against
 the PR's merge-base with `main` (see [kuic](#kuic)).
 
