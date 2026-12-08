@@ -242,6 +242,14 @@ describe("characters", () => {
 		expect(lines(decoder.caption())).toEqual([[15, `${full.slice(0, 31)}Y`]]);
 	});
 
+	it("keep a tab past the last column from moving the cursor back onto it", () => {
+		const decoder = new Decoder("CC1");
+		const full = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+		// TO1 after a full row, then a backspace: it erases column 32, as without the tab.
+		feed(decoder, RDC, PAC15, text(full), control(0x17, 0x21), BS);
+		expect(lines(decoder.caption())).toEqual([[15, full.slice(0, 31)]]);
+	});
+
 	it("tab offsets leave a gap shown as spaces", () => {
 		const decoder = new Decoder("CC1");
 		feed(decoder, RDC, PAC15, text("A"), control(0x17, 0x23), text("B"));

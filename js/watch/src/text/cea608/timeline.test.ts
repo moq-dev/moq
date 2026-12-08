@@ -48,6 +48,19 @@ describe("Timeline", () => {
 		// The playout delay grew, so the playhead steps back before C.
 		expect(timeline.at(11.6)).toEqual(caption("B"));
 		expect(timeline.at(12)).toEqual(caption("C"));
+		// Back across several captions, as roll-up or paint-on steps.
+		expect(timeline.at(10.5)).toEqual(caption("A"));
+	});
+
+	it("forgets what showed more than 30 s behind the playhead", () => {
+		const timeline = new Timeline();
+		timeline.push(10, caption("A"));
+		timeline.push(11, caption("B"));
+		expect(timeline.at(41.5)).toEqual(caption("B"));
+		// A showed until 11, beyond the look-back from 41.5.
+		expect(timeline.at(10.5)).toEqual({ rows: [] });
+		// B still shows, being the latest.
+		expect(timeline.at(100)).toEqual(caption("B"));
 	});
 
 	it("clears to nothing until the next caption", () => {

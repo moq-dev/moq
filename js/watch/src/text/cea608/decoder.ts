@@ -226,7 +226,8 @@ export class Decoder {
 		// Field 2 sends the miscellaneous commands with 0x15 in place of field 1's 0x14.
 		if ((group === 4 || group === 5) && b < 0x30) return this.#command(b);
 		if (group === 7 && b >= 0x21 && b <= 0x23) {
-			this.#column = Math.min(this.#column + b - 0x20, COLUMNS - 1);
+			// Past the last column, a tab keeps the cursor there rather than moving it back onto a cell.
+			if (this.#column < COLUMNS) this.#column = Math.min(this.#column + b - 0x20, COLUMNS - 1);
 			return false;
 		}
 		// Background attributes, and codes this decoder has no use for.

@@ -1,10 +1,16 @@
 import type { Caption } from "./model.ts";
 
 /**
- * The most captions a timeline holds ahead of the playhead. A publisher whose timestamps run far
- * ahead of the playhead would otherwise grow it without bound; the earliest go first.
+ * The most captions a timeline holds. A publisher whose timestamps run far ahead of the playhead
+ * would otherwise grow it without bound; the earliest go first.
  */
 const MAX_PENDING = 1024;
+
+/**
+ * How far behind the playhead, in seconds, a timeline still knows what showed, so a playhead that
+ * steps back (a playout delay that grew) finds it. The same horizon the cue store keeps.
+ */
+const HISTORY = 30;
 
 const EMPTY: Caption = { rows: [] };
 
@@ -13,8 +19,7 @@ const EMPTY: Caption = { rows: [] };
  * against the playhead rather than when they arrived.
  */
 export class Timeline {
-	// Sorted by time. Of the entries due at the last `at`, only the one showing and the one before it
-	// are kept, so a playhead stepping back (a playout delay that grew) still finds what showed there.
+	// Sorted by time. Of the entries due at the last `at`, those replaced before `HISTORY` are dropped.
 	#entries: { time: number; caption: Caption }[] = [];
 	// Where the track finished, if it has.
 	#finish: number | undefined;
@@ -50,20 +55,19 @@ export class Timeline {
 	}
 
 	/**
-	 * The caption showing at `now`, dropping all but the last of the ones it replaced. Empty before
-	 * the first is due, and once past a finish.
+	 * The caption showing at `now`, dropping the ones replaced more than `HISTORY` before it. Empty
+	 * before the first is due, and once past a finish.
 	 */
 	at(now: number): Caption {
 		const entries = this.#entries;
+		let stale = 0;
+		while (stale + 1 < entries.length && entries[stale + 1].time <= now - HISTORY) stale++;
+		entries.splice(0, stale);
+
 		const last = entries.at(-1);
 		if (this.#finish !== undefined && now > Math.max(this.#finish, last?.time ?? 0)) return EMPTY;
 		let due = 0;
 		while (due < entries.length && entries[due].time <= now) due++;
-		if (due === 0) return EMPTY;
-		if (due > 2) {
-			entries.splice(0, due - 2);
-			due = 2;
-		}
-		return entries[due - 1].caption;
+		return due === 0 ? EMPTY : entries[due - 1].caption;
 	}
 }

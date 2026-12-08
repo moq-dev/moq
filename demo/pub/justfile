@@ -168,6 +168,11 @@ cc608 out='media':
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     out="$1"
+    # The oracle quotes the path inside an ffmpeg filtergraph, where a single quote cannot appear.
+    if [[ "$out" == *"'"* ]]; then
+    	echo "cc608: the output directory must not contain a single quote: $out" >&2
+    	exit 1
+    fi
     mkdir -p "$out"
 
     # -bf 0 keeps decode order equal to display order, which the injector relies on.
@@ -190,7 +195,7 @@ cc608 out='media':
 
     # The oracle: ffmpeg's 608 decoder must report the script's text at its frame times.
     for file in "$out/cc608.mp4" "$out/cc608-avc1.mp4"; do
-    	ffmpeg -hide_banner -v warning -y -f lavfi -i "movie=$file[out0+subcc]" -map 0:1 -c:s srt "$tmp/decoded.srt"
+    	ffmpeg -hide_banner -v warning -y -f lavfi -i "movie='$file'[out0+subcc]" -map 0:1 -c:s srt "$tmp/decoded.srt"
     	# Drop the styling ffmpeg wraps around each cue.
     	sed -e 's/<font face="Monospace">{\\an7}//' -e 's#</font>##' "$tmp/decoded.srt" > "$tmp/actual.srt"
     	if ! diff -u "$tmp/expected.srt" "$tmp/actual.srt"; then
