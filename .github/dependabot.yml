@@ -70,9 +70,10 @@ updates:
       default-days: 7
 
   # Dependabot edits rs/workspace-hack/Cargo.toml's pins by hand and leaves
-  # nix/Cargo.nix stale, so its PRs (security fixes included) can fail
-  # `cargo hakari generate --diff` and `just rs cargo-nix --check` in the merge
-  # queue. The land fixer then regenerates both and re-enqueues them.
+  # rs/Cargo.nix stale, so its PRs (security fixes included) fail the merge
+  # queue, which says to run `cargo hakari generate`, then `just rs cargo-nix`.
+  # The land fixer runs both, pushes the regeneration, and re-enqueues the PR
+  # (rs/Cargo.nix sits outside nix/, which quest never lets a fixer edit).
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:

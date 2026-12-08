@@ -23,7 +23,7 @@ Implementation steps once `kodecs-mpegts 0.1.0` is published on crates.io ([moq-
 2. Add `kodecs-mpegts` to workspace `Cargo.toml`, `rs/moq-mux/Cargo.toml`, and `rs/moq-cli/Cargo.toml` (for integration tests/examples constructing TS packets). Remove `mpeg2ts` from `rs/moq-cli/Cargo.toml` and every internal `moq-mux` module, test, bench, and example, keeping `mpeg2ts` in `rs/moq-mux/Cargo.toml` solely for the shipped `impl From<mpeg2ts::Error> for ts::Error` in `rs/moq-mux/src/container/ts/error.rs` until [drop-mpeg2ts](/quest/0.23/drop-mpeg2ts.md).
 3. Rewire `rs/moq-mux/src/container/ts/` onto `kodecs-mpegts`, passing `kio::clock::now()` at the sans-io `Instant` boundary, and delete the extracted pure-TS modules (`psi.rs`, `schedule.rs`, `health.rs`, `mux_rate.rs`, `demux.rs`, `step.rs`, `unclaimed.rs`, `damage.rs`, `video.rs`, `video_timing.rs`, `release_clock.rs` core, and pure-TS helpers in `import.rs`/`export.rs`/`passthrough.rs`/`si.rs`) along with the pure-TS unit tests that moved to `kodecs-mpegts`.
 4. Keep `kodecs-mpegts` strictly internal to `moq-mux`: convert `kodecs-mpegts` types into `moq-mux`-owned `stats`, `Step`, and `Error` types rather than re-exporting them, so future `kodecs-mpegts` `0.x` bumps never break `moq-mux` semver during `phase = "additive"`. Keep MoQ broadcast round-trip tests and `test/ts/` green.
-5. Regenerate `Cargo.lock` and `nix/Cargo.nix`, run `just check` (including `just api-diff --deny`) plus `moq-mux`, `moq-cli`, and `test/ts` suites.
+5. Regenerate `Cargo.lock` and `rs/Cargo.nix`, run `just check` (including `just api-diff --deny`) plus `moq-mux`, `moq-cli`, and `test/ts` suites.
 
 Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error>` stays until `0.23.0`). Wire: none.
 
