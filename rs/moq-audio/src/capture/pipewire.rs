@@ -215,7 +215,9 @@ impl Drop for Worker {
 
 /// A pidfd for one running process of `app`, readable once it exits, or `None`
 /// when the application is not running. One is enough: when it exits, the
-/// loop looks for another, so the capture ends only with the last.
+/// loop looks for another, so the capture ends only with the last. A pidfd
+/// does not see an `exec`, so a watched process that becomes another program
+/// counts until it exits, though its new streams are not the application's.
 fn watch(app: &Application) -> Result<Option<OwnedFd>, Error> {
 	for pid in app.processes()? {
 		match pidfd(pid) {
@@ -504,6 +506,10 @@ struct Graph {
 	ports: HashMap<u32, Port>,
 	/// The links we made, by output and input port.
 	links: HashMap<(u32, u32), pw::link::Link>,
+	/// The ports of each of our links the registry has announced, by link id, so
+	/// a link the daemon destroys (as the link factory does one that fails) is
+	/// forgotten and made again on a later graph event.
+	link_ids: HashMap<u32, (u32, u32)>,
 	/// Nodes already logged as followed, so each is logged once.
 	followed: HashSet<u32>,
 }
@@ -527,6 +533,7 @@ impl Follow {
 				clients: HashMap::new(),
 				ports: HashMap::new(),
 				links: HashMap::new(),
+				link_ids: HashMap::new(),
 				followed: HashSet::new(),
 			})),
 		}
@@ -577,6 +584,19 @@ impl Graph {
 				this.borrow_mut().ports.insert(global.id, port);
 			}
 			pw::types::ObjectType::Client => Self::bind_client(this, global),
+			pw::types::ObjectType::Link => {
+				let port = |key| props.get(key).and_then(|id| id.parse().ok());
+				let (Some(output), Some(input)) = (port(*pw::keys::LINK_OUTPUT_PORT), port(*pw::keys::LINK_INPUT_PORT))
+				else {
+					return;
+				};
+				let mut graph = this.borrow_mut();
+				if graph.links.contains_key(&(output, input)) {
+					graph.link_ids.insert(global.id, (output, input));
+				}
+				// A link changes nothing to relink.
+				return;
+			}
 			_ => return,
 		}
 		this.borrow_mut().relink();
@@ -616,6 +636,10 @@ impl Graph {
 		self.nodes.remove(&id);
 		self.clients.remove(&id);
 		self.followed.remove(&id);
+		// The daemon destroys a link before either of its ports.
+		if let Some(link) = self.link_ids.remove(&id) {
+			self.links.remove(&link);
+		}
 		if self.ports.remove(&id).is_some() {
 			// PipeWire destroys a port's links with it.
 			self.links.retain(|&(output, input), _| output != id && input != id);
@@ -1025,6 +1049,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn an_application_is_listed_captured_and_ends_with_it() {
+		kio::clock::host_time();
 		let scratch = Scratch::new("listed");
 		let player = scratch.copy("pw-cat");
 		let tone = scratch.tone(30.0, 440.0);
@@ -1053,6 +1078,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn every_copy_of_an_application_is_mixed_until_the_last_exits() {
+		kio::clock::host_time();
 		let scratch = Scratch::new("copies");
 		let player = scratch.copy("pw-cat");
 		let play = |tone: &str| {
@@ -1101,6 +1127,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn system_audio_hears_the_default_output() {
+		kio::clock::host_time();
 		let scratch = Scratch::new("system");
 		let tone = scratch.tone(30.0, 440.0);
 		let _child = Child::spawn(
@@ -1130,6 +1157,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn system_audio_runs_while_nothing_plays() {
+		kio::clock::host_time();
 		let mut capture = Capture::open(Target::System, Some(44_100), None).await.unwrap();
 		assert_eq!(capture.layout().sample_rate, 44_100);
 		let mut frames = 0;
@@ -1145,13 +1173,18 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a PipeWire daemon; run by just rs audio-devices"]
 	async fn a_capture_follows_streams_the_application_opens_later() {
+		kio::clock::host_time();
 		let scratch = Scratch::new("follow");
 		let shell = scratch.copy("sh");
 		let tone = scratch.tone(0.4, 440.0);
 		// Quiet for the open, then a fresh player, and so a fresh stream, for each
 		// 0.4 s tone, with a pause between them.
-		let script = format!("sleep 1; while :; do pw-cat --playback {PLAY} {tone} || exit 1; sleep 0.2; done");
-		let _child = Child::spawn(std::process::Command::new(&shell).args(["-c", &script]));
+		let script = format!("sleep 1; while :; do pw-cat --playback {PLAY} \"$1\" || exit 1; sleep 0.2; done");
+		let _child = Child::spawn(
+			std::process::Command::new(&shell)
+				.args(["-c", &script, "sh"])
+				.arg(&tone),
+		);
 
 		let mut capture = Capture::open(Target::App(shell), None, None).await.unwrap();
 		let heard = listen(&mut capture, Duration::from_secs(4)).await;

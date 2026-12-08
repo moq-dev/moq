@@ -268,7 +268,11 @@ impl Samples {
 	}
 
 	/// Samples from the ordinary async path that carry their capture time.
-	#[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", feature = "pipewire")))]
+	#[cfg(any(
+		target_os = "windows",
+		target_os = "macos",
+		all(target_os = "linux", feature = "pipewire")
+	))]
 	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Instant) -> Self {
 		Self {
 			data,

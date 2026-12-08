@@ -7,7 +7,9 @@ under --dir, and only the command's process tree sees them: the desktop's
 PipeWire, its devices, and its saved settings are untouched. The graph holds
 one null sink, `moq-null`, which the session manager makes the default output
 and which clocks the graph in real time, and no hardware, so nothing reaches a
-speaker. SIGINT and SIGTERM go to the command, and this exits with its status.
+speaker. SIGINT and SIGTERM go to the command, and this exits with its status,
+or dies of the signal that ended it. One that arrives before the command starts
+stops the daemons and ends this the same way.
 """
 
 import argparse
@@ -18,6 +20,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+class Interrupted(Exception):
+    """A signal arrived before the command started."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
 
 CONFIG = """
 context.properties = {
@@ -100,10 +112,18 @@ def run():
     }
     manager_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
-    log = (root / "pipewire.log").open("wb")
-    daemon = subprocess.Popen(["pipewire", "-c", str(config)], env=env, stdout=log, stderr=log)
-    manager = None
+    daemon = manager = child = None
+
+    def forward(signum, _frame):
+        if child is None:
+            raise Interrupted(signum)
+        child.send_signal(signum)
+
+    for signum in SIGNALS:
+        signal.signal(signum, forward)
     try:
+        log = (root / "pipewire.log").open("wb")
+        daemon = subprocess.Popen(["pipewire", "-c", str(config)], env=env, stdout=log, stderr=log)
         # The daemon has no readiness signal, so wait for its socket.
         deadline = time.monotonic() + 30
         while not socket.exists():
@@ -119,7 +139,7 @@ def run():
         )
         # The null sink becomes the default output once the policy has run.
         deadline = time.monotonic() + 30
-        while not default_sink(env):
+        while not default_sink(env, deadline):
             if manager.poll() is not None:
                 raise RuntimeError(f"WirePlumber exited during startup; see {root / 'wireplumber.log'}")
             if time.monotonic() > deadline:
@@ -127,8 +147,6 @@ def run():
             with selectors.DefaultSelector() as idle:
                 idle.select(0.05)
         child = subprocess.Popen(command, env=env)
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(signum, lambda signum, _frame: child.send_signal(signum))
         return child.wait()
     finally:
         for process in (manager, daemon):
@@ -142,11 +160,34 @@ def run():
                 process.wait()
 
 
-def default_sink(env):
-    """Whether the session manager has made `moq-null` the default output."""
-    result = subprocess.run(["pw-metadata", "0", "default.audio.sink"], env=env, capture_output=True, text=True)
+def default_sink(env, deadline):
+    """Whether the session manager has made `moq-null` the default output. A
+    daemon that stops answering counts as not yet, so the deadline still ends
+    startup."""
+    try:
+        result = subprocess.run(
+            ["pw-metadata", "0", "default.audio.sink"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(deadline - time.monotonic(), 0.1),
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return "moq-null" in result.stdout
 
 
+def main():
+    try:
+        status = run()
+    except Interrupted as interrupted:
+        status = -interrupted.signum
+    if status < 0:
+        # Die of the same signal, as the caller would see the command do.
+        signal.signal(-status, signal.SIG_DFL)
+        os.kill(os.getpid(), -status)
+    sys.exit(status)
+
+
 if __name__ == "__main__":
-    sys.exit(run())
+    main()

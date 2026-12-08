@@ -403,10 +403,16 @@ mod tests {
 	/// its own runs until the last one exits.
 	#[test]
 	fn flatpak_sandboxes_are_found_by_app_id_and_live_pid() {
-		let dir = std::env::temp_dir().join(format!("moq-audio-flatpak-{}", std::process::id()));
+		let nanos = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		let dir = std::env::temp_dir().join(format!("moq-audio-flatpak-{}-{nanos}", std::process::id()));
+		// Fails rather than reuse a directory left by another run.
+		std::fs::create_dir(&dir).unwrap();
 		let record = |instance: &str, app: &str, pid: u32| {
 			let path = dir.join(instance);
-			std::fs::create_dir_all(&path).unwrap();
+			std::fs::create_dir(&path).unwrap();
 			std::fs::write(path.join("info"), format!("[Application]\nname={app}\n")).unwrap();
 			std::fs::write(path.join("pid"), format!("{pid}\n")).unwrap();
 		};
@@ -417,7 +423,7 @@ mod tests {
 		record("4", "com.example.Game", parent);
 		// No live process has the largest pid Linux could assign.
 		record("3", "com.example.Game", u32::MAX);
-		std::fs::create_dir_all(dir.join("1-private")).unwrap();
+		std::fs::create_dir(dir.join("1-private")).unwrap();
 
 		let found = flatpak_sandboxes(&dir, "com.example.Game");
 		std::fs::remove_dir_all(&dir).unwrap();

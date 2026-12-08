@@ -51,9 +51,13 @@ impl Grant {
 			return capture.await;
 		};
 		let mut tokens = self.selection.restore_token();
+		// The token this run last stored or loaded. Another run may since have
+		// replaced the file, so only a change of ours is written.
+		let mut kept = tokens.token();
 		let watch = async {
 			while let Some(token) = tokens.changed().await {
 				save(&path, token.as_ref());
+				kept = token;
 			}
 			std::future::pending::<std::convert::Infallible>().await
 		};
@@ -62,7 +66,10 @@ impl Grant {
 			never = watch => match never {},
 		};
 		// The capture may have ended right after a change the watch did not see.
-		save(&path, self.selection.restore_token().token().as_ref());
+		let last = self.selection.restore_token().token();
+		if last != kept {
+			save(&path, last.as_ref());
+		}
 		result
 	}
 }
