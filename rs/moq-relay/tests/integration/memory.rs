@@ -79,9 +79,10 @@ async fn dial(
 		let Ok(handshake) = server.handshake(moq_net::clock::Instant::now(), relay_link).await else {
 			return;
 		};
+		let request = Accepted::new(handshake, transport);
 		let request = match identity {
-			Some(identity) => Accepted::with_identity(handshake, transport, identity),
-			None => Accepted::new(handshake, transport),
+			Some(identity) => request.with_identity(identity),
+			None => request,
 		};
 		Connection::accepted(request, cluster, auth).run().await;
 	}));

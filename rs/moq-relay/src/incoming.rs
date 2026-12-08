@@ -24,19 +24,11 @@ impl Accepted {
 		}
 	}
 
-	/// Wraps `handshake` as [`new`](Self::new) does, and reports `identity`, the peer the
-	/// transport's own handshake verified, to the decider as
-	/// [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
-	pub fn with_identity(
-		handshake: moq_net::server::Handshake,
-		transport: moq_auth::Transport,
-		identity: impl Into<String>,
-	) -> Self {
-		Self {
-			handshake,
-			transport,
-			identity: Some(identity.into()),
-		}
+	/// Reports `identity`, the peer the transport's own handshake verified, to the decider
+	/// as [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
+	pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
+		self.identity = Some(identity.into());
+		self
 	}
 }
 
