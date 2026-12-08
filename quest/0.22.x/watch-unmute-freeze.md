@@ -7,7 +7,7 @@ Eliminate the ~200 ms video freeze when unmuting an already-playing
 
 Non-goals: adding latency to muted/video-only playback or rewriting native
 `moq play` (record any shared `audio-jitter.md` rule change for native parity
-in [audio-playout-library](/quest/m3/audio-playout-library.md)).
+in [`moq_audio::playout`](/doc/lib/rs/moq-audio.md)).
 
 ## Plan
 
@@ -42,7 +42,7 @@ Guidance:
   shared target delay. Update `doc/concept/audio-jitter.md` (currently lines
   517-622 specify `playout = max` with no rise limiter) to document the
   bounded rise slew and note native parity for
-  [audio-playout-library](/quest/m3/audio-playout-library.md).
+  [`moq_audio::playout`](/doc/lib/rs/moq-audio.md).
 - Add a unit/replay test in `js/watch/src/` verifying that unmuting after
   steady muted video playback produces no video frame interval freeze while
   converging smoothly onto the shared A/V playout delay.
@@ -55,4 +55,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Native audio playout is a library](/quest/m3/audio-playout-library.md) - native playout follows `doc/concept/audio-jitter.md`
+- [Native audio playout is a library](/doc/lib/rs/moq-audio.md) - native playout follows `doc/concept/audio-jitter.md`

@@ -89,6 +89,9 @@ const unwritable = {
 	createFrame: () => {
 		throw new Error("unwritable");
 	},
+	flight: () => {
+		throw new Error("unwritable");
+	},
 	dropGroups: () => {},
 	skipGroups: () => {},
 	skipUnclaimed: () => {},

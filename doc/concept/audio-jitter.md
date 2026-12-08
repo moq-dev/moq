@@ -495,6 +495,10 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
+Natively, only audio estimates its target yet: `moq play`'s video holds no
+estimator of its own, so under `--delay auto` the shared clock follows audio's
+target alone, or a constant 100 ms with no audio.
+
 The catalog `delay` field carries that offset. It is an addend, not a floor,
 because nothing on this page contains it, and it is never lowered.
 
