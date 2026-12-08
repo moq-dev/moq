@@ -15,6 +15,7 @@ Verified state on `main`:
 - `rs/moq-relay/src/auth.rs:177-196`: `auth::Error` is `#[non_exhaustive]`.
 - `rs/moq-relay/src/auth.rs:408-413`: `Lease::from_grant` checks `if !Pacer::supports(pacer.as_ref(), caps)` and returns `Err(Error::Forbidden(caps::UNENFORCED.into()))` before constructing `Granted`, dropping `grant.label` and `grant.tier`.
 - `rs/moq-relay/src/refusals.rs:61-79`: `Refusals::record_auth` extracts `tier` and `root` (stats `label`) only from `auth::Error::Refused(refusal)`; `Error::Forbidden(_)` falls back to `Tier::default()` and `Path::empty()`.
+- `rs/moq-relay/src/auth.rs:556-560`: revalidation of an already-admitted session ends the live lease with `caps::UNENFORCED.into()` (`lease::Reason`) rather than returning an admission `auth::Error`; that path terminates an existing session whose `end` event and session stats already carry the admitted grant's label and tier, so keep this quest scoped to initial admission refusals in `Lease::from_grant` / `Refusals::record_auth` (and note explicitly in tests/docs that revalidation lease-end reasons remain session terminations rather than admission refusals).
 
 Implementation guidance:
 - Add a `#[non_exhaustive]` `Error::Unenforced { label: Option<String>, tier: Option<String>, reason: String }` (or equivalent `detail` field carrying `caps::UNENFORCED`) variant on `moq_relay::auth::Error`, returning `http::StatusCode::FORBIDDEN` and `SessionError::Unauthorized` in the existing `From<&Error>` impls.
