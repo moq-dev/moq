@@ -100,18 +100,19 @@ session closes. A fed dual-stack socket serves an IPv4 peer. The existing
 bound tests keep passing.
 
 Landed 2026-12-06 as [moq-dev/moq#10317](https://github.com/moq-dev/moq/pull/10317)
-and reverted to keep the 0.22 additive phase. It broke two published APIs:
-`moq_webrtc::Server` lost `UnwindSafe` and `RefUnwindSafe` through the fed
-`Mux`'s internals (found by the API diff against 0.22.0), and
+and reverted to keep the 0.22 additive phase. It accidentally broke two
+published APIs: `moq_webrtc::Server` lost `UnwindSafe` and `RefUnwindSafe`
+through the fed `Mux`'s internals (found by the API diff against 0.22.0), and
 `moq_tokio::quic::demux::Demux::webrtc` changed from `-> WebRtc` to
 `-> Option<WebRtc>` (found in review; cargo-semver-checks has no lint for it),
 against the [questline's](/quest/m3/one-port/README.md) decision that it keeps
-returning the feed. Re-land from that PR's diff. A re-land that keeps both auto
-traits on `Server` and the `Demux::webrtc() -> WebRtc` signature (a fallible
-taker would be a new method) is additive, and the maintainer can then drop the
-wait below.
+returning the feed.
 
-## Waiting
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ re-land from
+`#10317`'s diff additively now during `phase = "additive"`, keeping `UnwindSafe`
+and `RefUnwindSafe` on `moq_webrtc::Server` and preserving
+`Demux::webrtc() -> WebRtc` (adding a separate fallible method if needed), and
+drop the `phase = "api"` wait (rejected: waiting for `phase = "api"` to re-land
+an accidental break).
 
-- Maintainer (action): open the breaking phase before this re-lands. Check: `version.json`'s
-  `"phase"` is `"breaking"`.
+Public API: additive (`Server::feed` in `moq-webrtc`, plus possibly a separate fallible `Demux` accessor in `moq-tokio`). Wire: none.

@@ -1,8 +1,8 @@
-# [M] Answer moq-archive holes identically on live and historical reads
+# [M] Answer moq-archive v3 holes identically on live and historical reads
 
 ## Goal
 
-`moq-archive` returns the same gap verdict (`Skipped` vs `NotFound`) for missing groups whether a subscriber reads them during live replay or later from historical storage, eliminating the live-vs-historical divergence in `rs/moq-archive/src/consumer/track.rs`.
+`moq-archive` returns the same gap verdict (`Skipped` vs `NotFound`) for missing groups in v3 archive objects whether a subscriber reads them during live replay or later from historical storage, eliminating the live-vs-historical divergence in `rs/moq-archive/src/consumer/track.rs` for every archive that records skips. v2 objects keep today's verdicts (see the decision below).
 
 Non-goals: changing the stored format, which [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) owns.
 
@@ -13,17 +13,12 @@ Split out of [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178), tra
 Today `Live::push` (`rs/moq-archive/src/consumer/track.rs`) calls `skip_groups(next..entry.sequence)` for holes during live replay, while `serve_stored` calls `drop_groups(gap..found.sequence)` (`NotFound`) for the exact same holes on historical fills because `rs/moq-archive/src/layout.rs` stores only entries and no skip runs.
 
 Steps:
-- Answer strictly from the skips [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips, `NotFound` for every other hole, live and historical alike.
-- Add integration tests verifying live replay and historical reads return identical gap verdicts for both skipped and missing runs across v2 and bumped-version archive objects.
+- Answer strictly from the skips [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips, `NotFound` for every other hole, live and historical alike, for holes whose upper object is v3. A hole below a v2 object keeps today's answers (live `Skipped`, historical `NotFound`), including the hole between the last v2 and first v3 object of a track recorded across the flip.
+- Add integration tests verifying live replay and historical reads return identical gap verdicts for both skipped and missing runs in v3 objects, and that v2 objects keep their two existing verdicts unchanged.
 
 Public API: none. Wire and stored format: none beyond archive-skip-ranges.
 
-## Waiting
-
-- Maintainer: How should holes in v2 objects answer once the strict rule lands? v2 objects record no skips, and recorders keep writing v2 until [archive-write-v3](/quest/0.23/archive-write-v3.md) flips the default in the wire phase (a stored-format change is a wire change by RELEASE.md), so every production archive is v2 until then, and archives recorded before the flip stay v2 afterwards. On timed tracks every hole is a publisher skip, so `NotFound` regresses moq-mux, moq-audio, and moq-transcode replays of those archives, and `Live::end` today answers a v2 tail `Skipped` (`rs/moq-archive/src/consumer/track.rs`). The strict decision on [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006) says replays must not regress where upstream did skip.
-  - Strict only on v3 objects (Recommended) - v3 objects answer strictly; v2 objects keep today's answers (live `Skipped`, historical `NotFound`), so no existing recording regresses and this quest and hls-archive-vod stay in `0.22.x`, but the live-vs-historical divergence remains on v2 archives
-  - Strict everywhere - v2 holes read `NotFound` live and historical, regressing timed-track replays of every v2 archive, including those recorded before the flip
-  - Land with the default flip - move this quest, and hls-archive-vod which requires it, to `0.23` behind archive-write-v3; v2 archives still need one of the answers above afterwards
+Decided 2026-12-08 (maintainer, /quest-run): strict only on v3 objects. v3 objects answer strictly; v2 objects keep today's answers (live `Skipped`, historical `NotFound`), so no existing recording regresses. Rejected: strict everywhere (regresses timed-track replays of every v2 archive); land with the v3 default flip.
 
 ## Required
 

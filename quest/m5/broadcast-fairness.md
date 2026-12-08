@@ -99,6 +99,10 @@ broadcast's partial groups first, a broadcast that filled the window before
 another began receiving yields down to its even share, and a priority or order
 update moves an already-ranked stream.
 
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to design fair-share scheduling (tenant vs broadcast keying, IETF domains, FETCH placement, aggregate forwarding, and non-domain transports) once auth carries tenant identity (verify: settled design is recorded in Plan and this wait is deleted).
+
 ## Related
 
 - [One parked group per subscription](https://github.com/moq-dev/moq/pull/6140) - the parked group each subscription keeps must still yield the next stream by broadcast

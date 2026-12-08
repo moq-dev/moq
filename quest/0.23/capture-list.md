@@ -1,4 +1,4 @@
-# [XL] A capture listing a picker can draw
+# [S] Re-land capture listing with icons and placements
 
 ## Goal
 
@@ -30,7 +30,7 @@ learns up front that the system's picker owns windows and displays, so every
 window and display listing call is `Unsupported`, even with XWayland running.
 
 Not part of this: capturing an app off macOS, which
-Windows and [Linux](/quest/m3/capture-linux.md) capture parity decided against, microphones, and
+Windows and Linux capture parity decided against, microphones, and
 the picker itself.
 
 ## Plan
@@ -70,8 +70,8 @@ Settled in the interview:
 - Where the system owns the picker, listing is unsupported and says why.
   xdg-desktop-portal's ScreenCast shows its own picker and hands back a
   stream: no call lists windows or displays or names one by an id that
-  outlives the session. [Linux capture parity](/quest/m3/capture-linux.md)
-  owns the picked source and its restore token.
+  outlives the session. Linux capture parity (moq-cli's stored portal
+  grant) owns the picked source and its restore token.
 
 What today's code gets wrong for this, found while planning:
 
@@ -194,17 +194,8 @@ Windows, and X11) and reverted whole to keep the 0.22 additive phase: it
 removed `capture::{displays, windows, apps}`, which `just api-diff --deny`
 reads as breaks against 0.22.0, and also changed `Window::app` to an app id,
 macOS `Display` sizes to pixels, and display ids on every desktop. Re-land
-from that PR's diff, not from the Plan bullets, once the API phase opens; it
-is breaking, so its PR title takes `!` and its Impact section carries the
-migration note (that PR's Impact already lists each break). Tracked with the
-other 0.22 additive re-lands in
+from that PR's diff, not from the Plan bullets, once `quest/0.23/` unparks
+for `phase = "breaking"`; it is breaking, so its PR title takes `!` and its Impact
+section carries the migration note (that PR's Impact already lists each break).
+Tracked with the other 0.22 additive re-lands in
 [moq-dev/moq#11010](https://github.com/moq-dev/moq/issues/11010).
-
-## Waiting
-
-- Maintainer (action): open the breaking phase before this re-lands. Check: `version.json`'s
-  `"phase"` is `"breaking"`.
-
-## Related
-
-- [Linux capture parity](/quest/m3/capture-linux.md) - the portal-picked source that stands in for a list on Wayland, and app capture on Linux

@@ -16,7 +16,7 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). `just js dead-code
 ### Check first
 
 - Dead code: tokenize non-vendored Rust crates for `pub` declarations referenced only at their definition (remembering `#[kio::wrapper]` generates non-`poll_` async callers); review `cfg_attr(..., allow(dead_code))` suppressions (e.g. `DmaBuf::new` in `rs/moq-video/src/frame.rs:288`) and `fallow-ignore-next-line` suppressions in `js/`.
-- Simplification: lite and IETF `GroupServe` duplication ([shared-serve](/quest/m4/shared-serve.md)); codec importers forwarding `demand`/`flush`/`finish`/`abort`/`cut`/`discontinuity`/`seek` (API proposal); largest `moq-net` modules and bindings forwarding layers.
+- Simplification: codec importers forwarding `demand`/`flush`/`finish`/`abort`/`cut`/`discontinuity`/`seek` (API proposal); largest `moq-net` modules and bindings forwarding layers (lite and IETF `GroupServe` unification was dropped on 2026-12-07).
 - Lints: already gated (`allow_attributes_without_reason`, unfulfilled `expect`s across Linux/macOS/Windows, unused `biome-ignore`, ruff `RUF100`, pyright in `py/moq-rs`), so focus on what those miss: Swift warnings in Nightly macOS logs, `typescript-eslint` `no-deprecated`, CARLA pyright, moving crate-wide test `expect(clippy::disallowed_methods)` onto clock-reading items so `set_var`/`remove_var` can move into `clippy.toml` (decided 2026-10-31). Keep `fetch_update` while MSRV is 1.91 and AVFoundation `devicesWithMediaType` while macOS < 14 is supported.
 
 ## Audit

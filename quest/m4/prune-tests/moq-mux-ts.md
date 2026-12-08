@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut ~40% to 50% of `rs/moq-mux`'s remaining test lines (MoQ-layer TS integration tests plus `fmp4`, `consumer.rs`, `mkv`, `flv`, `catalog/producer.rs`, and `jitter.rs`) and `test/ts`'s ~12k lines by collapsing repetitive container/export/recovery scenarios into table-driven and model tests and deleting redundant historical per-bug unit tests, while keeping every container format (fMP4, MPEG-TS, MKV, FLV, MP4) and gateway behavior intact.
+Consolidate and prune `rs/moq-mux`'s remaining test lines (MoQ-layer TS integration tests plus `fmp4`, `consumer.rs`, `mkv`, `flv`, `catalog/producer.rs`, and `jitter.rs`) and `test/ts`'s ~12k lines by collapsing repetitive container/export/recovery scenarios into table-driven and model tests and deleting redundant historical per-bug unit tests, while keeping every container format (fMP4, MPEG-TS, MKV, FLV, MP4) and gateway behavior intact.
 
 Non-goals: dropping MPEG-TS or any other container/gateway; changing `moq-mux` public API or muxing semantics; pruning the pure-TS unit tests that move to `kodecs-mpegts` (migrated to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)).
 
@@ -22,7 +22,7 @@ Approach (following the [epic](/quest/m4/prune-tests/README.md) guardrails):
 
 1. Deduplicate fixture construction and repetitive MoQ-TS integration/export/timing/recovery permutations remaining in `container/ts/` and `test/ts/` into parameterized tables and shared model checks, keeping the long-recovery model and distinct edge cases.
 2. Apply the same consolidation pass to `fmp4`, `consumer.rs`, `mkv`, `flv`, `catalog/producer.rs`, and `jitter.rs`, deleting narrow per-bug tests whose invariant is already proved by model/property tests.
-3. Report before/after test LOC, `moq-mux` coverage, and `cargo nextest run -p moq-mux` runtime in `## Validation`.
+3. Benchmark and report before/after compile time, `cargo nextest run -p moq-mux` runtime, test LOC, and `moq-mux` coverage in `## Validation`.
 
 Public API: none. Wire: none.
 
