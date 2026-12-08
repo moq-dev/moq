@@ -100,7 +100,7 @@ Guidance:
   - On barge-in, set `end` on the outgoing audio rendition to that
     playhead-equivalent media time (using `start`/`end`/`timescale` and entry
     `version: 5` from
-    [Hang rendition start/end windows](/quest/0.23.0-wire/hang-rendition-window.md))
+    [Hang rendition start/end windows](/quest/0.23/hang-rendition-window.md))
     and finish its track cleanly (`producer.finish()`), letting `end` perform
     the media cut while keeping the retired track sealed for DVR/late readers.
     Publish the successor `<name>-<n>` with `start` at or above that media time
@@ -136,4 +136,4 @@ documented in `drafts/draft-lcurley-moq-agent.md` once `js/agent` interops).
 
 ## Required
 
-- [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23.0-wire/hang-rendition-window.md) - adds `moq-hang-05` `start`/`end`/`timescale` rendition windows for barge-in
+- [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23/hang-rendition-window.md) - adds `moq-hang-05` `start`/`end`/`timescale` rendition windows for barge-in

@@ -8,9 +8,9 @@ Non-goals: pure-TS `ProgramClock`, `Continuity`, multiplex TR 101 290, and Annex
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ land structural import simplifications in `m4` behind the `0.22.0` cut and after [ts-import-bugs](/quest/m3/ts-import-bugs/README.md) fixes live defects (rejected: skipping structural simplifications).
+Decided 2026-12-01 (maintainer, `/quest-plan` of the MPEG-TS broadcast audit): ✅ land structural import simplifications in `m4` behind the `0.22.0` cut and after [ts-import-bugs](https://github.com/moq-dev/moq/blob/f2308468975ef9cd6cbfe293e4b6d0ecbd16fcf1/quest/m3/ts-import-bugs/README.md) fixes live defects (rejected: skipping structural simplifications).
 
-Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ migrated the pure-TS engine consolidation to [moq-dev/kodecs#219](https://github.com/moq-dev/kodecs/issues/219), keeping the MoQ-side `programs.rs`, `import.rs`, and `si.rs` adapter cleanup here behind [kodecs-mpegts](/quest/0.22.x-later/kodecs-mpegts.md) and `kodecs#219`.
+Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ migrated the pure-TS engine consolidation to [moq-dev/kodecs#219](https://github.com/moq-dev/kodecs/issues/219), keeping the MoQ-side `programs.rs`, `import.rs`, and `si.rs` adapter cleanup here behind [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) and `kodecs#219`.
 
 Scope:
 1. **Wire onto `kodecs-mpegts`'s single `ProgramClock`**: remove duplicate MoQ-shell clocks (`Programs::clock` in `programs.rs` and `si::Clock` in `si.rs`) in favor of `kodecs-mpegts`'s shared `ProgramClock`.
@@ -25,5 +25,4 @@ Public API: none. Wire: none. No behavioral changes beyond the bug fixes already
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - moves pure-TS demux/clock/health code out of `moq-mux` first
-- [Fix semantic TS import corruption, unbounded SI, and broadcast resilience](/quest/m3/ts-import-bugs/README.md) - lands the behavioral bug fixes first
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves pure-TS demux/clock/health code out of `moq-mux` first

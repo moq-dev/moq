@@ -210,7 +210,8 @@ where
 	si: BTreeMap<(u16, u8), SiTrack>,
 	/// Last muxed media time, including audio that continues past the final video picture.
 	last_pts: Option<Timestamp>,
-	/// The importer stamps SI with the last video PTS, even when audio follows it.
+	/// The last video PTS. The importer stamps SI on the video clock even when audio follows it,
+	/// and on the audio or PCR clock only in a program without video.
 	video_pts: Option<Timestamp>,
 	/// Timestamp of the last returned run, shared by its trailing SI frame.
 	last_output: Option<Timestamp>,

@@ -178,8 +178,10 @@ macos-test:
     # and encodes AAC that round-trips through it and symphonia.
     run just rs test -p moq-audio --lib -E 'test(/^decode::/) | test(/^encode::backend::audiotoolbox::/) | test(/^audiotoolbox::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
-    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
-    run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
+    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox,
+    # and VideoToolbox and every other decoder return pictures in presentation order.
+    run just rs test -p moq-video --no-default-features --features openh264 \
+        -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264) | test(=decode::decoder::tests::videotoolbox_streams_come_out_as_they_decode) | test(/^decode::backend::videotoolbox::/) | test(=decode::conformance::b_frames_come_out_in_presentation_order)'
     # Runner has no camera; these tests need none.
     run just rs test -p moq-video --no-default-features --features capture -E 'test(/^capture::avfoundation::tests::/)'
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
@@ -562,7 +564,8 @@ multicast:
 ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
-# Run moq-audio's ignored output-device tests against a private PulseAudio null sink.
+# Run moq-audio's ignored device tests: output devices against a private PulseAudio
+# null sink, then system and per-application capture against a private PipeWire.
 audio-devices:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -570,6 +573,8 @@ audio-devices:
     trap 'rm -rf "$dir"' EXIT
     python3 test/lib/pulse.py --dir "$dir/run" -- \
         just rs test -p moq-audio --features capture,playback,pulseaudio --run-ignored only -E 'not test(/benchmark_/)'
+    python3 test/lib/pipewire.py --dir "$dir/pw" -- \
+        just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
 
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
 # crate's own tests instead. See the README in each rs/<crate>/fuzz/.

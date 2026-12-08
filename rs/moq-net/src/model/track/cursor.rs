@@ -1056,7 +1056,7 @@ pub(super) struct DropCursor {
 	/// What [`Record::pending`] last folded in; see [`Scan`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) scanned: Option<Scan>,
-	/// The [`TrackState::drops_changes`] revision [`Record::pending`] folded in.
+	/// The [`Drops::changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) seen: u64,
 	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew
@@ -1133,7 +1133,7 @@ impl DropCursor {
 		if let Some(settling) = settling {
 			let within = settling.start.max(span.start)..settling.end.min(span.end);
 			if !within.is_empty() {
-				for (run, _) in state.drops.overlapping(&within) {
+				for (run, _) in state.drops.map.overlapping(&within) {
 					let start = run.start.max(span.start);
 					if settling.contains(&start) {
 						grown.push(start..run.end.min(span.end));
@@ -1172,7 +1172,7 @@ impl DropCursor {
 		self.missable = window.missable_groups().cloned();
 		self.groups = window.groups().cloned();
 		let changed: Vec<ops::Range<u64>> = match grown {
-			Some(grown) => state.drops_changes.since(self.seen).chain(grown).collect(),
+			Some(grown) => state.drops.changes.since(self.seen).chain(grown).collect(),
 			None => {
 				let received: Vec<_> = record
 					.pending
@@ -1186,7 +1186,7 @@ impl DropCursor {
 				vec![span.clone()]
 			}
 		};
-		self.seen = state.drops_changes.revision();
+		self.seen = state.drops.changes.revision();
 		for changed in changed {
 			let changed = changed.start.max(span.start)..changed.end.min(span.end);
 			if changed.is_empty() {
@@ -1201,7 +1201,7 @@ impl DropCursor {
 			for run in received {
 				record.pending.remove(run);
 			}
-			for (dropped, hole) in state.drops.overlapping(&changed) {
+			for (dropped, hole) in state.drops.map.overlapping(&changed) {
 				let run = dropped.start.max(changed.start)..dropped.end.min(changed.end);
 				// A received stale run that does not settle this reader is unknown to it.
 				let settled = match &self.drift {
@@ -1230,7 +1230,11 @@ impl DropCursor {
 			// again: only the part the track still holds as it was folded in is owed.
 			let range = match pending.received {
 				true => {
-					let Some((held, _)) = state.drops.overlapping(&range).find(|(_, hole)| **hole == pending.hole)
+					let Some((held, _)) = state
+						.drops
+						.map
+						.overlapping(&range)
+						.find(|(_, hole)| **hole == pending.hole)
 					else {
 						continue;
 					};
@@ -1553,7 +1557,7 @@ impl Cursor {
 		}
 		let state = self.state.read();
 		// A failed read waits on no time start until its ranges change.
-		let times = match state.anchors == Anchors::Wire && self.filter.refused.is_none() {
+		let times = match state.upstream.anchors == Anchors::Wire && self.filter.refused.is_none() {
 			true => times.collect(),
 			false => Vec::new(),
 		};
@@ -1746,6 +1750,7 @@ impl Cursor {
 			// still wants those groups.
 			for (run, _) in state
 				.drops
+				.map
 				.overlapping(&gap)
 				.filter(|(run, hole)| settles(&budget, &coverage, run.start.max(gap.start), hole))
 			{
@@ -2190,10 +2195,12 @@ impl Cursor {
 		let state = self.state.read();
 		// A fill's answer counts too: a widening hands it back to the fills (see `reowe`).
 		let refills = self.misses.is_some();
-		self.record.skipped.prune(state.lookup.len() + state.lost.len(), |run| {
-			!(state.lookup.range(run.clone())).any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
-				&& !state.lost.holds(run.clone())
-		});
+		self.record
+			.skipped
+			.prune(state.lookup.len() + state.eviction.lost.len(), |run| {
+				!(state.lookup.range(run.clone())).any(|(_, slot)| slot.is_walked() || (refills && slot.serves_end()))
+					&& !state.eviction.lost.holds(run.clone())
+			});
 	}
 
 	/// Owe again the groups this cursor skipped as stale under a budget narrower than
@@ -2365,7 +2372,7 @@ impl Cursor {
 	/// has no clock to give it up.
 	pub(super) fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
 		let window = &self.filter.window;
-		match state.anchors.received() {
+		match state.upstream.anchors.received() {
 			true => state.owed(groups, window),
 			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
 		}
@@ -2402,7 +2409,7 @@ impl Cursor {
 				return Poll::Ready(Ok(true));
 			}
 			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups.start.max(drift.budget.floor(state.live_floor));
+			let floor = groups.start.max(drift.budget.floor(state.upstream.live_floor));
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
@@ -2416,7 +2423,7 @@ impl Cursor {
 					continue;
 				}
 				// The ledger may stop owing it before the budget gives up on it.
-				if let Some(folds) = state.arrivals.folds_at(owed, state.arrival_grace()) {
+				if let Some(folds) = state.production.arrivals.folds_at(owed, state.arrival_grace()) {
 					state.cache.watch_wall(folds, waiter);
 				}
 				// Parked on the track too: the group landing, its drop, or a group landing
@@ -2449,12 +2456,12 @@ impl Cursor {
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
 				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.live_floor));
+				let floor = times.start.max(drift.budget.floor(state.upstream.live_floor));
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
 					// With every key from the floor through the time accounted for, a group still
 					// to come containing it lies below the floor, which the read never hands out.
-					let unaccounted = match state.anchors.received() {
+					let unaccounted = match state.upstream.anchors.received() {
 						true => state.unaccounted(floor..time.saturating_add(1), drift, grace, self.misses.as_deref()),
 						false => Some(None),
 					};

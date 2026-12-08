@@ -53,7 +53,7 @@ Scope:
      `Error::Version(3)`. Tests raise the writer version without public API.
      Flipping the default to v3 changes the stored format, a wire change by
      [Releases](/RELEASE.md#releases), so it is
-     [archive-write-v3](/quest/0.23.0-wire/archive-write-v3.md).
+     [archive-write-v3](/quest/0.23/archive-write-v3.md).
 3. **Recorders:** the `moq-archive` producer records each skip run from the
    opt-in read, writing skip-only records for the cases above, with no
    per-key probing.
