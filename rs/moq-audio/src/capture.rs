@@ -94,7 +94,8 @@ pub struct Config {
 	pub sample_rate: Option<u32>,
 	/// Channels the device (or system or app audio) must capture, before
 	/// [`inputs`](Self::inputs) picks from them. `None` takes a format that
-	/// remixes, as above, or the fewest channels holding every selected input.
+	/// remixes, as above, or with inputs selected, the device's default when it
+	/// holds every one, else the fewest channels that do.
 	///
 	/// A count too small for `inputs` fails with [`Error::Unsupported`] before
 	/// any hardware opens.
@@ -677,6 +678,15 @@ impl Microphone {
 					None,
 				)
 			}
+			cpal::SampleFormat::I32 => {
+				let (errors, gap) = (error_tx.clone(), writer.gap());
+				device.build_input_stream(
+					stream_config,
+					move |data: &[i32], info| writer.write_i32(data, clock.capture(info, Instant::now())),
+					move |err| stream_err(&errors, &gap, err),
+					None,
+				)
+			}
 			cpal::SampleFormat::U16 => {
 				let (errors, gap) = (error_tx.clone(), writer.gap());
 				device.build_input_stream(
@@ -965,7 +975,7 @@ struct Opening {
 /// refusing one it cannot capture rather than substituting the nearest one.
 ///
 /// `ranges` is listed only when the default will not do, so a host that cannot
-/// list them can still open its default.
+/// list them can still open its default, as its first pair when it has more.
 fn negotiate(
 	device: &str,
 	default: cpal::SupportedStreamConfig,
@@ -983,34 +993,53 @@ fn negotiate(
 		None => u64::from(channels) >= needed,
 	};
 
-	let default_channels = u32::from(default.channels());
 	let auto = config.channels.is_none() && config.inputs.is_none();
-	if fits(default_channels)
-		&& config.sample_rate.is_none_or(|rate| rate == default.sample_rate())
-		&& (!auto || remixable(default_channels))
-	{
-		return Ok(Opening {
-			config: default,
-			inputs: config.inputs.clone(),
-		});
-	}
+	// The first pair is the conventional main pair of an audio interface.
+	let opening = |opened: cpal::SupportedStreamConfig| {
+		let inputs = match &config.inputs {
+			None if auto && opened.channels() > 2 => Some(Inputs::stereo(0, 1)),
+			inputs => inputs.clone(),
+		};
+		Opening { config: opened, inputs }
+	};
 
-	let mut usable: Vec<_> = ranges()?
+	let default_channels = u32::from(default.channels());
+	let default_opens = writable(default.sample_format())
+		&& fits(default_channels)
+		&& config.sample_rate.is_none_or(|rate| rate == default.sample_rate());
+	if default_opens && (!auto || remixable(default_channels)) {
+		return Ok(opening(default));
+	}
+	// Without overrides the default still captures as its first pair, so only a
+	// mono or stereo format from the ranges improves on it.
+	let fallback = (auto && default_opens).then_some(default);
+
+	let ranges = match (ranges(), &fallback) {
+		(Ok(ranges), _) => ranges,
+		(Err(err), Some(_)) => {
+			tracing::debug!(device, error = %err, "opening the default input format without its ranges");
+			Vec::new()
+		}
+		(Err(err), None) => return Err(err),
+	};
+	let mut usable: Vec<_> = ranges
 		.into_iter()
-		.filter(|range| writable(range.sample_format()))
+		// A range whose bounds are inverted names no rate to open.
+		.filter(|range| writable(range.sample_format()) && range.min_sample_rate() <= range.max_sample_rate())
 		.collect();
 	let rank = |range: &cpal::SupportedStreamConfigRange| {
 		let channels = u32::from(range.channels());
 		(
 			remixable(channels),
 			channels == default_channels,
+			// The default rate keeps the device's bandwidth, unless a rate is pinned.
+			config.sample_rate.is_none() && range.contains_rate(default.sample_rate()),
 			// Stereo over mono when remixing; otherwise the fewest channels to carry.
 			if remixable(channels) {
 				i64::from(channels)
 			} else {
 				-i64::from(channels)
 			},
-			range.contains_rate(default.sample_rate()),
 			// Keep the default's sample format when it can.
 			range.sample_format() == default.sample_format(),
 		)
@@ -1028,13 +1057,10 @@ fn negotiate(
 				.sample_rate()
 				.clamp(best.min_sample_rate(), best.max_sample_rate())
 		});
-		let opened = best.with_sample_rate(rate);
-		// The first pair is the conventional main pair of an audio interface.
-		let inputs = match &config.inputs {
-			None if auto && opened.channels() > 2 => Some(Inputs::stereo(0, 1)),
-			inputs => inputs.clone(),
-		};
-		return Ok(Opening { config: opened, inputs });
+		return Ok(opening(best.with_sample_rate(rate)));
+	}
+	if let Some(default) = fallback {
+		return Ok(opening(default));
 	}
 
 	let rate = match config.sample_rate {
@@ -1072,7 +1098,7 @@ fn negotiate(
 fn writable(format: cpal::SampleFormat) -> bool {
 	matches!(
 		format,
-		cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::U16
+		cpal::SampleFormat::F32 | cpal::SampleFormat::I16 | cpal::SampleFormat::I32 | cpal::SampleFormat::U16
 	)
 }
 
@@ -1410,7 +1436,7 @@ mod tests {
 			range(2, 8_000, 48_000, cpal::SampleFormat::I16),
 			range(2, 44_100, 48_000, cpal::SampleFormat::F32),
 			// Unwritable formats are never picked, even when they match.
-			range(1, 96_000, 96_000, cpal::SampleFormat::I32),
+			range(1, 96_000, 96_000, cpal::SampleFormat::F64),
 		]
 	}
 
@@ -1472,6 +1498,69 @@ mod tests {
 
 		let opening = pick(default_config(), ranges(), &request(Some(16_000), None)).unwrap();
 		assert_eq!(opening.config, supported(2, 16_000, cpal::SampleFormat::I16));
+	}
+
+	/// A request pinning a rate ranks ranges by the default's sample format, not by
+	/// whether they also hold the default rate.
+	#[test]
+	fn a_pinned_rate_keeps_the_default_sample_format() {
+		let ranges = vec![
+			range(2, 44_100, 44_100, cpal::SampleFormat::F32),
+			range(2, 8_000, 48_000, cpal::SampleFormat::I16),
+		];
+		let opening = pick(default_config(), ranges, &request(Some(44_100), None)).unwrap();
+		assert_eq!(opening.config, supported(2, 44_100, cpal::SampleFormat::F32));
+	}
+
+	/// A default the callback cannot convert is never opened directly: the same
+	/// layout in a writable format is.
+	#[test]
+	fn an_unwritable_default_opens_a_writable_format() {
+		let default = supported(2, 48_000, cpal::SampleFormat::F64);
+		let ranges = vec![
+			range(2, 48_000, 48_000, cpal::SampleFormat::F64),
+			range(2, 48_000, 48_000, cpal::SampleFormat::I32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(2, 48_000, cpal::SampleFormat::I32));
+	}
+
+	/// Without overrides, a multichannel default still opens as its first pair
+	/// when the host lists no usable range or cannot list them at all.
+	#[test]
+	fn a_multichannel_default_opens_without_usable_ranges() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let first_pair = Opening {
+			config: default,
+			inputs: Some(Inputs::stereo(0, 1)),
+		};
+		let failing = || Err(Error::Capture("no ranges".into()));
+		assert_eq!(
+			negotiate(MIC, default, failing, &Config::default()).unwrap(),
+			first_pair
+		);
+		assert_eq!(pick(default, Vec::new(), &Config::default()).unwrap(), first_pair);
+		// An inverted range names no rate, so it is skipped rather than clamped.
+		let inverted = vec![range(2, 48_000, 44_100, cpal::SampleFormat::F32)];
+		assert_eq!(pick(default, inverted, &Config::default()).unwrap(), first_pair);
+
+		// Overrides, or a default the callback cannot convert, still need the ranges.
+		assert!(negotiate(MIC, default, failing, &request(None, Some(2))).is_err());
+		let unwritable = supported(4, 48_000, cpal::SampleFormat::F64);
+		assert!(negotiate(MIC, unwritable, failing, &Config::default()).is_err());
+	}
+
+	/// The default rate outranks stereo over mono: 48 kHz mono keeps more of a
+	/// microphone than 16 kHz stereo.
+	#[test]
+	fn the_default_rate_outranks_stereo() {
+		let default = supported(4, 48_000, cpal::SampleFormat::F32);
+		let ranges = vec![
+			range(2, 8_000, 16_000, cpal::SampleFormat::F32),
+			range(1, 48_000, 48_000, cpal::SampleFormat::F32),
+		];
+		let opening = pick(default, ranges, &Config::default()).unwrap();
+		assert_eq!(opening.config, supported(1, 48_000, cpal::SampleFormat::F32));
 	}
 
 	/// A multichannel interface defaulting to four inputs opens its stereo format
@@ -1561,7 +1650,7 @@ mod tests {
 		assert!(message.contains(MIC), "{message}");
 		assert!(message.contains("96000 Hz with at least 1 channels"), "{message}");
 		assert!(message.contains("1 channels at 8000-48000 Hz (i16)"), "{message}");
-		assert!(!message.contains("i32"), "{message}");
+		assert!(!message.contains("f64"), "{message}");
 	}
 
 	#[test]
@@ -1573,7 +1662,7 @@ mod tests {
 
 	#[test]
 	fn a_device_with_no_usable_ranges_is_refused() {
-		let ranges = vec![range(1, 8_000, 48_000, cpal::SampleFormat::I32)];
+		let ranges = vec![range(1, 8_000, 48_000, cpal::SampleFormat::F64)];
 		let message = unsupported(pick(default_config(), ranges, &request(None, Some(1))));
 		assert!(message.contains("no usable format"), "{message}");
 	}

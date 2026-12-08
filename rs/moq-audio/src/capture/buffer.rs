@@ -183,6 +183,13 @@ impl Writer {
 		self.write(input, |sample| sample as f32 / 32768.0);
 	}
 
+	/// Convert native 32-bit signed samples, as multichannel interfaces often
+	/// capture, into preallocated buffers.
+	pub(super) fn write_i32(&mut self, input: &[i32], captured: Option<Instant>) {
+		self.capture = captured;
+		self.write(input, |sample| sample as f32 / 2_147_483_648.0);
+	}
+
 	/// Convert native unsigned samples into preallocated buffers.
 	pub(super) fn write_u16(&mut self, input: &[u16], captured: Option<Instant>) {
 		self.capture = captured;
@@ -248,7 +255,11 @@ impl Writer {
 
 		// A partial frame holds no whole sample instant, but it still breaks continuity.
 		if complete != input.len() {
-			self.drop_one(0);
+			self.pending_gap = true;
+			#[cfg(all(feature = "capture", feature = "playback"))]
+			if let Some(aec) = &self.aec {
+				aec.mark_discontinuous();
+			}
 		}
 	}
 
@@ -393,10 +404,12 @@ mod tests {
 		let (mut writer, _reader) = create(2);
 		let f32s = vec![0.25f32; 960 * 2];
 		let i16s = vec![8192i16; 960 * 2];
+		let i32s = vec![1 << 29; 960 * 2];
 		let u16s = vec![40960u16; 960 * 2];
 
 		assert_eq!(activity(|| writer.write_f32(&f32s, None)), 0);
 		assert_eq!(activity(|| writer.write_i16(&i16s, None)), 0);
+		assert_eq!(activity(|| writer.write_i32(&i32s, None)), 0);
 		assert_eq!(activity(|| writer.write_u16(&u16s, None)), 0);
 	}
 
