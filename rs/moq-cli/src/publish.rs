@@ -226,8 +226,8 @@ impl PublishDecoder {
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
 			Self::Mp4(d) => d.decode(chunk)?,
-			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
-			Self::TsPrograms(d) => d.decode(chunk)?,
+			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
+			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
 			Self::Flv(d) => d.decode(chunk)?,
 		}

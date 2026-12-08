@@ -11101,7 +11101,7 @@ pub(super) mod test {
 
 		// The multiplex keeps its pace across a break of the clock stamping it, so the rate
 		// stands until a window on the new clock judges it.
-		import.decode(&clock_break_packet(PCR_PID)).unwrap();
+		import.decode_at(&clock_break_packet(PCR_PID), None).unwrap();
 		assert_eq!(rate(), Some(3_760_000), "a time-base break keeps the record");
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "the same rate after the break holds it");
