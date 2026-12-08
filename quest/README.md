@@ -43,15 +43,17 @@ order, digits before letters), so finished version directories retire with
 - [0.23.0](/quest/0.23.0/README.md) (breaking API): semver-breaking public API,
   CLI, config, env-var, and binding changes with no wire change. Blocked on
   `0.22.x` and `0.22.x-later` and parked while `version.json`
-  `phase = "additive"`; opens when the maintainer finishes or defers remaining
-  additive work (moving any recurring on-demand `release/cut.md` into
-  `0.23.0/release/cut.md`), retires empty `0.22.x`/`0.22.x-later` (or updates
-  `## Required`), sets `phase = "api"`, and removes `## Parked`.
+  `phase = "additive"`; opens when the maintainer finishes or defers selected
+  additive work, sets `phase = "api"`, and removes `## Parked` and `## Required`
+  (leaving `0.22.x` and `0.22.x-later` open for `release` backport ports, the
+  recurring on-demand `release/cut.md`, `cut-gate/`, and signal-only flakes
+  until the next minor publishes).
 - [0.23.0-wire](/quest/0.23.0-wire/README.md) (breaking wire): wire-changing
   and combined API+wire work for `0.23.0` (`kixel-01-wip`, `moq-lite-08-wip`,
   catalog or container format breaks). Blocked on `0.23.0` and parked until the
-  maintainer finishes or defers remaining `0.23.0` work (retiring any on-demand
-  `0.23.0/release/cut.md`), sets `phase = "wire"`, and removes `## Parked`.
+  maintainer finishes or defers selected `0.23.0` work, sets `phase = "wire"`,
+  and removes `## Parked` (dropping `## Required` if any `0.23.0` work remains,
+  or retiring an empty `0.23.0` with `quest rm`).
 - [0.24.0](/quest/0.24.0/README.md) (next cycle and low-priority work):
   benchmarks, speculative optimizations, tooling, and features nobody waits on
   yet (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut

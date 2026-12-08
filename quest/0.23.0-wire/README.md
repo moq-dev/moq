@@ -8,14 +8,13 @@ session handover.
 
 ## Plan
 
-Blocked on [0.23.0](/quest/0.23.0/README.md) (and transitively `0.22.x` and
-`0.22.x-later`) and parked until the maintainer opens the short wire phase by
-setting `version.json` `phase = "wire"`, retiring or deferring remaining
-`0.23.0` quests (dropping any on-demand `0.23.0/release/cut.md`, since the wire
-phase ends with `/quest/0.24.0/cycle-cut.md`), retiring empty `0.23.0` with
-`quest rm`, and removing `## Parked` below. Keeping wire changes in their own
-milestone after `0.23.0` lets `main` stay cuttable throughout `additive` and
-`api` and keeps the wire window short.
+Blocked on [0.23.0](/quest/0.23.0/README.md) and parked until the maintainer
+opens the short wire phase by setting `version.json` `phase = "wire"` (after
+selected `0.23.0` work finishes or is deferred) and removing `## Parked` below
+(dropping `## Required` too if deferred `0.23.0` work remains, or retiring an
+empty `0.23.0` with `quest rm`, which drops `Required` links to it). Keeping
+wire changes in their own milestone after `0.23.0` lets `main` stay cuttable
+throughout `additive` and `api` and keeps the wire window short.
 
 Retire this milestone with `quest rm` once empty after the wire cut publishes.
 
