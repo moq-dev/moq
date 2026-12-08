@@ -101,8 +101,8 @@ relay.with_web(web).run().await?;
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
 - To serve a session from any other moq-net transport, such as the in-memory
   one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
-  `Accepted::new(handshake, transport, identity)` to `Connection::accepted`, where
-  `identity` is the peer that transport verified, if any (see
+  `Accepted::new(handshake, transport)` to `Connection::accepted`, adding
+  `.with_identity(identity)` when that transport verified the peer (see
   [Embedded transports](/bin/relay/auth#embedded-transports)). The client must
   send its path in the SETUP. The server's accept timeout (`moq_net::Server::with_timeout`)
   bounds admission and, on moq-lite 01/02, the SETUP reply too.

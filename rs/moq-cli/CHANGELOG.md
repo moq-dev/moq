@@ -7,12 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
+
 ### Changed
 
 - `moq --listen` bounds auth admission by the listener's `--listen-timeout` handshake deadline instead of a fixed ten seconds.
 
 ### Fixed
 
+- `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
 - A debug build of `moq` no longer overflows Windows's 1 MiB main-thread stack running `import capture` or a listening stdin import.
 
 ## [0.14.20](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.19...moq-cli-v0.14.20) - 2026-12-02

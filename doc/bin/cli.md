@@ -520,6 +520,9 @@ optional TOML file (`moq auth serve auth.toml`), where flags win and
 `moq auth sessions` and
 `moq auth revalidate` list and re-check sessions on a relay's internal
 listener; a re-check asks the auth server again, and its reply is what kicks.
+Each [filter field](/bin/relay/http#get-sessions) has a flag, such as `--prefix` or
+`--identity`. Flags add to a filter already in `--internal-url`, and the relay
+refuses a field given twice.
 See [Authentication](/bin/relay/auth).
 
 ## Retention and latency

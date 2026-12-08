@@ -227,7 +227,9 @@ independently. Each JWT counts against its own `--limits-token` cap while any
 credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
-cannot verify a presented token; both refuse it as unsupported. On moq-transport,
+cannot verify a presented token; both refuse it as unsupported. A session an
+[embedded transport](#embedded-transports) verified accepts in-band tokens, and
+each `attach` carries the connection's `identity` beside the attached `token`. On moq-transport,
 each distinct `AUTHORIZATION TOKEN` is verified once while any open request on
 that session names it. Its grant admits only requests naming that token,
 independently of the session's scope. Discovery reveals only paths it grants;
@@ -547,8 +549,8 @@ own listeners never set it, so it is never client-chosen: it is as verified as
 the transport that reported it. Like a certificate, it admits nothing by
 itself: a custom auth server or an in-process `Admission` keys policy on it.
 A session handed to `Connection::accepted` (with the `test-support` feature)
-carries both the same way: `Accepted::new(handshake, transport, identity)`
-puts them in the request built from its SETUP.
+carries both the same way: `Accepted::new(handshake, transport)` and
+`.with_identity(identity)` put them in the request built from its SETUP.
 The reference server, `moq auth serve`, ignores `identity`. `Auth::admit`
 passes it to the server, or to the `Admission`, unchanged.
 

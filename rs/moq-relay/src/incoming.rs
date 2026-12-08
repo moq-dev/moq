@@ -16,20 +16,19 @@ pub struct Accepted {
 #[cfg(feature = "test-support")]
 impl Accepted {
 	/// Wraps `handshake`, reported to the auth decider as arriving over `transport`.
-	///
-	/// `identity` is the peer the transport's own handshake verified, which the decider
-	/// sees as [`moq_auth::Request::identity`]. Pass `None` for a transport that verifies
-	/// no peer, as the relay's own listeners do.
-	pub fn new(
-		handshake: moq_net::server::Handshake,
-		transport: moq_auth::Transport,
-		identity: Option<String>,
-	) -> Self {
+	pub fn new(handshake: moq_net::server::Handshake, transport: moq_auth::Transport) -> Self {
 		Self {
 			handshake,
 			transport,
-			identity,
+			identity: None,
 		}
+	}
+
+	/// Reports `identity`, the peer the transport's own handshake verified, to the decider
+	/// as [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
+	pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
+		self.identity = Some(identity.into());
+		self
 	}
 }
 

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- An embedder that accepts sessions on a transport of its own builds the request with `Auth::request(Transport::Embedded, ..)` and sets `identity` to the peer that transport verified; `Auth::admit` hands both to the auth server or an in-process `Admission` unchanged. `Accepted::new` takes the identity too, and `GET /sessions` lists and filters on it.
+- An embedder that accepts sessions on a transport of its own builds the request with `Auth::request(Transport::Embedded, ..)` and sets `identity` to the peer that transport verified; `Auth::admit` hands both to the auth server or an in-process `Admission` unchanged. `Accepted::with_identity` reports one for a session handed to `Connection::accepted`, and `GET /sessions` lists and filters on it.
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
 - QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 

@@ -352,19 +352,19 @@ impl Filter {
 		if self.role.is_some_and(|role| request.role != Some(role)) {
 			return false;
 		}
-		if !tls_matches(&self.tls_name, request.tls.as_ref().map(|tls| tls.name.as_str())) {
+		if !optional_matches(&self.tls_name, request.tls.as_ref().map(|tls| tls.name.as_str())) {
 			return false;
 		}
-		if !tls_matches(
+		if !optional_matches(
 			&self.tls_fingerprint,
 			request.tls.as_ref().map(|tls| tls.fingerprint.as_str()),
 		) {
 			return false;
 		}
-		if !tls_matches(&self.tls_issuer, request.tls.as_ref().map(|tls| tls.issuer.as_str())) {
+		if !optional_matches(&self.tls_issuer, request.tls.as_ref().map(|tls| tls.issuer.as_str())) {
 			return false;
 		}
-		if !tls_matches(&self.identity, request.identity.as_deref()) {
+		if !optional_matches(&self.identity, request.identity.as_deref()) {
 			return false;
 		}
 		true
@@ -401,7 +401,7 @@ fn in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
 	}
 }
 
-fn tls_matches(want: &Option<String>, have: Option<&str>) -> bool {
+fn optional_matches(want: &Option<String>, have: Option<&str>) -> bool {
 	match want {
 		Some(want) => have == Some(want.as_str()),
 		None => true,
