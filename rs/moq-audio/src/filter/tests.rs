@@ -148,24 +148,8 @@ fn timestamps_move_back_by_the_chain_delay() {
 	let mut runner = chain.attach(&input(1)).unwrap();
 	let captured = Instant::now();
 	let processed = runner.process(&[0.0; BLOCK], captured);
-	let latency = Duration::from_secs_f64((239 + 960) as f64 / f64::from(RATE));
+	let latency = Duration::from_secs_f64((239 + 963) as f64 / f64::from(RATE));
 	assert_eq!(processed.captured, captured.saturating_sub(latency));
-}
-
-#[test]
-fn an_unsupported_filter_fails_alone_and_passes_audio() {
-	let chain = chain(vec![
-		Filter::Suppress(Suppress::default()),
-		Filter::Gate(Gate::default()),
-	]);
-	let mut runner = chain
-		.attach(&Input::new(44_100, Layout::Mono))
-		.expect("the chain attaches");
-	let [suppress, gate] = <[Status; 2]>::try_from(chain.status()).unwrap();
-	assert!(matches!(suppress, Status::Failed(message) if message.contains("48000 Hz")));
-	assert_eq!(gate, Status::Running);
-	let loud = [0.5; BLOCK];
-	assert_eq!(runner.process(&loud, Instant::now()).data.len(), BLOCK);
 }
 
 #[test]
@@ -303,22 +287,42 @@ fn rumble(seed: u32, frames: usize, level: f32) -> Vec<f32> {
 	samples
 }
 
+/// Noise removed from the second of two seconds at `rate`, once both suppressors settle.
+fn suppressed(noise: &[f32], rate: u32) -> f32 {
+	let chain = chain(vec![Filter::Suppress(Suppress::default())]);
+	let mut runner = chain.attach(&Input::new(rate, Layout::Mono)).unwrap();
+	assert_eq!(chain.status(), vec![Status::Running]);
+	let block = rate as usize / 100;
+	let mut out = Vec::with_capacity(noise.len());
+	for samples in noise.chunks(block) {
+		out.extend_from_slice(runner.process(samples, Instant::now()).data);
+	}
+	let second = rate as usize;
+	db(rms(&noise[second..])) - db(rms(&out[second..]))
+}
+
 #[test]
 fn suppression_removes_rumble() {
-	// Measured at 40 to 56 dB removed. Steady white hiss is RNNoise's blind
-	// spot: it removes only a few dB of that, so this uses the rumble of a fan
-	// or a road, which it was trained on. The repository's only speech vector,
-	// a 1969 radio transmission, reads to RNNoise as noise, so it cannot judge
-	// how much speech survives.
-	let rate = RATE as usize;
+	// Measured at 40 to 56 dB removed, nearly all by RNNoise, which was trained
+	// on the rumble of fans and roads. The repository's only speech vector, a
+	// 1969 radio transmission, reads to RNNoise as noise, so it cannot judge how
+	// much speech survives.
 	for seed in 1..5 {
-		let chain = chain(vec![Filter::Suppress(Suppress::default())]);
-		let mut runner = chain.attach(&input(1)).unwrap();
-		// Two seconds of rumble, the second judged after the network settled.
-		let quiet = rumble(seed * 7919, rate * 2, -30.0);
-		let out = run(&mut runner, &quiet, 1);
-		let removed = db(rms(&quiet[rate..])) - db(rms(&out[rate..]));
+		let removed = suppressed(&rumble(seed * 7919, RATE as usize * 2, -30.0), RATE);
 		assert!(removed > 30.0, "seed {seed}: removed only {removed} dB of rumble");
+	}
+}
+
+#[test]
+fn suppression_removes_hiss_at_any_rate() {
+	// Steady white hiss is RNNoise's blind spot, so WebRTC's suppressor removes
+	// nearly all of the 21 to 26 dB measured here. 44.1 and 16 kHz sources
+	// resample around both.
+	for rate in [RATE, 44_100, 16_000] {
+		let mut noise = Noise(rate);
+		let hiss: Vec<f32> = (0..rate as usize * 2).map(|_| noise.next() * 0.05).collect();
+		let removed = suppressed(&hiss, rate);
+		assert!(removed > 18.0, "{rate} Hz: removed only {removed} dB of hiss");
 	}
 }
 

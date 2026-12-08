@@ -57,7 +57,7 @@ pub const MAX_TIME: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Filter {
-	/// Remove background noise with a neural network.
+	/// Remove background noise with WebRTC's suppressor and a neural network.
 	Suppress(Suppress),
 	/// Silence the source while it is below a level.
 	Gate(Gate),

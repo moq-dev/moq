@@ -14,8 +14,8 @@ use std::time::Duration;
 use moq_audio::{Layout, capture, filter};
 
 /// A fan's rumble: xorshift32 white noise through a leaky integrator, a 1/f²
-/// spectrum that RNNoise was trained to remove (steady white hiss it mostly
-/// leaves, so that would test the model rather than the chain).
+/// spectrum that both suppressors remove, so this tests the chain rather than a
+/// model's blind spot.
 struct Noise {
 	seed: u32,
 	state: f32,

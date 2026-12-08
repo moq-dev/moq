@@ -20,7 +20,7 @@ capture or playback is enabled.
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
-| `filter` | Per-source chains of noise suppression (RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
+| `filter` | Per-source chains of noise suppression (WebRTC's, then RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
 | `bus` | Routes sources into several mixes, each with its own meter and mix-minus, advanced on the caller's clock |
 

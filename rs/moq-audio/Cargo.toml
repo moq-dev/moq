@@ -95,8 +95,8 @@ libloading = { version = "0.9.1", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # RNNoise noise suppression for the filter chain, a recurrent network trained
-# on recorded noise. Without the default `bin`/`dasp` features, which only
-# serve its command line tool.
+# on recorded noise, behind sonora's statistical suppressor. Without the
+# default `bin`/`dasp` features, which only serve its command line tool.
 nnnoiseless = { version = "0.5.2", default-features = false }
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
@@ -109,7 +109,8 @@ ringbuf = "0.6.0"
 # RustFFT/realfft dependencies.
 rubato = { version = "5.1", default-features = false }
 # Pure-Rust port of WebRTC's audio processing module (AEC3, noise suppression,
-# AGC2). The reason the echo canceller can always compile: every other option is a
+# AGC2), which also runs first in the filter chain's noise suppression. The
+# reason the echo canceller can always compile: every other option is a
 # C++ build (webrtc-audio-processing wants CMake and abseil), which is the same
 # trade we refused for Opus. BSD-3-Clause like the upstream it was
 # ported from.
