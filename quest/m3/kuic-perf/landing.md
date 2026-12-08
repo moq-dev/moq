@@ -67,13 +67,13 @@ Guidance, for the implementer to confirm against the tree:
   it cannot land one). The questline's `0` list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
   a maintainer accepts it by deleting it with the decision recorded. Decided
-  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0-urgent`
+  2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0`
   filing only for the specific rows and instruction increases covered by an
   accepted cost decision posted by a write-access maintainer (in a PR review or
   comment, never plain PR body text; this decision's own rule, refining `rs/kuic/AGENTS.md:11`'s "accepted by a maintainer on the PR");
   any row over the bound beyond its accepted allowance, or any unaccepted row,
-  still fails the workflow and files a `0-urgent` quest (rejected: skipping
-  the whole landing on any acceptance marker; filing `0-urgent` even on
+  still fails the workflow and files a `0` quest (rejected: skipping
+  the whole landing on any acceptance marker; filing `0` even on
   already-accepted rows).
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already

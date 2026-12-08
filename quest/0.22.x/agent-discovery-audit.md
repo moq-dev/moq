@@ -73,7 +73,7 @@ as an issue or a quest, and record the counts below for the next run.
 Starts after a release publishes and every package version the run installs
 (crates.io and npm, including `@moq/libav`,
 [#10476](https://github.com/moq-dev/moq/issues/10476)) is live. Do **not** add a
-`## Required` link to recurring `/quest/0.22.x/release/cut.md` (which stays open
+`## Required` link to recurring `/quest/0.22.0/release/cut.md` (which stays open
 for the entire `0.22.x` line and would permanently deadlock this quest). Instead,
 when a run finishes, update `## Waiting` to name the next published release tag
 and maintainer VM/credential provisioning. It recurs until the maintainer drops

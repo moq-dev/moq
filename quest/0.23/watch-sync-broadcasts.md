@@ -2,7 +2,7 @@
 
 ## Goal
 
-Re-land [moq-dev/moq#9688](https://github.com/moq-dev/moq/pull/9688) (shared `Timeline` and `<moq-sync>` aligning sibling `<moq-watch>` broadcasts through each broadcast's catalog `sync.clock`) once `version.json` opens the `api` phase. Non-goals: redesigning the `#9688` implementation or adding a Rust player counterpart.
+Re-land [moq-dev/moq#9688](https://github.com/moq-dev/moq/pull/9688) (shared `Timeline` and `<moq-sync>` aligning sibling `<moq-watch>` broadcasts through each broadcast's catalog `sync.clock`) once `version.json` opens the `breaking` phase. Non-goals: redesigning the `#9688` implementation or adding a Rust player counterpart.
 
 ## Plan
 
@@ -14,8 +14,8 @@ phase: it added required properties to published `@moq/watch` types,
 0.22.0. Callers pass these records only through `Signals.Inputs`, which makes
 every key optional, but the maintainer kept the JS rule strict (2026-12-07):
 only class members, namespace declarations, and zod optional fields count as
-additions. Re-land from `#9688`'s diff once `quest/0.23.0/` unparks for
-`phase = "api"`; it is breaking, so its PR title takes `!` and its Impact says
+additions. Re-land from `#9688`'s diff once `quest/0.23/` unparks for
+`phase = "breaking"`; it is breaking, so its PR title takes `!` and its Impact says
 how to migrate. Two of its fixes stayed on `main` with the revert: `Sync.fold`
 reads the lookahead from its inputs, and the latency slider clamps its handle.
 
