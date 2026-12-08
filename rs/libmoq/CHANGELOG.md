@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/libmoq-v0.22.1...libmoq-v0.22.2) - 2026-12-08
+
+### Fixed
+
+- *(moq-net)* lite-07 honors a local() consumer's horizon ([#10935](https://github.com/moq-dev/moq/pull/10935))
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/libmoq-v0.22.0...libmoq-v0.22.1) - 2026-12-07
 
 ### Other

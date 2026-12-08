@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.0...moq-relay-v0.22.1) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.19...moq-relay-v0.22.0) - 2026-12-06
 
 ### Added

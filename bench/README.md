@@ -181,9 +181,9 @@ and per Gbps, so it also runs under `perf`; build it with the profiling profile
 and frame pointers to attribute that CPU:
 
 ```bash
-nix develop --command cargo run --release -p qmux@0.8.0 --example bench
-nix develop --command cargo run --release -p qmux@0.8.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
-RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.8.0 --example bench
+nix develop --command cargo run --release --manifest-path rs/qmux/Cargo.toml --example bench
+nix develop --command cargo run --release --manifest-path rs/qmux/Cargo.toml --example bench -- --transport ws,wss --sessions 1,256 --size 300
+RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling --manifest-path rs/qmux/Cargo.toml --example bench
 perf record -F 999 --call-graph fp -- target/profiling/examples/bench --transport ws --sessions 16 --size 1024
 ```
 

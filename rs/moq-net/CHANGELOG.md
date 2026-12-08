@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-net-v0.22.0...moq-net-v0.22.1) - 2026-12-08
+
+### Fixed
+
+- *(moq-net)* lite-07 honors a local() consumer's horizon ([#10935](https://github.com/moq-dev/moq/pull/10935))
+
+### Other
+
+- correct two shipped 0.22.0 entries against the released API
+- head the shipped 0.22.0 changelog entries under their versions
+- *(kio)* move the standalone locks to kio 0.7.1
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-net-v0.3.24...moq-net-v0.22.0) - 2026-12-06
 
 ### Added
