@@ -8,7 +8,7 @@ Existing plaintext operation remains the default; an explicit application creden
 
 ## Plan
 
-- Hand `@moq/publish` and `@moq/watch` an encrypted broadcast through the [`@moq/net` interfaces](/quest/m5/net-wrap/js.md), keeping codec selection, synchronization, and rendering in the post-decryption pipelines.
+- Connect `@moq/e2ee`'s encrypted broadcast wrappers into `@moq/publish` and `@moq/watch` using the integration shape settled under [e2ee README](/quest/m5/e2ee/README.md)'s `## Waiting` (the speculative `net-wrap` epic was deleted on 2026-12-07), keeping codec selection, synchronization, and rendering in the post-decryption pipelines.
 - Accept keys through a programmatic property/API only, never an HTML attribute, URL, persistent browser storage, analytics event, or log. Clear owned secret bytes when the component is replaced or disconnected; do not make extractability a hidden requirement.
 - Derive the invariant opaque broadcast path from the semantic name and
   resolve that path, taking the selected epoch from its route. On a wire

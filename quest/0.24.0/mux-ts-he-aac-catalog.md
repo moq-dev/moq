@@ -16,6 +16,10 @@ Follow-up from [moq-dev/moq#10837](https://github.com/moq-dev/moq/pull/10837#iss
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle the HE-AAC catalog signaling vs `symphonia` software-decoder compatibility choice (explicit SBR/PS in `description`, LC-compatible `description`, or software HE-AAC decoder first) before implementation starts (verify: chosen option is recorded in Plan and this wait is deleted).
+
 ## Closes
 
 - [#10905](https://github.com/moq-dev/moq/issues/10905)

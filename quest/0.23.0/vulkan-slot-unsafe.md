@@ -33,8 +33,3 @@ uphold the `# Safety` contract). Tracked with the other 0.22 additive
 re-lands in [moq-dev/moq#11010](https://github.com/moq-dev/moq/issues/11010).
 
 Public API: breaking in `moq-video`. Wire: none.
-
-## Waiting
-
-- Maintainer (action): open the API or wire phase before this re-lands. Check: `version.json`'s
-  `"phase"` is `"api"` or `"wire"`.

@@ -100,7 +100,7 @@ such as `relay_auth_refresh`, is not attributable this way.
     [45459585582](https://github.com/moq-dev/moq/actions/runs/45459585582)'s
     5 more (`relay_session_delivery_fetch_frames` and `fetch_range` bisect to
     [moq-dev/moq#9422](https://github.com/moq-dev/moq/pull/9422) +5 to 7%,
-    handed off from [kio-waiter-spike](/quest/m3/kio-waiter-spike.md);
+    handed off from the deleted `kio-waiter-spike` quest;
     `relay_session_dash_projects` is noise).
   - Compare kuic's `receive` and `streams` instruction-count rows against
     `708a56dd79` (before

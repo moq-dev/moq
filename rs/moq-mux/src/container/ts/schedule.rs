@@ -1,11 +1,11 @@
 //! Lays a TS export's packets onto its PCR grid.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::time::Duration;
 
 use mpeg2ts::ts::TsPacket;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::export::PCR_INTERVAL;
 
@@ -114,32 +114,89 @@ fn grid_pcr(index: u128) -> u128 {
 	(index % PCR_WRAP * SLOT_TICKS + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
 }
 
-/// How many packets `rate` bits per second carries before slot `index` on the media timeline.
-fn packets_before(index: u128, rate: u64) -> u128 {
-	index * u128::from(rate) / u128::from(PACKET)
+/// One packet in bits.
+const BITS: u128 = TsPacket::SIZE as u128 * 8;
+
+/// A multiplex rate and where its packets count from.
+///
+/// A rate laid from the start of the timeline, or after unpadded slots, counts from slot zero, so
+/// how many packets a slot carries and the PCR it opens with are functions of the slot alone and
+/// every exporter of a broadcast lays them alike. A rate that takes over from another counts on
+/// from where that one's last byte ends, so every byte keeps one clock across the change and each
+/// PCR stays the time of its first byte: counted from slot zero instead, the new rate's lattice
+/// would start its first slot up to a packet off the old one's. Exporters then lay slots alike
+/// only when they saw the same rate history: one that joins after the change counts from slot
+/// zero, at a different packet phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pace {
+	/// In bits per second.
+	pub rate: u64,
+	/// The first slot laid at the rate.
+	from: u128,
+	/// When that slot's first byte goes out, in nanoseconds on the media timeline.
+	at: u128,
 }
 
-fn packet_time(packet: u128, rate: u64) -> u128 {
-	packet * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(rate)
-}
+impl Pace {
+	/// `rate` counted from the start of the timeline.
+	pub fn new(rate: u64) -> Self {
+		Self { rate, from: 0, at: 0 }
+	}
 
-/// The padded slot's byte time on the same grid as its PCR, before backing off one slot.
-pub(super) fn rate_time(index: u128, rate: u64) -> u128 {
-	packet_time(packets_before(index, rate), rate)
-}
+	/// `rate` taking over from this one at slot `from`, its first byte where this one's last ends.
+	fn then(self, rate: u64, from: u128) -> Self {
+		Self {
+			rate,
+			from,
+			at: self.opens(from),
+		}
+	}
 
-/// A fixed offset at this rate keeps each byte-timed start at or after slot settlement.
-pub(super) fn rate_hold(rate: u64) -> u128 {
-	(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(rate))
-}
+	/// How many packets the rate carries from [`Self::from`] up to slot `index`'s boundary.
+	fn before(&self, index: u128) -> u128 {
+		match index.checked_sub(self.from) {
+			None | Some(0) => 0,
+			Some(_) => (index * PCR_INTERVAL.as_nanos() - self.at) * u128::from(self.rate) / (BITS * 1_000_000_000),
+		}
+	}
 
-/// The PCR that opens slot `index` at `rate`: the time of its first byte, the timeline's
-/// packets before it at the rate, one slot behind like [`grid_pcr`]. It is a function of the
-/// slot alone, so every exporter of a broadcast stamps a slot alike.
-fn rate_pcr(index: u128, rate: u64) -> u128 {
-	let at = packets_before(index, rate) * TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
-	(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
+	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
+	fn time(&self, packet: u128) -> u128 {
+		self.at + packet * BITS * 1_000_000_000 / u128::from(self.rate)
+	}
+
+	/// The first of the rate's packets from [`Self::from`] that starts at or after `time`, in
+	/// nanoseconds: the inverse of [`Self::time`].
+	fn packet_at(&self, time: u128) -> u128 {
+		(time.saturating_sub(self.at) * u128::from(self.rate)).div_ceil(BITS * 1_000_000_000)
+	}
+
+	/// When slot `index`'s first byte goes out, before backing off one slot like its PCR.
+	pub fn opens(&self, index: u128) -> u128 {
+		self.time(self.before(index))
+	}
+
+	/// An offset that keeps slot `index`'s byte-timed start at or after its settlement: its first
+	/// byte trails its boundary by less than a packet at the rate, or for the first slot, by less
+	/// than one at the rate it took over from.
+	pub fn hold(&self, index: u128) -> u128 {
+		let packet = (BITS * 1_000_000_000).div_ceil(u128::from(self.rate));
+		match index == self.from {
+			true => packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at)),
+			false => packet,
+		}
+	}
+
+	/// The PCR that opens slot `index`: the time of its first byte, one slot behind like
+	/// [`grid_pcr`], in one rounding from the exact packet time.
+	fn pcr(&self, index: u128) -> u128 {
+		let rate = u128::from(self.rate);
+		// The system clock is 27 ticks a microsecond.
+		let at = (self.at * rate + self.before(index) * BITS * 1_000_000_000) * 27 / (1_000 * rate);
+		(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
+	}
 }
+const _: () = assert!(SYSTEM_CLOCK * 1_000 == 27 * 1_000_000_000);
 
 /// A PID's buffers in a receiver, as the schedule respects them (ISO 13818-1 2.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +286,224 @@ pub(super) struct Psi {
 	pub clock: u16,
 }
 
+/// An SI table's PID and table ID.
+pub(super) type SiKey = (u16, u8);
+
+/// An SI table as it stands, which the grid repeats on its PID ([`Schedule::set_si`]).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Si {
+	/// Its sections' packets, unflagged.
+	pub packets: Vec<u8>,
+	/// How often the media lead a copy: half its limit.
+	pub period: Duration,
+}
+
+/// The header that tells a section of one version of an SI table: through its last section
+/// number, which covers its table ID, extension, version and section number.
+fn head(section: &[u8]) -> &[u8] {
+	&section[..section.len().min(8)]
+}
+
+/// One version of an SI table: its sections' packets, unflagged, and each section's
+/// [`head`], which tells a copy of it going out.
+#[derive(Default)]
+struct SiVersion {
+	packets: Vec<u8>,
+	heads: FxHashSet<Vec<u8>>,
+}
+
+impl SiVersion {
+	fn new(packets: Vec<u8>) -> Self {
+		let heads = packets
+			.as_chunks::<{ TsPacket::SIZE }>()
+			.0
+			.iter()
+			.filter(|packet| packet[1] & 0x40 != 0)
+			.map(|packet| head(section(packet)).to_vec())
+			.filter(|head| !head.is_empty())
+			.collect();
+		Self { packets, heads }
+	}
+
+	/// Whether `section` begins one of its sections.
+	fn begins(&self, section: &[u8]) -> bool {
+		self.heads.contains(head(section))
+	}
+
+	/// The heads of its sections that `prior` lacks, which go out only once it is in force: a
+	/// revision of one sub-table leaves the others' as they were. A version differing from
+	/// `prior` in no head differs nowhere a reader looks, so any of its heads tells it.
+	fn fresh(&self, prior: Option<&SiVersion>) -> FxHashSet<Vec<u8>> {
+		let fresh: FxHashSet<Vec<u8>> = self
+			.heads
+			.iter()
+			.filter(|head| prior.is_none_or(|prior| !prior.heads.contains(*head)))
+			.cloned()
+			.collect();
+		match fresh.is_empty() {
+			true => self.heads.clone(),
+			false => fresh,
+		}
+	}
+}
+
+/// Where one SI table stands on the wire ([`Schedule::set_si`]).
+enum SiState {
+	/// No copy of the version as it stands, `next`, has gone out ahead of the media it was
+	/// muxed with, so the grid repeats none: a copy would announce it early. Copies of the
+	/// version set before it, `prior`, may still be on their way. A section with one of the
+	/// `fresh` heads is a copy of `next`.
+	Pending {
+		next: SiVersion,
+		prior: Option<SiVersion>,
+		fresh: FxHashSet<Vec<u8>>,
+	},
+	/// The version in force, which the grid repeats, and the slot its last copy went out in.
+	Heard { wire: SiVersion, heard: u128 },
+	/// The grid repeats the version in force until the copy of revision `next` that the media
+	/// lead goes out: a section with one of the `fresh` heads.
+	Revising {
+		wire: SiVersion,
+		heard: u128,
+		next: SiVersion,
+		fresh: FxHashSet<Vec<u8>>,
+	},
+}
+
+impl SiState {
+	/// Staged to put `next` in force once a copy of it goes out after `prior`.
+	fn pending(next: SiVersion, prior: Option<SiVersion>) -> Self {
+		let fresh = next.fresh(prior.as_ref());
+		Self::Pending { next, prior, fresh }
+	}
+
+	/// `next` revising `wire`, in force since slot `heard`.
+	fn revising(wire: SiVersion, heard: u128, next: SiVersion) -> Self {
+		let fresh = next.fresh(Some(&wire));
+		Self::Revising {
+			wire,
+			heard,
+			next,
+			fresh,
+		}
+	}
+
+	/// Whether `section` begins a copy of a revision still to go out.
+	fn revises(&self, section: &[u8]) -> bool {
+		match self {
+			Self::Pending { fresh, .. } | Self::Revising { fresh, .. } => fresh.contains(head(section)),
+			Self::Heard { .. } => false,
+		}
+	}
+}
+
+impl Default for SiState {
+	fn default() -> Self {
+		Self::pending(SiVersion::default(), None)
+	}
+}
+
+/// The grid's state for one SI table ([`Schedule::set_si`]).
+struct SiRepeat {
+	/// How often the media lead a copy: half its limit.
+	period: Duration,
+	state: SiState,
+}
+
+impl SiRepeat {
+	/// The slots after the last copy the grid adds one: half a period past the media's cadence,
+	/// so copies the media lead on time need none, and a quarter of the limit short of it, which
+	/// a copy takes far less to go out in.
+	fn after(&self) -> u128 {
+		(self.period.as_nanos() * 3 / 2 / PCR_INTERVAL.as_nanos()).max(1)
+	}
+
+	/// The version as last set.
+	fn latest(&self) -> &SiVersion {
+		match &self.state {
+			SiState::Heard { wire, .. } => wire,
+			SiState::Pending { next, .. } | SiState::Revising { next, .. } => next,
+		}
+	}
+
+	/// The version in force on the wire and the slot its last copy went out in.
+	fn wire(&self) -> Option<(&SiVersion, u128)> {
+		match &self.state {
+			SiState::Pending { .. } => None,
+			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } => Some((wire, *heard)),
+		}
+	}
+
+	/// Whether `section` begins a copy of this table, in force or as revised.
+	fn begins(&self, section: &[u8]) -> bool {
+		self.latest().begins(section) || self.wire().is_some_and(|(wire, _)| wire.begins(section))
+	}
+
+	/// Set the table as `packets` state it, a revision of the version in force once any went out.
+	fn set(&mut self, packets: Vec<u8>) {
+		if self.latest().packets == packets {
+			return;
+		}
+		let next = SiVersion::new(packets);
+		self.state = match std::mem::take(&mut self.state) {
+			SiState::Pending { next: prior, .. } => SiState::pending(next, Some(prior)),
+			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } if wire.packets == next.packets => {
+				SiState::Heard { wire, heard }
+			}
+			SiState::Heard { wire, heard } | SiState::Revising { wire, heard, .. } => {
+				SiState::revising(wire, heard, next)
+			}
+		};
+	}
+
+	/// Note a copy whose section begins with `section` laid in slot `index`. Returns whether it
+	/// puts a revision in force.
+	fn hear(&mut self, index: u128, section: &[u8]) -> bool {
+		let (state, revised) = match std::mem::take(&mut self.state) {
+			SiState::Pending { next, fresh, .. } | SiState::Revising { next, fresh, .. }
+				if fresh.contains(head(section)) =>
+			{
+				(
+					SiState::Heard {
+						wire: next,
+						heard: index,
+					},
+					true,
+				)
+			}
+			SiState::Pending {
+				next,
+				prior: Some(prior),
+				..
+			} if prior.begins(section) => (SiState::revising(prior, index, next), false),
+			SiState::Heard { wire, heard } if wire.begins(section) => (
+				SiState::Heard {
+					wire,
+					heard: heard.max(index),
+				},
+				false,
+			),
+			SiState::Revising {
+				wire,
+				heard,
+				next,
+				fresh,
+			} if wire.begins(section) => (
+				SiState::Revising {
+					wire,
+					heard: heard.max(index),
+					next,
+					fresh,
+				},
+				false,
+			),
+			state => (state, false),
+		};
+		self.state = state;
+		revised
+	}
+}
+
 /// Program tables to go out ahead of the next unit pushed ([`Schedule::lead`]).
 pub(super) struct Tables {
 	/// The multiplex rate from the slot after the one they finish in.
@@ -271,6 +546,8 @@ struct Unit {
 	/// For a copy of the tables in force that the grid repeats ([`Schedule::repeat`]), the
 	/// [`Schedule::set_psi`] it lays: no access unit, and nothing to put in force.
 	repeat: Option<u64>,
+	/// For a copy of an SI table the grid repeats ([`Schedule::repeat_si`]), the table's key.
+	si: Option<SiKey>,
 	/// The payload of the frames it carries, counted once it has gone out.
 	charges: Vec<Charge>,
 }
@@ -299,7 +576,30 @@ impl Unit {
 	/// A repeat not yet begun, which goes out in whichever slot is laid next and so keeps no
 	/// slot going on its own.
 	fn idle(&self) -> bool {
-		self.repeat.is_some() && self.sent == 0
+		(self.repeat.is_some() || self.si.is_some()) && self.sent == 0
+	}
+
+	/// An access unit, not a copy of tables the grid or the media lead.
+	fn is_media(&self) -> bool {
+		!self.is_tables() && self.si.is_none()
+	}
+
+	/// Whether a section on `pid` that `begins` is still to go out ahead of the access unit it
+	/// carries, where the media lead a copy of an SI table.
+	fn leads(&self, pid: u16, begins: impl Fn(&[u8]) -> bool) -> bool {
+		self.packets.as_chunks::<{ TsPacket::SIZE }>().0[self.sent..]
+			.iter()
+			.take_while(|packet| self::pid(*packet) != self.pid)
+			.any(|packet| self::pid(packet) == pid && packet[1] & 0x40 != 0 && begins(section(packet)))
+	}
+
+	/// Whether its next packet on `pid` continues a section begun on the wire.
+	fn open_on(&self, pid: u16) -> bool {
+		self.sent > 0
+			&& self.packets.as_chunks::<{ TsPacket::SIZE }>().0[self.sent..]
+				.iter()
+				.find(|packet| self::pid(*packet) == pid)
+				.is_some_and(|packet| packet[1] & 0x40 == 0)
 	}
 
 	/// For a copy of the tables as some [`Schedule::set_psi`] stated them, unflagged, which one.
@@ -434,6 +734,15 @@ fn held_back(units: &VecDeque<Unit>, i: usize) -> bool {
 	})
 }
 
+/// The section a packet starting one carries, from its pointer field on.
+fn section(packet: &[u8]) -> &[u8] {
+	let payload = payload(packet);
+	payload
+		.first()
+		.and_then(|&pointer| payload.get(1 + usize::from(pointer)..))
+		.unwrap_or_default()
+}
+
 fn pid(packet: &[u8]) -> u16 {
 	u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2])
 }
@@ -547,8 +856,8 @@ fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
 /// One grid slot's worth of output.
 pub(super) struct Slot {
 	pub index: u128,
-	/// The rate used to place this slot's packets.
-	pub rate: Option<u64>,
+	/// The rate used to place this slot's packets, and where they count from.
+	pub pace: Option<Pace>,
 	/// The first PCR after skipped schedule slots declares a clock jump.
 	pub discontinuity: bool,
 	/// The PCR that opens the slot, in system clock ticks.
@@ -722,16 +1031,16 @@ impl Slot {
 /// packets, and a unit that is not complete by its exact deadline fails the export rather than
 /// arrive late. Each slot's PCR is the time of its own first byte at the rate, so it matches
 /// its byte position exactly, and how many packets a slot carries and the PCR it opens with
-/// are functions of the slot alone, so two exporters of a broadcast lay a slot alike. Without a rate the stream is unpadded, its PCRs on the grid,
-/// and a unit still incomplete in its due slot goes out whole there. A rate that turns up
-/// mid-stream takes over from the next slot.
+/// are functions of the slot and its [`Pace`]. Without a rate the stream is unpadded, its PCRs on
+/// the grid, and a unit still incomplete in its due slot goes out whole there. A rate that turns
+/// up mid-stream takes over from the next slot.
 pub(super) struct Schedule {
 	/// In push order, which is each PID's decode order.
 	units: VecDeque<Unit>,
 	/// Slots before its due slot a unit may go out at most: the export's delay.
 	window: u128,
-	/// The multiplex rate, in bits per second.
-	rate: Option<u64>,
+	/// The multiplex rate and where its packets count from.
+	pace: Option<Pace>,
 	/// Full padded slots at the current rate since one last had a spare null position: how
 	/// long, with the slot being laid out, the backlog a deadline miss reports has built.
 	busy_slots: u128,
@@ -775,6 +1084,8 @@ pub(super) struct Schedule {
 	/// The [`Self::set_psi`] the last unflagged copy of the tables to go whole into Bsys lays,
 	/// and when its last byte leaves Bsys: until then another copy of them adds nothing.
 	held: Option<(u64, i128)>,
+	/// The SI tables the grid repeats, by PID and table ID, from [`Self::set_si`].
+	si: BTreeMap<SiKey, SiRepeat>,
 	/// Whether the grid repeats the tables, and copies of them share its obligation, off only for
 	/// a test comparing against neither.
 	#[cfg(test)]
@@ -801,7 +1112,7 @@ impl Schedule {
 		Self {
 			units: VecDeque::new(),
 			window: slot(window.as_nanos()),
-			rate: None,
+			pace: None,
 			busy_slots: 0,
 			next: None,
 			horizon: None,
@@ -820,6 +1131,7 @@ impl Schedule {
 			revising: false,
 			repeated: None,
 			held: None,
+			si: BTreeMap::new(),
 			#[cfg(test)]
 			grid: true,
 			lead: None,
@@ -870,12 +1182,17 @@ impl Schedule {
 		self.ended
 	}
 
-	/// Pad to `rate` bits per second from the next slot on, or stop padding.
+	/// Pad to `rate` bits per second from the next slot on, or stop padding. A rate that takes
+	/// over from another once slots have gone out counts on from its last byte ([`Pace`]).
 	pub fn set_rate(&mut self, rate: Option<u64>) {
-		if self.rate != rate {
-			self.busy_slots = 0;
+		if self.rate() == rate {
+			return;
 		}
-		self.rate = rate;
+		self.busy_slots = 0;
+		self.pace = rate.map(|rate| match (self.pace, self.next) {
+			(Some(pace), Some(next)) => pace.then(rate, next),
+			_ => Pace::new(rate),
+		});
 	}
 
 	/// Hold the packets on `pid` to `buffer`.
@@ -987,6 +1304,39 @@ impl Schedule {
 			self.units.retain(|unit| unit.repeat.is_none() || unit.sent > 0);
 		}
 		self.retable();
+	}
+
+	/// Repeat the SI table `key` (its PID and table ID) as `si` states it on the grid, as
+	/// [`Self::repeat`] does the program tables. Until the copy of a changed version the media
+	/// lead goes out, the grid repeats the version in force.
+	pub fn set_si(&mut self, key: SiKey, si: Si) {
+		let Si { packets, period } = si;
+		match self.si.get_mut(&key) {
+			Some(entry) => {
+				entry.period = period;
+				entry.set(packets);
+			}
+			None => {
+				let state = SiState::pending(SiVersion::new(packets), None);
+				self.si.insert(key, SiRepeat { period, state });
+			}
+		}
+	}
+
+	/// Change how often the SI table `key` repeats, if the grid repeats it. A zero period leaves
+	/// it to the media, which carry it with every frame.
+	pub fn retime_si(&mut self, key: SiKey, period: Duration) {
+		if period.is_zero() {
+			self.forget_si(key);
+		} else if let Some(entry) = self.si.get_mut(&key) {
+			entry.period = period;
+		}
+	}
+
+	/// Stop repeating the SI table `key`.
+	pub fn forget_si(&mut self, key: SiKey) {
+		self.si.remove(&key);
+		self.units.retain(|unit| unit.si != Some(key) || unit.sent > 0);
 	}
 
 	/// Lay the tables as they stand in each unit of them still to begin, the first flagging
@@ -1192,6 +1542,7 @@ impl Schedule {
 			runs,
 			tables,
 			repeat: None,
+			si: None,
 			charges: Vec::new(),
 		});
 		self.units.back_mut().expect("the unit just pushed")
@@ -1274,6 +1625,8 @@ impl Schedule {
 		self.system = None;
 		self.mb.clear();
 		self.next = None;
+		// A new timeline counts its rate from slot zero, as one set before any slot went out.
+		self.pace = self.pace.map(|pace| Pace::new(pace.rate));
 		self.busy_slots = 0;
 		self.horizon = None;
 		self.last = None;
@@ -1281,6 +1634,15 @@ impl Schedule {
 		self.lead = None;
 		// The tables go out again before the grid repeats them.
 		self.repeated = None;
+		for entry in self.si.values_mut() {
+			// Nothing queued is left to go out, so no copy of an earlier version is on its way.
+			let next = match std::mem::take(&mut entry.state) {
+				SiState::Heard { wire: next, .. } | SiState::Pending { next, .. } | SiState::Revising { next, .. } => {
+					next
+				}
+			};
+			entry.state = SiState::pending(next, None);
+		}
 		self.held = None;
 		self.revising = true;
 		// An opening still pending stays: its tables never went out, so the reader has no clock
@@ -1301,7 +1663,7 @@ impl Schedule {
 	fn release(&self, unit: &Unit) -> u128 {
 		if let Some((place, _)) = unit.place {
 			let slot = PCR_INTERVAL.as_nanos();
-			let release = match self.rate {
+			let release = match self.pace {
 				Some(_) => place / slot + 1,
 				None => place.div_ceil(slot) + 1,
 			};
@@ -1348,7 +1710,12 @@ impl Schedule {
 	}
 
 	pub fn rate(&self) -> Option<u64> {
-		self.rate
+		self.pace.map(|pace| pace.rate)
+	}
+
+	/// The rate the next slot is laid at, and where its packets count from.
+	pub fn pace(&self) -> Option<Pace> {
+		self.pace
 	}
 
 	/// Skip slots in an empty grid after its sink fell behind.
@@ -1394,13 +1761,15 @@ impl Schedule {
 			self.last = last;
 		}
 		self.repeat(index);
+		self.repeat_si(index);
 		// A long outage jumps to the start of its backfill. Flag that first PCR, not a
 		// still-queued slot on the old clock, nor the media slot after the backfill.
 		let discontinuity = self.next.is_some_and(|next| index > next);
 		self.next = Some(index + 1);
-		if let Some(rate) = self.rate {
-			let mut out = self.padded(index, rate)?;
+		if let Some(pace) = self.pace {
+			let mut out = self.padded(index, pace)?;
 			out.discontinuity = discontinuity;
+			self.heard(index, &out.packets);
 			return Ok(Some(out));
 		}
 
@@ -1429,6 +1798,20 @@ impl Schedule {
 		if (0..self.units.len()).any(|i| forced[i] && self.units[i].is_tables()) {
 			for (i, unit) in self.units.iter().enumerate() {
 				forced[i] |= unit.is_tables() && (unit.sent > 0 || take[i] > 0);
+			}
+		}
+		// A unit forced out takes its sections whole, so a grid copy of SI on their PID that it
+		// would interrupt goes whole first.
+		for i in 0..self.units.len() {
+			let unit = &self.units[i];
+			if let Some((pid, _)) = unit.si
+				&& !forced[i]
+				&& (unit.sent > 0 || take[i] > 0)
+				&& (0..self.units.len()).any(|j| {
+					let other = &self.units[j];
+					j != i && forced[j] && other.packets_on(other.sent..other.count(), pid) > 0
+				}) {
+				forced[i] = true;
 			}
 		}
 		for ((unit, take), forced) in self.units.iter_mut().zip(take.iter_mut()).zip(forced) {
@@ -1463,7 +1846,7 @@ impl Schedule {
 		}
 		// The clock and rate the copies laid so far in the slot put in force, and the last one's
 		// unflagged version.
-		let (mut in_force, mut version) = ((self.clock, self.rate), None);
+		let (mut in_force, mut version) = ((self.clock, self.rate()), None);
 		for i in order {
 			let (unit, take) = (&mut self.units[i], take[i]);
 			if take == 0 {
@@ -1492,7 +1875,7 @@ impl Schedule {
 				begun += usize::from(unit.tables.is_some());
 				// Only the tables muxed ahead of a frame that wrote nothing, or repeated, are no
 				// access unit.
-				if !unit.is_tables() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
+				if unit.is_media() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
 					units.extend(std::iter::repeat_n(unit.pid, unit.frames.len().max(1)));
 				}
 			}
@@ -1507,9 +1890,10 @@ impl Schedule {
 			.filter(|&i| self.units[i].remaining() == 0 && self.enforce(i, index))
 			.count();
 		self.retire();
+		self.heard(index, &packets);
 		Ok(Some(Slot {
 			index,
-			rate: None,
+			pace: None,
 			discontinuity,
 			pcr: grid_pcr(index) as u64,
 			packets,
@@ -1534,7 +1918,8 @@ impl Schedule {
 	/// as soon as TBsys and Bsys take it, past the copies the media leads when it matches them,
 	/// never past a different version; padded, a copy of the same tables still in Bsys covers
 	/// it ([`Self::covered`]), and unpadded, one laid before it in the same slot. Periods are
-	/// absolute on the grid, so two exporters of a broadcast repeat in the same slots.
+	/// absolute on the grid, so two exporters of a broadcast that saw the same rate history
+	/// repeat in the same slots.
 	fn repeat(&mut self, index: u128) {
 		let period = index / REPEAT_SLOTS;
 		// Tables too large for Bsys to take each period repeat as fast as it takes them.
@@ -1543,10 +1928,10 @@ impl Schedule {
 		let rerating = self
 			.units
 			.iter()
-			.any(|unit| unit.tables.as_ref().is_some_and(|program| program.rate != self.rate));
+			.any(|unit| unit.tables.as_ref().is_some_and(|program| program.rate != self.rate()));
 		// Only media still to go out is repeated around: a clock running on without it, through
 		// a stall or as a tail ahead of a switch, carries only the clock.
-		let flowing = self.units.iter().any(|unit| !unit.is_tables());
+		let flowing = self.units.iter().any(Unit::is_media);
 		if self.opening
 			|| self.revising
 			|| pending
@@ -1576,18 +1961,132 @@ impl Schedule {
 		self.last = last;
 	}
 
+	/// Queue a copy of each SI table the wire has gone without for [`SiRepeat::after`] slots by
+	/// slot `index`. The media lead copies on their own timeline, which a frame's send-ahead
+	/// moves on the wire, so the grid fills the gaps a change in it leaves, such as video far
+	/// ahead followed by audio alone. A copy ahead of a unit released to go out now covers it, and
+	/// like [`Self::repeat`] it adds none while no media is still to go out. The copy goes first
+	/// in the slot and is due in it, and none goes while a copy of a section on its PID is
+	/// part-way, so the sections on a PID never interleave. Once the copy of a revision the media
+	/// lead is released, no copy of the version it replaces is still to begin, so none follows it.
+	fn repeat_si(&mut self, index: u128) {
+		let revised: Vec<SiKey> = self
+			.si
+			.iter()
+			.filter(|(key, entry)| {
+				matches!(entry.state, SiState::Revising { .. })
+					&& self.units.iter().any(|unit| {
+						self.release(unit) <= index && unit.leads(key.0, |section| entry.state.revises(section))
+					})
+			})
+			.map(|(key, _)| *key)
+			.collect();
+		self.supersede(&revised);
+		if self.opening || !self.units.iter().any(Unit::is_media) {
+			return;
+		}
+		let due: Vec<(SiKey, Vec<u8>)> = self
+			.si
+			.iter()
+			.filter(|(key, _)| !revised.contains(key))
+			.filter_map(|(key, entry)| {
+				let (wire, heard) = entry.wire()?;
+				let covered = index < heard + entry.after()
+					|| self.units.iter().any(|unit| {
+						unit.si == Some(*key)
+							|| unit.open_on(key.0)
+							|| (self.release(unit) <= index && unit.leads(key.0, |section| entry.begins(section)))
+					});
+				(!covered).then(|| (*key, wire.packets.clone()))
+			})
+			.collect();
+		for (key, packets) in due {
+			let by = (index + 1) * PCR_INTERVAL.as_nanos();
+			// It follows no unit, so the next one pushed keeps its own start.
+			let last = self.last;
+			let unit = self.enqueue(key.0, Timing { by, decode: by }, packets, None);
+			unit.late = true;
+			unit.si = Some(key);
+			self.last = last;
+			let unit = self.units.pop_back().expect("the unit just pushed");
+			self.units.push_front(unit);
+		}
+	}
+
+	/// Cut the grid's copies of the SI tables `revised` short at the end of any section part-way
+	/// on the wire, dropping those with none, so the version a revision replaces never follows it.
+	fn supersede(&mut self, revised: &[SiKey]) {
+		if revised.is_empty() {
+			return;
+		}
+		for i in 0..self.units.len() {
+			let unit = &self.units[i];
+			if unit.si.is_none_or(|key| !revised.contains(&key)) {
+				continue;
+			}
+			let rest = &unit.packets.as_chunks::<{ TsPacket::SIZE }>().0[unit.sent..];
+			let end = unit.sent
+				+ rest
+					.iter()
+					.position(|packet| packet[1] & 0x40 != 0)
+					.unwrap_or(rest.len());
+			if end < unit.count() {
+				let mut packets = std::mem::take(&mut self.units[i].packets);
+				packets.truncate(end * TsPacket::SIZE);
+				self.units[i].runs = self.runs(&packets);
+				self.units[i].packets = packets;
+			}
+		}
+		self.units
+			.retain(|unit| unit.remaining() > 0 || unit.si.is_none_or(|key| !revised.contains(&key)));
+	}
+
+	/// Note each SI table a copy of which begins in `packets`, laid in slot `index`: it covers
+	/// its period, and a revision's copy puts it in force for the grid to repeat, dropping any
+	/// copy of the version it replaces still to begin.
+	fn heard(&mut self, index: u128, packets: &[u8]) {
+		if self.si.is_empty() {
+			return;
+		}
+		let mut revised = Vec::new();
+		for packet in packets.as_chunks::<{ TsPacket::SIZE }>().0 {
+			if packet[1] & 0x40 == 0 {
+				continue;
+			}
+			let (pid, section) = (pid(packet), section(packet));
+			for (key, entry) in self.si.range_mut((pid, 0)..=(pid, u8::MAX)) {
+				if entry.hear(index, section) {
+					revised.push(*key);
+				}
+			}
+		}
+		self.supersede(&revised);
+	}
+
+	/// Whether unit `i`'s next packet, on SI `pid`, must wait for a section another unit has
+	/// part-way on it, so the two never interleave.
+	fn si_held(&self, i: usize, pid: u16) -> bool {
+		self.si.range((pid, 0)..=(pid, u8::MAX)).next().is_some()
+			&& !self.units[i].open_on(pid)
+			&& self
+				.units
+				.iter()
+				.enumerate()
+				.any(|(j, unit)| j != i && unit.open_on(pid))
+	}
+
 	/// Plan the packets and null positions together, against the actual transport clock.
 	/// Decoder removal and the delivery deadline stay exact even between PCR grid points.
-	fn padded(&mut self, index: u128, rate: u64) -> Result<Slot> {
-		let first = packets_before(index, rate);
-		let count = (packets_before(index + 1, rate) - first).max(1) as usize;
-		let time =
-			|position: usize| packet_time(first + position as u128, rate) as i128 - PCR_INTERVAL.as_nanos() as i128;
+	fn padded(&mut self, index: u128, pace: Pace) -> Result<Slot> {
+		let rate = pace.rate;
+		let first = pace.before(index);
+		let count = (pace.before(index + 1) - first).max(1) as usize;
+		let time = |position: usize| pace.time(first + position as u128) as i128 - PCR_INTERVAL.as_nanos() as i128;
 		let mut out = Slot {
 			index,
-			rate: Some(rate),
+			pace: Some(pace),
 			discontinuity: false,
-			pcr: rate_pcr(index, rate) as u64,
+			pcr: pace.pcr(index) as u64,
 			packets: Vec::new(),
 			nulls: count - 1,
 			keyframe: false,
@@ -1746,7 +2245,7 @@ impl Schedule {
 					(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(buffer.rate))
 				});
 				let tb = self.transport_buffer(pid);
-				if tb == 0 && held_back(&self.units, i) {
+				if (tb == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
@@ -1824,7 +2323,7 @@ impl Schedule {
 				if let Some((_, duration)) = clock_buffer.filter(|&(clock, _)| clock == tb) {
 					let mut next = index + 1;
 					while busy - since <= TB_EMPTY.as_nanos() as i128 {
-						let start = (packets_before(next, rate) - first) as usize;
+						let start = (pace.before(next) - first) as usize;
 						if busy + TICK <= time(start) {
 							break;
 						}
@@ -1884,7 +2383,7 @@ impl Schedule {
 				if unit.sent == 0 {
 					out.keyframe |= unit.keyframe;
 					out.begun += usize::from(unit.tables.is_some());
-					if !unit.is_tables() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
+					if unit.is_media() && unit.packets_on(0..unit.count(), unit.pid) > 0 {
 						out.units
 							.extend(std::iter::repeat_n(unit.pid, unit.frames.len().max(1)));
 					}
@@ -1945,8 +2444,7 @@ impl Schedule {
 			} else if let Some(Reverse((next, _))) = waiting.peek() {
 				// Nothing can use intervening null positions. Jump to the first packet at the
 				// receiver event instead of scanning the multiplex rate's worth of padding.
-				let absolute = (*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128;
-				let packet = (absolute * u128::from(rate)).div_ceil(TsPacket::SIZE as u128 * 8 * 1_000_000_000);
+				let packet = pace.packet_at((*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128);
 				position = (packet.saturating_sub(first) as usize).max(position + 1);
 			} else {
 				break;
@@ -1971,7 +2469,7 @@ impl Schedule {
 		let changes = unit
 			.tables
 			.as_ref()
-			.is_some_and(|program| Some(program.clock) != self.clock || program.rate != self.rate);
+			.is_some_and(|program| Some(program.clock) != self.clock || program.rate != self.rate());
 		#[cfg(test)]
 		if !self.grid {
 			return false;
@@ -2034,8 +2532,10 @@ impl Schedule {
 			*occupancy.entry(unit.pid).or_default() += unit.held;
 		}
 
+		// A grid copy of an SI table goes first in its slot, so it takes its PID first: a section
+		// admitted ahead of it would go out inside it.
 		let mut order: Vec<usize> = (0..self.units.len()).collect();
-		order.sort_by_key(|&i| self.units[i].due);
+		order.sort_by_key(|&i| (self.units[i].si.is_none(), self.units[i].due));
 		let mut take = vec![0; self.units.len()];
 		let mut carried: FxHashMap<u16, usize> = FxHashMap::default();
 		let mut stopped: Vec<u16> = Vec::new();
@@ -2057,7 +2557,7 @@ impl Schedule {
 				while n < unit.remaining() && budget > 0 {
 					let pid = unit.pid_at(unit.sent + n);
 					// As padded, tables wait for any others already on their way.
-					if self.transport_buffer(pid) == 0 && held_back(&self.units, i) {
+					if (self.transport_buffer(pid) == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
 						break;
 					}
 					let cap = self
@@ -2170,7 +2670,7 @@ mod tests {
 	/// Check actual wire positions against the receiver's transport buffer, clock included,
 	/// and count the packets' worth of payload PID 1 sent.
 	fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
-		let rate = schedule.rate.unwrap();
+		let rate = schedule.rate().unwrap();
 		let rx = schedule.buffers[&1].rate;
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
@@ -2202,7 +2702,7 @@ mod tests {
 	/// Every packet laid until the schedule is empty, opening each slot with `clock` unless it
 	/// is clocked, with when its first byte goes out.
 	fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
-		let rate = schedule.rate.unwrap() as f64;
+		let rate = schedule.rate().unwrap() as f64;
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let mut out = Vec::new();
@@ -2749,6 +3249,175 @@ mod tests {
 		}
 	}
 
+	/// The packets of a three-packet SI section on PID 0x11, its first starting it.
+	fn si_section() -> Vec<u8> {
+		let mut packets = unit(0x11, 3);
+		packets[1] = 0x40;
+		packets[4..13].copy_from_slice(&[0, 0x42, 0xf0, 0x20, 0, 1, 0xc1, 0, 0]);
+		packets
+	}
+
+	/// Video going out a second ahead of its decode time, then audio alone going out barely
+	/// ahead, each leading a copy of an SI table of a 1 s limit every 500 ms of media time:
+	/// the grid fills the gap the change of send-ahead leaves on the wire, and the sections on
+	/// the PID never interleave.
+	#[test]
+	fn the_grid_repeats_si_across_a_send_ahead_spread() {
+		const AUDIO: Buffer = Buffer {
+			rate: 2_000_000,
+			leak: None,
+			size: Some(3_584),
+			transport: 512,
+			reach: Duration::from_millis(40),
+		};
+		for rate in [None, Some(RATE)] {
+			let mut schedule = Schedule::new(Duration::from_secs(2));
+			schedule.set_rate(rate);
+			schedule.set_tables(100);
+			schedule.set_clock(1);
+			schedule.set_buffer(1, VIDEO);
+			schedule.set_buffer(2, AUDIO);
+			schedule.set_buffer(0x11, Buffer::SYSTEM);
+			set_psi(&mut schedule);
+			schedule.set_si(
+				(0x11, 0x42),
+				Si {
+					packets: si_section(),
+					period: Duration::from_millis(500),
+				},
+			);
+			schedule.lead(Tables {
+				rate,
+				added: Vec::new(),
+			});
+			for ms in (0..6_000).step_by(40) {
+				let (pid, media) = if ms < 2_000 { (1, unit(1, 2)) } else { (2, unit(2, 1)) };
+				let packets = match ms % 500 < 40 {
+					true => [si_section(), media].concat(),
+					false => media,
+				};
+				schedule.push(pid, timing(ms), packets, ms == 0).unwrap();
+			}
+			let (mut copies, mut last, mut open) = (Vec::new(), 0, 0);
+			while let Some(slot) = schedule.next(None).unwrap() {
+				for packet in slot.packets.as_chunks::<{ TsPacket::SIZE }>().0 {
+					match pid(packet) {
+						0x11 if packet[1] & 0x40 != 0 => {
+							assert_eq!(open, 0, "{rate:?}: a section begins inside another");
+							copies.push(slot.index);
+							open = 2;
+						}
+						0x11 => {
+							assert!(open > 0, "{rate:?}: a section continues none");
+							open -= 1;
+						}
+						2 => last = slot.index,
+						_ => {}
+					}
+				}
+			}
+			let audio = copies.iter().filter(|&&index| index > slot(ms(1_000))).count();
+			assert!(audio > 4, "{rate:?}: the SI repeats while the audio flows");
+			copies.push(last);
+			for pair in copies.windows(2) {
+				assert!(
+					(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000),
+					"{rate:?}: SI {pair:?} slots apart, past its 1 s limit"
+				);
+			}
+		}
+	}
+
+	/// A revision muxed with audio going out barely ahead, after the copy before it went out far
+	/// ahead with video, of either of the table's two sub-tables: the grid repeats the version in
+	/// force across the gap, and never the revision ahead of its media or the old version after it.
+	#[test]
+	fn the_grid_repeats_si_in_force_across_a_revision() {
+		const AUDIO: Buffer = Buffer {
+			rate: 2_000_000,
+			leak: None,
+			size: Some(3_584),
+			transport: 512,
+			reach: Duration::from_millis(40),
+		};
+		const REVISED: u128 = 2_960;
+		for (rate, sub) in [None, Some(RATE)]
+			.into_iter()
+			.flat_map(|rate| [0, 1].map(|sub| (rate, sub)))
+		{
+			// Two sub-tables (extensions 1 and 0x201), the revision bumping `sub`'s version.
+			let section = |revised: bool| {
+				let mut packets = [si_section(), si_section()].concat();
+				packets[TsPacket::SIZE * 3 + 8] = 2;
+				packets[TsPacket::SIZE * 3 * sub + 10] |= u8::from(revised) << 1;
+				packets
+			};
+			let si = |revised: bool| Si {
+				packets: section(revised),
+				period: Duration::from_millis(500),
+			};
+			let mut schedule = Schedule::new(Duration::from_secs(2));
+			schedule.set_rate(rate);
+			schedule.set_tables(100);
+			schedule.set_clock(1);
+			schedule.set_buffer(1, VIDEO);
+			schedule.set_buffer(2, AUDIO);
+			schedule.set_buffer(0x11, Buffer::SYSTEM);
+			set_psi(&mut schedule);
+			schedule.set_si((0x11, 0x42), si(false));
+			schedule.lead(Tables {
+				rate,
+				added: Vec::new(),
+			});
+			for ms in (0..6_000).step_by(40) {
+				let (on, media) = if ms < 2_000 { (1, unit(1, 2)) } else { (2, unit(2, 1)) };
+				let packets = match ms % 500 < 40 || ms == REVISED {
+					true => {
+						schedule.set_si((0x11, 0x42), si(ms >= REVISED));
+						[section(ms >= REVISED), media].concat()
+					}
+					false => media,
+				};
+				schedule.push(on, timing(ms), packets, ms == 0).unwrap();
+			}
+			let (mut copies, mut last, mut revised) = (Vec::new(), 0, None);
+			while let Some(slot) = schedule.next(None).unwrap() {
+				for packet in slot.packets.as_chunks::<{ TsPacket::SIZE }>().0 {
+					match pid(packet) {
+						0x11 if packet[1] & 0x40 != 0 => {
+							if usize::from(packet[8] / 2) == sub {
+								let new = packet[10] & 0x02 != 0;
+								assert!(
+									new || revised.is_none(),
+									"{rate:?} {sub}: the old version follows the revision"
+								);
+								if new && revised.is_none() {
+									revised = Some(slot.index);
+								}
+							}
+							if packet[8] == 0 {
+								copies.push(slot.index);
+							}
+						}
+						2 => last = slot.index,
+						_ => {}
+					}
+				}
+			}
+			assert!(
+				revised.is_some_and(|index| index >= slot(ms(REVISED - 40))),
+				"{rate:?} {sub}: the revision goes out in slot {revised:?}, ahead of its media"
+			);
+			copies.push(last);
+			for pair in copies.windows(2) {
+				assert!(
+					(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000),
+					"{rate:?} {sub}: SI {pair:?} slots apart, past its 1 s limit"
+				);
+			}
+		}
+	}
+
 	/// Dropping the break flag once the flagged copy is on its way, as the export does, is no
 	/// revision: the grid repeats the tables from the next period.
 	#[test]
@@ -3177,7 +3846,7 @@ mod tests {
 			let (mut leave, mut at, mut level, mut drain, mut peak) = (f64::MIN, f64::MIN, 0.0f64, 0.0f64, 0.0f64);
 			let mut slots = 0;
 			while let Some(mut slot) = schedule.next(None).unwrap() {
-				let rate = schedule.rate.unwrap();
+				let rate = schedule.rate().unwrap();
 				let rsys = system_rate(rate) as f64;
 				let begin = slot.pcr as f64 / SYSTEM_CLOCK as f64;
 				if at < begin {
@@ -4050,8 +4719,8 @@ mod tests {
 
 	/// Each PCR is the time of its slot's first byte at the rate, to within a tick of the
 	/// system clock, so a rate that does not divide into whole packets per slot moves it off
-	/// the grid by less than a packet. Both are functions of the slot alone, so a schedule
-	/// started later lays the same slot alike.
+	/// the grid by less than a packet. Under a rate set from the start, both are functions of
+	/// the slot alone, so a schedule started later lays the same slot alike.
 	#[test]
 	fn the_pcr_is_its_byte_position_at_the_rate() {
 		let mut schedule = Schedule::new(Duration::ZERO);
@@ -4068,7 +4737,12 @@ mod tests {
 			let base = *first.get_or_insert(u128::from(slot.pcr));
 			let expected = base + laid * TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 			assert!(u128::from(slot.pcr).abs_diff(expected) <= 1, "slot {}", slot.index);
-			assert_eq!(u128::from(slot.pcr), rate_pcr(slot.index, rate), "slot {}", slot.index);
+			assert_eq!(
+				u128::from(slot.pcr),
+				Pace::new(rate).pcr(slot.index),
+				"slot {}",
+				slot.index
+			);
 			let grid = grid_pcr(slot.index);
 			let packet = TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 			assert!(
@@ -4078,6 +4752,142 @@ mod tests {
 			);
 			laid += 1 + (slot.packets.len() / TsPacket::SIZE + slot.nulls) as u128;
 		}
+	}
+
+	/// A rate that takes over from another mid-stream counts on from the last byte the old rate
+	/// laid, so each PCR stays the time of its first byte to within a tick or two (TR 101 290 asks
+	/// for 500 ns, 13.5 ticks) and the clock never steps back, however often the rate changes:
+	/// counted from the start of the timeline instead, the new rate's lattice would put its first
+	/// slot up to a packet off. Every slot still trails its grid boundary by less than a packet.
+	#[test]
+	fn a_rate_change_keeps_each_pcr_on_its_byte() {
+		let rates = [
+			10_000_000,
+			2_500_000,
+			7_300_001,
+			1_000_003,
+			999_999_937,
+			150_001,
+			3_000_000,
+		];
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(Some(rates[0]));
+		schedule.set_buffer(1, VIDEO);
+		for at in 0..80 {
+			schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		// The PCR, the rate and the packets of the slot before.
+		let mut last: Option<(u128, u64, u128)> = None;
+		let mut changes = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let pace = slot.pace.expect("padded");
+			let pcr = u128::from(slot.pcr);
+			if let Some((before, rate, packets)) = last {
+				let expected = before + packets * BITS * SYSTEM_CLOCK / u128::from(rate);
+				assert!(
+					pcr.abs_diff(expected) <= 2,
+					"slot {}: PCR {pcr} after {packets} packets at {rate} b/s from {before}, not {expected}",
+					slot.index
+				);
+				// The first slot at a new rate trails its boundary by less than a packet at the old one.
+				let packet = BITS * SYSTEM_CLOCK / u128::from(rate.min(pace.rate)) + 1;
+				assert!(
+					grid_pcr(slot.index) - pcr < packet,
+					"slot {} strays a packet off the grid",
+					slot.index
+				);
+			}
+			last = Some((
+				pcr,
+				pace.rate,
+				1 + (slot.packets.len() / TsPacket::SIZE + slot.nulls) as u128,
+			));
+			// Change the rate every few slots, at uneven spacing.
+			if slot.index % 7 == 3 {
+				changes += 1;
+				schedule.set_rate(Some(rates[changes % rates.len()]));
+			}
+		}
+		assert!(changes > rates.len(), "every rate change is crossed: {changes}");
+	}
+
+	/// After a rate takes over mid-stream, a PID waiting on its transport buffer resumes where
+	/// the buffer frees, counted from the pace's own first packet: counted from slot zero, the
+	/// jump would skip the rest of every slot the PID still fits in.
+	#[test]
+	fn a_waiting_pid_resumes_in_its_slot_after_a_rate_change() {
+		// 1 Mb/s is 16.6 packets a slot, a few at a time through a 512-byte transport buffer.
+		let slow = Buffer {
+			rate: 1_000_000,
+			leak: None,
+			size: Some(1_000_000),
+			transport: 512,
+			reach: Duration::from_secs(4),
+		};
+		let mut schedule = Schedule::new(Duration::from_secs(4));
+		schedule.set_rate(Some(20_000_000));
+		schedule.set_clock(7);
+		schedule.set_buffer(7, VIDEO);
+		schedule.set_buffer(9, slow);
+		schedule.push(9, timing(5_000), unit(9, 600), false).unwrap();
+		let mut sent = Vec::new();
+		let mut changed = false;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let packets = slot
+				.packets
+				.as_chunks::<{ TsPacket::SIZE }>()
+				.0
+				.iter()
+				.filter(|packet| pid(*packet) == 9)
+				.count();
+			if changed {
+				sent.push(packets);
+			} else if packets > 0 {
+				schedule.set_rate(Some(10_000_000));
+				changed = true;
+			}
+		}
+		while sent.last() == Some(&0) {
+			sent.pop();
+		}
+		assert!(sent.len() > 10, "the backlog spans the change: {sent:?}");
+		// Every slot but the backlog's last carries what the PID's Rx passes on.
+		assert!(sent[..sent.len() - 1].iter().all(|&packets| packets >= 15), "{sent:?}");
+	}
+
+	/// A cleared schedule starts a new timeline, which counts its rate from slot zero again
+	/// however the old one changed rate: counted on from a change later than its slots, each
+	/// would carry a single packet behind one stuck PCR.
+	#[test]
+	fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
+		let rate = 7_300_001;
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(Some(10_000_000));
+		schedule.set_buffer(1, VIDEO);
+		for at in 0..40 {
+			schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		for _ in 0..20 {
+			schedule.next(Some(slot(ms(2_000)))).unwrap().expect("a slot");
+		}
+		schedule.set_rate(Some(rate));
+		while schedule.next(None).unwrap().is_some() {}
+		schedule.clear();
+		for at in 0..4 {
+			schedule.push(1, timing(200 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		let mut laid = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			assert_eq!(slot.pace, Some(Pace::new(rate)), "slot {}", slot.index);
+			assert_eq!(
+				u128::from(slot.pcr),
+				Pace::new(rate).pcr(slot.index),
+				"slot {}",
+				slot.index
+			);
+			laid += 1;
+		}
+		assert!(laid > 0, "the new timeline lays slots");
 	}
 
 	/// A rate that turns up mid-stream takes over the queue from the next slot.
@@ -4143,7 +4953,7 @@ mod tests {
 		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
-			rate: None,
+			pace: None,
 			pcr: 0,
 			packets,
 			nulls: 416 - 1 - media,
@@ -4187,7 +4997,7 @@ mod tests {
 		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
-			rate: None,
+			pace: None,
 			pcr: 0,
 			packets,
 			nulls: 2,
