@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-transcode` transcodes audio renditions on demand using `moq-audio` (decoding a shared source audio track once and encoding each subscribed target audio rung, without waiting for video on audio-only broadcasts), immediately enabling AAC-LC -> Opus on every platform including Linux (bridging RTMP/SRT/HLS ingests to WHEP and browsers) and Opus -> AAC on Windows (via Media Foundation), while failing loudly when a requested target codec has no encoder or decoder on the current host (such as AAC encoding on macOS until `audio-encode-audiotoolbox` or `kodecs-aac` lands, or on Linux until `kodecs-aac` lands). Non-goals: FFmpeg linkage, loudness normalization (LUFS), macOS AudioToolbox AAC encoding (`quest/m3/audio-encode-audiotoolbox.md`), or Linux AAC encoding / AC-3 decoding (delivered once `kodecs-aac` and `kodecs-ac3` publish).
+`moq-transcode` transcodes audio renditions on demand using `moq-audio` (decoding a shared source audio track once and encoding each subscribed target audio rung, without waiting for video on audio-only broadcasts), immediately enabling AAC-LC -> Opus on every platform including Linux (bridging RTMP/SRT/HLS ingests to WHEP and browsers) and Opus -> AAC on Windows (via Media Foundation) and macOS (via AudioToolbox), while failing loudly when a requested target codec has no encoder or decoder on the current host (such as AAC encoding on Linux until `kodecs-aac` lands). Non-goals: FFmpeg linkage, loudness normalization (LUFS), or Linux AAC encoding / AC-3 decoding (delivered once `kodecs-aac` and `kodecs-ac3` publish).
 
 ## Plan
 
@@ -15,7 +15,3 @@ Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ add `Config.audio` target ru
 - Add unit and integration tests covering AAC-LC -> Opus transcoding on Linux (including audio-only AAC fMP4 broadcasts and RTMP/fMP4 ingest -> `moq transcode` -> WHEP/watch playback), zero-subscriber idle dormancy, dynamic catalog audio rendition changes, and on-demand past-group fetch.
 
 Public API: additive `AudioRung` and `Config.audio` in `rs/moq-transcode`, plus additive `moq transcode` CLI flags. Wire: none.
-
-## Related
-
-- [AudioToolbox AAC encoder](/quest/m3/audio-encode-audiotoolbox.md) - adds native macOS AAC encoding that `moq-transcode` automatically gains once merged

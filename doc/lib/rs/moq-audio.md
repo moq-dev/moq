@@ -16,7 +16,7 @@ capture or playback is enabled.
 | Module | Does |
 | --- | --- |
 | `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows; with `pipewire`, system and application audio on Linux too |
-| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
+| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On macOS and iOS, AudioToolbox adds AAC-LC in mono, stereo, 3.0, 4.0, 5.0, 5.1, or 7.1. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
@@ -71,9 +71,18 @@ push-to-talk mute does, and players fill the pause with comfort noise.
 subscribed, the level keeps measuring the input, and the unmuted audio resumes at its capture
 instant. A buffer is judged by the capture instant of its first sample, so one that straddles the
 unmute is skipped whole, and that instant is only as accurate as the source's estimate of it
-(below). AAC encodes only
-through a platform encoder, so a host without one (anywhere but Windows for now, and Windows N
-without the Media Feature Pack) refuses an AAC encode request.
+(below). AAC-LC encodes only
+through a platform encoder (AudioToolbox on macOS and iOS, Media Foundation on Windows), so
+other hosts, and Windows N without the Media Feature Pack, refuse an AAC encode request. The
+AudioSpecificConfig cannot declare the encoder's priming, 2112 samples on AudioToolbox and none on
+Media Foundation, so `encode::Producer` stamps each packet that much earlier; a caller publishing
+`encode::Encoder` packets itself does the same, and `Encoder::flush` on AudioToolbox drops the
+last 2112 samples of input, where `finish` drains them. 6.1 has
+no AAC channel configuration and is refused. AAC's 7.1 configuration names a center, three
+channel pairs, and an LFE, and decoders disagree on the pairs: moq-audio fills them as fronts,
+sides, and backs, the way FFmpeg (browsers, OBS) reads them, so a player that honors
+AudioToolbox's labels (Safari, macOS players) plays the front pair from front-of-center speakers
+and the sides and backs one pair forward.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
 feature the codec lacks) and reads on, so one bad packet costs only its own media:

@@ -133,12 +133,11 @@ pub struct Producer {
 	/// Taken from the first frame after each (re)start. `None` until the first write so the
 	/// next frame re-anchors to its timestamp.
 	anchor: Option<Anchor>,
-	/// Where the latest stamped packet ends, in microseconds: the next anchor's floor, since
-	/// group starts strictly increase.
+	/// Where the latest stamped packet ends, in microseconds: the next timeline's packets start no
+	/// earlier, since group starts strictly increase.
 	stamped: u64,
 	/// Where the newest published packet ends: the open group's end when encoding stops, since
-	/// frames stamped since may still wait in the backlog or the codec. `None` after priming,
-	/// which ends where it starts and which the muxer may write a unit past a marker.
+	/// frames stamped since may still wait in the backlog or the codec. `None` until one is.
 	published: Option<Timestamp>,
 	/// An encoder reset that still needs a marker group before its next packet.
 	pending_discontinuity: bool,
@@ -176,11 +175,13 @@ impl Publish {
 /// Where a timeline begins: emitted PTS = `at + frames_produced / codec_rate`.
 #[derive(Clone, Copy, Debug)]
 struct Anchor {
-	/// The first frame's timestamp in microseconds, raised to `floor`.
+	/// The first frame's timestamp in microseconds, raised so the codec priming folded below it
+	/// starts no earlier than where the packets stamped before this timeline end.
 	at: u64,
-	/// Where the packets stamped before this timeline end, in microseconds. Codec priming folded
-	/// below `at` stops here.
-	floor: u64,
+	/// `at` less the part of that raise that only makes room for the priming, where a capture
+	/// steers the first frame to: the room is a fixed offset the device's clock has no part in,
+	/// so steering it out would read as drift and wind a false rate into the loop.
+	clock: u64,
 }
 
 struct Terminal {
@@ -572,8 +573,9 @@ impl Producer {
 	/// of input stays over 100 ms off, and drops input stamped behind audio already
 	/// published. Call [`reanchor`](Self::reanchor) before the first buffer after a
 	/// gap you know of, as `publish_capture` does, rather than rely on that.
-	/// A timeline only moves forward, so an anchor before where the packets
-	/// already stamped end is raised to there.
+	/// A timeline only moves forward, so an anchor whose packets, codec priming
+	/// included, would start before where the packets already stamped end is
+	/// raised until they start there.
 	///
 	/// [`Frame::activity`] is ignored: the encoder classifies what it actually
 	/// produced, which [`activity`](Self::activity) reports.
@@ -592,11 +594,10 @@ impl Producer {
 		{
 			return Ok(());
 		}
-		let floor = self.stamped;
-		let anchor = *self.anchor.get_or_insert(Anchor {
-			at: timestamp_us.max(floor),
-			floor,
-		});
+		let anchor = match self.anchor {
+			Some(anchor) => anchor,
+			None => *self.anchor.insert(self.anchor_at(timestamp_us)),
+		};
 
 		let input = &self.input;
 		let (format, channels) = (input.format, input.layout.channels());
@@ -615,9 +616,10 @@ impl Producer {
 		self.publish_full_frames(anchor)
 	}
 
-	/// Steer a capture's resampler so `frame`'s first sample is stamped when it was captured, or
-	/// re-anchor on it when the stamps jumped further than a ratio can follow. False for a frame
-	/// to drop, whose time the published audio already covers.
+	/// Steer a capture's resampler so `frame`'s first sample is stamped when it was captured, past
+	/// any room the anchor made for the codec priming, or re-anchor on it when the stamps jumped
+	/// further than a ratio can follow. False for a frame to drop, whose time the published audio
+	/// already covers.
 	fn steer(&mut self, anchor: Anchor, frame: &Frame) -> Result<bool, Error> {
 		let (Some(drift), Some(resampler)) = (self.drift.as_mut(), self.resampler.as_mut()) else {
 			return Ok(true);
@@ -628,7 +630,7 @@ impl Producer {
 		let duration = std::time::Duration::from_micros(frames * 1_000_000 / u64::from(self.input.sample_rate));
 		let codec_rate = f64::from(self.encoder.codec_rate());
 		let offset = (resampler.position() * 1e6 / codec_rate).round() as u64;
-		let pts = Timestamp::from_micros(anchor.at.saturating_add(offset))?;
+		let pts = Timestamp::from_micros(anchor.clock.saturating_add(offset))?;
 		match drift.observe(frame.timestamp, pts, duration) {
 			Steer::Hold => {}
 			Steer::Ratio(relative) => resampler.adjust(relative)?,
@@ -663,7 +665,7 @@ impl Producer {
 	/// Stamp one codec frame, then encode it now or keep it in the backlog.
 	fn publish_frame(&mut self, anchor: Anchor, samples: &[f32]) -> Result<(), Error> {
 		let stamp = self.stamp(anchor)?;
-		let end = Self::timestamp(anchor, self.frames_produced, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, self.frames_produced)?;
 		let reset = std::mem::take(&mut self.reset_pending);
 		let discontinuity = std::mem::take(&mut self.pending_discontinuity);
 		if self.active && self.backlog.is_empty() {
@@ -713,7 +715,13 @@ impl Producer {
 			encoder.reset();
 			self.in_flight.clear();
 		}
-		encoder.encode(samples)?;
+		if let Err(err) = encoder.encode(samples) {
+			// The encoder restarted, dropping the packets these stamps were held for, and its
+			// next packet starts a new stream a decoder must not run on into.
+			self.in_flight.clear();
+			self.pending_discontinuity = true;
+			return Err(err);
+		}
 		self.publish_ready(Some(stamp))?;
 		if ends && !self.decoder_boundary {
 			self.end_published()?;
@@ -786,7 +794,6 @@ impl Producer {
 		// Nothing reads on, so the open group ends where its last packet does: a reader of it,
 		// such as a fetch, finishes while the audio is retained. The epoch continues, so the
 		// replay that follows opens the next group with no marker.
-		// A group ending in priming stays open for the packet that moves on, as `publish` leaves it.
 		if self.active
 			&& !active
 			&& !self.track.live()?.needs_keyframe()
@@ -813,7 +820,7 @@ impl Producer {
 		}
 		let channels = self.encoder.codec_channels() as usize;
 		let frames = self.frames_produced + (self.pending.len() / channels) as u64;
-		let end = Self::timestamp(anchor, frames, 0, self.encoder.codec_rate())?;
+		let end = self.input_end(anchor, frames)?;
 		if self.backlog.expired(end, now) {
 			self.reanchor();
 		}
@@ -830,16 +837,38 @@ impl Producer {
 		self.backlog.deadline()
 	}
 
+	/// A timeline whose first frame is stamped `timestamp_us`, or later where the codec priming
+	/// folded before it would start below where the packets already stamped end (zero, or the
+	/// previous timeline's end): group starts strictly increase, and priming squeezed onto one
+	/// stamp would read as duplicates a decoder resets between. Shifting the whole timeline,
+	/// terminal end included, keeps every packet its spacing.
+	fn anchor_at(&self, timestamp_us: u64) -> Anchor {
+		let delay = self.encoder.folded_delay() as u64;
+		let rate = u64::from(self.encoder.codec_rate());
+		// Rounded up, as `timestamp` rounds the folded offset down.
+		let priming_us = (delay * 1_000_000).div_ceil(rate);
+		Anchor {
+			at: timestamp_us.max(self.stamped.saturating_add(priming_us)),
+			clock: timestamp_us.max(self.stamped),
+		}
+	}
+
+	/// When the input `frames` samples past the anchor was captured, which retention ages from:
+	/// the room the anchor made for codec priming holds no input, so it extends no retention.
+	fn input_end(&self, anchor: Anchor, frames: u64) -> Result<Timestamp, Error> {
+		let input = Anchor {
+			at: anchor.clock,
+			..anchor
+		};
+		Self::timestamp(input, frames, 0, self.encoder.codec_rate())
+	}
+
 	/// PTS of the frame `frames` samples past the anchor, stamped `delay` samples
 	/// earlier to fold in codec priming the catalog can't signal.
-	///
-	/// Priming that would land before the anchor's floor, zero or where the previous
-	/// timeline's packets end, is stamped at the floor instead: it decodes to the
-	/// codec's warm-up rather than to input, so only its spacing is lost.
 	fn timestamp(anchor: Anchor, frames: u64, delay: usize, codec_rate: u32) -> Result<Timestamp, Error> {
 		let frames = i128::from(frames) - delay as i128;
 		let offset_us = (frames * 1_000_000).div_euclid(i128::from(codec_rate));
-		let micros = (i128::from(anchor.at) + offset_us).max(i128::from(anchor.floor));
+		let micros = i128::from(anchor.at) + offset_us;
 		let micros = u64::try_from(micros).map_err(|_| moq_net::TimeOverflow)?;
 		Ok(Timestamp::from_micros(micros)?)
 	}
@@ -883,14 +912,13 @@ impl Producer {
 		}
 		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
 		self.track.live()?.write(mux_frame)?;
-		self.published = (stamp.end > stamp.start).then_some(stamp.end);
+		self.published = Some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so
 		// the relay sees it finish without waiting. The group ends whole where its last packet
 		// ends, which is where the next one starts, so a reader can tell the group starting there
-		// continues it. Priming stamped at the floor ends where it starts, as the packet after it
-		// does: group starts strictly increase, so the group stays open for the packet that moves on.
-		if self.grouped >= self.group_samples && stamp.end > stamp.start {
+		// continues it.
+		if self.grouped >= self.group_samples {
 			self.track.live()?.cut(Some(stamp.end))?;
 		}
 		Ok(())
@@ -1018,14 +1046,8 @@ impl Producer {
 		// The drained resampler tail can span multiple frames. Publish those first
 		// so only the final partial frame reaches the encoder's terminal drain.
 		// Nothing written since a reanchor: whatever is left continues where the stamps end.
-		let anchor = self.anchor.unwrap_or(Anchor {
-			at: self.stamped,
-			floor: self.stamped,
-		});
+		let anchor = self.anchor.unwrap_or_else(|| self.anchor_at(self.stamped));
 		self.publish_full_frames(anchor)?;
-		// The tail joins the codec stream the full frames are in: a codec whose flush restarts its
-		// stream (Media Foundation) would otherwise code it as a fresh stream's first frame, which
-		// the decoder, reading on without a reset, overlaps wrongly with the frame before.
 		let frame_size = self.encoder.frame_size();
 		let codec_rate = self.encoder.codec_rate();
 		let channels = self.encoder.codec_channels() as usize;
@@ -1034,6 +1056,11 @@ impl Producer {
 		let start = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
 		// The source ends where it ends: priming only moves the packets carrying it.
 		let end = Self::timestamp(anchor, self.frames_produced + source_frames as u64, 0, codec_rate)?;
+		// One drain on the running codec, so the input its lookahead still holds comes out in the
+		// terminal packets rather than being cut off at a flush, and the tail joins the codec stream
+		// the full frames are in: a codec whose flush restarts its stream (Media Foundation) would
+		// otherwise code it as a fresh stream's first frame, which the decoder, reading on without a
+		// reset, overlaps wrongly with the frame before.
 		let finish = self.encoder.drain(&self.pending)?;
 		let discard_padding = finish.discard_padding();
 		let mut packets = finish.into_packets();
@@ -1869,6 +1896,25 @@ mod tests {
 		assert!(producer.backlog.is_empty());
 		assert!(!producer.encoder.started());
 		let _finished = producer.finish().unwrap();
+	}
+
+	/// A zero-epoch AAC timeline starts its packets 44 ms late to make room for the priming, but
+	/// its input was captured on time, so retention ages from the capture clock.
+	#[test]
+	fn retention_ignores_the_priming_room() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let input = Input::new(48_000, Layout::Mono);
+		let options = Options {
+			config: Config::from_input(crate::encode::Codec::Aac, &input),
+			..Options::default()
+		};
+		let _stub = crate::encode::backend::stub::install();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		producer.set_active(false, Timestamp::ZERO).unwrap();
+		producer.write(&pcm_frame(&[0.1; 1024], 0)).unwrap();
+		// 1024 frames at 48 kHz end at 21_333 us, not 65_333 us.
+		assert_eq!(producer.backlog_deadline(), Some(Duration::from_micros(30_021_333)));
 	}
 
 	/// A replay that published the audio before a break, then lost the frame carrying the break to
@@ -2984,13 +3030,14 @@ mod tests {
 
 		// 2112 frames of delay at 48 kHz is 44 ms, rounded down per packet.
 		assert_eq!(pts(1_000_000).await, vec![956_000, 977_333, 998_666, 1_020_000]);
-		// Priming before a zero anchor stamps at zero; the input still starts on time.
-		assert_eq!(pts(0).await, vec![0, 0, 0, 20_000]);
+		// Priming can't start before zero, so a zero anchor shifts the whole timeline by the
+		// deficit rather than squeezing the priming onto one stamp a decoder reads as duplicates.
+		assert_eq!(pts(0).await, vec![0, 21_333, 42_666, 64_000]);
 	}
 
 	/// Group starts strictly increase, so a reanchor never stamps below where the packets before
-	/// it end: an AAC resume closer than its encoder delay stamps the priming there, and a resume
-	/// that rewinds starts there.
+	/// it end: an AAC resume closer than its encoder delay, or one that rewinds, shifts its
+	/// timeline so the priming starts there, keeping each packet's spacing.
 	#[kio::test]
 	async fn a_reanchor_resumes_no_earlier_than_the_packets_before_it_end() {
 		async fn pts(resume_us: u64) -> Vec<u128> {
@@ -3046,16 +3093,16 @@ mod tests {
 			pts.split_off(4)
 		}
 
-		// Priming would start at 1_006_000. The break's marker starts where the packets before it
-		// end, so the group after it starts a microsecond later, and so does every packet stamped
-		// with its first.
-		assert_eq!(pts(1_050_000).await, vec![1_041_334, 1_041_334, 1_048_666, 1_070_000]);
-		assert_eq!(pts(1_000_000).await, vec![1_041_334, 1_041_334, 1_041_334, 1_061_333]);
+		// Priming would start at 1_006_000, so the timeline shifts to start it at 1_041_333. The
+		// break's marker starts there, so the group after it starts a microsecond later.
+		let shifted = vec![1_041_334, 1_062_666, 1_083_999, 1_105_333];
+		assert_eq!(pts(1_050_000).await, shifted);
+		assert_eq!(pts(1_000_000).await, shifted);
 	}
 
-	/// Priming stamped where the packets before a reanchor end lands on the break's marker, so the
-	/// muxer writes it a unit later. Stopping with only priming in the open group leaves that group
-	/// open for the packet that moves on, as `publish` does, rather than cutting below its packets.
+	/// Priming starting where the packets before a reanchor end lands on the break's marker, so the
+	/// muxer writes its first packet a unit later. Stopping with only priming in the open group
+	/// still cuts it at or past its packets, keeping the track.
 	#[tokio::test]
 	async fn stopping_after_priming_on_a_marker_keeps_the_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3072,7 +3119,7 @@ mod tests {
 
 		producer.write(&pcm_frame(&[0.1; 4 * 1024], 1_000_000)).unwrap();
 		producer.reanchor();
-		// The codec returns two priming packets, stamped at 1_041_333 and written at 1_041_334.
+		// The codec returns two priming packets, the first stamped at 1_041_333 and written at 1_041_334.
 		producer.write(&pcm_frame(&[0.1; 2 * 1024], 1_000_000)).unwrap();
 		producer
 			.set_active(false, Timestamp::from_micros(1_100_000).unwrap())
@@ -3485,5 +3532,38 @@ mod tests {
 			let stamps: Vec<f64> = offsets.iter().map(|(at, offset)| at * 1e6 + offset).collect();
 			assert!(stamps.is_sorted(), "a {jump} us jump moved the PTS backwards");
 		}
+	}
+
+	/// The room a zero-epoch AAC timeline makes for its priming is a fixed offset, not drift: a
+	/// device on the host clock resamples the same number of frames whether its timeline shifted
+	/// or not. Steering the 44 ms out would slew it at the ratio bound for some 20 s and wind a
+	/// false rate into the loop.
+	#[kio::test]
+	async fn capture_steers_past_the_priming_room() {
+		fn produced(epoch_us: u64) -> u64 {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let input = Input::new(48_000, Layout::Mono);
+			let options = Options {
+				track: Some("audio".to_string()),
+				config: Config::from_input(crate::encode::Codec::Aac, &input),
+				clock: Clock::Host,
+				..Options::default()
+			};
+			let _stub = crate::encode::backend::stub::install();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+			let block = [0.1; 480];
+			for index in 0..2_000u64 {
+				producer.write(&pcm_frame(&block, epoch_us + index * 10_000)).unwrap();
+			}
+			producer.frames_produced
+		}
+
+		let shifted = produced(0);
+		let unshifted = produced(1_000_000);
+		assert!(
+			shifted.abs_diff(unshifted) < 1024,
+			"the priming room was steered out: {shifted} frames against {unshifted}"
+		);
 	}
 }

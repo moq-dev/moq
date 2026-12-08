@@ -68,6 +68,8 @@ pub(crate) fn single<T: std::fmt::Debug>(outputs: Vec<T>) -> T {
 
 mod aac;
 mod activity;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod comfort;
 mod error;
 mod format;
