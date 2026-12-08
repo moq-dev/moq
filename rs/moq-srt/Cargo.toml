@@ -33,7 +33,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
+moq-shaper = { path = "../moq-shaper", features = ["test"] }
 tracing-subscriber = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [lints]
