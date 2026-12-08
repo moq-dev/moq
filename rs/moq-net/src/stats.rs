@@ -81,8 +81,8 @@
 //!   [`DRIFT_WINDOW`]; `timestamp_regressions` counts frames below the newest
 //!   timestamp of the group before theirs; `stalls` counts gaps longer than [`STALL`]
 //!   between complete frames of one publisher's broadcast, on any of its tracks. History
-//!   (a fill's groups, or those the upstream publisher already held when it answered) and
-//!   untimed tracks are left out.
+//!   (a fill's groups, or a group older than one whose frames already arrived) and untimed
+//!   tracks are left out.
 //! * `requests` ([`Presence`]): cumulative request/response admissions under the
 //!   label and tier at admission. [`Handle::request`] meters their traffic
 //!   without starting or ending a connected session.
@@ -637,16 +637,16 @@ pub struct Traffic {
 	#[serde(skip_serializing_if = "Histogram::is_empty")]
 	pub drift: Histogram,
 	/// Ingress only: frames of a live timed track whose timestamp falls below the newest
-	/// of the group before theirs, a timeline gone backwards. Reordering within a group,
-	/// as B-frames do, is not counted.
+	/// of the group before theirs, a timeline gone backwards. Within a group, the model
+	/// already refuses a frame below its predecessor.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub timestamp_regressions: u64,
 	/// Ingress only: gaps longer than [`STALL`] between two complete frames of one
 	/// publisher's broadcast, on any of its live timed tracks: a publisher that stopped
 	/// sending. A gap spanning any of its tracks' upstream feeds stopping, as when a viewer
-	/// pauses a track or a relay's viewers leave, is none. A sparse track is covered by the
-	/// others it ingests beside; one ingesting alone, a lone viewer's captions say, counts
-	/// each gap.
+	/// pauses a track or a relay's viewers leave, is none. Only a frame of a track sending
+	/// at least twice a second ends a gap, so a broadcast of sparse tracks alone, such as
+	/// captions or telemetry, counts none.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub stalls: u64,
 }
@@ -2207,10 +2207,10 @@ impl Meter {
 		}
 	}
 
-	/// A frame of `bytes` at `timestamp` completed at `now` on a live track's `timing`:
-	/// record its drift, and a stall if the broadcast's previous frame on any track
-	/// completed more than [`STALL`] before.
-	pub(crate) fn completed(&self, timing: &Timing, timestamp: Timestamp, bytes: u64, now: Instant) {
+	/// A frame of group `group`, of `bytes` at `timestamp`, completed at `now` on a live
+	/// track's `timing`: record its drift, and a stall if the broadcast's previous frame on
+	/// any track completed more than [`STALL`] before. History records neither.
+	pub(crate) fn completed(&self, timing: &Timing, group: u64, timestamp: Timestamp, bytes: u64, now: Instant) {
 		if timestamp.scale().is_none() {
 			return;
 		}
@@ -2220,7 +2220,7 @@ impl Meter {
 		let Some(counters) = self.counters() else {
 			return;
 		};
-		let Some((drift, stalled)) = timing.completed(media, now) else {
+		let Some((drift, stalled)) = timing.completed(group, media, now) else {
 			return;
 		};
 		counters.drift.record(drift, bytes);

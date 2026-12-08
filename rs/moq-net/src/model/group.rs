@@ -2381,7 +2381,8 @@ impl Producer {
 		if declared.is_none() {
 			self.stats.frames(1);
 			self.stats.bytes(size);
-			self.stats.completed(&self.timing, timestamp, size, created);
+			self.stats
+				.completed(&self.timing, self.handle.info.start, timestamp, size, created);
 		}
 		Ok(())
 	}
@@ -2782,7 +2783,8 @@ impl Producer {
 		// eviction debt and age idle content out, reusing the tick above.
 		self.handle.cache.settle(now);
 		let (timestamp, bytes, created) = arrived;
-		self.stats.completed(&self.timing, timestamp, bytes, created);
+		self.stats
+			.completed(&self.timing, self.handle.info.start, timestamp, bytes, created);
 		Ok(())
 	}
 

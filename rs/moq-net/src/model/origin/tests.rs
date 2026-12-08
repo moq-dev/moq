@@ -3473,29 +3473,29 @@ async fn ingress_stalls_count_only_while_a_track_ingests() {
 			.unwrap()
 	};
 
+	// A group of frames 40 ms apart, so the track is paced and its frames may end a stall.
+	let paced = async |video: &crate::track::Producer, ms: u64| {
+		let mut group = video.append_group(Frame::new(at(ms), b"key".as_ref())).unwrap();
+		for delta in [40, 80] {
+			kio::clock::sleep(Duration::from_millis(40)).await;
+			group
+				.write_frame(Frame::new(at(ms + delta), b"delta".as_ref()))
+				.unwrap();
+		}
+		group.finish().unwrap();
+	};
+
 	let video = subscribe();
-	video
-		.append_group(Frame::new(at(0), b"key".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	paced(&video, 0).await;
 	// The viewer leaves, and another arrives a minute later.
 	drop(video);
 	kio::clock::sleep(Duration::from_secs(60)).await;
 	let video = subscribe();
-	video
-		.append_group(Frame::new(at(60_000), b"key".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	paced(&video, 60_000).await;
 	assert_eq!(ingress().stalls, 0, "the publisher never stopped");
 
 	kio::clock::sleep(Duration::from_secs(2)).await;
-	video
-		.append_group(Frame::new(at(62_000), b"key".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	paced(&video, 62_000).await;
 	assert_eq!(ingress().stalls, 1, "a pause while the track ingests");
 }
 

@@ -4070,14 +4070,6 @@ impl TrackState {
 		self.ingress = scope;
 	}
 
-	/// Whether group `key` arriving now is the publisher's live feed: newer than every group
-	/// the upstream publisher reported holding when it answered, which arrive as history.
-	fn feeds_live(&self, key: u64) -> bool {
-		let reported = self.cache.reported_largest().map(|largest| largest.group);
-		let object = self.object_edge.map(|((group, _), _)| group);
-		reported.max(object).is_none_or(|edge| key > edge)
-	}
-
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
 	/// reclaims every group once readers stop touching it, and a stale consumer can't
 	/// pin the cache (and its frame buffers) forever.
@@ -4342,9 +4334,9 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone. A `live` group, one the publisher produced
-	/// since it answered rather than history a fill or the subscription delivers, samples the
-	/// track's timeline too.
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too: a subscription
+	/// may deliver history as well, which the timeline tells apart as its frames complete.
 	fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
@@ -5162,6 +5154,8 @@ impl TrackState {
 			tail,
 			settled: AtomicBool::new(settled),
 		});
+		// The feed ends here, though a copy may stay cached to serve what it holds.
+		self.ingest.stop();
 		self.cache.declare_end();
 		self.cache.wakes().arrived(fin..);
 		Ok(())
@@ -6593,8 +6587,7 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let live = state.feeds_live(info.start);
-		let mut group = state.new_group(info, track, live);
+		let mut group = state.new_group(info, track, true);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}

@@ -24,6 +24,11 @@ pub const DRIFT_WINDOW: Duration = Duration::from_secs(60);
 /// any of its live timed tracks, is a stall.
 pub const STALL: Duration = Duration::from_secs(1);
 
+/// A track whose frames last arrived further apart than this is sparse, as a data or
+/// telemetry track is: its frames refresh its broadcast's stall clock but end no stall, so
+/// a broadcast of sparse tracks alone counts none.
+const SPARSE: Duration = Duration::from_millis(500);
+
 /// The resolution of [`DRIFT_WINDOW`]: one lowest offset is kept per slot, so a
 /// track holds at most a slot per second of the window however fast it sends.
 const SLOT: Duration = Duration::from_secs(1);
@@ -173,10 +178,11 @@ impl Arrivals {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`].
-	fn arrived(&self, now: Instant) -> bool {
+	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`], which only
+	/// a frame of a track that `paced` its frames closer than [`SPARSE`] can.
+	fn arrived(&self, now: Instant, paced: bool) -> bool {
 		let mut last = self.lock();
-		let stalled = last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
+		let stalled = paced && last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
 		// Frames of different tracks complete on their own tasks, so `now` may run behind.
 		if last.is_none_or(|last| now > last) {
 			*last = Some(now);
@@ -207,15 +213,16 @@ impl Timing {
 			.map(|shared| shared.0.lock().unwrap_or_else(PoisonError::into_inner))
 	}
 
-	/// A frame at `timestamp` microseconds of media time completed at `now`: how late it
-	/// arrived against the track's best pace, and whether it ends a stall of the broadcast.
-	/// `None` for an empty timeline.
-	pub(super) fn completed(&self, timestamp: u128, now: Instant) -> Option<(Duration, bool)> {
+	/// A frame of group `group` at `timestamp` microseconds of media time completed at
+	/// `now`: how late it arrived against the track's best pace, and whether it ends a stall
+	/// of the broadcast. `None` for an empty timeline, or for history: a frame of a group
+	/// older than one whose frame already completed.
+	pub(super) fn completed(&self, group: u64, timestamp: u128, now: Instant) -> Option<(Duration, bool)> {
 		let (timeliness, broadcast) = &**self.0.as_ref()?;
 		let mut timeliness = timeliness.lock().unwrap_or_else(PoisonError::into_inner);
-		let drift = timeliness.completed(timestamp, now);
+		let (drift, paced) = timeliness.completed(group, timestamp, now)?;
 		// Under the timeline's lock, so a feed stopping meanwhile leaves no stale arrival.
-		let stalled = !timeliness.stopped && broadcast.arrived(now);
+		let stalled = !timeliness.stopped && broadcast.arrived(now, paced);
 		Some((drift, stalled))
 	}
 
@@ -226,10 +233,11 @@ impl Timing {
 			return;
 		};
 		let mut timeliness = timeliness.lock().unwrap_or_else(PoisonError::into_inner);
-		timeliness.stopped = stopped;
-		if stopped {
+		// Only as it stops: a feed long stopped clearing again would hide another track's stall.
+		if stopped && !timeliness.stopped {
 			broadcast.clear();
 		}
+		timeliness.stopped = stopped;
 	}
 }
 
@@ -278,6 +286,10 @@ pub(super) struct Timeliness {
 	window: VecDeque<(u64, i128)>,
 	/// The latest groups by key, each with its newest timestamp in the track's timescale.
 	groups: BTreeMap<u64, u64>,
+	/// The newest group a frame completed in: a frame of an older one is history.
+	newest: Option<u64>,
+	/// When the track's last frame completed, and how long after the one before it.
+	last: Option<(Instant, Duration)>,
 	/// The track's feed stopped; see [`Ingest::stop`].
 	stopped: bool,
 }
@@ -285,7 +297,7 @@ pub(super) struct Timeliness {
 impl Timeliness {
 	/// A frame of group `group` opened at `timestamp`, in its track's timescale: whether
 	/// it falls below the newest timestamp of the group before it. Frames within a group
-	/// are not compared, since B-frame reordering makes them non-monotonic there.
+	/// are not compared: the group already refuses one below its predecessor.
 	pub(super) fn regressed(&self, group: u64, timestamp: u64) -> bool {
 		self.groups
 			.range(..group)
@@ -306,9 +318,31 @@ impl Timeliness {
 		}
 	}
 
-	/// A frame at `timestamp` microseconds of media time completed at `now`: how late it
-	/// arrived against the window's best pace.
-	pub(super) fn completed(&mut self, timestamp: u128, now: Instant) -> Duration {
+	/// A frame of group `group` at `timestamp` microseconds of media time completed at `now`:
+	/// how late it arrived against the window's best pace, and whether the track's frames
+	/// came closer than [`SPARSE`]. `None` for a frame of a group older than one whose frame
+	/// already completed: history, such as a viewer reaching back delivers, which arrives
+	/// behind the clock by design, in whatever order, and before or after the answer that
+	/// would say so.
+	pub(super) fn completed(&mut self, group: u64, timestamp: u128, now: Instant) -> Option<(Duration, bool)> {
+		if self.newest.is_some_and(|newest| group < newest) {
+			return None;
+		}
+		self.newest = Some(group);
+		let paced = self.last.is_some_and(|(_, gap)| gap < SPARSE);
+		let gap = self
+			.last
+			.map_or(Duration::MAX, |(last, _)| now.saturating_duration_since(last));
+		// Groups complete on their own tasks, so `now` may run behind the last frame's.
+		if self.last.is_none_or(|(last, _)| now >= last) {
+			self.last = Some((now, gap));
+		}
+		Some((self.drift(timestamp, now), paced))
+	}
+
+	/// How late a frame at `timestamp` microseconds of media time completing at `now` arrived
+	/// against the window's best pace.
+	fn drift(&mut self, timestamp: u128, now: Instant) -> Duration {
 		let base = *self.base.get_or_insert(now);
 		let arrival = now.saturating_duration_since(base);
 		let offset = arrival.as_micros() as i128 - timestamp as i128;
@@ -344,7 +378,7 @@ mod tests {
 		for i in 0..frames {
 			let sent = interval * i as u32;
 			let media = sent.as_micros() as i128 * (1_000_000 + ppm as i128) / 1_000_000;
-			let drift = timeliness.completed(media as u128, start.saturating_add(sent + jitter(i)));
+			let drift = timeliness.drift(media as u128, start.saturating_add(sent + jitter(i)));
 			counters.record(drift, 100);
 		}
 		counters.snapshot()
@@ -374,7 +408,7 @@ mod tests {
 		let start = Instant::now();
 		let frame = |timeliness: &mut Timeliness, ms: u64, late: u64| {
 			let at = start.saturating_add(Duration::from_millis(ms + late));
-			timeliness.completed(ms as u128 * 1000, at)
+			timeliness.drift(ms as u128 * 1000, at)
 		};
 		for ms in (0..10_000).step_by(20) {
 			assert_eq!(frame(&mut timeliness, ms, 0), Duration::ZERO);
@@ -400,8 +434,8 @@ mod tests {
 		// Paused from 10 s to 40 s, then resuming on a timeline re-anchored to real time.
 		for ms in (0..10_000).chain(40_000..50_000).step_by(20) {
 			let at = start.saturating_add(Duration::from_millis(ms));
-			assert_eq!(timeliness.completed(ms as u128 * 1000, at), Duration::ZERO, "{ms} ms");
-			stalls += arrivals.arrived(at) as u32;
+			assert_eq!(timeliness.drift(ms as u128 * 1000, at), Duration::ZERO, "{ms} ms");
+			stalls += arrivals.arrived(at, true) as u32;
 		}
 		assert_eq!(stalls, 1);
 	}
@@ -413,14 +447,17 @@ mod tests {
 		let at = |ms| start.saturating_add(Duration::from_millis(ms));
 		let mut stalls = 0;
 		for ms in (0..10_000).step_by(40) {
-			stalls += arrivals.arrived(at(ms)) as u32;
+			stalls += arrivals.arrived(at(ms), true) as u32;
 			// A data track every 1.3 s, completing on its own task a little behind.
 			if ms % 1300 == 0 {
-				stalls += arrivals.arrived(at(ms.saturating_sub(5))) as u32;
+				stalls += arrivals.arrived(at(ms.saturating_sub(5)), false) as u32;
 			}
 		}
 		assert_eq!(stalls, 0);
-		assert!(arrivals.arrived(at(11_100)), "every track silent for over a second");
+		assert!(
+			arrivals.arrived(at(11_100), true),
+			"every track silent for over a second"
+		);
 	}
 
 	/// A frame the group accepts: whether it regressed.
@@ -431,10 +468,9 @@ mod tests {
 	}
 
 	#[test]
-	fn a_regression_counts_across_groups_but_not_within_one() {
+	fn a_regression_counts_across_groups() {
 		let mut timeliness = Timeliness::default();
-		// Group 1 reorders its frames, as B-frames do.
-		for timestamp in [1000, 1080, 1040, 1120, 1100] {
+		for timestamp in [1000, 1040, 1080, 1120] {
 			assert!(!accept(&mut timeliness, 1, timestamp));
 		}
 		// Group 2 starts past group 1's newest, and group 3 below group 2's.
@@ -475,21 +511,68 @@ mod tests {
 		let start = Instant::now();
 		let video = Ingest::new(Timing::new(arrivals.clone()));
 		let audio = Ingest::new(Timing::new(arrivals.clone()));
-		let frame = |ingest: &Ingest, ms: u64| {
-			let at = start.saturating_add(Duration::from_millis(ms));
-			let (_, stalled) = ingest.timing().completed(ms as u128 * 1000, at).unwrap();
-			stalled
+		// Frames every 40 ms from `from` through `to`: whether any ended a stall.
+		let paced = |ingest: &Ingest, from: u64, to: u64| {
+			(from..=to).step_by(40).fold(false, |stalled, ms| {
+				let at = start.saturating_add(Duration::from_millis(ms));
+				let (_, ended) = ingest.timing().completed(ms, ms as u128 * 1000, at).unwrap();
+				stalled | ended
+			})
 		};
-		assert!(!frame(&video, 0));
-		assert!(!frame(&audio, 0));
+		assert!(!paced(&video, 0, 400));
+		assert!(!paced(&audio, 0, 400));
 		video.stop();
-		assert!(!frame(&video, 2500), "a group of the stopped feed still arriving");
+		assert!(!paced(&video, 2500, 2600), "a group of the stopped feed still arriving");
 		video.resume();
-		assert!(!frame(&video, 30_000), "the viewer resumes");
-		assert!(frame(&video, 32_000), "a pause while the feed runs");
+		assert!(!paced(&video, 30_000, 30_400), "the viewer resumes");
+		assert!(paced(&video, 32_000, 32_400), "a pause while the feed runs");
 		// Audio's feed ends with its track.
 		drop(audio);
-		assert!(!frame(&video, 34_000));
+		assert!(!paced(&video, 34_000, 34_400));
+		let audio = Ingest::new(Timing::new(arrivals.clone()));
+		assert!(!paced(&audio, 36_000, 36_400));
+		video.stop();
+		assert!(!paced(&audio, 36_440, 36_800));
+		// Video, long stopped, is released during an audio outage, which still counts.
+		drop(video);
+		assert!(paced(&audio, 39_000, 39_400), "audio paused for 2 s");
+	}
+
+	/// A frame of a group older than one whose frame already completed is history, in
+	/// whatever order it arrives, and samples nothing.
+	#[test]
+	fn history_samples_nothing() {
+		let mut timeliness = Timeliness::default();
+		let start = Instant::now();
+		let at = |ms| start.saturating_add(Duration::from_millis(ms));
+		// A viewer's history, newest group first, overtaking the live feed.
+		assert!(timeliness.completed(9, 9_000_000, at(10_000)).is_some());
+		assert!(timeliness.completed(3, 3_000_000, at(10_000)).is_none());
+		assert!(timeliness.completed(9, 9_100_000, at(10_100)).is_some());
+		assert!(timeliness.completed(10, 10_000_000, at(11_000)).is_some());
+		assert!(timeliness.completed(9, 9_200_000, at(11_000)).is_none());
+	}
+
+	/// A broadcast whose tracks all send less often than [`SPARSE`] counts no stall, however
+	/// far apart its frames; a paced track's pause still does.
+	#[test]
+	fn sparse_tracks_end_no_stall() {
+		let arrivals = Arrivals::default();
+		let start = Instant::now();
+		let telemetry = Ingest::new(Timing::new(arrivals.clone()));
+		let video = Ingest::new(Timing::new(arrivals.clone()));
+		let frame = |ingest: &Ingest, ms: u64| {
+			let at = start.saturating_add(Duration::from_millis(ms));
+			let (_, stalled) = ingest.timing().completed(ms, ms as u128 * 1000, at).unwrap();
+			stalled
+		};
+		for ms in (0..30_000).step_by(2500) {
+			assert!(!frame(&telemetry, ms), "{ms} ms");
+		}
+		for ms in (30_000..31_000).step_by(40) {
+			frame(&video, ms);
+		}
+		assert!(frame(&video, 33_000), "video paused for 2 s");
 	}
 
 	/// A frame whose group read the clock before another's completed lands in the newest
@@ -499,9 +582,9 @@ mod tests {
 		let mut timeliness = Timeliness::default();
 		let start = Instant::now();
 		let at = |ms| start.saturating_add(Duration::from_millis(ms));
-		timeliness.completed(0, at(0));
-		timeliness.completed(5_000_000, at(5000));
-		timeliness.completed(4_800_000, at(4900));
+		timeliness.drift(0, at(0));
+		timeliness.drift(5_000_000, at(5000));
+		timeliness.drift(4_800_000, at(4900));
 		let slots: Vec<_> = timeliness.window.iter().map(|&(slot, _)| slot).collect();
 		assert!(slots.is_sorted(), "{slots:?}");
 	}
@@ -512,7 +595,7 @@ mod tests {
 		let start = Instant::now();
 		// A clock running slow keeps every slot's offset above the one before it.
 		for ms in (0..600_000u64).step_by(10) {
-			timeliness.completed(ms as u128 * 999, start.saturating_add(Duration::from_millis(ms)));
+			timeliness.drift(ms as u128 * 999, start.saturating_add(Duration::from_millis(ms)));
 			assert!(timeliness.window.len() as u64 <= SLOTS + 1);
 		}
 	}
