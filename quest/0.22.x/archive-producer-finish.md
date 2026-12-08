@@ -32,8 +32,8 @@ finish work that downstream hosts wait on.
 
 The issue's three steps, fitted to the recorded `.end` rules
 ([moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492): a track's
-`end` is only ever a clean `End::Finish(At)`, and `.end` follows every track's
-`end`):
+`end` is only ever a clean `End::Finish(At)`, and `.end` waits only on the
+stored tracks a run never listed, each of which needs an `end`):
 
 1. Stop at once: every recorder stops reading its subscription, including a
    group it is waiting on, and the listing stops adding tracks.
@@ -49,10 +49,12 @@ The issue's three steps, fitted to the recorded `.end` rules
    mid-group gives a mid-group end such as `{"finish":{"group":5,"frame":3}}`,
    which `track::Producer::finish_at` already replays as group 5 capped at
    frames 0 to 2. A track with `.info` and no object ends at `{0, 0}`.
-   Every track the prefix holds gets an `end`, including stored tracks this
-   run never saw listed, since the host declared the whole archive done; then
-   `.end` is written. A track whose recorder already returned its source's own
-   end keeps that end. With `.info` refresh on, a finish also rewrites the
+   Every track the prefix holds without an `end` gets one at its stored
+   position, including stored tracks this run never saw listed and a listed
+   track whose recorder returned none, since the host declared the whole
+   archive done; then `.end` is written. Every `end` that already exists stays
+   unchanged: one an earlier run stored on a track this run never listed, and
+   one a recorder returned from its source. With `.info` refresh on, a finish also rewrites the
    `.info` of each stored track this run never recorded before writing its
    `end` (bytes from the resume GET), since an earlier run may have stored
    objects after its last rewrite.
@@ -99,10 +101,15 @@ The option, `Config::info_refresh: Option<Duration>` (off by default, name
 open to the implementer): a recorder about to store an object rewrites
 its track's `.info` first when its last `.info` write is older than the
 interval, on `kio::clock` time. A resumed track's `.info` age is unknown, so
-its first object rewrites it. A recorder about to return its end to `run()`
-(source end or finish) rewrites `.info` first if it stored an object since the
-last rewrite, so a cleanly ended archive's `.info` expires no earlier than its
-objects. While recording, and after a crash, a track's `.info` can expire up
+a resumed track holding objects owes a rewrite from the start, paid by its
+first object or its end, whichever comes first. A recorder about to return its
+end to `run()` (source end or finish) rewrites `.info` first if it owes one (it
+stored an object since the last rewrite, or resumed holding objects and has
+not rewritten yet), so a cleanly ended track's `.info` is no older than its
+newest object. That bounds when `.info` becomes eligible to expire, not the
+order a store deletes keys: lifecycle rules expire in batches with no promised
+order, so `.info` can still vanish shortly before its same-batch objects.
+While recording, and after a crash, a track's `.info` can expire up
 to one interval, plus that object's upload time, before its newest object: a track that goes idle just before
 its next rewrite keeps that gap until the run ends. An idle track writes
 nothing otherwise. The rewrite PUTs the exact bytes already stored (kept from
@@ -137,29 +144,32 @@ track's `.info` before its next object, so each refresh rechecks every listed
 track it is not serving yet, as `refresh` already does, at one GET per expired
 track per refresh (rejected: remembering a skipped track, which hides a
 restored track until the reader reopens the archive).
-A missing `.info` is confirmed from a listing of the track directory, as
-`resume::load_track` already does, never from a failed GET: a prefix-scoped B2
-key answers a GET of a missing key with 403, which is neither proof of expiry
-nor safe to fail the whole archive on. The listing starts before `.info`, so
-it replaces the GET-first probe at one LIST per unserved track per refresh,
-then one GET once `.info` is listed. A GET that fails after the listing
-showed `.info` (expiry in between) is rechecked with a fresh listing, and the
-track is skipped only when that confirms the key is gone;
-a track already served when its `.info` expires keeps serving from what it
+A missing `.info` is confirmed by a listing of the track directory, never by
+a failed GET alone: a prefix-scoped B2 key answers a GET of a missing key with
+403, which is neither proof of expiry nor safe to fail the whole archive on.
+The probe stays a GET, and only a failed one lists, as `index::pruned` confirms
+a missing object: the track is skipped only when the listing ends without
+`.info`, and a listing that holds it lets the GET's error stand, as today.
+Listing `.info` itself as a prefix would not do, since some stores list a
+prefix as a directory and find nothing. A track already confirmed missing is
+rechecked by GET alone on later refreshes, where a failed GET only keeps it
+skipped, so an expired track with media left costs one GET per refresh, never
+a listing of that media each time; a track already served when its `.info` expires keeps serving from what it
 read, as its objects expire through the existing pruned path.
 
-The producer's resume skips a track directory whose listing holds no `.info`
-and no object (only its `end`, or nothing), as fully expired: it gets no
-recorder state, no finish `end`, and does not hold back `.end`. Resume still
-notes a surviving `end` there, so a recorder for a returning track deletes it
-before creating `.info`, as it deletes a stored track's `end` today; otherwise
-a returning track that later aborts would replay the stale `end` as its clean
-end. A track that
-left the listing early in a continuous recording otherwise blocks every
-restart once it expires. A directory with objects but no `.info` (the refresh
-gap) keeps failing resume with `Error::NotFound`, since a new recorder would
-create a fresh `.info` beside objects it cannot vouch for; that gap closes
-once the rest of the track expires.
+The producer's resume skips a track directory whose listing holds no `.info`,
+as expired: it gets no recorder state, no finish `end`, and does not hold back
+`.end`. Otherwise a track that left the listing early in a continuous
+recording blocks every restart once its `.info` expires, which the refresh gap
+and lifecycle batches in no fixed order both allow while its media remains.
+With no object left (only its `end`, or nothing), the track may return: resume
+notes a surviving `end` only so a recorder for the returning track deletes it
+before creating `.info` (the reverse of today's order for a stored track,
+whose `.info` already exists); it is never the track's end, so a refused
+subscription returns none. Otherwise a returning track that later aborts would
+replay the stale `end` as its clean end. With objects left, a recorder for that
+track fails `run()` with `Error::NotFound` only if this run lists it, since a
+fresh `.info` beside objects it cannot vouch for is unsafe.
 
 ### Tests
 
@@ -170,18 +180,24 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
   the track there with every stored frame readable.
 - A finish racing each track's source end writes each `end` and `.end` once.
 - A finish while a recorder waits on a gap returns without waiting for it.
-- A finish with a stored track the listing never names writes its `end`.
+- A finish with a stored track the listing never names writes its `end`,
+  and keeps an `end` such a track already has, even one past its stored
+  position.
 - `.info` is rewritten once per interval while objects flow, not while the
   track is idle, before a clean `end`, and on the first object after resume;
-  a resumed `.info` holding an unknown member is rewritten byte-identically.
+  a resumed track holding objects that ends or finishes before storing one
+  still rewrites it; a resumed `.info` holding an unknown member is rewritten
+  byte-identically.
 - A `Consumer` on a prefix with one track reduced to its `end`, and one track
   with objects but no `.info`, skips both and serves every other track, at open
   and on a refresh that first lists them, and serves a skipped track once a
   later refresh finds its `.info` again, including with `Mock::deny_missing`
-  so a GET of the missing `.info` would answer 403.
-- Resume and finish on a prefix with one fully expired track directory skip it
-  and write `.end`; one with objects but no `.info` still fails resume; a
-  returning track whose directory held only a stale `end` deletes it first.
+  so a GET of the missing `.info` would answer 403; a track already skipped
+  is rechecked without a listing.
+- Resume and finish on a prefix with one track directory reduced to its `end`
+  and one with objects but no `.info` skip both and write `.end`; a run that
+  lists the second fails with `Error::NotFound`; a returning track whose
+  directory held only a stale `end` deletes it before creating `.info`.
 - A finish that restarts a producer only to seal a prefix rewrites each stored
   track's `.info` when refresh is on.
 - `producer/backends.rs` runs a refreshing recording on the S3 adapter
@@ -190,8 +206,8 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
 
 Public API: additive (`Producer::finisher` with `producer::Finisher::finish`, and one `Config` field with its
 `with_` setter); `Consumer` stops refusing an archive with a track missing its
-`.info`, and the producer's resume stops refusing a fully expired track
-directory, both behavior changes.
+`.info`, and the producer's resume stops refusing a track directory without
+`.info` unless this run lists that track, both behavior changes.
 Stored format: none. Wire: none.
 
 ## Closes
