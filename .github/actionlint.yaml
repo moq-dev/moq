@@ -2,6 +2,8 @@ self-hosted-runner:
   # The generic `public` runner group's label (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix).
   labels:
     - public
+    - public-nvidia
+    - nixos
 paths:
   # GitHub's `queue: max` on serialized publishing jobs. actionlint learns it in
   # https://github.com/rhysd/actionlint/pull/661, unreleased after 1.7.12.

@@ -401,16 +401,21 @@ impl Observer {
 	/// session accepted after the deadline) the GOAWAY's zero timeout closes the
 	/// session at once with `GoawayTimeout`, likely before the GOAWAY is written.
 	pub async fn drain_session(&self, session: &moq_net::Session) {
-		self.drain(session, true).await;
+		self.drain(session, Counted::Now).await;
 	}
 
-	async fn drain(&self, session: &moq_net::Session, counted: bool) {
+	async fn drain(&self, session: &moq_net::Session, counted: Counted) {
 		let now = Instant::now();
 		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
 		let remaining = deadline.saturating_duration_since(now);
 		// Dropped when this returns or is cancelled (a WebSocket driver ending
 		// first), so the count holds whichever way the session goes.
-		let _draining = counted.then(|| self.draining(deadline));
+		let mut draining = match counted {
+			Counted::Now => Some(self.draining(deadline)),
+			Counted::OnceStarted if self.deadline().is_some() => Some(self.draining(deadline)),
+			Counted::OnceStarted | Counted::Never => None,
+		};
+		let mut started = self.clone();
 
 		// "Reconnect to me": the relay is restarting, not moving. An empty URI is
 		// legal from either side and this runs once per session, so neither error
@@ -419,10 +424,17 @@ impl Observer {
 			tracing::warn!(%err, "failed to drain session");
 		}
 
-		tokio::select! {
-			biased;
-			_ = session.closed() => return,
-			() = kio::clock::sleep_until(deadline) => {}
+		loop {
+			tokio::select! {
+				biased;
+				_ = session.closed() => return,
+				() = kio::clock::sleep_until(deadline) => break,
+				// A shutdown starting mid-drain waits on this session too. Its deadline
+				// is never earlier than this one, which was set before it started.
+				() = started.started(), if draining.is_none() && matches!(counted, Counted::OnceStarted) => {
+					draining = Some(self.draining(deadline));
+				}
+			}
 		}
 		tracing::debug!("peer did not leave before the drain deadline; closing");
 		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
@@ -482,7 +494,23 @@ enum Count {
 
 impl Serving {
 	pub(crate) async fn drain(&self, session: &moq_net::Session) {
-		let counted = !matches!(self.count, Count::Uncounted);
+		let counted = match self.count {
+			Count::Uncounted => Counted::Never,
+			Count::Open | Count::Ending(_) => Counted::Now,
+		};
+		self.shutdown.drain(session, counted).await;
+	}
+
+	/// Move `session` to a fresh one as a shutdown drains it, with a GOAWAY back to
+	/// this relay and the same deadline, while the relay keeps running: the shutdown's
+	/// deadline once one started, else [`drain_timeout`](Observer::drain_timeout) from
+	/// now. Counted as draining only while a shutdown is under way, so a reconnect
+	/// timing out on its own is never a shutdown's forced close.
+	pub(crate) async fn reconnect(&self, session: &moq_net::Session) {
+		let counted = match self.count {
+			Count::Uncounted => Counted::Never,
+			Count::Open | Count::Ending(_) => Counted::OnceStarted,
+		};
 		self.shutdown.drain(session, counted).await;
 	}
 
@@ -530,6 +558,17 @@ impl Drop for Serving {
 			state.last_left = Some(state.last_left.map_or(now, |last| last.max(now)));
 		});
 	}
+}
+
+/// When a drained session counts toward the shutdown's [`Drained`].
+#[derive(Clone, Copy)]
+enum Counted {
+	/// From the GOAWAY: a shutdown's own drain.
+	Now,
+	/// Once a shutdown is under way: a reconnect drain.
+	OnceStarted,
+	/// Never: served after the shutdown's deadline.
+	Never,
 }
 
 /// A session sent a GOAWAY; see [`Observer::draining`].

@@ -1,0 +1,127 @@
+{
+	"fields": {
+		"root": ["audio", "binary", "echo", "include", "json", "stats", "sync", "text", "version", "video"],
+		"video": ["display", "flip", "renditions", "rotation"],
+		"videoConfig": [
+			"bitrate",
+			"broadcast",
+			"codec",
+			"codedHeight",
+			"codedWidth",
+			"color",
+			"container",
+			"delay",
+			"description",
+			"displayAspectHeight",
+			"displayAspectWidth",
+			"enabled",
+			"framerate",
+			"interlaced",
+			"jitter",
+			"label",
+			"optimizeForLatency",
+			"preference",
+			"projection",
+			"reorder",
+			"stereo",
+			"track"
+		],
+		"display": ["height", "width"],
+		"color": ["contentLight", "mastering", "matrix", "primaries", "range", "transfer"],
+		"mastering": ["blue", "green", "maxLuminance", "minLuminance", "red", "white"],
+		"chromaticity": ["x", "y"],
+		"contentLight": ["maxCll", "maxFall"],
+		"audio": ["renditions"],
+		"audioConfig": [
+			"bitrate",
+			"broadcast",
+			"codec",
+			"container",
+			"delay",
+			"description",
+			"enabled",
+			"jitter",
+			"label",
+			"lang",
+			"layout",
+			"numberOfChannels",
+			"sampleRate",
+			"track",
+			"warmup"
+		],
+		"text": ["renditions"],
+		"textConfig": [
+			"broadcast",
+			"channel",
+			"container",
+			"delay",
+			"format",
+			"jitter",
+			"label",
+			"lang",
+			"role",
+			"track"
+		],
+		"json": ["tracks"],
+		"jsonConfig": ["bitrate", "broadcast", "delay", "jitter", "mode", "schema", "track"],
+		"binary": ["tracks"],
+		"binaryConfig": ["bitrate", "broadcast", "delay", "jitter", "mime", "mode", "track"],
+		"timeline": ["clock", "interval"],
+		"clock": ["timescale", "wall"],
+		"stats": ["track"],
+		"echo": ["path"],
+		"include": ["broadcast"]
+	},
+	"catalog": {
+		"version": 4,
+		"video": {
+			"renditions": { "hd": { "codec": "avc1.64001f", "container": { "kind": "legacy" } } }
+		},
+		"audio": {
+			"renditions": {
+				"opus": {
+					"codec": "opus",
+					"sampleRate": 48000,
+					"numberOfChannels": 2,
+					"container": { "kind": "legacy" }
+				}
+			}
+		},
+		"sync": {
+			"clock": { "wall": 1751846400000000, "timescale": 1000000 },
+			"interval": 2000
+		},
+		"text": {
+			"renditions": { "captions": { "format": "webvtt", "container": { "kind": "legacy" } } }
+		},
+		"json": {
+			"tracks": {
+				"all": {
+					"broadcast": "./source",
+					"track": "state.json",
+					"mode": "snapshot",
+					"schema": "https://example.com/state.schema.json",
+					"bitrate": 8000,
+					"jitter": 20,
+					"delay": 40
+				}
+			}
+		},
+		"binary": {
+			"tracks": {
+				"all": {
+					"broadcast": "./source",
+					"track": "blob.bin",
+					"mode": "stream",
+					"mime": "application/octet-stream",
+					"bitrate": 8000,
+					"jitter": 20,
+					"delay": 40
+				}
+			}
+		},
+		"stats": { "track": "stats.json" },
+		"echo": { "path": "viewers" },
+		"include": { "other": { "broadcast": "./other.hang" } }
+	}
+}
