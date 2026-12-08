@@ -109,8 +109,8 @@ Other guidance:
   after the failure still sees it.
 - A snapshot call, not a callback; cheap enough to poll about once a second.
 - The snapshot is additive and keys by the surface's identity. Publish it
-  after the vendor implementations it reports are validated. It does not gate
-  [the multi-vendor release](/quest/m5/gpu-release.md) or the next cut.
+  after the vendor implementations it reports are validated; it does not gate
+  any release cut.
 
 ✅ Decided 2026-10-16, support floor: ship per vendor with every value
 optional. NVIDIA's device-wide adapter lands with the values every vendor has

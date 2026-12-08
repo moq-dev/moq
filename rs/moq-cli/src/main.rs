@@ -15,6 +15,8 @@ mod fetch;
 mod hls;
 mod moq;
 mod play;
+#[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
+mod portal;
 mod publish;
 mod repair;
 mod report;

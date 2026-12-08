@@ -74,7 +74,8 @@ fn frame_size(scenario: &Scenario, index: u64) -> u64 {
 /// The congestion controller the media's connection runs
 #[derive(Clone, Copy)]
 enum Congestion {
-	Bbr3,
+	/// KBR: BBR3 with the RTT step-down
+	Kbr,
 	/// BBR3 with the delay bound, reading the receive timestamps it asks for
 	DelayBound,
 	/// GCC, reading the receive timestamps it asks for
@@ -129,7 +130,7 @@ impl Default for Scenario {
 			receive_window: None,
 			ack_threshold: None,
 			warmup: 0,
-			congestion: Congestion::Bbr3,
+			congestion: Congestion::Kbr,
 		}
 	}
 }
@@ -288,7 +289,9 @@ fn run(scenario: &Scenario) -> Outcome {
 		transport.ack_frequency = Some(ack);
 	}
 	match scenario.congestion {
-		Congestion::Bbr3 => {}
+		Congestion::Kbr => {
+			transport.congestion = Arc::new(bbr3::Config::kbr());
+		}
 		Congestion::DelayBound => {
 			let mut bbr = bbr3::Config::default();
 			bbr.delay_bound(true);

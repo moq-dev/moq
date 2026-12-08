@@ -68,7 +68,7 @@ Decided 2026-12-07 (maintainer, redesign after closing
 - ✅ Replace unfinished-track-end barge-in cutting with declarative
   `moq-hang-05` rendition `start`/`end`/`timescale` windows (entry
   `version: 5`) in
-  [Hang rendition start/end windows](/quest/0.23.0-wire/hang-rendition-window.md):
+  [Hang rendition start/end windows](/quest/0.23/hang-rendition-window.md):
   on barge-in, set `end` on the outgoing rendition to the playhead-equivalent
   media time, finish its track cleanly, open `<name>-<n>` with `start` when the
   next turn's audio is ready, and prune retired renditions and their tracks

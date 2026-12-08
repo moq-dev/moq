@@ -39,5 +39,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA driver setup on `nixos`; its `public-nvidia` runner admits only queue workflows, not this nightly
-- [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners
+- [GPU CI](/quest/m3/gpu-ci.md) - the NVIDIA driver setup on `nixos`; its `public-nvidia` runner runs this nightly's `nixos` row once GPU runners (below) allowlists the video-quality workflow
+- [GPU runners](/quest/m3/video-quality/gpu-runners.md) - `nixos2` and the desktop host runners, and the `public-nvidia` allowlist for `nixos`; this quest verifies the first hardware nightly on all three

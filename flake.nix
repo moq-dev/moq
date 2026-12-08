@@ -207,6 +207,11 @@
             # time (bindgenHook above provides libclang). Linux-only; macOS uses
             # ScreenCaptureKit.
             pkgs.pipewire
+            # The session manager `rs audio-devices` runs beside a private
+            # PipeWire, which links moq-audio's system audio capture to the
+            # default output and gives each stream the ports an application
+            # capture links.
+            pkgs.wireplumber
             # Isolated X11 server for SHM/GetImage capture measurements.
             pkgs.xvfb-run
           ];

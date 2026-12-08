@@ -56,7 +56,7 @@ decoder for each codec. Everything else it keeps rides through whole:
 | AAC (ADTS), MP2, AC-3, E-AC-3 (ATSC or DVB), Opus | Audio renditions. E-AC-3 keeps its independent substream 0 and drops dependent substreams and other programs, so a 7.1 or wider E-AC-3 stream imports as 5.1. An AC-3 stream keeps only its AC-3 frames, so one a DVB AC-3 descriptor mislabels that carries an AC-3 core with E-AC-3 substreams imports as that core. A new channel layout or sample rate, including a changed AAC program config element, starts a new rendition. The export labels Opus mono, stereo, or 3 to 8 channels in Vorbis order, and refuses other mapping families |
 | MPEG-2 video, LATM AAC, KLV and other metadata, subtitles, any other PES | Whole PES at their place on the program clock (PCR), PTS and DTS rebased. MPEG-2 video still paces the program, and a subscriber joins it at a sequence header |
 | SCTE-35, DSM-CC, private sections | Whole sections; SCTE-35 `pts_adjustment` rebased |
-| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`; pending (`current_next_indicator` 0) sections are dropped |
+| DVB SI on PIDs 0x0010, 0x0011, 0x0012, 0x0014 | A snapshot track per PID and `table_id`. Pending (`current_next_indicator` 0) sections, Stuffing Tables, and sections failing their CRC-32 are dropped. Every table together holds at most 16 MiB: past it, the largest table is refused for the rest of the import (its snapshot goes empty and leaves the catalog), while the other tables, such as the SDT, NIT, and EIT present/following, and the media carry on |
 | Program identity, program and ES descriptors | Recorded in the catalog and followed through each PMT revision |
 
 It refuses, with a warning and a `refused` count in the

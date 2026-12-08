@@ -30,6 +30,4 @@ Public API: none (internal workspace hooks between `moq-net`/`moq-wire`, `moq-to
 ## Related
 
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - keeps wire encoding and the per-group encoded-bytes cache out of `moq-net`'s data model
-- [The relay allocates less per delivered frame](/quest/m4/perf/relay-allocs.md) - earlier allocation profile that identified `boxed.rs` / `ErasedRecv::poll_lease` churn
 - [Stream transports](/quest/m4/stream-transports/README.md) - complementary `qmux` / `io_uring` TCP and WebSocket work
-- [Shared group serving and ingest](/quest/m4/shared-serve.md) - deduplicates `lite`/`ietf` serving logic

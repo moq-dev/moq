@@ -145,7 +145,7 @@ final class QuicConfig {
   /// Path MTU discovery; null leaves the choice to the backend.
   final bool? mtuDiscovery;
 
-  /// The congestion control algorithm; null runs BBR v3.
+  /// The congestion control algorithm; null runs KBR.
   final CongestionControl? congestionControl;
 
   /// Directory, which must exist, to write qlog traces into.
