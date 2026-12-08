@@ -1,8 +1,8 @@
-# [M] Answer moq-archive holes identically on live and historical reads
+# [M] Answer moq-archive v3 holes identically on live and historical reads
 
 ## Goal
 
-`moq-archive` returns the same gap verdict (`Skipped` vs `NotFound`) for missing groups whether a subscriber reads them during live replay or later from historical storage, eliminating the live-vs-historical divergence in `rs/moq-archive/src/consumer/track.rs`.
+`moq-archive` returns the same gap verdict (`Skipped` vs `NotFound`) for missing groups in v3 archive objects whether a subscriber reads them during live replay or later from historical storage, eliminating the live-vs-historical divergence in `rs/moq-archive/src/consumer/track.rs` for every archive that records skips. v2 objects keep today's verdicts (see the decision below).
 
 Non-goals: changing the stored format, which [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) owns.
 
@@ -13,8 +13,8 @@ Split out of [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178), tra
 Today `Live::push` (`rs/moq-archive/src/consumer/track.rs`) calls `skip_groups(next..entry.sequence)` for holes during live replay, while `serve_stored` calls `drop_groups(gap..found.sequence)` (`NotFound`) for the exact same holes on historical fills because `rs/moq-archive/src/layout.rs` stores only entries and no skip runs.
 
 Steps:
-- Answer strictly from the skips [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips, `NotFound` for every other hole, live and historical alike.
-- Add integration tests verifying live replay and historical reads return identical gap verdicts for both skipped and missing runs across v2 and bumped-version archive objects.
+- Answer strictly from the skips [archive-skip-ranges](/quest/0.22.x/archive-skip-ranges.md) persists (maintainer, [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006#issuecomment-7501164358)): `Skipped` only for recorded skips, `NotFound` for every other hole, live and historical alike, for holes whose upper object is v3. A hole below a v2 object keeps today's answers (live `Skipped`, historical `NotFound`), including the hole between the last v2 and first v3 object of a track recorded across the flip.
+- Add integration tests verifying live replay and historical reads return identical gap verdicts for both skipped and missing runs in v3 objects, and that v2 objects keep their two existing verdicts unchanged.
 
 Public API: none. Wire and stored format: none beyond archive-skip-ranges.
 

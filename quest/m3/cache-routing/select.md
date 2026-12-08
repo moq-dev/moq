@@ -555,7 +555,11 @@ later step, a query naming an Instance, answered once with an offer, path,
 mark, and rank or none. A rank is a route cost and a Node ID. Nothing
 lite-07 freezes changes.
 
-Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build the port on `kixel-00-wip` now that the lite-07 cut shipped. The trade is for cost: 20% fewer backbone link-groups means less duplicated traffic, worth +7 to 21% mean reader latency. Rejected: drop it; defer until re-measured.
+Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build the port on `kixel-00-wip`. The trade is for cost: 20% fewer backbone link-groups means less duplicated traffic, worth +7 to 21% mean reader latency. Rejected: drop it; defer until re-measured. The 20% was measured under latency link costs (4% under today's hop-count pricing), so the port still waits on that rollout.
+
+## Waiting
+
+- kixel-ai/kixel.ai: the deployment routes by latency link costs instead of hop count. Check: the deployed relay config prices links by measured latency.
 
 ## Required
 
