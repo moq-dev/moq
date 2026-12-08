@@ -880,7 +880,8 @@ pub struct App {
 	/// Opaque identifier that stays the same when the application restarts: pass
 	/// to [`Source::App`]. On Windows, a packaged app's application user model id,
 	/// otherwise the executable's path. On Linux, a Flatpak's app id, otherwise
-	/// the executable's path.
+	/// the executable's path, which for an AppImage is a mount that changes
+	/// every launch, so its id does not survive a restart.
 	pub id: String,
 	/// Human-readable name: the executable's file stem, e.g. "chrome", or the
 	/// last part of a Flatpak app id.

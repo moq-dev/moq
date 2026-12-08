@@ -114,11 +114,16 @@ def run():
     manager_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
     daemon = manager = child = None
+    # Signals that arrive while the command is being started, sent to it after.
+    held = None
 
     def forward(signum, _frame):
-        if child is None:
+        if child is not None:
+            child.send_signal(signum)
+        elif held is not None:
+            held.append(signum)
+        else:
             raise Interrupted(signum)
-        child.send_signal(signum)
 
     for signum in SIGNALS:
         signal.signal(signum, forward)
@@ -147,9 +152,15 @@ def run():
                 raise RuntimeError("WirePlumber did not choose the null sink as the default output")
             with selectors.DefaultSelector() as idle:
                 idle.select(0.05)
+        held = []
         child = subprocess.Popen(command, env=env)
+        for signum in held:
+            child.send_signal(signum)
         return child.wait()
     finally:
+        # The command has ended or never started; nothing may cut cleanup short.
+        for signum in SIGNALS:
+            signal.signal(signum, signal.SIG_IGN)
         for process in (manager, daemon):
             if process is None:
                 continue
@@ -185,7 +196,8 @@ def main():
         status = -interrupted.signum
     if status < 0:
         # Die of the same signal, as the caller would see the command do.
-        signal.signal(-status, signal.SIG_DFL)
+        if -status != signal.SIGKILL:
+            signal.signal(-status, signal.SIG_DFL)
         os.kill(os.getpid(), -status)
     sys.exit(status)
 

@@ -112,7 +112,7 @@ cargo add moq-audio                               # PCM echo processing needs no
 cargo add moq-audio --features capture,pipewire
 ```
 
-`pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`, while `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
+`pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 
 API: [docs.rs/moq-audio](https://docs.rs/moq-audio). Pair with
 [`moq-video`](/lib/rs/moq-video). The playout target `moq play` and

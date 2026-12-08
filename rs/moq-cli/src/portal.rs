@@ -56,7 +56,7 @@ impl Grant {
 		let mut kept = tokens.token();
 		let watch = async {
 			while let Some(token) = tokens.changed().await {
-				save(&path, token.as_ref());
+				update(&path, kept.as_ref(), token.as_ref());
 				kept = token;
 			}
 			std::future::pending::<std::convert::Infallible>().await
@@ -68,10 +68,20 @@ impl Grant {
 		// The capture may have ended right after a change the watch did not see.
 		let last = self.selection.restore_token().token();
 		if last != kept {
-			save(&path, last.as_ref());
+			update(&path, kept.as_ref(), last.as_ref());
 		}
 		result
 	}
+}
+
+/// Store this run's new `token` over its previous one, `kept`. A cleared grant
+/// deletes the file only while it still holds `kept`: another run may have
+/// stored a grant of its own there since.
+fn update(path: &Path, kept: Option<&RestoreToken>, token: Option<&RestoreToken>) {
+	if token.is_none() && load(path).ok().flatten().as_ref() != kept {
+		return;
+	}
+	save(path, token);
 }
 
 /// Where `kind`'s token lives, or `None` with no home to keep it in.
@@ -133,16 +143,20 @@ fn store(path: &Path, token: Option<&RestoreToken>) -> std::io::Result<()> {
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
 		result => result?,
 	}
-	{
-		let mut file = std::fs::OpenOptions::new()
-			.write(true)
-			.create_new(true)
-			.mode(0o600)
-			.open(&temporary)?;
-		file.write_all(token.as_str().as_bytes())?;
-		file.sync_all()?;
+	let mut file = std::fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.mode(0o600)
+		.open(&temporary)?;
+	let written = file
+		.write_all(token.as_str().as_bytes())
+		.and_then(|()| file.sync_all())
+		.and_then(|()| std::fs::rename(&temporary, path));
+	if written.is_err() {
+		// Leave no partial credential behind.
+		let _ = std::fs::remove_file(&temporary);
 	}
-	std::fs::rename(&temporary, path)
+	written
 }
 
 #[cfg(test)]
@@ -171,6 +185,20 @@ mod tests {
 		assert_eq!(load(&path).unwrap(), None);
 		// Clearing what is already gone is fine.
 		store(&path, None).unwrap();
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_cleared_grant_keeps_another_runs_token() {
+		let dir = scratch("cleared");
+		let path = dir.join("window.token");
+		let ours = RestoreToken::new("ours");
+		let theirs = RestoreToken::new("theirs");
+		store(&path, Some(&theirs)).unwrap();
+		update(&path, Some(&ours), None);
+		assert_eq!(load(&path).unwrap(), Some(theirs.clone()));
+		update(&path, Some(&theirs), None);
+		assert_eq!(load(&path).unwrap(), None);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
