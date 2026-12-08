@@ -17,9 +17,20 @@ impl From<Error> for DecodeError {
 			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
 				DecodeError::InvalidValue
 			}
+			// `kixel_net::path::Error` is `#[non_exhaustive]`; map any new variants explicitly above.
 			_ => DecodeError::InvalidValue,
 		}
 	}
+}
+
+/// How deep `path` counts against [`Path::MAX_PARTS`] on the wire.
+///
+/// TEMPORARY MIGRATION, delete at the next version cut (and count [`Path::parts`] instead):
+/// the previous release splits at every `/`, escaped or not, and its decoder refuses a
+/// path past 32 parts by that count by ending the whole announce stream. So until it is
+/// gone, the limit counts every `/`, which is never fewer than the segments.
+pub(crate) fn wire_depth(path: &Path) -> usize {
+	path.as_str().split_terminator('/').count()
 }
 
 impl From<Error> for crate::Error {
@@ -35,8 +46,8 @@ impl<'a, V> Decode<'a, V> for Path {
 	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
 		// Borrowed from the wire bytes, so the path's own copy is the only one.
 		let path = Path::new(r.str()?)?;
-		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
-		if path.depth() > Path::MAX_PARTS {
+		// TEMPORARY MIGRATION (see `wire_depth`): an escaped `/` counts here too.
+		if wire_depth(&path) > Path::MAX_PARTS {
 			return Err(DecodeError::BoundsExceeded);
 		}
 		Ok(path)
@@ -45,8 +56,8 @@ impl<'a, V> Decode<'a, V> for Path {
 
 impl<V> Encode<V> for Path {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
-		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
-		if self.depth() > Path::MAX_PARTS {
+		// TEMPORARY MIGRATION (see `wire_depth`): an escaped `/` counts here too.
+		if wire_depth(self) > Path::MAX_PARTS {
 			return Err(EncodeError::BoundsExceeded);
 		}
 		w.string(self.as_str())

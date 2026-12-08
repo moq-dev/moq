@@ -99,6 +99,7 @@ pub type Broadcast = relay::Broadcast<Identity>;
 
 /// A claim as the origin serves it through one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Served {
 	/// Claim attributes reported by the publisher.
 	pub attr: Attr,
@@ -127,9 +128,11 @@ pub struct Served {
 
 /// A change to what a session serves into the origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
+	#[non_exhaustive]
 	Serve {
 		/// Claimant node announcing this path.
 		origin: NodeName,
@@ -141,6 +144,7 @@ pub enum Output {
 		served: Served,
 	},
 	/// Stop serving it, for the reason `gone` gives.
+	#[non_exhaustive]
 	Unserve {
 		/// Claimant node whose claim stopped.
 		origin: NodeName,
@@ -155,6 +159,7 @@ pub enum Output {
 
 /// Why a session stops serving a claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Gone {
 	/// Another session serves it now.
 	Moved,
@@ -233,6 +238,12 @@ struct Slot {
 /// A slot's claimant and session.
 type SlotKey = (NodeName, Key);
 
+/// A stats notification queued under the node lock and delivered once it drops.
+enum Report {
+	RefuseLooped(Arc<dyn super::Stats>, u64),
+	RouteChanged(Arc<dyn super::Stats>, u64),
+}
+
 struct State {
 	router: Router<Key, Identity, Attr>,
 	clock: Deadlines,
@@ -250,6 +261,8 @@ struct State {
 	serving: HashMap<Key, BTreeSet<Broadcast>>,
 	/// Orphans to release once the lock is.
 	released: Vec<(Box<dyn Orphan>, Gone)>,
+	/// Stats callbacks to invoke once the lock is released.
+	reports: Vec<Report>,
 	/// How each of the origin's own claims is filed.
 	own: BTreeMap<Broadcast, Filing>,
 	/// Where each session counts what its peer causes.
@@ -309,10 +322,18 @@ impl Drop for Locked<'_> {
 			*self.node.timer.lock() = deadline;
 		}
 		let released = std::mem::take(&mut state.released);
+		let reports = std::mem::take(&mut state.reports);
 		drop(state);
 		// An orphan's release reaches into the origin, which may be feeding this node.
 		for (orphan, gone) in released {
 			orphan.release(gone);
+		}
+		// Observer callbacks may query this node without deadlocking on its lock.
+		for report in reports {
+			match report {
+				Report::RefuseLooped(stats, count) => stats.refuse_looped(count),
+				Report::RouteChanged(stats, rewritten) => stats.route_changed(rewritten),
+			}
 		}
 	}
 }
@@ -377,6 +398,7 @@ impl Node {
 				lanes: BTreeMap::new(),
 				serving: HashMap::new(),
 				released: Vec::new(),
+				reports: Vec::new(),
 				own: BTreeMap::new(),
 				stats: HashMap::new(),
 				rerouted: BTreeMap::new(),
@@ -817,8 +839,10 @@ impl State {
 	/// session `cause`, whose input changed it.
 	fn note(&mut self, cause: Option<Key>) {
 		let changes = self.router.changes();
-		if let Some(stats) = cause.and_then(|cause| self.stats.get(&cause)) {
-			stats.refuse_looped(changes.looped);
+		if changes.looped > 0
+			&& let Some(stats) = cause.and_then(|cause| self.stats.get(&cause))
+		{
+			self.reports.push(Report::RefuseLooped(stats.clone(), changes.looped));
 		}
 		for origin in changes.routes {
 			self.rerouted.entry(origin).or_insert(cause);
@@ -862,7 +886,7 @@ impl State {
 				rewritten += u64::from(dirty.insert(broadcast.clone()));
 			}
 			if let Some(stats) = cause.and_then(|cause| self.stats.get(&cause)) {
-				stats.route_changed(rewritten);
+				self.reports.push(Report::RouteChanged(stats.clone(), rewritten));
 			}
 		}
 		dirty.append(&mut self.redrawn);

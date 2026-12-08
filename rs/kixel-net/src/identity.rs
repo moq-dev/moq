@@ -38,22 +38,6 @@ impl Identity {
 		Self { text, minted: false }
 	}
 
-	/// A fresh identity a session mints for a route its wire delivered without one.
-	pub fn minted() -> Self {
-		Self {
-			text: random().into(),
-			minted: true,
-		}
-	}
-
-	/// An identity decoded off a wire, keeping whether a session minted it.
-	pub fn decoded(text: &str, minted: bool) -> Result<Self, InvalidIdentity> {
-		Ok(Self {
-			minted,
-			..text.parse()?
-		})
-	}
-
 	/// The identity's text, which alone does not tell a minted identity from a named one.
 	pub fn as_str(&self) -> &str {
 		&self.text
@@ -67,6 +51,30 @@ impl Identity {
 	pub fn is_minted(&self) -> bool {
 		self.minted
 	}
+}
+
+/// A fresh identity a wire session mints for a route whose wire delivered none.
+///
+/// Only protocol sessions should call this; applications name identities via
+/// [`Identity::random`] or parsing.
+#[doc(hidden)]
+pub fn minted() -> Identity {
+	Identity {
+		text: random().into(),
+		minted: true,
+	}
+}
+
+/// An identity decoded off a wire, preserving whether a session minted it.
+///
+/// Only wire decoders should call this; applications parse named identities via
+/// [`FromStr`].
+#[doc(hidden)]
+pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
+	Ok(Identity {
+		minted,
+		..text.parse()?
+	})
 }
 
 /// 128 random bits as hex, from the ambient generator so a simulated run replays them.

@@ -92,11 +92,6 @@ impl Goaway {
 		self
 	}
 
-	/// Build a decoded wire GOAWAY with raw `uri` and `timeout`.
-	pub fn from_parts(uri: String, timeout: Option<Duration>) -> Self {
-		Self { uri, timeout }
-	}
-
 	/// The URI to reconnect to, or empty to reuse the current endpoint.
 	pub fn uri(&self) -> &str {
 		&self.uri
@@ -148,7 +143,7 @@ pub struct GoingAway {
 
 impl GoingAway {
 	/// Mark the session as going away, returning whether this was the first time.
-	pub fn set(&self) -> bool {
+	pub(crate) fn set(&self) -> bool {
 		!self.flag.swap(true, Ordering::AcqRel)
 	}
 
@@ -271,10 +266,15 @@ pub struct Protocol {
 	/// Written by the driver's receive path when a GOAWAY is decoded.
 	received: kio::Producer<Option<Goaway>>,
 	/// Set alongside `received`; ranks this session's routes last.
-	pub going_away: GoingAway,
+	going_away: GoingAway,
 }
 
 impl Protocol {
+	/// Read-only view of the received GOAWAY signal for this session.
+	pub fn going_away(&self) -> &GoingAway {
+		&self.going_away
+	}
+
 	/// Record a decoded GOAWAY.
 	///
 	/// # Errors

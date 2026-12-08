@@ -38,6 +38,10 @@
 //! unknown, since a request that names it carries its token; on moq-lite without AUTH its
 //! answer is [`StreamError::NotSupported`](crate::StreamError::NotSupported). moq-lite carries a grant's prefixes as they are, and refuses one
 //! too large for a single AUTH_OK rather than trim it.
+//!
+//! [`Grant::expires`] is enforced by the session; note that only a moq-transport route
+//! token's grant ends on its own when its expiry arrives, while a session-scoped grant
+//! stays live until re-authorized or revoked.
 
 use std::{
 	collections::{BTreeMap, VecDeque},

@@ -1157,3 +1157,77 @@ fn a_withdrawn_copy_waiting_on_another_session_still_ends() {
 		"{unserved:?}"
 	);
 }
+
+#[test]
+fn stats_callbacks_run_outside_the_node_lock() {
+	struct Reentrant {
+		node: Node,
+		looped: std::sync::atomic::AtomicU64,
+		changed: std::sync::atomic::AtomicU64,
+	}
+
+	impl crate::route::Stats for Reentrant {
+		fn refuse_looped(&self, count: u64) {
+			let _ = self.node.me();
+			self.looped.fetch_add(count, Ordering::Relaxed);
+		}
+
+		fn route_changed(&self, rewritten: u64) {
+			let _ = self.node.me();
+			self.changed.fetch_add(1 + rewritten, Ordering::Relaxed);
+		}
+	}
+
+	let (node, _clock) = node();
+	let stats = Arc::new(Reentrant {
+		node: node.clone(),
+		looped: std::sync::atomic::AtomicU64::new(0),
+		changed: std::sync::atomic::AtomicU64::new(0),
+	});
+	let relay = node
+		.connect(1, port(Role::Routing(id(7))))
+		.unwrap()
+		.with_stats(stats.clone());
+	relay.recv(Msg::Edited).unwrap();
+
+	// Valid route triggers `route_changed` during flush.
+	let far = id(9);
+	relay
+		.recv(Msg::Route {
+			origin: far,
+			offer: Some(Offer {
+				path: vec![
+					Hop { node: far, session: 0 },
+					Hop {
+						node: id(7),
+						session: 2,
+					},
+				]
+				.into(),
+				draining: false,
+				priority: i8::MAX,
+				cost: 2,
+				marked: false,
+			}),
+		})
+		.unwrap();
+	relay.flush();
+	assert!(stats.changed.load(Ordering::Relaxed) >= 1);
+
+	// Looped claim chain mentioning `node.me().relay` triggers `refuse_looped` during `note`.
+	let scoped = publisher(&node, 2).with_stats(stats.clone());
+	announce(
+		&scoped,
+		&cast("looped"),
+		Change::Live(Claim {
+			item: Attr { epoch: 0, above: 0 },
+			cost: 0,
+			priority: i8::MAX,
+			draining: false,
+			unavailable: false,
+			chain: vec![node.me().relay],
+			marked: false,
+		}),
+	);
+	assert!(stats.looped.load(Ordering::Relaxed) >= 1);
+}

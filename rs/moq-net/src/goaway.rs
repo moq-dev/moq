@@ -16,6 +16,7 @@ fn map_error(err: kixel_net::goaway::Error) -> Error {
 		kixel_net::goaway::Error::Closed => Error::Closed,
 		kixel_net::goaway::Error::Duplicate => Error::Duplicate,
 		kixel_net::goaway::Error::ProtocolViolation => Error::ProtocolViolation,
+		// `kixel_net::goaway::Error` is `#[non_exhaustive]`; map any new variants explicitly above.
 		_ => Error::ProtocolViolation,
 	}
 }
@@ -40,11 +41,14 @@ impl Consumer {
 #[derive(Clone)]
 pub(crate) struct Protocol {
 	inner: kixel_net::goaway::Protocol,
-	/// Set alongside `received`; ranks this session's routes last.
-	pub going_away: GoingAway,
 }
 
 impl Protocol {
+	/// Read-only view of the received GOAWAY signal for this session.
+	pub fn going_away(&self) -> &GoingAway {
+		self.inner.going_away()
+	}
+
 	/// Record a decoded GOAWAY.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
 		self.inner.record(goaway).map_err(map_error)
@@ -63,14 +67,7 @@ impl Handle {
 	/// Create the session-side handle and its protocol-side counterpart.
 	pub fn new(redirect: bool) -> (Self, Protocol) {
 		let (handle, protocol) = kixel_net::goaway::Handle::new(redirect);
-		let going_away = protocol.going_away.clone();
-		(
-			Self(handle),
-			Protocol {
-				inner: protocol,
-				going_away,
-			},
-		)
+		(Self(handle), Protocol { inner: protocol })
 	}
 
 	/// Send this session's GOAWAY; see `crate::Session::goaway`.

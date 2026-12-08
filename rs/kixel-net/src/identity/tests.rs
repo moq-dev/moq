@@ -11,14 +11,14 @@ fn random_is_fresh_and_round_trips() {
 
 #[test]
 fn text_never_builds_a_minted_identity() {
-	let minted = Identity::minted();
+	let minted = minted();
 	assert!(minted.is_minted());
 	let named: Identity = minted.as_str().parse().unwrap();
 	assert!(!named.is_minted());
 	assert_ne!(named, minted, "the same text, named, is another identity");
 	assert!(!"~tilde".parse::<Identity>().unwrap().is_minted());
-	assert_eq!(Identity::decoded(minted.as_str(), true).unwrap(), minted);
-	assert!(Identity::decoded("", true).is_err());
+	assert_eq!(decoded(minted.as_str(), true).unwrap(), minted);
+	assert!(decoded("", true).is_err());
 }
 
 #[test]
@@ -27,5 +27,5 @@ fn caps_at_256_utf8_bytes() {
 	assert_eq!(full.parse::<Identity>().unwrap().as_str(), full);
 	assert!(format!("{full}a").parse::<Identity>().is_err());
 	assert!(Identity::try_from(format!("{full}a")).is_err());
-	assert!(Identity::decoded(&format!("{full}a"), true).is_err());
+	assert!(decoded(&format!("{full}a"), true).is_err());
 }

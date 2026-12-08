@@ -1628,7 +1628,7 @@ async fn an_equal_route_keeps_the_one_in_use() {
 			let mut announced = consumer.routes();
 			let peer = producer.clone().with_link(Link::Peer);
 			let identities = match minted {
-				true => [Identity::minted(), Identity::minted()],
+				true => [crate::identity::minted(), crate::identity::minted()],
 				false => [named.clone(), named.clone()],
 			};
 			let route = |hop: u64| {
@@ -4963,7 +4963,7 @@ async fn a_changed_route_waits_out_the_hold() {
 		let named = identity();
 		let route = |chain: &[u64], via| {
 			let identity = match minted {
-				true => Identity::minted(),
+				true => crate::identity::minted(),
 				false => named.clone(),
 			};
 			RouteInfo::new()
@@ -5002,7 +5002,7 @@ async fn a_changed_route_waits_out_the_hold() {
 	kio::clock::sleep(Duration::from_millis(1)).await;
 	let route = |chain: &[u64], via| {
 		RouteInfo::new()
-			.with_identity(Identity::minted(), 0)
+			.with_identity(crate::identity::minted(), 0)
 			.with_hops(hops(chain))
 			.with_via(origin(via))
 	};
@@ -5034,7 +5034,7 @@ async fn a_retraction_quarantines_a_named_publisher() {
 		let named = identity();
 		let route = |chain: &[u64], via| {
 			let identity = match minted {
-				true => Identity::minted(),
+				true => crate::identity::minted(),
 				false => named.clone(),
 			};
 			RouteInfo::new()

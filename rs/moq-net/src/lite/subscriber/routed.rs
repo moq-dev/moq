@@ -152,6 +152,7 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
+		_ => claim.retire(false),
 	}
 }
 
@@ -923,6 +924,7 @@ impl Routed {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let key = (origin, path, identity);
 				let served = self.serve(subscriber, &key, served);
@@ -943,11 +945,13 @@ impl Routed {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(served) = self.served.remove(&(origin, path, identity)) {
 					release(served.route.dynamic, gone);
 				}
 			}
+			_ => {}
 		}
 	}
 
@@ -1091,14 +1095,17 @@ fn refile(
 	filing: Vec<Path>,
 	changed: bool,
 ) -> Vec<(node::Broadcast, Change)> {
-	let depth = wire.path.as_ref().map_or(0, |path| path.depth());
+	let depth = wire.path.as_ref().map_or(0, crate::path::wire_depth);
 	let mut changes = Vec::new();
 	for path in &filing {
 		if !changed && wire.filed.contains(path) {
 			continue;
 		}
 		let mut claim = wire.claim.clone();
-		claim.item.above = claim.item.above.saturating_add((path.depth() - depth) as u64);
+		claim.item.above = claim
+			.item
+			.above
+			.saturating_add((crate::path::wire_depth(path) - depth) as u64);
 		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
 	}
 	for path in &wire.filed {

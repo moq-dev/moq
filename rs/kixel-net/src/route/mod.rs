@@ -130,6 +130,7 @@ pub struct Shown<A> {
 
 /// A change a node's announcement reader sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
 	/// A new claim became visible.
 	Start,
@@ -149,6 +150,7 @@ pub enum Kind {
 
 /// A change the reader sees: `id` is the Identity the claim serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Event<A, K = Id> {
 	/// Identity the claim serves.
 	pub id: K,

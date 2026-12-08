@@ -519,7 +519,10 @@ impl Control {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					// moq-lite has no timeout field on the wire.
-					let goaway = crate::goaway::Goaway::from_parts(uri.clone(), None);
+					let goaway = match uri.is_empty() {
+						true => crate::goaway::Goaway::new(),
+						false => crate::goaway::Goaway::redirect(uri),
+					};
 
 					self.shared.goaway.record(goaway)?;
 					return Poll::Ready(Ok(()));

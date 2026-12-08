@@ -6,17 +6,16 @@
 //! - [`identity`]: stream [`Identity`] values that stay stable across routes.
 //! - [`node`]: [`NodeId`] identifiers for origins and session peers.
 //! - [`rate`]: typed [`Rate`] values in bits per second.
-//! - [`clock`]: caller-supplied [`clock::Instant`] and poll-based [`clock::Driver`].
+//! - [`clock`]: caller-supplied [`clock::Instant`] and deadline queues.
 //! - [`transport`]: poll-native transport traits, wire/metrics counters, and an in-memory transport.
-//! - [`probe`]: sender-side bandwidth probing target shared with transports.
 //! - [`auth`]: prefix-scoped [`auth::Grant`] and [`auth::Token`] credentials.
 //! - [`goaway`]: graceful session drain signaling ([`goaway::Goaway`]).
 //! - [`route`]: sans-IO path-vector [`route::Router`] and per-origin [`route::Node`].
 //!
 //! ## Features
 //!
-//! The `async` feature, off by default, enables `clock::run` and the async transport/kio
-//! helpers. Without it, the sans-IO router, poll traits, and core types compile without a
+//! The `async` feature, off by default, enables the async transport and kio helpers.
+//! Without it, the sans-IO router, poll traits, and core types compile without a
 //! native runtime.
 
 #![warn(missing_docs)]
@@ -27,7 +26,6 @@ pub mod goaway;
 pub mod identity;
 pub mod node;
 pub mod path;
-pub mod probe;
 pub mod rate;
 pub mod route;
 pub mod transport;

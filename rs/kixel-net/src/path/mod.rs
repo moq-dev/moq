@@ -222,8 +222,7 @@ impl Path {
 	}
 
 	// A copy of this path skipping the first `n` bytes, reusing the shared buffer when possible.
-	/// Suffix starting at byte offset `n`, sharing the backing buffer when heap-allocated.
-	pub fn slice_from(&self, n: usize) -> Path {
+	fn slice_from(&self, n: usize) -> Path {
 		let rest = &self.as_str()[n..];
 		match &self.0 {
 			Repr::Static(s) => Path(Repr::Static(&s[n..])),
@@ -313,27 +312,38 @@ impl Path {
 		})
 	}
 
+	/// The remainder after skipping the first `n` segments, or `None` if the path has fewer.
+	///
+	/// # Examples
+	/// ```
+	/// use kixel_net::Path;
+	///
+	/// let path = Path::from_static("foo/bar/baz");
+	/// assert_eq!(path.skip(0), Some(Path::from_static("foo/bar/baz")));
+	/// assert_eq!(path.skip(1), Some(Path::from_static("bar/baz")));
+	/// assert_eq!(path.skip(3), Some(Path::empty()));
+	/// assert_eq!(path.skip(4), None);
+	///
+	/// // An escaped `/` is inside a segment.
+	/// assert_eq!(Path::from_static(r"foo\/bar/baz").skip(1), Some(Path::from_static("baz")));
+	/// ```
+	pub fn skip(&self, n: usize) -> Option<Path> {
+		if n == 0 {
+			return Some(self.clone());
+		}
+		let end = self.head_len(n)?;
+		Some(self.slice_from((end + 1).min(self.len())))
+	}
+
 	// The bytes the first `n` segments span, without the `/` after them, or `None` if the
 	// path has fewer.
-	/// Byte length of the first `n` segments, or `None` if the path has fewer.
-	pub fn head_len(&self, n: usize) -> Option<usize> {
+	fn head_len(&self, n: usize) -> Option<usize> {
 		let mut parts = self.parts();
 		let mut end = 0;
 		for i in 0..n {
 			end += parts.next()?.len() + usize::from(i > 0);
 		}
 		Some(end)
-	}
-
-	/// How deep the path counts against [`Path::MAX_PARTS`].
-	///
-	/// TEMPORARY MIGRATION, delete at the next version cut (and count [`Path::parts`] instead):
-	/// the previous release splits at every `/`, escaped or not, and its decoder refuses a
-	/// path past 32 parts by that count by ending the whole announce stream. So until it is
-	/// gone, the limit counts every `/`, which is never fewer than the segments.
-	/// Number of `/`-delimited segments in this path.
-	pub fn depth(&self) -> usize {
-		self.as_str().split_terminator('/').count()
 	}
 
 	/// Iterate over the segments of the path, split only at a `/` no `\` escapes, each still
@@ -357,7 +367,6 @@ impl Path {
 
 	/// Whether a segment starts with `.`, which hides the path from announce
 	/// discovery below the requested prefix.
-	/// Whether any segment starts with `.`, hiding the path from discovery.
 	pub fn is_hidden(&self) -> bool {
 		self.parts().any(|part| part.starts_with('.'))
 	}
@@ -420,8 +429,8 @@ impl Path {
 		self.join(other).expect("a rejoined path fits")
 	}
 
-	/// `a/b` for two non-empty valid paths, built in place.
-	pub fn concat(a: &str, b: &str) -> Result<Path, Error> {
+	// `a/b` for two non-empty valid paths, built in place.
+	fn concat(a: &str, b: &str) -> Result<Path, Error> {
 		let len = a.len() + 1 + b.len();
 		if len > Self::MAX_BYTES {
 			return Err(Error::TooLong);

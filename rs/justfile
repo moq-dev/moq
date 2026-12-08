@@ -363,6 +363,8 @@ coroutines:
     source sh/checks.sh
     run bash sh/rs/coroutines.sh kio -- --no-default-features --features macros,runtime,manual,serde
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --no-default-features --features macros,runtime,manual,serde
+    run bash sh/rs/coroutines.sh kixel-net -- --no-default-features
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps --no-default-features
     run bash sh/rs/coroutines.sh moq-net -- --no-default-features
     run bash sh/rs/coroutines.sh moq-json -- --no-default-features
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features

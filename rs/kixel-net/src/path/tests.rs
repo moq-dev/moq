@@ -217,13 +217,13 @@ fn test_max_parts() {
 	let deeper = segments(Path::MAX_PARTS + 1);
 
 	// Every absolute constructor accepts the limit and refuses one segment more.
-	assert_eq!(Path::new(&deepest).unwrap().depth(), Path::MAX_PARTS);
+	assert_eq!(Path::new(&deepest).unwrap().parts().count(), Path::MAX_PARTS);
 	assert_eq!(Path::new(&deeper), Err(Error::TooDeep));
 	assert_eq!(Path::try_from(deeper.clone()), Err(Error::TooDeep));
 
 	// Joins and resolution can outgrow both sides.
 	let half = Path::new(&segments(Path::MAX_PARTS / 2)).unwrap();
-	assert_eq!(half.join(&half).unwrap().depth(), Path::MAX_PARTS);
+	assert_eq!(half.join(&half).unwrap().parts().count(), Path::MAX_PARTS);
 	assert_eq!(half.join(&Path::new(&deepest).unwrap()), Err(Error::TooDeep));
 	let base = Path::new(&deepest).unwrap();
 	assert_eq!(base.resolve(&Relative::new("b/c").unwrap()), Err(Error::TooDeep));
@@ -475,4 +475,29 @@ fn test_relative_round_trips() {
 			);
 		}
 	}
+}
+
+#[test]
+fn test_skip() {
+	assert_eq!(Path::empty().skip(0), Some(Path::empty()));
+	assert_eq!(Path::empty().skip(1), None);
+
+	let path = Path::from_static("a/b/c");
+	assert_eq!(path.skip(0), Some(Path::from_static("a/b/c")));
+	assert_eq!(path.skip(1), Some(Path::from_static("b/c")));
+	assert_eq!(path.skip(2), Some(Path::from_static("c")));
+	assert_eq!(path.skip(3), Some(Path::empty()));
+	assert_eq!(path.skip(4), None);
+
+	// Escaped `/` stays within its segment.
+	let escaped = Path::from_static(r"a\/b/c");
+	assert_eq!(escaped.skip(1), Some(Path::from_static("c")));
+	assert_eq!(escaped.skip(2), Some(Path::empty()));
+	assert_eq!(escaped.skip(3), None);
+
+	// Heap-allocated paths share their backing buffer when sliced.
+	let long = Path::new(&format!("{}/tail", "a".repeat(64))).unwrap();
+	assert_eq!(long.skip(1), Some(Path::from_static("tail")));
+	let long_tail = Path::new(&format!("head/{}", "b".repeat(64))).unwrap();
+	assert_eq!(long_tail.skip(1).unwrap().as_str(), "b".repeat(64));
 }

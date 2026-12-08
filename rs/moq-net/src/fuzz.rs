@@ -608,7 +608,7 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 /// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
 pub fn minted_identity() -> crate::Identity {
-	crate::Identity::minted()
+	crate::identity::minted()
 }
 
 /// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session

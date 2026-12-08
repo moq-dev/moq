@@ -376,7 +376,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		// configured a price; otherwise the subscriber charges what the peer declared
 		// for its own egress.
 		cost: our_cost,
-		going_away: goaway.going_away.clone(),
+		going_away: goaway.going_away().clone(),
 		auth: auth.clone(),
 		announces,
 		viewers,
