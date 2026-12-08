@@ -384,7 +384,8 @@ pub struct Config {
 	)]
 	pub mtu_discovery: Option<bool>,
 
-	/// Congestion control algorithm: `bbr` (BBR v3, the default), `cubic`, or `unlimited`.
+	/// Congestion control algorithm: `kbr` (BBR v3 with an RTT step-down, the default), `bbr`,
+	/// `cubic`, or `unlimited`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-congestion-control",
