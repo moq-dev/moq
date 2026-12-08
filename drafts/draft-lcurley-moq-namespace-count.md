@@ -1,9 +1,9 @@
 ---
-title: "MoQ Active Count Extension"
-abbrev: "moq-active-count"
+title: "MoQ Namespace Count Extension"
+abbrev: "moq-namespace-count"
 category: info
 
-docname: draft-lcurley-moq-active-count-latest
+docname: draft-lcurley-moq-namespace-count-latest
 submissiontype: IETF
 number:
 date:
@@ -48,10 +48,10 @@ This extension puts on REQUEST_OK how many NAMESPACE messages come before the fi
 
 # Setup Negotiation
 
-An endpoint declares this extension with the ACTIVE_COUNT Setup Option in SETUP ({{moqt}}):
+An endpoint declares this extension with the NAMESPACE_COUNT Setup Option in SETUP ({{moqt}}):
 
 ~~~
-ACTIVE_COUNT Setup Option {
+NAMESPACE_COUNT Setup Option {
   Option Key (vi64) = 0x40B64,
   Option Value (vi64) = 1,
 }
@@ -64,10 +64,10 @@ An endpoint MUST NOT declare the option on a version of {{moqt}} without the NAM
 
 # Counting {#count}
 
-When negotiated, a publisher MUST include ACTIVE_COUNT in the REQUEST_OK answering a SUBSCRIBE_NAMESPACE:
+When negotiated, a publisher MUST include NAMESPACE_COUNT in the REQUEST_OK answering a SUBSCRIBE_NAMESPACE, and MUST omit it from any REQUEST_OK answering a REQUEST_UPDATE or other request:
 
 ~~~
-ACTIVE_COUNT Parameter {
+NAMESPACE_COUNT Parameter {
   Type (vi64) = 0x40B66,
   Value (vi64) = Count,
 }
@@ -77,6 +77,7 @@ The publisher MUST send exactly Count NAMESPACE messages immediately after REQUE
 A suffix the publisher does not advertise to this subscriber, such as one whose path loops back through it, is neither sent nor counted.
 
 A subscriber counts every NAMESPACE message toward Count, including any it discards on receipt.
+Omitting NAMESPACE_COUNT from a SUBSCRIBE_NAMESPACE REQUEST_OK when negotiated, sending it when unnegotiated or on another request's REQUEST_OK, or sending another message before Count NAMESPACE messages is a PROTOCOL_VIOLATION.
 
 
 # Security Considerations
@@ -93,15 +94,15 @@ Both values are even, so each is a bare varint.
 
 ## MOQT Setup Options
 
-| Value   | Name         | Reference     |
-|:--------|:-------------|:--------------|
-| 0x40B64 | ACTIVE_COUNT | This Document |
+| Value   | Name            | Reference     |
+|:--------|:----------------|:--------------|
+| 0x40B64 | NAMESPACE_COUNT | This Document |
 
 ## MOQT Message Parameters
 
-| Value   | Name         | Carried In | Reference     |
-|:--------|:-------------|:-----------|:--------------|
-| 0x40B66 | ACTIVE_COUNT | REQUEST_OK | This Document |
+| Value   | Name            | Carried In | Reference     |
+|:--------|:----------------|:-----------|:--------------|
+| 0x40B66 | NAMESPACE_COUNT | REQUEST_OK | This Document |
 
 
 --- back

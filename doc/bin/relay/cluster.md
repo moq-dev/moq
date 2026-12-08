@@ -45,8 +45,8 @@ moq-lite-07 only by listing it. A list that names the retired
 change between builds, so name it only on relays built from the same source.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
-and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
-always offer the [ietf extension](/draft/moq-ietf) that carries them. Over an
+and END\_OF\_GROUP status objects across a moq-lite-07 link between `moq-relay`
+instances via an internal relay bridge. Over an
 older moq-lite link they are lost: a moq-transport subscriber behind it sees
 consecutive objects with no properties.
 
