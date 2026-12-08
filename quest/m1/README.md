@@ -3,8 +3,7 @@
 ## Goal
 
 Until the `0.22.0` cut, only in-flight additive work that open PRs claimed
-before 2026-11-28, plus the exceptions the [questline](/quest/README.md)
-lists: each lands with its PR, and what a PR leaves moves to m3
+before 2026-11-28: each lands with its PR, and what a PR leaves moves to m3
 once its claim ends. Non-breaking work the cut or lite-07 finalization
 requires joins m2, and other additive work joins m3. The cut waits on m1 only
 through quests its `Required` names.

@@ -141,9 +141,7 @@ and SRT handshake panics, which stopped a whole SRT listener and
 [moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) finished (decided 2026-12-01, maintainer, `/quest-import` of
 [moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)), and
 [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388), a regression in code
-no release has shipped yet (decided 2026-12-02, maintainer, `/quest-plan`),
-and [archive producer finish](/quest/m1/archive-producer-finish.md), which
-archive hosts wait on (decided 2026-12-05, maintainer, `/quest-plan`).
+no release has shipped yet (decided 2026-12-02, maintainer, `/quest-plan`).
 Every other quest, additive API included,
 joins m3 and ships later in a patch version. (Rejected: moving only m1;
 keeping all of m0 as an ops bucket.)

@@ -22,16 +22,18 @@ what `moq export archive` does on a shutdown signal.
 
 ## Plan
 
-Decided 2026-12-05 (maintainer): ✅ one quest covering both capabilities, in
-m1, as additive work before the `0.22.0` cut (rejected: two quests; m3, where
-m1's 2026-11-28 rule would otherwise put unclaimed additive work). The
-[questline](/quest/README.md) lists it among that rule's exceptions.
+Decided 2026-12-05 (maintainer): ✅ one quest covering both capabilities, as
+high-priority additive work (rejected: two quests; deferring it with other
+unclaimed additive work). It lives in `0.22.x`, where the
+[milestone re-split](/quest/0.22.x/resplit-milestones/README.md) places archive
+finish work that downstream hosts wait on.
 
 ### Finish on request
 
 The issue's three steps, fitted to the recorded `.end` rules
-([drop-track-abort](/quest/m2/drop-track-abort.md): a track's `end` is only
-ever a clean `End::Finish(At)`, and `.end` follows every track's `end`):
+([moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492): a track's
+`end` is only ever a clean `End::Finish(At)`, and `.end` follows every track's
+`end`):
 
 1. Stop at once: every recorder stops reading its subscription, including a
    group it is waiting on, and the listing stops adding tracks.
@@ -70,7 +72,7 @@ matches moq-net's `finish()` on handles, and works from sync code or another
 task (rejected: a finish signal on the builder,
 `Producer::finish_on(self, signal: impl Future<Output = ()>) -> Self`, which
 needs a channel from sync callers; changing `run` to take the signal, which
-breaks every `run()` caller after the cut and would gate `0.22.0`). Dropping
+breaks every `run()` caller and so cannot ship in a `0.22.x` patch). Dropping
 the `Finisher` without calling `finish` requests nothing. The brainstorm in
 [#10732](https://github.com/moq-dev/moq/issues/10732) fed this pick.
 
@@ -198,5 +200,5 @@ Stored format: none. Wire: none.
 
 ## Related
 
-- [Drop track abort](/quest/m2/drop-track-abort.md) - records that a track's `end` is only a clean finish, which a requested finish writes
+- [moq-dev/moq#10492](https://github.com/moq-dev/moq/pull/10492) - made a track's `end` only a clean finish, which a requested finish writes
 - [Finished replay settles when its newest group was dropped](/quest/m3/archive-finish-pruned-newest.md) - the replay side of a clean `end`, including over lifecycle-expired history
