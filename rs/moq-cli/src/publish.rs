@@ -71,11 +71,10 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the id `moq devices` reports on macOS,
-	/// Windows, or X11. Bare `--display` captures the main display, or on
-	/// Wayland opens the system portal picker (requires the `pipewire`
-	/// feature). Wayland lists no displays, but opens an XWayland one by
-	/// `x11:<monitor>`, as `xrandr --listmonitors` names it.
+	/// Capture a whole display, by the id `moq devices` reports. Bare
+	/// `--display` captures the main display, or on Wayland opens the system
+	/// portal picker (requires the `pipewire` feature). Wayland accepts only
+	/// the XWayland `x11:` ids it lists.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
@@ -85,9 +84,8 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
-	/// Capture every window of an application, by the app id `moq devices`
-	/// reports (a bundle id, or the executable's path for an unbundled app).
-	/// Windows opened later are included. macOS only.
+	/// Capture every window of an application, by the bundle id `moq devices`
+	/// reports. Windows opened later are included. macOS only.
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 
@@ -2112,9 +2110,10 @@ pub(crate) mod tests {
 
 	/// Test media deadlines without spending a budget on host scheduling and socket I/O.
 	#[tokio::test(start_paused = true)]
-	async fn ts_passthrough_paces_both_catalogs_and_ages_history_through_a_relay() {
+	async fn ts_passthrough_paces_both_catalogs_and_keeps_history_across_a_jump_through_a_relay() {
 		// Two continuous captures put a catalog window after the first group. The third
-		// starts with a flagged jump, still within the recorder's Max Age.
+		// starts with a flagged jump of twenty seconds, which the import splices rather than
+		// carries, so the groups before it stay within a late reader's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
 		let version = "moq-lite-07".parse().unwrap();
@@ -2195,8 +2194,8 @@ pub(crate) mod tests {
 				"{format:?}: a late read keeps every group from the jump on"
 			);
 			assert!(
-				late[0].0 >= whole[jump - 2].0,
-				"{format:?}: the jump ages out the earlier groups"
+				late.iter().any(|(start, _)| *start == whole[jump - 1].0),
+				"{format:?}: the jump ages out none of the groups before it"
 			);
 		}
 	}

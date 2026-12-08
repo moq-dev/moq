@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use moq_net::clock::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -34,7 +35,7 @@ use tokio::sync::oneshot;
 
 use crate::Error;
 
-use super::{Layout, Samples, channel};
+use super::{Layout, Samples, channel, unstamped};
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -52,6 +53,10 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 struct Buffer {
 	samples: Vec<f32>,
 	channels: u32,
+	/// When its first sample was captured, placed by [`unstamped`] to end when the handler
+	/// received it. Stamped there rather than when read, so a buffer still queued when a
+	/// publication unmutes reads as captured before the unmute.
+	captured: Instant,
 }
 
 /// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
@@ -59,7 +64,7 @@ pub(crate) struct SystemAudio {
 	rx: channel::Receiver<Buffer>,
 	/// The first buffer, captured during [`open`](Self::open) so a missing screen
 	/// recording grant is an error rather than a silent hang.
-	pending: Option<Vec<f32>>,
+	pending: Option<Buffer>,
 	layout: Layout,
 	_guard: StreamGuard,
 }
@@ -80,59 +85,12 @@ impl SystemAudio {
 		let layout = Self::format(sample_rate, channels);
 		let (sample_rate, channels) = (layout.sample_rate, layout.channels);
 
-		// The filter picks which audio is captured; a display filter means
-		// "everything playing on that screen", i.e. the whole system.
-		let content = shareable_content().await?;
-		let displays = unsafe { content.displays() };
-		if displays.count() == 0 {
-			return Err(Error::Capture("no display to capture system audio from".into()));
-		}
-		let display = displays.objectAtIndex(0);
-		let excluded = NSArray::<SCWindow>::new();
-		let filter =
-			unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
-
-		let configuration = unsafe { SCStreamConfiguration::new() };
-		unsafe {
-			configuration.setCapturesAudio(true);
-			configuration.setSampleRate(sample_rate as isize);
-			configuration.setChannelCount(channels as isize);
-			// Otherwise anything we play back ourselves would feed straight back in.
-			configuration.setExcludesCurrentProcessAudio(true);
-			configuration.setWidth(IDLE_VIDEO_SIZE);
-			configuration.setHeight(IDLE_VIDEO_SIZE);
-			configuration.setMinimumFrameInterval(CMTime::new(1, IDLE_VIDEO_FPS));
-		}
-
-		let (tx, mut rx) = channel::bounded::<Buffer>();
-		let delegate = Delegate::new(tx);
-		let dispatch = DispatchQueue::new("dev.moq.audio.system", None);
-
-		// Registered as the stream's delegate as well as its output, so a stream
-		// that stops on its own (a revoked grant, a display going away) closes the
-		// channel instead of leaving `read` parked forever.
-		let stream = unsafe {
-			SCStream::initWithFilter_configuration_delegate(
-				SCStream::alloc(),
-				&filter,
-				&configuration,
-				Some(ProtocolObject::from_ref(&*delegate)),
-			)
+		// Scoped so the listing, which is not `Send`, is released before the next await.
+		let (guard, mut rx) = {
+			let content = shareable_content().await?;
+			build(&content, sample_rate, channels)?
 		};
-		unsafe {
-			let proto = ProtocolObject::from_ref(&*delegate);
-			stream
-				.addStreamOutput_type_sampleHandlerQueue_error(proto, SCStreamOutputType::Audio, Some(&dispatch))
-				.map_err(|e| Error::Capture(format!("add audio output: {e:?}")))?;
-		}
-
-		start_capture(&stream).await?;
-
-		let guard = StreamGuard {
-			stream,
-			_delegate: delegate,
-			_dispatch: dispatch,
-		};
+		start_capture(&guard.stream).await?;
 
 		let pending = match kio::clock::timeout(FIRST_BUFFER_TIMEOUT, rx.recv()).await {
 			Ok(Some(buffer)) => buffer,
@@ -160,7 +118,7 @@ impl SystemAudio {
 
 		Ok(Self {
 			rx,
-			pending: Some(pending.samples),
+			pending: Some(pending),
 			layout,
 			_guard: guard,
 		})
@@ -174,14 +132,78 @@ impl SystemAudio {
 	/// Await the next buffer, or `None` once the stream stops. Cancel-safe: drop
 	/// the future to stop reading.
 	pub(super) async fn read(&mut self) -> Option<Samples> {
-		if let Some(data) = self.pending.take() {
-			return Some(Samples::plain(data, false, 0));
+		if let Some(buffer) = self.pending.take() {
+			return Some(Samples::timed(buffer.samples, false, 0, buffer.captured));
 		}
 
 		let buffer = self.rx.recv().await?;
 		let dropped = self.rx.gap();
-		Some(Samples::plain(buffer.samples, dropped.is_some(), dropped.unwrap_or(0)))
+		Some(Samples::timed(
+			buffer.samples,
+			dropped.is_some(),
+			dropped.unwrap_or(0),
+			buffer.captured,
+		))
 	}
+}
+
+/// Build the system-audio stream for the first display, without starting it.
+fn build(
+	content: &SCShareableContent,
+	sample_rate: u32,
+	channels: u32,
+) -> Result<(StreamGuard, channel::Receiver<Buffer>), Error> {
+	// The filter picks which audio is captured; a display filter means
+	// "everything playing on that screen", i.e. the whole system.
+	let displays = unsafe { content.displays() };
+	if displays.count() == 0 {
+		return Err(Error::Capture("no display to capture system audio from".into()));
+	}
+	let display = displays.objectAtIndex(0);
+	let excluded = NSArray::<SCWindow>::new();
+	let filter =
+		unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
+
+	let configuration = unsafe { SCStreamConfiguration::new() };
+	unsafe {
+		configuration.setCapturesAudio(true);
+		configuration.setSampleRate(sample_rate as isize);
+		configuration.setChannelCount(channels as isize);
+		// Otherwise anything we play back ourselves would feed straight back in.
+		configuration.setExcludesCurrentProcessAudio(true);
+		configuration.setWidth(IDLE_VIDEO_SIZE);
+		configuration.setHeight(IDLE_VIDEO_SIZE);
+		configuration.setMinimumFrameInterval(CMTime::new(1, IDLE_VIDEO_FPS));
+	}
+
+	let (tx, rx) = channel::bounded::<Buffer>();
+	let delegate = Delegate::new(tx);
+	let dispatch = DispatchQueue::new("dev.moq.audio.system", None);
+
+	// Registered as the stream's delegate as well as its output, so a stream
+	// that stops on its own (a revoked grant, a display going away) closes the
+	// channel instead of leaving `read` parked forever.
+	let stream = unsafe {
+		SCStream::initWithFilter_configuration_delegate(
+			SCStream::alloc(),
+			&filter,
+			&configuration,
+			Some(ProtocolObject::from_ref(&*delegate)),
+		)
+	};
+	unsafe {
+		let proto = ProtocolObject::from_ref(&*delegate);
+		stream
+			.addStreamOutput_type_sampleHandlerQueue_error(proto, SCStreamOutputType::Audio, Some(&dispatch))
+			.map_err(|e| Error::Capture(format!("add audio output: {e:?}")))?;
+	}
+
+	let guard = StreamGuard {
+		stream,
+		_delegate: delegate,
+		_dispatch: dispatch,
+	};
+	Ok((guard, rx))
 }
 
 /// Stops the stream when the capture owner is dropped, which ends the delegate
@@ -191,6 +213,22 @@ struct StreamGuard {
 	_delegate: Retained<Delegate>,
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
+
+// SAFETY: invariant: only two calls go through these fields. `SystemAudio::open`
+// calls `startCapture` on `stream` synchronously, in the same poll that `build`
+// created the guard (the returned future holds no reference to it), and `Drop`
+// calls `stopCaptureWithCompletionHandler(None)`. Keep it that way: any new use
+// of a field must itself be safe from any thread. Moving the guard to another
+// thread then only moves the `stopCapture` call and the releases:
+// - `stopCapture` is an asynchronous request that ScreenCaptureKit accepts from
+//   any thread.
+// - `Delegate` is already called on `_dispatch` while the guard lives elsewhere,
+//   and its only state, a `Mutex<Option<Sender>>`, is `Send + Sync`, so its last
+//   release (and dealloc) may happen on any thread.
+// - `Retained`/`DispatchRetained` release via atomic reference counts.
+// Only `Send` is claimed, not `Sync`. This keeps the capture future `Send`, so it
+// can be spawned on a multi-threaded runtime.
+unsafe impl Send for StreamGuard {}
 
 impl Drop for StreamGuard {
 	fn drop(&mut self) {
@@ -205,6 +243,7 @@ impl Drop for StreamGuard {
 /// channel. Opus wants them interleaved, so weave them here. Returns `None` if
 /// the buffer isn't the float layout we asked for.
 fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
+	let received = Instant::now();
 	// The bytes are read as `f32` below, so refuse anything the format
 	// description doesn't say is native-endian 32-bit float.
 	let format = unsafe { sample_buffer.format_description() }?;
@@ -272,10 +311,13 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	// One buffer means it's already interleaved, and that buffer's own
 	// mNumberChannels says how many are woven in; otherwise it's one plane per
 	// channel and we weave them.
+	let sample_rate = asbd.mSampleRate as u32;
 	if let [only] = buffers {
+		let frames = planes[0].len() / (only.mNumberChannels as usize).max(1);
 		return Some(Buffer {
 			samples: planes[0].to_vec(),
 			channels: only.mNumberChannels,
+			captured: unstamped(received, None, frames, sample_rate),
 		});
 	}
 
@@ -289,6 +331,7 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	Some(Buffer {
 		samples: out,
 		channels: planes.len() as u32,
+		captured: unstamped(received, None, frames, sample_rate),
 	})
 }
 
@@ -373,20 +416,27 @@ impl Delegate {
 /// Await the async `getShareableContent` to find a display to attach to.
 async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 	let (tx, rx) = oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
-	let tx = std::sync::Mutex::new(Some(tx));
-	let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-		let result = match unsafe { Retained::retain(content) } {
-			Some(content) => Ok(SendObj(content)),
-			None => Err(error_message(error)),
-		};
-		if let Some(tx) = tx.lock().unwrap().take() {
-			let _ = tx.send(result);
-		}
-	});
-	unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+	// The completion block is not `Send`; scope it so it is released before the await.
+	{
+		let tx = std::sync::Mutex::new(Some(tx));
+		let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+			let result = match unsafe { Retained::retain(content) } {
+				Some(content) => Ok(SendObj(content)),
+				None => Err(error_message(error)),
+			};
+			if let Some(tx) = tx.lock().unwrap().take() {
+				let _ = tx.send(result);
+			}
+		});
+		unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+	}
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(Ok(content))) => Ok(content.0),
+		// Let ScreenCaptureKit handle consent first. Only diagnose the permission after it fails.
+		Ok(Ok(Err(msg))) if !objc2_core_graphics::CGPreflightScreenCaptureAccess() => Err(Error::Capture(format!(
+			"allow system audio capture in System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS) ({msg})"
+		))),
 		Ok(Ok(Err(msg))) => Err(Error::Capture(format!("shareable content: {msg}"))),
 		Ok(Err(_)) => Err(Error::Capture("shareable content handler dropped".into())),
 		Err(_) => Err(Error::Capture(
@@ -395,23 +445,31 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 	}
 }
 
-/// Await the async `startCapture`, surfacing any error.
-async fn start_capture(stream: &SCStream) -> Result<(), Error> {
+/// Request `startCapture`, returning a future that resolves once it has started.
+///
+/// A plain fn so the future holds only the reply channel, not the stream,
+/// which is not `Sync`.
+fn start_capture(stream: &SCStream) -> impl Future<Output = Result<(), Error>> + Send + use<> {
 	let (tx, rx) = oneshot::channel::<Option<String>>();
-	let tx = std::sync::Mutex::new(Some(tx));
-	let handler = RcBlock::new(move |error: *mut NSError| {
-		let result = (!error.is_null()).then(|| error_message(error));
-		if let Some(tx) = tx.lock().unwrap().take() {
-			let _ = tx.send(result);
-		}
-	});
-	unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
+	// The completion block is not `Send`; scope it so it is released before the await.
+	{
+		let tx = std::sync::Mutex::new(Some(tx));
+		let handler = RcBlock::new(move |error: *mut NSError| {
+			let result = (!error.is_null()).then(|| error_message(error));
+			if let Some(tx) = tx.lock().unwrap().take() {
+				let _ = tx.send(result);
+			}
+		});
+		unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
+	}
 
-	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
-		Ok(Ok(None)) => Ok(()),
-		Ok(Ok(Some(msg))) => Err(Error::Capture(format!("start system audio: {msg}"))),
-		Ok(Err(_)) => Err(Error::Capture("start-capture handler dropped".into())),
-		Err(_) => Err(Error::Capture("timed out starting system audio".into())),
+	async move {
+		match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
+			Ok(Ok(None)) => Ok(()),
+			Ok(Ok(Some(msg))) => Err(Error::Capture(format!("start system audio: {msg}"))),
+			Ok(Err(_)) => Err(Error::Capture("start-capture handler dropped".into())),
+			Err(_) => Err(Error::Capture("timed out starting system audio".into())),
+		}
 	}
 }
 

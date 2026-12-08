@@ -1257,8 +1257,9 @@ impl Container {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Buffered {
-	/// How long after its decode time each frame is written (e.g. `500ms`); late frames are dropped.
-	/// The same delay bounds source staleness. Zero writes each frame as soon as it is read and
+	/// How long after its decode time each frame is written (e.g. `500ms`); frames a stall made
+	/// late are dropped, while a source that pauses past it re-anchors the output a delay behind
+	/// its frames after the pause. The same delay bounds source staleness. Zero writes each frame as soon as it is read and
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
@@ -1301,9 +1302,9 @@ pub struct BufferedFragmented {
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Transport {
 	/// How far behind the source the output runs (e.g. `2s`), like an SRT receiver's latency,
-	/// including how far ahead of its decode time each frame is sent. A frame that arrives
-	/// later than this is dropped, and a stalled group is skipped once it falls this far
-	/// behind the newest content.
+	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
+	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
+	/// stalled group is skipped once it falls this far behind the newest content.
 	#[usage(long, default = "1s")]
 	pub delay: moq_tokio::cli::Duration,
 
@@ -1329,7 +1330,7 @@ pub struct Transport {
 	pub mux_rate: Option<u64>,
 
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
-	/// paced on its own PCR, `--delay` behind it. Packets that arrive later than that are
+	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
 	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
 	#[usage(long, conflicts("--mux-rate"))]

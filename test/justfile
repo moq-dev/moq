@@ -24,6 +24,7 @@ harness_browser_tests := '''
     ./harness.browser.ts
     ./net-cleanups.browser.ts
     ./open-gop.browser.ts
+    ./priming.browser.ts
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
     ./source-selection.browser.ts

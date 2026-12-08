@@ -16,7 +16,7 @@ capture or playback is enabled.
 | Module | Does |
 | --- | --- |
 | `capture` | Microphones via CoreAudio, WASAPI, ALSA (and PipeWire/PulseAudio hosts), plus system audio on macOS and Windows and one application's audio on Windows |
-| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM |
+| `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
@@ -46,6 +46,9 @@ without stalling the mix. A positioned channel takes audio already scheduled
 on that clock, such as decoded media timed against its video; given a stretch
 bound, it glides onto positions that move with a playout target, as playback
 glides onto its clock, instead of writing silence or failing at each step.
+A tap reads one source's own samples, stamped on the same clock, as they
+enter the bus before its sync delay, pan, gain, and mute, so a caller can time an
+event in that source (a clap, for a sync calibration) against the clock.
 
 A capture encodes for the whole publish unless `encode::Capture::on_demand` is set. Then,
 without a subscriber (a track info query or a fetch alone does not count), the encoder keeps raw PCM
@@ -62,8 +65,14 @@ group, and zero is refused. Longer groups
 mean fewer streams per relay but coarser loss. An encode of `Kind::Voice`, as
 `moq import capture` makes of a microphone, sends nothing while its talker is
 silent: libopus decides when speech stops, the track declares the end as a
-push-to-talk mute does, and players fill the pause with comfort noise. There is no AAC encoder, so an
-AAC encode request is refused; AAC decode is for broadcasts from the ingest gateways.
+push-to-talk mute does, and players fill the pause with comfort noise.
+`encode::Publication::set_muted` declares that end on any capture encode: subscribers stay
+subscribed, the level keeps measuring the input, and the unmuted audio resumes at its capture
+instant. A buffer is judged by the capture instant of its first sample, so one that straddles the
+unmute is skipped whole, and that instant is only as accurate as the source's estimate of it
+(below). AAC encodes only
+through a platform encoder, so a host without one (anywhere but Windows for now, and Windows N
+without the Media Feature Pack) refuses an AAC encode request.
 
 A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or using a
 feature the codec lacks) and reads on, so one bad packet costs only its own media:
@@ -76,7 +85,14 @@ stream, so a call UI needs no second detector. Echo cancellation pairs one
 playback engine with one live microphone, or processes playback and microphone
 PCM supplied by another audio stack. A microphone buffer is stamped at
 the capture instant of its first sample, so it lines up with video acquired
-then: up to 10 ms later with echo cancellation on, and at the producer's read time on a host with no usable capture timestamp.
+then, echo cancellation included: the canceller hands back up to 10 ms it held from the
+previous callback, and the stamp moves back by as much. The instant is an estimate. cpal's
+timestamps are placed on the monotonic clock by the earliest arrival the stream predicts, which
+still runs late by the shortest delay a callback was delivered with. A source with no usable
+capture time (macOS system audio, a cpal callback whose timestamp can't be placed, a WASAPI
+timestamp error) places the buffer to end when it received it, which runs late by its whole
+delivery delay. Either estimate running late lets the first buffer after an unmute open with up
+to that much audio captured just before it.
 
 ```bash
 cargo add moq-audio --features playback

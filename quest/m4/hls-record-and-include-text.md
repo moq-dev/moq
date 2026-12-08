@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Export text renditions as WebVTT and SRT](/quest/m3/transcribe/export.md) - lands live HLS WebVTT subtitle export ([moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828))
+- [Re-land WebVTT and SubRip text export](/quest/0.23.0/text-export.md) - lands live HLS WebVTT subtitle export ([moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828))
 
 ## Closes
 

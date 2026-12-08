@@ -71,7 +71,7 @@ pub(super) fn channel(
 		delivered,
 		select,
 		sample_rate,
-		capture: None,
+		capture: Instant::now(),
 		#[cfg(all(feature = "capture", feature = "playback"))]
 		aec,
 	};
@@ -117,7 +117,7 @@ struct Filled {
 	data: Vec<f32>,
 	gap: bool,
 	dropped_samples: u64,
-	captured: Option<Instant>,
+	captured: Instant,
 	slot: usize,
 	recycle: HeapProd<Vec<f32>>,
 }
@@ -156,8 +156,8 @@ pub(super) struct Writer {
 	/// Picks the delivered channels out of each device frame, or `None` for all.
 	select: Option<Select>,
 	sample_rate: u32,
-	/// Capture instant of the next chunk's first sample. `None` stamps arrival.
-	capture: Option<Instant>,
+	/// Capture instant of the next chunk's first sample.
+	capture: Instant,
 	#[cfg(all(feature = "capture", feature = "playback"))]
 	aec: Option<crate::aec::Attachment>,
 }
@@ -172,26 +172,26 @@ impl Writer {
 	///
 	/// `captured` is the instant of `input`'s first sample. Each chunk keeps its
 	/// own, so a split callback does not stamp every piece at the first one.
-	pub(super) fn write_f32(&mut self, input: &[f32], captured: Option<Instant>) {
+	pub(super) fn write_f32(&mut self, input: &[f32], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| sample);
 	}
 
 	/// Convert native signed samples into preallocated buffers.
-	pub(super) fn write_i16(&mut self, input: &[i16], captured: Option<Instant>) {
+	pub(super) fn write_i16(&mut self, input: &[i16], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| sample as f32 / 32768.0);
 	}
 
 	/// Convert native 32-bit signed samples, as multichannel interfaces often
 	/// capture, into preallocated buffers.
-	pub(super) fn write_i32(&mut self, input: &[i32], captured: Option<Instant>) {
+	pub(super) fn write_i32(&mut self, input: &[i32], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| sample as f32 / 2_147_483_648.0);
 	}
 
 	/// Convert native unsigned samples into preallocated buffers.
-	pub(super) fn write_u16(&mut self, input: &[u16], captured: Option<Instant>) {
+	pub(super) fn write_u16(&mut self, input: &[u16], captured: Instant) {
 		self.capture = captured;
 		self.write(input, |sample| (sample as f32 - 32768.0) / 32768.0);
 	}
@@ -210,7 +210,11 @@ impl Writer {
 
 		for input in input[..complete].chunks(chunk_samples) {
 			let frames = input.len() / self.stride;
-			let captured = self.capture;
+			#[cfg_attr(
+				not(all(feature = "capture", feature = "playback")),
+				expect(unused_mut, reason = "only echo cancellation back-dates a chunk")
+			)]
+			let mut captured = self.capture;
 			self.advance_capture(frames);
 			let Some(mut output) = self.take() else {
 				self.drop_one(frames);
@@ -225,7 +229,12 @@ impl Writer {
 
 			#[cfg(all(feature = "capture", feature = "playback"))]
 			if let Some(aec) = &self.aec {
-				aec.process(&mut output.data);
+				// The canceller hands back audio it held from earlier chunks, so the buffer opens
+				// that much before this chunk did. Stamping it at the chunk would let audio
+				// captured while muted pass the mute check right after an unmute.
+				let delay = aec.process(&mut output.data);
+				let delay = delay.checked_div(self.delivered).unwrap_or(0);
+				captured = captured.checked_sub(self.span(delay)).unwrap_or(captured);
 			}
 
 			let recycle = CachingProd::new(self.recycle[output.slot].ring.clone());
@@ -299,15 +308,18 @@ impl Writer {
 
 	/// Move the next chunk's capture instant forward by `frames`.
 	fn advance_capture(&mut self, frames: usize) {
-		let Some(captured) = self.capture else {
-			return;
-		};
+		if let Some(next) = self.capture.checked_add(self.span(frames)) {
+			self.capture = next;
+		}
+	}
+
+	/// How long `frames` frames last.
+	fn span(&self, frames: usize) -> Duration {
 		if self.sample_rate == 0 {
-			return;
+			return Duration::ZERO;
 		}
 		let micros = (frames as u128).saturating_mul(1_000_000) / u128::from(self.sample_rate);
-		let micros = u64::try_from(micros).unwrap_or(u64::MAX);
-		self.capture = captured.checked_add(Duration::from_micros(micros));
+		Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
 	}
 
 	/// Count `frames` lost before the next submitted buffer, in delivered samples.
@@ -407,10 +419,10 @@ mod tests {
 		let i32s = vec![1 << 29; 960 * 2];
 		let u16s = vec![40960u16; 960 * 2];
 
-		assert_eq!(activity(|| writer.write_f32(&f32s, None)), 0);
-		assert_eq!(activity(|| writer.write_i16(&i16s, None)), 0);
-		assert_eq!(activity(|| writer.write_i32(&i32s, None)), 0);
-		assert_eq!(activity(|| writer.write_u16(&u16s, None)), 0);
+		assert_eq!(activity(|| writer.write_f32(&f32s, Instant::now())), 0);
+		assert_eq!(activity(|| writer.write_i16(&i16s, Instant::now())), 0);
+		assert_eq!(activity(|| writer.write_i32(&i32s, Instant::now())), 0);
+		assert_eq!(activity(|| writer.write_u16(&u16s, Instant::now())), 0);
 	}
 
 	#[tokio::test]
@@ -419,7 +431,7 @@ mod tests {
 		let input = vec![0.25f32; 480];
 
 		for _ in 0..128 {
-			assert_eq!(activity(|| writer.write_f32(&input, None)), 0);
+			assert_eq!(activity(|| writer.write_f32(&input, Instant::now())), 0);
 			drop(reader.recv().await.unwrap());
 		}
 	}
@@ -432,7 +444,7 @@ mod tests {
 		let thread = std::thread::spawn(move || {
 			let activity = activity(|| {
 				for _ in 0..DEPTH * 4 {
-					writer.write_f32(&input, None);
+					writer.write_f32(&input, Instant::now());
 				}
 			});
 			done.send(activity).unwrap();
@@ -447,12 +459,12 @@ mod tests {
 		let (mut writer, mut reader) = create(1);
 		let input = vec![0.5; 480];
 
-		writer.write_f32(&input, None);
+		writer.write_f32(&input, Instant::now());
 		let released = reader.recv().await.unwrap();
 		let address = released.data.as_ptr();
 		drop(released);
 
-		writer.write_f32(&input, None);
+		writer.write_f32(&input, Instant::now());
 		let reused = reader.recv().await.unwrap();
 		assert_eq!(reused.data.as_ptr(), address);
 	}
@@ -463,15 +475,15 @@ mod tests {
 		let backlog = vec![0.5; 480];
 
 		for _ in 0..DEPTH {
-			writer.write_f32(&backlog, None);
+			writer.write_f32(&backlog, Instant::now());
 		}
-		writer.write_f32(&[0.75; 480], None);
+		writer.write_f32(&[0.75; 480], Instant::now());
 
 		let first = reader.recv().await.unwrap();
 		assert!(!first.gap);
 		assert_eq!(first.data[0], 0.5);
 		drop(first);
-		writer.write_f32(&[1.0; 480], None);
+		writer.write_f32(&[1.0; 480], Instant::now());
 
 		for _ in 1..DEPTH {
 			let backlog = reader.recv().await.unwrap();
@@ -488,15 +500,15 @@ mod tests {
 	async fn overflow_discards_partial_aec_frames() {
 		let (mut writer, mut reader, aec) = create_with_aec(1);
 
-		writer.write_f32(&[0.5; 512], None);
+		writer.write_f32(&[0.5; 512], Instant::now());
 		for _ in 1..DEPTH {
-			writer.write_f32(&[0.5; 480], None);
+			writer.write_f32(&[0.5; 480], Instant::now());
 		}
 		assert_eq!(aec.pending_samples(), 32);
 
-		writer.write_f32(&[0.75; 512], None);
+		writer.write_f32(&[0.75; 512], Instant::now());
 		drop(reader.recv().await.unwrap());
-		writer.write_f32(&[1.0; 448], None);
+		writer.write_f32(&[1.0; 448], Instant::now());
 
 		assert_eq!(
 			aec.pending_samples(),
@@ -519,18 +531,18 @@ mod tests {
 		);
 		let frames: Vec<f32> = (0..480 * 4).map(|sample| sample as f32).collect();
 
-		assert_eq!(activity(|| writer.write_f32(&frames, None)), 0);
+		assert_eq!(activity(|| writer.write_f32(&frames, Instant::now())), 0);
 		for _ in 1..DEPTH {
-			writer.write_f32(&frames, None);
+			writer.write_f32(&frames, Instant::now());
 		}
 		// The queue is full, so these 480 frames are lost.
-		writer.write_f32(&frames, None);
+		writer.write_f32(&frames, Instant::now());
 
 		let first = reader.recv().await.unwrap();
 		assert_eq!(first.data.len(), 480 * 2);
 		assert_eq!(&first.data[..4], [3.0, 1.0, 7.0, 5.0]);
 		drop(first);
-		writer.write_f32(&frames, None);
+		writer.write_f32(&frames, Instant::now());
 		for _ in 1..DEPTH {
 			drop(reader.recv().await.unwrap());
 		}
@@ -539,12 +551,38 @@ mod tests {
 		assert_eq!(recovered.dropped_samples, 480 * 2);
 	}
 
+	/// The canceller holds back a partial 10 ms frame and hands it out with the next callback, so
+	/// that buffer opens with audio captured before the callback's own first sample.
+	#[cfg(all(feature = "capture", feature = "playback"))]
+	#[tokio::test]
+	async fn aec_stamps_each_buffer_at_the_audio_it_hands_back() {
+		let (mut writer, mut reader, aec) = create_with_aec(1);
+		let start = Instant::now();
+
+		// 512 frames: one 480-frame processing frame comes back, 32 are held.
+		writer.write_f32(&[0.5; 512], start);
+		assert_eq!(aec.pending_samples(), 32);
+		let first = reader.recv().await.unwrap();
+
+		// The next callback starts at frame 512, but its buffer opens with frame 480.
+		let next = start.saturating_add(Duration::from_micros(10_666));
+		writer.write_f32(&[0.5; 480], next);
+		let second = reader.recv().await.unwrap();
+
+		assert_eq!(second.captured, start.saturating_add(Duration::from_millis(10)));
+		assert_eq!(
+			first.captured.saturating_add(Duration::from_micros(10_666)),
+			second.captured,
+			"the stamps leave a hole or overlap between buffers"
+		);
+	}
+
 	#[test]
 	fn oversized_callbacks_are_chunked_without_allocating() {
 		let (mut writer, _reader) = create(2);
 		let input = vec![0.25f32; (CHUNK_FRAMES * 2) + 960];
 
-		assert_eq!(activity(|| writer.write_f32(&input, None)), 0);
+		assert_eq!(activity(|| writer.write_f32(&input, Instant::now())), 0);
 	}
 
 	/// A callback larger than one pool buffer is several reads. Each read's first
@@ -555,12 +593,12 @@ mod tests {
 		let captured = Instant::now();
 		let frames = CHUNK_FRAMES * 2 + 2;
 		let input = vec![0.25f32; frames * 2];
-		writer.write_f32(&input, Some(captured));
+		writer.write_f32(&input, captured);
 
 		let step = Duration::from_micros(1_000_000 * CHUNK_FRAMES as u64 / 48_000);
 		for index in 0..3 {
 			let samples = reader.recv().await.unwrap();
-			assert_eq!(samples.captured, Some(captured.saturating_add(step * (index as u32))));
+			assert_eq!(samples.captured, captured.saturating_add(step * (index as u32)));
 		}
 	}
 }

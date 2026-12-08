@@ -32,7 +32,7 @@ NMT such as NLLB or MADLAD). Pricing: $4 per million text tokens in, $24 per
 million out.
 
 A translation takes `role: "subtitle"`: the source-language transcript is the
-`caption` ([crate](/quest/m3/transcribe/crate.md)), and a translation of
+`caption` ([crate](/rs/moq-transcribe/README.md)), and a translation of
 speech is a subtitle for viewers who hear the audio but not the language.
 
 **One translated segment per source segment.** The translator reads the
@@ -50,7 +50,7 @@ the model.
 **Append-only revisions.** Each revision's text extends the previous one's,
 and the last is marked final, so a viewer never sees translated text change
 or vanish. Source interims follow the backend's deltas
-([crate](/quest/m3/transcribe/crate.md)), so the translator treats a source
+([crate](/rs/moq-transcribe/README.md)), so the translator treats a source
 interim's text up to its last clause boundary as stable. It asks the model to
 translate only the stable text past what it already translated, continuing
 the segment's translation, and publishes the result appended as the next
@@ -100,7 +100,3 @@ record both in the crate's README.
 
 Public API: target languages in the crate's config. Wire: none beyond the
 format.
-
-## Required
-
-- [moq-transcribe with a Deepgram backend](/quest/m3/transcribe/crate.md) - the source transcript it translates
