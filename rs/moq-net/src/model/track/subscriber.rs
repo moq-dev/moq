@@ -2516,7 +2516,7 @@ impl Request {
 		home: broadcast::Home,
 		generation: u64,
 	) -> Self {
-		let fills = state.read().cache_state().fills.clone();
+		let fills = state.read().cache_ref().map(|c| c.fills.clone()).unwrap_or_default();
 		let dynamic = Requests {
 			name: name.clone(),
 			state: state.clone(),

@@ -27235,3 +27235,57 @@ fn routed_track_holds_no_cache_state() {
 	drop(state);
 	drop(producer);
 }
+
+/// Routed logical tracks tolerate consumer queries when no copy is serving yet, and a cold
+/// fetch or largest poll started before `routes()` attaches switches cleanly to the route.
+#[test]
+fn routed_track_consumer_and_late_route_attach() {
+	let broadcast = Arc::new(broadcast::Info::default());
+	let request = Request::new(broadcast.clone(), "video");
+	let consumer = request.consume();
+	let waiter = kio::Waiter::noop();
+
+	// Start a cold fetch and a largest poll before routes attach to the logical track.
+	let mut fetch = consumer.fetch_group(0, None);
+	let mut seen = None;
+	assert!(
+		consumer
+			.poll_largest_after(&mut seen, Bounds::default(), &waiter)
+			.is_pending()
+	);
+
+	// Attach routes with no serving copy yet.
+	let routes = super::super::resume::Producer::new();
+	let producer = request.routes(routes.consume()).accept(Info::default());
+
+	// Consumer queries with no serving copy return empty-cache answers without panicking.
+	assert_eq!(consumer.span_end(5), 5);
+	assert_eq!(consumer.landed(0..5), None);
+	assert_eq!(consumer.hole_end(0, true), None);
+	consumer.ask(Ask::Refresh);
+
+	// Polling the previously-cold fetch and largest poll switches cleanly to the route.
+	assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+	assert!(
+		consumer
+			.poll_largest_after(&mut seen, Bounds::default(), &waiter)
+			.is_pending()
+	);
+
+	// Once a copy serves group 0, the migrated fetch resolves cleanly through it.
+	let copy = Producer::new(broadcast, "video", Info::timed());
+	let mut group = copy.create_empty(group::Info { start: 0 }).unwrap();
+	group.write_frame(Frame::new(Timestamp::ZERO, &b"ok"[..])).unwrap();
+	group.finish().unwrap();
+	routes.serve(copy.consume());
+
+	let fetched = match kio::Task::poll(&mut *fetch, &waiter) {
+		Poll::Ready(Ok(group)) => group,
+		other => panic!(
+			"expected migrated fetch to resolve, got {:?}",
+			other.map(|res| res.map(|g| g.start))
+		),
+	};
+	assert_eq!(fetched.start, 0);
+	drop(producer);
+}

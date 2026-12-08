@@ -349,8 +349,9 @@ impl TrackState {
 		ask: Ask,
 	) -> Option<(crate::clock::Instant, SubscriptionsLock)> {
 		let refresh = state.info.as_ref().map(|info| info.refresh).filter(Refresh::enabled)?;
-		let latest = state.cache_state().latest_group?;
-		let slot = state.cache_state().lookup.get(&latest);
+		let c = state.cache_ref()?;
+		let latest = c.latest_group?;
+		let slot = c.lookup.get(&latest);
 		let ratio = match ask {
 			Ask::Join => refresh.ratio,
 			// The interval alone judges a request on a track that declares one.
@@ -375,7 +376,7 @@ impl TrackState {
 	/// the newest, regardless of the ratio. An older group's reader moves on to the groups
 	/// after it instead.
 	pub(in super::super) fn shed_read(state: kio::Ref<'_, TrackState>, key: u64) {
-		if state.cache_state().latest_group == Some(key) {
+		if state.cache_ref().and_then(|c| c.latest_group) == Some(key) {
 			Self::ask(state, Ask::Shed);
 		}
 	}
@@ -681,7 +682,7 @@ impl TrackState {
 	/// declared skipped, or with `dropped`, also one given up for good. A stale drop is not:
 	/// a wider budget takes it back.
 	pub(super) fn hole_end(&self, key: u64, dropped: bool) -> Option<u64> {
-		let (run, hole) = self.cache_state().drops.map.get_key_value(&key)?;
+		let (run, hole) = self.cache_ref()?.drops.map.get_key_value(&key)?;
 		let gone = match hole {
 			Hole::Skip => true,
 			Hole::Drop | Hole::Old { .. } => dropped && hole.stale_budget().is_none(),
@@ -720,7 +721,10 @@ impl TrackState {
 	/// from its start to its end (see [`group::Producer::finish_at`]). `end` itself when the
 	/// group starting below it is not held whole.
 	pub(super) fn span_end(&self, end: u64) -> u64 {
-		match self.cache_state().lookup.range(..end).next_back() {
+		let Some(c) = self.cache_ref() else {
+			return end;
+		};
+		match c.lookup.range(..end).next_back() {
 			Some((_, slot)) => slot.end().map_or(end, |whole| whole.max(end)),
 			None => end,
 		}
@@ -728,11 +732,7 @@ impl TrackState {
 
 	/// When the latest group cached at `keys` landed here, `None` when none is.
 	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
-		self.cache_state()
-			.lookup
-			.range(keys)
-			.map(|(_, slot)| slot.arrived)
-			.max()
+		self.cache_ref()?.lookup.range(keys).map(|(_, slot)| slot.arrived).max()
 	}
 
 	/// One past the declared skip run holding `key`, if `key` was declared skipped.
@@ -3040,13 +3040,24 @@ impl TrackState {
 	/// why it's reachable from the account, so a track that only appends frames to
 	/// open groups still pays.
 	pub(in super::super) fn charge_debt(&mut self) {
-		if self.cache_ref().is_none() {
-			return;
-		}
 		let written = self.cache.take_written();
 		let pool = self.cache.pool().clone();
 		// Held heads go first: they are a failed copy's frames that no track can evict.
 		pool.reclaim_held();
+		if self.cache_ref().is_none() {
+			// A routed logical track caches no groups, but its readers bill their logical
+			// delivery records and cross-copy skips to `self.cache`, so pool pressure must
+			// still reach `owe_readers` to fold those records.
+			if written > 0
+				&& let Some(accrued) = pool.accrue(written)
+			{
+				let mut debt = accrued.min(pool.reclaimable());
+				if debt > 0 {
+					self.cache.owe_readers(&mut debt);
+				}
+			}
+			return;
+		}
 		self.pay_written(&pool, written);
 	}
 

@@ -677,7 +677,7 @@ impl Consumer {
 		// Nothing more feeds a whole group, so no route needs to stay up for it: the copy a
 		// front parked serves it without reviving the logical track for one read.
 		if let Some((state, group)) = self.parked_whole(key, options.frame_start) {
-			let fills = state.read().cache_state().fills.clone();
+			let fills = state.read().cache_ref().map(|c| c.fills.clone());
 			return kio::Pending::new(Fetching {
 				state,
 				fills,
@@ -694,31 +694,6 @@ impl Consumer {
 		}
 
 		let state = self.resolve(None).0;
-		let resume = state.read().routes().cloned();
-
-		// A front's logical track caches nothing: the serving route answers.
-		if let Some(resume) = resume {
-			return kio::Pending::new(Fetching {
-				state: state.clone(),
-				fills: kio::Shared::default(),
-				key,
-				frame_start: options.frame_start,
-				frame_end,
-				priority: options.priority,
-				judges_drift: true,
-				result: None,
-				hit: None,
-				stats: self.stats.clone(),
-				resume: Some(Box::new(resume.fetch_group(
-					key,
-					FetchOptions {
-						options,
-						end: frame_end,
-					},
-					state.clone(),
-				))),
-			});
-		}
 
 		kio::Pending::new(Fetching::cached_or_queued(
 			state,
@@ -928,21 +903,47 @@ impl Consumer {
 			let Some(state) = state else {
 				return Poll::Ready(None);
 			};
-			let (routes, cache) = {
-				let state = state.read();
-				(state.routes().cloned(), state.cache.clone())
+			let cache = {
+				let guard = state.read();
+				if let Some(routes) = guard.routes() {
+					return routes.poll_largest(seen, bounds, waiter);
+				}
+				guard.cache.clone()
 			};
-			match routes {
-				Some(routes) => routes.poll_largest(seen, bounds, waiter),
-				None => poll_largest(
-					&cache,
-					seen,
-					bounds,
-					waiter,
-					|waiter| state.poll(waiter, |state| largest_live(state, waiter)).map(|_| ()),
-					|waiter| state.poll(waiter, |state| largest_ended(state, waiter)).map(|_| ()),
-				),
+			let mut live_attached = None;
+			let mut ended_attached = None;
+			let polled = poll_largest(
+				&cache,
+				seen,
+				bounds,
+				waiter,
+				|waiter| {
+					state
+						.poll(waiter, |state| {
+							if let Some(routes) = state.routes() {
+								live_attached = Some(routes.clone());
+								return Poll::Ready(());
+							}
+							largest_live(state, waiter)
+						})
+						.map(|_| ())
+				},
+				|waiter| {
+					state
+						.poll(waiter, |state| {
+							if let Some(routes) = state.routes() {
+								ended_attached = Some(routes.clone());
+								return Poll::Ready(());
+							}
+							largest_ended(state, waiter)
+						})
+						.map(|_| ())
+				},
+			);
+			if let Some(routes) = live_attached.or(ended_attached) {
+				return routes.poll_largest(seen, bounds, waiter);
 			}
+			polled
 		})
 	}
 
@@ -1310,7 +1311,7 @@ pub(crate) struct FetchOptions {
 /// or produced after a wire FETCH), or `Error::Stream(StreamError::NotFound)` if it can never exist.
 pub struct Fetching {
 	pub(super) state: kio::Consumer<TrackState>,
-	pub(super) fills: kio::Shared<FillState>,
+	pub(super) fills: Option<kio::Shared<FillState>>,
 	pub(super) key: u64,
 	// This caller's own start, so a cached group that begins above it is a miss
 	// rather than a short answer.
@@ -1348,32 +1349,57 @@ impl Fetching {
 			start: request.options.frame_start,
 			end: request.end,
 		};
-		let (fills, cached) = {
+		enum Mode {
+			Routed(super::super::resume::Consumer),
+			Cached(kio::Shared<FillState>, Poll<Result<group::Consumer>>),
+		}
+		let mode = {
 			let state = state.read();
-			(state.cache_state().fills.clone(), state.poll_fetch_cached(key, frames))
+			match &state.backend {
+				Backend::Routed(routes) => Mode::Routed(routes.clone()),
+				Backend::Cached(c) => Mode::Cached(c.fills.clone(), state.poll_fetch_cached(key, frames)),
+			}
 		};
-		let result = match cached.is_pending() {
-			true => queue(&fills, key, &request),
-			false => None,
-		};
-		// Hold a hit until the caller polls: the held consumer keeps the group wanted,
-		// so an abandoned fetch filling it can't abort it in between.
-		let hit = match cached {
-			Poll::Ready(Ok(group)) => Some(Box::new(group)),
-			_ => None,
-		};
-		Self {
-			state,
-			fills,
-			key,
-			frame_start: request.options.frame_start,
-			frame_end: request.end,
-			priority: request.options.priority,
-			judges_drift: true,
-			result,
-			hit,
-			stats,
-			resume: None,
+		match mode {
+			// A front's logical track caches nothing: the serving route answers.
+			Mode::Routed(resume) => Self {
+				state: state.clone(),
+				fills: None,
+				key,
+				frame_start: request.options.frame_start,
+				frame_end: request.end,
+				priority: request.options.priority,
+				judges_drift: true,
+				result: None,
+				hit: None,
+				stats,
+				resume: Some(Box::new(resume.fetch_group(key, request, state))),
+			},
+			Mode::Cached(fills, cached) => {
+				let result = match cached.is_pending() {
+					true => queue(&fills, key, &request),
+					false => None,
+				};
+				// Hold a hit until the caller polls: the held consumer keeps the group wanted,
+				// so an abandoned fetch filling it can't abort it in between.
+				let hit = match cached {
+					Poll::Ready(Ok(group)) => Some(Box::new(group)),
+					_ => None,
+				};
+				Self {
+					state,
+					fills: Some(fills),
+					key,
+					frame_start: request.options.frame_start,
+					frame_end: request.end,
+					priority: request.options.priority,
+					judges_drift: true,
+					result,
+					hit,
+					stats,
+					resume: None,
+				}
+			}
 		}
 	}
 
@@ -1401,122 +1427,154 @@ impl kio::Task for Fetching {
 }
 
 impl Fetching {
-	pub(super) fn poll_answer(&mut self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
-		// Made before a front took its logical track, which caches nothing: the serving
-		// route answers instead.
-		if self.resume.is_none()
-			&& let Some(routes) = self.state.read().routes().cloned()
-		{
-			let options = group::Fetch {
-				priority: self.priority,
-				frame_start: self.frame_start,
-			};
-			self.resume = Some(Box::new(routes.fetch_group(
-				self.key,
-				FetchOptions {
-					options,
-					end: self.frame_end,
-				},
-				self.state.clone(),
-			)));
-		}
-		if let Some(resume) = &mut self.resume {
-			let group = ready!(kio::Task::poll(&mut **resume, waiter))?;
-			return Poll::Ready(Ok(group.with_meter(self.stats.meter())));
-		}
-		let (state, fills, key, frame_start, result) = (
-			&self.state,
-			&self.fills,
-			self.key,
-			self.frame_start,
-			self.result.as_ref(),
-		);
-		let cache = {
-			let state = state.read();
-			let budget = clamp_max_delay(Duration::MAX, state.max_age_bound());
-			let _ = state.cache.wakes().watch_landing(key, waiter);
-			if self.judges_drift && state.poll_drifted(key, &Servable::ALL, budget, None, waiter) {
-				return Poll::Ready(Err(Error::Stream(StreamError::Old)));
-			}
-			state.cache.clone()
-		};
-
-		// Hand back a consumer sitting where the caller asked rather than at the group's
-		// own start. Coverage was checked first, so this can only skip frames they excluded.
-		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			state: state.passive(),
-			cache,
-			reading: Reading::new(state.clone()),
-			key,
+	fn attach_route(&mut self, routes: &super::super::resume::Consumer) {
+		let options = group::Fetch {
 			priority: self.priority,
-			superseded: Superseded::default(),
-		});
-		let resolve = |group: group::Consumer| {
-			group
-				.with_range(frame_start..)
-				.with_end(self.frame_end)
-				.with_meter(self.stats.meter())
-				.with_expiry(expiry.clone())
+			frame_start: self.frame_start,
 		};
-		if let Some(group) = &self.hit {
-			return Poll::Ready(Ok(resolve((**group).clone())));
-		}
+		self.fills = None;
+		self.result = None;
+		self.hit = None;
+		self.resume = Some(Box::new(routes.fetch_group(
+			self.key,
+			FetchOptions {
+				options,
+				end: self.frame_end,
+			},
+			self.state.clone(),
+		)));
+	}
 
-		// Track side: the cached group, the abort error, or past-final. The outer
-		// error is the channel closing without any of those.
-		let frames = group::Bounds {
-			start: frame_start,
-			end: self.frame_end,
-		};
-		let cached = |waiter: &kio::Waiter| match state.poll(waiter, |state| state.poll_fetch_cached(key, frames)) {
-			Poll::Ready(Ok(res)) => Poll::Ready(res.map(resolve)),
-			Poll::Ready(Err(closed)) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
-			Poll::Pending => Poll::Pending,
-		};
-		if let Poll::Ready(res) = cached(waiter) {
-			return Poll::Ready(res);
-		}
-
-		// Handler side.
-		let Some(result) = result else {
-			// No group is ever created at the reserved key, so no handler is asked for it.
-			if key == u64::MAX {
-				return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
+	pub(super) fn poll_answer(&mut self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
+		loop {
+			if let Some(resume) = &mut self.resume {
+				let group = ready!(kio::Task::poll(&mut **resume, waiter))?;
+				return Poll::Ready(Ok(group.with_meter(self.stats.meter())));
 			}
-			// Never queued: no handler existed when the fetch was made. Fail fast while
-			// that's still true; a handler that appeared since may yet fill the cache.
-			return match fills.poll(waiter, |fills| match fills.has_handlers() {
-				false => Poll::Ready(()),
-				true => Poll::Pending,
+			let key = self.key;
+			let frame_start = self.frame_start;
+			let cache = {
+				let state = self.state.read();
+				// Made before a front took its logical track, which caches nothing: the serving
+				// route answers instead. Checked under the same read guard as the cache read so
+				// a concurrent `attach_routes` never lands in between.
+				if let Some(routes) = state.routes().cloned() {
+					drop(state);
+					self.attach_route(&routes);
+					continue;
+				}
+				let budget = clamp_max_delay(Duration::MAX, state.max_age_bound());
+				let _ = state.cache.wakes().watch_landing(key, waiter);
+				if self.judges_drift && state.poll_drifted(key, &Servable::ALL, budget, None, waiter) {
+					return Poll::Ready(Err(Error::Stream(StreamError::Old)));
+				}
+				state.cache.clone()
+			};
+
+			// Hand back a consumer sitting where the caller asked rather than at the group's
+			// own start. Coverage was checked first, so this can only skip frames they excluded.
+			let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
+				state: self.state.passive(),
+				cache,
+				reading: Reading::new(self.state.clone()),
+				key,
+				priority: self.priority,
+				superseded: Superseded::default(),
+			});
+			let resolve = |group: group::Consumer| {
+				group
+					.with_range(frame_start..)
+					.with_end(self.frame_end)
+					.with_meter(self.stats.meter())
+					.with_expiry(expiry.clone())
+			};
+			if let Some(group) = &self.hit {
+				return Poll::Ready(Ok(resolve((**group).clone())));
+			}
+
+			// Track side: the cached group, the abort error, past-final, or a route that
+			// attached concurrently. The outer error is the channel closing without any of those.
+			let frames = group::Bounds {
+				start: frame_start,
+				end: self.frame_end,
+			};
+			enum Step {
+				Done(Result<group::Consumer>),
+				Routed(super::super::resume::Consumer),
+			}
+			let poll_cached = |waiter: &kio::Waiter| match self.state.poll(waiter, |state| {
+				if let Some(routes) = state.routes() {
+					return Poll::Ready(Step::Routed(routes.clone()));
+				}
+				state.poll_fetch_cached(key, frames).map(Step::Done)
 			}) {
-				Poll::Ready(_guard) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
+				Poll::Ready(Ok(Step::Done(res))) => Poll::Ready(Step::Done(res.map(resolve))),
+				Poll::Ready(Ok(Step::Routed(routes))) => Poll::Ready(Step::Routed(routes)),
+				Poll::Ready(Err(closed)) => Poll::Ready(Step::Done(Err(closed
+					.outcome
+					.aborted()
+					.cloned()
+					.unwrap_or(Error::Dropped)))),
 				Poll::Pending => Poll::Pending,
 			};
-		};
-
-		// An answered fill fails a joined fetch the cache cannot cover. The channel
-		// closing without an answer means its handlers went away.
-		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
-			Some(err) => Poll::Ready((err.clone(), None)),
-			None if outcome.is_accepted(key) => {
-				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
+			match poll_cached(waiter) {
+				Poll::Ready(Step::Done(res)) => return Poll::Ready(res),
+				Poll::Ready(Step::Routed(routes)) => {
+					self.attach_route(&routes);
+					continue;
+				}
+				Poll::Pending => {}
 			}
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(Ok(res)) => res,
-			Poll::Ready(Err(_closed)) => (Error::Stream(StreamError::NotFound), None),
-			Poll::Pending => return Poll::Pending,
-		};
-		// An accept caches the group before it answers the channel, which may land
-		// between the track check above and this one: look again before failing.
-		if let Poll::Ready(res) = cached(waiter) {
-			return Poll::Ready(res);
+
+			// Handler side.
+			let Some(result) = self.result.as_ref() else {
+				// No group is ever created at the reserved key, so no handler is asked for it.
+				if key == u64::MAX {
+					return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
+				}
+				// Never queued: no handler existed when the fetch was made. Fail fast while
+				// that's still true; a handler that appeared since may yet fill the cache.
+				let Some(fills) = &self.fills else {
+					return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
+				};
+				return match fills.poll(waiter, |fills| match fills.has_handlers() {
+					false => Poll::Ready(()),
+					true => Poll::Pending,
+				}) {
+					Poll::Ready(_guard) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
+					Poll::Pending => Poll::Pending,
+				};
+			};
+
+			// An answered fill fails a joined fetch the cache cannot cover. The channel
+			// closing without an answer means its handlers went away.
+			let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
+				Some(err) => Poll::Ready((err.clone(), None)),
+				None if outcome.is_accepted(key) => {
+					Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
+				}
+				None => Poll::Pending,
+			}) {
+				Poll::Ready(Ok(res)) => res,
+				Poll::Ready(Err(_closed)) => (Error::Stream(StreamError::NotFound), None),
+				Poll::Pending => return Poll::Pending,
+			};
+			// An accept caches the group before it answers the channel, which may land
+			// between the track check above and this one: look again before failing.
+			match poll_cached(waiter) {
+				Poll::Ready(Step::Done(res)) => return Poll::Ready(res),
+				Poll::Ready(Step::Routed(routes)) => {
+					self.attach_route(&routes);
+					continue;
+				}
+				Poll::Pending => {}
+			}
+			// A later copy displaced the one accepted for this fetch from the cache.
+			if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
+				return Poll::Ready(Ok(resolve(group)));
+			}
+			return Poll::Ready(Err(err));
 		}
-		// A later copy displaced the one accepted for this fetch from the cache.
-		if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
-			return Poll::Ready(Ok(resolve(group)));
-		}
-		Poll::Ready(Err(err))
 	}
 }
 

@@ -382,7 +382,10 @@ pub(in super::super) fn first_open(
 /// end that is not reached yet does not count: an idle copy's largest is still only what
 /// its ended feed left.
 pub(super) fn largest_live(state: &TrackState, waiter: &kio::Waiter) -> Poll<()> {
-	match state.cache_state().upstream.feed.is_live() || state.outcome.is_final() || state.largest_settled() {
+	match state.cache_ref().is_some_and(|c| c.upstream.feed.is_live())
+		|| state.outcome.is_final()
+		|| state.largest_settled()
+	{
 		true => Poll::Ready(()),
 		false => {
 			state.watch_tail(waiter);
