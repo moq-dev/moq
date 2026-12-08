@@ -120,6 +120,11 @@ What stays here, already built on the PR and reviewed there:
 - **A path ID cannot alias path 0**: `path::Id` values from the public API,
   the endpoint, and frames convert at the boundary, and on the one-path
   route anything but path 0 is the unknown-path error.
+- **No silent `receive_timestamps` mismatch** (decided 2026-12-08, maintainer,
+  `/quest-plan`): ✅ fail loud in `kuic::transport::Config` validation when both
+  `max_paths > 0` and `receive_timestamps.is_some()` are set, until
+  [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md) lands
+  (rejected: silently ignoring `receive_timestamps` on `Conn<Many>`).
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one verifies it under
@@ -272,3 +277,4 @@ moq-lite change.
 - [Session keep-alive with a stale signal](https://github.com/moq-dev/moq/pull/9698) - its Stale signal becomes per path
 - [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; neither requires the other, so the second to land builds on the first
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - requires this quest, rewrites the send and receive loops for both routes, and counts any remaining inline attribute again
+- [Receive timestamps over multipath (PATH_ACK_RECEIVE_TIMESTAMPS)](/quest/0.24/quic-multipath-receive-ts.md) - lifts the fail-loud config guard once `PATH_ACK_RECEIVE_TIMESTAMPS` ships

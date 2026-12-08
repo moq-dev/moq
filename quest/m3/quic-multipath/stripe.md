@@ -28,14 +28,28 @@ with the scheduler designed as configurable and
 the scheduler is an internal seam with this one policy, and no public knob
 appears until the second policy needs one.
 
+Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ extend this quest to
+explicitly compare stream-pinned scheduling against packet-level striping on
+unequal-RTT links, and keep NAT mappings refreshed on active unidirectional
+paths when return ACKs ride a faster path (rejected: leaving stream affinity out
+of the striping comparison; dropping active-path NAT keep-alive).
+
 What needs judgment, to settle by measurement rather than up front:
 
-- Unequal RTTs. A stream split across a 20 ms and an 80 ms path waits for
-  the slow path's bytes. Lowest-RTT-first spills to the slow path only when
-  the fast one is window-limited; measure whether that is enough, and
-  whether the highest-priority send group should stay on the fastest path.
+- Unequal RTTs and cross-path HoL blocking. A single QUIC stream (one MoQ group)
+  split across a 20 ms and an 80 ms path stalls at the stream reassembler behind
+  the 80 ms path's packets. Explicitly compare packet-level lowest-RTT-first
+  striping against stream-pinned scheduling (pinning high-priority or small
+  streams such as control and audio to the fastest live path, spilling to slower
+  paths only when the fast path is saturated or at group/stream boundaries) on
+  the unequal-RTT workloads, so latency-sensitive groups avoid turning 20 ms +
+  80 ms into 80 ms without paying [redundancy](/quest/m4/quic-multipath-redundancy.md)'s
+  2x byte overhead.
 - Acknowledgments go on the fastest live path, so one slow path does not
-  delay the others' loss detection.
+  delay the others' loss detection. Because an active slower upload path then
+  carries outgoing packets without seeing return ACKs on its own tuple, ensure
+  active unidirectional paths also keep their NAT bindings refreshed (not only
+  `Backup` paths) so a quiet return direction cannot silently drop the path.
 - Pacing and bandwidth probing (`bandwidth_probe.rs`) run per path.
 - The receiver's reassembly is bounded as today; reordering across paths
   must not grow what a peer can make it hold.

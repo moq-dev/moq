@@ -3,15 +3,17 @@
 ## Goal
 
 A native publisher (moq-cli, OBS, GStreamer, moq-ffi) sending to a relay over
-`kuic` can pick `CongestionControl::Realtime`. When both ends negotiate
-draft-ietf-quic-receive-ts, a delay-based controller keeps the uplink
+`kuic` can pick `CongestionControl::Gcc` or `CongestionControl::Scream` (`gcc`,
+`scream` on the CLI and in TOML). When both ends negotiate
+draft-ietf-quic-receive-ts, these delay-based controllers keep the uplink
 bottleneck queue near empty, so glass-to-glass latency stays near propagation
 delay where BBR3 builds a standing queue, accepting lower throughput against
-competing loss-based flows. This is for teleoperation uplinks (drones, robots)
-over cellular and radio links, where a standing queue is control latency.
+competing loss-based flows. This serves teleoperation uplinks (drones, robots)
+and WebRTC-oriented users who want GCC or SCReAMv2 over MoQ.
 
 Browsers and every other egress keep their controller.
-Without the extension, `Realtime` falls back to BBR3.
+Without the extension, `Gcc` and `Scream` fall back to BBR3 (or their RTT-only
+delay signal where supported).
 
 ## Plan
 
@@ -147,25 +149,21 @@ Remaining work once the candidates finish:
   a rung the path can't carry on such an estimate, so the comparison reports
   each candidate's estimate against the path's capacity under the encoder
   model.
-- Ship the winner as `Realtime` in moq-tokio and moq-uring, mapped through
-  `MoqCongestionControl` in moq-ffi and every binding in the cross-package
-  sync table, and a `congestion-control` property on `moqsink` forwarded
-  into its QUIC config (moq-gst has no CLI or TOML loader).
-- Delete the losing candidates' code.
-- Decide who asks for receive timestamps. The spike added
-  `transport::Config::receive_timestamps`, off by default, and the maintainer
-  kept it on 2026-10-30. The winner decides whether its `Factory`
-  turns them on instead, so only `Realtime` sessions pay the ACK bytes.
-- Wire the winner's moq-shaper run into the nightly so a regression in
+- Ship `Gcc` and `Scream` as named `CongestionControl` variants (`gcc`, `scream`)
+  in moq-tokio and moq-uring, mapped through `MoqCongestionControl` in moq-ffi
+  and every binding in the cross-package sync table, and a `congestion-control`
+  property on `moqsink` forwarded into its QUIC config (moq-gst has no CLI or
+  TOML loader). Do not prune either controller (decided 2026-12-08, below).
+- Auto-enable `transport::Config::receive_timestamps` when `Gcc` or `Scream` is
+  selected (respecting the multipath fail-loud guard until
+  `/quest/0.24/quic-multipath-receive-ts.md` lands), so sessions using them pay
+  the ACK bytes only when needed.
+- Wire the `Gcc` and `Scream` moq-shaper runs into the nightly so a regression in
   queuing delay shows up.
 - SCReAMv2's frame latency under main's corrected pacer: recover it, through
   the draft's media-queue terms (section 4.4) or headroom for keyframe
   pacing ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)'s
   rerun on [moq-dev/moq#7606](https://github.com/moq-dev/moq/pull/7606)).
-- Only if BBR3's delay bound wins the bake-off: cut ProbeBW_UP's short
-  transient queues, and explain why utilization after a drop fell to 80%
-  on `cellular-step` and `cellular-deep` where BBR3 gets 98%
-  ([moq-dev/moq#7544](https://github.com/moq-dev/moq/pull/7544)).
 
 Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs): the last two items above join this quest's remaining work.
 
@@ -194,3 +192,15 @@ unstable feature", which paraphrased the pick rather than quoting it.
 This bake-off tests them, and each winner joins `CongestionControl` as a
 variant named after its algorithm, or, for the delay bound, a `bbr3::Config`
 option; losers stay out of the published API.
+
+Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ split `bbr3::delay_bound` +
+auto `receive_timestamps` on `CongestionControl::Kbr` out into
+`/quest/0.22.x/quic-kbr-receive-ts.md`, and keep both `Gcc` and `Scream` here
+without pruning either controller (WebRTC users may want them), shipping them as
+named `CongestionControl` variants (`gcc`, `scream`) once verified (rejected:
+pruning GCC and SCReAMv2; bundling GCC and SCReAMv2 into `0.22.x` now).
+
+## Related
+
+- [Graduate BBR3 delay bound and auto receive-ts on KBR](/quest/0.22.x/quic-kbr-receive-ts.md) - split out from this quest for default single-path `Kbr`
+- [Receive timestamps over multipath (PATH_ACK_RECEIVE_TIMESTAMPS)](/quest/0.24/quic-multipath-receive-ts.md) - enables `receive_timestamps` over multipath connections
