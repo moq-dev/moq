@@ -307,7 +307,7 @@ let makeDemand: (start: bigint, wanted: Getter<boolean>, state: GroupState) => D
 let admits: (group: Producer, from: number, compressed: boolean) => boolean;
 // A mirror of copy `group` holding what it still buffers, for a reader at frame `from`; see
 // `Producer.#mirrorAt`.
-let mirrorAt: (group: Producer, from: number) => GroupState | undefined;
+let mirrorAt: (group: Producer, from: number, compressed: boolean) => GroupState | undefined;
 // How many frames copy `group` has held: how far along it is.
 let committed: (group: Producer) => number;
 
@@ -451,7 +451,7 @@ export class Producer {
 		};
 		hooks.groupOffset = (group) => group.#state.offset;
 		admits = (group, from, compressed) => group.#boards(from, compressed);
-		mirrorAt = (group, from) => group.#mirrorAt(from);
+		mirrorAt = (group, from, compressed) => group.#mirrorAt(from, compressed);
 		committed = (group) => group.#state.frameCount;
 		hooks.groupWholeEnd = (group) => (group.#state.closed.peek() === null ? group.#state.end : undefined);
 		hooks.groupSpan = (group) => {
@@ -686,13 +686,15 @@ export class Producer {
 
 	// A mirror holding what this copy still buffers from frame `from`, teeing in later writes, for a
 	// reader boarding there. It never buffers the frames before it, so a copy written from below
-	// sheds the reader only once it sheds the reader's own frame. Undefined once the copy no longer
-	// holds that frame whole, or failed.
-	#mirrorAt(from: number): GroupState | undefined {
+	// sheds the reader only once it sheds the reader's own frame. A `compressed` copy must still hold
+	// frame 0, since its decoder inflates every frame as it is written. Undefined once the copy no
+	// longer holds what the reader needs whole, or failed.
+	#mirrorAt(from: number, compressed: boolean): GroupState | undefined {
 		const state = this.#state;
 		const closed = state.closed.peek();
 		if (closed instanceof Error) return undefined;
-		if (state.index > from || (state.index === from && headShed(state.frames.peek().first))) return undefined;
+		const first = compressed ? 0 : from;
+		if (state.index > first || (state.index === first && headShed(state.frames.peek().first))) return undefined;
 		const dst = new GroupState(this.start);
 		dst.timestamp = state.timestamp;
 		dst.latest = state.latest;
@@ -1548,7 +1550,7 @@ export class Consumer {
 	// Read on from copy `group`, a flight when `flight`, from frame `index`. Returns whether it
 	// still held the frame. The copy left behind stops teeing into the state read so far.
 	#ride(group: Producer, flight: boolean, index: number): boolean {
-		const next = mirrorAt(group, this.#state.compressed ? 0 : index);
+		const next = mirrorAt(group, index, this.#state.compressed === true);
 		if (!next) return false;
 		const left = this.#state;
 		this.#created ??= left.created;

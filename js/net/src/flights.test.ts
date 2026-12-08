@@ -280,37 +280,43 @@ test("flights: a rider's budget gives up on a flight that never comes", async ()
 
 // A flight its handler writes from frame 0 for a rider at a later frame never buffers the frames
 // before the rider's, so writing them past the flight's tail sheds no rider whose frame it holds.
-test("flights: a flight written from below its rider's frame keeps the rider", async () => {
-	const track = new TrackProducer("data", { maxAge: null });
-	const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
-	const requests = track.requests();
-	const reader = history(track);
-	const behind = defined(await reader.recvGroup());
-	expect(await readIndex(behind)).toBe(0);
-	for (let index = 1; index < 35; index++) {
-		write(group, index);
-		expect(await readIndex(behind)).toBe(index);
-	}
-	for (let index = 35; index < 80; index++) write(group, index);
+test.each([
+	["plain", undefined, 35],
+	["compressed", "deflate", 0],
+] as const)(
+	"flights: a %s flight written from below its rider's frame keeps the rider",
+	async (_, compression, start) => {
+		const track = new TrackProducer("data", { maxAge: null, compression });
+		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
+		const requests = track.requests();
+		const reader = history(track);
+		const behind = defined(await reader.recvGroup());
+		expect(await readIndex(behind)).toBe(0);
+		for (let index = 1; index < 35; index++) {
+			write(group, index);
+			expect(await readIndex(behind)).toBe(index);
+		}
+		for (let index = 35; index < 80; index++) write(group, index);
 
-	const next = behind.readFrameIndex();
-	const fill = await nextFill(requests);
-	expect(flightFrame(fill)).toBe(35);
-	// The public answer starts at frame 0, and runs past the flight's tail before the rider reads.
-	const flight = defined(fill.accept(0n));
-	fill.close();
-	for (let index = 0; index < 40; index++) write(flight, index);
-	expect((await next)?.index).toBe(35);
-	expect(await readIndex(behind)).toBe(36);
-	// No second flight was asked.
-	const another = requests.requestedFill();
-	expect(await Promise.race([another.then(() => "asked"), yieldNow().then(() => "none")])).toBe("none");
+		const next = behind.readFrameIndex();
+		const fill = await nextFill(requests);
+		expect(flightFrame(fill)).toBe(start);
+		// The public answer starts at frame 0, and runs past the flight's tail before the rider reads.
+		const flight = defined(fill.accept(0n));
+		fill.close();
+		for (let index = 0; index < 40; index++) write(flight, index);
+		expect((await next)?.index).toBe(35);
+		expect(await readIndex(behind)).toBe(36);
+		// No second flight was asked.
+		const another = requests.requestedFill();
+		expect(await Promise.race([another.then(() => "asked"), yieldNow().then(() => "none")])).toBe("none");
 
-	reader.close();
-	requests.close();
-	track.close();
-	await another;
-});
+		reader.close();
+		requests.close();
+		track.close();
+		await another;
+	},
+);
 
 // A finished group the cache reclaims while its reader still has frames to read is no clean end:
 // the reader reads the rest on a flight rather than seeing the group end short.

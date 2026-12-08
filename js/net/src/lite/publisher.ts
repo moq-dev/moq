@@ -3249,8 +3249,9 @@ export class Publisher {
 					// at, so this publisher can't serve the range at all. FINning here
 					// would claim an empty group under that index; reset so it reads
 					// as the gap it is.
-					// The read skips the frames below the start itself, so its cursor says whether it got there.
-					if (!reached && hooks.groupIndex(group) < startFrame)
+					// The read skips the frames below the start itself, so the group's own frame count says
+					// whether it got there, whatever a copy that shed its prefix still holds.
+					if (!reached && group.frameCount < startFrame)
 						throw new Error(`group ended before frame ${startFrame}`);
 					whole = true;
 					break;
