@@ -297,7 +297,8 @@ mod guard {
 	fn running() -> bool {
 		let start = std::time::Instant::now();
 		let first = super::host::Instant::now();
-		while std::time::Instant::now() == start {
+		let after = std::time::Instant::now();
+		while std::time::Instant::now() == after {
 			std::hint::spin_loop();
 		}
 		let moved = super::host::Instant::now().saturating_duration_since(first);
