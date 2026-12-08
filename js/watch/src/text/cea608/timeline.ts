@@ -49,6 +49,9 @@ export class Timeline {
 	/**
 	 * No caption follows: show nothing once the playhead passes both `time` and the last queued
 	 * caption, so captions queued ahead of `time` still show and the last one still comes down.
+	 *
+	 * A final caption with no clear after it, due past `time`, is not drawn: the track gives it no
+	 * duration, so it ends where it starts.
 	 */
 	finish(time: number): void {
 		this.#finish = time;
