@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.28](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.27...moq-e2ee-v0.0.28) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.0.27](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.26...moq-e2ee-v0.0.27) - 2026-12-06
 
 ### Changed

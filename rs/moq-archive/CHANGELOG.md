@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.27](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.26...moq-archive-v0.0.27) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, kio
+
 ## [0.0.25](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.24...moq-archive-v0.0.25) - 2026-11-23
 
 ### Other

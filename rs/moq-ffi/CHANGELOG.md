@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.1...moq-ffi-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-tokio, kio, moq-json, moq-mux, moq-audio, moq-video
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.0...moq-ffi-v0.22.1) - 2026-12-07
 
 ### Other
