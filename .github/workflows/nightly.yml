@@ -19,7 +19,8 @@ name: Nightly
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
 # `audio-quality` is here because of what it measures. It plays twenty-eight rows of
-# audio in real time, a minute each, which no merge gate should carry, and every
+# audio in real time, a minute each, and four more of audio beside a video ladder
+# through a bloated link, which no merge gate should carry, and every
 # number it grades is a timing one that moves with whatever else the runner is
 # doing. A per-PR arm would fail on unrelated load often enough to be ignored;
 # nightly it competes with nothing, and a regression surfaces a day late against
@@ -696,7 +697,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    # Twenty-eight rows at a minute each, plus the relay, CLI, and shaper built from source.
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # shaper built from source.
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -756,6 +758,15 @@ jobs:
       - name: Native audio quality
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test audio-quality --runtimes native
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # Audio beside a video ladder through a bloated downlink, reporting only: these
+      # nights are what its budgets get measured from.
+      - name: A/V under bufferbloat
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --av --duration 85 --capture
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
@@ -1052,7 +1063,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:

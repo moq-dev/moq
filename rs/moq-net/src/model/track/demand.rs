@@ -147,6 +147,52 @@ pub(super) struct Subscriptions {
 	/// The track's cache account, told the most urgent priority so its session sheds live
 	/// edges in delivery's order. Absent on a track with no account.
 	pub(super) account: Option<Arc<crate::model::cache::Track>>,
+	/// The subscriptions each connection holds, counted (see [`Audience`]).
+	audiences: BTreeMap<Audience, usize>,
+	/// Woken when that connection takes its first subscription or drops its last, apart from
+	/// [`Self::waiters`] so an allocator watching it never wakes for a range change, nor for
+	/// another connection. Held for a connection whose allocator watches the track.
+	seated: BTreeMap<Audience, kio::WaiterList>,
+}
+
+/// The connection a subscription serves, so a bandwidth allocator can tell its own readers
+/// from another connection's and from local ones.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Audience(u64);
+
+impl Audience {
+	/// A connection no subscription counts for yet.
+	// Only sessions adopt an audience.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn new() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+}
+
+/// Counts one subscription in its [`Audience`] while held.
+pub(super) struct Seat {
+	subscriptions: SubscriptionsLock,
+	audience: Audience,
+}
+
+impl Seat {
+	/// Count a subscription in `audience` on the track whose demand `subscriptions` is.
+	pub(super) fn new(subscriptions: SubscriptionsLock, audience: Audience) -> Self {
+		let mut wakes = subscriptions.lock().seat_in(audience, true);
+		wakes.wake();
+		Self {
+			subscriptions,
+			audience,
+		}
+	}
+}
+
+impl Drop for Seat {
+	fn drop(&mut self) {
+		let mut wakes = self.subscriptions.lock().seat_in(self.audience, false);
+		wakes.wake();
+	}
 }
 
 /// The readers waiting on one live join, counted under the `max` each waits with and the
@@ -433,6 +479,30 @@ impl Subscriptions {
 			}
 			_ => Default::default(),
 		}
+	}
+
+	/// Count a subscription in `audience`, or uncount one when not `seated`, waking the
+	/// audiences' watchers when `audience` gains its first or loses its last.
+	fn seat_in(&mut self, audience: Audience, seated: bool) -> kio::WaiterList {
+		let moved = match seated {
+			true => add(&mut self.audiences, audience),
+			false => remove(&mut self.audiences, audience),
+		};
+		match moved {
+			true => self.seated.remove(&audience).unwrap_or_default(),
+			false => Default::default(),
+		}
+	}
+
+	/// Whether `audience` holds a subscription, arming `waiter` for that to change.
+	pub(super) fn poll_seated(&mut self, audience: Audience, waiter: &kio::Waiter) -> bool {
+		if !self.seated.contains_key(&audience) {
+			// Drop the lists of connections nothing watches any more, which would otherwise
+			// stay for the track's life as sessions turn over.
+			self.seated.retain(|_, list| !list.is_empty());
+		}
+		waiter.register(self.seated.entry(audience).or_default());
+		self.audiences.contains_key(&audience)
 	}
 
 	/// Arm `waiter` for the next change to what [`Self::wanted`] reports, except a deferred
@@ -744,6 +814,9 @@ pub(in crate::model) struct Prefs {
 	registration: Registration,
 	/// See [`Subscription::history`].
 	pub history: bool,
+	/// When the ranges were last given, on the track's pool clock: a group that arrived since
+	/// may answer them, however old it is. See [`Preferences::opened`].
+	opened: crate::clock::Instant,
 }
 
 /// How a subscriber's preferences count in its track's demand.
@@ -790,6 +863,7 @@ impl Prefs {
 			restated: 0,
 			registration: Registration::Apart,
 			history: value.history,
+			opened: crate::clock::Instant::ZERO,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()), tick);
@@ -1051,6 +1125,14 @@ impl Prefs {
 	}
 }
 
+/// Whether any of `next` asks for groups none of `was` did: a range differing from one of `was`
+/// only in policy asks for nothing new. One that does moves [`Prefs::opened`].
+fn widens(was: &[Held], next: &[Held]) -> bool {
+	let span = |(range, placed): &Held| (range.start, range.end, *placed);
+	let was: std::collections::HashSet<_> = was.iter().map(span).collect();
+	next.iter().any(|held| !was.contains(&span(held)))
+}
+
 /// Clones share one contribution, including controls and pending subscriptions.
 #[derive(Clone)]
 pub(in crate::model) struct Preferences(Arc<Preference>);
@@ -1058,6 +1140,8 @@ pub(in crate::model) struct Preferences(Arc<Preference>);
 struct Preference {
 	value: kio::Producer<Prefs>,
 	subscriptions: Option<SubscriptionsLock>,
+	/// The track's pool, whose clock dates each change to the ranges.
+	pool: Option<crate::model::cache::PoolWeak>,
 }
 
 impl Registration {
@@ -1076,6 +1160,8 @@ impl Preferences {
 	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
+		let pool = state.cache.pool().downgrade();
+		let opened = state.cache.pool().now_wall();
 		let shaped = value.history && value.exact_bounded();
 		let reached = shaped && state.reached(&value);
 		// A logical track asks the copy serving it too, which holds what the front has not read.
@@ -1086,6 +1172,7 @@ impl Preferences {
 				.and_then(|routes| routes.serving())
 				.is_some_and(|copy| copy.reached(&value));
 		let mut value = Prefs::new(value, join_tick());
+		value.opened = opened;
 		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
@@ -1098,7 +1185,20 @@ impl Preferences {
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(value),
 			subscriptions,
+			pool: Some(pool),
 		}))
+	}
+
+	/// When this subscription last gave its ranges, at registration or a change to them since;
+	/// see [`TrackState::unfed_expired`].
+	pub(super) fn opened(&self) -> crate::clock::Instant {
+		self.0.value.read().opened
+	}
+
+	/// Now on the track's pool clock, for a change to the ranges.
+	fn now(&self) -> crate::clock::Instant {
+		(self.0.pool.as_ref().and_then(crate::model::cache::PoolWeak::upgrade))
+			.map_or(crate::clock::Instant::ZERO, |pool| pool.now_wall())
 	}
 
 	/// Judge a history read again once its track resolved, as one registered while the
@@ -1150,6 +1250,7 @@ impl Preferences {
 	}
 
 	fn replace(&self, next: Subscription, retune: bool) -> crate::Result<()> {
+		let now = self.now();
 		let mut value = self.0.value.write().map_err(|_| crate::Error::Closed)?;
 		let old = value.held();
 		let contribution = value.contribution();
@@ -1165,6 +1266,7 @@ impl Preferences {
 		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
+		let widened = widens(&old, &new);
 		// Found before taking the lock every subscriber shares. A history read joins the demand
 		// with whatever it changes to.
 		let registered = (value.registration != Registration::Apart).then_some(contribution);
@@ -1178,6 +1280,9 @@ impl Preferences {
 			.as_ref()
 			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
 		value.registration = Registration::joined(&wakes);
+		if widened {
+			value.opened = now;
+		}
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1189,6 +1294,7 @@ impl Preferences {
 	/// Apply `edit`, costing the ranges it names: see [`Edit`]. A key retired that isn't held
 	/// is ignored, and a key added again replaces its range.
 	pub(in crate::model) fn edit(&self, edit: Edit) -> crate::Result<()> {
+		let now = self.now();
 		let mut value = self.0.value.write().map_err(|_| crate::Error::Closed)?;
 		let contribution = value.contribution();
 		if edit.retire.is_empty() && edit.add.is_empty() {
@@ -1216,6 +1322,11 @@ impl Preferences {
 		}
 		if !touched.is_empty() {
 			value.touched(touched);
+		}
+		// Judged against only the ranges the edit retired or replaced, so a range retired and
+		// added back asks for nothing new, and the edit costs only the keys it names.
+		if widens(&gone, &came) {
+			value.opened = now;
 		}
 		let next = value.contribution();
 		// A history read joins the demand with whatever it changes to.
@@ -1296,6 +1407,7 @@ impl From<Subscription> for Preferences {
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(Prefs::new(value, 0)),
 			subscriptions: None,
+			pool: None,
 		}))
 	}
 }

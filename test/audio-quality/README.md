@@ -17,6 +17,7 @@ just test audio-quality --out ~/runs/after                     # keep the run di
 just test audio-quality --enforce                              # fail on the budgets
 just test audio-quality --profiles bursty --capture --out ~/runs/burst # keep arrival evidence
 just test audio-quality --replays                              # the replays only, in seconds
+just test audio-quality --av --duration 85                     # audio beside a video ladder, bloated
 ```
 
 The matrix is runtime x codec x profile: 14 browser rows and 14 [native rows](#native-rows), about 35
@@ -105,10 +106,59 @@ in what the native player does:
 These rows grade end-to-end budgets with real device noise in them. They do not compare the two
 players' target series, so a difference in totals alone says nothing about the estimator.
 
+## A/V rows
+
+`--av` plays audio beside video through a bloated downlink instead of the tone alone: whether audio
+outlives video's congestion, and how the picture freezes, recovers, and climbs down and back up its
+ladder. Two profiles, each in both codecs, in the browser only (the native player plays no video):
+
+| Profile | Downlink, timed from shaper startup | Delay |
+| --- | --- | --- |
+| `av-bloat` | 4 Mbit/s behind a 1 s queue, 450 kbit/s from 30 s to 45 s | auto |
+| `av-staircase` | 4 Mbit/s behind a 1 s queue, then 1 Mbit/s at 30 s, 450 kbit/s at 42 s, 1 Mbit/s at 54 s, 4 Mbit/s at 66 s | auto |
+
+The profiles are files under [`profiles/`](profiles), with 10 ms each way. Each low stair has room
+for audio and the next rung down but not the rung above, behind a queue that fills to a second of
+wait and drops the rest, as a bloated link does, rather than random loss. `--duration` must exceed a
+profile's last change, and 85 s (the default with an A/V profile) leaves the staircase about twenty
+seconds to climb back. Each first change comes at 30 s, past the driver's 20 s startup allowance
+plus the warmup, so a slow start never voids the row.
+
+The publisher sends media QA's pattern, as its native publisher does (`run_native_media` in
+[`../interop/interop.sh`](../interop/interop.sh)): ffmpeg's frame counter and sweeping bar as three
+constant-rate H.264 rungs (640x480 at 1.2 Mbit/s, 480x360 at 500 kbit/s, 320x240 at 200 kbit/s, one
+keyframe a second), beside its stepped tone at 128 kbit/s, in one fMP4 into `moq import`. Constant
+rate is what makes each rung's advertised bitrate what it costs on the wire. The page shows the
+player at the top rung's size, since the player never picks a rendition larger than it is shown.
+
+The audio metrics are the tone rows'. The probe also records every picture the canvas paints, with
+the audio playhead at that instant, and the analysis places the profile's rate changes on the page's
+clock from the shaper's start, which `run.sh` stamps in `shaper-<tag>.start`. A picture's rung is
+the advertised height nearest its own. From those (`src/video.ts`):
+
+- `video_freezes`: gaps between pictures longer than two frame intervals, and a last picture held
+  that long at the window's end. `video_freeze_ms` sums them, with the longest as `max`.
+- `video_skew_ms`: each picture's gap to audio as it went up, the audio playhead minus its timestamp.
+  Positive is video behind.
+- `video_recover_ms`: after each rise in the rate, until video first played two seconds without a
+  freeze; one that never did before the next change lasts to it.
+- `video_downgrade_ms`: after each fall that leaves no room for the rung playing plus audio, until the
+  first picture of a rung that fits. A lower rung that still overflows the link does not end it, and
+  one that never came lasts to the next change.
+- `video_upgrade_ms`: after each rise with room for the top rung plus audio, until its first picture.
+- `video_switches`: changes of rung between pictures.
+- `video_reversals`: oscillation, the most times within one rate step the rung turned back the way
+  it came, counted from the rung playing as the rate changed. A clean step has none, however many
+  rungs it walks.
+
+A rate change before the graded window voids the row, since nothing measured what it did. The
+nightly job runs these rows reporting only: `budgets.json` has no A/V row until seven nights have
+measured one by its note's rule, and an A/V row with no budget would fail an enforced run.
+
 ## Diagnosing live rows
 
-Every browser sample includes the current PROBE RTT, Sync's network buffer, and the selected
-rendition's advertised jitter and delay. These distinguish a target increase caused by the
+Every browser sample includes the current PROBE RTT and receive estimate, Sync's network buffer,
+the selected video rendition, and the selected audio rendition's advertised jitter and delay. These distinguish a target increase caused by the
 transport from one declared by the publisher. The final page environment keeps the full audio
 configuration.
 
@@ -374,7 +424,8 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 | `shaper` | It exited nonzero (a configured impairment never acted), left no report, or forwarded nothing to the player. |
 | `transport` | The session negotiated something other than WebTransport. |
 | `clock` | The render clock (the AudioContext's, or the native device's) was unreadable or ran more than 1% off the viewer's from first audio on. |
-| `window` | No audio after the warmup. |
+| `window` | No audio after the warmup, or an A/V row's rate changed before the graded window began. |
+| `video` | An A/V row put up no picture in its graded window. |
 | `driver` | The player never reached a session and first audio within 20 s, failed mid-row, did not exit cleanly on Ctrl-C (which includes `--metrics` falling behind its device), or the driver threw. |
 
 ## Budgets
@@ -410,6 +461,7 @@ run.sh                 builds, starts the relay and publishers, runs each row be
 ../lib/pulse.py        the native rows' private PulseAudio null sink
 record.sh              records traces/, by hand
 relay.toml             anonymous relay, self-signed cert
+profiles/              the A/V rows' shaper profiles
 budgets.json           a ceiling per metric per row
 traces/                recorded arrivals, one replay profile each
 clients/js/
@@ -418,6 +470,7 @@ clients/js/
   src/tap.ts               the listening worklet (tap-worklet.ts, quantum.ts)
   src/schema.ts            the metric contract
   src/analyze.ts           samples to a summary, unit tested
+  src/video.ts             the A/V rows' pictures to their video metrics, unit tested
   driver.ts                one row in headless Chromium, and its void checks
   native.ts                one row of `moq play --metrics`, and its void checks
   recorder.html mic.html   the recorder and the microphone publisher (src/recorder.ts, src/mic.ts)
@@ -437,6 +490,6 @@ the profiles now include the fork's batch, step, and order-preserving jitter tre
 
 ## Not covered
 
-Safari and Firefox, native playback on macOS and Windows, video, and perceptual scoring: the grade
-is glitches and latency, not an opinion about how it sounds. A real microphone is covered
+Safari and Firefox, native playback on macOS and Windows, native video, and perceptual scoring: the
+grade is glitches and latency, not an opinion about how it sounds or looks. A real microphone is covered
 only by the hand-recorded `relay-mic` trace, not by any live row.

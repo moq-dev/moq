@@ -657,6 +657,26 @@ impl Window {
 		placed.chain(unplaced)
 	}
 
+	/// Whether group `key` is read through ranges that end alone: the window ends, or every placed
+	/// span reading it does. A range not placed yet reads nothing until it is, so it neither
+	/// counts nor exempts.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn reads_bounded(&self, key: u64) -> bool {
+		if self.end().is_some() {
+			return true;
+		}
+		let mut covered = false;
+		for span in self.spans.values() {
+			if span.groups.as_ref().is_some_and(|groups| groups.contains(&key)) {
+				if span.end.is_none() {
+					return false;
+				}
+				covered = true;
+			}
+		}
+		covered
+	}
+
 	/// The ranges covering group `key`, by key, each with the budget `range` of its key gives: a
 	/// range not yet placed may cover any group up to its end, as in [`Self::budget`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
