@@ -716,8 +716,10 @@ impl Producer {
 			self.in_flight.clear();
 		}
 		if let Err(err) = encoder.encode(samples) {
-			// The encoder restarted, dropping the packets these stamps were held for.
+			// The encoder restarted, dropping the packets these stamps were held for, and its
+			// next packet starts a new stream a decoder must not run on into.
 			self.in_flight.clear();
+			self.pending_discontinuity = true;
 			return Err(err);
 		}
 		self.publish_ready(Some(stamp))?;

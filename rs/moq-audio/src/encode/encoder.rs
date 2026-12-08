@@ -467,8 +467,9 @@ impl Encoder {
 	/// [`Producer`](super::Producer) handles format conversion and resampling
 	/// before calling this; for direct use, the caller does the same.
 	///
-	/// A codec error restarts the stream, dropping the packets the codec held for
-	/// earlier frames, so the next packet is the next frame's.
+	/// A codec error restarts the stream, as one from [`flush`](Self::flush)
+	/// does, dropping the packets the codec held for earlier frames, so the
+	/// next packet is the next frame's.
 	pub fn encode(&mut self, pcm: &[f32]) -> Result<(), Error> {
 		let expected = self.frame_size * self.codec_channels() as usize;
 		if pcm.len() != expected {
@@ -503,7 +504,11 @@ impl Encoder {
 	/// and PCM drop nothing. Reach for this at a boundary the packets have to
 	/// respect, and for [`finish`](Self::finish) at the end of the stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
-		self.backend.flush()?;
+		if let Err(err) = self.backend.flush() {
+			// As in `encode`: restart rather than leave the codec's count of owed packets stale.
+			self.reset();
+			return Err(err);
+		}
 		// An AAC backend ends its stream here, so a `finish` right after owes no drain. libopus
 		// runs on, its lookahead still to drain.
 		if self.config.codec == Codec::Aac {
