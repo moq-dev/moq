@@ -57,7 +57,6 @@ impl Identity {
 ///
 /// Only protocol sessions should call this; applications name identities via
 /// [`Identity::random`] or parsing.
-#[doc(hidden)]
 pub fn minted() -> Identity {
 	Identity {
 		text: random().into(),
@@ -69,7 +68,6 @@ pub fn minted() -> Identity {
 ///
 /// Only wire decoders should call this; applications parse named identities via
 /// [`FromStr`].
-#[doc(hidden)]
 pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
 	Ok(Identity {
 		minted,
