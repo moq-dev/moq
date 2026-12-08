@@ -27,4 +27,4 @@ Public API: new `moq-watch` crate (additive). Wire: none.
 
 ## Related
 
-- [Native audio playout is a library](/quest/m3/audio-playout-library.md) - provides the shared audio placement type `moq-watch` uses
+- [Native audio playout is a library](/doc/lib/rs/moq-audio.md) - provides the shared audio placement type `moq-watch` uses

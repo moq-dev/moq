@@ -19,6 +19,7 @@ capture or playback is enabled.
 | `encode` | PCM to Opus (mono or stereo, tuned for voice or music) or raw PCM. On Windows, Media Foundation adds AAC-LC in mono, stereo, or 5.1, at the rates and bitrates its encoder offers (Windows N needs the Media Feature Pack) |
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
+| `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
 | `bus` | Routes sources into several mixes, each with its own meter and mix-minus, advanced on the caller's clock |
 
@@ -78,6 +79,16 @@ A `decode::Consumer` drops a packet its codec rejects (truncated, corrupt, or us
 feature the codec lacks) and reads on, so one bad packet costs only its own media:
 it warns once per run of rejected packets and counts them in `Stats::errors`. Every
 error `read` returns ends the track.
+
+A `playout::Playout` places a `decode::Consumer`'s audio where a
+`moq_mux::sync::Producer` says it is due, so audio and video share one clock. It
+holds the track's jitter target on that clock, fills short holes with silence and
+skips long ones, plays a declared silence as comfort noise until the next utterance
+is due, and resumes a replacement track where the one it replaces ended. It writes
+through `playout::Mix` to a bus a program clock advances, or to a
+`playback::Engine`, or to any `playout::Output`. A `playout::Control` sets its
+catalog delay and retires it, and a `playout::Observer` reads where it is
+sounding, its running counters, and each utterance after a declared silence.
 
 Playback writes never block: samples that do not fit are dropped and
 reported, and retrying them would only add latency. Voice activity is read off the Opus
