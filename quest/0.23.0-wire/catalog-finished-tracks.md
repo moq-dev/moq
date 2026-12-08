@@ -75,7 +75,9 @@ Publisher (`rs/moq-mux`):
   only when a live track has replaced its rendition, so MSF readers never pick
   a finished track over its live replacement (`js/watch/src/msf.ts` selects an
   MSF track without reading `isLive`, so marking it `isLive: false` would not
-  stop that). A finished entry with no live replacement stays listed, so an MSF
+  stop that). A finished entry keeps its reserved name, so a replacement can't
+  match it by name: a live entry of the same kind (video, audio, text, or data)
+  replaces it. A finished entry with no live replacement stays listed, so an MSF
   Watch client joining during an fMP4 import's `--linger` still finds its
   tracks.
 
