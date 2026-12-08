@@ -174,12 +174,15 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 	);
 }
 
-/// A report counting `packets` packets of `payload` SRT payload bytes each, the way
-/// kodecs-srt does: IPv4, UDP, and SRT headers included.
+/// A report counting `packets` data packets of `payload` SRT payload bytes each, the way
+/// kodecs-srt does: IPv4, UDP, and SRT headers included, one of them NAKed.
 fn report(packets: u64, payload: u64) -> SocketStatistics {
 	let mut stats = SocketStatistics::default();
 	stats.tx_all_packets = packets;
 	stats.tx_all_bytes = packets * (payload + 44);
+	stats.tx_data = packets;
+	stats.tx_bytes = packets * (payload + 44);
+	stats.tx_loss_data = 1;
 	stats.rx_all_packets = 2 * packets;
 	stats.rx_all_bytes = 2 * packets * (payload + 44);
 	stats
@@ -193,13 +196,56 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	let mut short = SocketStatistics::default();
 	short.tx_all_bytes = 10;
 	short.tx_all_packets = 1;
-	record(futures::stream::iter([report(2, 1316), short]), wire.clone()).await;
-	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
+	let reports = [report(2, 1316), short];
+	record(futures::stream::iter(reports), wire.clone(), MediaDirection::Send, drop).await;
+	assert_eq!((wire.sent_bytes(), wire.received_bytes(), wire.lost_bytes()), (0, 0, 0));
 
-	record(futures::stream::iter([report(2, 1316), report(3, 1316)]), wire.clone()).await;
+	let reports = [report(2, 1316), report(3, 1316)];
+	record(futures::stream::iter(reports), wire.clone(), MediaDirection::Send, drop).await;
 	// 16 bytes of SRT header per packet, and nothing of IP or UDP.
 	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
 	assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
+	// The NAKed packet weighs the mean data packet.
+	assert_eq!(wire.lost_bytes(), 1316 + 16);
+}
+
+/// A packet the receiver NAKed counts as lost whether or not the sender sent it again: one
+/// given up as too late to play is never retransmitted.
+#[test]
+fn lost_bytes_count_naked_packets_not_retransmissions() {
+	let mut stats = report(10, 1316);
+	stats.tx_loss_data = 4;
+	stats.tx_retransmit_data = 1;
+	stats.tx_dropped_data = 3;
+	assert_eq!(lost_bytes(&stats), 4 * (1316 + 16));
+	assert_eq!(lost_bytes(&SocketStatistics::default()), 0);
+}
+
+/// A report `secs` into a connection that has found `lost` gaps so far.
+fn gaps_at(secs: u64, lost: u64) -> SocketStatistics {
+	let mut stats = SocketStatistics::default();
+	stats.elapsed_time = Duration::from_secs(secs);
+	stats.rx_loss_data = lost;
+	stats
+}
+
+/// A connection logs its health once an interval has passed since the last line, counting
+/// since that line, and once more for what is left when it ends.
+#[tokio::test]
+async fn health_is_logged_per_interval_and_at_the_end() {
+	let reports = [1, 5, 6, 9, 10, 11]
+		.into_iter()
+		.zip([1, 3, 4, 4, 7, 9])
+		.map(|(secs, lost)| gaps_at(secs, lost));
+	let mut lost = Vec::new();
+	record(
+		futures::stream::iter(reports),
+		Wire::new(),
+		MediaDirection::Receive,
+		|health| lost.push(health.lost),
+	)
+	.await;
+	assert_eq!(lost, [3, 4, 2]);
 }
 
 /// A play's connection counts at least the SRT packets of the payload it sent.
@@ -227,7 +273,10 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	let mut receiver = caller.await.unwrap();
 
 	let (sent, received) = (Wire::new(), Wire::new());
-	let tracking = [track(&sender, sent.clone()), track(&receiver, received.clone())];
+	let tracking = [
+		track(&sender, sent.clone(), MediaDirection::Send, "wire-test"),
+		track(&receiver, received.clone(), MediaDirection::Receive, "wire-test"),
+	];
 	let mut sender_reports = sender.statistics();
 	let mut receiver_reports = receiver.statistics();
 	for _ in 0..MESSAGES {
@@ -287,6 +336,129 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	assert!(received.received_bytes() >= MESSAGES * (PAYLOAD + 16));
 	// The receiver answers with control packets alone.
 	assert!(sent.received_bytes() < sent.sent_bytes());
+}
+
+/// A play's two ends at `latency`, its sender's packets crossing a shaper that holds them to
+/// `rate`, with the server that accepted it.
+async fn shaped_play(
+	latency: Duration,
+	rate: moq_shaper::Rate,
+) -> (Server, Connection, Connection, moq_shaper::Shaper) {
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency })
+		.await
+		.unwrap();
+	let shaper = moq_shaper::Shaper::bind(moq_shaper::Config {
+		bind: "127.0.0.1:0".parse().unwrap(),
+		target: server.local_addr(),
+		seed: 1,
+		up: moq_shaper::Profile::default(),
+		down: moq_shaper::Profile {
+			rate: Some(rate),
+			..Default::default()
+		},
+	})
+	.await
+	.unwrap();
+	let caller = tokio::spawn(call(shaper.addr(), "#!::r=health,m=request", latency));
+	let Some(Request::Play(play)) = server.accept().await else {
+		panic!("m=request must create a play request");
+	};
+	let sender = play.0.request.accept(None).await.unwrap().unwrap();
+	(server, sender, caller.await.unwrap(), shaper)
+}
+
+/// Send `messages` packets at once into the shaper's queue, and wait for it to overflow.
+async fn overflow(sender: &mut Connection, shaper: &moq_shaper::Shaper, messages: usize) {
+	let burst = shaper.burst(moq_shaper::ingress::Direction::Down).unwrap();
+	for _ in 0..messages {
+		sender
+			.send(kio::clock::now(), Bytes::from(vec![7; SRT_PAYLOAD]))
+			.await
+			.unwrap();
+	}
+	kio::clock::timeout(Duration::from_secs(10), burst.completed())
+		.await
+		.expect("the shaper's queue never filled")
+		.unwrap();
+	assert!(shaper.stats().down.overflowed > 0, "the shaper dropped nothing");
+}
+
+/// The first report from `reports` that `ready` accepts, as `direction`'s health so far.
+async fn health_once(
+	direction: MediaDirection,
+	mut reports: watch::Receiver<SocketStatistics>,
+	ready: impl FnMut(&SocketStatistics) -> bool,
+) -> Health {
+	let report = kio::clock::timeout(Duration::from_secs(10), reports.wait_for(ready))
+		.await
+		.expect("no report got there")
+		.expect("the connection ended first")
+		.clone();
+	Health::between(direction, &SocketStatistics::default(), &report)
+}
+
+/// With a latency long enough to repair an overflowed queue, both ends count the losses and
+/// retransmissions, the sender's wire counts the bytes it lost, and its health line names the
+/// feed.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_long_latency_repairs_what_a_full_queue_dropped() {
+	kio::clock::host_time(); // real SRT sockets
+	const MESSAGES: usize = 200;
+	let rate = moq_shaper::Rate {
+		bits_per_second: 20_000_000,
+		burst: 16_000,
+		queue: Duration::from_millis(10),
+	};
+	let (_server, mut sender, mut receiver, shaper) = shaped_play(Duration::from_secs(1), rate).await;
+	let wire = Wire::new();
+	let tracking = track(&sender, wire.clone(), MediaDirection::Send, "health");
+	overflow(&mut sender, &shaper, MESSAGES).await;
+	for _ in 0..MESSAGES {
+		kio::clock::timeout(Duration::from_secs(3), receiver.recv())
+			.await
+			.expect("the receiver stalled")
+			.expect("the sender closed early");
+	}
+
+	let received = health_once(MediaDirection::Receive, receiver.statistics(), |stats| {
+		stats.rx_unique_data + stats.rx_retransmit_data >= MESSAGES as u64
+	})
+	.await;
+	assert!(received.lost > 0 && received.retransmitted > 0, "{received:?}");
+	assert!(received.rtt.is_some(), "the receiver measured no round trip");
+	let sent = health_once(MediaDirection::Send, sender.statistics(), |stats| {
+		stats.tx_retransmit_data > 0
+	})
+	.await;
+	assert!(sent.lost > 0 && sent.rtt.is_some(), "{sent:?}");
+
+	drop((sender, receiver));
+	tracking.await.unwrap();
+	assert!(wire.lost_bytes() > 0 && wire.lost_bytes() < wire.sent_bytes());
+	assert!(logs_contain("path=health"), "the health line names no feed");
+	assert!(logs_contain("SRT link health"));
+}
+
+/// A short latency behind a link far slower than the media cannot repair what the queue
+/// dropped in time, so the receiver gives packets up as too late to play.
+#[tokio::test]
+async fn a_short_latency_behind_a_slow_link_gives_packets_up() {
+	kio::clock::host_time(); // real SRT sockets
+	let rate = moq_shaper::Rate {
+		bits_per_second: 1_000_000,
+		burst: 4_000,
+		queue: Duration::from_millis(10),
+	};
+	let (_server, mut sender, mut receiver, shaper) = shaped_play(LATENCY, rate).await;
+	let reports = receiver.statistics();
+	// A receiver counts what it gives up only as it plays out.
+	let playout = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+	overflow(&mut sender, &shaper, 200).await;
+
+	let received = health_once(MediaDirection::Receive, reports, |stats| stats.rx_dropped_data > 0).await;
+	assert!(received.too_late > 0 && received.lost > 0, "{received:?}");
+	playout.abort();
 }
 
 /// One muxer frame of `payload` bytes at `micros` of media time.
@@ -1022,7 +1194,6 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 
 	let mut server = loopback().await;
 	let addr = server.local_addr();
-	let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let now = kodecs_srt::Instant::ZERO;
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
@@ -1032,9 +1203,17 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 		(8, &[0; 4], CoreRejectReason::Group),
 	];
 	for (extension, body, expected) in cases {
+		// The listener remembers two callers per address for minutes after they end.
+		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let settings = ConnInitSettings::try_from(options(LATENCY)).unwrap();
 		let stream_id = "#!::r=feature,m=publish".parse().unwrap();
-		let connect = Connect::new(addr, socket.local_addr().unwrap().ip(), settings, Some(stream_id));
+		let connect = Connect::new(
+			addr,
+			socket.local_addr().unwrap().ip(),
+			settings,
+			Some(stream_id),
+			&mut rand::rng(),
+		);
 		let (connect, (induction, _)) = connect.start();
 		let mut datagram = Vec::new();
 		induction.serialize(&mut datagram);

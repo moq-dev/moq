@@ -123,9 +123,10 @@
 //! * `wire_lost` / `cwnd_blocked_us` / `pacing_blocked_us` ([`Presence`]): cumulative
 //!   sent transport bytes declared lost, and microseconds the label's connections had
 //!   data ready to send held back by a full congestion window or by the pacer, read
-//!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
-//!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
-//!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
+//!   from the same counters, or from what an SRT receiver NAKed. Loss lands on the label
+//!   and tier current when the transport declares it, so after a retag it need not be part
+//!   of that row's `wire_tx`; summed over a node and a window longer than a retag, lost
+//!   bytes over `wire_tx` is the loss rate.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -747,7 +748,7 @@ pub struct Presence {
 	pub wire_rx: u64,
 	/// Cumulative sent transport bytes declared lost, counted where the loss is declared, so a
 	/// retagged session's loss may land on a row whose `wire_tx` never held those bytes.
-	// Zero on every transport but QUIC, so a zero stays off the wire like the credit counters.
+	// Zero on every transport but QUIC and SRT, so a zero stays off the wire like the credit counters.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub wire_lost: u64,
 	/// Cumulative times a connection's write blocked with all the peer's connection-level

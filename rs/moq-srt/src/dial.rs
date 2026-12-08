@@ -69,7 +69,12 @@ impl Client {
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
 		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
-		let tracking = track(&socket, export.wire.clone());
+		let tracking = track(
+			&socket,
+			export.wire.clone(),
+			MediaDirection::Send,
+			export.broadcast.as_str(),
+		);
 		let options = crate::ts::Options {
 			latency: socket.settings().send_tsbpd_latency,
 			follow: export.follow,
@@ -97,7 +102,7 @@ impl Client {
 			passphrase,
 		} = import;
 		let socket = self.call(Mode::Request, passphrase.as_ref()).await?;
-		let tracking = track(&socket, wire);
+		let tracking = track(&socket, wire, MediaDirection::Receive, broadcast.as_str());
 		settled(
 			tracking,
 			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),

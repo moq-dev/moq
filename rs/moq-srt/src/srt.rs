@@ -173,20 +173,6 @@ async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> Receiv
 	Ok((packet, from))
 }
 
-/// The reason a handshake refusal carries: SRT puts it in the handshake type field, a big-endian
-/// `i32` 36 bytes in (16 of header, then version, encryption and extension, sequence number,
-/// MSS, and flow window), which kodecs-srt doesn't expose on its packets.
-fn refusal(packet: &Packet) -> Option<RejectReason> {
-	let mut bytes = Vec::new();
-	packet.serialize(&mut bytes);
-	// A handshake is control type 0.
-	if bytes.get(..2)? != [0x80, 0] {
-		return None;
-	}
-	let shake = i32::from_be_bytes(bytes.get(36..40)?.try_into().ok()?);
-	RejectReason::try_from(shake).ok()
-}
-
 /// Serialize one packet into `buffer` and send it, logging a failure: the protocol recovers
 /// from a lost datagram.
 async fn send(socket: &UdpSocket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
@@ -361,7 +347,7 @@ impl Listener {
 		let (responses_tx, responses) = mpsc::unbounded_channel();
 		let clock = Clock::start();
 		let task = ListenerTask {
-			listener: MultiplexListener::new(clock.now(), local_addr, settings),
+			listener: MultiplexListener::new(clock.now(), local_addr, settings, &mut rand::rng()),
 			clock,
 			socket,
 			ipv6: local_addr.is_ipv6(),
@@ -443,18 +429,12 @@ impl ListenerTask {
 						}
 					}
 				}
-				Action::RejectConnection(session, packet) => {
+				Action::RejectConnection(session, reason, packet) => {
 					self.asked.remove(&session);
-					let reason = packet.as_ref().and_then(|(packet, _)| refusal(packet));
-					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session)
-						&& let Some(reason) = reason
-					{
+					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(Err(reason));
 					}
-					match packet {
-						Some(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
-						None => Ok(()),
-					}
+					send(&self.socket, &mut out, &packet).await.map_err(drop)
 				}
 				Action::OpenConnection(session, opened) => {
 					let (packet, connection) = *opened;
@@ -546,7 +526,7 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 	let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
 	let socket = Arc::new(UdpSocket::bind(local).await?);
 	let clock = Clock::start();
-	let connect = Connect::new(remote, local.ip(), settings, Some(stream_id));
+	let connect = Connect::new(remote, local.ip(), settings, Some(stream_id), &mut rand::rng());
 
 	let ipv6 = local.is_ipv6();
 	let handshake = async {
@@ -580,7 +560,7 @@ pub(crate) async fn call(remote: SocketAddr, stream_id: StreamId, options: Socke
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(TICK);
-					let _ = send(&socket, &mut out, &conclusion.retransmit()).await;
+					let _ = send(&socket, &mut out, &conclusion.retransmit(clock.now())).await;
 				}
 				packet = receive(&socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
 					ConclusionStep::Connected(connection) => return Ok(connection),

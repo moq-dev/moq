@@ -638,6 +638,12 @@ rec {
                 || ("x86" == target."arch" or null)
               );
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         devDependencies = [
           {
@@ -649,6 +655,7 @@ rec {
         features = {
           "zeroize" = [ "dep:zeroize" ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "aes-kw" = rec {
         crateName = "aes-kw";
@@ -664,6 +671,12 @@ rec {
             name = "aes";
             packageId = "aes";
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "default" = [ "oid" ];
@@ -673,6 +686,7 @@ rec {
             "aes/zeroize"
           ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "ahash" = rec {
         crateName = "ahash";
@@ -3618,10 +3632,17 @@ rec {
             name = "hybrid-array";
             packageId = "hybrid-array";
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "zeroize" = [ "dep:zeroize" ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "block2 0.5.1" = rec {
         crateName = "block2";
@@ -4752,6 +4773,12 @@ rec {
             name = "inout";
             packageId = "inout";
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "blobby" = [ "dep:blobby" ];
@@ -4770,6 +4797,7 @@ rec {
         resolvedDefaultFeatures = [
           "block-buffer"
           "stream-wrapper"
+          "zeroize"
         ];
       };
       "clack-common" = rec {
@@ -6730,6 +6758,7 @@ rec {
           "rand_core" = [ "dep:rand_core" ];
           "zeroize" = [ "hybrid-array/zeroize" ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "ctor" = rec {
         crateName = "ctor";
@@ -6802,6 +6831,7 @@ rec {
           "block-padding" = [ "cipher/block-padding" ];
           "zeroize" = [ "cipher/zeroize" ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "ctutils" = rec {
         crateName = "ctutils";
@@ -12956,6 +12986,12 @@ rec {
             packageId = "typenum";
             features = [ "const-generics" ];
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "arbitrary" = [ "dep:arbitrary" ];
@@ -12966,6 +13002,7 @@ rec {
           "zerocopy" = [ "dep:zerocopy" ];
           "zeroize" = [ "dep:zeroize" ];
         };
+        resolvedDefaultFeatures = [ "zeroize" ];
       };
       "hyper" = rec {
         crateName = "hyper";
@@ -15299,22 +15336,6 @@ rec {
           "use_pem"
         ];
       };
-      "keyed_priority_queue" = rec {
-        crateName = "keyed_priority_queue";
-        version = "0.4.2";
-        edition = "2021";
-        sha256 = "03b452v0b56xa8msf1hvn087qcmayipz4wq1kmgswi1fmcyqkrsf";
-        authors = [
-          "AngelicosPhosphoros <xuzin.timur@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.14.2";
-          }
-        ];
-
-      };
       "khronos-egl" = rec {
         crateName = "khronos-egl";
         version = "6.0.0";
@@ -15794,9 +15815,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.4.1";
+        version = "0.5.0";
         edition = "2024";
-        sha256 = "0dzp23ld08ma57b7rd1z0czqx6wr4xs1g7xbwxbgysmhvvzb1sjk";
+        sha256 = "023986cpansik4drwg3ss1yx9v2g90nrrxqhd8b6d9xdq2brbg3h";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15805,11 +15826,13 @@ rec {
           {
             name = "aes";
             packageId = "aes";
+            features = [ "zeroize" ];
           }
           {
             name = "aes-kw";
             packageId = "aes-kw";
             usesDefaultFeatures = false;
+            features = [ "zeroize" ];
           }
           {
             name = "array-init";
@@ -15828,12 +15851,19 @@ rec {
             packageId = "bytes";
           }
           {
+            name = "chacha20";
+            packageId = "chacha20";
+            usesDefaultFeatures = false;
+            features = [ "rng" ];
+          }
+          {
             name = "cipher";
             packageId = "cipher";
           }
           {
             name = "ctr";
             packageId = "ctr";
+            features = [ "zeroize" ];
           }
           {
             name = "derive_more";
@@ -15847,8 +15877,8 @@ rec {
             ];
           }
           {
-            name = "keyed_priority_queue";
-            packageId = "keyed_priority_queue";
+            name = "hmac";
+            packageId = "hmac";
           }
           {
             name = "pbkdf2";
@@ -15873,6 +15903,10 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
+          }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
           }
         ];
         features = {
@@ -21182,6 +21216,10 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
@@ -21200,6 +21238,11 @@ rec {
             name = "hang";
             packageId = "hang";
             features = [ "async" ];
+          }
+          {
+            name = "moq-shaper";
+            packageId = "moq-shaper";
+            features = [ "test" ];
           }
           {
             name = "tracing-subscriber";
@@ -49855,7 +49898,7 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
             optional = true;
             usesDefaultFeatures = false;
             target =
@@ -61868,6 +61911,12 @@ rec {
             features = [ "std" ];
           }
           {
+            name = "block-buffer";
+            packageId = "block-buffer 0.12.1";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
+          }
+          {
             name = "block2";
             packageId = "block2 0.6.2";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -61961,8 +62010,16 @@ rec {
           {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
+            rename = "crypto-common-c65f7effa3be6d31";
             usesDefaultFeatures = false;
             features = [ "std" ];
+          }
+          {
+            name = "crypto-common";
+            packageId = "crypto-common 0.2.2";
+            rename = "crypto-common-6f8ce4dd05d13bba";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
           }
           {
             name = "der";
@@ -62158,39 +62215,42 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
+            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "std"
               "sys_rng"
@@ -62208,6 +62268,12 @@ rec {
           {
             name = "hex";
             packageId = "hex";
+          }
+          {
+            name = "hybrid-array";
+            packageId = "hybrid-array";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
           }
           {
             name = "hyper";
@@ -63355,6 +63421,12 @@ rec {
             features = [ "std" ];
           }
           {
+            name = "block-buffer";
+            packageId = "block-buffer 0.12.1";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
+          }
+          {
             name = "block2";
             packageId = "block2 0.6.2";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -63454,8 +63526,16 @@ rec {
           {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
+            rename = "crypto-common-c65f7effa3be6d31";
             usesDefaultFeatures = false;
             features = [ "std" ];
+          }
+          {
+            name = "crypto-common";
+            packageId = "crypto-common 0.2.2";
+            rename = "crypto-common-6f8ce4dd05d13bba";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
           }
           {
             name = "der";
@@ -63669,39 +63749,42 @@ rec {
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.4.3";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "std"
-              "sys_rng"
-            ];
+            features = [ "std" ];
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.3.4";
+            rename = "getrandom-468e82937335b1c9";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "getrandom";
             packageId = "getrandom 0.4.3";
+            rename = "getrandom-9fbad63c4bcf4a8f";
             usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "std"
               "sys_rng"
@@ -63719,6 +63802,12 @@ rec {
           {
             name = "hex";
             packageId = "hex";
+          }
+          {
+            name = "hybrid-array";
+            packageId = "hybrid-array";
+            usesDefaultFeatures = false;
+            features = [ "zeroize" ];
           }
           {
             name = "hyper";

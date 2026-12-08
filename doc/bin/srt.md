@@ -60,3 +60,10 @@ buffer. So the catalog's `sync.clock`, and the HLS `PROGRAM-DATE-TIME` derived
 from it, sit earlier by the receive latency than an arrival-time clock would.
 This holds for every program under `--program all` too. Frame timestamps are
 unchanged.
+
+Each connection logs `SRT link health` at `info` every 5 s and once more as it
+ends, for the way it carries media: the smoothed `rtt`; the packets `lost`,
+`retransmitted`, and given up `too_late` since the line before; and the media
+`buffered` against the negotiated `latency`. A loss SRT repairs in time shows as
+`retransmitted` with `too_late` at 0. `too_late` is the count that means the
+output has a hole: on a receiver, the latency is too short for the link.

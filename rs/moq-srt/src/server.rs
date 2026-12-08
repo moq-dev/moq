@@ -170,13 +170,86 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
 }
 
+/// The SRT bytes of the data packets a sender found lost, NAKed whether or not it then sent
+/// them again: SRT counts a sender's losses in packets only, so each one weighs the mean data
+/// packet, as libsrt estimates a receiver's lost bytes.
+fn lost_bytes(stats: &SocketStatistics) -> u64 {
+	let data = u128::from(srt_bytes(stats.tx_bytes, stats.tx_data));
+	let lost = u128::from(stats.tx_loss_data) * data / u128::from(stats.tx_data.max(1));
+	u64::try_from(lost).unwrap_or(u64::MAX)
+}
+
+/// How often a connection logs its link health, so many connections don't flood the log.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What one direction of a connection did between two statistics reports: counts since the
+/// first, the rest as of the second.
+#[derive(Debug, PartialEq)]
+struct Health {
+	/// The smoothed round-trip time, once one is measured.
+	rtt: Option<Duration>,
+	/// Packets found missing: NAKed to a sender, gaps to a receiver.
+	lost: u64,
+	retransmitted: u64,
+	/// Packets given up as too late to play, the one count that means the output has a hole.
+	too_late: u64,
+	/// The span of media held in the buffer, against the latency the connection negotiated.
+	buffered: Duration,
+}
+
+impl Health {
+	fn log(&self) {
+		tracing::info!(
+			rtt = self.rtt.map(tracing::field::debug),
+			lost = self.lost,
+			retransmitted = self.retransmitted,
+			too_late = self.too_late,
+			buffered = ?self.buffered,
+			"SRT link health"
+		);
+	}
+
+	fn between(direction: MediaDirection, since: &SocketStatistics, now: &SocketStatistics) -> Self {
+		let count = |field: fn(&SocketStatistics) -> u64| field(now).saturating_sub(field(since));
+		match direction {
+			MediaDirection::Send => Self {
+				rtt: now.tx_average_rtt,
+				lost: count(|stats| stats.tx_loss_data),
+				retransmitted: count(|stats| stats.tx_retransmit_data),
+				too_late: count(|stats| stats.tx_dropped_data),
+				buffered: now.tx_buffered_time,
+			},
+			MediaDirection::Receive => Self {
+				rtt: now.rx_average_rtt,
+				lost: count(|stats| stats.rx_loss_data),
+				retransmitted: count(|stats| stats.rx_retransmit_data),
+				too_late: count(|stats| stats.rx_dropped_data),
+				buffered: now.rx_acknowledged_time,
+			},
+		}
+	}
+}
+
 /// Record `socket`'s cumulative wire bytes on `wire`, from each statistics report until its
-/// connection ends.
+/// connection ends, and log the health of its `direction` every [`HEALTH_INTERVAL`] and once
+/// more as it ends, in the `srt` span the feed's TS statistics carry for `path`.
 ///
 /// The task holds only the report stream, which ends with the connection, so it outlives
 /// neither the socket nor the wait for the last report.
-pub(crate) fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(record(reports(socket.statistics()), wire))
+pub(crate) fn track(
+	socket: &Connection,
+	wire: Wire,
+	direction: MediaDirection,
+	path: &str,
+) -> tokio::task::JoinHandle<()> {
+	let settings = socket.settings();
+	let latency = match direction {
+		MediaDirection::Send => settings.send_tsbpd_latency,
+		MediaDirection::Receive => settings.recv_tsbpd_latency,
+	};
+	let span = tracing::info_span!("srt", %path, peer = %settings.remote, ?direction, ?latency);
+	let log = move |health: Health| span.in_scope(|| health.log());
+	tokio::spawn(record(reports(socket.statistics()), wire, direction, log))
 }
 
 /// Each report a connection's statistics take, ending with the connection's final one.
@@ -199,10 +272,28 @@ pub(crate) async fn settled<T>(tracking: tokio::task::JoinHandle<()>, serve: imp
 	result
 }
 
-async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire: Wire) {
+/// Apply each report to `wire`, and hand `log` the `direction`'s health every
+/// [`HEALTH_INTERVAL`] and once more for what is left when the reports end.
+async fn record(
+	mut reports: impl Stream<Item = SocketStatistics> + Unpin,
+	wire: Wire,
+	direction: MediaDirection,
+	mut log: impl FnMut(Health),
+) {
+	let mut logged = SocketStatistics::default();
+	let mut last = None;
 	while let Some(stats) = reports.next().await {
 		wire.set_sent_bytes(srt_bytes(stats.tx_all_bytes, stats.tx_all_packets));
 		wire.set_received_bytes(srt_bytes(stats.rx_all_bytes, stats.rx_all_packets));
+		wire.set_lost_bytes(lost_bytes(&stats));
+		if stats.elapsed_time.saturating_sub(logged.elapsed_time) >= HEALTH_INTERVAL {
+			log(Health::between(direction, &logged, &stats));
+			logged = stats.clone();
+		}
+		last = Some(stats);
+	}
+	if let Some(last) = last.filter(|last| *last != logged) {
+		log(Health::between(direction, &logged, &last));
 	}
 }
 
@@ -448,7 +539,7 @@ impl Published {
 		} = self;
 		let latency = socket.settings().recv_tsbpd_latency;
 		tracing::info!(%peer, path = %broadcast, ?latency, encrypted, "SRT publish accepted");
-		let tracking = track(&socket, wire);
+		let tracking = track(&socket, wire, MediaDirection::Receive, broadcast.as_str());
 		settled(
 			tracking,
 			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
@@ -539,7 +630,12 @@ impl Played {
 			peer,
 			encrypted,
 		} = self;
-		let tracking = track(&socket, export.wire.clone());
+		let tracking = track(
+			&socket,
+			export.wire.clone(),
+			MediaDirection::Send,
+			export.broadcast.as_str(),
+		);
 		let send_latency = socket.settings().send_tsbpd_latency;
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
 		let options = crate::ts::Options {
@@ -571,7 +667,8 @@ pub struct Import<'a> {
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
-	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
+	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP, and the
+	/// data packets the peer NAKed as lost bytes.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
@@ -613,7 +710,8 @@ pub struct Export<'a> {
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
-	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
+	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP, and the
+	/// data packets the peer NAKed as lost bytes.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
