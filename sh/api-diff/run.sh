@@ -89,7 +89,7 @@ compare() {
 # one is documented again alone on both sides without it: in the shared builds, a
 # dependent that enables it would unify it in.
 rust() {
-    local name kinds lib id path index version features status log target private public dir result
+    local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
     local -A released=() isolated=() isolated_released=()
     local manifest=$out/rust/baseline/Cargo.toml
@@ -202,8 +202,12 @@ rust() {
                 # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
                 # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
                 # moq-net 0.22.2, which re-exports them too, is published.
-                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 ]] &&
-                    ! grep -E '^--- failure ' "$log" | grep -qvE '^--- failure [a-z_]+_missing: '; then
+                # Only item-level lints fire on a crate move; member-level ones (methods,
+                # variants, fields) still read as a break. Test empty output, not `grep -q`,
+                # which exits early and lets SIGPIPE under pipefail fake a match.
+                other=$(grep -E '^--- failure ' "$log" |
+                    grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
+                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 && -z $other ]]; then
                     result=re-exported
                 fi
                 row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
