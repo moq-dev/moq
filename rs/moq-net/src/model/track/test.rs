@@ -4,6 +4,8 @@ use crate::frame::Frame;
 use crate::test_tracing::count_drop_warnings;
 use std::time::Duration;
 
+mod kept;
+
 /// Mint a track for tests with a default parent broadcast, since tracks are
 /// normally born from a [`broadcast::Producer`]. `None` is an untimed track with no
 /// publisher max age.
