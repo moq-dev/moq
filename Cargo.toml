@@ -235,8 +235,10 @@ slab = "0.4.12"
 socket2 = "0.6"
 # default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
 str0m = { version = "0.26", default-features = false }
-# The benchmark harness, a git dependency until its first crates.io release.
-swole = { git = "https://github.com/kixel-ai/swole" }
+# The benchmark harness, a git dependency at the flake's swole runner revision
+# (swole's runner refuses another release's harness). The rev keeps crate2nix
+# from reusing a stale source hash when a bump keeps swole's version.
+swole = { git = "https://github.com/kixel-ai/swole", rev = "e231929f3e1ebf64e76d79ff19837999b02a17ae" }
 tempfile = "3"
 thiserror = "2"
 time = "0.3"

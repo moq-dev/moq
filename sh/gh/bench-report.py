@@ -65,15 +65,18 @@ def write(path, entries):
 
 
 def swole_reports(directory):
-    """Each label's swole `--report`, by the label its file is named for."""
+    """Each label's swole `--report`, by the label its file is named for.
+
+    swole's `bench` reports are schema version 2; `quick` and `sim` stay at 1.
+    """
     paths = sorted((directory / "swole").glob("*.json"))
     if not paths:
         raise ValueError(f"no swole reports in {directory / 'swole'}")
     reports = {}
     for path in paths:
         data = json.loads(path.read_text())
-        if data.get("schema_version") != 1 or data.get("mode") != "bench":
-            raise ValueError(f"not a swole bench report of schema version 1: {path}")
+        if data.get("schema_version") != 2 or data.get("mode") != "bench":
+            raise ValueError(f"not a swole bench report of schema version 2: {path}")
         reports[path.stem] = data
     return reports
 

@@ -291,7 +291,7 @@ class ReportTest(unittest.TestCase):
 
     def swole(self, label, benchmarks, base=None):
         """Write a label's swole `--report` with {name: (base_ns, head_ns, (value, lower, upper))}."""
-        report = {"schema_version": 1, "mode": "bench", "fingerprint": "x86_64-1a2b3c4d5e6f", "host": []}
+        report = {"schema_version": 2, "mode": "bench", "fingerprint": "x86_64-1a2b3c4d5e6f", "host": []}
         if base is not None:
             report["base"] = base
         report["benchmarks"] = {}
@@ -333,7 +333,7 @@ class ReportTest(unittest.TestCase):
         self.swole("uring-udp_uring", {"rs/moq-uring/benches/udp_uring.rs::send": (5, None, None)})
         with self.assertRaises(ValueError):
             report.rust(self.root)
-        for data in ({"schema_version": 2, "mode": "bench"}, {"schema_version": 1, "mode": "sim"}):
+        for data in ({"schema_version": 1, "mode": "bench"}, {"schema_version": 2, "mode": "sim"}):
             (self.root / "swole" / "uring-udp_uring.json").write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 report.rust(self.root)
