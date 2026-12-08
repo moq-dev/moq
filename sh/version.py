@@ -170,7 +170,7 @@ def lock_version(root, package):
 
 
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
-PHASES = (None, "additive", "api", "wire")
+PHASES = (None, "additive", "breaking")
 
 
 def check(root, config):

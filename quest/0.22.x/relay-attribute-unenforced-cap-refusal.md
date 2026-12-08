@@ -28,7 +28,7 @@ Public API: additive `#[non_exhaustive]` `moq_relay::auth::Error::Unenforced` va
 
 ## Related
 
-- [Carry bounded application refusal detail through moq-auth and moq-relay](/quest/0.22.x-later/auth-forbidden-detail.md) - touches the same auth/refusals modules
+- [Carry bounded application refusal detail through moq-auth and moq-relay](/quest/0.22.x/auth-forbidden-detail.md) - touches the same auth/refusals modules
 
 ## Closes
 

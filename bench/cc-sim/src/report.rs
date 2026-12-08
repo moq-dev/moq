@@ -159,7 +159,7 @@ fn late(frames: &[&Frames]) -> String {
 /// state, twice on one seed and fails loud unless both runs match exactly
 pub fn replay() {
 	let mut variants = Variant::ALL.to_vec();
-	variants.push(Variant::KuicBbr3 { probe: true });
+	variants.push(Variant::KuicKbr { probe: true });
 	let jobs: Vec<(Variant, usize)> = variants.iter().flat_map(|&v| [(v, 0), (v, 1)]).collect();
 	let runs = parallel(&jobs, |&(v, _)| simulcast(v, SEEDS[0], false));
 	for (pair, variant) in runs.chunks(2).zip(&variants) {
@@ -314,7 +314,7 @@ pub fn scorecard() -> String {
 	writeln!(w, "### App-limited live media (ProbeRTT skip)\n").unwrap();
 	writeln!(
 		w,
-		"A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, for 60 s at 40 ms RTT over a 16x BDP queue. Frame delay runs from the write until the server read the frame's last byte, over the frames that arrived; late frames missed the {} ms deadline or never arrived, dropped when their group was reset {} s after its last frame. Standing queue: the median over each second after warmup of the least queueing delay any packet met. The control shares the queue with a CUBIC upload, so kuic BBR3 must still enter ProbeRTT.\n",
+		"A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, for 60 s at 40 ms RTT over a 16x BDP queue. Frame delay runs from the write until the server read the frame's last byte, over the frames that arrived; late frames missed the {} ms deadline or never arrived, dropped when their group was reset {} s after its last frame. Standing queue: the median over each second after warmup of the least queueing delay any packet met. The control shares the queue with a CUBIC upload, so kuic KBR must still enter ProbeRTT.\n",
 		workload::DEADLINE.as_millis(),
 		workload::EXPIRY.as_secs()
 	)
@@ -364,7 +364,7 @@ pub fn scorecard() -> String {
 	)
 	.unwrap();
 	let mut probing = variants.to_vec();
-	probing.insert(1, Variant::KuicBbr3 { probe: true });
+	probing.insert(1, Variant::KuicKbr { probe: true });
 	for (title, competing) in [("Alone", false), ("Beside a CUBIC upload", true)] {
 		writeln!(w, "#### {title}\n").unwrap();
 		writeln!(w, "| Stack | Rung from | Down | Up | Overhead | Frame p99 (ms) | Late | Competitor share |\n|---|---|---|---|---|---|---|---|").unwrap();

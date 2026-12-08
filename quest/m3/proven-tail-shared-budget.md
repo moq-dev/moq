@@ -17,3 +17,7 @@ Recommended: when the pool still owes debt after its evictable groups, pick the 
 Open: whether the JS side, which bills no pool today, needs a budget at all, or only an aggregate run cap per session.
 
 Tests: in Rust and JS, two proven tails over the pool target lead to only the costlier subscription ending with a retryable error, after which the pool is back within target.
+
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle whether JS `@moq/net` uses a shared pool budget or an aggregate per-session run cap and how Rust ranks proven tails without scanning all tails, rewriting Goal and Tests to match if JS takes a per-session cap instead of the shared budget (verify: settled design is recorded in Plan and this wait is deleted).

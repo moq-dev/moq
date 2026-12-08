@@ -177,14 +177,14 @@ try {
 		return git("rev-parse", "HEAD");
 	};
 	git("init", "-q", "-b", "release");
-	const base = commit("release", "api");
+	const base = commit("release", "breaking");
 	git("checkout", "-q", "-b", "main");
-	const mainApi = commit("main api", "api");
+	const mainBreaking = commit("main breaking", "breaking");
 	git("checkout", "-q", "-b", "additive", base);
 	const mainAdditive = commit("main additive", "additive");
 	git("checkout", "-q", "-b", "backport", base);
-	const backport = commit("backport", "api");
-	git("update-ref", "refs/remotes/origin/main", mainApi);
+	const backport = commit("backport", "breaking");
+	git("update-ref", "refs/remotes/origin/main", mainBreaking);
 	git("branch", "-f", "main", mainAdditive);
 	const bin = join(apiRepo, ".bin");
 	Bun.spawnSync(["mkdir", bin]);
@@ -202,12 +202,12 @@ try {
 		return run.stdout.toString().trim();
 	};
 	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainApi)), "api-diff", "a cut in the API phase only reports");
+	assert.equal(diff(merge(mainBreaking)), "api-diff", "a cut in the breaking phase only reports");
 	git("update-ref", "refs/remotes/origin/main", mainAdditive);
 	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
 	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
 	assert.equal(
-		diff(() => git("cherry-pick", mainApi)),
+		diff(() => git("cherry-pick", mainBreaking)),
 		"api-diff --deny",
 		"a single-parent group, even of main's change, denies",
 	);
