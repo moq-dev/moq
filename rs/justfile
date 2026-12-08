@@ -77,7 +77,7 @@ lint *args:
     ) & pids+=($!)
     # Name the regeneration itself, since Dependabot's hand-edited pins land here.
     (
-        cargo hakari generate --diff || { echo "error: cargo hakari generate --diff failed; if it printed a diff, rs/workspace-hack is stale: run \`cargo hakari generate\`" >&2; exit 1; }
+        cargo hakari generate --diff || { echo "error: cargo hakari generate --diff failed; if it printed a diff, rs/workspace-hack is stale: run \`cargo hakari generate\`, then \`just rs cargo-nix\`" >&2; exit 1; }
     ) & pids+=($!)
     # The Verus proofs build in their own workspaces, whose lockfiles a version bump of a path
     # dependency such as kio leaves stale, and `verify` (nightly) refuses a stale one.

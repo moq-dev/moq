@@ -14,7 +14,7 @@ Verified state on `main`:
 
 Implementation guidance:
 - Add a reusable offline subcommand to `sh/version.py` (for example `sync-locks`) that discovers all workspace members from the root `Cargo.toml`'s `[workspace].members` (or `cargo metadata --no-deps --format-version 1`) so nested workspace crates such as `rs/kio/macros/Cargo.toml` (`kio-macros`, locked by `rs/moq-net/verify-verus/Cargo.lock`) are included alongside top-level `rs/*/Cargo.toml` members, and updates matching path-dependent `[[package]]` entries in every lockfile returned by `standalone_locks(root)`. Reading workspace member manifests directly avoids requiring Verus or network access for `rs/moq-net/verify-verus`.
-- Invoke the subcommand in `.github/workflows/release-rs.yml`'s regeneration step and stage/commit updated standalone `Cargo.lock` files alongside `Cargo.nix`.
+- Invoke the subcommand in `.github/workflows/release-rs.yml`'s regeneration step and stage/commit updated standalone `Cargo.lock` files alongside `rs/Cargo.nix` (the `release` backport keeps `nix/Cargo.nix` in its diff and commit pathspecs until a cut brings `rs/Cargo.nix` to `release`).
 - Add a unit test for `sh/version.py` verifying per-crate version syncing across standalone lockfiles without modifying external crates (entries with `source = `).
 - Note: `.github/workflows/release-rs.yml` runs on `release`, so backport to `release` after landing on `main` (or track the backport at the next additive cut).
 
