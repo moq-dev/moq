@@ -1764,11 +1764,15 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRInflightAtLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
-    /// We check at what prefix of packet did losses exceed `loss_thresh`
+    ///
+    /// We check at what prefix of the packet losses exceeded `loss_thresh`, clamping `lost_prefix`
+    /// at zero as Linux BBRv3's `bbr_inflight_hi_from_lost_skb` does when earlier losses already
+    /// crossed the threshold (otherwise a negative prefix pulls the bound below `inflight_prev`).
     fn inflight_at_loss(rate_sample: Sample, packet_size: u64) -> u64 {
         let inflight_prev = rate_sample.tx_in_flight.saturating_sub(packet_size) as f64;
         let lost_prev = rate_sample.lost.saturating_sub(packet_size) as f64;
-        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+        let lost_prefix =
+            ((LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH)).max(0.0);
         (inflight_prev + lost_prefix) as u64
     }
 
@@ -7066,8 +7070,9 @@ mod test {
                                     .lost
                                     .saturating_sub(lost.lost)
                                     .saturating_sub(MSS) as f64;
-                            let prefix =
-                                (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+                            let prefix = ((LOSS_THRESH * inflight_prev - lost_prev)
+                                / (1.0 - LOSS_THRESH))
+                                .max(0.0);
                             let txif = (inflight_prev + prefix) as u64;
                             let target = Ord::min(bbr.bdp, bbr.cwnd);
                             ep2 = Some((
@@ -9169,5 +9174,45 @@ mod test {
         sim.ack(t_probe + 12 * MS, first + 2..sim.pn, false);
         sim.round(t_probe + 15 * MS, 5, 10 * MS);
         assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Refill));
+    }
+
+    /// When earlier losses in the flight already exceeded `LOSS_THRESH`, `inflight_at_loss` clamps
+    /// `lost_prefix` at zero as Linux's `bbr_inflight_hi_from_lost_skb` does, returning
+    /// `inflight_prev` rather than pulling `inflight_longterm` below it (or to zero).
+    #[test]
+    fn inflight_at_loss_clamps_negative_prefix_at_zero() {
+        let mss = 1200u64;
+        // 4 prior lost packets (4800 B) out of 24000 B prior inflight (20% >> 2% threshold).
+        // Without the zero clamp, lost_prefix = (0.02*24000 - 4800)/0.98 = -4408, yielding 19591.
+        let sample = Sample {
+            delivery_rate: 0.0,
+            is_app_limited: false,
+            delivered: 0,
+            prior_delivered: 0,
+            rtt: Duration::ZERO,
+            tx_in_flight: 25_200,
+            lost: 6_000,
+        };
+        assert_eq!(Bbr3::inflight_at_loss(sample, mss), 24_000);
+
+        // Extreme burst where lost_prev == inflight_prev must still return inflight_prev, not 0.
+        let extreme = Sample {
+            tx_in_flight: 25_200,
+            lost: 25_200,
+            ..sample
+        };
+        assert_eq!(Bbr3::inflight_at_loss(extreme, mss), 24_000);
+
+        // When prior losses are below the threshold, the positive prefix still interpolates.
+        let below = Sample {
+            tx_in_flight: 101_200,
+            lost: 2_400, // lost_prev = 1200 < 0.02 * 100_000 = 2000
+            ..sample
+        };
+        let expected_prefix = (LOSS_THRESH * 100_000.0 - 1_200.0) / (1.0 - LOSS_THRESH);
+        assert_eq!(
+            Bbr3::inflight_at_loss(below, mss),
+            (100_000.0 + expected_prefix) as u64
+        );
     }
 }
