@@ -3,13 +3,19 @@ https://draft-18-interop.cloudflare.mediaoverquic.com:443 negotiated ALPN: moqt-
 peer SETUP options: vars=[] bytes=[]
 connected version=moq-transport-18
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-js-web-4185-31667.hang active=true
-subscribe start: id=2 broadcast=smoke-js-web-4185-31667.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-js-web-4185-31667.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-js-web-4185-31667.hang track=catalog.json
-error: timed out waiting for data
+announced: broadcast=smoke-js-web-4396-8517.hang active=true
+subscribe start: id=2 broadcast=smoke-js-web-4396-8517.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-js-web-4396-8517.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-js-web-4396-8517.hang track=catalog.json
+subscribe start: id=4 broadcast=smoke-js-web-4396-8517.hang track=video
+subscribe written: id=4 broadcast=smoke-js-web-4396-8517.hang track=video
+subscribe ok: id=4 broadcast=smoke-js-web-4396-8517.hang track=video
+joining fetch: id=6 group=597700
+joining FETCH failed, joining at the next whole group: joining FETCH refused: not_supported (code=3) FETCH is not supported
+dropping a group with no head: alias=4 group=597700 start=100000
+received 8727 bytes from smoke-js-web-4396-8517.hang
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-js-web-4185-31667.hang active=false
+announced: broadcast=smoke-js-web-4396-8517.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -43,4 +49,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=2 broadcast=smoke-js-web-4185-31667.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=4 broadcast=smoke-js-web-4396-8517.hang track=video error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-js-web-4396-8517.hang track=catalog.json error=remote error: 0 (connection error: closed)

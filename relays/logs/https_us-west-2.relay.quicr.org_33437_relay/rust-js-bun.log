@@ -3,21 +3,21 @@ https://us-west-2.relay.quicr.org:33437 negotiated ALPN: moqt-18
 peer SETUP options: vars=[] bytes=[0xf1:22B]
 connected version=moq-transport-18
 subscribe_namespace written: requestId=0
-announced: broadcast=smoke-rust-4185-29309.hang active=true
-subscribe start: id=2 broadcast=smoke-rust-4185-29309.hang track=catalog.json
-subscribe written: id=2 broadcast=smoke-rust-4185-29309.hang track=catalog.json
-subscribe ok: id=2 broadcast=smoke-rust-4185-29309.hang track=catalog.json
-joining fetch: id=4 group=10341
-subscribe start: id=6 broadcast=smoke-rust-4185-29309.hang track=0.avc3
-join head: group=10341 objects=1
-subscribe written: id=6 broadcast=smoke-rust-4185-29309.hang track=0.avc3
-subscribe ok: id=6 broadcast=smoke-rust-4185-29309.hang track=0.avc3
-joining fetch: id=8 group=65119
-received 6709 bytes from smoke-rust-4185-29309.hang
+announced: broadcast=smoke-rust-4396-11200.hang active=true
+subscribe start: id=2 broadcast=smoke-rust-4396-11200.hang track=catalog.json
+subscribe written: id=2 broadcast=smoke-rust-4396-11200.hang track=catalog.json
+subscribe ok: id=2 broadcast=smoke-rust-4396-11200.hang track=catalog.json
+joining fetch: id=4 group=10367
+subscribe start: id=6 broadcast=smoke-rust-4396-11200.hang track=0.avc3
+join head: group=10367 objects=1
+subscribe written: id=6 broadcast=smoke-rust-4396-11200.hang track=0.avc3
+subscribe ok: id=6 broadcast=smoke-rust-4396-11200.hang track=0.avc3
+joining fetch: id=8 group=63967
+received 6709 bytes from smoke-rust-4396-11200.hang
 a gap in the head cannot be stitched, joining at the next whole group
-dropping a group with no head: alias=5629206051518213051 group=65119 start=125306
+dropping a group with no head: alias=5964773634662952279 group=63967 start=158284
 subscribe_namespace error: connection error: closed (source=session)
-announced: broadcast=smoke-rust-4185-29309.hang active=false
+announced: broadcast=smoke-rust-4396-11200.hang active=false
 broadcast discovery failed; broadcasts resolve on request only. WebTransportError {
   source: "session",
   streamErrorCode: null,
@@ -51,5 +51,5 @@ broadcast discovery failed; broadcasts resolve on request only. WebTransportErro
   DATA_CLONE_ERR: 25,
   toString: [Function: toString],
 }
-subscribe error: id=6 broadcast=smoke-rust-4185-29309.hang track=0.avc3 error=remote error: 0 (connection error: closed)
-subscribe error: id=2 broadcast=smoke-rust-4185-29309.hang track=catalog.json error=remote error: 0 (connection error: closed)
+subscribe error: id=6 broadcast=smoke-rust-4396-11200.hang track=0.avc3 error=remote error: 0 (connection error: closed)
+subscribe error: id=2 broadcast=smoke-rust-4396-11200.hang track=catalog.json error=remote error: 0 (connection error: closed)

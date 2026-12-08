@@ -1,18 +1,18 @@
-publishing smoke-js-web-4185-30225.hang (fake camera, vite) to https://moqx-main.ci.openmoq.org:4433/moq-relay
+publishing smoke-js-web-4396-10724.hang (fake camera, vite) to https://moqx-main.ci.openmoq.org:4433/moq-relay
 [page] negotiated protocol: moqt-18
 [page] https://moqx-main.ci.openmoq.org:4433 connected via WebTransport
 [page] https://moqx-main.ci.openmoq.org:4433 negotiated ALPN: moqt-18
+[page] peer SETUP options: vars=[0xa=100, 0x40b54=12632389549583332395] bytes=[0x7:24B]
 [page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
-[page] peer SETUP options: vars=[0xa=100, 0x40b54=17987954212572179497] bytes=[0x7:24B]
-[page] publish ok: broadcast=smoke-js-web-4185-30225.hang track=catalog.json
-[page] publish ok: broadcast=smoke-js-web-4185-30225.hang track=video
-[page] publish ok: broadcast=smoke-js-web-4185-30225.hang track=audio
-[page] publish done: broadcast=smoke-js-web-4185-30225.hang track=catalog.json
-[page] publish done: broadcast=smoke-js-web-4185-30225.hang track=audio
+[page] publish ok: broadcast=smoke-js-web-4396-10724.hang track=catalog.json
+[page] publish ok: broadcast=smoke-js-web-4396-10724.hang track=audio
+[page] publish ok: broadcast=smoke-js-web-4396-10724.hang track=video
+[page] publish done: broadcast=smoke-js-web-4396-10724.hang track=catalog.json
+[page] publish done: broadcast=smoke-js-web-4396-10724.hang track=audio
 [page] error processing bidi stream Stream: remote error: 1
-    at jt (http://localhost:44125/assets/index-Dwxun2QX.js:1:23775)
-    at http://localhost:44125/assets/index-Dwxun2QX.js:1:41641
-    at async #c (http://localhost:44125/assets/index-Dwxun2QX.js:1:41610)
-    at async Ur.done (http://localhost:44125/assets/index-Dwxun2QX.js:1:44146)
-    at async mi (http://localhost:44125/assets/connection-CHjRAAM4.js:1:29971)
-    at async #f (http://localhost:44125/assets/connection-CHjRAAM4.js:1:32053)
+    at jt (http://localhost:33451/assets/index-DyXZtlGF.js:1:23775)
+    at http://localhost:33451/assets/index-DyXZtlGF.js:1:41641
+    at async #c (http://localhost:33451/assets/index-DyXZtlGF.js:1:41610)
+    at async Ur.done (http://localhost:33451/assets/index-DyXZtlGF.js:1:44146)
+    at async mi (http://localhost:33451/assets/connection-uLIkDRAK.js:1:29971)
+    at async #f (http://localhost:33451/assets/connection-uLIkDRAK.js:1:32053)

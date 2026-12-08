@@ -1,3 +1,4 @@
+https://relay.moqt.research.skyway.io:443 WebTransport not open after 500ms; dialing a second
 https://relay.moqt.research.skyway.io:443 connected via WebTransport
 https://relay.moqt.research.skyway.io:443 negotiated ALPN: moqt-18
 peer SETUP options: vars=[] bytes=[0x7:8B, 0x1fff:0B]

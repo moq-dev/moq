@@ -1,12 +1,12 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
 [page] https://moqt.nokiaresearch.com:4443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001734us. Timeout:4s num_undecryptable_packets: 0 {}).
-[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000404us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4001733us. Timeout:4s num_undecryptable_packets: 0 {}).
+[page] Failed to establish a connection to https://moqt.nokiaresearch.com:4443/moq: net::ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT (No recent network activity after 4000585us. Timeout:4s num_undecryptable_packets: 0 {}).
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:43683/assets/index-Dwxun2QX.js:1:530895
-    at async y6 (http://localhost:43683/assets/index-Dwxun2QX.js:1:530754)
-    at async v6 (http://localhost:43683/assets/index-Dwxun2QX.js:1:529343)
-    at async h6 (http://localhost:43683/assets/index-Dwxun2QX.js:1:527928)
-    at async http://localhost:43683/assets/index-Dwxun2QX.js:1:628341
-decoded 0 frames from smoke-rust-4185-18990.hang (vite)
+    at http://localhost:36381/assets/index-DyXZtlGF.js:1:530885
+    at async y6 (http://localhost:36381/assets/index-DyXZtlGF.js:1:530744)
+    at async v6 (http://localhost:36381/assets/index-DyXZtlGF.js:1:529333)
+    at async h6 (http://localhost:36381/assets/index-DyXZtlGF.js:1:527918)
+    at async http://localhost:36381/assets/index-DyXZtlGF.js:1:628327
+decoded 0 frames from smoke-rust-4396-14997.hang (vite)
