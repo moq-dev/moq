@@ -93,6 +93,7 @@ impl Datagrams<'_> {
 		// We use the conservative overhead bound for any packet number, reducing the budget by at
 		// most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
 		// datagrams to suffer avoidable packet loss.
+		// A path the peer issued no connection ID for yet counts the longest it could
 		let cid_len = self.rem_cids.map_or(MAX_CID_SIZE, |cids| cids.active().len());
 		let overhead = self.data.overhead_1rtt(cid_len, None);
 		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
