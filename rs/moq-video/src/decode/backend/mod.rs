@@ -37,6 +37,10 @@ pub(crate) mod probe;
 #[cfg(feature = "vpx")]
 mod vpx;
 
+#[cfg(any(apple, test))]
+#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+mod reorder;
+
 #[cfg(apple)]
 mod videotoolbox;
 
