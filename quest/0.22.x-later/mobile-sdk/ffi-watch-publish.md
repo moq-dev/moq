@@ -6,10 +6,11 @@
 
 ## Plan
 
-- Enable `moq-watch` and `moq-publish` (including opt-in capture/playback on mobile and desktop targets) behind `rs/moq-ffi` features and expose `MoqWatchPlayer` and `MoqPublishBroadcast` (plus config/state/stats/device records and native frame/surface delivery) through UniFFI.
+- Wire `moq-watch` and `moq-publish` (including capture and playback features on iOS, macOS, Android, and desktop targets) into `rs/moq-ffi`, and enable those features in the published mobile FFI binary build scripts (XCFramework and Android JNI `.so` builds, which currently build only with `openh264`) so apps adding opt-in `MoqUI` or `moq-ui` get working capture and playback out of the prebuilt artifacts without requiring a local Rust toolchain. Keep `MoqUI` and `moq-ui` opt-in UI packages.
+- Expose `MoqWatchPlayer` and `MoqPublishBroadcast` (plus config/state/stats/device records and native frame/surface delivery) through UniFFI.
 - Mirror the new `watch` and `publish` submodules consistently across `swift/` (`Watch`, `Publish`), `kt/` (`dev.moq.watch`, `dev.moq.publish`), `py/` (`moq.watch`, `moq.publish`), `go/` (`moq.dev/moq/watch`, `moq.dev/moq/publish`), `dart/` (`package:moq/watch.dart`, `package:moq/publish.dart`), and `cpp/` (`moq::Watch*`, `moq::Publish*`), following `doc/lib/layers.md` and `rs/moq-ffi/AGENTS.md`.
 - Support linking a `Watch.Player`'s audio playback canceller into a `Publish.Broadcast` for full-duplex AEC, updating viewport dimensions for ABR, toggling pause/mute/delay/rotation, and observing broadcast status and stats asynchronously.
-- Verify with cross-language integration tests (`just test interop --all`) publishing and watching a loopback broadcast through the new bindings.
+- Verify with cross-language integration tests (`just test interop --all`) publishing and watching a loopback broadcast through the new bindings, plus mobile XCFramework/JNI artifact build checks.
 
 Public API: additive `watch` and `publish` modules across `moq-ffi` and every language wrapper. Wire: none.
 

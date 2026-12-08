@@ -8,7 +8,7 @@
 
 Decided 2026-12-07 (maintainer, `/quest-plan`): ✅ adopt pure-Rust `kodecs-aac` and `kodecs-ac3` in `moq-audio` for Linux AAC encoding and AC-3/E-AC-3 decoding (rejected: FFmpeg `libavcodec`; `fdk-aac`; leaving Linux Opus -> AAC unsupported).
 
-- Add `kodecs-aac` and `kodecs-ac3` workspace dependencies in `Cargo.toml` and wire them into `rs/moq-audio/src/aac.rs`, `encode/`, and `decode/` (keeping AudioToolbox on Apple and Media Foundation on Windows as platform defaults where preferred, with `kodecs-aac`/`kodecs-ac3` providing full Linux and cross-platform software support).
+- Add `kodecs-aac` and `kodecs-ac3` workspace dependencies in `Cargo.toml` and wire them into `rs/moq-audio/src/aac.rs`, `encode/`, and `decode/` (keeping native Media Foundation on Windows and AudioToolbox on Apple wherever implemented, with `kodecs-aac`/`kodecs-ac3` providing full Linux and cross-platform software support).
 - Verify `moq-transcode` end-to-end on Linux for Opus -> AAC-LC (exported cleanly through `moq export hls` and `moq export rtmp`) and AC-3/E-AC-3 -> Opus and AAC-LC (ingested from MPEG-TS fixtures).
 - Add audio quality, framing (`AudioSpecificConfig` + raw AUs), multichannel layout, and malformed-input tests in `rs/moq-audio` and `rs/moq-transcode`.
 
@@ -21,4 +21,4 @@ Public API: additive codec availability on Linux (no breaking signatures). Wire:
 
 ## Required
 
-- [JIT audio transcoding in moq-transcode (AAC to Opus and platform AAC)](/quest/0.22.x-later/transcode-broadcast/audio-rungs.md) - provides the audio rung pipeline in `moq-transcode`
+- [JIT audio transcoding in moq-transcode (AAC to Opus and Windows AAC)](/quest/0.22.x-later/transcode-broadcast/audio-rungs.md) - provides the audio rung pipeline in `moq-transcode`

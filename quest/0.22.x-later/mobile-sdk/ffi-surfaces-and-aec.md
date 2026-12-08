@@ -6,11 +6,9 @@
 
 ## Plan
 
-- Remove the Apple-only `HAS_SURFACE` gate in `rs/moq-ffi/src/video.rs:1259`: expose `Surface::HardwareBuffer` (`AHardwareBuffer` pointer with safe lifetime/release handle) on Android alongside `CVPixelBuffer` on Apple.
-- Add zero-copy native surface input to `MoqVideoProducer` (`CVPixelBuffer` on Apple, native `Surface`/`HardwareBuffer` on Android) without breaking the existing CPU `Vec<u8>` path.
-- Expose `moq_audio::aec::Processor` (AEC3/NS/AGC2), `moq_audio::bus` (`Bus`, `Strip`, `Mix`, `Minus`), and `moq_audio::Activity` in `rs/moq-ffi/src/audio.rs` and mirror the API across every UniFFI wrapper (`swift/`, `kt/`, `py/`, `go/`, `dart/`, `cpp/`, and `libmoq` per `AGENTS.md` Cross-Package Sync).
-- Respect `rs/moq-ffi/AGENTS.md`: keep new enum variants additive (no breaking changes to caller-read open enums during `phase = "additive"`).
-- Verify with host unit tests for AEC/bus bindings, Android/iOS compile checks, and `just test interop --all`.
+- Preserve the existing `MoqVideoSurface` sealed enum (`PixelBuffer`, `Unknown` in `rs/moq-ffi/src/video.rs:1033`) and `MoqVideoProducer` declaration (`rs/moq-ffi/src/video.rs:530`) unchanged while `version.json` is in `phase = "additive"`, because `sh/api-diff/breaks.awk` treats any added line inside an existing FFI declaration as a break and Kotlin callers with exhaustive `when` over `MoqVideoSurface` would fail to compile. Per `rs/moq-ffi/AGENTS.md:6`, decoded Android `Surface::HardwareBuffer` frames continue mapping to `MoqVideoSurface::Unknown` until the `0.23.0` API phase; expose Android `AHardwareBuffer` access through a new top-level UniFFI function/typed accessor returning an opaque release-managed handle, and expose zero-copy native surface encode input (`CVPixelBuffer` on Apple, native `Surface`/`HardwareBuffer` on Android) through a new additive UniFFI surface-producer object (matching the additive object pattern in `ios-screen-broadcast-extension.md`), without altering existing CPU `Vec<u8>` paths.
+- Expose `moq_audio::aec::Processor` (AEC3/NS/AGC2), `moq_audio::bus` (`Bus`, `Strip`, `Mix`, `Minus`), and `moq_audio::Activity` as new additive UniFFI objects/records in `rs/moq-ffi/src/audio.rs` and mirror the API across every UniFFI wrapper (`swift/`, `kt/`, `py/`, `go/`, `dart/`, `cpp/`, and `libmoq` per `AGENTS.md` Cross-Package Sync).
+- Verify with `just api-diff --deny` (confirming zero breaks), host unit tests for AEC/bus bindings, Android/iOS compile checks, and `just test interop --all`.
 
 Public API: additive types and methods in `moq-ffi` and all language bindings. Wire: none.
 

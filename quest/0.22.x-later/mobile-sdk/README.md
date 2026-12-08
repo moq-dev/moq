@@ -8,7 +8,7 @@ Mobile apps on iOS and Android can watch and publish MoQ broadcasts with drop-in
 
 Decided 2026-12-07 (maintainer, `/quest-plan`):
 
-- ✅ Shared Rust player and publisher crates (`rs/moq-watch` and `rs/moq-publish`) wrapped by `rs/moq-ffi`, with opt-in `MoqUI` (SwiftUI/UIKit) and `moq-ui` (Jetpack Compose/View) companion packages so core `Moq` and `dev.moq` stay headless and UI-framework-free (rejected: building synced Player/Publisher inside `moq-ffi` alone without reusable Rust crates; bundling UI framework deps inside core `Moq`/`dev.moq`; keeping `moq-ffi` low-level and reimplementing sync/ABR in Swift and Kotlin).
+- ✅ Shared Rust player and publisher crates (`rs/moq-watch` and `rs/moq-publish`) wrapped by `rs/moq-ffi`, with opt-in `MoqUI` (SwiftUI/UIKit/AppKit) and `moq-ui` (Jetpack Compose/View) companion packages so core `Moq` and `dev.moq` stay headless and UI-framework-free (rejected: building synced Player/Publisher inside `moq-ffi` alone without reusable Rust crates; bundling UI framework deps inside core `Moq`/`dev.moq`; keeping `moq-ffi` low-level and reimplementing sync/ABR in Swift and Kotlin).
 - ✅ Milestone `0.22.x-later` as Wave 2 patch-safe additive work (rejected: `0.24.0` next cycle).
 
 This epic README owns the final cross-platform verification and documentation once all children merge:
