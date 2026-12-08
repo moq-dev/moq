@@ -634,8 +634,6 @@ Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
 unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
 four crates; Drop).
 
-- `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
-  bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
   [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
@@ -673,7 +671,6 @@ New children:
   `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
 
 Owned elsewhere:
-- `Tests (test drill-sensitivity)`: [fills-never-asked](/quest/m3/ci/nightly/drill-fills-never-asked.md).
 - `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
   [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
 - Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
@@ -705,9 +702,8 @@ New children:
 - `Fuzz (session_lite)`: [a long max-age subscription costs work linear in history](/quest/m3/ci/nightly/fuzz-fill-history.md).
   Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
   `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
-- `Tests (test drill-sensitivity)`: [the backpressure drill misses subscriber-leaks-broadcasts](/quest/m3/ci/nightly/drill-leaks-broadcasts.md),
-  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595). `fills-never-asked` stays with
-  [its child](/quest/m3/ci/nightly/drill-fills-never-asked.md).
+- `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
+  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
 - `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
 - `Nightly (Relay session benchmarks)`: [moq-transport relay delivery](/quest/m3/ci/nightly/ietf-relay-delivery.md),

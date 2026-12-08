@@ -113,6 +113,8 @@ mod platform {
 /// wall time advances with the host's.
 #[cfg(feature = "runtime")]
 pub(crate) fn runtime_wall() -> Wall {
+	// Before the anchor: a resumed runtime counting from its own origin follows the host's too.
+	guard::wall_read();
 	// A paused runtime counting from its own origin shares no scale with the host's instants.
 	if let Some((instant, wall)) = paused::anchor() {
 		return wall.saturating_add(now().saturating_duration_since(instant));
@@ -127,6 +129,14 @@ pub(crate) fn runtime_wall() -> Wall {
 
 #[cfg(not(feature = "runtime"))]
 pub(crate) fn runtime_wall() -> Wall {
+	host_wall()
+}
+
+/// The host's wall time, read where a test asked for the ambient clock's.
+///
+/// Denied even on a paused runtime: a host capture reads the host's wall wherever it is read.
+pub(crate) fn host_wall() -> Wall {
+	guard::host_wall_read();
 	wall()
 }
 
@@ -230,23 +240,27 @@ impl Timer {
 	}
 }
 
-/// Let timers wait on the host clock in this process, as real I/O does: real sockets, devices, or processes.
+/// Let timers wait on, and wall reads come from, the host clock in this process, as real I/O
+/// does: real sockets, devices, or processes.
 ///
-/// With `KIO_DENY_HOST_TIMERS=1` in the environment, a timer that waits on the host clock
-/// exits the process with a failure unless it called this. It lasts for the process, which is one test
-/// under nextest.
+/// With `KIO_DENY_HOST_TIMERS=1` in the environment, a timer that waits on the host clock, and
+/// with `KIO_DENY_HOST_WALL=1`, a read of the ambient wall time that resolves to the host's,
+/// exits the process with a failure unless it called this. It lasts for the process, which is one test under nextest.
 pub fn host_time() {
-	#[cfg(feature = "runtime")]
 	guard::ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Fails a test whose timer waits on the host clock, switched on by the environment.
+/// Fails a test that waits on, or reads the wall time of, the host clock, each switched on by
+/// its own variable in the environment.
 ///
 /// Only the host backend waits in real time; paused tokio, the simulator, a
 /// [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
 /// queue all move only when told. A watchdog that its future beats never fires, so
 /// only waits that ran out count: a negative proof, a settle sleep, a real interval.
-#[cfg(feature = "runtime")]
+/// A wall read counts whenever it reaches the host's wall clock, since it then moves with the
+/// host rather than with the test's instants; a paused runtime's wall time starts from the host's
+/// but moves only with its instants. A [`Deadlines`](crate::clock::Deadlines) queue with no
+/// installed clock reads the host's too.
 mod guard {
 	use std::{
 		io::Write,
@@ -254,55 +268,102 @@ mod guard {
 			OnceLock,
 			atomic::{AtomicBool, Ordering},
 		},
-		time::Duration,
 	};
 
-	use super::host;
-
-	/// The variable that denies host timers, which the repository's test runner sets.
-	const VAR: &str = "KIO_DENY_HOST_TIMERS";
+	/// The variable that denies waits on the host clock, which the repository's test runner sets.
+	#[cfg(feature = "runtime")]
+	const TIMERS: &str = "KIO_DENY_HOST_TIMERS";
+	/// The variable that denies reads of the host's wall time.
+	const WALL: &str = "KIO_DENY_HOST_WALL";
 
 	pub(super) static ALLOWED: AtomicBool = AtomicBool::new(false);
 
-	fn denied() -> bool {
-		static DENIED: OnceLock<bool> = OnceLock::new();
-		*DENIED.get_or_init(|| match std::env::var_os(VAR) {
+	/// Whether `var` is set, read once per process.
+	fn set(var: &'static str, cell: &OnceLock<bool>) -> bool {
+		*cell.get_or_init(|| match std::env::var_os(var) {
 			None => false,
 			Some(value) if value == "1" => true,
-			Some(value) => panic!("{VAR} must be 1 or unset, not {value:?}"),
+			Some(value) => panic!("{var} must be 1 or unset, not {value:?}"),
 		})
 	}
 
 	/// Whether the calling runtime's tokio clock runs, as opposed to paused.
 	///
-	/// A paused clock reads the same until a pause or advance moves it, which cannot happen
-	/// mid-poll on the current-thread runtime pausing needs. A running one, resumed included,
-	/// moves whenever std's does.
+	/// A running clock, resumed included, moves with std's, so between two reads it moves by
+	/// no more than std's bracket around them. A paused clock moves only when an advance jumps
+	/// it to a timer deadline, which another thread reading a captured clock can observe
+	/// mid-read; such a jump is a whole timer tick, far wider than the bracket.
+	#[cfg(feature = "runtime")]
 	fn running() -> bool {
-		let first = host::Instant::now();
-		let std = std::time::Instant::now();
-		while std::time::Instant::now() == std {
+		let start = std::time::Instant::now();
+		let first = super::host::Instant::now();
+		let after = std::time::Instant::now();
+		while std::time::Instant::now() == after {
 			std::hint::spin_loop();
 		}
-		host::Instant::now() > first
+		let moved = super::host::Instant::now().saturating_duration_since(first);
+		!moved.is_zero() && moved <= start.elapsed()
+	}
+
+	/// Whether a use of the host clock that the environment `denied` fails this process.
+	fn denies(denied: bool) -> bool {
+		denied && !ALLOWED.load(Ordering::Relaxed)
+	}
+
+	fn wall_denied() -> bool {
+		static DENIED: OnceLock<bool> = OnceLock::new();
+		denies(set(WALL, &DENIED))
 	}
 
 	/// A host timer that waited `waited` fired.
-	pub(super) fn fired(waited: Duration) {
-		if !denied() || ALLOWED.load(Ordering::Relaxed) || !running() {
-			return;
+	#[cfg(feature = "runtime")]
+	pub(super) fn fired(waited: std::time::Duration) {
+		static DENIED: OnceLock<bool> = OnceLock::new();
+		if denies(set(TIMERS, &DENIED)) && running() {
+			exit(
+				TIMERS,
+				&format!("a {waited:?} timer fired on the host clock"),
+				"or await the event it waits for",
+			);
 		}
+	}
+
+	/// The ambient wall time was read, which is the host's unless the runtime is paused.
+	#[cfg(feature = "runtime")]
+	pub(super) fn wall_read() {
+		if wall_denied() && running() {
+			wall_exit();
+		}
+	}
+
+	/// The host's wall time was read.
+	pub(super) fn host_wall_read() {
+		if wall_denied() {
+			wall_exit();
+		}
+	}
+
+	fn wall_exit() -> ! {
+		exit(
+			WALL,
+			"the wall time was read from the host clock",
+			"(a `Deadlines` queue needs one installed, and a `Clock` captured outside it reads the \
+			 host's, so capture it inside), or take the wall time from the caller",
+		)
+	}
+
+	fn exit(var: &str, what: &str, instead: &str) -> ! {
 		// Exit rather than panic: a panic in a spawned task never reaches the test. Exit rather
 		// than abort: an abort hands the host's crash reporter (apport, systemd-coredump,
 		// ReportCrash) a core dump, which costs about a second each and serializes.
 		// Written to the handle, since libtest's capture of `eprintln!` dies with the process.
 		let _ = writeln!(
 			std::io::stderr(),
-			"kio: a {waited:?} timer fired on the host clock, which {VAR}=1 denies.\n\
+			"kio: {what}, which {var}=1 denies.\n\
 			 Run the test on a mocked clock (`#[tokio::test(start_paused = true)]`, `#[kio::test]`, \
-			 or `kio::clock::Manual`), or await the event it waits for. A test on real sockets, \
-			 devices, or processes calls `kio::clock::host_time()`, and clears {VAR} from \
-			 any process it spawns.\n{}",
+			 or `kio::clock::Manual`) {instead}. A test on \
+			 real sockets, devices, or processes calls `kio::clock::host_time()`, and clears \
+			 KIO_DENY_HOST_TIMERS and KIO_DENY_HOST_WALL from any process it spawns.\n{}",
 			std::backtrace::Backtrace::force_capture()
 		);
 		// libtest's exit code for a failed run.
@@ -466,6 +527,8 @@ mod tests {
 			assert!(near(captured), "{captured:?}");
 		});
 
+		// This half tests the host clock itself.
+		crate::clock::host_time();
 		let host = super::wall();
 		let ambient = crate::clock::wall();
 		assert!(ambient.saturating_duration_since(host) < Duration::from_secs(1));
@@ -592,11 +655,14 @@ mod tests {
 	/// Set in the child process [`guard`] starts, which runs the case itself.
 	const GUARD_CHILD: &str = "KIO_GUARD_TEST_CHILD";
 
-	/// Run `case` in a child process that denies host timers, and assert whether the guard
-	/// exited it. In that child, run `case` and return.
+	const TIMERS: Option<&str> = Some("KIO_DENY_HOST_TIMERS");
+	const WALL: Option<&str> = Some("KIO_DENY_HOST_WALL");
+
+	/// Run `case` in a child process that denies host timers and wall reads, and assert which
+	/// guard's variable exited it, if any. In that child, run `case` and return.
 	///
 	/// Call it from the test's own thread, which libtest names after the test.
-	fn guard(exits: bool, case: fn()) {
+	fn guard(exits: Option<&str>, case: fn()) {
 		if std::env::var_os(GUARD_CHILD).is_some() {
 			case();
 			return;
@@ -608,15 +674,18 @@ mod tests {
 		let output = std::process::Command::new(std::env::current_exe().unwrap())
 			.args([&test, "--exact", "--test-threads=1"])
 			.env("KIO_DENY_HOST_TIMERS", "1")
+			.env("KIO_DENY_HOST_WALL", "1")
 			.env(GUARD_CHILD, "1")
 			.output()
 			.unwrap();
 		let stdout = String::from_utf8_lossy(&output.stdout);
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		assert!(stdout.contains("running 1 test"), "no test named {test}: {stdout}");
-		let exited = stderr.contains("timer fired on the host clock");
+		let exited = ["KIO_DENY_HOST_TIMERS", "KIO_DENY_HOST_WALL"]
+			.into_iter()
+			.find(|var| stderr.contains(&format!("{var}=1 denies")));
 		// 101, not a signal: an abort would hand the host's crash reporter a core dump.
-		let code = if exited { 101 } else { 0 };
+		let code = if exited.is_some() { 101 } else { 0 };
 		assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
 		assert_eq!(exited, exits, "{stdout}{stderr}");
 	}
@@ -639,7 +708,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_wait_on_the_host_clock_exits() {
-		guard(true, || {
+		guard(TIMERS, || {
 			real().block_on(sleep_until_one_waits());
 		});
 	}
@@ -647,7 +716,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_real_interval_exits() {
-		guard(true, || {
+		guard(TIMERS, || {
 			real().block_on(async {
 				let mut interval = crate::clock::interval(Duration::from_millis(1));
 				interval.set_missed_tick_behavior(crate::clock::MissedTickBehavior::Delay);
@@ -663,7 +732,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_resumed_runtime_exits() {
-		guard(true, || {
+		guard(TIMERS, || {
 			tokio::runtime::Builder::new_current_thread()
 				.enable_time()
 				.start_paused(true)
@@ -680,7 +749,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_wait_in_a_spawned_task_exits() {
-		guard(true, || {
+		guard(TIMERS, || {
 			let runtime = real();
 			let task = runtime.spawn(sleep_until_one_waits());
 			// The task's panic would reach the test only through its handle.
@@ -692,7 +761,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn waits_that_never_run_out_pass() {
-		guard(false, || {
+		guard(None, || {
 			real().block_on(async {
 				crate::clock::interval(Duration::from_secs(1)).tick().await;
 				crate::clock::sleep(Duration::ZERO).await;
@@ -709,7 +778,7 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_paused_runtime_passes() {
-		guard(false, || {
+		guard(None, || {
 			tokio::runtime::Builder::new_current_thread()
 				.enable_time()
 				.start_paused(true)
@@ -722,9 +791,140 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn an_allowed_wait_passes() {
-		guard(false, || {
+		guard(None, || {
 			crate::clock::host_time();
 			real().block_on(async { crate::clock::sleep(Duration::from_millis(1)).await });
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_host_wall_read_exits() {
+		guard(WALL, || {
+			let _ = crate::clock::wall();
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_host_wall_read_on_a_running_runtime_exits() {
+		guard(WALL, || {
+			let _ = real().block_on(async { crate::clock::Clock::current().wall() });
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_host_wall_read_through_a_capture_exits() {
+		guard(WALL, || {
+			let deadlines = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+			let clock = {
+				let _entered = deadlines.enter();
+				crate::clock::Clock::current()
+			};
+			let _ = clock.wall();
+		});
+	}
+
+	/// A host capture reads the host's wall time even on a paused runtime.
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_host_capture_read_on_a_paused_runtime_exits() {
+		guard(WALL, || {
+			let clock = crate::clock::Clock::current();
+			tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.start_paused(true)
+				.build()
+				.unwrap()
+				.block_on(async {
+					let _ = clock.wall();
+				});
+		});
+	}
+
+	/// A resumed runtime counting from its own origin follows the host's wall time.
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_wall_read_on_a_resumed_runtime_exits() {
+		guard(WALL, || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.start_paused(true)
+				.build()
+				.unwrap()
+				.block_on(async {
+					let _ = crate::clock::now();
+					tokio::time::resume();
+					let _ = crate::clock::wall();
+				});
+		});
+	}
+
+	/// A queue with no installed clock reads the host's wall time.
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_wall_read_in_a_bare_queue_exits() {
+		guard(WALL, || {
+			let deadlines = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+			let _entered = deadlines.enter();
+			let _ = crate::clock::wall();
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_wall_read_on_a_paused_runtime_passes() {
+		guard(None, || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.start_paused(true)
+				.build()
+				.unwrap()
+				.block_on(async {
+					let _ = crate::clock::wall();
+					let _ = crate::clock::Clock::current().wall();
+				});
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_wall_read_on_a_manual_clock_passes() {
+		guard(None, || {
+			let runtime = real();
+			let _clock = crate::clock::Manual::new().install(runtime.handle());
+			let deadlines = runtime.block_on(async {
+				let _ = crate::clock::wall();
+				crate::clock::Deadlines::new(crate::clock::now())
+			});
+			// A queue made on the runtime reads its installed clock from any thread.
+			let _entered = deadlines.enter();
+			let _ = crate::clock::wall();
+			let _ = crate::clock::Clock::current().wall();
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn a_wall_read_in_the_simulator_passes() {
+		guard(None, || {
+			crate::clock::sim::run(async {
+				let _ = crate::clock::wall();
+				let _ = crate::clock::Clock::current().wall();
+			});
+		});
+	}
+
+	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
+	fn an_allowed_wall_read_passes() {
+		guard(None, || {
+			crate::clock::host_time();
+			let _ = crate::clock::wall();
+			let deadlines = crate::clock::Deadlines::new(crate::clock::Instant::ZERO);
+			let _entered = deadlines.enter();
+			let _ = crate::clock::wall();
 		});
 	}
 

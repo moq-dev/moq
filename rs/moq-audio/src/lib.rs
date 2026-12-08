@@ -35,6 +35,9 @@
 //!   output device and mixes the `playback::Sink`s registered with it, so one
 //!   device serves every track in a call. Requires the `playback` feature, so
 //!   these names are unlinked here too.
+//! - [`playout`] places a decoded track on a shared presentation clock, as a
+//!   native player plays it beside video, writing to a [`bus`] or any
+//!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -90,6 +93,7 @@ pub mod encode;
 
 #[cfg(feature = "playback")]
 pub mod playback;
+pub mod playout;
 
 pub use activity::Activity;
 pub use error::Error;

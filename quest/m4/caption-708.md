@@ -78,5 +78,4 @@ Wire: new `"cea708"` value for `TextConfig.format` in
 
 ## Required
 
-- [Render cea608 text tracks in @moq/watch](/quest/m3/transcribe/caption-watch.md) - sequential binary caption track rendering path inside `Text.Renderer`
 - [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks
