@@ -626,9 +626,9 @@ fn named(code: u8) -> Option<cpal::ErrorKind> {
 /// Failures the live stream has reported since the driver last looked.
 ///
 /// Every field is an atomic because cpal's error callback writes them from the
-/// audio thread. Fixed size too: the counters saturate at the limits that act
-/// on them and only the latest unclassified kind is kept, so a storm costs no
-/// more storage than one failure. Replacing a stream replaces this state, so a
+/// audio thread. Fixed size too: the counters are bounded integers and only the
+/// latest unclassified kind is kept, so a storm costs no more storage than one
+/// failure. Replacing a stream replaces this state, so a
 /// retired callback can only write somewhere the driver never reads again.
 #[derive(Default)]
 struct Failures {
@@ -1011,8 +1011,14 @@ impl Driver {
 		if let Some(kind) = failures.last {
 			tracing::debug!(%kind, count = failures.unclassified, "audio output error");
 			// Only a stream that stops playing is rebuilt, by [`Self::due`]. The
-			// first error starts the clock; later ones do not extend it.
-			if self.wake.is_none() {
+			// first error starts the clock; later ones do not extend it unless
+			// the stream played since, which settles the earlier errors.
+			let armed = match self.wake {
+				None => false,
+				Some(Wake::Check { played: before, .. }) => played == before,
+				Some(Wake::Reopen(_)) => true,
+			};
+			if !armed {
 				self.wake = Some(Wake::Check {
 					at: Instant::now().saturating_add(STALL),
 					played,
@@ -1557,6 +1563,16 @@ mod tests {
 			failures.record(cpal::ErrorKind::BackendError);
 			assert!(!driver.should_restart());
 			assert!(matches!(driver.wake, Some(Wake::Check { at: later, .. }) if later == at));
+
+			// Unless the stream played in between: then they start a new grace,
+			// which a stream that stops after them is still judged by.
+			failures.played.fetch_add(1, Ordering::Relaxed);
+			failures.record(cpal::ErrorKind::BackendError);
+			assert!(!driver.should_restart());
+			assert!(
+				matches!(driver.wake, Some(Wake::Check { played: now, .. }) if now == played + 1),
+				"errors after progress left the stale check to clear"
+			);
 
 			assert!(
 				driver.due(),

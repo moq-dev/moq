@@ -732,14 +732,10 @@ impl Consumer {
 
 		// Nothing was heard off the clock before a join, so a join snaps onto it
 		// past the hop the stretch leaves alone, whichever way it is off.
-		let clocked = self.shared.clocked.load(Ordering::Acquire);
 		let joined = self.joined;
 		let skipped = self.skip(joined);
 		let padded = self.pad(joined, &mut output[..whole]);
 		let read = padded + self.fill(&mut output[padded..whole]);
-		// Judged after the read: one that snaps through the prime plays received
-		// audio on the clock, so the next must not snap again over what it heard.
-		self.joined |= clocked && self.prime == 0;
 		if read < whole {
 			if self.declared() {
 				self.comfort.fill(&mut output[read..whole]);
@@ -974,6 +970,7 @@ impl Consumer {
 				debug_assert_eq!(read, frames * channels);
 				let prime = frames.min(self.prime);
 				self.prime -= prime;
+				self.join(frames > prime);
 				if self.measure {
 					self.comfort.played(&output[done + prime * channels..done + read]);
 				}
@@ -1000,6 +997,7 @@ impl Consumer {
 				}
 				break;
 			}
+			self.join(!self.staged_prime);
 			if self.measure && !self.staged_prime {
 				self.comfort.played(&output[done..done + frames * channels]);
 			}
@@ -1009,6 +1007,12 @@ impl Consumer {
 		self.shared.consumed.store(self.playhead(), Ordering::Relaxed);
 		self.shared.played.store(self.played, Ordering::Relaxed);
 		done
+	}
+
+	/// Note whether received audio just played, which joins the clock once one
+	/// is set: a later read must not snap again over what was heard.
+	fn join(&mut self, received: bool) {
+		self.joined |= received && self.shared.clocked.load(Ordering::Acquire);
 	}
 
 	/// What the hop starting `elapsed` frames into this read decides: hold for
