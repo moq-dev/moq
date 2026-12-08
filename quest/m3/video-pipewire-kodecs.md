@@ -7,9 +7,9 @@ moq-video's `pipewire` feature (portal screen and window capture, and
 0.10 crate, so a build needs no libpipewire headers, pkg-config, or libclang,
 and a binary built with it starts on a host without libpipewire, where only
 PipeWire sources fail, saying why. PipeWire then folds into `capture`, so
-every capture build, `moq-cli`'s default build
-([Ship capture and playback](/quest/m3/cli-packaging.md)) included, carries
-it, and `pipewire` stays as an alias for `capture`.
+every capture build carries it (including `moq-cli`'s default build once
+[Ship capture and playback](/quest/m3/cli-packaging.md), which also waits on
+Linux audio loading at runtime, turns `capture` on there), and `pipewire` stays as an alias for `capture`.
 Non-goal: moq-audio's PipeWire host
 ([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)).
 
@@ -18,8 +18,8 @@ Non-goal: moq-audio's PipeWire host
 Decided 2026-12-01 (maintainer, /quest-import of
 [moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
 follow-up): ✅ migrate moq-video's `pipewire` feature to `kodecs-pipewire` so
-`pipewire` joins the defaults (including `moq-cli`'s default features), waiting
-on its publish
+`pipewire` joins the defaults (reaching `moq-cli`'s default features through
+[cli-packaging](/quest/m3/cli-packaging.md)), waiting on its publish
 (rejected: replanning only once it publishes; keeping `pipewire` opt-in for
 its load-time libpipewire link).
 

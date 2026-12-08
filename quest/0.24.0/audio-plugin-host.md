@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-audio` (or a companion host crate) runs third-party CLAP and VST3 audio plugins out of process inside a source's filter chain, isolating crashes and deadline misses so a failing plugin is bypassed and reported without blocking or tearing down the audio bus.
+`moq-audio` (or a companion host crate) runs third-party CLAP and VST3 audio plugins out of process inside a source's filter chain, isolating crashes and deadline misses: a block a plugin misses its deadline for passes through unfiltered, and a plugin that keeps missing or crashes is bypassed and reported as failed, without blocking or tearing down the audio bus.
 
 Non-goals: built-in DSP filters and cross-source ducking (owned by [moq-audio filter chain](/quest/m3/audio-filters.md)).
 

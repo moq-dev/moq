@@ -94,8 +94,10 @@ Against the base, every case runs fewer: tcp 13-18%, tls 6-14%, ws 17-21%, and w
 1-13%, the smaller numbers at 16000 B where TLS dominates. Syscalls per message
 (strace, 16 sessions, 1024 B) stayed at about 2.55 on every transport.
 Instructions undercount tungstenite's zero-fill (`rep stos` is one instruction),
-though tungstenite's 5% share before the 16 KiB stopgap did not justify a
-hand-rolled codec (the former `codec.md` quest was deleted on 2026-12-07). Two
+so it is not the post-driver CPU attribution the codec gate asked for; the
+maintainer retired that gate without it on 2026-12-07, judging tungstenite's
+pre-driver 5% share too small to justify a hand-rolled codec, and deleted
+`codec.md`. Two
 paired relay runs (`chat` and `fanout` on `ws`, `wss`, `tcp`, `tls`) were
 inconclusive: the QUIC control, untouched by the driver, moved -8% to +25%, and
 most cases changed sign between runs. Only `tls` `fanout` rose in all six pairs
@@ -116,7 +118,9 @@ Decisions (2026-10-22), each with its reason:
 - **The codec waits for a verdict.** It replaces tungstenite only if the
   bench attributes a material share to tungstenite once the driver has
   landed. tungstenite runs over any tokio-IO stream, the ring's included, so
-  the codec is not on the ring's critical path.
+  the codec is not on the ring's critical path. Retired 2026-12-07
+  (maintainer, backlog audit): ✅ drop the codec without the post-driver
+  measurement (rejected: keeping `codec.md` behind the gate).
 - **The ring line moved into this line.** io_uring pays far more for TCP than for
   UDP, so it no longer waits on fleet demand. Its ablation picks mechanisms;
   it no longer gates the line. This is a deliberate exemption from the perf

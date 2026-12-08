@@ -384,7 +384,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 
 New children:
 - the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); its remaining 1-in-8 stall, a first Initial counted without its AEAD tag, fixed in [moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017)
-- the aarch64 `wire_ack` step (accepted and quest deleted 2026-12-07 by maintainer: x86_64 flat, superseded by later Nightlies)
+- the aarch64 `wire_ack` step (accepted as an aarch64-only regression and quest deleted 2026-12-07 by maintainer: x86_64 flat; later Nightlies compare against a base that already includes it, so they do not show it resolved)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -442,7 +442,7 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
 - 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) was tracked in
-  `wire-ack-creep` (accepted and quest deleted 2026-12-07 by maintainer: does not reproduce on x86_64 and superseded).
+  `wire-ack-creep` (accepted as an aarch64-only regression and quest deleted 2026-12-07 by maintainer: it does not reproduce on x86_64).
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
 this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic

@@ -132,5 +132,8 @@ post-publication PR targeting `main` that sets `version.json`
      `/quest/m3/release/cut.md` (`ffi-exporter.md`, `c/`, `cpp-ffi-reuse.md`,
      `crates-trusted-publisher.md`, `moq-wire-crate.md`, `kixel-net/`,
      `vendor-sync/`) into their target versioned milestones (`0.22.x`,
-     `0.22.x-later`, `0.23.0`, or `0.23.0-wire`).
+     `0.22.x-later`, `0.23.0`, or `0.23.0-wire`), and rewrite
+     `vendor-sync/README.md`'s recurrence to re-create the questline under
+     the next versioned milestone gated on `/quest/0.24.0/cycle-cut.md`
+     instead of the retired `/quest/m4/cycle-cut.md` and `/quest/m3/cut-gate/`.
 6. Move with `quest mv` and verify with `quest check` and `just check`.

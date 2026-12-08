@@ -20,4 +20,4 @@ Tests: in Rust and JS, two proven tails over the pool target lead to only the co
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to settle whether JS `@moq/net` uses a shared pool budget or an aggregate per-session run cap and how Rust ranks proven tails without scanning all tails (verify: settled design is recorded in Plan and this wait is deleted).
+- Maintainer (action): run a dedicated `/quest-plan` session to settle whether JS `@moq/net` uses a shared pool budget or an aggregate per-session run cap and how Rust ranks proven tails without scanning all tails, rewriting Goal and Tests to match if JS takes a per-session cap instead of the shared budget (verify: settled design is recorded in Plan and this wait is deleted).
