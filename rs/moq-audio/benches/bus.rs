@@ -9,13 +9,16 @@
 //!   per-guest return feed, swept over the source count and how many sources
 //!   each minus removes. It should grow with the source count rather than its
 //!   square, and with the removed count only once a minus removes most sources.
+//! - `bus_taps`: a program of every source, swept over the source count and
+//!   how many of them a tap reads (none, one, or all). Untapped costs what
+//!   `bus_sources` does; each tap adds one source's copy, never a search.
 //!
 //! Run with `cargo bench -p moq-audio --bench bus`.
 
 use std::fmt;
 use std::hint::black_box;
 
-use moq_audio::bus::{Bus, Config, Driver, Live, Minus, Mix, Strip};
+use moq_audio::bus::{Bus, Config, Driver, Live, Minus, Mix, Strip, Tap};
 use moq_audio::encode::Input;
 use moq_audio::{Format, Layout};
 
@@ -30,6 +33,7 @@ struct Sources {
 	block: Vec<u8>,
 	_mixes: Vec<Mix>,
 	_minuses: Vec<Minus>,
+	_taps: Vec<Tap>,
 }
 
 /// A bus with `count` stereo sources at `rate`, opened by a first advance, and
@@ -57,6 +61,7 @@ fn sources(count: usize, rate: u32) -> Sources {
 		block,
 		_mixes: Vec::new(),
 		_minuses: Vec::new(),
+		_taps: Vec::new(),
 	}
 }
 
@@ -180,6 +185,41 @@ fn minuses(case: Removed) -> Sources {
 
 #[swole::bench(args = removed(), setup = minuses, items = |_: Removed| BLOCK)]
 fn bus_minus(sources: &mut Sources) {
+	run(sources)
+}
+
+/// How many of the sources a tap reads, and how many sources.
+#[derive(Clone, Copy)]
+struct Tapped {
+	tapped: usize,
+	count: usize,
+}
+
+impl fmt::Display for Tapped {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "tapped{}/{}", self.tapped, self.count)
+	}
+}
+
+fn tapped() -> Vec<Tapped> {
+	[16usize, 64]
+		.into_iter()
+		.flat_map(|count| [0, 1, count].map(|tapped| Tapped { tapped, count }))
+		.collect()
+}
+
+fn taps(case: Tapped) -> Sources {
+	let mut sources = sources(case.count, 48_000);
+	sources._mixes.push(program(&sources));
+	sources._taps = sources.sources[..case.tapped]
+		.iter()
+		.map(|(_, strip)| sources.bus.tap(strip))
+		.collect();
+	sources
+}
+
+#[swole::bench(args = tapped(), setup = taps, items = |_: Tapped| BLOCK)]
+fn bus_taps(sources: &mut Sources) {
 	run(sources)
 }
 

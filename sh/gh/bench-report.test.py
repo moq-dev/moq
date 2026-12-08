@@ -554,6 +554,18 @@ class ReportTest(unittest.TestCase):
         page = report.regressions(self.root, commit, now=START + 31 * DAY)
         return page, dict(re.findall(r'<tr><td>([^<]*)<td>[^<]*<td>[^<]*<td class="(\w*)">', page))
 
+    def test_moved_series_keep_their_history(self):
+        self.history(
+            "costs",
+            [
+                ("c1", 1, {"bench-rust-extra/rust/auth/verify": 100, "bench-rust-extra/rust/extra/x": 5}),
+                ("c2", 2, {"bench-rust-standalone/rust/auth/verify": 101, "bench-rust-extra/rust/extra/x": 6}),
+            ],
+        )
+        series = report.history(self.root)
+        self.assertEqual([point["value"] for point in series["bench-rust-standalone/rust/auth/verify"]], [100, 101])
+        self.assertEqual(sorted(series), ["bench-rust-extra/rust/extra/x", "bench-rust-standalone/rust/auth/verify"])
+
     def test_flags_beyond_each_series_noise(self):
         steady = [100, 101, 99, 100, 102, 98, 100]
         noisy = [100, 140, 70, 120, 80, 130, 60]

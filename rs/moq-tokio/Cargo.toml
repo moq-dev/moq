@@ -42,11 +42,11 @@ toml = ["dep:toml"]
 env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]
-bytes = "1"
+bytes = { workspace = true }
 # Family-restricted `getaddrinfo`, so the AAAA and A queries can be issued separately
 # (RFC 8305 section 3) while still going through the system resolver.
 dns-lookup = "4"
-futures = "0.3"
+futures = { workspace = true }
 hex = { workspace = true }
 http = "1"
 # Parses the WebSocket upgrade response without reading past it.
@@ -65,9 +65,9 @@ moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
 notify = { version = "9", optional = true }
 qmux = { workspace = true }
-rand = "0.10.1"
+rand = { workspace = true }
 rcgen = { workspace = true }
-reqwest = { version = "0.13", default-features = false }
+reqwest = { workspace = true }
 rind = { workspace = true }
 rind-rcgen = { workspace = true }
 rustc-hash = { workspace = true }
@@ -75,9 +75,9 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 # OS-native server-cert verifier for the rustls backend.
 rustls-platform-verifier = "0.7"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
-serde = { version = "1", features = ["derive"] }
-serde_with = { version = "3", features = ["hex"] }
-thiserror = "2"
+serde = { workspace = true }
+serde_with = { workspace = true, features = ["hex"] }
+thiserror = { workspace = true }
 # `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
@@ -88,9 +88,9 @@ tokio-rustls = { workspace = true }
 # The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 toml = { workspace = true, optional = true }
-tracing = "0.1"
-tracing-subscriber = "0.3"
-url = { version = "2", features = ["serde"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true, features = ["serde"] }
 usage-rs = { workspace = true, features = ["config"] }
 web-transport-proto = { workspace = true }
 x509-parser = { workspace = true }
@@ -109,8 +109,8 @@ webpki-roots = "1"
 libc = { workspace = true }
 
 [dev-dependencies]
-anyhow = "1"
-bytes = "1"
+anyhow = { workspace = true }
+bytes = { workspace = true }
 chrono = "0.4"
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
@@ -135,13 +135,13 @@ serde_json = { workspace = true }
 # that never listen, so a test needn't release a port another test could take.
 socket2 = { workspace = true, features = ["all"] }
 swole = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 # Runs the tests that need a variable set in a child process given it.
 test-env = { path = "../test-env" }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
-toml = "1.1"
+toml = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

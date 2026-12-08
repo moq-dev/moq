@@ -9,6 +9,11 @@
 //!   estimate, one track's demand on each connection, one ceiling on each connection),
 //!   then every observer drains its parked [`Consumer`], as each sender's task does.
 //! - grants/peek: every reservation reads its slice once, as a sender does per frame.
+//! - lowest/estimate, lowest/audience, lowest/peek: one track published over several
+//!   connections through [`Allocator::lowest`]. One connection's estimate moves, or the middle
+//!   track's reader on one connection leaves or returns, then every sender drains its parked
+//!   [`Consumer`]; or every sender reads its slice once. Swept over connections and tracks,
+//!   every track read on every connection, so a cost per connection or per track shows as a slope.
 //!
 //! Each shape is connections x reservations, priority tiers, idle reservations and
 //! observers per reservation. Every grant, read and polled, is checked against a
@@ -556,9 +561,283 @@ fn counts(iterations: usize) {
 	}
 }
 
+// ── lowest ─────────────────────────────────────────────────────────────────
+
+/// Connections each track is published over.
+const LOWEST_CONNECTIONS: [usize; 4] = [1, 2, 4, 8];
+/// Tracks published over every connection.
+const LOWEST_TRACKS: [usize; 3] = [1, 16, 256];
+
+/// The slice `index` gets of `budget` among `claims` (priority, ceiling, registration), by the
+/// allocator's contract, counting `index` itself whether or not it is among them.
+fn divide(mut budget: u64, claims: &[(i8, Rate, usize)], index: usize, own: (i8, Rate)) -> u64 {
+	let mut claims: Vec<_> = claims.iter().copied().filter(|claim| claim.2 != index).collect();
+	claims.push((own.0, own.1, index));
+	claims.sort_by_key(|(priority, max, other)| (std::cmp::Reverse(*priority), *max, *other));
+	let mut start = 0;
+	while start < claims.len() {
+		let end = start + claims[start..].iter().take_while(|c| c.0 == claims[start].0).count();
+		let mut remaining = (end - start) as u64;
+		for (_, max, other) in &claims[start..end] {
+			let grant = max.as_bps().min(budget / remaining);
+			if *other == index {
+				return grant;
+			}
+			budget -= grant;
+			remaining -= 1;
+		}
+		start = end;
+	}
+	unreachable!("the claim always counts for itself")
+}
+
+/// One connection a track is published over: its estimate, allocator, and readers per track.
+struct Link {
+	estimate: Producer,
+	kbps: u64,
+	allocator: Allocator,
+	readers: Vec<Option<track::Subscriber>>,
+}
+
+/// Tracks published over several connections, each sender following the lowest of them.
+struct Lowest {
+	links: Vec<Link>,
+	_broadcast: broadcast::Producer,
+	tracks: Vec<track::Producer>,
+	reservations: Vec<Reservation>,
+	observers: Vec<Observer>,
+	waker: Waker,
+}
+
+impl Lowest {
+	fn new(connections: usize, tracks: usize) -> Self {
+		let mut links: Vec<Link> = (0..connections)
+			.map(|connection| {
+				let estimate = Producer::new();
+				// Distinct per connection, so the lowest is one connection's and not a tie.
+				let kbps = (ESTIMATES_KBPS[0] + 10 * connection as u64) * tracks as u64;
+				estimate.set(Some(Rate::from_kbps(kbps))).unwrap();
+				let allocator = Allocator::new(estimate.consume());
+				Link {
+					estimate,
+					kbps,
+					allocator,
+					readers: Vec::with_capacity(tracks),
+				}
+			})
+			.collect();
+		let lowest = Allocator::lowest(links.iter().map(|link| link.allocator.clone()));
+		let broadcast = broadcast::Info::new().produce();
+		let mut producers = Vec::with_capacity(tracks);
+		let mut reservations = Vec::with_capacity(tracks);
+		let mut observers = Vec::with_capacity(tracks);
+		for index in 0..tracks {
+			let info = track::Info::default().with_max_age(None);
+			let track = broadcast.create_track(format!("t{index}"), info).unwrap();
+			for link in &mut links {
+				link.readers.push(Some(fuzz::watch(&track, &link.allocator)));
+			}
+			let reservation = lowest.reserve(&track.demand(), ceiling(index));
+			observers.push(Observer {
+				consumer: reservation.consume(),
+				park: kio::Park::default(),
+				last: None,
+			});
+			reservations.push(reservation);
+			producers.push(track);
+		}
+		let mut fixture = Self {
+			links,
+			_broadcast: broadcast,
+			tracks: producers,
+			reservations,
+			observers,
+			waker: counting_waker(),
+		};
+		fixture.drain();
+		fixture
+	}
+
+	/// What `index` should read: the lowest slice among the connections reading it, or among
+	/// every connection while none does.
+	fn expected(&self, index: usize) -> Rate {
+		let own = (track::Info::default().priority, ceiling(index));
+		let slices: Vec<(bool, u64)> = (self.links.iter())
+			.map(|link| {
+				let claims: Vec<_> = (link.readers.iter().enumerate())
+					.filter(|(_, reader)| reader.is_some())
+					.map(|(other, _)| (own.0, ceiling(other), other))
+					.collect();
+				let budget = Rate::from_kbps(link.kbps).as_bps();
+				(link.readers[index].is_some(), divide(budget, &claims, index, own))
+			})
+			.collect();
+		let read = slices.iter().any(|(read, _)| *read);
+		let lowest = slices
+			.iter()
+			.filter(|(reads, _)| *reads || !read)
+			.map(|(_, slice)| *slice)
+			.min();
+		Rate::from_bps(lowest.expect("at least one connection"))
+	}
+
+	fn check(&self) {
+		for (index, reservation) in self.reservations.iter().enumerate() {
+			let expected = Some(self.expected(index));
+			assert_eq!(reservation.rate(), expected, "track {index} rate");
+			assert_eq!(self.observers[index].last, Some(expected), "track {index} observed");
+		}
+	}
+
+	fn drain(&mut self) {
+		for observer in &mut self.observers {
+			observer.drain(&self.waker);
+		}
+	}
+
+	fn run(&mut self, op: LowestOp) {
+		match op {
+			LowestOp::Peek => {
+				for reservation in &self.reservations {
+					std::hint::black_box(reservation.rate());
+				}
+				return;
+			}
+			// The lowest connection moves, which every sender follows.
+			LowestOp::Estimate => {
+				let link = &mut self.links[0];
+				let per = link.kbps / self.tracks.len() as u64;
+				let next = if per == ESTIMATES_KBPS[0] {
+					ESTIMATES_KBPS[1]
+				} else {
+					ESTIMATES_KBPS[0]
+				};
+				link.kbps = next * self.tracks.len() as u64;
+				link.estimate.set(Some(Rate::from_kbps(link.kbps))).unwrap();
+			}
+			// The middle track's reader on the lowest connection leaves or returns.
+			LowestOp::Audience => {
+				let index = self.tracks.len() / 2;
+				let link = &mut self.links[0];
+				link.readers[index] = match link.readers[index].take() {
+					Some(_) => None,
+					None => Some(fuzz::watch(&self.tracks[index], &link.allocator)),
+				};
+			}
+		}
+		self.drain();
+	}
+}
+
+#[derive(Copy, Clone)]
+enum LowestOp {
+	Estimate,
+	Audience,
+	Peek,
+}
+
+const LOWEST_OPS: [(LowestOp, &str); 3] = [
+	(LowestOp::Estimate, "estimate"),
+	(LowestOp::Audience, "audience"),
+	(LowestOp::Peek, "peek"),
+];
+
+/// Connections and tracks of one [`Lowest`] fixture, named `<connections>c_<tracks>t`.
+#[derive(Clone, Copy)]
+struct Spread {
+	connections: usize,
+	tracks: usize,
+}
+
+impl fmt::Display for Spread {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}c_{}t", self.connections, self.tracks)
+	}
+}
+
+fn spreads() -> Vec<Spread> {
+	LOWEST_CONNECTIONS
+		.into_iter()
+		.flat_map(|connections| LOWEST_TRACKS.map(|tracks| Spread { connections, tracks }))
+		.collect()
+}
+
+/// A checked fixture for `op`: every grant matches the reference before and after both
+/// directions of its toggle, so either one doing less work shows here.
+fn lowest_checked(spread: Spread, op: LowestOp) -> Lowest {
+	let mut fixture = Lowest::new(spread.connections, spread.tracks);
+	fixture.check();
+	for _ in 0..2 {
+		fixture.run(op);
+		fixture.check();
+	}
+	fixture
+}
+
+/// One change on the lowest connection, then every sender drains its parked consumer; or,
+/// for `peek`, every sender reads its slice.
+mod lowest {
+	use swole::bench;
+
+	use super::{Lowest, LowestOp, Spread, lowest_checked, spreads};
+
+	macro_rules! lowest {
+		($name:ident, $setup:ident, $op:expr) => {
+			fn $setup(spread: Spread) -> Lowest {
+				lowest_checked(spread, $op)
+			}
+
+			#[bench(args = spreads(), setup = $setup)]
+			fn $name(fixture: &mut Lowest) {
+				fixture.run($op);
+			}
+		};
+	}
+
+	lowest!(estimate, estimate_fixture, LowestOp::Estimate);
+	lowest!(audience, audience_fixture, LowestOp::Audience);
+	lowest!(peek, peek_fixture, LowestOp::Peek);
+}
+
+/// Deterministic counts per [`Allocator::lowest`] operation, checking every grant after each.
+fn lowest_counts(iterations: usize) {
+	for (op, name) in LOWEST_OPS {
+		for connections in LOWEST_CONNECTIONS {
+			for tracks in LOWEST_TRACKS {
+				let mut fixture = Lowest::new(connections, tracks);
+				fixture.check();
+				let (mut allocations, mut bytes, mut wakes, mut waiters) = (0, 0, 0, 0);
+				for _ in 0..iterations {
+					for counter in [&ALLOCATIONS, &ALLOCATED, &WAKES, &WAITERS] {
+						counter.store(0, Ordering::Relaxed);
+					}
+					COUNTING.store(true, Ordering::Relaxed);
+					fixture.run(op);
+					COUNTING.store(false, Ordering::Relaxed);
+					allocations += ALLOCATIONS.load(Ordering::Relaxed);
+					bytes += ALLOCATED.load(Ordering::Relaxed);
+					wakes += WAKES.load(Ordering::Relaxed);
+					waiters += WAITERS.load(Ordering::Relaxed);
+					fixture.check();
+				}
+				let per = |total: usize| total as f64 / iterations as f64;
+				println!(
+					"lowest/{name},{connections}c_{tracks}t,{:.1},{:.0},{:.1},{:.1}",
+					per(allocations),
+					per(bytes),
+					per(wakes),
+					per(waiters)
+				);
+			}
+		}
+	}
+}
+
 fn main() {
 	if let Ok(iterations) = std::env::var("BANDWIDTH_COUNTS") {
-		counts(iterations.parse().expect("BANDWIDTH_COUNTS is an iteration count"));
+		let iterations = iterations.parse().expect("BANDWIDTH_COUNTS is an iteration count");
+		counts(iterations);
+		lowest_counts(iterations);
 		return;
 	}
 	swole::main();

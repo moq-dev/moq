@@ -52,9 +52,8 @@ landing the landing count missed or failed to count.
 were the upstream-port notes in `rs/kuic/README.md` and CONTRIBUTING's
 Forks section. The planning PR proposes `rs/kuic/AGENTS.md` with the rule
 as its Performance section, for the maintainers to edit there. It is
-written to stand on what exists today, so it binds from the day it lands,
-and [the command quest](/quest/m3/kuic-perf/compare.md) shortens it to one
-command.
+written to stand on what exists today, so it binds from the day it lands;
+`just bench-kuic` now runs it as one command (`bench/README.md`, kuic).
 
 **Why counts are not enough**, measured planning the multipath route seam
 ([moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010), Evidence):
@@ -86,8 +85,9 @@ when one attribute moved.
   paired rounds, and [loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   plans the rule for refusing a run another process disturbed.
 
-**The procedure by hand**, until the command replaces it. Hold the
-benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
+**The procedure by hand**, which `just bench-kuic` now runs, kept for the
+measurements behind each step. Hold the benchmark lock (`bench/lock.sh`)
+for the hardware and wall-clock parts.
 
 1. **Instructions.** With the guards `sh/rs/instructions.sh` sets: no
    `mbx` and no incremental build, a target directory of its own so no
@@ -177,8 +177,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    base on a row and 5% more cycles per instruction, so a row outside the
    noise is explained before anything is tuned.
 
-The children run in order: [the command](/quest/m3/kuic-perf/compare.md),
-then [counting each landing against its parent](/quest/m3/kuic-perf/landing.md). The epic has no work of its own.
+What remains is [counting each landing against its parent](/quest/m3/kuic-perf/landing.md). The epic has no work of its own.
 
 ## Related
 

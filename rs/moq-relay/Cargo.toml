@@ -139,7 +139,7 @@ socket2 = { workspace = true, features = ["all"] }
 # `raise(SIGINT)` at ourselves, so the shutdown test exercises the real signal
 # path rather than the trigger behind it.
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [[bench]]
 name = "http_idle"

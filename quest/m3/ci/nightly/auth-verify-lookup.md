@@ -4,7 +4,7 @@
 
 `verify/stage/lookup/256` in `rs/moq-auth/benches/verify.rs` returns to its
 12-04 speed, or the PR accepts the slowdown with a measured reason, so the next
-`Nightly (Rust supplemental benchmarks)` reports no regression here.
+`Nightly (Rust standalone benchmarks)` reports no regression here.
 
 ## Plan
 

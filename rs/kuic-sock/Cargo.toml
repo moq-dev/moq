@@ -22,9 +22,9 @@ arc-swap = "1.9"
 core_affinity = "0.8"
 kio = { workspace = true, features = ["async"] }
 libc = { workspace = true }
-socket2 = { version = "0.6", features = ["all"] }
-thiserror = "2"
-tracing = "0.1"
+socket2 = { workspace = true, features = ["all"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
@@ -33,11 +33,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-futures = "0.3"
+futures = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
-rand = "0.10"
+rand = { workspace = true }
 swole = { workspace = true }
-tracing-test = "0.2"
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]

@@ -126,7 +126,7 @@ kio-macros = { version = "0.1.0", path = "rs/kio/macros" }
 # An exhaustive model checker for pure state machines, published from kixel-ai/rust2.
 kla = "0.3.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
-kodecs-h264 = "0.3.0"
+kodecs-h264 = "0.4.0"
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.2.2"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
@@ -136,6 +136,8 @@ kodecs-nvenc = "0.3.0"
 kodecs-opus = "0.1.5"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.2.2"
+# Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
+kodecs-srt = "0.3.0"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
@@ -143,7 +145,7 @@ kodecs-v4l = "0.2.2"
 # Fork of cros-libva + cros-codecs (moq-dev/kodecs) with the libva bindings
 # checked in. dlopen's libva at runtime (no libva-dev at build, no NEEDED libva
 # in the binary).
-kodecs-vaapi = "0.3.0"
+kodecs-vaapi = "0.4.0"
 kongest = { version = "0.1.0", path = "rs/kongest" }
 # default-features off so each consumer picks its crypto provider.
 kuic = { version = "0.1.0", path = "rs/kuic", default-features = false }

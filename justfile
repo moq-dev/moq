@@ -52,10 +52,21 @@ dev:
 bench *args:
     bench/swole.sh "$@"
 
+# Compare congestion control across QUIC stacks on a deterministic bufferbloat simulator and
+# rewrite the scorecard in bench/cc-sim/README.md. On demand only: nothing in CI runs it.
+bench-cc:
+    cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml -- --readme bench/cc-sim/README.md
+
 # Run the relay workloads, or compare them with a commit in paired rounds.
 # TRANSPORTS picks what chat and fanout dial. Example: `just bench-relay origin/main ws`.
 bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh "$BASE"
+
+# Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md asks: `just bench-kuic compare`.
+# `count` runs only the instruction count and its bounds. See bench/README.md's kuic section.
+[positional-arguments]
+bench-kuic *args:
+    python3 bench/kuic.py "$@"
 
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
@@ -141,12 +152,12 @@ ci-select $BASE="":
 # Check every supported source file; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
-    bun biome check --error-on-warnings {{ args }} .
+    sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
 biome-fix:
     uv run --no-project python sh/js/install.py update
-    bun biome check --error-on-warnings --write .
+    sh/js/biome.sh --write
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":

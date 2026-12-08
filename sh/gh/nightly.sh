@@ -2,7 +2,7 @@
 # Keep benchmark builds together while unrelated Nightly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
@@ -11,7 +11,7 @@ fi
 # rust2 measures them (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-extra | rust-uring) report=rust ;;
+    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -140,7 +140,7 @@ case "$1" in
         swole net -p moq-net --features fuzz \
             --bench origin --bench viewers --bench announce --bench synced --bench interests \
             --bench routes --bench codec --bench parameters --bench varint --bench frame --bench ranges \
-            --bench backing --bench group --bench tracks --bench demand --bench tail --bench publisher \
+            --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
             --bench edges --bench standby
@@ -165,13 +165,11 @@ case "$1" in
     rust-relay)
         swole relay -p moq-relay --features test-support --bench session
         ;;
-    # Keep added coverage out of the rust-bench and rust-shared legs. qmux and moq-auth are
-    # selected by manifest, which swole finds in the base's worktree only by an absolute path.
+    # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
+    # outgrew one hour, so it splits in two of about equal build time: rust-extra's
+    # unified build and audio-capture, and rust-standalone's targets that each need a
+    # build of their own.
     rust-extra)
-        swole qmux --manifest-path "$root/rs/qmux/Cargo.toml" --bench receive
-        swole msf -p moq-msf --bench catalog
-        # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
-        swole gst -p moq-gst --bench catalog
         swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
@@ -181,6 +179,14 @@ case "$1" in
             --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264
         swole audio-capture -p moq-audio --features capture --bench capture
+        ;;
+    # qmux and moq-auth are selected by manifest, which swole finds in the base's worktree
+    # only by an absolute path.
+    rust-standalone)
+        swole qmux --manifest-path "$root/rs/qmux/Cargo.toml" --bench receive
+        swole msf -p moq-msf --bench catalog
+        # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
+        swole gst -p moq-gst --bench catalog
         # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
         # One fixture for every process on both sides, so each verifies the same keys and
         # tokens and none regenerates them.

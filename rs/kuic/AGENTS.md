@@ -11,4 +11,4 @@ Every MoQ connection runs this code for every packet, so what a change costs is 
 - **A cost that is the point** (a fix that must do more, a feature its own users pay for) is stated with its figure and accepted by a maintainer on the PR. A connection that negotiated an opt-in extension is held to the budget the PR or quest that adds the extension records.
 - **Record** under the PR's `## Validation`: both commits, the host and its CPU, the commands, every row that moved with its change (or that none did), `.text` before and after, and the A/A noise beside each hardware and timing figure.
 
-`quest/m3/kuic-perf/README.md` has the procedure and the measurement host's quirks until one command replaces it.
+Run it with `nix develop --command just bench-kuic compare` from the head's checkout on the measurement host: it measures all of the above against the merge-base, prints the table to paste under `## Validation`, and exits non-zero on a miss or on a number it will not stand behind. `bench/README.md`'s kuic section has the details, and `quest/m3/kuic-perf/README.md` the measurement host's quirks.
