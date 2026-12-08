@@ -127,11 +127,12 @@ cargo add moq-audio --features plugin-host        # Plugins: also ship a host pr
 ```
 
 Cargo never builds a dependency's programs, so an app loading plugins ships
-their host one of two ways. Install `moq-audio-plugin-host` and place it
-beside the app's executable, where `filter::plugin::Host::default()` looks:
+their host one of two ways. Install `moq-audio-plugin-host` at the same
+version as the app's `moq-audio` (their pipe protocol is not versioned) and
+place it beside the app's executable, where `filter::plugin::Host::default()` looks:
 
 ```bash
-cargo install moq-audio --features plugin-host --bin moq-audio-plugin-host --root dist
+cargo install moq-audio --version "=$MOQ_AUDIO_VERSION" --features plugin-host --bin moq-audio-plugin-host --root dist
 ```
 
 Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()?)`
