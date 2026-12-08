@@ -207,7 +207,8 @@ pub struct Builder {
 impl Builder {
 	/// Start from the web server's parts. `certificates` is the relay's TLS
 	/// certificate handle (e.g. `server.certificates()`), whose fingerprints are
-	/// served at `/certificate.sha256`.
+	/// served at `/certificate.sha256`. Certificates a resolver serves are not
+	/// covered.
 	pub fn new(
 		auth: auth::Auth,
 		cluster: cluster::Cluster,
@@ -616,6 +617,10 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 /// separately forces 1.3. A [`resolver`](Https::resolver), when set, answers each
 /// handshake before the files do.
 fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
+	anyhow::ensure!(
+		!https.cert.is_empty() || https.resolver.is_some(),
+		"web.https.cert must include at least one certificate when web.https.listen is configured"
+	);
 	anyhow::ensure!(
 		https.cert.len() == https.key.len(),
 		"web.https.cert and web.https.key must have the same number of entries"
@@ -2058,6 +2063,8 @@ mod tests {
 			};
 			assert!(build_https_config(&https).is_err(), "{name}");
 		}
+		let error = build_https_config(&Https::default()).unwrap_err().to_string();
+		assert!(error.contains("web.https.cert must include"), "{error}");
 	}
 
 	/// With no WebSocket route to read them, the capture is skipped.

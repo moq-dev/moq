@@ -350,9 +350,23 @@ impl Config {
 	}
 }
 
+impl Config {
+	/// Returns whether LAN discovery advertises the first loaded certificate's
+	/// fingerprint for peers to pin.
+	///
+	/// Only a certificate generated or supplied in memory is pinned, and never next to
+	/// a resolver: it may serve the name peers dial with a certificate that isn't the
+	/// first loaded one, so peers verify by name instead.
+	pub(crate) fn pins_lan_fingerprint(&self) -> bool {
+		let tls = &self.listen.tls;
+		(!tls.generate.is_empty() || tls.identity.is_some()) && tls.resolver.is_none()
+	}
+}
+
 /// The TLS settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	identity: Option<moq_tokio::tls::Identity>,
+	connect_identity: Option<moq_tokio::tls::Identity>,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
@@ -363,6 +377,7 @@ impl Programmatic {
 		let tls = &config.listen.tls;
 		Self {
 			identity: tls.identity.clone(),
+			connect_identity: config.connect.tls.identity.clone(),
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
@@ -375,6 +390,7 @@ impl Programmatic {
 		tls.require = self.require;
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
+		config.connect.tls.identity = self.connect_identity;
 	}
 }
 
@@ -534,10 +550,8 @@ impl Config {
 			self.runtime.io_uring() || tokio,
 			"--cluster-lan needs a QUIC listener (--listen) to advertise. See https://doc.moq.dev/bin/relay/cluster."
 		);
-		// A fingerprint is advertised only for a certificate generated or supplied in memory.
-		let generated = !self.listen.tls.generate.is_empty() || self.listen.tls.identity.is_some();
 		anyhow::ensure!(
-			generated || self.cluster.node.is_some(),
+			self.pins_lan_fingerprint() || self.cluster.node.is_some(),
 			"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 			 See https://doc.moq.dev/bin/relay/cluster."
 		);
@@ -1210,6 +1224,17 @@ max_streams = 64
 		config.resolve().expect("workers serve QUIC on the default address");
 		let config: Config = toml::from_str(node).expect("parse");
 		config.resolve().expect("a node URL and the default QUIC listener");
+
+		// A resolver may serve the dialed name with another certificate, so the
+		// generated one is not pinned and the node URL is needed again.
+		let generated = "[listen.tls]\ngenerate = [\"localhost\"]\n[cluster.lan]\nenabled = true\n";
+		let mut config: Config = toml::from_str(generated).expect("parse");
+		assert!(config.pins_lan_fingerprint());
+		config.clone().resolve().expect("a generated certificate to pin");
+		config.listen.tls.resolver = Some(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+		assert!(!config.pins_lan_fingerprint());
+		let err = config.resolve().expect_err("nothing to pin").to_string();
+		assert!(err.contains("--cluster-node"), "{err}");
 	}
 
 	/// The canonical top-level table, which is what the demo configs use.
@@ -1475,6 +1500,8 @@ max_streams = 64
 			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
 		let mut config = parsed.config;
 		config.listen.tls.identity = Some(identity.clone());
+		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
+		config.connect.tls.identity = Some(outbound.clone());
 		config.listen.tls.require = true;
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
@@ -1497,6 +1524,11 @@ max_streams = 64
 		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 		let https = config.web.https.resolver.as_ref();
 		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		let connect = config.connect.tls.identity.as_ref();
+		assert_eq!(
+			connect.map(|identity| identity.fingerprint()),
+			Some(outbound.fingerprint())
+		);
 	}
 
 	/// One source a merged setting is read from, and what it must end up as.
