@@ -55,6 +55,7 @@ export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Signals.Getter<number | undefined>);
 		close(): void;
+		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
 		static unlimited(): Bandwidth.Allocator;
 	}
@@ -503,10 +504,26 @@ export namespace Meta {
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
+	export type Item = {
+		end: bigint;
+		error: Error;
+		group?: never;
+		kind: "gap";
+		landed?: Clock.Instant;
+		start: bigint;
+	} | {
+		group: Meta.Group;
+		kind: "group";
+	};
+	export class Ordered {
+		close(abort?: Error): void;
+		nextItem(): Promise<Meta.Item | undefined>;
+	}
 	export class Subscriber {
 		close(abort?: Error): void;
 		finished(): Promise<Track.Position>;
 		info(): Promise<Track.Info>;
+		ordered(): Meta.Ordered;
 		recvGroup(): Promise<Meta.Group | undefined>;
 		update(options: Track.Subscription): void;
 	}
@@ -542,7 +559,7 @@ export namespace Origin {
 		readonly path: Path.Valid;
 	}
 	export class Producer implements Origin.Table {
-		constructor();
+		constructor(options?: Origin.ProducerOptions);
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		claim(prefix: Path.Valid, options?: Origin.RouteOptions): Origin.Claim;
 		close(abort?: Error): void;
@@ -554,6 +571,9 @@ export namespace Origin {
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
+	}
+	export interface ProducerOptions {
+		standby?: boolean;
 	}
 	export interface Reader {
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;

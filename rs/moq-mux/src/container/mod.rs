@@ -12,6 +12,7 @@
 
 use bytes::Bytes;
 
+pub(crate) mod captions;
 mod consumer;
 mod declared;
 pub use declared::ReorderError;
@@ -30,6 +31,7 @@ mod writer;
 pub mod cts;
 pub mod flv;
 pub mod fmp4;
+pub mod isobmff;
 pub mod legacy;
 pub mod loc;
 pub mod mkv;

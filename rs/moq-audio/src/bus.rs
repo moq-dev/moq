@@ -6,7 +6,9 @@
 //! [`Minus`] is a mix-minus: one mix with some of its sources taken out, for a
 //! guest's return feed. Every mix
 //! publishes interleaved `f32` at the bus's [`Config`] to any number of
-//! independent [`Reader`]s.
+//! independent [`Reader`]s. A [`Tap`] publishes one source's own samples the
+//! same way, as they enter the bus, so a caller can time an event in that
+//! source against the clock.
 //!
 //! The bus owns no clock. Whoever owns the audio clock holds the one [`Driver`]
 //! and calls [`Driver::advance`] with as many frames as that clock has moved:
@@ -130,6 +132,9 @@ struct Inner {
 	config: Config,
 	mixer: Mutex<Mixer>,
 	next: AtomicU64,
+	/// [`Mixer::position`] as of the last advance, which wakes a positioned
+	/// channel playing out. Closed with the driver.
+	advanced: kio::Producer<u64>,
 }
 
 /// Everything [`Driver::advance`] touches, under one lock it holds for one block.
@@ -140,6 +145,9 @@ struct Mixer {
 	mixes: Vec<Option<Routed>>,
 	free: Vec<usize>,
 	minuses: Vec<MinusState>,
+	/// Empty unless something reads a source's own samples, so an untapped
+	/// source costs nothing.
+	taps: HashMap<StripKey, Vec<TapState>>,
 	/// One channel's share of a block, reused across blocks.
 	scratch: Vec<f32>,
 	/// Frames advanced so far: the position of the next block.
@@ -237,6 +245,9 @@ struct Source {
 	lanes: [Lane; 2],
 	/// This source's share of the current block, after its delay, pan, and gain.
 	block: Vec<f32>,
+	/// This source's channels summed as they enter the bus, before its delay,
+	/// pan, and gain. Filled only while a [`Tap`] reads the strip.
+	input: Vec<f32>,
 }
 
 /// A source's channels that share a pan law, summed and then delayed.
@@ -280,6 +291,11 @@ struct Routed {
 	output: Output,
 }
 
+struct TapState {
+	id: u64,
+	output: Output,
+}
+
 struct MinusState {
 	id: u64,
 	parent: usize,
@@ -288,33 +304,43 @@ struct MinusState {
 	output: Output,
 }
 
-/// One mix's block buffer, meter, and published history.
+/// One mix's or tap's block buffer, published history, and (for a mix) meter.
 struct Output {
 	buffer: Vec<f32>,
-	level: Arc<Meter>,
+	/// `None` for a tap, which nothing meters.
+	level: Option<Arc<Meter>>,
 	history: kio::Producer<History>,
 }
 
 impl Output {
+	/// A metered output, for a mix.
 	fn new(closed: bool) -> (Self, kio::Consumer<History>, Arc<Meter>) {
+		let (mut output, consumer) = Self::unmetered(closed);
+		let level = Arc::new(Meter::default());
+		output.level = Some(level.clone());
+		(output, consumer, level)
+	}
+
+	fn unmetered(closed: bool) -> (Self, kio::Consumer<History>) {
 		let history = kio::Producer::new(History::default());
 		if closed {
 			let _ = history.close();
 		}
 		let consumer = history.consume();
-		let level = Arc::new(Meter::default());
 		let output = Self {
 			buffer: Vec::new(),
-			level: level.clone(),
+			level: None,
 			history,
 		};
-		(output, consumer, level)
+		(output, consumer)
 	}
 
 	/// Meter the block in `buffer` and hand it to every reader.
 	fn publish(&mut self, position: u64, channels: usize, retention: usize) {
 		let frames = self.buffer.len() / channels;
-		self.level.record(Level::measure(&self.buffer));
+		if let Some(level) = &self.level {
+			level.record(Level::measure(&self.buffer));
+		}
 		let Ok(mut history) = self.history.write() else { return };
 		history.frames += frames;
 		history.blocks.push_back(Block {
@@ -374,11 +400,13 @@ impl Bus {
 				mixes: Vec::new(),
 				free: Vec::new(),
 				minuses: Vec::new(),
+				taps: HashMap::new(),
 				scratch: Vec::new(),
 				position: 0,
 				closed: false,
 			}),
 			next: AtomicU64::new(0),
+			advanced: kio::Producer::new(0),
 		});
 		let driver = Driver {
 			inner: inner.clone(),
@@ -523,6 +551,7 @@ impl Bus {
 				panned: strip.pan(),
 				lanes: Default::default(),
 				block: Vec::new(),
+				input: Vec::new(),
 			})
 			.channels
 			.push(Feed {
@@ -578,6 +607,32 @@ impl Bus {
 		}
 	}
 
+	/// Read `strip`'s source as it enters the bus: its channels summed in the
+	/// bus layout, before its sync delay, pan, gain, and mute.
+	///
+	/// Each block's [`position`](Block::position) is where that audio entered
+	/// the bus clock, so an event in it is timed without the strip's current
+	/// delay, which is what a sync calibration measures. A muted source is
+	/// still read. Like routing, the tap follows the strip: it reads silence
+	/// while no channel is open on it. One block per [`Driver::advance`] from
+	/// the next on, until the tap's last handle drops.
+	pub fn tap(&self, strip: &Strip) -> Tap {
+		let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+		let mut mixer = self.inner.mixer.lock().unwrap();
+		let (output, history) = Output::unmetered(mixer.closed);
+		mixer.taps.entry(key(strip)).or_default().push(TapState { id, output });
+		drop(mixer);
+
+		Tap {
+			shared: Arc::new(TapShared {
+				id,
+				strip: strip.clone(),
+				history,
+				bus: Arc::downgrade(&self.inner),
+			}),
+		}
+	}
+
 	/// Feed an independent capture consumer into the bus, controlled by `strip`.
 	///
 	/// Drive [`Capture::run`] alongside the capture producer; the channel adapts
@@ -622,13 +677,32 @@ impl Driver {
 			sources,
 			mixes,
 			minuses,
+			taps,
 			scratch,
 			position,
 			..
 		} = &mut *mixer;
 
-		for source in sources.values_mut() {
-			source.advance(*position, samples, channels, stereo, sample_rate, scratch);
+		for (key, source) in sources.iter_mut() {
+			source.read(*position, samples, channels, stereo, scratch);
+			if taps.contains_key(key) {
+				source.tap(samples);
+			}
+			source.advance(samples, channels, stereo, sample_rate);
+		}
+
+		for (key, taps) in taps.iter_mut() {
+			let source = sources.get(key);
+			for tap in taps {
+				let buffer = &mut tap.output.buffer;
+				buffer.clear();
+				match source {
+					Some(source) => buffer.extend_from_slice(&source.input),
+					// No channel open on the strip: it enters the bus as silence.
+					None => buffer.resize(samples, 0.0),
+				}
+				tap.output.publish(*position, channels, self.retention);
+			}
 		}
 
 		for routed in mixes.iter_mut().flatten() {
@@ -667,6 +741,11 @@ impl Driver {
 		sources.retain(|_, source| !source.closed());
 
 		*position += frames as u64;
+		let position = *position;
+		drop(mixer);
+		if let Ok(mut advanced) = self.inner.advanced.write() {
+			*advanced = position;
+		}
 	}
 
 	/// Frames advanced so far, which is the position of the next block.
@@ -677,6 +756,7 @@ impl Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
+		let _ = self.inner.advanced.close();
 		let mut mixer = self.inner.mixer.lock().unwrap();
 		mixer.closed = true;
 		for routed in mixer.mixes.iter().flatten() {
@@ -684,6 +764,9 @@ impl Drop for Driver {
 		}
 		for minus in &mixer.minuses {
 			let _ = minus.output.history.close();
+		}
+		for tap in mixer.taps.values().flatten() {
+			let _ = tap.output.history.close();
 		}
 	}
 }
@@ -694,18 +777,8 @@ impl Source {
 		self.channels.is_empty() && self.lanes.iter().all(|lane| lane.delay.is_empty())
 	}
 
-	/// Compute this source's share of the next `samples`, interleaved.
-	///
-	/// Only a `stereo` bus pans; any other holds every strip on it at center.
-	fn advance(
-		&mut self,
-		position: u64,
-		samples: usize,
-		channels: usize,
-		stereo: bool,
-		sample_rate: u64,
-		scratch: &mut Vec<f32>,
-	) {
+	/// Read the next `samples` of every channel, interleaved, into its lane.
+	fn read(&mut self, position: u64, samples: usize, channels: usize, stereo: bool, scratch: &mut Vec<f32>) {
 		for lane in &mut self.lanes {
 			lane.fed = false;
 		}
@@ -724,7 +797,24 @@ impl Source {
 				lane.fed = true;
 			}
 		}
+	}
 
+	/// Sum what [`read`](Self::read) just put in the lanes into `input`, for a [`Tap`].
+	fn tap(&mut self, samples: usize) {
+		self.input.clear();
+		self.input.resize(samples, 0.0);
+		for lane in self.lanes.iter().filter(|lane| lane.fed) {
+			for (out, sample) in self.input.iter_mut().zip(&lane.block) {
+				*out += *sample;
+			}
+		}
+	}
+
+	/// Turn what [`read`](Self::read) just put in the lanes into this source's
+	/// share of the block, interleaved.
+	///
+	/// Only a `stereo` bus pans; any other holds every strip on it at center.
+	fn advance(&mut self, samples: usize, channels: usize, stereo: bool, sample_rate: u64) {
 		// Delay, then pan, so a pan change applies from this block on.
 		let delay = self.strip.delay();
 		let held = (u128::from(sample_rate) * delay.as_nanos() / 1_000_000_000) as usize * channels;
@@ -987,7 +1077,44 @@ impl Minus {
 	}
 }
 
-/// One block of a mix, as a [`Reader`] gets it.
+/// One source's own samples as they enter a [`Bus`], built by [`Bus::tap`].
+///
+/// Cheap to clone. It stops being filled when its last handle drops.
+#[derive(Clone)]
+pub struct Tap {
+	shared: Arc<TapShared>,
+}
+
+struct TapShared {
+	id: u64,
+	/// Keeps its key from naming another strip while the tap lives.
+	strip: Strip,
+	history: kio::Consumer<History>,
+	bus: Weak<Inner>,
+}
+
+impl Drop for TapShared {
+	fn drop(&mut self) {
+		let Some(bus) = self.bus.upgrade() else { return };
+		let mut mixer = bus.mixer.lock().unwrap();
+		let key = key(&self.strip);
+		if let Some(taps) = mixer.taps.get_mut(&key) {
+			taps.retain(|tap| tap.id != self.id);
+			if taps.is_empty() {
+				mixer.taps.remove(&key);
+			}
+		}
+	}
+}
+
+impl Tap {
+	/// An independent reader of this tap, starting at the next block.
+	pub fn reader(&self) -> Reader {
+		Reader::new(&self.shared.history)
+	}
+}
+
+/// One block of a mix or [`Tap`], as a [`Reader`] gets it.
 #[derive(Clone, Debug)]
 pub struct Block {
 	/// Frames the driver had advanced before this block: where its first frame
@@ -1005,7 +1132,7 @@ impl Block {
 	}
 }
 
-/// An independent reader of one mix.
+/// An independent reader of one mix or [`Tap`].
 ///
 /// Clones start at the same block and then advance independently. A reader
 /// that falls more than 200 ms behind skips to the oldest block still kept,
@@ -1026,7 +1153,7 @@ impl Reader {
 		}
 	}
 
-	/// The next block, or `None` once the mix has ended and every block kept
+	/// The next block, or `None` once the mix or tap has ended and every block kept
 	/// for this reader has been read.
 	#[kio::wrapper]
 	pub fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<Option<Block>> {
@@ -1130,26 +1257,88 @@ impl Positioned {
 	///
 	/// Refuses a NaN or infinite sample, as [`Live::write`] does.
 	pub fn write(&mut self, position: u64, data: &[u8]) -> Result<(), Error> {
+		self.place(position, data, false).map(|_| ())
+	}
+
+	/// The next frame the bus mixes, or `None` once the bus is gone.
+	pub(crate) fn mixed(&self) -> Option<u64> {
+		let bus = self.port.bus.upgrade()?;
+		let mixer = bus.mixer.lock().unwrap();
+		(!mixer.closed).then_some(mixer.position)
+	}
+
+	/// Resolves once the bus has mixed everything this channel queued, or is gone.
+	pub(crate) fn played(&self) -> impl Future<Output = ()> + Send + use<> {
+		let bus = self.port.bus.clone();
+		let (strip, id) = (key(&self.port.strip), self.port.id);
+		async move {
+			let Some(advanced) = bus.upgrade().map(|bus| bus.advanced.consume()) else {
+				return;
+			};
+			loop {
+				let seen = *advanced.read();
+				if !queued(&bus, strip, id) {
+					return;
+				}
+				let next = advanced.wait(|now| match **now != seen {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				});
+				if next.await.is_err() {
+					return;
+				}
+			}
+		}
+	}
+
+	/// [`write`](Self::write) as much of `data` as fits, returning how many of its
+	/// frames were mixed.
+	///
+	/// Without a stretch bound, the head the bus already mixed or this channel
+	/// already holds is cut. Either way, so is the tail past the bus's reach or
+	/// the channel's room. Checked under the mixer's lock, so the bus advancing
+	/// meanwhile only leaves more room.
+	pub(crate) fn write_within(&mut self, position: u64, data: &[u8]) -> Result<usize, Error> {
+		self.place(position, data, true)
+	}
+
+	/// Mix `data` at `position`, refusing it whole or, when `within`, cutting what
+	/// does not fit. Returns how many input frames were mixed.
+	fn place(&mut self, position: u64, data: &[u8], within: bool) -> Result<usize, Error> {
 		let pcm = self.port.pcm(data)?;
 		let pcm = match &self.port.remix {
 			Some(remix) => remix.process(&pcm).into(),
 			None => pcm,
 		};
 		if pcm.is_empty() {
-			return Ok(());
+			return Ok(0);
 		}
 		let Some(bus) = self.port.bus.upgrade() else {
-			return Ok(());
+			return Ok(0);
 		};
 		let channels = bus.config.layout.channels() as usize;
 		let reach = frames(bus.config.sample_rate, REACH) as u64;
-		let frames = (pcm.len() / channels) as u64;
+		let mut frames = (pcm.len() / channels) as u64;
+		let mut pcm = &pcm[..];
+		let mut position = position;
 
 		let mut mixer = bus.mixer.lock().unwrap();
 		if mixer.closed {
-			return Ok(());
+			return Ok(0);
 		}
 		let next = mixer.position;
+		if within {
+			// The tail past the reach, or past what a stretched channel has room for.
+			let mut fits = (next + reach).saturating_sub(position);
+			if let Some(stretched) = &self.stretch {
+				fits = fits.min(stretched.prod.vacant() as u64);
+			}
+			frames = frames.min(fits);
+			if frames == 0 {
+				return Ok(0);
+			}
+			pcm = &pcm[..frames as usize * channels];
+		}
 		if position.saturating_add(frames) > next + reach {
 			return Err(Error::Unsupported(format!(
 				"a write of {frames} frames at bus position {position} ends past {}, the reach from {next}",
@@ -1183,16 +1372,26 @@ impl Positioned {
 				stretching.start = position.max(next);
 				stretching.origin = stretching.start.wrapping_sub(stretching.ring.consumed() as u64);
 			}
-			let _ = stretched.prod.push(&pcm);
+			let _ = stretched.prod.push(pcm);
 			let due = stretching.clock(position.wrapping_add(frames));
 			stretched.prod.due_frame(due, stretched.bound);
-			return Ok(());
+			return Ok(frames as usize);
 		}
 
 		let Queue::Positioned(queue) = &mut feed.queue else {
 			unreachable!("a positioned channel feeds a positioned queue");
 		};
 		let end = next + (queue.len() / channels) as u64;
+		if within && position < end {
+			// The head the bus already mixed, or that overlaps this channel's audio.
+			let cut = (end - position).min(frames);
+			pcm = &pcm[cut as usize * channels..];
+			frames -= cut;
+			position = end;
+		}
+		if frames == 0 {
+			return Ok(0);
+		}
 		if position < next {
 			return Err(Error::Unsupported(format!(
 				"bus position {position} is already mixed, up to {next}"
@@ -1205,7 +1404,7 @@ impl Positioned {
 		}
 		queue.extend(std::iter::repeat_n(0.0, (position - end) as usize * channels));
 		queue.extend(pcm.iter().copied());
-		Ok(())
+		Ok(frames as usize)
 	}
 
 	/// This source's gain, mute, pan, delay, and meter.
@@ -1239,6 +1438,24 @@ impl Port {
 		}
 		Ok(pcm)
 	}
+}
+
+/// Whether channel `id` of strip `strip` still holds audio the bus has yet to mix.
+fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
+	let Some(bus) = bus.upgrade() else { return false };
+	let mixer = bus.mixer.lock().unwrap();
+	if mixer.closed {
+		return false;
+	}
+	let feed = mixer
+		.sources
+		.get(&strip)
+		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
+	feed.is_some_and(|feed| match &feed.queue {
+		Queue::Live(ring) => ring.available() > 0,
+		Queue::Positioned(queue) => !queue.is_empty(),
+		Queue::Stretched(stretching) => stretching.ring.available() > 0,
+	})
 }
 
 impl Drop for Port {
@@ -2290,6 +2507,169 @@ mod tests {
 		let left = mixed(&mut driver, &mut reader, &sizes, 3_000);
 		let onset = left.iter().position(|sample| *sample != 0.0);
 		assert_eq!(onset, Some(1_200 + BLOCK));
+	}
+
+	/// Advance `frames` in blocks of `sizes`, returning the left and right of
+	/// every frame each of `readers` got, indexed from the driver's position at
+	/// the call.
+	fn read_all(
+		driver: &mut Driver,
+		readers: &mut [&mut Reader],
+		sizes: &[usize],
+		frames: usize,
+	) -> Vec<Vec<[f32; 2]>> {
+		let start = driver.position();
+		let mut got = vec![Vec::with_capacity(frames); readers.len()];
+		for size in sizes.iter().cycle() {
+			let advanced = (driver.position() - start) as usize;
+			if advanced >= frames {
+				break;
+			}
+			driver.advance((*size).min(frames - advanced));
+			for (reader, got) in readers.iter_mut().zip(&mut got) {
+				let block = ready(reader).unwrap();
+				assert_eq!(block.position, start + got.len() as u64, "contiguous");
+				got.extend_from_slice(block.data.as_chunks::<2>().0);
+			}
+		}
+		got
+	}
+
+	/// The frames of `got` that are not silent, with their index.
+	fn sounding(got: &[[f32; 2]]) -> Vec<(usize, [f32; 2])> {
+		got.iter()
+			.copied()
+			.enumerate()
+			.filter(|(_, frame)| *frame != [0.0, 0.0])
+			.collect()
+	}
+
+	/// A tap reports an impulse at the bus position it entered at, whatever
+	/// the strip's delay, gain, and pan, while the mix plays it one delay later.
+	#[test]
+	fn a_tap_times_an_impulse_before_the_delay() {
+		// In frames, each a whole number of milliseconds' worth, so the delay
+		// lands on a frame exactly.
+		for delay in [0, 48, 336, 480, 1_008, 48_000] {
+			let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+			let (mut channel, strip) = positioned(&bus, Layout::Stereo);
+			strip.set_delay(Duration::from_millis(delay as u64 / 48));
+			strip.set_gain(0.5);
+			strip.set_pan(1.0).unwrap();
+			let program = bus.mix();
+			program.route(&strip);
+			let tap = bus.tap(&strip);
+			let mut mixed = program.reader();
+			let mut tapped = tap.reader();
+			let sizes = [441, 512, 256, 480, 1024];
+
+			// Off any block boundary, after a stretch of the bus running.
+			driver.advance(777);
+			ready(&mut mixed);
+			ready(&mut tapped);
+			let at = driver.position() + 4_321;
+			channel.write(at, &constant(1.0, 1, 2)).unwrap();
+
+			let start = driver.position();
+			let got = read_all(
+				&mut driver,
+				&mut [&mut tapped, &mut mixed],
+				&sizes,
+				4_321 + delay + 1_000,
+			);
+			let at = (at - start) as usize;
+			assert_eq!(sounding(&got[0]), vec![(at, [1.0, 1.0])], "delay {delay}");
+			// The mix carries it a delay later, its far side turned down.
+			let mix = sounding(&got[1]);
+			assert_eq!(mix.len(), 1, "delay {delay}");
+			assert_eq!(mix[0].0, at + delay, "delay {delay}");
+			assert!((mix[0].1[1] - 0.5).abs() < 1e-6, "delay {delay}: {:?}", mix[0].1);
+		}
+	}
+
+	/// A muted source is still tapped, at full scale, so a muted microphone can
+	/// be calibrated.
+	#[test]
+	fn a_tap_reads_a_muted_source() {
+		let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+		let (mut channel, strip) = positioned(&bus, Layout::Stereo);
+		strip.set_muted(true);
+		let program = bus.mix();
+		program.route(&strip);
+		let tap = bus.tap(&strip);
+		let mut mixed = program.reader();
+		let mut tapped = tap.reader();
+
+		// Past the block the mute ramps down across.
+		read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], BLOCK);
+		channel.write(BLOCK as u64 + 100, &constant(0.25, 10, 2)).unwrap();
+		let got = read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], BLOCK);
+		assert_eq!(
+			sounding(&got[0]),
+			(100..110).map(|at| (at, [0.25, 0.25])).collect::<Vec<_>>()
+		);
+		assert!(sounding(&got[1]).is_empty());
+		assert_eq!(strip.level(), Level::default(), "the strip meters after its mute");
+	}
+
+	/// A tap follows its strip as routing does: it reads silence before a
+	/// channel opens and after it closes, keeps its place on the clock across
+	/// them, and sums every channel open on the strip.
+	#[test]
+	fn a_tap_follows_its_strip() {
+		let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+		let strip = Strip::default();
+		let tap = bus.tap(&strip);
+		let mut tapped = tap.reader();
+
+		let got = read_all(&mut driver, &mut [&mut tapped], &[BLOCK], BLOCK);
+		assert!(sounding(&got[0]).is_empty());
+
+		let open = |strip: &Strip| {
+			bus.positioned(input(48_000, Layout::Stereo), strip.clone(), Duration::ZERO)
+				.unwrap()
+		};
+		let (mut first, mut second) = (open(&strip), open(&strip));
+		let next = driver.position();
+		first.write(next + 10, &constant(0.25, 1, 2)).unwrap();
+		second.write(next + 10, &constant(0.5, 1, 2)).unwrap();
+		let got = read_all(&mut driver, &mut [&mut tapped], &[BLOCK], BLOCK);
+		assert_eq!(sounding(&got[0]), vec![(10, [0.75, 0.75])]);
+
+		// Once both close, what the delay holds of them still plays into the
+		// mix, but the tap reads silence: that audio entered the bus earlier.
+		let program = bus.mix();
+		program.route(&strip);
+		let mut mixed = program.reader();
+		strip.set_delay(Duration::from_millis(50));
+		let next = driver.position();
+		first.write(next + 20, &constant(0.25, 1, 2)).unwrap();
+		let got = read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], BLOCK);
+		assert_eq!(sounding(&got[0]), vec![(20, [0.25, 0.25])]);
+		assert!(sounding(&got[1]).is_empty());
+		drop((first, second));
+		let got = read_all(&mut driver, &mut [&mut tapped, &mut mixed], &[BLOCK], 10 * BLOCK);
+		assert!(sounding(&got[0]).is_empty());
+		assert_eq!(sounding(&got[1]), vec![(20 + 2_400 - BLOCK, [0.25, 0.25])]);
+
+		// Its last handle gone, the bus stops filling it.
+		drop(tap);
+		assert!(bus.inner.mixer.lock().unwrap().taps.is_empty());
+		assert!(ready(&mut tapped).is_none());
+	}
+
+	/// Dropping the driver ends a tap's readers once they drain.
+	#[test]
+	fn a_tap_ends_with_the_driver() {
+		let (bus, mut driver) = Bus::new(Config::default()).unwrap();
+		let tap = bus.tap(&Strip::default());
+		let mut tapped = tap.reader();
+		driver.advance(BLOCK);
+		drop(driver);
+		assert_eq!(ready(&mut tapped).unwrap().position, 0);
+		assert!(ready(&mut tapped).is_none());
+		// A tap opened after the driver is gone has already ended.
+		assert!(ready(&mut bus.tap(&Strip::default()).reader()).is_none());
 	}
 
 	/// A write the bus cannot place where it names fails whole, rather than

@@ -193,9 +193,14 @@ impl Server {
 	/// The configured origin pair, each tagged with the stats context so the
 	/// model attributes reads (egress) and writes (ingress) for this session.
 	/// One shared context across both halves keeps presence and viewer counts
-	/// from double-attributing.
-	fn stat_tagged_origins(&self) -> (Option<origin::Consumer>, Option<origin::Producer>) {
-		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+	/// from double-attributing. The publish side counts its subscriptions for
+	/// `allocator`'s connection, which its reservations tell apart from other readers.
+	fn stat_tagged_origins(
+		&self,
+		allocator: &crate::bandwidth::Allocator,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+		let egress = self.stats.clone().with_audience(allocator.audience());
+		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
 			.clone()
@@ -220,7 +225,8 @@ impl Server {
 		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.stat_tagged_origins();
+		let allocator = self.allocator();
+		let (publish, subscribe) = self.stat_tagged_origins(&allocator);
 
 		// We report what the transport actually measures; a server never
 		// advertises a request Path or Role. Versions without a Setup Stream have
@@ -275,7 +281,7 @@ impl Server {
 				credential: start.credential,
 				estimate: Some(start.estimate),
 				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
+				bandwidth: allocator,
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
@@ -814,7 +820,8 @@ impl PausedIetf {
 			peer_setup,
 		} = self;
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
-		let (publish, subscribe) = server.stat_tagged_origins();
+		let allocator = server.allocator();
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator);
 		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back
@@ -857,7 +864,7 @@ impl PausedIetf {
 				credential: None,
 				estimate: None,
 				peer_target: None,
-				bandwidth: server.allocator(),
+				bandwidth: allocator,
 				viewers: Default::default(),
 				peer_implementation,
 				datagrams_unrouted: None,

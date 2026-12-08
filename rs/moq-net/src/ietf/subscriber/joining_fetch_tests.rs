@@ -58,6 +58,85 @@ fn fetch_error(version: Version) -> Vec<u8> {
 	)
 }
 
+/// A subscription carries the session credential on its SUBSCRIBE, and once the credential
+/// changes, REQUEST_UPDATE carries the new one: a previous-release acceptor renews only
+/// the request a token arrives on.
+#[kio::test]
+async fn a_subscription_renews_with_the_session_credential() {
+	let token = |value: &[u8]| crate::setup::Token {
+		kind: crate::setup::Token::OUT_OF_BAND,
+		value: value.to_vec(),
+	};
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let subscribe_ok = message_bytes(
+			ietf::SubscribeOk::ID,
+			&ietf::SubscribeOk {
+				track_alias: 7,
+				largest: None,
+				properties: Default::default(),
+			},
+			version,
+		);
+		let session = crate::lite::test_transport::ScriptedSession::new(subscribe_ok);
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let credential = crate::auth::Link::ietf();
+		credential.carry(Some(token(b"first")), false);
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			Control::new(false),
+			crate::NodeId::TEST_PEER,
+			peer::PeerSetup::declared(peer::Peer::default()),
+			crate::Hop::new(1).unwrap(),
+			None,
+			version,
+			tasks,
+			Default::default(),
+		)
+		.with_auth(credential.clone());
+		let producer = crate::broadcast::Info::default().produce();
+		let mut dynamic = producer.requests();
+		let track = producer.consume().track("video").unwrap();
+		let _first = track.subscribe(None);
+		let request = dynamic.requested_track().await.expect("no track requested");
+		let _serving = kio::clock::sim::spawn(async move {
+			let _producer = producer;
+			subscriber
+				.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+				.await;
+		});
+		settle().await;
+
+		credential.carry(Some(token(b"second")), false);
+		settle().await;
+
+		let messages = decode_messages(&session.log, version);
+		let types: Vec<u64> = messages.iter().map(|(id, _)| *id).collect();
+		assert_eq!(types, [ietf::Subscribe::ID, ietf::SubscribeUpdate::ID], "{version}");
+		let carried = |token: Option<RequestToken>| token.map(|token| token.0.value);
+		let subscribe =
+			ietf::Subscribe::decode_msg(&mut Decoder::new(&messages[0].1, version.into()), version).unwrap();
+		assert_eq!(
+			carried(subscribe.authorization_token),
+			Some(b"first".to_vec()),
+			"{version}"
+		);
+		let update =
+			ietf::SubscribeUpdate::decode_msg(&mut Decoder::new(&messages[1].1, version.into()), version).unwrap();
+		assert_eq!(
+			carried(update.authorization_token),
+			Some(b"second".to_vec()),
+			"{version}"
+		);
+		assert_eq!(
+			(update.subscriber_priority, update.filter.is_some()),
+			(None, false),
+			"{version}"
+		);
+	}
+}
+
 fn decode_messages(log: &crate::lite::test_transport::Log, version: Version) -> Vec<(u64, bytes::Bytes)> {
 	use crate::coding::Decode;
 
@@ -1316,6 +1395,7 @@ async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 
 /// A refused TRACK_STATUS still learns the track from the FETCH_OK of a fetch sent for it,
 /// as many relays answer FETCH but not TRACK_STATUS, and the fetch reads its group.
+/// Both requests carry the session credential.
 #[kio::test]
 async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 	const GROUP: u64 = 4;
@@ -1380,6 +1460,15 @@ async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 				.unwrap();
 		}
 
+		// Each request carries the session credential, the fill FETCH included.
+		let credential = crate::auth::Link::ietf();
+		credential.carry(
+			Some(crate::setup::Token {
+				kind: crate::setup::Token::OUT_OF_BAND,
+				value: b"credential".to_vec(),
+			}),
+			false,
+		);
 		let session = ScriptedSession::per_stream_eof(vec![refused, ok, objects]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
@@ -1394,7 +1483,8 @@ async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 			version,
 			tasks,
 			Default::default(),
-		);
+		)
+		.with_auth(credential.clone());
 
 		let producer = crate::broadcast::Info::default().produce();
 		let mut dynamic = producer.requests();
@@ -1416,6 +1506,18 @@ async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 		assert_eq!(types, [ietf::TrackStatus::ID, ietf::Fetch::ID], "{version}");
 		let sent = ietf::Fetch::decode_msg(&mut Decoder::new(&messages[1].1, version.into()), version).unwrap();
 		assert_eq!(sent.request_id, FETCH_ID, "{version}");
+		let carried = |token: Option<RequestToken>| token.map(|token| token.0.value);
+		assert_eq!(
+			carried(sent.authorization_token),
+			Some(b"credential".to_vec()),
+			"{version}"
+		);
+		let status = ietf::TrackStatus::decode_msg(&mut Decoder::new(&messages[0].1, version.into()), version).unwrap();
+		assert_eq!(
+			carried(status.authorization_token),
+			Some(b"credential".to_vec()),
+			"{version}"
+		);
 
 		// The fetch stream, as the peer would open it.
 		let (_, recv) = session.clone().open_bi(Default::default()).await.unwrap();

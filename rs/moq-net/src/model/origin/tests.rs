@@ -43,6 +43,8 @@ fn route_stream(node: &crate::route::Node) -> crate::route::node::Stream {
 		cost: 1,
 		priority: 0,
 		upstream: false,
+		local: false,
+		view_local: false,
 		role: relay::Role::Scoped(Vec::new()),
 	};
 	let stream = node.connect(1, port).unwrap();
@@ -1080,6 +1082,13 @@ async fn a_fetched_group_counts_as_ingress() {
 	fetched.finish().unwrap();
 	fetch.await.unwrap();
 	assert_eq!(ingress(), 4 + 7, "the fetched group counts as well");
+	let drift: u64 = registry
+		.snapshot()
+		.traffic()
+		.into_iter()
+		.map(|(_, _, traffic)| traffic.drift.total())
+		.sum();
+	assert_eq!(drift, 4, "a fetched group arrives behind the track's clock by design");
 
 	// A reader outliving the publisher keeps the track's groups, not its session.
 	let reader = track.consume();
@@ -3344,6 +3353,176 @@ async fn announce_stats_follow_the_advertisement() {
 	broadcast.announce().unwrap();
 	drop(broadcast);
 	assert_eq!(announces(), (2, 2));
+}
+
+/// Ingress timeliness samples a live timed track's complete frames: their bytes by
+/// drift, one stall per pause of the publisher's broadcast however many tracks resume,
+/// and a group starting below the newest timestamp of the group before it. An untimed
+/// track is left out.
+#[kio::test]
+async fn ingress_timeliness_samples_live_timed_frames() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let producer = origin(1).produce().with_stats(
+		registry
+			.tier(stats::Tier::default())
+			.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
+	);
+	let route = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let video = route
+		.broadcast()
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+	let captions = route
+		.broadcast()
+		.create_track("captions", crate::track::Info::timed())
+		.unwrap();
+	let data = route.broadcast().create_track("data", None).unwrap();
+	let ingress = || {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.find(|(_, role, _)| *role == stats::Role::Subscriber)
+			.map(|(_, _, traffic)| traffic)
+			.unwrap_or_default()
+	};
+	let at = |ms| crate::Timestamp::from_millis(ms).unwrap();
+
+	let mut first = video.append_group(Frame::new(at(0), b"key".as_ref())).unwrap();
+	first.write_frame(Frame::new(at(500), b"delta".as_ref())).unwrap();
+	first.finish().unwrap();
+	captions
+		.append_group(Frame::new(at(0), b"cc".as_ref()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let traffic = ingress();
+	assert_eq!(traffic.drift.buckets()[0], 8 + 2, "on pace");
+	assert_eq!((traffic.stalls, traffic.timestamp_regressions), (0, 0));
+
+	// Nothing for 2 s, then a frame 1.5 s behind the best pace so far.
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	let mut late = video.append_group(Frame::new(at(1000), b"late".as_ref())).unwrap();
+	late.write_frame(Frame::new(at(1600), b"after".as_ref())).unwrap();
+	late.finish().unwrap();
+	captions
+		.append_group(Frame::new(at(1000), b"cc".as_ref()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	// A group starting below the newest timestamp of the group before it.
+	video
+		.append_group(Frame::new(at(1200), b"rew".as_ref()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	// An untimed track samples nothing.
+	let mut untimed = data
+		.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref()))
+		.unwrap();
+	untimed
+		.write_frame(Frame::new(crate::Timestamp::unscaled(0), b"more".as_ref()))
+		.unwrap();
+	untimed.finish().unwrap();
+
+	let traffic = ingress();
+	assert_eq!(traffic.drift.buckets()[0], 8 + 2);
+	assert_eq!(traffic.drift.buckets()[5], 4 + 3 + 2, "1 s to 2 s late");
+	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3 + 2 + 2);
+	assert_eq!(traffic.stalls, 1, "one pause of the broadcast");
+	assert_eq!(traffic.timestamp_regressions, 1);
+	assert_eq!(
+		traffic.bytes,
+		3 + 5 + 4 + 5 + 3 + 2 + 2 + 4 + 4,
+		"the untimed track still counts its bytes"
+	);
+}
+
+/// An ingress session's broadcast, and a readout of its ingress traffic.
+fn timed_ingress(registry: &stats::Registry) -> (Route, impl Fn() -> stats::Traffic + '_) {
+	let producer = origin(1).produce().with_stats(
+		registry
+			.tier(stats::Tier::default())
+			.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
+	);
+	let route = producer.route("room/alice", RouteOptions::default()).unwrap();
+	let ingress = move || {
+		registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.find(|(_, role, _)| *role == stats::Role::Subscriber)
+			.map(|(_, _, traffic)| traffic)
+			.unwrap_or_default()
+	};
+	(route, ingress)
+}
+
+/// A relay subscribes upstream only while it has viewers, so a gap while none of the
+/// broadcast's tracks ingests is no stall: the next subscription starts afresh. A pause
+/// while one ingests still is.
+#[kio::test]
+async fn ingress_stalls_count_only_while_a_track_ingests() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let (route, ingress) = timed_ingress(&registry);
+	let at = |ms| crate::Timestamp::from_millis(ms).unwrap();
+	let subscribe = || {
+		route
+			.broadcast()
+			.create_track("video", crate::track::Info::timed())
+			.unwrap()
+	};
+
+	// A group of frames 40 ms apart, so the track is paced and its frames may end a stall.
+	let paced = async |video: &crate::track::Producer, ms: u64| {
+		let mut group = video.append_group(Frame::new(at(ms), b"key".as_ref())).unwrap();
+		for delta in [40, 80] {
+			kio::clock::sleep(Duration::from_millis(40)).await;
+			group
+				.write_frame(Frame::new(at(ms + delta), b"delta".as_ref()))
+				.unwrap();
+		}
+		group.finish().unwrap();
+	};
+
+	let video = subscribe();
+	paced(&video, 0).await;
+	// The viewer leaves, and another arrives a minute later.
+	drop(video);
+	kio::clock::sleep(Duration::from_secs(60)).await;
+	let video = subscribe();
+	paced(&video, 60_000).await;
+	assert_eq!(ingress().stalls, 0, "the publisher never stopped");
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	paced(&video, 62_000).await;
+	assert_eq!(ingress().stalls, 1, "a pause while the track ingests");
+}
+
+/// A frame its group refuses, here for its size, counts a regression if it goes
+/// backwards, but sets no bar for the group after it.
+#[kio::test]
+async fn a_refused_frame_sets_no_bar_for_the_next_group() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let (route, ingress) = timed_ingress(&registry);
+	let at = |ms| crate::Timestamp::from_millis(ms).unwrap();
+	let video = route
+		.broadcast()
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+
+	let mut first = video.append_group(Frame::new(at(0), b"key".as_ref())).unwrap();
+	let oversized = vec![0u8; crate::model::group::MAX_CACHE_BYTES as usize + 1];
+	first
+		.write_frame(Frame::new(at(90_000), oversized))
+		.expect_err("too large for the cache");
+	first.finish().unwrap();
+	video
+		.append_group(Frame::new(at(40), b"next".as_ref()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	assert_eq!(ingress().timestamp_regressions, 0);
 }
 
 /// A route node already fed by its driver still answers a new stream with the table as
@@ -9853,4 +10032,106 @@ async fn sweep_respects_a_disabled_expiry() {
 		reading.read_frame().now_or_never().is_none(),
 		"a pool without an expiry window never reclaims"
 	);
+}
+
+/// A route at `prefix` for [`indexed_ranking_matches_a_full_sort`], its ranking fields from
+/// `seed`.
+fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
+	RouteEntry {
+		id,
+		since: id,
+		// A few identities, so routes share them and supersede or stand by for each other.
+		identity: format!("identity-{}", seed[0] % 3).parse().expect("a valid identity"),
+		epoch: u64::from(seed[1] % 3),
+		prefix: prefix.clone(),
+		below: 0,
+		excluded: Arc::from([]),
+		hidden: Arc::from([]),
+		hops: Hops::new(),
+		cost: Cost::new(u64::from(seed[2] % 3)),
+		auth: None,
+		priority: Priority::new(0),
+		via: Hop::UNKNOWN,
+		peer_node: None,
+		local: false,
+		link: Link::Peer,
+		marked: false,
+		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
+			relay: u64::from(seed[3] % 2),
+			marked: false,
+		}),
+		lane: Lane {
+			primary: seed[4].is_multiple_of(2),
+			priority: None,
+			above: seed[5] % 3,
+			lifecycle: u64::from(seed[5] / 3 % 2),
+		},
+		draining: seed[6].is_multiple_of(4),
+		available: !seed[6].is_multiple_of(5),
+		server: None,
+		job: None,
+		source: None,
+		advertised: !seed[7].is_multiple_of(7),
+		stale: seed[7].is_multiple_of(11),
+		retired: seed[7].is_multiple_of(13),
+	}
+}
+
+/// The best route a cursor presenting `prefix` sees among `entries`, as ranked before the
+/// table indexed them: every route sorted, then the epochs and closest ways of the visible ones.
+fn sorted_best(prefix: &Path, entries: &Entries, visible: impl Fn(&RouteEntry) -> bool) -> Option<u64> {
+	let mut sorted: Vec<_> = (entries.iter())
+		.map(|entry| {
+			(
+				(entry.lane.above, !entry.serves(prefix), route_order(prefix, entry)),
+				entry,
+			)
+		})
+		.collect();
+	sorted.sort_unstable_by_key(|(order, _)| *order);
+	let visible = (sorted.iter().map(|(_, entry)| *entry)).filter(|entry| entry.live() && visible(entry));
+	let epochs = Epochs::of(visible.clone());
+	let mut eligible = visible.filter(|entry| !epochs.superseded(entry));
+	let closest = Closest::of(eligible.clone());
+	eligible.find(|entry| !closest.standby(entry)).map(|entry| entry.id)
+}
+
+proptest::proptest! {
+	/// The ranking a prefix's routes keep as they arrive, change, and leave picks what sorting
+	/// them all would, for any cursor.
+	#[test]
+	fn indexed_ranking_matches_a_full_sort(
+		seeds in proptest::collection::vec(proptest::array::uniform8(proptest::prelude::any::<u8>()), 1..24),
+		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>())), 0..24),
+		hide in 0u64..4,
+	) {
+		let prefix = Path::from_static("a/b");
+		let mut entries = Entries::default();
+		for (id, seed) in seeds.iter().enumerate() {
+			entries.insert(ranked_entry(&prefix, id as u64, *seed));
+		}
+		// A cursor that sees every route, and one that hides some, as a split horizon does.
+		let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide);
+		proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+		for (pick, seed) in edits {
+			let ids: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
+			let Some(&id) = ids.get(usize::from(pick) % ids.len().max(1)) else {
+				break;
+			};
+			match pick % 3 {
+				0 => {
+					entries.remove(id);
+				}
+				_ => {
+					entries.edit(id, |entry| *entry = ranked_entry(&prefix, id, seed));
+				}
+			}
+			proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+			// The indexes hold exactly what the routes do.
+			let live = entries.iter().filter(|entry| entry.live()).count();
+			proptest::prop_assert_eq!(entries.ranked.len(), live);
+			let identified: usize = entries.identities.values().map(BTreeSet::len).sum();
+			proptest::prop_assert_eq!(identified, entries.iter().count());
+		}
+	}
 }

@@ -23,7 +23,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10896](https://github.com/moq-dev/moq/issues/10896)
-
-## Related
-
-- [Clippy runs on the Android target](/quest/m3/ci/android-clippy.md) - adds Android clippy to `just rs android`

@@ -10,7 +10,7 @@
  * Free of browser imports: interop.sh runs it under Bun to print the filters.
  *
  *     bun src/native.ts video
- *     bun src/native.ts audio
+ *     bun src/native.ts audio [rate]
  *
  * @module
  */
@@ -90,9 +90,10 @@ export function audio(sampleRate = 48_000): string {
 if (import.meta.main) {
 	const what = process.argv[2];
 	if (what === "video") console.log(video());
-	else if (what === "audio") console.log(audio());
+	else if (what === "audio" && process.argv[3] === undefined) console.log(audio());
+	else if (what === "audio" && /^[1-9]\d*$/.test(process.argv[3] ?? "")) console.log(audio(Number(process.argv[3])));
 	else {
-		console.error("usage: native.ts video|audio");
+		console.error("usage: native.ts video|audio [rate]");
 		process.exit(2);
 	}
 }
