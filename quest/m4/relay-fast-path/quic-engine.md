@@ -22,6 +22,10 @@ Workstreams (measure each performance sub-change with `rs/kuic/benches/`, `just 
 4. **`moq-tokio` ingress queue bound and driver contention** (absorbed 2026-12-07 from deleted `quic-lock-contention` and `quic-io-boundary`):
    - **Safety bound (exempt from the measurable-win drop rule):** bound the endpoint-to-connection ingress event queue (`rs/moq-tokio/src/quic/driver/events.rs:66-75`, currently an unbounded `VecDeque::push_back`) by design at the packet boundary through batch dispatch or backpressure into the socket read, rather than with a dropping queue cap (maintainer decision, 2026-10-27 audit), so a fast peer cannot grow per-connection ingress queues without bound.
    - Profile `moq-tokio`'s connection mutex under GRO/batching and evaluate whether quinn's batched `read_datagrams` (`2697de1e`) pays off once `kuic` stream scheduling and cipher overhead drop.
+5. **`kuic` allocation sites measured by `swole sim`** (folded 2026-12-08 from deleted `quic-hot-path-allocs`, which [moq-dev/moq#11062](https://github.com/moq-dev/moq/pull/11062) gave these issues):
+   - `PartialDecode::finish` (`rs/kuic/src/packet.rs`, `crypto.rs`): stop `bytes.split_to(header_len).freeze()` promoting every uniquely-owned `BytesMut` to a refcounted `Bytes` (12,802 allocations in `receive_lease_counted`, defeating `moq-uring`'s lone-datagram path), splitting header and payload in place like `PacketKey::encrypt` ([moq-dev/moq#10959](https://github.com/moq-dev/moq/issues/10959)).
+   - `Slots::insert` (`rs/kuic/src/connection/slots.rs`): remove the `malloc(4) -> realloc(64) -> free` churn every 64 packets (21.7% of cycles in `sent_packets::typical_connection`), without bloating idle connections' six `Slots` or unbounding sparse-chunk memory ([moq-dev/moq#10960](https://github.com/moq-dev/moq/issues/10960)).
+   - `Leased::fill` (`rs/kuic/src/connection/streams/lease.rs`): drop its per-call temporary `Vec<Bytes>` (3,072 `grow_one` allocations in `receive_lease_counted[read/streams_16/packets_16]`), keeping eviction ranking intact ([moq-dev/moq#10961](https://github.com/moq-dev/moq/issues/10961)).
 
 Acceptance:
 
@@ -34,6 +38,12 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 ## Required
 
 - [QUIC multipath core](/quest/m3/quic-multipath/core.md) - the many-path route, per-path packet protection, and transmit metadata, in [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port that PR's per-path changes twice
+
+## Closes
+
+- [#10959](https://github.com/moq-dev/moq/issues/10959)
+- [#10960](https://github.com/moq-dev/moq/issues/10960)
+- [#10961](https://github.com/moq-dev/moq/issues/10961)
 
 ## Related
 
