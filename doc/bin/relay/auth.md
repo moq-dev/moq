@@ -440,11 +440,11 @@ subscribe = []
 
 ## Auth server
 
-Upgrade auth servers before relays when adopting the `webtransport`, `tls`, or `embedded` transport value.
+Upgrade auth servers older than 0.22.0 before relays when adopting the `webtransport`, `tls`, or `embedded` transport value.
 WebTransport sessions report `webtransport`; native QUIC sessions report `quic`.
 `tls://` sessions report `tls`; plaintext `tcp://` sessions report `tcp`.
-A `moq auth serve` from a `release` build answers 422 to a request naming a transport it predates,
-such as `webtransport` or `tls`, which the relay refuses. Current parsers read an unrecognized
+A `moq auth serve` older than 0.22.0 answers 422 to a request naming a transport it predates,
+such as `webtransport` or `tls`, which the relay refuses. From 0.22.0, parsers read an unrecognized
 transport name as `unknown`, so admission then depends on how your policy treats `unknown`.
 Update any policy keyed on `tcp` for stream links to handle `tls` too.
 
@@ -554,9 +554,10 @@ carries both the same way: `Accepted::new(handshake, transport)` and
 The reference server, `moq auth serve`, ignores `identity`. `Auth::admit`
 passes it to the server, or to the `Admission`, unchanged.
 
-A server that predates the field ignores it, and one that predates the
-`embedded` value reads it as described under [Auth server](#auth-server), so
-upgrade auth servers before sending either.
+A server that predates `identity` ignores it. One that predates `embedded`
+reads it as `unknown` from 0.22.0 and refuses it before then, as
+[Auth server](#auth-server) describes, so upgrade a server before relying on
+either fact in its policy.
 
 ## Stream listeners
 
