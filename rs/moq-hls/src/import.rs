@@ -470,7 +470,8 @@ struct TrackState {
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
-	/// The last generation's tracks once [`Import::finish`] ended them, kept servable while held.
+	/// The last generation's tracks once its playlist ended or [`Import::finish`] ended them, kept
+	/// servable while held.
 	finished: Option<moq_mux::container::fmp4::Finished>,
 	/// Tracks a finished generation failed on their own, by name; see [`Finished::failed`]. A live
 	/// import may retire generations forever, so only the first retired one with failures is kept.
@@ -536,6 +537,18 @@ impl TrackState {
 
 		let consumed = self.consume_segments(fetcher, &playlist, &base).await?;
 		self.ended = playlist.end_list && self.next_sequence.is_none_or(|next| next == end);
+		// Nothing follows, so the rendition finishes now rather than with the whole import: a
+		// sibling that stays live takes over the caption channels it carried.
+		if self.ended
+			&& let Some(generation) = self.generation.take()
+		{
+			let finished = generation.importer.finish().map_err(|source| Error::Decode {
+				rendition: self.label.clone(),
+				source,
+			})?;
+			self.failed.extend_from_slice(finished.failed());
+			self.finished = Some(finished);
+		}
 		Ok(consumed)
 	}
 
@@ -2188,6 +2201,47 @@ mod tests {
 		assert!(matches!(run, Err(Error::PlaylistEnded)), "{run:?}");
 	}
 
+	/// A rendition whose playlist ends while a sibling stays live finishes at once, so the caption
+	/// channels it carried pass to the sibling, rather than holding them until the whole import
+	/// finishes.
+	#[tokio::test]
+	async fn a_rendition_that_ends_beside_a_live_one_finishes_at_once() {
+		tokio::time::pause();
+		let dir = temp_dir();
+		let (resource, playlist) = recording(3, false);
+		std::fs::write(dir.join("media.mp4"), &resource).unwrap();
+		std::fs::write(dir.join("low.m3u8"), &playlist).unwrap();
+		std::fs::write(dir.join("high.m3u8"), &playlist).unwrap();
+		let master = "#EXTM3U\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f\"\nlow.m3u8\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nhigh.m3u8\n";
+		std::fs::write(dir.join("master.m3u8"), master).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let cfg = Config::new(Url::from_file_path(dir.join("master.m3u8")).unwrap());
+		let mut import = Import::new(broadcast, catalog, cfg).unwrap();
+		import.init().await.unwrap();
+
+		std::fs::write(dir.join("low.m3u8"), recording(4, true).1).unwrap();
+		std::fs::write(dir.join("high.m3u8"), recording(4, false).1).unwrap();
+		let outcome = import.step(OnError::Fail).await.unwrap();
+		assert!(!outcome.ended, "the live rendition keeps the import going");
+		let (ended, live): (Vec<_>, Vec<_>) = import.video.iter().partition(|track| track.ended);
+		let [ended] = &ended[..] else {
+			panic!("one rendition ended")
+		};
+		let [live] = &live[..] else {
+			panic!("one rendition is live")
+		};
+		assert!(
+			ended.generation.is_none() && ended.finished.is_some(),
+			"it finished at once"
+		);
+		assert!(live.generation.is_some() && live.finished.is_none());
+		let _finished = import.finish().unwrap();
+	}
+
 	/// A followed playlist that gains `EXT-X-ENDLIST` ends the import once its last segment is in,
 	/// including one published alongside the end, and the finished import keeps serving it,
 	/// catalog included, while it is held.
@@ -2393,7 +2447,7 @@ mod tests {
 		for _ in 0..MAX_RENDITION_FAILURES {
 			assert!(import.step(OnError::Warn).await.unwrap().ended);
 		}
-		assert!(import.video[0].generation.is_some(), "the ended rendition is kept");
+		assert!(import.video[0].finished.is_some(), "the ended rendition is kept");
 	}
 
 	/// A live window longer than `ANCHOR_SEGMENTS` is joined mid-playlist, which means the

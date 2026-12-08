@@ -2458,3 +2458,183 @@ async fn laced_audio_with_a_block_duration() {
 		);
 	}
 }
+
+/// An H.264 video track numbered 1, with B-frames.
+fn avc_track() -> MatroskaSpec {
+	avc_track_with(crate::codec::h264::fixtures::SPS_IPB)
+}
+
+/// An H.264 track whose CodecPrivate carries `sps`.
+fn avc_track_with(sps: &'static [u8]) -> MatroskaSpec {
+	use crate::codec::h264;
+	use bytes::Bytes;
+	let avcc = h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(h264::fixtures::PPS)]).unwrap();
+	MatroskaSpec::TrackEntry(Master::Full(vec![
+		MatroskaSpec::TrackNumber(1),
+		MatroskaSpec::TrackUID(1),
+		MatroskaSpec::TrackType(1),
+		MatroskaSpec::CodecID("V_MPEG4/ISO/AVC".into()),
+		MatroskaSpec::CodecPrivate(avcc.to_vec()),
+		MatroskaSpec::Video(Master::Full(vec![
+			MatroskaSpec::PixelWidth(320),
+			MatroskaSpec::PixelHeight(240),
+		])),
+	]))
+}
+
+/// A length-prefixed H.264 access unit whose SEI carries `pairs`, each with its field.
+fn captioned_sample(keyframe: bool, pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
+	let sei = crate::codec::cea608::sei(pairs);
+	let slice: &[u8] = match keyframe {
+		true => &[0x65, 0x88, 0x84, 0x21],
+		false => &[0x41, 0x9a, 0x02, 0x03],
+	};
+	let mut out = Vec::new();
+	for nal in [&sei[..], slice] {
+		out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		out.extend_from_slice(nal);
+	}
+	out
+}
+
+/// An H.264 MKV track's SEI captions publish as a `cea608` track per channel, the block's bytes
+/// streaming in pieces.
+#[tokio::test(start_paused = true)]
+async fn avc_sei_captions_become_cea608_tracks() {
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![avc_track()])
+		.cluster(0, || {
+			vec![
+				simple_block(
+					1,
+					0,
+					true,
+					&captioned_sample(true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])]),
+				),
+				simple_block(1, 33, false, &captioned_sample(false, &[(0, [0xc8, 0x49])])),
+				simple_block(1, 66, false, &captioned_sample(false, &[(0, [0x94, 0x2f])])),
+			]
+		})
+		.segment_end()
+		.build();
+
+	for chunk in [data.len(), 1] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+		for piece in data.chunks(chunk) {
+			mkv.decode(piece).unwrap();
+		}
+		let _finished = mkv.finish().unwrap();
+
+		let snapshot = catalog.snapshot();
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"], "chunk {chunk}");
+		let start = tracks["CC1"][0].0;
+		let cc1: Vec<_> = tracks["CC1"]
+			.iter()
+			.map(|(at, payload)| (at - start, payload.clone()))
+			.collect();
+		assert_eq!(
+			cc1,
+			[
+				(0, vec![0x94, 0x20]),
+				(33_000, vec![0xc8, 0x49]),
+				(66_000, vec![0x94, 0x2f])
+			],
+			"chunk {chunk}"
+		);
+		assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])], "chunk {chunk}");
+	}
+}
+
+/// MKV gives no decode times, so captions whose SPS declares no reorder depth (a field-capable
+/// one) wait out the deepest reordering seen. B-frames reordered deeper than the initial bound
+/// still publish every caption in presentation order.
+#[tokio::test(start_paused = true)]
+async fn captions_reordered_deeper_than_the_initial_bound_keep_presentation_order() {
+	// Decode order; each block's presentation time and its CC1 pair.
+	let blocks: [(i16, [u8; 2]); 5] = [
+		(0, [0x94, 0x20]),
+		(160, [0x94, 0x2f]),
+		(120, [0xc1, 0x20]),
+		(80, [0xc8, 0x49]),
+		(40, [0xc1, 0xc2]),
+	];
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![avc_track_with(crate::codec::h264::fixtures::SPS_FIELD)])
+		.cluster(0, || {
+			blocks
+				.iter()
+				.map(|(ms, pair)| simple_block(1, *ms, *ms == 0, &captioned_sample(*ms == 0, &[(0, *pair)])))
+				.collect()
+		})
+		.segment_end()
+		.build();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	mkv.decode(&data).unwrap();
+	let _finished = mkv.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let start = tracks["CC1"][0].0;
+	let cc1: Vec<_> = tracks["CC1"]
+		.iter()
+		.map(|(at, payload)| (at - start, payload.clone()))
+		.collect();
+	let mut expected: Vec<_> = blocks
+		.iter()
+		.map(|(ms, pair)| (*ms as u64 * 1_000, pair.to_vec()))
+		.collect();
+	expected.sort();
+	assert_eq!(cc1, expected);
+}
+
+/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+/// still arrives, and the caption track keeps the good pairs.
+#[tokio::test(start_paused = true)]
+async fn truncated_cc_data_keeps_media_flowing() {
+	let mut bad = captioned_sample(false, &[(0, [0xc1, 0xc2])]);
+	crate::codec::cea608::truncate(&mut bad);
+	let data = MkvBuilder::new()
+		.header("matroska")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![avc_track()])
+		.cluster(0, || {
+			vec![
+				simple_block(1, 0, true, &captioned_sample(true, &[(0, [0x94, 0x20])])),
+				simple_block(1, 33, false, &bad),
+				simple_block(1, 66, false, &captioned_sample(false, &[(0, [0xc8, 0x49])])),
+			]
+		})
+		.segment_end()
+		.build();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	mkv.decode(&data).unwrap();
+	let _finished = mkv.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+	assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+	assert_eq!(
+		crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+		3
+	);
+}

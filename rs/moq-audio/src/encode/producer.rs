@@ -986,24 +986,9 @@ impl Producer {
 			floor: self.stamped,
 		});
 		self.publish_full_frames(anchor)?;
-		// What the codec still holds came from full frames, so it goes out at their stamps, leaving
-		// the terminal drain's packets to start where the source's partial tail does.
-		self.encoder.flush()?;
-		self.publish_ready(None)?;
-		if !self.in_flight.is_empty() {
-			return Err(Error::Codec(format!(
-				"{} kept {} packet(s) past its flush",
-				self.encoder.name(),
-				self.in_flight.len()
-			)));
-		}
-		// A gap no full frame carried, such as history expiring right before capture ended,
-		// still separates the final partial frame from the epoch before it.
-		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
-			self.track.live()?.discontinuity()?;
-			self.decoder_boundary = true;
-		}
-
+		// The tail joins the codec stream the full frames are in: a codec whose flush restarts its
+		// stream (Media Foundation) would otherwise code it as a fresh stream's first frame, which
+		// the decoder, reading on without a reset, overlaps wrongly with the frame before.
 		let frame_size = self.encoder.frame_size();
 		let codec_rate = self.encoder.codec_rate();
 		let channels = self.encoder.codec_channels() as usize;
@@ -1014,7 +999,32 @@ impl Producer {
 		let end = Self::timestamp(anchor, self.frames_produced + source_frames as u64, 0, codec_rate)?;
 		let finish = self.encoder.drain(&self.pending)?;
 		let discard_padding = finish.discard_padding();
-		let packets = finish.into_packets();
+		let mut packets = finish.into_packets();
+
+		// What the codec still held came from full frames, so it goes out first at their stamps,
+		// leaving the rest to start where the source's partial tail does.
+		if packets.len() < self.in_flight.len() {
+			return Err(Error::Codec(format!(
+				"{} kept {} packet(s) past its drain",
+				self.encoder.name(),
+				self.in_flight.len() - packets.len()
+			)));
+		}
+		let tail = packets.split_off(self.in_flight.len());
+		for (packet, stamp) in packets.into_iter().zip(std::mem::take(&mut self.in_flight)) {
+			if let Err(err) = self.publish_gated(packet, stamp) {
+				self.fail_track(err.clone());
+				return Err(err);
+			}
+		}
+		let packets = tail;
+
+		// A gap no full frame carried, such as history expiring right before capture ended,
+		// still separates the final partial frame from the epoch before it.
+		if std::mem::take(&mut self.pending_discontinuity) && !self.decoder_boundary && !self.pending.is_empty() {
+			self.track.live()?.discontinuity()?;
+			self.decoder_boundary = true;
+		}
 
 		// A voice encode that ends silent already declared the end of speech, so its tail is
 		// silence nobody needs.
@@ -2853,7 +2863,7 @@ mod tests {
 	}
 
 	/// A codec that holds frames returns their packets late, and each still goes out at the stamp
-	/// of the frame it encoded, including the one only `finish` flushes out ahead of the drain.
+	/// of the frame it encoded, including the one only `finish`'s drain releases.
 	#[kio::test]
 	async fn held_packets_keep_their_frames_stamps() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -2907,6 +2917,73 @@ mod tests {
 				(5, 1_062_666),
 			]
 		);
+	}
+
+	/// Media Foundation restarts its stream at a flush, so `finish` codes a partial tail in the
+	/// stream the full frames are in: a tail coded as a fresh stream's first frame would decode
+	/// as a fade-in, overlapped wrongly with the frame before it.
+	#[cfg(target_os = "windows")]
+	#[kio::test]
+	async fn aac_tail_joins_the_codec_stream() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let consumer = broadcast.consume();
+
+		let input = Input::new(48_000, Layout::Mono);
+		let config = Config::from_input(crate::encode::Codec::Aac, &input);
+		let options = Options {
+			track: Some("audio".to_string()),
+			config: config.clone(),
+			..Options::default()
+		};
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		let track = consumer
+			.track("audio")
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(1)),
+						max: Some(Duration::from_secs(1)),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));
+
+		let (full, tail) = (8 * 1024, 300);
+		let source: Vec<f32> = (0..full + tail)
+			.map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+			.collect();
+		producer.write(&pcm_frame(&source, 1_000_000)).unwrap();
+		let _finished = producer.finish().unwrap();
+
+		let catalog = crate::encode::Encoder::new(&config).unwrap().catalog();
+		let mut decoder = crate::decode::Decoder::new(&catalog, &crate::decode::Config::default()).unwrap();
+		let mut decoded = Vec::new();
+		while let Some(frame) = packet(&mut reader).await {
+			decoded.extend(
+				decoder
+					.decode_all(&frame.payload)
+					.unwrap()
+					.into_iter()
+					.flat_map(|d| d.samples),
+			);
+		}
+		decoded.extend(decoder.flush_all().unwrap().into_iter().flat_map(|d| d.samples));
+		assert!(decoded.len() >= full + tail, "{} samples", decoded.len());
+
+		let (signal, noise) = source[full..].iter().zip(&decoded[full..full + tail]).fold(
+			(0.0f64, 0.0f64),
+			|(signal, noise), (&a, &b)| {
+				let (a, b) = (f64::from(a), f64::from(b));
+				(signal + a * a, noise + (a - b) * (a - b))
+			},
+		);
+		let snr = 10.0 * (signal / noise).log10();
+		assert!(snr > 30.0, "the tail decodes at {snr:.1} dB");
 	}
 
 	/// The encoder needs no correction for the resampler's own delay: it anchors

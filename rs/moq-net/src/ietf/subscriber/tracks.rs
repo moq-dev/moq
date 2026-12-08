@@ -43,6 +43,9 @@ pub(super) fn listing_end(done: &ietf::PublishDone, version: Version) -> Result<
 /// A paused upstream subscription and the request stream that controls it.
 pub(super) struct Upstream {
 	pub(super) token_grant: Option<crate::auth::RequestGrant>,
+	/// The revision of the session credential our SUBSCRIBE carried, if it carried one: a
+	/// held PUBLISH carries none of ours.
+	pub(super) credential: Option<u64>,
 	pub(super) stream: Stream<Transport, Version>,
 	pub(super) messages: Messages,
 	pub(super) request_id: RequestId,
@@ -752,7 +755,7 @@ impl Subscriber {
 				subscriber_priority: forward.priority.map(super::super::priority::to_wire),
 				forward: Some(forward.forward),
 				filter: forward.filter,
-				authorization_token: None,
+				authorization_token: forward.token.clone(),
 				new_group: forward.new_group,
 				fill: forward.fill,
 			},
@@ -1132,6 +1135,8 @@ impl Skipped {
 /// arrives. `None` once its entry was let go.
 struct OpenPaused {
 	state: OpenPausedState,
+	/// The revision of the session credential its SUBSCRIBE carried, if it carried one.
+	credential: Option<u64>,
 }
 
 #[expect(
@@ -1183,6 +1188,7 @@ impl OpenPaused {
 	fn new() -> Self {
 		Self {
 			state: OpenPausedState::Opening(Default::default()),
+			credential: None,
 		}
 	}
 
@@ -1217,6 +1223,8 @@ impl OpenPaused {
 						},
 					);
 					let messages = Messages::new(this.session.clone());
+					let (token, credential) = this.credential();
+					self.credential = credential;
 					let buffered = stream.writer.buffer_message(
 						ietf::Subscribe::ID,
 						&ietf::Subscribe {
@@ -1233,7 +1241,7 @@ impl OpenPaused {
 							forward: false,
 							rendezvous: false,
 							range_filters: false,
-							authorization_token: None,
+							authorization_token: token,
 						},
 					);
 					if let Err(err) = buffered {
@@ -1325,6 +1333,7 @@ impl OpenPaused {
 					}
 					return Poll::Ready(Ok(Some(Upstream {
 						token_grant: None,
+						credential: self.credential,
 						stream,
 						messages,
 						request_id,
@@ -1413,7 +1422,7 @@ impl Watch {
 			Wanted,
 			Message(Result<Option<Framed>, Error>),
 		}
-		let end = loop {
+		let end = 'watch: loop {
 			match &mut self.state {
 				WatchState::Unheld => {
 					self.cancel();
@@ -1454,6 +1463,22 @@ impl Watch {
 					&& let Poll::Ready(refusal) = grant.poll_ended(waiter)
 				{
 					break 'step Step::Message(Err(refusal.error));
+				}
+				// A paused subscription renews the credential it holds, as a forwarding one does,
+				// one update at a time.
+				if upstream.owed == 0
+					&& let Some(token) = self.this.poll_renewal(&mut upstream.credential, waiter)
+				{
+					let renewal = Forward {
+						forward: false,
+						token: Some(token),
+						..Default::default()
+					};
+					if let Err(err) = self.this.buffer_forward(&mut upstream.stream.writer, &renewal) {
+						break 'step Step::Message(Err(err));
+					}
+					upstream.owed += 1;
+					continue 'watch;
 				}
 				Step::Message(ready!(upstream.messages.poll_next(&mut upstream.stream.reader, waiter)))
 			};
@@ -1768,6 +1793,7 @@ impl ServePublish {
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), &key.0), track = %key.1, id = %request_id, "holding publish");
 					let upstream = Upstream {
 						token_grant,
+						credential: None,
 						stream,
 						messages: Messages::new(this.session.clone()),
 						request_id,
@@ -1800,6 +1826,8 @@ pub(super) struct Forward {
 	/// The aggregate priority, in the model's higher-first terms.
 	pub(super) priority: Option<i8>,
 	pub(super) new_group: Option<u64>,
+	/// The renewed session credential.
+	pub(super) token: Option<crate::ietf::token::RequestToken>,
 }
 
 /// What a subscription resuming a held one keeps of it.
@@ -1808,6 +1836,8 @@ pub(super) struct Resumed {
 	pub(super) properties: ietf::Properties,
 	/// REQUEST_UPDATE answers still owed.
 	pub(super) owed: u64,
+	/// The revision of the session credential it last carried, if it carried one.
+	pub(super) credential: Option<u64>,
 	/// How a PUBLISH_DONE ended it before the resume was answered.
 	pub(super) ended: Option<Result<(), Error>>,
 }

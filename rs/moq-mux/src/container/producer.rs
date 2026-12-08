@@ -832,6 +832,13 @@ where
 		&self.inner
 	}
 
+	/// The start of the newest group the track holds, in its timescale, a discontinuity's marker
+	/// included: a group starting below it would be a rewind.
+	pub(crate) fn newest_start(&self) -> Option<moq_net::Timestamp> {
+		let scale = self.inner.info().timescale?;
+		moq_net::Timestamp::new(self.inner.largest()?.group, scale).ok()
+	}
+
 	/// The exclusive presentation end earlier groups have reached, if any.
 	///
 	/// A source with no timestamp of its own (a section, a PES without PTS) lands on it. It is

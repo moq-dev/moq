@@ -137,8 +137,8 @@ one. m1 holds only in-flight work open PRs claimed before the decision: a
 claimed quest stays put, since `quest mv` refuses it, and what its PR leaves
 moves to m3 once the claim ends. The exceptions are liveness knobs, which
 the cut required and [moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished (decided 2026-12-01, maintainer),
-and [SRT handshake panics](/quest/m1/srt-handshake-panics.md), which stop a
-whole SRT listener (decided 2026-12-01, maintainer, `/quest-import` of
+and SRT handshake panics, which stopped a whole SRT listener and
+[moq-dev/moq#10185](https://github.com/moq-dev/moq/pull/10185) finished (decided 2026-12-01, maintainer, `/quest-import` of
 [moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)), and
 [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388), a regression in code
 no release has shipped yet (decided 2026-12-02, maintainer, `/quest-plan`).

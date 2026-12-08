@@ -336,8 +336,7 @@ impl Producer {
 
 	/// Deliver capture until the device stops or fails, reporting the same error to every reader.
 	///
-	/// Dropping this future releases the device. On macOS, run it on a local
-	/// task because ScreenCaptureKit owns Objective-C handles across awaits.
+	/// Dropping this future releases the device.
 	pub async fn run(mut self) -> Result<(), Error> {
 		// A gap reported by an empty buffer still belongs before the next samples.
 		let mut gap = false;
@@ -369,13 +368,14 @@ impl Producer {
 	}
 }
 
-/// Native device futures must remain spawnable wherever the backend permits it.
-#[cfg(not(target_os = "macos"))]
+/// Native device futures must remain spawnable on every backend.
 #[allow(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&Producer::open(config));
 	is_send(&producer.run());
+	is_send(&devices());
+	is_send(&apps());
 }
 
 /// A channel count alone cannot identify the speakers of a microphone array.

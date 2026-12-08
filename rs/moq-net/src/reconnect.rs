@@ -306,6 +306,8 @@ pub struct Attempt<A> {
 	target: A,
 	/// The connection credential, from [`Reconnect::with_tokens`].
 	token: Option<String>,
+	/// A [`Dials`] signer made `token` for this dial alone.
+	signed: bool,
 	auth: Option<auth::Handle>,
 }
 
@@ -333,10 +335,14 @@ impl<A: Target> Attempt<A> {
 		let mut url = self.target.url().clone();
 		if let Some(token) = &self.token {
 			url = auth::locate(&url, token, &client.versions);
-			client = client.with_token(crate::setup::Token {
+			let token = crate::setup::Token {
 				kind: crate::setup::Token::OUT_OF_BAND,
 				value: token.clone().into_bytes(),
-			});
+			};
+			client = client.with_token(token);
+		}
+		if self.signed {
+			client = client.signed();
 		}
 		if let Some(auth) = &self.auth {
 			client = client.with_auth(auth.clone());
@@ -969,13 +975,22 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// session's tokens.
 	fn attempt(&self, index: usize, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<auth::Dial>) {
 		let target = self.targets[index].clone();
+		let signing = signed.is_some();
 		let presented = match signed {
 			Some(tokens) => Some(auth::Tokens::preview_signed(target.url(), tokens)),
 			None => self.tokens.as_ref().map(|tokens| tokens.preview(target.url())),
 		};
 		let token = presented.as_ref().and_then(|presented| presented.token.clone());
 		let auth = self.tokens.as_ref().map(auth::Tokens::handle);
-		(Attempt { target, token, auth }, presented)
+		(
+			Attempt {
+				target,
+				token,
+				signed: signing,
+				auth,
+			},
+			presented,
+		)
 	}
 
 	/// Make `presented` the tokens' latest dial. Called before the dial's session driver
