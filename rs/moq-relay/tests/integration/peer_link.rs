@@ -354,6 +354,53 @@ async fn a_publisher_reads_nothing_through_a_default_origin() {
 	}
 }
 
+/// A session admitted to subscribe only publishes nothing, even to a
+/// [`moq_net::Server`] that takes every session's broadcasts into an origin by
+/// default: neither under a grant that may only subscribe, nor as a subscriber under
+/// a grant that may also publish. In the first, the session's per-request check
+/// already refuses the client's publish; in the second, only the cleared origin
+/// keeps the default from it.
+#[kio::test]
+async fn a_subscriber_publishes_nothing_through_a_default_origin() {
+	let all = moq_auth::Prefix::all;
+	for (grant, role) in [
+		(moq_auth::Grant::new(moq_auth::Prefixes::new(), all()), None),
+		(moq_auth::Grant::new(all(), all()), Some(moq_auth::Role::Subscriber)),
+	] {
+		let relay = Node::new();
+		let default = moq_relay::sim::origin();
+		let landed = record(default.consume().with_hidden(true).routes());
+
+		let version = newest();
+		let mut config = memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (dialing, accepting) = memory::pair(config);
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(default.clone());
+		let (_, _served) = relay.serve(accepting, grant, role, server);
+
+		let mine = moq_relay::sim::origin();
+		let _mine = mine
+			.route("mine", moq_net::origin::RouteOptions::default())
+			.expect("create broadcast");
+		let (_session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(mine.consume())
+			.connect(moq_net::clock::Instant::now(), dialing)
+			.await
+			.expect("connect");
+		drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let landed = landed.lock().unwrap();
+		assert!(
+			!landed.iter().any(|(path, _)| path == "mine"),
+			"{role:?}: a subscriber published into the server's default origin: {landed:?}"
+		);
+	}
+}
+
 /// The accepting half of an in-memory link whose peer never reads what this side
 /// writes on the streams it accepts, as a client withholding flow control.
 struct Unread(memory::Session);

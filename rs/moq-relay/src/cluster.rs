@@ -1935,6 +1935,11 @@ impl std::fmt::Debug for Admitted {
 /// signals its GOAWAY: dial a replacement and close the old session, or the peer's
 /// drain holds it to its deadline and counts it as forced.
 ///
+/// Keep the link whole and clone its fields: destructuring it, as in
+/// `let PeerLink { publisher, .. } = cluster.peer_link(kind)`, drops the drain count
+/// with the fields left behind, and the link can no longer be drained, so the drain
+/// stops waiting for it and its session is cut off when the relay exits.
+///
 /// Never count a dialed link with
 /// [`Observer::serve`](crate::shutdown::Observer::serve): the drain waits for such a
 /// session to leave, and a neighbour never leaves a link, so every drain would run
