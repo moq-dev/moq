@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
+use moq_net::clock::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -34,7 +35,7 @@ use tokio::sync::oneshot;
 
 use crate::Error;
 
-use super::{Layout, Samples, channel};
+use super::{Layout, Samples, channel, unstamped};
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -53,6 +54,10 @@ const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 struct Buffer {
 	samples: Vec<f32>,
 	channels: u32,
+	/// When its first sample was captured, placed by [`unstamped`] to end when the handler
+	/// received it. Stamped there rather than when read, so a buffer still queued when a
+	/// publication unmutes reads as captured before the unmute.
+	captured: Instant,
 }
 
 /// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
@@ -60,7 +65,7 @@ pub(crate) struct SystemAudio {
 	rx: channel::Receiver<Buffer>,
 	/// The first buffer, captured during [`open`](Self::open) so a missing screen
 	/// recording grant is an error rather than a silent hang.
-	pending: Option<Vec<f32>>,
+	pending: Option<Buffer>,
 	layout: Layout,
 	_guard: StreamGuard,
 }
@@ -114,7 +119,7 @@ impl SystemAudio {
 
 		Ok(Self {
 			rx,
-			pending: Some(pending.samples),
+			pending: Some(pending),
 			layout,
 			_guard: guard,
 		})
@@ -128,13 +133,18 @@ impl SystemAudio {
 	/// Await the next buffer, or `None` once the stream stops. Cancel-safe: drop
 	/// the future to stop reading.
 	pub(super) async fn read(&mut self) -> Option<Samples> {
-		if let Some(data) = self.pending.take() {
-			return Some(Samples::plain(data, false, 0));
+		if let Some(buffer) = self.pending.take() {
+			return Some(Samples::timed(buffer.samples, false, 0, buffer.captured));
 		}
 
 		let buffer = self.rx.recv().await?;
 		let dropped = self.rx.gap();
-		Some(Samples::plain(buffer.samples, dropped.is_some(), dropped.unwrap_or(0)))
+		Some(Samples::timed(
+			buffer.samples,
+			dropped.is_some(),
+			dropped.unwrap_or(0),
+			buffer.captured,
+		))
 	}
 }
 
@@ -234,6 +244,7 @@ impl Drop for StreamGuard {
 /// channel. Opus wants them interleaved, so weave them here. Returns `None` if
 /// the buffer isn't the float layout we asked for.
 fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
+	let received = Instant::now();
 	// The bytes are read as `f32` below, so refuse anything the format
 	// description doesn't say is native-endian 32-bit float.
 	let format = unsafe { sample_buffer.format_description() }?;
@@ -301,10 +312,13 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	// One buffer means it's already interleaved, and that buffer's own
 	// mNumberChannels says how many are woven in; otherwise it's one plane per
 	// channel and we weave them.
+	let sample_rate = asbd.mSampleRate as u32;
 	if let [only] = buffers {
+		let frames = planes[0].len() / (only.mNumberChannels as usize).max(1);
 		return Some(Buffer {
 			samples: planes[0].to_vec(),
 			channels: only.mNumberChannels,
+			captured: unstamped(received, None, frames, sample_rate),
 		});
 	}
 
@@ -318,6 +332,7 @@ fn samples(sample_buffer: &CMSampleBuffer) -> Option<Buffer> {
 	Some(Buffer {
 		samples: out,
 		channels: planes.len() as u32,
+		captured: unstamped(received, None, frames, sample_rate),
 	})
 }
 
@@ -419,6 +434,10 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(Ok(content))) => Ok(content.0),
+		// Let ScreenCaptureKit handle consent first. Only diagnose the permission after it fails.
+		Ok(Ok(Err(msg))) if !objc2_core_graphics::CGPreflightScreenCaptureAccess() => Err(Error::Capture(format!(
+			"allow system audio capture in System Settings > Privacy & Security > Screen & System Audio Recording (Screen Recording on older macOS) ({msg})"
+		))),
 		Ok(Ok(Err(msg))) => Err(Error::Capture(format!("shareable content: {msg}"))),
 		Ok(Err(_)) => Err(Error::Capture("shareable content handler dropped".into())),
 		Err(_) => Err(Error::Capture(

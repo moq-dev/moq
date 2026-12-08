@@ -44,6 +44,12 @@ export interface Broadcast {
 	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
 	 */
 	largest(name: string, timescale?: Timescale): track.Position | undefined;
+	/**
+	 * The copy of track `name` the source holds now, read without subscribing or requesting it:
+	 * what a standby compares its reports with. Undefined while nothing serves it, and absent where
+	 * no single copy stands behind the name.
+	 */
+	cached?(name: string): track.Producer | undefined;
 	/** Fetch one group; absent when the session's version cannot fetch, so callers never ask. */
 	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;

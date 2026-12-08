@@ -25,7 +25,7 @@ Public API: introduces public crate `kixel-net`; `moq-net` re-exports moved type
 
 ## Related
 
-- [Cluster routing](/quest/m3/cluster-routing/README.md) - route-layer invariants preserved across the extraction
+- [Routing guide](/quest/m3/routing-guide.md) - standing route-layer invariants preserved across the extraction
 - [Move wire protocols into moq-wire](/quest/m3/moq-wire-crate.md) - reconciled 3-crate stack (`kixel-net` -> `moq-net` -> `moq-wire`) ordered after this split
 - [Route wakes](/quest/m3/route-wakes.md) - routing wake work affected by the `route/` move
 - [Announce state cost](/quest/m3/announce-state-cost.md) - route-layer bounds affected by the `route/` move

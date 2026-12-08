@@ -542,7 +542,7 @@ export namespace Origin {
 		readonly path: Path.Valid;
 	}
 	export class Producer implements Origin.Table {
-		constructor();
+		constructor(options?: Origin.ProducerOptions);
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		claim(prefix: Path.Valid, options?: Origin.RouteOptions): Origin.Claim;
 		close(abort?: Error): void;
@@ -554,6 +554,9 @@ export namespace Origin {
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
+	}
+	export interface ProducerOptions {
+		standby?: boolean;
 	}
 	export interface Reader {
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;

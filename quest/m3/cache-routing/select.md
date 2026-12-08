@@ -513,13 +513,21 @@ here, rather than as a separate quest):
   test had a local viewer pull through the cheaper route-layer route while a
   request naming this relay as claimant (`NodeFilter::Own`) pulled the same
   Instance through a lite-06 route, which is common while lite-06 and
-  lite-07 relays mix. This port assumes one pull per Instance, so it needs a
-  shared per-Instance copy layer below the fronts, with the horizon only
-  filtering which copies a reader may take. Decided 2026-11-29 (maintainer, on
-  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)): ✅
-  [track failover](/quest/m3/route-health/failover.md) owns that shared
-  per-Instance copy layer (rejected: a separate prerequisite quest); reuse it
-  here rather than building a second one.
+  lite-07 relays mix. This port assumes one pull per Instance. Decided
+  2026-12-07 (maintainer, on
+  [moq-dev/moq#10968](https://github.com/moq-dev/moq/pull/10968)): ✅ when
+  the same Instance's track would be pulled through two different routes
+  (two fronts whose horizons select different best routes, or a standby's
+  detour beside another front's serving route), the route-choice rule here
+  shares one copy, so a reader may take a route other than its own best,
+  among those its horizon admits (rejected: a shared per-Instance copy layer
+  built first by route-health failover, which would pick routes by a rule
+  this one replaces; dropping the sharing). This supersedes the 2026-11-29
+  decision on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)
+  that failover owns that layer. Every pull through one route is already
+  shared: fronts asking one route take its `ServeState::served` broadcast,
+  one front's detours share its `held_alternates` source per route, and a
+  broadcast serves each track name from one copy.
 - Not verified (raised by Gemini): answer each before building.
   - Warmth is per broadcast, while subscriptions are per track. A relay
     whose only reader takes audio could steer a neighbour's video pull onto
@@ -553,7 +561,6 @@ lite-07 freezes changes.
 
 ## Required
 
-- [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
 - [MoQ service](/quest/m3/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 
 ## Related

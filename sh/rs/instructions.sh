@@ -6,8 +6,9 @@
 #
 # With `--benchmarks <file>`, Cargo builds only the bench targets its names live in, since each
 # name starts with its target's file (`rs/<package>/benches/<target>.rs::`), so a bisect step
-# builds its suspects' targets alone. It still selects every package and feature, so Cargo
-# resolves the same features, and the targets link the same code, as a full count's.
+# builds its suspects' targets alone. With `--package <name>`, it builds only that package's
+# targets, as `bench/kuic.py` counts kuic's. Either way it still selects every package and feature,
+# so Cargo resolves the same features, and the targets link the same code, as a full count's.
 set -euo pipefail
 
 usage="usage: sh/rs/instructions.sh run|compare <base>|fingerprint [swole options]"
@@ -70,10 +71,19 @@ targets=(
 # The features a package's targets need.
 declare -A features=(["moq-json"]=bench ["moq-net"]=fuzz ["kuic"]=fuzz)
 
-# The targets the `--benchmarks` file names, when given.
+# The targets the `--benchmarks` file names, and the package `--package` names, when given.
+# swole knows no `--package`, so it is taken out of the arguments passed on.
 named=()
+package=""
 args=("$@")
+set --
 for ((i = 0; i < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == --package ]]; then
+        package=${args[i + 1]:?--package takes a package}
+        i=$((i + 1))
+        continue
+    fi
+    set -- "$@" "${args[i]}"
     if [[ ${args[i]} == --benchmarks ]]; then
         file=${args[i + 1]:?--benchmarks takes a file}
         while IFS= read -r name || [[ -n $name ]]; do
@@ -87,6 +97,7 @@ done
 packages=() benches=()
 for target in "${targets[@]}"; do
     packages+=("${target% *}")
+    [[ -z $package || ${target% *} == "$package" ]] || continue
     if ((${#named[@]})); then
         wanted=false
         for name in "${named[@]}"; do [[ $name == "$target" ]] && wanted=true; done
@@ -95,7 +106,7 @@ for target in "${targets[@]}"; do
     benches+=("${target#* }")
 done
 if ((${#benches[@]} == 0)); then
-    echo "instructions.sh: --benchmarks names no benchmark in a target this counts" >&2
+    echo "instructions.sh: --benchmarks or --package names no benchmark in a target this counts" >&2
     exit 1
 fi
 

@@ -438,6 +438,76 @@ measured under a one-minute load above about 9 read 5-20% low, so compare
 cells from quiet stretches within one run. Pinning does not remove interference
 from other host work.
 
+### kuic
+
+`rs/kuic/AGENTS.md` asks every change kuic can run per packet to be measured
+against its merge-base with `main` before it merges. One command does it, from
+the head's checkout on x86-64 Linux (`count` alone on any host swole's `sim`
+runs on):
+
+```bash
+nix develop --command just bench-kuic compare                 # base: merge-base with origin/main
+nix develop --command just bench-kuic compare --base <commit>  # a landing's parent, or another base
+nix develop --command just bench-kuic count                    # the instruction count and its bounds alone
+```
+
+It prints the Markdown a PR pastes under `## Validation`: both commits, the
+host, each row that moved, and the figures below. It exits 1 when a figure is
+outside its bound, and 2, with the cause and no table, when it refuses a number.
+
+1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
+   kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
+   `streams` targets under Callgrind, without `mbx`. A row may cost at most 1%
+   more than its base. A row of a bench that runs no connection code
+   (`schedule/*`, `sent_packets/*`) may not move at all unless the change
+   touched the sources it measures or what builds every bench (`Cargo.lock`,
+   the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
+   `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
+   first applied to the base, so rows they add count on both sides; when they
+   do not apply or do not build there, those rows show as head only and
+   nothing judges them.
+2. **Code size** (`compare`): each side's benches build natively from a
+   worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
+   (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each
+   binary's `.text`.
+3. **Hardware** (`compare`), when a count or `.text` moved, or with
+   `--hardware`, from a committed head. `compare` holds the benchmark lock from
+   its first build. Every run is pinned to one CPU
+   (`--cpu`; by default an isolated CPU if the host sets any aside, else the
+   last of the fastest core type, never CPU 0), and its SMT siblings get no
+   work. It copies each side's binaries `--copies` times (default 3), so the
+   kernel places each copy's pages anew. For `receive_lease`'s large read,
+   `send_write_counted`, the 64-byte `send_write_size` write, and the plaintext
+   handshake, it runs every copy under `perf stat` `--repetitions` times
+   (default 10), rotating which copy goes first. That yields user-space cycles
+   and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
+   `ic_cache_fill_sys`) per instruction, with branch misses,
+   `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
+   Then it times each of those rows and `connection_blocked` with normal
+   Criterion runs, base and head alternating, comparing Criterion's thread-CPU
+   estimate per iteration. Last, `bench/run.sh --relay <base>` over QUIC runs
+   the paired relay rounds, then `bench/run.sh --relay <head>` runs them again
+   with the head's commit on both sides as their A/A. A figure's A/A is the
+   wider spread between the copies of one side; the head's median over its
+   copies may not exceed the base's by more than that. A relay case misses
+   when every pair finds it slower in CPU per frame, by more than its A/A's
+   widest pair.
+4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
+   run of its worst row, once a side in Criterion's test mode, lists the
+   functions whose instructions moved most. `nm` lists the functions whose size
+   moved.
+
+It refuses rather than reports when a build could reuse another tree's
+artifacts (a `RUSTC_WRAPPER`), when either side does not build, when a step it
+runs fails, when the CPU
+lacks AMD's refill events, or when `perf` multiplexed an event (free a counter:
+the NMI watchdog holds one). It also refuses when repetitions of one binary
+spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
+(placement alone moved them up to 9% in cycles and 12% in refills). Those mean
+the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
+The hardware pass needs the quiet measurement host (`quest/m3/kuic-perf/README.md`)
+and takes about 15 minutes, plus the relay rounds.
+
 ### Fan-out
 
 Relay instruction counts move with host load (see Instructions above), which
@@ -1026,9 +1096,9 @@ The endpoint handshake row starts 64 fresh client/server pairs with plaintext
 crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
 only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
-Compare the full counted `endpoint`, `receive`, `sent_packets`, and `streams`
-targets, including `connection_blocked`, against the PR's merge-base with
-`main`.
+`just bench-kuic` compares the full counted `endpoint`, `receive`,
+`sent_packets`, and `streams` targets, including `connection_blocked`, against
+the PR's merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
