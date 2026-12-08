@@ -156,7 +156,7 @@ pub struct Applied {
 
 impl Applied {
 	// A confirmed preset disables frame reordering even when the bitstream omits its bound.
-	fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
+	pub(crate) fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
 		self.preset.map(|_| 0).or(parsed)
 	}
 

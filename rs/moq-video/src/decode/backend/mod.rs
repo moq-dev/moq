@@ -127,6 +127,10 @@ pub(crate) struct Stream {
 		allow(dead_code, reason = "only VideoToolbox builds its session from them")
 	)]
 	pub parameter_sets: Option<Bytes>,
+	/// The catalog's `reorder`: the most pictures the publisher declares any
+	/// picture follows in decode order and precedes in presentation order.
+	#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+	pub reorder: Option<u8>,
 }
 
 impl From<Codec> for Stream {
@@ -137,6 +141,7 @@ impl From<Codec> for Stream {
 			h264_profile: None,
 			size: None,
 			parameter_sets: None,
+			reorder: None,
 		}
 	}
 }

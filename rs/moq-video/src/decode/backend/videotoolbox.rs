@@ -149,6 +149,9 @@ pub(crate) struct VideoToolbox {
 	vps: Option<Bytes>,
 	sps: Option<Bytes>,
 	pps: Option<Bytes>,
+	/// The reorder depth the catalog declares, which bounds the SPS's: Apple's
+	/// own encoder writes an SPS without one, which infers the whole buffer.
+	declared_reorder: Option<u8>,
 	sink: Box<Sink>,
 	/// Decoded pictures that a later access unit may still present ahead of.
 	reorder: Reorder<Frame>,
@@ -188,6 +191,7 @@ impl VideoToolbox {
 			vps: None,
 			sps: None,
 			pps: None,
+			declared_reorder: stream.reorder,
 			sink: Box::default(),
 			reorder: Reorder::default(),
 			ready: VecDeque::new(),
@@ -241,7 +245,10 @@ impl VideoToolbox {
 		self.session = None;
 
 		// The SPS is the second-last parameter set for either codec.
-		let depth = reorder::depth(self.codec, &params[params.len() - 2])?;
+		let mut depth = reorder::depth(self.codec, &params[params.len() - 2])?;
+		if let Some(declared) = self.declared_reorder {
+			depth = depth.min(declared.into());
+		}
 		let format = create_format_description(self.codec, &params)?;
 		let attrs = nv12_output_attributes()?;
 

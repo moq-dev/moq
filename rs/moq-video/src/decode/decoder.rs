@@ -508,6 +508,7 @@ fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backe
 			.filter(|_| pins_size)
 			.map(|(width, height)| Size::new(width, height)),
 		parameter_sets,
+		reorder: catalog.reorder,
 	}
 }
 
@@ -1415,9 +1416,10 @@ mod tests {
 		round_trip(encoder, decoder, "videotoolbox");
 	}
 
-	/// VideoToolbox's own encoder rules reordering out in its SPS, so the
-	/// VideoToolbox decoder returns each of its pictures from the call that fed
-	/// it, holding none back for reordering.
+	/// VideoToolbox's own encoder writes an H.264 SPS without a reorder depth,
+	/// which infers the whole decoded picture buffer, so it is the catalog's
+	/// declared depth of 0 that lets the VideoToolbox decoder return each picture
+	/// from the call that fed it, holding none back.
 	#[cfg(apple)]
 	#[test]
 	fn videotoolbox_streams_come_out_as_they_decode() {
@@ -1436,11 +1438,15 @@ mod tests {
 				eprintln!("skipping: no VideoToolbox H.265 hardware encoder available");
 				continue;
 			};
-			let mut decoder = backend::open(
-				&decode.into(),
-				&decode_config(super::Backend::Named("videotoolbox".into())),
-			)
-			.expect("videotoolbox decoder");
+			// What the catalog declares for a stream whose SPS has no depth.
+			let reorder = encoder.applied().reorder(None);
+			assert_eq!(reorder, Some(0), "the encoder declared no reorder depth");
+			let stream = backend::Stream {
+				reorder,
+				..decode.into()
+			};
+			let mut decoder = backend::open(&stream, &decode_config(super::Backend::Named("videotoolbox".into())))
+				.expect("videotoolbox decoder");
 			encoder.cut().unwrap();
 			for i in 0..10u64 {
 				for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
