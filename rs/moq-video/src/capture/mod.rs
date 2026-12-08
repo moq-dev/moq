@@ -731,6 +731,17 @@ pub async fn apps() -> Result<Vec<App>, Error> {
 	}
 }
 
+/// Listing futures must stay spawnable on a multi-threaded runtime on every backend.
+#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+fn assert_listing_send() {
+	fn is_send<T: Send>(_: &T) {}
+	is_send(&cameras());
+	is_send(&camera_modes(None));
+	is_send(&displays());
+	is_send(&windows());
+	is_send(&apps());
+}
+
 /// The id prefix of a PipeWire camera, and on its own the default one.
 #[cfg(any(target_os = "linux", test))]
 const PIPEWIRE: &str = "pipewire";

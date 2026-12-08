@@ -134,7 +134,26 @@ its measurements are not a nightly series. Each shape reports delivered frames,
 p99 latency, relay CPU and RSS; the group-size suffix is the number of frames
 after the keyframe (0, 4, 9), so each group carries 1, 5 or 10 frames. These
 synthetic payloads measure group overhead; they do not measure codec loss
-concealment.
+concealment. Latency is cumulative keyframe delivery latency: p50 stays within a
+few milliseconds, while p99 pools each subscriber's first, older group with
+later keyframes, so it grows with the span.
+
+The 100 ms default (`moq_mux::container::Join::DEFAULT`) was weighed against
+200 ms in [moq-dev/moq#11028](https://github.com/moq-dev/moq/pull/11028), two
+runs per arm on one Linux host:
+
+| shape (50 fps) | 100 ms CPU / RSS | 200 ms CPU / RSS | p99 ms, 100 / 200 |
+| --- | --- | --- | --- |
+| room 32 x 8 | 0.66-0.88 cores / 63-64 MiB | 0.70-0.72 cores / 56 MiB | 1927-1945 / 2033-2054 |
+| fanout 201 | 0.72-0.74 cores / 61-64 MiB | 0.59-0.63 cores / 60-67 MiB | 1642-1654 / 1717 |
+
+200 ms saves about 12% RSS in the room; room CPU overlaps between runs, while
+fanout CPU fell about 15% in both runs (two runs per arm can't establish that it
+repeats). The p99 rises by about the extra span, and `just test audio-quality`
+(both arms through the container importers) showed no consistent difference
+outside run-to-run noise.
+That is not a clear win over 100 ms, which stays the default because a lost group
+then fits within what a player conceals.
 
 Compare the current tree with another revision:
 
@@ -208,7 +227,7 @@ tables and receive backings, per session. The shared source payload and runtime
 are excluded. This measures retained allocations, not RSS; allocator counters
 also run during timing. Every timed round reads and checks all payload bytes,
 returns lease credit, and fills each stream again. Throughput counts delivered
-payload once. Nightly's supplemental Rust benchmark leg records the series and
+payload once. Nightly's standalone Rust benchmark leg records the series and
 keeps the memory output with its raw results. The broader MoQ session transport
 and version sweep remains in [its quest](/quest/m5/bench-transport-sweep.md).
 
@@ -418,6 +437,76 @@ wakeup, so each frame costs fewer instructions. On the profiling host, cells
 measured under a one-minute load above about 9 read 5-20% low, so compare
 cells from quiet stretches within one run. Pinning does not remove interference
 from other host work.
+
+### kuic
+
+`rs/kuic/AGENTS.md` asks every change kuic can run per packet to be measured
+against its merge-base with `main` before it merges. One command does it, from
+the head's checkout on x86-64 Linux (`count` alone on any host swole's `sim`
+runs on):
+
+```bash
+nix develop --command just bench-kuic compare                 # base: merge-base with origin/main
+nix develop --command just bench-kuic compare --base <commit>  # a landing's parent, or another base
+nix develop --command just bench-kuic count                    # the instruction count and its bounds alone
+```
+
+It prints the Markdown a PR pastes under `## Validation`: both commits, the
+host, each row that moved, and the figures below. It exits 1 when a figure is
+outside its bound, and 2, with the cause and no table, when it refuses a number.
+
+1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
+   kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
+   `streams` targets under Callgrind, without `mbx`. A row may cost at most 1%
+   more than its base. A row of a bench that runs no connection code
+   (`schedule/*`, `sent_packets/*`) may not move at all unless the change
+   touched the sources it measures or what builds every bench (`Cargo.lock`,
+   the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
+   `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
+   first applied to the base, so rows they add count on both sides; when they
+   do not apply or do not build there, those rows show as head only and
+   nothing judges them.
+2. **Code size** (`compare`): each side's benches build natively from a
+   worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
+   (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each
+   binary's `.text`.
+3. **Hardware** (`compare`), when a count or `.text` moved, or with
+   `--hardware`, from a committed head. `compare` holds the benchmark lock from
+   its first build. Every run is pinned to one CPU
+   (`--cpu`; by default an isolated CPU if the host sets any aside, else the
+   last of the fastest core type, never CPU 0), and its SMT siblings get no
+   work. It copies each side's binaries `--copies` times (default 3), so the
+   kernel places each copy's pages anew. For `receive_lease`'s large read,
+   `send_write_counted`, the 64-byte `send_write_size` write, and the plaintext
+   handshake, it runs every copy under `perf stat` `--repetitions` times
+   (default 10), rotating which copy goes first. That yields user-space cycles
+   and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
+   `ic_cache_fill_sys`) per instruction, with branch misses,
+   `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.
+   Then it times each of those rows and `connection_blocked` with normal
+   Criterion runs, base and head alternating, comparing Criterion's thread-CPU
+   estimate per iteration. Last, `bench/run.sh --relay <base>` over QUIC runs
+   the paired relay rounds, then `bench/run.sh --relay <head>` runs them again
+   with the head's commit on both sides as their A/A. A figure's A/A is the
+   wider spread between the copies of one side; the head's median over its
+   copies may not exceed the base's by more than that. A relay case misses
+   when every pair finds it slower in CPU per frame, by more than its A/A's
+   widest pair.
+4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
+   run of its worst row, once a side in Criterion's test mode, lists the
+   functions whose instructions moved most. `nm` lists the functions whose size
+   moved.
+
+It refuses rather than reports when a build could reuse another tree's
+artifacts (a `RUSTC_WRAPPER`), when either side does not build, when a step it
+runs fails, when the CPU
+lacks AMD's refill events, or when `perf` multiplexed an event (free a counter:
+the NMI watchdog holds one). It also refuses when repetitions of one binary
+spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
+(placement alone moved them up to 9% in cycles and 12% in refills). Those mean
+the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
+The hardware pass needs the quiet measurement host (`quest/m3/kuic-perf/README.md`)
+and takes about 15 minutes, plus the relay rounds.
 
 ### Fan-out
 
@@ -804,7 +893,7 @@ Validity checks read a manual clock, so every run decides alike. Set
 `VERIFY_CASE` with `VERIFY_ITERATIONS=n` to skip Criterion and run one case exactly
 `n` times, printing its allocations per iteration. Under `perf stat`, the
 instruction difference between `n` and 0 iterations, divided by `n`, is that case's
-deterministic cost on a loaded host. It runs nightly in the `rust-extra` group.
+deterministic cost on a loaded host. It runs nightly in the `rust-standalone` group.
 
 ## Nightly trends
 
@@ -905,7 +994,7 @@ the table requires no new renderer or data branch. A source's `paired.json`, as
 ### Paired comparison
 
 Each Nightly's Rust bench groups (`rust-bench`, `rust-shared`, `rust-relay`,
-`rust-extra` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
+`rust-extra`, `rust-standalone` and `rust-uring`) also run the previous scheduled Nightly's commit beside their
 own, on the same runner, so night-to-night runner variance drops out. That
 night kept its bench executables as an artifact, which serve as the base
 instead of a rebuild: the Rust cache cannot hold a linked executable, and
@@ -1007,9 +1096,9 @@ The endpoint handshake row starts 64 fresh client/server pairs with plaintext
 crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
 only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
-Compare the full counted `endpoint`, `receive`, `sent_packets`, and `streams`
-targets, including `connection_blocked`, against the PR's merge-base with
-`main`.
+`just bench-kuic` compares the full counted `endpoint`, `receive`,
+`sent_packets`, and `streams` targets, including `connection_blocked`, against
+the PR's merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
@@ -1089,3 +1178,11 @@ OOM kill does too, even inside a Quest scope: each worker watches `local.py`
 through a pidfd and stops once it exits. macOS has no pidfd, so there killing
 `local.py` with SIGKILL frees the lock while its workers keep measuring until
 their own gates exit, an accepted gap. Stop it with Ctrl-C or SIGTERM instead.
+
+## Congestion control
+
+`just bench-cc` compares congestion control across kuic, moq-noq-proto, and
+quinn-proto on a deterministic, zero-random-loss bufferbloat simulator and
+rewrites its committed scorecard. It holds no benchmark lock: it runs on a
+virtual clock, so host load cannot move its numbers. See
+[cc-sim/README.md](cc-sim/README.md).

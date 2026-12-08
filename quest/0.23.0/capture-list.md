@@ -207,4 +207,3 @@ other 0.22 additive re-lands in
 
 ## Related
 
-- [macOS capture listing futures are Send](/quest/m3/capture-shareable-send.md) - the ScreenCaptureKit listing this rewrites; whatever replaces it stays `Send`

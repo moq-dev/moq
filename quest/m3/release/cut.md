@@ -201,6 +201,13 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
   public API work): the readiness checks, with the API diff refusing any break.
   Changed JS packages and binding wrappers take patch bumps on `main` first;
   release-plz proposes the Rust patches.
+  Decided 2026-12-07 (maintainer, [moq-dev/moq#11073](https://github.com/moq-dev/moq/issues/11073)):
+  ✅ run a `release-plz` dry run on the next additive cut first; if it proposes
+  a minor bump because of reverted `!` commits (`#10828`, `#10316`, `#10840`),
+  keep those crates on patch versions and drop the reverted changelog entries
+  in the cut PR, and document this step in `RELEASE.md` (rejected: changing
+  `release-plz`'s config to skip reverted breaking commits before the cut,
+  since that puts more work on the critical path).
 - **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
   re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
   [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
@@ -481,3 +488,4 @@ Decided 2026-12-06 (maintainer, answering the cut's asks):
 ## Closes
 
 - [#10476](https://github.com/moq-dev/moq/issues/10476)
+- [#11073](https://github.com/moq-dev/moq/issues/11073)

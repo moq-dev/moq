@@ -60,7 +60,7 @@ pub(super) enum Target {
 /// One buffer from the capture stream.
 struct Packet {
 	samples: Vec<f32>,
-	captured: Option<Instant>,
+	captured: Instant,
 }
 
 /// An open PipeWire capture, read buffer-by-buffer via [`read`](Self::read).
@@ -78,10 +78,9 @@ impl Capture {
 	/// Start capturing `target`, failing here when the application is not
 	/// running or PipeWire delivers nothing.
 	pub(super) async fn open(target: Target, sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
-		let channels = match channels {
-			None | Some(2) => 2,
-			Some(1) => 1,
-			Some(other) => {
+		let channels = match channels.unwrap_or(super::LOOPBACK_CHANNELS) {
+			channels @ (1 | 2) => channels,
+			other => {
 				return Err(Error::Unsupported(format!(
 					"PipeWire system and application audio captures 1 or 2 channels, not {other}"
 				)));
@@ -377,7 +376,8 @@ fn run(
 			let frames = samples.len() as u64 / u64::from(layout.channels);
 			let duration = Duration::from_nanos(frames * 1_000_000_000 / u64::from(layout.sample_rate));
 			// The buffer holds the quantum that just ended.
-			let captured = Instant::now().checked_sub(duration);
+			let now = Instant::now();
+			let captured = now.checked_sub(duration).unwrap_or(now);
 			let count = samples.len() as u64;
 			tx.push(Packet { samples, captured }, count);
 		})

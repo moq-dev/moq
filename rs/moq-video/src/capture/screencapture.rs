@@ -367,17 +367,20 @@ impl Drop for StreamGuard {
 /// Await the async `getShareableContent` to learn the available displays.
 async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 	let (tx, rx) = tokio::sync::oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
-	let tx = std::sync::Mutex::new(Some(tx));
-	let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-		let result = match unsafe { Retained::retain(content) } {
-			Some(content) => Ok(SendObj(content)),
-			None => Err(error_message(error)),
-		};
-		if let Some(tx) = tx.lock().unwrap().take() {
-			let _ = tx.send(result);
-		}
-	});
-	unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+	// The completion block is not `Send`; scope it so it is released before the await.
+	{
+		let tx = std::sync::Mutex::new(Some(tx));
+		let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+			let result = match unsafe { Retained::retain(content) } {
+				Some(content) => Ok(SendObj(content)),
+				None => Err(error_message(error)),
+			};
+			if let Some(tx) = tx.lock().unwrap().take() {
+				let _ = tx.send(result);
+			}
+		});
+		unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+	}
 
 	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
 		Ok(Ok(Ok(content))) => Ok(content.0),
