@@ -1601,7 +1601,11 @@ mod tests {
 	fn selection_picks_inputs_from_every_frame() {
 		let select = Select::new(4, &Inputs::new([3, 0, 3]).unwrap()).unwrap();
 		let mut output = vec![9.0];
-		select.extend(&[0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0], |sample| sample, &mut output);
+		select.extend(
+			&[0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0],
+			|sample| sample,
+			&mut output,
+		);
 		assert_eq!(output, [9.0, 3.0, 0.0, 3.0, 13.0, 10.0, 13.0]);
 		// Eight dropped device samples are two frames, so six delivered samples.
 		assert_eq!(select.samples(8), 6);
@@ -1741,7 +1745,10 @@ mod tests {
 		let (bus, _driver) = crate::bus::Bus::new(crate::bus::Config::default()).unwrap();
 		let strip = crate::bus::Strip::default;
 		assert!(bus.capture(four_inputs(None).consume(), strip()).is_err());
-		assert!(bus.capture(four_inputs(Some(Inputs::mono(1))).consume(), strip()).is_ok());
+		assert!(
+			bus.capture(four_inputs(Some(Inputs::mono(1))).consume(), strip())
+				.is_ok()
+		);
 	}
 
 	#[test]
