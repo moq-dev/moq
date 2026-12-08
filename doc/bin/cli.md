@@ -301,16 +301,9 @@ height) at a bitrate derived from that size, like the web publisher's simulcast.
 Each one encodes only while watched, and with `--video demand` the source stays
 open while any rendition is. The renditions share the connection smallest
 first: under congestion the smallest keeps playing while larger ones pause.
-`moq devices` prints every source id, each camera's kind where the system
-says, and each window's app. A display id stays the same for as long as that monitor
-stays connected: on Windows, the graphics adapter's device path and the
-connector's target id, which also hold while the monitor sleeps and across
-reboots, and on X11, `x11:` followed by the RandR monitor name. A Windows
-session that cannot read the display configuration, such as a Remote Desktop
-one or the console while the lock screen or a UAC prompt shows, lists displays
-by GDI name (`\\.\DISPLAY1`), which can move to another monitor when one is
-plugged in, so list again before reusing one. A saved id fails as unavailable
-there rather than opening another screen.
+`moq devices` prints every source id. On Windows, `display:N` is an
+enumeration index rather than a stable monitor id, so re-run `moq devices` if a
+saved selector picks the wrong screen.
 
 On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit
@@ -560,7 +553,14 @@ allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
 A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
-as at startup rather than read the step as drift.
+as at startup rather than read the step as drift. A source that pauses for longer
+than the delay and resumes where it stopped loses nothing: the export holds its
+late frames for up to the delay, then re-anchors the clock a delay behind the
+frames after the pause. A stall whose backlog catches up keeps the clock and
+drops what it made late. A source that falls that far behind again before the
+re-anchored clock has settled, a track that does while the others keep sending,
+or one that keeps falling further behind, ends the export with an error, so a
+supervisor can restart it.
 
 `export ts --passthrough` writes the source's packets back out unchanged; see
 [passthrough](/bin/ts#passthrough-mode).
@@ -588,10 +588,10 @@ congested link. The marked switch drops the old identity's buffered tail, so
 the replacement plays at `--delay` rather than behind it. An unimpaired switch
 usable within that window adds no gap. Congestion can starve the old identity
 sooner or leave the replacement acquiring past the window, causing a gap. With
-`--passthrough`, `--stitch` instead switches as soon as the replacement's catalog
-subscription is served, with no overlap window: the old identity's buffered tail
-goes out on its clock, then the replacement's packets verbatim from the first
-group its live subscription delivers, so the seam is each PID's continuity break.
+`--passthrough`, the old identity keeps playing for up to `--follow` until the
+replacement's live subscription delivers the first object of a group; then the
+old identity's buffered tail goes out on its clock, followed by the replacement's
+packets verbatim from that group start, so the seam is each PID's continuity break.
 Timestamps across identities are not aligned. Without `--stitch` the export
 stays on the old publisher while it is up. Only lite-07 sessions carry
 identities, so on the default version every return is a replacement. A failure other than the

@@ -525,6 +525,7 @@ export class Subscriber {
 			() => this.#quicClosed.set(true),
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
+		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
 		this.hop = hop;
 		this.#probe = probe;
@@ -539,6 +540,7 @@ export class Subscriber {
 				version,
 				consumes: this.#consumes,
 				slots: this.#announces,
+				bytes,
 				drained: (route) => this.#drained(route),
 				cost: () => this.#cost(),
 				priority: link.priority,

@@ -17,33 +17,71 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 	defer cancel()
 	relay := startRelay(t, ctx, "127.0.0.1:0")
 	defer relay.server.Close()
-	client, err := moq.Dial(ctx, "https://"+relay.addr, moq.ClientConfig{
-		TLS:  moq.ClientTLS{Insecure: true},
-		Once: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	// Grant assertions use a live QUIC estimate, but need no traffic or probing.
-	bandwidth := client.Session().Allocator()
-	broadcast, err := moq.NewBroadcastProducer()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer broadcast.Close()
-
-	reserve := func(name string, priority int8, ceiling uint64) (*moq.TrackDemand, *moq.Reservation) {
+	dial := func() *moq.Client {
 		t.Helper()
-		track, err := broadcast.PublishTrack(name, &moq.TrackInfo{Priority: priority})
+		client, err := moq.Dial(ctx, "https://"+relay.addr, moq.ClientConfig{
+			TLS:  moq.ClientTLS{Insecure: true},
+			Once: true,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		consumer, err := track.Consume(nil)
+		t.Cleanup(func() { _ = client.Close() })
+		return client
+	}
+	// A session's allocator claims only for the tracks its own connection carries, so
+	// the tracks are read through the relay rather than locally.
+	publisher := dial()
+	subscriber := dial()
+	// Grant assertions use a live QUIC estimate, but need no traffic or probing.
+	bandwidth := publisher.Session().Allocator()
+	route, err := publisher.Route("live", moq.RouteOptions{Hidden: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer route.Cancel()
+	broadcast := route.Broadcast()
+	defer broadcast.Close()
+
+	tracks := map[string]*moq.TrackProducer{}
+	for name, priority := range map[string]int8{"encoder": 1, "sibling": 0} {
+		info := timedInfo()
+		info.Priority = priority
+		track, err := broadcast.PublishTrack(name, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tracks[name] = track
+	}
+	announced, err := subscriber.Announced(moq.AnnounceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer announced.Cancel()
+	if err := route.Announce(); err != nil {
+		t.Fatal(err)
+	}
+	awaitAnnouncement(t, ctx, announced, "live")
+	remote, err := subscriber.Request(ctx, "live", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reserve := func(name string, ceiling uint64) (*moq.TrackDemand, *moq.Reservation) {
+		t.Helper()
+		track := tracks[name]
+		consumer, err := remote.SubscribeTrack(ctx, name, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(consumer.Cancel)
+		// A frame through the relay proves the publisher serves the subscription.
+		if err := track.WriteFrame(moq.Frame{Payload: []byte(name), Timestamp: ts(0)}); err != nil {
+			t.Fatal(err)
+		}
+		if frame, err := consumer.ReadFrame(ctx); err != nil || frame == nil {
+			t.Fatalf("frame on %s: frame=%+v err=%v", name, frame, err)
+		}
 		// TrackDemand is weak, so keep the producer for the whole test.
 		t.Cleanup(func() { runtime.KeepAlive(track) })
 		demand, err := track.Demand()
@@ -63,8 +101,8 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 		}
 	}
 
-	demand, retired := reserve("encoder", 1, math.MaxUint64)
-	_, sibling := reserve("sibling", 0, 1)
+	demand, retired := reserve("encoder", math.MaxUint64)
+	_, sibling := reserve("sibling", 1)
 	replacement := bandwidth.Reserve(demand, 1)
 	// Even a retained predecessor must relinquish the allocation explicitly.
 	// Priority makes this independent of the live estimate's exact value.

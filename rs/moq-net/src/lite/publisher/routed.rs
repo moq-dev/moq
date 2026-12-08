@@ -159,6 +159,11 @@ pub(in crate::lite) struct Answer {
 	/// The Prefix ID of each prefix in effect, by its absolute path. None nests in another, so
 	/// the one a path lies in is a lookup per segment rather than a scan of them all.
 	by_path: BTreeMap<Path, u64>,
+	/// Each prefix in effect as the peer named it, so an edit checks only what it changes
+	/// against the rest.
+	relatives: BTreeSet<Path>,
+	/// What the prefixes in effect take as the Adds of one ANNOUNCE_REQUEST.
+	size: lite::RequestSize,
 	next_prefix: u64,
 	/// The edit the node has yet to put in effect.
 	request: Option<Request>,
@@ -228,6 +233,8 @@ impl Answer {
 			turn: MAIN,
 			prefixes: BTreeMap::new(),
 			by_path: BTreeMap::new(),
+			relatives: BTreeSet::new(),
+			size: lite::RequestSize::new(Version::Lite07),
 			next_prefix: 0,
 			request: None,
 			parts: None,
@@ -293,24 +300,47 @@ impl Answer {
 			return Ok(());
 		}
 		let Parts { remove, add, .. } = parts;
-		let mut left: BTreeMap<u64, (&Path, Option<&Path>)> = (self.prefixes.iter())
-			.map(|(id, prefix)| (*id, (&prefix.relative, prefix.path.as_ref())))
-			.collect();
+		// The set after the edit, checked against what it changes alone: the prefixes in
+		// effect already fit and never nest, so an edit costs what it carries, however many
+		// the peer holds.
 		let mut edit = relay::Edit::default();
+		let mut removed: HashSet<&Path> = HashSet::new();
+		let mut size = self.size.clone();
 		for id in &remove {
-			let (_, path) = left.remove(id).ok_or(Error::ProtocolViolation)?;
+			let prefix = self.prefixes.get(id).ok_or(Error::ProtocolViolation)?;
+			if !removed.insert(&prefix.relative) {
+				return Err(Error::ProtocolViolation);
+			}
+			size.remove(&prefix.relative);
 			// A range lookup, so removing every prefix costs the reads they hold, not each
 			// prefix times every read.
-			let reads = path.map(|path| route::within_set(&self.reads, path));
+			let reads = prefix.path.as_ref().map(|path| route::within_set(&self.reads, path));
 			edit.remove.extend(reads.into_iter().flatten().cloned());
 		}
-		let mut set: HashSet<Path> = left.values().map(|(relative, _)| (*relative).clone()).collect();
+		let mut adding: BTreeSet<Path> = BTreeSet::new();
+		for (relative, _) in &add {
+			let held = self.relatives.contains(relative) && !removed.contains(relative);
+			if held || !adding.insert(relative.clone()) {
+				return Err(Error::ProtocolViolation);
+			}
+			size.add(relative);
+		}
+		// No prefix in the set lies below another, and the whole set fits one message. A pair
+		// that nests has an added one among them, whose ancestors and descendants are looked up.
+		let held = |path: &Path| self.relatives.contains(path) && !removed.contains(path);
+		let nested = |relative: &Path| {
+			route::ancestors(relative)
+				.filter(|above| above != relative)
+				.any(|above| held(&above) || adding.contains(&above))
+				|| (route::within_set(&self.relatives, relative))
+					.any(|below| below != relative && !removed.contains(below))
+		};
+		if adding.iter().any(nested) || !size.fits() {
+			return Err(Error::ProtocolViolation);
+		}
 		let mut added = Vec::new();
 		let mut next = self.next_prefix;
 		for (relative, hidden) in add {
-			if !set.insert(relative.clone()) {
-				return Err(Error::ProtocolViolation);
-			}
 			let path = self.origin.root().join(&relative).ok();
 			let reads = (path.as_ref())
 				.map(|path| self.narrow(self.regions.as_deref(), path))
@@ -326,15 +356,6 @@ impl Answer {
 			};
 			added.push((next, prefix));
 			next += 1;
-		}
-		// No prefix in the set lies below another, and the whole set fits one message.
-		let nested = |prefix: &Path| {
-			route::ancestors(prefix)
-				.filter(|above| above != prefix)
-				.any(|above| set.contains(&above))
-		};
-		if set.iter().any(nested) || !lite::request_fits(set.iter(), Version::Lite07) {
-			return Err(Error::ProtocolViolation);
 		}
 		// The node refuses a routing peer that asks for part of the tree.
 		self.ask(edit, Marker::Request)?;
@@ -407,7 +428,11 @@ impl Answer {
 	fn renarrow(&mut self) -> Result<(), Error> {
 		self.regions = Self::confined(&self.origin, &self.permit);
 		let pending = self.request.as_ref();
-		let removed = |id: &u64| pending.is_some_and(|request| request.remove.contains(id));
+		let removing: HashSet<u64> = pending
+			.iter()
+			.flat_map(|request| request.remove.iter().copied())
+			.collect();
+		let removed = |id: &u64| removing.contains(id);
 		let prefixes = (self.prefixes.iter())
 			.filter(|(id, _)| !removed(id))
 			.map(|(_, prefix)| prefix)
@@ -614,7 +639,12 @@ impl Answer {
 		// than one per removed prefix.
 		let mut removed = BTreeSet::new();
 		for id in &request.remove {
-			if let Some(path) = self.prefixes.remove(id).and_then(|prefix| prefix.path) {
+			let Some(prefix) = self.prefixes.remove(id) else {
+				continue;
+			};
+			self.relatives.remove(&prefix.relative);
+			self.size.remove(&prefix.relative);
+			if let Some(path) = prefix.path {
 				self.by_path.remove(&path);
 				removed.insert(path);
 			}
@@ -653,6 +683,8 @@ impl Answer {
 			if let Some(path) = &prefix.path {
 				self.by_path.insert(path.clone(), id);
 			}
+			self.relatives.insert(prefix.relative.clone());
+			self.size.add(&prefix.relative);
 			self.prefixes.insert(id, prefix);
 		}
 		self.main.flush();
@@ -737,6 +769,9 @@ impl Answer {
 				prefix.waiting += waits;
 			}
 			// The mounts beneath a read the grant no longer shows go with it.
+			if dropped.is_empty() {
+				continue;
+			}
 			let sources: Vec<Source> = (self.mounts.iter())
 				.filter(|(_, mount)| mount.prefix == id && dropped.contains(&mount.read))
 				.map(|(source, _)| *source)
@@ -995,7 +1030,7 @@ impl Answer {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 impl Answer {
 	/// An answer on a session of its own to the origin's node, whose peer asked for
 	/// nothing yet.
@@ -1009,6 +1044,8 @@ impl Answer {
 			cost: 1,
 			priority: 0,
 			upstream: false,
+			local: false,
+			view_local: false,
 			role: relay::Role::Scoped(Vec::new()),
 		};
 		let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
@@ -1031,6 +1068,103 @@ impl Answer {
 				Poll::Pending => return Ok(()),
 			}
 		}
+	}
+}
+
+/// A lite-07 peer's ANNOUNCE_REQUEST edits against the prefixes it already holds, for the
+/// `claims` bench: each edit removes the oldest prefix and adds a fresh one, so the set keeps
+/// its size and an edit's cost shows up as a slope over it.
+#[cfg(feature = "fuzz")]
+pub struct RequestBench {
+	answer: Answer,
+	writer: Writer,
+	peer: crate::transport::memory::Session,
+	/// What the peer reads its answers on, once the first is sent.
+	reader: Option<crate::transport::memory::RecvStream>,
+	/// The live Prefix IDs, oldest first.
+	live: VecDeque<u64>,
+	/// The Prefix ID the next added prefix takes.
+	next: u64,
+	/// How many names the prefixes cycle through: twice those held, so an added one is never
+	/// held already and names stay short.
+	ring: u64,
+	_origin: origin::Producer,
+}
+
+#[cfg(feature = "fuzz")]
+impl RequestBench {
+	/// A peer holding `prefixes` prefixes, added over as many edits as fit a message each.
+	pub fn new(prefixes: usize) -> Self {
+		let (local, peer) = crate::transport::memory::pair(Default::default());
+		let session = crate::driver::Transport::new(local);
+		let Poll::Ready(Ok(stream)) = session.poll_open_uni(
+			&mut Default::default(),
+			&kio::Waiter::noop(),
+			crate::transport::poll::SendOptions::default(),
+		) else {
+			panic!("a memory stream opens at once");
+		};
+		let config = crate::origin::Config::default();
+		let (origin, driver) = crate::origin::Producer::new(config);
+		// Never polled: the answer's work on the table is synchronous.
+		std::mem::forget(driver);
+		let mut this = Self {
+			answer: Answer::alone(origin.consume()),
+			writer: Writer::new(stream, Version::Lite07),
+			peer,
+			reader: None,
+			live: VecDeque::new(),
+			next: 0,
+			ring: 2 * prefixes as u64,
+			_origin: origin,
+		};
+		let mut size = lite::RequestSize::new(Version::Lite07);
+		let mut add = Vec::new();
+		for _ in 0..prefixes {
+			let prefix = this.prefix(this.next + add.len() as u64);
+			size.add(&prefix);
+			if !size.fits() {
+				this.edit(Vec::new(), std::mem::take(&mut add));
+				size = lite::RequestSize::new(Version::Lite07);
+				size.add(&prefix);
+			}
+			add.push(prefix);
+		}
+		this.edit(Vec::new(), add);
+		this
+	}
+
+	/// Remove the oldest prefix and add a fresh one, in one edit.
+	pub fn churn(&mut self) {
+		let oldest = self.live.pop_front().expect("a live prefix");
+		self.edit(vec![oldest], vec![self.prefix(self.next)]);
+	}
+
+	fn prefix(&self, n: u64) -> Path {
+		// Short, so the most prefixes fit the one message the whole set must.
+		Path::new(&format!("{:x}", n % self.ring)).expect("a valid path")
+	}
+
+	fn edit(&mut self, remove: Vec<u64>, add: Vec<Path>) {
+		use crate::transport::poll::{RecvStream as _, Session as _};
+		let added = add.len() as u64;
+		let add = add.into_iter().map(|prefix| (prefix, false)).collect();
+		self.answer.request(false, remove, add).expect("a valid edit");
+		self.answer.drain(&mut self.writer).expect("the answer sends");
+		let waiter = kio::Waiter::noop();
+		assert!(self.writer.poll_flush(&waiter).is_ready(), "the peer reads everything");
+		let reader = match &mut self.reader {
+			Some(reader) => reader,
+			None => {
+				let Poll::Ready(Ok(reader)) = self.peer.poll_accept_uni(&waiter) else {
+					panic!("the answer's stream arrives at once");
+				};
+				self.reader.insert(reader)
+			}
+		};
+		while let Poll::Ready(Ok(Some(_))) = reader.poll_read_chunk(&waiter, usize::MAX) {}
+		self.live.extend(self.next..self.next + added);
+		self.next += added;
 	}
 }
 

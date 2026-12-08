@@ -7,6 +7,7 @@
  */
 import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
@@ -21,6 +22,7 @@ import * as Identity from "./identity.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
+	Consumer,
 	Demand,
 	Groups,
 	Info,
@@ -1057,6 +1059,15 @@ interface Hooks {
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
+	/**
+	 * How many subscriptions each audience holds on the track, whether or not they want it now.
+	 * Mirrors the Rust `Demand::poll_state_in`; assigned by `track.ts`.
+	 */
+	demandSeated: (demand: Demand) => Getter<ReadonlyMap<Audience, number>>;
+	/** {@link Producer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	subscribeIn: (producer: Producer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
+	/** {@link Consumer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	consumeIn: (consumer: Consumer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
@@ -1250,6 +1261,18 @@ interface Hooks {
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/**
+	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
+	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
+	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 */
+	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	/**
+	 * The newest group a producer holds and how many of its frames it committed, as one comparable
+	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
+	 * `progress`; assigned by `track.ts`.
+	 */
+	cachedProgress: (producer: Producer) => string | undefined;
 	/**
 	 * The first frame of the finished group `key` cached by a producer whose moq-timestamp Object ID
 	 * at `timescale` is at least `id`, or its frame count when none is or the copy no longer holds
@@ -1475,8 +1498,8 @@ interface Hooks {
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
-	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
-	 * makes things faster; mirrors the Rust publisher's `position_group`. `frameOf` answering
+	 * up once none can supply them. Through a front, each route copy asks its own fill. Caching
+	 * never breaks stream correctness; mirrors the Rust publisher's `position_group`. `frameOf` answering
 	 * undefined takes the group as held. Returns the subscriber.
 	 */
 	wholeGroups: (subscriber: Subscriber, frameOf: (key: bigint) => number | undefined) => Subscriber;

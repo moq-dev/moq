@@ -19,12 +19,13 @@ bytes = { workspace = true }
 futures = { workspace = true }
 # The media max age an ingest declares by default.
 hang = { workspace = true }
+# The SRT driver's clock and timers.
+kio = { workspace = true, features = ["runtime"] }
+# Pure-Rust sans-io SRT (no libsrt / ffmpeg), driven on tokio here. SRT carries MPEG-TS,
+# demuxed by moq-mux.
+kodecs-srt = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Pure-Rust SRT (no libsrt / ffmpeg). SRT carries MPEG-TS, demuxed by moq-mux.
-# srt-protocol supplies the per-connection key settings srt-tokio does not re-export.
-srt-protocol = "0.4"
-srt-tokio = "0.4"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -32,7 +33,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
-kio = { workspace = true, features = ["runtime"] }
 tracing-subscriber = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
