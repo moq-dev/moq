@@ -64,7 +64,7 @@ Version     = "qmux-" 2DIGIT
 ~~~
 
 `Version` identifies the {{qmux}} wire revision (e.g., `qmux-02` for draft-ietf-quic-qmux-02).
-`ALPN` is the application's native QUIC ALPN (e.g., `qmux-01.moqt-23`).
+`ALPN` is the application's native QUIC ALPN (e.g., `moqt-23`, forming the subprotocol `qmux-01.moqt-23`).
 A bare `Version` token agrees on the QMux version alone and leaves the application protocol to the endpoints (e.g., implied by the URL).
 An ALPN containing characters disallowed in a WebSocket subprotocol token {{RFC6455}} cannot use this binding.
 
