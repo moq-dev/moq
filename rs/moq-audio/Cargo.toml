@@ -91,7 +91,7 @@ kio = { workspace = true, features = ["async", "runtime"] }
 # which keeps cross-compiling simple.
 kodecs-opus = { workspace = true }
 # Loads VST3 modules, for the out-of-process plugin host only.
-libloading = { version = "0.9.1", optional = true }
+libloading = { workspace = true, optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # RNNoise noise suppression for the filter chain, a recurrent network trained
