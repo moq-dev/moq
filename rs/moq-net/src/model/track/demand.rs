@@ -147,6 +147,52 @@ pub(super) struct Subscriptions {
 	/// The track's cache account, told the most urgent priority so its session sheds live
 	/// edges in delivery's order. Absent on a track with no account.
 	pub(super) account: Option<Arc<crate::model::cache::Track>>,
+	/// The subscriptions each connection holds, counted (see [`Audience`]).
+	audiences: BTreeMap<Audience, usize>,
+	/// Woken when that connection takes its first subscription or drops its last, apart from
+	/// [`Self::waiters`] so an allocator watching it never wakes for a range change, nor for
+	/// another connection. Held for a connection whose allocator watches the track.
+	seated: BTreeMap<Audience, kio::WaiterList>,
+}
+
+/// The connection a subscription serves, so a bandwidth allocator can tell its own readers
+/// from another connection's and from local ones.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Audience(u64);
+
+impl Audience {
+	/// A connection no subscription counts for yet.
+	// Only sessions adopt an audience.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn new() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+}
+
+/// Counts one subscription in its [`Audience`] while held.
+pub(super) struct Seat {
+	subscriptions: SubscriptionsLock,
+	audience: Audience,
+}
+
+impl Seat {
+	/// Count a subscription in `audience` on the track whose demand `subscriptions` is.
+	pub(super) fn new(subscriptions: SubscriptionsLock, audience: Audience) -> Self {
+		let mut wakes = subscriptions.lock().seat_in(audience, true);
+		wakes.wake();
+		Self {
+			subscriptions,
+			audience,
+		}
+	}
+}
+
+impl Drop for Seat {
+	fn drop(&mut self) {
+		let mut wakes = self.subscriptions.lock().seat_in(self.audience, false);
+		wakes.wake();
+	}
 }
 
 /// The readers waiting on one live join, counted under the `max` each waits with and the
@@ -433,6 +479,30 @@ impl Subscriptions {
 			}
 			_ => Default::default(),
 		}
+	}
+
+	/// Count a subscription in `audience`, or uncount one when not `seated`, waking the
+	/// audiences' watchers when `audience` gains its first or loses its last.
+	fn seat_in(&mut self, audience: Audience, seated: bool) -> kio::WaiterList {
+		let moved = match seated {
+			true => add(&mut self.audiences, audience),
+			false => remove(&mut self.audiences, audience),
+		};
+		match moved {
+			true => self.seated.remove(&audience).unwrap_or_default(),
+			false => Default::default(),
+		}
+	}
+
+	/// Whether `audience` holds a subscription, arming `waiter` for that to change.
+	pub(super) fn poll_seated(&mut self, audience: Audience, waiter: &kio::Waiter) -> bool {
+		if !self.seated.contains_key(&audience) {
+			// Drop the lists of connections nothing watches any more, which would otherwise
+			// stay for the track's life as sessions turn over.
+			self.seated.retain(|_, list| !list.is_empty());
+		}
+		waiter.register(self.seated.entry(audience).or_default());
+		self.audiences.contains_key(&audience)
 	}
 
 	/// Arm `waiter` for the next change to what [`Self::wanted`] reports, except a deferred

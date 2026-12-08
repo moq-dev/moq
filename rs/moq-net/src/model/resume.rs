@@ -614,8 +614,9 @@ impl Consumer {
 		}
 	}
 
-	/// Subscribe to the logical track with the reader's own preferences.
-	pub(super) fn subscribe(&self, subscription: track::Preferences) -> Subscriber {
+	/// Subscribe to the logical track with the reader's own preferences, counting each copy
+	/// it reads in `audience`.
+	pub(super) fn subscribe(&self, subscription: track::Preferences, audience: Option<track::Audience>) -> Subscriber {
 		let (mirrored, revision) = {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
@@ -635,6 +636,7 @@ impl Consumer {
 				this: this.clone(),
 				route: self.clone(),
 				subscription: subscription.clone(),
+				audience,
 				mirrored,
 				revision,
 				generation: None,
@@ -925,12 +927,19 @@ impl Copy {
 
 	/// Subscribe to `track` for `reader`, from `floor` up to the exclusive `end`, each range
 	/// clamped by where `resolved` places it, keyed as the reader keys it.
-	fn subscribe(track: &track::Consumer, reader: &Mirrored, at: Span, resolved: &BTreeMap<u64, Resolved>) -> Sub {
+	fn subscribe(
+		track: &track::Consumer,
+		reader: &Mirrored,
+		audience: Option<track::Audience>,
+		at: Span,
+		resolved: &BTreeMap<u64, Resolved>,
+	) -> Sub {
 		// The wire request carries the floor from the first message: some sessions read the
 		// demand only once.
 		let mut wire = reader.wire(at.floor, at.end, resolved);
 		wire.resume = at.resume;
-		let pending = track.subscribe(wire);
+		let mut pending = track.subscribe(wire);
+		pending.seat(audience);
 		// Keyed by position as subscribed: the reader's own keys from then on.
 		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
 			let _ = pending.preferences().rekey(reader.ranges.keys().copied());
@@ -2385,6 +2394,8 @@ struct Reader {
 	route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
 	subscription: track::Preferences,
+	/// The connection the reader serves, which each copy's subscription counts in.
+	audience: Option<track::Audience>,
 	mirrored: Mirrored,
 	/// The preferences' revision [`Self::mirrored`] holds.
 	revision: u64,
@@ -2906,7 +2917,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
-			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
+			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			track,
 			floor,
 			backfill: false,
@@ -4378,7 +4389,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
-			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
+			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			floor,
 			backfill: raised,
 			fills: true,

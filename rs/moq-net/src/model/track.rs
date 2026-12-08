@@ -35,10 +35,11 @@ pub(crate) use super::subscription::{budget, max_of};
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 mod demand;
+pub(crate) use demand::Audience;
 pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
-use demand::SubscriptionsLock;
+use demand::{Seat, SubscriptionsLock};
 
 /// Move the process-wide join tick, as another track's answer to a live join does.
 #[cfg(all(test, feature = "async"))]
@@ -812,6 +813,9 @@ pub(crate) struct TrackState {
 	// Every group written into the track meters against it, whether the publisher wrote
 	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
 	ingress: stats::Scope,
+	// The track's timeline at ingest, which the live groups metered against `ingress`
+	// sample, held while `ingress` is attached. Empty until then.
+	ingest: stats::Ingest,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -4282,6 +4286,13 @@ impl TrackState {
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
+		self.ingest = stats::Ingest::default();
+	}
+
+	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
+	fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.ingest = scope.ingest();
+		self.ingress = scope;
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -4556,13 +4567,19 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone.
-	fn new_group(&self, info: group::Info, track: Info) -> group::Producer {
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too: a subscription
+	/// may deliver history as well, which the timeline tells apart as its frames complete.
+	fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		group.with_meter(self.ingress.meter())
+		let group = group.with_meter(self.ingress.meter());
+		match live {
+			true => group.with_timing(self.ingest.timing().clone()),
+			false => group,
+		}
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -5383,6 +5400,8 @@ impl TrackState {
 			tail,
 			settled: AtomicBool::new(settled),
 		});
+		// The feed ends here, though a copy may stay cached to serve what it holds.
+		self.ingest.stop();
 		self.cache.declare_end();
 		self.cache.wakes().arrived(fin..);
 		Ok(())
@@ -5676,6 +5695,7 @@ impl TrackState {
 	/// stale, so readers get nothing from it until the route answers again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn set_idle(&mut self) {
+		self.ingest.stop();
 		let newest = self
 			.lookup
 			.iter()
@@ -5828,6 +5848,7 @@ impl TrackState {
 		if !matches!(self.feed, Feed::Idle { .. }) {
 			return;
 		}
+		self.ingest.resume();
 		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
 		// late only from now.
 		let now = self.cache.pool().now_wall();
@@ -6058,7 +6079,7 @@ impl TrackState {
 			self.displace(key);
 		}
 
-		let mut group = self.new_group(group::Info { start: key }, info);
+		let mut group = self.new_group(group::Info { start: key }, info, false);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -6147,7 +6168,7 @@ impl TrackState {
 			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
 		}
 		let info = self.info.clone().unwrap();
-		let mut group = self.new_group(group::Info { start: key }, info.clone());
+		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {
@@ -6829,7 +6850,7 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track);
+		let mut group = state.new_group(info, track, true);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -7075,7 +7096,7 @@ impl Producer {
 	pub(super) fn with_stats(self, scope: stats::Scope) -> Self {
 		self.alive.publish(Some(&scope));
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope;
+			state.attach_ingress(scope);
 		}
 		self
 	}
@@ -7221,7 +7242,7 @@ impl Producer {
 
 		let track = state.info.clone().unwrap();
 
-		let group = state.new_group(group::Info { start }, track);
+		let group = state.new_group(group::Info { start }, track, true);
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle());
 		state.appended(start);
@@ -8064,6 +8085,7 @@ impl Producer {
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			stats_sub: Some(stats::Subscription::default()),
+			_seat: None,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -9249,6 +9271,23 @@ impl Demand {
 		}
 	}
 
+	/// [`Self::poll_state`] counting only the subscriptions `audience`'s connection holds, or
+	/// every consumer without one.
+	pub(super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> DemandState {
+		let state = self.poll_state(waiter);
+		match (state, audience) {
+			// A connection's subscription is a consumer, so an idle track has none of them.
+			(DemandState::Active, Some(audience)) => {
+				let subscriptions = self.state.read().subscriptions.clone();
+				match subscriptions.lock().poll_seated(audience, waiter) {
+					true => DemandState::Active,
+					false => DemandState::Idle,
+				}
+			}
+			_ => state,
+		}
+	}
+
 	/// The recorded abort reason, or [`Error::Dropped`] if the track closed without one.
 	fn abort_reason(&self) -> Error {
 		self.state.read().outcome.aborted().cloned().unwrap_or(Error::Dropped)
@@ -9586,7 +9625,7 @@ impl Consumer {
 
 	/// Attach an egress stats scope, inherited by the subscriptions, fetches, and
 	/// groups derived from this handle. Called by a tagged [`broadcast::Consumer`].
-	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+	pub(crate) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.stats = scope;
 		self
 	}
@@ -9635,6 +9674,7 @@ impl Consumer {
 			broadcast: self.broadcast.clone(),
 			state,
 			subscription,
+			audience: self.stats.audience(),
 			stats: self.stats.clone(),
 			admits: None,
 		})
@@ -10479,6 +10519,8 @@ pub struct Subscribing {
 	state: kio::Consumer<TrackState>,
 	subscription: Preferences,
 	stats: stats::Scope,
+	/// The connection the subscriber serves, if a session's: see [`Self::seat`].
+	audience: Option<Audience>,
 	/// What this subscription counts before it has a cursor: see [`Self::reading`] and
 	/// [`Self::stand_in`]. Boxed: callers keep this in their own states.
 	admits: Option<Box<Placeholder>>,
@@ -10511,6 +10553,12 @@ impl Subscribing {
 	pub(super) fn stand_in(&mut self, front: Front) {
 		let cache = self.state.read().cache.clone();
 		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// Count the subscriber in `audience`, the connection a logical track's reader serves, so
+	/// a copy it reads knows that connection reads it too.
+	pub(super) fn seat(&mut self, audience: Option<Audience>) {
+		self.audience = audience;
 	}
 
 	/// The relay front whose reader this subscription counts for, if one's.
@@ -10567,7 +10615,7 @@ impl Subscribing {
 		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
-				Box::new(resume.subscribe(self.subscription.clone())),
+				Box::new(resume.subscribe(self.subscription.clone(), self.audience)),
 				Logical {
 					state: self.state.clone(),
 					record: Record::default(),
@@ -10580,6 +10628,11 @@ impl Subscribing {
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
+		let seat = (self.audience).map(|audience| {
+			// Seating wakes allocator watchers, so release the state guard first.
+			let subscriptions = self.state.read().subscriptions.clone();
+			Seat::new(subscriptions, audience)
+		});
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
@@ -10587,6 +10640,7 @@ impl Subscribing {
 			inner,
 			stats: self.stats.clone(),
 			stats_sub,
+			_seat: seat,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -10959,6 +11013,8 @@ pub struct Subscriber {
 	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
 	// while the subscriber is a fetch, which counted in `fetches` instead.
 	stats_sub: Option<stats::Subscription>,
+	/// Counts this subscription for the connection it serves, if a session's handle made it.
+	_seat: Option<Seat>,
 	largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
@@ -18068,7 +18124,7 @@ impl Request {
 	/// fills answered before accept. Set by a tagged [`broadcast::Producer::reserve_track`].
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope.clone();
+			state.attach_ingress(scope.clone());
 		}
 		self.stats = scope;
 		self

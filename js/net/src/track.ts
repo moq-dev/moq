@@ -6,6 +6,7 @@
 
 import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import * as cache from "./cache.ts";
 import { Delivered } from "./delivered.ts";
 import {
@@ -619,6 +620,8 @@ export class Consumer {
 
 	static {
 		registerTrackConsumer((name, broadcast) => new Consumer(name, broadcast));
+		hooks.consumeIn = (consumer, options, audience) =>
+			consumer.#broadcast.subscribe(consumer.name, options, audience);
 	}
 
 	/**
@@ -1388,6 +1391,8 @@ interface DemandSignals {
 	subscribed: () => boolean;
 	refresh: Getter<boolean>;
 	asked: Getter<bigint | undefined>;
+	// How many subscriptions each audience holds; see `hooks.demandSeated`.
+	seated: Getter<ReadonlyMap<Audience, number>>;
 }
 
 /**
@@ -1418,6 +1423,7 @@ export class Demand {
 		hooks.demandReleased = (demand) => demand.#state.closed;
 		hooks.demandAsked = (demand) => demand.#signals.asked;
 		hooks.demandSubscribed = (demand) => demand.#signals.subscribed();
+		hooks.demandSeated = (demand) => demand.#signals.seated;
 	}
 
 	/**
@@ -1562,6 +1568,10 @@ export class Producer {
 
 	// One independent downstream state per live subscriber.
 	#sinks = new Set<TrackState>();
+	/** The audience each seated sink counts in; see {@link #seat}. */
+	#seats = new Map<TrackState, Audience>();
+	/** How many sinks each audience holds, which {@link Demand} reports to allocators. */
+	#seated = new Signal<Map<Audience, number>>(new Map());
 
 	// Whether any subscriber or held info lookup is attached, watched through {@link demand}.
 	#wanted = new Signal(false);
@@ -1639,6 +1649,7 @@ export class Producer {
 				subscribed: () => this.#sinks.size > this.#apart.size,
 				refresh: new Read(this.#refreshing, (asking) => asking && this.#sent()),
 				asked: new Read(this.#asked, (asked) => asked !== undefined && this.#sent()),
+				seated: this.#seated,
 			},
 			this.#state,
 		);
@@ -1907,6 +1918,11 @@ export class Producer {
 
 	static {
 		hooks.pendingTrack = (name) => new Producer(name, PENDING);
+		hooks.subscribeIn = (producer, options = Subscription.default(), audience) => {
+			const sink = new TrackState(options);
+			producer.#addSink(sink, audience);
+			return makeSubscriber(producer.name, sink);
+		};
 		hooks.poolTrack = (producer, pool) => {
 			if (!producer.#account.empty || producer.#state.drops.size > 0)
 				throw new Error("track already caches groups");
@@ -2508,10 +2524,27 @@ export class Producer {
 	 * and a history range (a key start) delivers every group the publisher's {@link Info.maxAge}
 	 * still considers fresh.
 	 */
-	subscribe(options: Subscription = Subscription.default()): Subscriber {
-		const sink = new TrackState(options);
-		this.#addSink(sink);
-		return makeSubscriber(this.name, sink);
+	subscribe(options?: Subscription): Subscriber {
+		return hooks.subscribeIn(this, options, undefined);
+	}
+
+	// Count `sink` in `audience` until it closes, so that audience's allocator claims for this track.
+	#seat(sink: TrackState, audience: Audience): void {
+		this.#seats.set(sink, audience);
+		this.#seated.mutate((seated) => {
+			seated.set(audience, (seated.get(audience) ?? 0) + 1);
+		});
+	}
+
+	#unseat(sink: TrackState): void {
+		const audience = this.#seats.get(sink);
+		if (audience === undefined) return;
+		this.#seats.delete(sink);
+		this.#seated.mutate((seated) => {
+			const count = (seated.get(audience) ?? 0) - 1;
+			if (count > 0) seated.set(audience, count);
+			else seated.delete(audience);
+		});
 	}
 
 	/** A watch-only view of this track's subscriber demand. */
@@ -2687,7 +2720,7 @@ export class Producer {
 	// Register a downstream sink: seed its info, replay the retained window, and (while
 	// the track is open) mirror future groups into it. A late subscriber to a closed
 	// track still drains the buffered groups before seeing the end.
-	#addSink(sink: TrackState): void {
+	#addSink(sink: TrackState, audience?: Audience): void {
 		sink.producer = this;
 		sink.opened = now();
 		sink.drops = this.#state.drops;
@@ -2702,6 +2735,8 @@ export class Producer {
 		const closed = this.#state.closed.peek();
 		if (closed === undefined) {
 			if (joinsLive(sink.update.peek()?.ranges ?? [])) this.#ask("join");
+			// Seated before it counts as wanted, so an allocator never sees it wanted by nobody's.
+			if (audience) this.#seat(sink, audience);
 			this.#sinks.add(sink);
 			this.#reportWanted();
 
@@ -2718,6 +2753,7 @@ export class Producer {
 				const abort = c instanceof Error ? c : undefined;
 				this.#sinks.delete(sink);
 				this.#apart.delete(sink);
+				this.#unseat(sink);
 				if (sink.asker) this.#fills.leave(sink.asker);
 				for (const asker of sink.keptOut) this.#fills.leave(asker);
 				this.#leave(sink);
@@ -3926,6 +3962,7 @@ export class Producer {
 			closeTrackState(sink, abort);
 		}
 		this.#sinks.clear();
+		for (const sink of [...this.#seats.keys()]) this.#unseat(sink);
 		this.#reportWanted();
 		// The former live edge becomes evictable too, its idle window restarted, so the close
 		// never reclaims a group its subscribers have yet to drain.

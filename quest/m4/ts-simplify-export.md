@@ -17,7 +17,3 @@ Scope:
 4. **Deduplicate `moq-cli` `Follower` & `Pending::announce` wiring**: share one generic runner over `ts::Followed` between `write_ts` and `run_ts_passthrough` in `rs/moq-cli/src/subscribe.rs`, and reuse `republish::listed` instead of duplicating `Pending::announce` in `rs/moq-cli/src/publish.rs`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Fix semantic TS export T-STD, table repeat, SCTE-35, and blackout bugs](/quest/m3/ts-export-bugs/README.md) - lands behavioral fixes before restructuring

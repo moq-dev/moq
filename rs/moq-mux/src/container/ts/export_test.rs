@@ -13146,6 +13146,34 @@ async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_th
 	assert!(!err.contains("raise the multiplex rate"), "{err}");
 }
 
+/// A rate measured just after the source stalled once, so the frames it sent meanwhile arrived at
+/// once with little to spare, exports at the rate rather than refusing it: the frames around the
+/// stall had the delay to spare, which the send-ahead grows by, so a stall before the first whole
+/// second, across its end, or in the stretch since leaves the export running. Frames a later stall
+/// holds past their deadline drop as any late frame does.
+#[tokio::test(start_paused = true)]
+async fn a_rate_measured_after_a_stall_does_not_refuse_the_delay() {
+	for (name, data) in [
+		("aac", &include_bytes!("test_data/ffmpeg_aac.ts")[..]),
+		("ac3", include_bytes!("test_data/ffmpeg_ac3.ts")),
+		("eac3", include_bytes!("test_data/ffmpeg_eac3.ts")),
+		("mp2", include_bytes!("test_data/ffmpeg_mp2.ts")),
+	] {
+		let recorded = Clocked::of(data).rate();
+		for from in [300, 600, 900, 1_100].map(Duration::from_millis) {
+			let stall = Some((from, Duration::from_millis(900)));
+			let (ts, _dropped) = try_stalled_export(data, Rate::Measured, Duration::from_secs(1), stall)
+				.await
+				.unwrap_or_else(|err| panic!("{name}, stalled at {from:?}: {err}"));
+			let out = Clocked::of(&ts).rate();
+			assert!(
+				out > recorded,
+				"{name}, stalled at {from:?}: padded to {out} b/s, not past {recorded}"
+			);
+		}
+	}
+}
+
 /// Where [`paced_export`] takes its multiplex rate from.
 #[derive(Clone, Copy, Debug)]
 enum Rate {
@@ -13166,6 +13194,17 @@ async fn paced_export(data: &[u8], rate: Rate, delay: Duration) -> (BytesMut, u6
 
 /// [`paced_export`], returning the export's error rather than failing on it.
 async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(BytesMut, u64), crate::Error> {
+	try_stalled_export(data, rate, delay, None).await
+}
+
+/// [`try_paced_export`], its import held up once by a `stall` from `at` into the source: what
+/// the source sends meanwhile arrives at once as it ends, and the rest on time.
+async fn try_stalled_export(
+	data: &[u8],
+	rate: Rate,
+	delay: Duration,
+	stall: Option<(Duration, Duration)>,
+) -> Result<(BytesMut, u64), crate::Error> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(
@@ -13177,11 +13216,17 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 
 	let chunks = pcr_chunks(data, 0x100);
 	assert!(chunks.len() > 10, "{} PCRs", chunks.len());
-	let (mut at, mut clock) = (0, chunks[0].1);
+	let (mut at, first) = (0, chunks[0].1);
+	let start = kio::clock::now();
 	let mut export = None;
 	for (end, pcr) in chunks {
-		kio::clock::sleep(Duration::from_nanos(pcr.saturating_sub(clock) * 1000 / 27)).await;
-		clock = pcr;
+		let mut due = Duration::from_nanos(pcr.saturating_sub(first) * 1000 / 27);
+		if let Some((from, stall)) = stall
+			&& (from..from + stall).contains(&due)
+		{
+			due = from + stall;
+		}
+		kio::clock::sleep(due.saturating_sub(start.elapsed())).await;
 		import.decode(&data[at * 188..end * 188]).unwrap();
 		at = end;
 		if export.is_none() {

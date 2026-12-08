@@ -56,7 +56,7 @@ use super::adts;
 use super::catalog;
 use super::psi;
 use super::release::{Spread, poll_deadline};
-use super::schedule::{self, Buffer, Schedule};
+use super::schedule::{self, Buffer, Pace, Schedule};
 
 /// PID of the single program's PMT.
 const PMT_PID: u16 = 0x1000;
@@ -293,7 +293,7 @@ enum Feed {
 struct Tally {
 	index: u128,
 	/// The rate used to lay out this slot, before any tables in it take effect.
-	rate: Option<u64>,
+	pace: Option<Pace>,
 	/// The frame's PCR in 27 MHz ticks.
 	pcr: u64,
 	/// The PID of each access unit whose packets begin in the frame.
@@ -1019,7 +1019,9 @@ impl Timing {
 	/// Take the rendition's timing from a catalog snapshot, before or after the program
 	/// tables are written.
 	fn configure(&mut self, config: &VideoConfig, name: &str) -> crate::Result<()> {
-		self.jitter = config.jitter.map_or(0, |t| (t.as_micros() * 90_000 / 1_000_000) as u64);
+		self.jitter = config
+			.jitter
+			.map_or(0, |t| (t.as_nanos() * 90_000 / 1_000_000_000) as u64);
 		self.framerate = config.framerate.filter(|fps| fps.is_finite() && *fps > 0.0);
 		self.level = Some(video_level(config, name));
 		self.reorder = crate::container::declared::depth(config)?;
@@ -1857,7 +1859,11 @@ where
 				}
 				self.stop_old(waiter)?;
 				let ready = match self.jitter.poll_pending(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(Ok(ready)) => ready,
+					Poll::Ready(Err(err)) => {
+						self.reject_pending(err.into())?;
+						break;
+					}
 					Poll::Pending if !self.waiting_for_video(self.selected()) => {
 						let Some(ready) = self.jitter.resume_pending() else {
 							break;
@@ -1929,7 +1935,7 @@ where
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(ready) => ready?,
 					Poll::Pending => break,
 				},
 			};
@@ -2104,18 +2110,18 @@ where
 				.program
 				.queue
 				.front()
-				.map(|(_, tally)| (tally.index, tally.rate))
+				.map(|(_, tally)| (tally.index, tally.pace))
 				.or_else(|| {
 					self.slot_settled()
-						.map(|(known, _)| (known - 1, self.program.schedule.rate()))
+						.map(|(known, _)| (known - 1, self.program.schedule.pace()))
 				});
 			let now = kio::clock::now();
 			let (start, next) = match self.slot_at(index).filter(|at| *at <= now) {
 				Some(at) => {
-					let start = self.output_at(index, tally.rate).unwrap_or(at);
+					let start = self.output_at(index, tally.pace).unwrap_or(at);
 					let next = following
-						.filter(|&(next, rate)| next == index + 1 && rate == tally.rate)
-						.and_then(|(next, rate)| self.output_at(next, rate).zip(slot_stamp(next, rate).ok()));
+						.filter(|&(next, pace)| next == index + 1 && pace == tally.pace)
+						.and_then(|(next, pace)| self.output_at(next, pace).zip(slot_stamp(next, pace).ok()));
 					(start, next)
 				}
 				// A forced drain can lay a slot before it would have run on the clock.
@@ -2563,6 +2569,10 @@ where
 			self.program.mux_rate = mux_rate;
 			self.program.revised = true;
 		}
+		// Unpadded output sends audio no further ahead than any rate does, so it waits for no frames.
+		if mux_rate.is_none() {
+			self.program.rate_from = None;
+		}
 		if self.program.psi.is_none() {
 			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
@@ -2867,17 +2877,23 @@ where
 			false => self.jitter.replacement_engine(),
 		};
 		let engine = engine.filter(|_| self.program.psi.is_some());
-		let spare = match engine.and_then(|engine| engine.spare_seen()) {
+		// The least spare that lasted over a whole second and since below a slot: the delay is
+		// shorter than the source sends its audio ahead, not a moment's late arrival in either.
+		let slot = PCR_INTERVAL.as_secs_f64();
+		let lasting = engine.and_then(|engine| engine.lasting_margin());
+		let short = lasting.filter(|&margin| margin < slot);
+		// A moment's late arrival that left too little to spare, but did not last, holds the
+		// send-ahead back no more than it refuses the rate: the frames around it had what lasted.
+		let seen = engine.and_then(|engine| engine.spare_seen()).map(|seen| match lasting {
+			Some(lasting) if seen < slot && lasting >= slot => lasting,
+			_ => seen,
+		});
+		let spare = match seen {
 			None => self.program.delay,
 			Some(seen) => {
 				Duration::try_from_secs_f64(seen).map_or(Duration::ZERO, |seen| seen.saturating_sub(PCR_INTERVAL))
 			}
 		};
-		// The least spare over a whole second below a slot: the delay is shorter than the source
-		// sends its audio ahead, not a moment's late arrival.
-		let short = engine
-			.and_then(|engine| engine.margin())
-			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
 		for (name, track) in self.program.tracks.iter_mut() {
 			// A new track packs for the rate the tables lead, as the others do.
@@ -2927,6 +2943,26 @@ where
 				.map(|(decode, ..)| nanos(decode))
 				.max();
 			self.program.rate_from = newest.map(|decode| decode + 2 * grown.as_nanos() + PCR_INTERVAL.as_nanos());
+		} else if self.program.mux_rate != previous {
+			// A rate that sends audio no further ahead than the one the tables carry waits for no
+			// frames, so one replacing a slower rate still waiting takes over at once.
+			let (led, delay) = (self.program.led_rate, self.program.delay);
+			let waits = self
+				.program
+				.tracks
+				.values()
+				.filter(|track| track.kind.class() == super::stats::Class::Audio)
+				.filter_map(|track| track.buffer.as_ref())
+				.any(|buffer| {
+					let carried = Buffer {
+						reach: audio_reach(buffer, led, delay).min(buffer.reach),
+						..*buffer
+					};
+					schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&carried), window)
+				});
+			if !waits {
+				self.program.rate_from = None;
+			}
 		}
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
@@ -3150,7 +3186,7 @@ where
 	/// holds the new generation's first frame behind the old one's tail. Returns its PID.
 	#[cfg(test)]
 	pub(super) fn hold_next(&mut self) -> Option<u16> {
-		let Poll::Ready(ready) = self.jitter.poll_next(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(ready)) = self.jitter.poll_next(&kio::Waiter::noop()) else {
 			return None;
 		};
 		let pid = self.program.tracks.get(&ready.track.name)?.pid;
@@ -4015,6 +4051,13 @@ where
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
 		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
+		// The revision that brought a rate waiting for the frames keyed before it went out with
+		// the rate before, so the first frame past them leads the tables again as a revision,
+		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
+		// already due takes it instead of the frames after leading again.
+		if !self.program.psi_due && self.program.rate_from.is_some_and(|from| nanos(decode) >= from) {
+			self.program.revised = true;
+		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
 		if psi {
 			// A receiver tunes in at the tables, so each AAC PID's next frame repeats its program
@@ -4366,12 +4409,12 @@ where
 		self.jitter.at(self.program.generation, settled)
 	}
 
-	fn output_at(&self, index: u128, rate: Option<u64>) -> Option<kio::clock::Instant> {
-		let Some(rate) = rate else {
+	fn output_at(&self, index: u128, pace: Option<Pace>) -> Option<kio::clock::Instant> {
+		let Some(pace) = pace else {
 			return self.slot_at(index);
 		};
 		let nominal = index * PCR_INTERVAL.as_nanos();
-		let exact = schedule::rate_time(index, rate) + schedule::rate_hold(rate);
+		let exact = pace.opens(index) + pace.hold(index);
 		let key = self.slot_key(index + 1) + exact - nominal;
 		self.jitter.at(
 			self.program.generation,
@@ -4554,7 +4597,7 @@ where
 			}
 			self.number(&mut payload);
 			let frame = Frame {
-				timestamp: slot_stamp(slot.index, slot.rate)?,
+				timestamp: slot_stamp(slot.index, slot.pace)?,
 				decode: None,
 				duration: None,
 				payload: Bytes::from(payload),
@@ -4573,7 +4616,7 @@ where
 			// Skipped slots retain the source timeline, so silence statistics include the jump.
 			let tally = Tally {
 				index: slot.index,
-				rate: slot.rate,
+				pace: slot.pace,
 				pcr: slot.pcr,
 				units: slot.units,
 				tables,
@@ -5037,11 +5080,8 @@ fn slot(timestamp: Timestamp, interval: Duration) -> u128 {
 }
 
 /// A repetition slot's boundary as a media timestamp.
-fn slot_stamp(index: u128, rate: Option<u64>) -> Result<Timestamp> {
-	stamp(rate.map_or_else(
-		|| index * PCR_INTERVAL.as_nanos(),
-		|rate| schedule::rate_time(index, rate),
-	))
+fn slot_stamp(index: u128, pace: Option<Pace>) -> Result<Timestamp> {
+	stamp(pace.map_or_else(|| index * PCR_INTERVAL.as_nanos(), |pace| pace.opens(index)))
 }
 
 /// A nanosecond position on the media timeline as a microsecond [`Timestamp`], the
@@ -5074,11 +5114,11 @@ fn adaptation_size(af: &AdaptationField) -> usize {
 }
 
 /// Where an audio frame of `samples` at `rate` presented at `timestamp` sits on the media
-/// timeline, counted in frames. Rounded, since a frame need not last whole microseconds:
+/// timeline, counted in frames. Rounded, since a frame need not last whole nanoseconds:
 /// AAC's 1,024 samples at 48 kHz.
 fn place(timestamp: Timestamp, samples: u64, rate: u32) -> u128 {
-	let frame = 1_000_000 * u128::from(samples);
-	(nanos(timestamp) / 1_000 * u128::from(rate) + frame / 2) / frame
+	let frame = 1_000_000_000 * u128::from(samples);
+	(nanos(timestamp) * u128::from(rate) + frame / 2) / frame
 }
 
 /// The 33-bit wire timestamp field (90 kHz). DTS and PTS both wrap into it.
@@ -5087,9 +5127,18 @@ const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
 /// Continuous (unwrapped) 90 kHz tick count for a media timestamp. The decode clock runs in
 /// this domain so it never wraps mid-stream (the source timestamps are already unwrapped);
 /// [`to_ts_timestamp`] masks to the 33-bit wire field only at emission.
+///
+/// Converted straight from the timestamp's own scale, so a 90 kHz source keeps its ticks and a
+/// 29.97 fps or 48 kHz one rounds once rather than through whole nanoseconds and microseconds.
 fn to_ticks(timestamp: Timestamp) -> u64 {
-	(nanos(timestamp) / 1_000 * 90_000 / 1_000_000) as u64
+	timestamp.as_scale(TICKS).unwrap_or_default() as u64
 }
+
+/// The 90 kHz clock a PTS and DTS count in.
+const TICKS: moq_net::Timescale = match moq_net::Timescale::new(90_000) {
+	Ok(scale) => scale,
+	Err(_) => unreachable!(),
+};
 
 /// A media timestamp in nanoseconds.
 ///
@@ -5785,6 +5834,25 @@ mod tests {
 		dolby_removals, due, is_complete_section, pes_packets, served, si_due, slot, unwrap_pts, verbatim_buffer,
 	};
 
+	/// A timestamp converts straight to 90 kHz ticks, rounding once: through whole nanoseconds and
+	/// then whole microseconds, a 29.97 fps picture, a 48 kHz AAC frame, or a 90 kHz PTS lands a
+	/// tick early.
+	#[test]
+	fn a_timestamp_converts_to_ticks_in_one_rounding() {
+		for n in 0..10_000u64 {
+			let at = |value: u64, scale: u64| super::to_ticks(Timestamp::from_scale(value, scale).unwrap());
+			assert_eq!(at(1001 * n, 30_000), 3003 * n, "29.97 fps picture {n}");
+			assert_eq!(at(1001 * n, 60_000), 3003 * n / 2, "59.94 fps picture {n}");
+			assert_eq!(at(1024 * n, 48_000), 1920 * n, "48 kHz AAC frame {n}");
+			assert_eq!(at(n, 90_000), n, "90 kHz PTS {n}");
+		}
+		// One past the wire field's wrap stays continuous.
+		assert_eq!(
+			super::to_ticks(Timestamp::from_scale(1 << 33, 90_000).unwrap()),
+			1 << 33
+		);
+	}
+
 	/// The tables as they stand take the version after the last laid, whatever was set on the
 	/// schedule meanwhile, and the last laid's own when they come back to it. The PAT keeps its
 	/// own version until its network entry or PMT PID changes.
@@ -6062,7 +6130,7 @@ mod tests {
 			);
 			tokio::time::advance(Duration::from_millis(500)).await;
 			let video = std::iter::from_fn(|| match jitter.poll_next(&waiter) {
-				std::task::Poll::Ready(ready) => Some(ready),
+				std::task::Poll::Ready(ready) => Some(ready.unwrap()),
 				std::task::Poll::Pending => None,
 			})
 			.find(|ready| ready.track.name == "video")
