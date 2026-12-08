@@ -16,6 +16,7 @@ use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	packet::SpaceId,
 	path,
 	transport_parameters::TransportParameters,
 };
@@ -109,7 +110,7 @@ impl crypto::Session for TlsSession {
 		}
 	}
 
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		let Tls::Live {
 			inner,
 			got_handshake_data,
@@ -121,7 +122,12 @@ impl crypto::Session for TlsSession {
 				"TLS message after the handshake".into(),
 			));
 		};
-		inner.read_hs(buf).map_err(|e| {
+		let space = match space {
+			SpaceId::Initial => rustls::quic::Space::Initial,
+			SpaceId::Handshake => rustls::quic::Space::Handshake,
+			SpaceId::Data => rustls::quic::Space::ApplicationData,
+		};
+		inner.read_hs_in_space(buf, space).map_err(|e| {
 			if let Some(alert) = inner.alert() {
 				TransportError {
 					code: TransportErrorCode::crypto(alert.into()),
@@ -635,18 +641,26 @@ mod tests {
 		.unwrap();
 		let mut server = rustls::quic::ServerConnection::new(server, Version::V1, Vec::new()).unwrap();
 		let early_keys = client.zero_rtt_keys().is_some();
+		// Each side's write space. `write_hs` stops at a key change, so one call's output is
+		// all in one space and the next call writes in the space the change opens.
+		let mut client_space = rustls::quic::Space::Initial;
+		let mut server_space = rustls::quic::Space::Initial;
 		loop {
 			let mut to_server = Vec::new();
-			let _ = client.write_hs(&mut to_server);
+			let client_change = client.write_hs(&mut to_server);
 			if !to_server.is_empty() {
-				server.read_hs(&to_server).unwrap();
+				server.read_hs_in_space(&to_server, client_space).unwrap();
 			}
 			let mut to_client = Vec::new();
-			let _ = server.write_hs(&mut to_client);
+			let server_change = server.write_hs(&mut to_client);
 			if !to_client.is_empty() {
-				client.read_hs(&to_client).unwrap();
+				client.read_hs_in_space(&to_client, server_space).unwrap();
 			}
-			if to_server.is_empty() && to_client.is_empty() {
+			let idle = to_server.is_empty() && to_client.is_empty();
+			let changed = client_change.is_some() || server_change.is_some();
+			client_space = next_space(client_space, client_change);
+			server_space = next_space(server_space, server_change);
+			if idle && !changed {
 				break;
 			}
 		}
@@ -657,6 +671,15 @@ mod tests {
 			early_keys,
 			client.is_early_data_accepted(),
 		)
+	}
+
+	/// The space a side writes in after `write_hs` returned `change`.
+	fn next_space(space: rustls::quic::Space, change: Option<rustls::quic::KeyChange>) -> rustls::quic::Space {
+		match change {
+			None => space,
+			Some(rustls::quic::KeyChange::Handshake { .. }) => rustls::quic::Space::Handshake,
+			Some(rustls::quic::KeyChange::OneRtt { .. }) => rustls::quic::Space::ApplicationData,
+		}
 	}
 
 	/// A ticket issued with early data still resumes once the wrappers disable it, and a
@@ -697,6 +720,47 @@ mod tests {
 		assert_eq!(
 			handshake(wrapped_client.inner, wrapped_server.inner),
 			(rustls::HandshakeKind::Resumed, false, false)
+		);
+	}
+
+	/// A ClientHello split across packet number spaces is refused with a TLS alert (RFC 9001
+	/// section 4.1.3), while the same split within one space is read.
+	#[test]
+	fn handshake_message_split_across_spaces_is_refused() {
+		let identity = identity();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(identity.cert.der().clone()).unwrap();
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let client = Arc::new(QuicClientConfig::new(Arc::new(client)));
+		let server = QuicServerConfig::inner(
+			vec![identity.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		let server = Arc::new(QuicServerConfig::new(Arc::new(server)));
+		let params = TransportParameters::default();
+
+		let mut hello = Vec::new();
+		let mut session =
+			crypto::ClientConfig::start_session(client, crate::Version::V1, "localhost", &params).unwrap();
+		session.write_handshake(&mut hello);
+		let (head, tail) = hello.split_at(hello.len() / 2);
+
+		let start = || crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
+		let mut same = start();
+		assert!(!same.read_handshake(SpaceId::Initial, head).unwrap());
+		assert!(same.read_handshake(SpaceId::Initial, tail).unwrap());
+
+		let mut split = start();
+		assert!(!split.read_handshake(SpaceId::Initial, head).unwrap());
+		let err = split.read_handshake(SpaceId::Handshake, tail).unwrap_err();
+		assert_eq!(
+			err.code,
+			TransportErrorCode::crypto(rustls::AlertDescription::UnexpectedMessage.into())
 		);
 	}
 
