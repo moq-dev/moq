@@ -710,6 +710,10 @@ struct Clock {
 	/// It was re-acquired on a lag past the delay and has not steered since: a lag that
 	/// outlasts the delay again on it is one the re-acquisition did not fix.
 	resynced: bool,
+	/// The last hold a late frame opened on it found the lag growing ([`Verdict::Growth`]), and
+	/// it has not steered since: a next that does too is a source falling further behind
+	/// without end, which no clock fixes.
+	grew: bool,
 }
 
 /// What opened an acquisition, which decides how it ends.
@@ -722,6 +726,17 @@ enum Opened<K> {
 	/// ([`Engine::late`]). It ends back on that clock unless the lag holds as a pause's does.
 	/// Each track it holds keeps the frame its lag is judged from.
 	Lag(BTreeMap<K, Before>),
+}
+
+/// How a late frame's hold judged the lag its frames show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+	/// It holds as a pause's does: the source flows again at its media's pace.
+	Pause,
+	/// It does not: a backlog a stall released draining, or a frame that stalled alone.
+	Stall,
+	/// It grows as the frames arrive, slower than their media.
+	Growth,
 }
 
 /// A track's frame before the step its frames lag.
@@ -792,11 +807,16 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// burst, and the jitter over a send-ahead that wanders a little; a drain moves every track,
 	/// so the steadiest shows it however short the hold. A track whose frames, held with the
 	/// `queued` bytes of its own, filled `max_bytes` is judged over the span it kept, since
-	/// reading stopped there.
-	fn paused(&self, step: Duration, now: Instant, queued: impl Fn(&K) -> usize, max_bytes: usize) -> bool {
+	/// reading stopped there. A lag that moved further behind is [`Verdict::Growth`].
+	fn judge(&self, step: Duration, now: Instant, queued: impl Fn(&K) -> usize, max_bytes: usize) -> Verdict {
 		let step = step.as_nanos() as i128;
 		let behind = |frame: &&Arrival<T>| since(self.since, frame.arrived) - frame.decode.as_nanos();
-		let mut steadiest: Option<f64> = None;
+		let moving = |late: i128, early: i128| match late > early {
+			true => Verdict::Growth,
+			false => Verdict::Stall,
+		};
+		// The steadiest track's move past its pace, and the verdict were that too much.
+		let mut steadiest: Option<(f64, Verdict)> = None;
 		for (key, held) in &self.tracks {
 			let frames: Vec<&Arrival<T>> = (self.frames.iter())
 				.filter(|(held, _)| held == key)
@@ -817,10 +837,12 @@ impl<K: Ord, T> Acquire<K, T> {
 				let (late, late_at) = least(&frames[frames.len() - quarter..]);
 				let moved = (late - early).abs();
 				if (moved - step / 4) as f64 > span as f64 * PACE {
-					return false;
+					return moving(late, early);
 				}
 				let off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
-				steadiest = Some(steadiest.map_or(off, |steadiest| steadiest.min(off)));
+				if steadiest.as_ref().is_none_or(|(steadiest, _)| off < *steadiest) {
+					steadiest = Some((off, moving(late, early)));
+				}
 			}
 			let previous = match (&frames[..], &self.opened) {
 				([.., previous, _], _) => Some(previous.decode),
@@ -836,10 +858,13 @@ impl<K: Ord, T> Acquire<K, T> {
 				_ => step,
 			};
 			if span < owed && !sparse && held.bytes + queued(key) < max_bytes {
-				return false;
+				return Verdict::Stall;
 			}
 		}
-		steadiest.is_none_or(|off| off <= (step / 16) as f64)
+		match steadiest {
+			Some((off, verdict)) if off > (step / 16) as f64 => verdict,
+			_ => Verdict::Pause,
+		}
 	}
 
 	/// When it ends: once a frame that could still go out on time falls due on the freshest
@@ -1370,7 +1395,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// do they, though the export then fails, once the lag held as a pause's does where a
 		// re-acquisition cannot fix it: a track it does not hold was heard meanwhile without
 		// lagging the step, so the source kept sending and only the tracks it holds fell
-		// behind; or the clock has not steered since it was re-acquired for the last lag.
+		// behind; or the clock has not steered since it was re-acquired for the last lag. A lag
+		// that grew through this hold and the last, with no floor fitted between them, fails
+		// too: the source falls further behind without end, and each hold would drop it all.
 		if let (Opened::Lag(_), Some(clock)) = (&acquire.opened, self.clock) {
 			let fresh_on_time = (self.deadline(&clock, fresh.decode).max(fresh.deadline_floor))
 				.is_some_and(|deadline| deadline >= fresh.arrived);
@@ -1381,11 +1408,17 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					&& track.arrived >= acquire.since
 			});
 			let queued = |key: &K| self.tracks.get(key).map_or(0, |track| track.bytes);
-			let settles = fresh_on_time || !acquire.paused(self.step(), kio::clock::now(), queued, self.max_bytes);
-			if settles || kept_sending || clock.resynced {
-				if !settles {
+			let verdict = match fresh_on_time {
+				true => Verdict::Stall,
+				false => acquire.judge(self.step(), kio::clock::now(), queued, self.max_bytes),
+			};
+			if verdict != Verdict::Pause || kept_sending || clock.resynced {
+				let grew = verdict == Verdict::Growth;
+				if verdict == Verdict::Pause || (grew && clock.grew) {
 					self.failed = Some(Error::Lag);
 				}
+				let clock = Clock { grew, ..clock };
+				self.clock = Some(clock);
 				self.settle(acquire, clock);
 				return;
 			}
@@ -1401,6 +1434,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			base: fresh.decode,
 			drift: self.clock.map_or(0.0, |clock| clock.drift),
 			resynced: matches!(acquire.opened, Opened::Lag(_)),
+			grew: false,
 		};
 		// Never ahead of a deadline already given out.
 		let kept = acquire
@@ -1628,9 +1662,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// fragment per group) lags the burst before it until the rest of the burst catches up, so
 		// the floor waits for it: a floor always due on a burst's head would never be fitted.
 		if suspected {
-			// The resync is behind once a floor falls due on its clock, whether or not it is fitted.
+			// The resync and any growth are behind once a floor falls due on the clock, whether or
+			// not it is fitted.
 			self.clock = Some(Clock {
 				resynced: false,
+				grew: false,
 				..clock
 			});
 			let young = (self.steer.suspect.values()).all(|suspect| suspect.latest - suspect.since <= delay);
@@ -1646,6 +1682,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let floor = self.steer.floor.take().expect("a floor");
 		let clock = Clock {
 			resynced: false,
+			grew: false,
 			..clock
 		};
 		let (mut phase, mut at) = floor
@@ -4143,6 +4180,39 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(run.err, Some(Error::Lag)), "{:?}", run.err);
+	}
+
+	/// A feed stalled past the delay that resumes at 90 % of its media's pace falls further
+	/// behind with every frame. No hold reads it as a pause, and settling each back on the clock
+	/// would drop every frame without end: the export fails instead.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_that_keeps_growing_fails() {
+		for ppm in [0.0, 25.0, -25.0] {
+			let run = lagged(ppm, 120.0, |sent| match sent >= 20.0 {
+				true => 2.5 + (sent - 20.0) / 9.0,
+				false => 0.0,
+			})
+			.await;
+			assert!(
+				matches!(run.err, Some(Error::Lag)),
+				"{ppm} ppm: {:?}, {} dropped",
+				run.err,
+				run.dropped
+			);
+		}
+	}
+
+	/// A stall past the delay whose backlog first comes through at 90 % of the media's pace for
+	/// one hold, then all at once, falls behind through that hold only: it drops what it made
+	/// late and carries on on its clock.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_that_grows_once_carries_on() {
+		let run = lagged(0.0, 120.0, |sent| match sent {
+			_ if (20.0..22.5).contains(&sent) => 2.5 + (sent - 20.0) / 9.0,
+			_ => 0.0,
+		})
+		.await;
+		assert_recovered(&run, LAGGED, 10.0, 0, 2 * 10 * 6, "a lag that grows once");
 	}
 
 	/// The same lag, from a source that closes before the hold it opens is judged: the poll
