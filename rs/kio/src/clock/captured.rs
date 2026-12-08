@@ -85,7 +85,7 @@ impl Clock {
 	/// reads before 1970.
 	pub fn wall(&self) -> Wall {
 		match &self.0 {
-			Source::Host => super::runtime::wall(),
+			Source::Host => super::runtime::host_wall(),
 			#[cfg(feature = "runtime")]
 			Source::Runtime(runtime) => {
 				let _entered = runtime.enter();

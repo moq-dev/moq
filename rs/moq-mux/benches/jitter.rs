@@ -162,7 +162,7 @@ fn handoff(c: &mut Criterion) {
 							let _ = std::hint::black_box(buffer.poll_next(&kio::Waiter::noop()));
 						}
 						tokio::time::advance(Duration::from_secs(1)).await;
-						if let std::task::Poll::Ready(ready) = buffer.poll_pending(&kio::Waiter::noop()) {
+						if let std::task::Poll::Ready(Ok(ready)) = buffer.poll_pending(&kio::Waiter::noop()) {
 							buffer.commit(ready).unwrap();
 						}
 						assert!(buffer.is_committed());

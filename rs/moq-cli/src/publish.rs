@@ -1,5 +1,5 @@
 use anyhow::Context;
-use moq_mux::container::{flv, fmp4, ts};
+use moq_mux::container::{flv, fmp4, mp4, ts};
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -8,6 +8,8 @@ pub enum PublishFormat {
 	H264,
 	/// Fragmented MP4 (CMAF), republished whole as CMAF when `cmaf`.
 	Fmp4 { cmaf: bool },
+	/// Regular MP4, with its `moov` before or after its media.
+	Mp4,
 	/// MPEG-TS (transport stream), limited to one `program` of a multiplex when given.
 	Ts { program: Option<u16> },
 	/// MPEG-TS published whole, paced on `pcr_pid` when given rather than the PMT's clock.
@@ -71,11 +73,10 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the id `moq devices` reports on macOS,
-	/// Windows, or X11. Bare `--display` captures the main display, or on
-	/// Wayland opens the system portal picker (requires the `pipewire`
-	/// feature). Wayland lists no displays, but opens an XWayland one by
-	/// `x11:<monitor>`, as `xrandr --listmonitors` names it.
+	/// Capture a whole display, by the id `moq devices` reports. Bare
+	/// `--display` captures the main display, or on Wayland opens the system
+	/// portal picker (requires the `pipewire` feature). Wayland accepts only
+	/// the XWayland `x11:` ids it lists.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
@@ -85,9 +86,8 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
-	/// Capture every window of an application, by the app id `moq devices`
-	/// reports (a bundle id, or the executable's path for an unbundled app).
-	/// Windows opened later are included. macOS only.
+	/// Capture every window of an application, by the bundle id `moq devices`
+	/// reports. Windows opened later are included. macOS only.
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 
@@ -193,6 +193,7 @@ enum PublishDecoder {
 		import: Box<moq_mux::codec::h264::Import>,
 	},
 	Fmp4(Box<fmp4::Import>),
+	Mp4(Box<mp4::Import>),
 	/// `import ts`: one program, owning its route and catalog, republished on each change of
 	/// source.
 	Ts(Box<ts::Republish>),
@@ -217,6 +218,7 @@ impl PublishDecoder {
 				import.decode(frames)?;
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
+			Self::Mp4(d) => d.decode(chunk)?,
 			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
 			Self::TsPrograms(d) => d.decode(chunk)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
@@ -231,7 +233,7 @@ impl PublishDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::H264 { .. } | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264 { .. } | Self::Fmp4(_) | Self::Mp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
@@ -246,6 +248,7 @@ impl PublishDecoder {
 				FinishedDecoder::H264(Box::new(import.finish()?))
 			}
 			Self::Fmp4(d) => FinishedDecoder::Fmp4(Box::new(d.finish()?)),
+			Self::Mp4(d) => FinishedDecoder::Mp4(Box::new(d.finish()?)),
 			Self::Ts(d) => FinishedDecoder::Ts(Box::new(d.finish()?)),
 			Self::TsPrograms(d) => FinishedDecoder::TsPrograms(Box::new(d.finish()?)),
 			Self::TsPassthrough(d) => FinishedDecoder::TsPassthrough(Box::new(d.finish()?)),
@@ -259,6 +262,7 @@ impl PublishDecoder {
 enum FinishedDecoder {
 	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
+	Mp4(Box<mp4::Finished>),
 	Ts(Box<ts::republish::Finished>),
 	TsPrograms(Box<ts::programs::Finished>),
 	TsPassthrough(Box<ts::passthrough::Finished>),
@@ -280,7 +284,7 @@ impl FinishedDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::H264(_) | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264(_) | Self::Fmp4(_) | Self::Mp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
@@ -288,7 +292,12 @@ impl FinishedDecoder {
 	fn failed(&self) -> &[String] {
 		match self {
 			Self::Fmp4(d) => d.failed(),
-			Self::H264(_) | Self::Ts(_) | Self::TsPrograms(_) | Self::TsPassthrough(_) | Self::Flv(_) => &[],
+			Self::Mp4(_)
+			| Self::H264(_)
+			| Self::Ts(_)
+			| Self::TsPrograms(_)
+			| Self::TsPassthrough(_)
+			| Self::Flv(_) => &[],
 		}
 	}
 }
@@ -450,6 +459,7 @@ impl Publish {
 				let fmp4 = fmp4::Import::new(broadcast.clone(), catalog.reserve()).with_cmaf(*cmaf);
 				PublishDecoder::Fmp4(Box::new(fmp4))
 			}
+			PublishFormat::Mp4 => PublishDecoder::Mp4(Box::new(mp4::Import::new(broadcast.clone(), catalog.reserve()))),
 			PublishFormat::Ts { .. } | PublishFormat::TsPassthrough { .. } => unreachable!("handled above"),
 			// FLV's 32-bit milliseconds wrap after 49 days, which its importer does not follow,
 			// so it takes no era.
@@ -2112,9 +2122,10 @@ pub(crate) mod tests {
 
 	/// Test media deadlines without spending a budget on host scheduling and socket I/O.
 	#[tokio::test(start_paused = true)]
-	async fn ts_passthrough_paces_both_catalogs_and_ages_history_through_a_relay() {
+	async fn ts_passthrough_paces_both_catalogs_and_keeps_history_across_a_jump_through_a_relay() {
 		// Two continuous captures put a catalog window after the first group. The third
-		// starts with a flagged jump, still within the recorder's Max Age.
+		// starts with a flagged jump of twenty seconds, which the import splices rather than
+		// carries, so the groups before it stay within a late reader's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
 		let version = "moq-lite-07".parse().unwrap();
@@ -2195,8 +2206,8 @@ pub(crate) mod tests {
 				"{format:?}: a late read keeps every group from the jump on"
 			);
 			assert!(
-				late[0].0 >= whole[jump - 2].0,
-				"{format:?}: the jump ages out the earlier groups"
+				late.iter().any(|(start, _)| *start == whole[jump - 1].0),
+				"{format:?}: the jump ages out none of the groups before it"
 			);
 		}
 	}
@@ -2567,11 +2578,13 @@ pub(crate) mod tests {
 		// Longer than the two seconds a live TS catalog waits on to measure its mux rate.
 		const TS: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 		const FMP4: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4");
+		const MP4: &[u8] = include_bytes!("../../moq-mux/src/container/mp4/test_data/bframes.mp4");
 		for (format, input) in [
 			(PublishFormat::Ts { program: None }, TS),
 			(PublishFormat::TsPassthrough { pcr_pid: None }, TS),
 			(PublishFormat::Fmp4 { cmaf: false }, FMP4),
 			(PublishFormat::Fmp4 { cmaf: true }, FMP4),
+			(PublishFormat::Mp4, MP4),
 		] {
 			let origin = moq_tokio::origin::spawn();
 			let consumer = origin.consume();

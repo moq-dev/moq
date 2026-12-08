@@ -35,6 +35,9 @@
 //!   output device and mixes the `playback::Sink`s registered with it, so one
 //!   device serves every track in a call. Requires the `playback` feature, so
 //!   these names are unlinked here too.
+//! - [`playout`] places a decoded track on a shared presentation clock, as a
+//!   native player plays it beside video, writing to a [`bus`] or any
+//!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
 //! - [`filter`] runs a per-source chain of noise suppression, gate,
 //!   compressor, limiter, ducking, and out-of-process CLAP and VST3 plugins on a
 //!   capture before it fans out, configured live through `capture::Config::filters`.
@@ -74,6 +77,8 @@ mod frame;
 mod jitter;
 mod layout;
 mod level;
+#[cfg(target_os = "windows")]
+mod mediafoundation;
 mod opus;
 mod pcm;
 mod resample;
@@ -96,6 +101,7 @@ pub mod filter;
 
 #[cfg(feature = "playback")]
 pub mod playback;
+pub mod playout;
 
 pub use activity::Activity;
 pub use error::Error;

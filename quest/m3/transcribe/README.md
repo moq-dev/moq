@@ -72,12 +72,12 @@ Decided 2026-11-23 (maintainer, `/quest-run`):
   groups are now addressed by their start time and a source's audio groups
   are often one packet each. [The format](/drafts/draft-lcurley-moq-hang.md)
   says how a late joiner gets the open utterance, and
-  [the crate](/quest/m3/transcribe/crate.md) how a fetch answers a past span.
+  [the crate](/rs/moq-transcribe/README.md) how a fetch answers a past span.
 - ✅ `role: "caption"` for the source-language transcript (rejected: a new
   `transcript` role).
 - ✅ Exporters write every text format: WebVTT, SRT, and CEA-608/708 where the
   container carries it (rejected: WebVTT only; narrowed 2026-12-02 below so
-  [text tracks](/quest/m3/transcribe/export.md) stay text-native and
+  [text tracks](/quest/0.23.0/text-export.md) stay text-native and
   [captions in the video](/quest/m3/transcribe/caption-export.md) inject only
   captions missing from the exported video's SEI).
 - ✅ Caption import is planned here (rejected: leaving it to
@@ -133,7 +133,7 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
   parsing in `@moq/watch`).
 - ✅ Plan `cea608` end-to-end first
   ([caption import](/rs/moq-mux/src/container/captions.rs) and
-  [watch rendering](/quest/m3/transcribe/caption-watch.md)), with `cea708` as
+  [watch rendering](/js/watch/src/text/cea608/index.ts)), with `cea708` as
   a follow-up ([caption-708](/quest/m4/caption-708.md)) (rejected: extracting
   both now while rendering only 608; planning both end-to-end upfront).
 - ✅ Keep MSF's `accessibility` field out of hang and `@moq/watch`, with no
@@ -150,7 +150,7 @@ plan after [moq-dev/moq#10360](https://github.com/moq-dev/moq/pull/10360) and
 - ✅ Align `cea608` track groups with video keyframes, opening a group only
   when non-padding pairs arrive (rejected: cutting on 608 state resets;
   synthesizing 608 screen-state snapshots at every group start).
-- ✅ Keep [export](/quest/m3/transcribe/export.md) (WebVTT/SRT/HLS sidecars)
+- ✅ Keep [export](/quest/0.23.0/text-export.md) (WebVTT/SRT/HLS sidecars)
   text-native (`vtt`, `ttml`, `utf8`, `transcript`), scope
   [caption export](/quest/m3/transcribe/caption-export.md)'s SEI re-injection
   to push container exporters (`ts`, `flv`, `fmp4`, `mkv`) for captions missing

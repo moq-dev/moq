@@ -73,7 +73,3 @@ Guidance:
 
 Public API: additive optional fields on `moq_transcribe::Config`. Wire: none
 beyond [the transcript format](/drafts/draft-lcurley-moq-hang.md).
-
-## Required
-
-- [moq-transcribe with a Deepgram backend](/quest/m3/transcribe/crate.md) - the crate and Deepgram streaming client this extends
