@@ -4,6 +4,7 @@
  * @module
  */
 import { type GetPromise, Once, Signal } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
@@ -273,8 +274,15 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 	return { producer, requested: true };
 }
 
-function subscribe(state: BroadcastState, name: string, options?: track.Subscription, meta = false): track.Subscriber {
-	return logical(state, name, meta).producer.subscribe(options);
+function subscribe(
+	state: BroadcastState,
+	name: string,
+	options?: track.Subscription,
+	meta = false,
+	audience?: Audience,
+): track.Subscriber {
+	const { producer } = logical(state, name, meta);
+	return audience ? hooks.subscribeIn(producer, options, audience) : producer.subscribe(options);
 }
 
 // A lookup counts as the track's demand until `hold` aborts (without one, until the answer), before
@@ -429,7 +437,7 @@ function takeQueued(state: BroadcastState, name: string): track.Request | undefi
 function metaView(state: BroadcastState, view: Produced): () => Broadcast | undefined {
 	const meta: Produced = {
 		...view,
-		subscribe: (name, options) => subscribe(state, name, options, true),
+		subscribe: (name, options, audience) => subscribe(state, name, options, true, audience),
 		resolveTrackInfo: (name, hold) => resolveTrackInfo(state, name, hold, true),
 		largest: (name) => largest(state, name, true),
 		fetchGroup: (name, key, options) => fetchGroup(state, name, key, options, true),
@@ -464,9 +472,10 @@ export class Producer {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
 			distinguishesKinds: !this.#state.unheld,
-			subscribe: (name, options) => subscribe(this.#state, name, options),
+			subscribe: (name, options, audience) => subscribe(this.#state, name, options, false, audience),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
+			cached: (name) => lookup(this.#state, name),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
@@ -619,9 +628,10 @@ export class Consumer {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
 			distinguishesKinds: !this.#state.unheld,
-			subscribe: (name, options) => subscribe(this.#state, name, options),
+			subscribe: (name, options, audience) => subscribe(this.#state, name, options, false, audience),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
+			cached: (name) => lookup(this.#state, name),
 			fetchGroup: (name, key, options) => fetchGroup(this.#state, name, key, options),
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
