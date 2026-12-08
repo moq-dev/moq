@@ -560,7 +560,6 @@ impl Drop for Serving {
 	}
 }
 
-/// A session sent a GOAWAY; see [`Observer::draining`].
 /// When a drained session counts toward the shutdown's [`Drained`].
 #[derive(Clone, Copy)]
 enum Counted {
@@ -572,6 +571,7 @@ enum Counted {
 	Never,
 }
 
+/// A session sent a GOAWAY; see [`Observer::draining`].
 struct Draining {
 	state: watch::Sender<State>,
 	/// When the session counts as forced.
