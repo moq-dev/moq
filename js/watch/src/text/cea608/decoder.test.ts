@@ -125,6 +125,17 @@ describe("roll-up", () => {
 			[5, "B"],
 		]);
 	});
+
+	it("keeps the base row low enough for the whole window", () => {
+		const decoder = new Decoder("CC1");
+		feed(decoder, RU2, text("A"), CR, text("B"));
+		// Row 1, column 0: a two-row window's base is row 2 at the highest.
+		feed(decoder, control(0x11, 0x40));
+		expect(lines(decoder.caption())).toEqual([
+			[1, "A"],
+			[2, "B"],
+		]);
+	});
 });
 
 describe("paint-on", () => {
@@ -215,6 +226,22 @@ describe("characters", () => {
 		expect(lines(decoder.caption())).toEqual([[15, "\u00e1\u00f1\u266a\u00c9\u00df"]]);
 	});
 
+	it("replace or erase the last column's character once the cursor passed it", () => {
+		const decoder = new Decoder("CC1");
+		const full = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+		// An extended character replaces the fallback written in column 32, not the one before it.
+		feed(decoder, RDC, PAC15, text(full.slice(0, 31)), text("E"), control(0x12, 0x21));
+		expect(lines(decoder.caption())).toEqual([[15, `${full.slice(0, 31)}\u00c9`]]);
+		// A backspace erases column 32, and a character after it lands there again.
+		feed(decoder, BS);
+		expect(lines(decoder.caption())).toEqual([[15, full.slice(0, 31)]]);
+		feed(decoder, text("V"));
+		expect(lines(decoder.caption())).toEqual([[15, full]]);
+		// Further characters overwrite column 32.
+		feed(decoder, text("XY"));
+		expect(lines(decoder.caption())).toEqual([[15, `${full.slice(0, 31)}Y`]]);
+	});
+
 	it("tab offsets leave a gap shown as spaces", () => {
 		const decoder = new Decoder("CC1");
 		feed(decoder, RDC, PAC15, text("A"), control(0x17, 0x23), text("B"));
@@ -259,9 +286,11 @@ describe("transmission", () => {
 	it("drops a control code with a parity error and keeps its copy", () => {
 		const decoder = new Decoder("CC1");
 		feed(decoder, RCL, PAC15, text("HI"));
-		// The first EOC lost its parity bit; the second copy still flips the memories.
+		// The first EOC lost its parity bit, so nothing shows; the second copy still flips the memories.
 		const [eoc] = EOC;
-		feed(decoder, [[eoc[0] ^ 0x80, eoc[1]], eoc]);
+		expect(feed(decoder, [[eoc[0] ^ 0x80, eoc[1]]])).toBe(false);
+		expect(decoder.caption()).toEqual({ rows: [] });
+		expect(feed(decoder, [eoc])).toBe(true);
 		expect(lines(decoder.caption())).toEqual([[15, "HI"]]);
 	});
 
@@ -305,11 +334,6 @@ describe("channels", () => {
 			control(misc | dc, 0x2f),
 		];
 	}
-
-	it("reads its field from cc_type", () => {
-		expect([new Decoder("CC1").type, new Decoder("CC2").type]).toEqual([0, 0]);
-		expect([new Decoder("CC3").type, new Decoder("CC4").type]).toEqual([1, 1]);
-	});
 
 	it("decode CC2 on data channel 2 of field 1, and not CC1's text", () => {
 		const cc2 = new Decoder("CC2");

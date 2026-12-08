@@ -86,26 +86,24 @@ function memory(): Memory {
 /**
  * Decodes one CEA-608 service into a {@link Caption}.
  *
- * Feed it each byte pair of the service's field, `cc_type` {@link Decoder.type}, in presentation
- * order: CC1 and CC2 are data channels 1 and 2 of field 1, and CC3 and CC4 those of field 2. Built
- * without a channel, it decodes whichever data channel the pairs address, for a track that holds
- * one channel's pairs but does not say which. Pop-on,
- * roll-up and paint-on captions are all resolved here, so the caller only renders what
+ * Feed it each byte pair of the service's field in presentation order: CC1 and CC2 are data
+ * channels 1 and 2 of field 1, and CC3 and CC4 those of field 2. Built without a channel, it decodes
+ * whichever data channel the pairs address, for a track that holds one channel's pairs but does not
+ * say which. Pop-on, roll-up and paint-on captions are all resolved here, so the caller only renders what
  * {@link Decoder.caption} returns. It holds no timers and touches no DOM: timing is the caller's,
  * through the order of its pairs.
  */
 export class Decoder {
 	/** The service this decodes, or undefined to decode whichever data channel the pairs address. */
 	readonly channel?: Channel;
-	/** The `cc_type` of the field carrying {@link Decoder.channel}: 0 for field 1, 1 for field 2. */
-	readonly type?: 0 | 1;
 	// The data channel of the service within its field, or undefined for any.
 	readonly #data?: 1 | 2;
 
 	#displayed = memory();
 	#hidden = memory();
 	#mode: Mode = { kind: "popon" };
-	// The cursor, as a zero-based row and column.
+	// The cursor, as a zero-based row and column. The column reaches COLUMNS once a character lands in
+	// the last column, so an extended character or backspace after it still steps back onto that cell.
 	#row = ROWS - 1;
 	#column = 0;
 	#style: Style = PLAIN;
@@ -120,7 +118,6 @@ export class Decoder {
 	constructor(channel?: Channel) {
 		if (!channel) return;
 		this.channel = channel;
-		this.type = channel === "CC1" || channel === "CC2" ? 0 : 1;
 		this.#data = channel === "CC1" || channel === "CC3" ? 1 : 2;
 	}
 
@@ -253,11 +250,13 @@ export class Decoder {
 
 		let changed = false;
 		const mode = this.#mode;
-		if (mode.kind === "rollup" && row - 1 !== this.#row) {
+		// A roll-up base row sits low enough for the whole window to fit above it.
+		const base = mode.kind === "rollup" ? Math.max(row - 1, mode.depth - 1) : row - 1;
+		if (mode.kind === "rollup" && base !== this.#row) {
 			// Moving the base row moves the whole roll-up window with it.
-			changed = this.#move(row - 1, mode.depth);
+			changed = this.#move(base, mode.depth);
 		}
-		this.#row = row - 1;
+		this.#row = base;
 		return changed;
 	}
 
@@ -285,14 +284,14 @@ export class Decoder {
 				this.#column--;
 				const target = this.#target();
 				if (!target) return false;
-				target[this.#row][this.#column] = undefined;
+				target[this.#row][this.#cell()] = undefined;
 				return target === this.#displayed;
 			}
 			case 0x24: {
 				// DER
 				const target = this.#target();
 				if (!target) return false;
-				target[this.#row].fill(undefined, this.#column);
+				target[this.#row].fill(undefined, this.#cell());
 				return target === this.#displayed;
 			}
 			case 0x25:
@@ -385,12 +384,17 @@ export class Decoder {
 		}
 	}
 
-	// Write a character at the cursor. The cursor stops at the last column, overwriting it.
+	// The cell under the cursor: the last column once the cursor passed it.
+	#cell(): number {
+		return Math.min(this.#column, COLUMNS - 1);
+	}
+
+	// Write a character at the cursor. Past the last column, each character overwrites it.
 	#write(char: string): boolean {
 		const target = this.#target();
 		if (!target) return false;
-		target[this.#row][this.#column] = { ...this.#style, char };
-		if (this.#column < COLUMNS - 1) this.#column++;
+		target[this.#row][this.#cell()] = { ...this.#style, char };
+		this.#column = Math.min(this.#column + 1, COLUMNS);
 		return target === this.#displayed;
 	}
 }

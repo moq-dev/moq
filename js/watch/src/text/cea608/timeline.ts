@@ -13,7 +13,8 @@ const EMPTY: Caption = { rows: [] };
  * against the playhead rather than when they arrived.
  */
 export class Timeline {
-	// Sorted by time. The first entry is the caption showing at the last `at`, once one is due.
+	// Sorted by time. Of the entries due at the last `at`, only the one showing and the one before it
+	// are kept, so a playhead stepping back (a playout delay that grew) still finds what showed there.
 	#entries: { time: number; caption: Caption }[] = [];
 
 	/** Show `caption` from `time`, in seconds on the media clock, until a later entry. */
@@ -38,13 +39,19 @@ export class Timeline {
 		entries.splice(keep, entries.length - keep, { time, caption: EMPTY });
 	}
 
-	/** The caption showing at `now`, dropping the ones it replaced. Empty before the first is due. */
+	/**
+	 * The caption showing at `now`, dropping all but the last of the ones it replaced. Empty before
+	 * the first is due.
+	 */
 	at(now: number): Caption {
 		const entries = this.#entries;
 		let due = 0;
 		while (due < entries.length && entries[due].time <= now) due++;
 		if (due === 0) return EMPTY;
-		if (due > 1) entries.splice(0, due - 1);
-		return entries[0].caption;
+		if (due > 2) {
+			entries.splice(0, due - 2);
+			due = 2;
+		}
+		return entries[due - 1].caption;
 	}
 }

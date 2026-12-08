@@ -19,10 +19,9 @@ harness_stage bin/moq "$WORKSPACE/target/debug/moq"
 uv run --no-project python sh/js/install.py frozen
 (cd test/interop/clients/js && bunx vite build --outDir "$HARNESS_RUN/js-dist")
 
-# Generated now, never committed: the recipe also checks it against ffmpeg's 608 decoder. Copied at
-# once, since the recipe writes the gitignored demo/pub/media/ any other run shares.
-just pub cc608
-cp demo/pub/media/cc608-avc1.mp4 "$HARNESS_RUN/cc608.mp4"
+# Generated now, never committed, into this run's own directory: the recipe also checks it against
+# ffmpeg's 608 decoder.
+just pub cc608 "$HARNESS_RUN/fixture"
 
 harness_port relay
 URL="http://127.0.0.1:$HARNESS_PORT"
@@ -33,7 +32,7 @@ harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"
 # Publisher and player both speak lite-07, whose SUBSCRIBE_SKIP carries each caption pause.
 # shellcheck disable=SC2329 # invoked by harness_spawn
 publish_cc608() {
-    ffmpeg -hide_banner -loglevel error -re -stream_loop -1 -i "$HARNESS_RUN/cc608.mp4" -c copy \
+    ffmpeg -hide_banner -loglevel error -re -stream_loop -1 -i "$HARNESS_RUN/fixture/cc608-avc1.mp4" -c copy \
         -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
         "$HARNESS_RUN/bin/moq" --connect "$URL" --connect-version moq-lite-07 --broadcast "$BROADCAST" import fmp4 "$@"
 }

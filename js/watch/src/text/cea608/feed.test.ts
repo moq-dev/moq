@@ -47,57 +47,45 @@ function play(feed: Feed, from: number, frames: Uint8Array[]): number {
 }
 
 describe("cea608 feed", () => {
-	it("skips a group below one already read", () => {
-		const feed = new Feed("CC1");
-		expect(feed.group(10n)).toBe(true);
-		expect(feed.group(10n)).toBe(true);
-		expect(feed.group(5n)).toBe(false);
-		expect(feed.group(11n)).toBe(true);
-		expect(feed.group(10n)).toBe(false);
-	});
-
 	it("carries a pop-on caption loaded in one group into the next", () => {
 		const feed = new Feed("CC1");
 		// RCL, PAC row 15, the text: loaded into hidden memory, so nothing shows yet.
-		expect(feed.group(1n)).toBe(true);
 		const end = play(feed, 0, [pairs(0x14, 0x20), pairs(0x14, 0x60), text("LOADED")]);
 		expect(lines(feed, end)).toEqual([]);
 		// The next group starts at its first pair, an EOC, which displays what the last one loaded.
-		expect(feed.group(2n)).toBe(true);
 		feed.frame(end + 0.5, pairs(0x14, 0x2f));
 		expect(lines(feed, end + 0.5)).toEqual(["LOADED"]);
 	});
 
-	it("resets on a gap in the groups or a group that ended in error", () => {
+	it("starts over after a break, still showing what was decoded until the next frame", () => {
 		const feed = new Feed("CC1");
-		const end = play(feed, 0, rollUp(1, "BEFORE"));
-		expect(lines(feed, end)).toEqual(["BEFORE"]);
-		// A gap, or a group read error: the decoder forgets the roll-up and the screen clears.
-		feed.reset(end);
-		expect(lines(feed, end)).toEqual([]);
+		// A pop-on caption shown at 10 s, with the redundant EOC copy a frame later.
+		feed.frame(9.9, pairs(0x14, 0x20));
+		feed.frame(9.95, pairs(0x14, 0x60));
+		feed.frame(9.96, text("SHOWN"));
+		feed.frame(10, pairs(0x14, 0x2f));
+		feed.frame(10.033, pairs(0x14, 0x2f));
+		// A gap or a discontinuity marker, read well ahead of the playhead: the next frame is at 12 s.
+		feed.break();
+		expect(lines(feed, 11.9)).toEqual(["SHOWN"]);
 		// Text with no fresh mode command shows nothing: the decoder starts over.
-		feed.frame(end + 0.1, text("AFTER"));
-		expect(lines(feed, end + 0.1)).toEqual([]);
-		const later = play(feed, end + 0.2, rollUp(1, "NEW"));
+		feed.frame(12, text("AFTER"));
+		expect(lines(feed, 11.9)).toEqual(["SHOWN"]);
+		expect(lines(feed, 12)).toEqual([]);
+		const later = play(feed, 12.1, rollUp(1, "NEW"));
 		expect(lines(feed, later)).toEqual(["NEW"]);
 	});
 
-	it("resets where the media after a loss resumes, still showing what was decoded before it", () => {
+	it("shows nothing from the end on", () => {
 		const feed = new Feed("CC1");
-		const end = play(feed, 0, rollUp(1, "BEFORE"));
-		// Read ahead of the playhead, which has reached none of it yet.
-		feed.reset(end + 2);
-		expect(lines(feed, end + 1)).toEqual(["BEFORE"]);
+		const end = play(feed, 0, rollUp(1, "LAST"));
+		feed.break();
+		feed.end(end + 2);
+		expect(lines(feed, end + 1)).toEqual(["LAST"]);
 		expect(lines(feed, end + 2)).toEqual([]);
-	});
-
-	it("resets at a discontinuity marker", () => {
-		const feed = new Feed("CC1");
-		const end = play(feed, 0, rollUp(1, "OLD"));
-		feed.frame(end, new Uint8Array());
-		expect(lines(feed, end)).toEqual([]);
-		feed.frame(end + 0.1, text("XX"));
-		expect(lines(feed, end + 0.1)).toEqual([]);
+		// The decoder starts over too.
+		feed.frame(end + 3, text("XX"));
+		expect(lines(feed, end + 3)).toEqual([]);
 	});
 
 	it("takes the channel from `channel` alone", () => {

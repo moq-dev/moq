@@ -22,6 +22,9 @@ const { values } = parseArgs({
 		hang: { type: "string" },
 		msf: { type: "string" },
 		catalog: { type: "string", default: "hang" },
+		// The version the player speaks. Only lite-07 and moq-transport carry the starts the publisher
+		// skipped through each caption pause.
+		version: { type: "string", default: "moq-lite-07" },
 	},
 });
 if (!values.url && !values.page) throw new Error("cc608.ts requires --url or --page");
@@ -102,8 +105,7 @@ try {
 			visible: "always",
 			captions: track ?? "",
 			...(msfRender ? { "catalog-format": "msf" } : {}),
-			// Only lite-07 carries the starts the publisher skipped through each caption pause.
-			versions: "moq-lite-07",
+			versions: values.version ?? "moq-lite-07",
 		});
 	const [page, errors] = await open(browser, url, "cc608", true);
 

@@ -5,7 +5,7 @@ level = "info"
 [listen]
 bind = "127.0.0.1:4443"
 tls.generate = ["localhost", "127.0.0.1"]
-version = ["moq-lite-07", "moq-lite-06"]
+version = ["moq-lite-07", "moq-lite-06", "moq-transport-23", "moq-transport-18"]
 
 [web.http]
 listen = "127.0.0.1:4443"

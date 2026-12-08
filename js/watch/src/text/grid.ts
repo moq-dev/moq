@@ -11,9 +11,17 @@ const CSS: Record<Color, string> = {
 	magenta: "#f0f",
 };
 
+// The widest advance of a common monospace font, in ems (Menlo and DejaVu Sans Mono are 0.602).
+const ADVANCE = 0.61;
+
+// A row's glyphs fill about 80% of its height, leaving the gap 608 decoders draw between rows, unless
+// 32 of them would overflow the grid's width.
+const FONT_SIZE = `min(${80 / ROWS}cqh, ${100 / (COLUMNS * ADVANCE)}cqw)`;
+
 /**
- * An overlay laid out as the CEA-608 grid: 15 rows of 32 columns inside a 10% safe margin. Each row
- * is sized from the overlay's height, so the caption scales with the video.
+ * An overlay laid out as the CEA-608 grid: 15 rows inside a 10% safe margin, each 32 glyphs wide and
+ * centered. Glyphs are sized from the overlay's height and width, so the caption scales with the
+ * video and fits a portrait player.
  */
 export function create(): HTMLDivElement {
 	const grid = document.createElement("div");
@@ -23,7 +31,6 @@ export function create(): HTMLDivElement {
 	style.pointerEvents = "none";
 	style.display = "grid";
 	style.gridTemplateRows = `repeat(${ROWS}, 1fr)`;
-	style.gridTemplateColumns = `repeat(${COLUMNS}, 1fr)`;
 	style.containerType = "size";
 	style.fontFamily = "monospace";
 	style.lineHeight = "1";
@@ -38,11 +45,12 @@ export function fill(grid: HTMLElement, caption: Caption): void {
 	const rows = caption.rows.map((row) => {
 		const line = document.createElement("div");
 		line.style.gridRow = String(row.row);
-		line.style.gridColumn = `${row.indent + 1} / -1`;
 		line.style.justifySelf = "start";
 		line.style.whiteSpace = "pre";
-		// A row holds about 80% of its cell, leaving the gap 608 decoders draw between rows.
-		line.style.fontSize = `${80 / ROWS}cqh`;
+		line.style.fontSize = FONT_SIZE;
+		// Columns are glyph advances, so indented rows line up with the characters above them; the 32
+		// columns sit centered in the grid.
+		line.style.marginLeft = `calc((100cqw - ${COLUMNS}ch) / 2 + ${row.indent}ch)`;
 		line.style.background = "rgba(0, 0, 0, 0.8)";
 		for (const span of row.spans) {
 			const text = document.createElement("span");

@@ -39,6 +39,17 @@ describe("Timeline", () => {
 		expect(timeline.at(5)).toEqual({ rows: [] });
 	});
 
+	it("still shows the caption before when the playhead steps back", () => {
+		const timeline = new Timeline();
+		timeline.push(10, caption("A"));
+		timeline.push(11, caption("B"));
+		timeline.push(12, caption("C"));
+		expect(timeline.at(12.1)).toEqual(caption("C"));
+		// The playout delay grew, so the playhead steps back before C.
+		expect(timeline.at(11.6)).toEqual(caption("B"));
+		expect(timeline.at(12)).toEqual(caption("C"));
+	});
+
 	it("clears to nothing until the next caption", () => {
 		const timeline = new Timeline();
 		timeline.push(1, caption("ONE"));

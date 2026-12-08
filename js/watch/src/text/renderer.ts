@@ -436,8 +436,8 @@ export class Renderer {
 	}
 
 	// Decode a `cea608` track. Its pairs are stateful across frames and groups, so groups are read one
-	// at a time in sequence order, and the decoder resets wherever the stream may have lost some: a
-	// gap, which includes a group that ended in error, or a declared end.
+	// at a time in sequence order, and the decoder starts over wherever the stream may have lost some:
+	// a gap, which includes a group that ended in error, or a declared end.
 	#runCea608(
 		effect: Effect,
 		container: HTMLElement,
@@ -472,20 +472,28 @@ export class Renderer {
 		const consumer = new Container.Consumer(sub, { format, delay });
 		effect.cleanup(() => consumer.close());
 		effect.spawn(async () => {
-			for (;;) {
-				const next = await nextMedia(consumer, effect.abort);
-				if (!next || next.kind === "finish") break;
-				// A gap, or the publisher declaring its media stopped: what follows starts from no state.
-				// The screen clears where that is, the end or the media after the gap, on the media
-				// clock, so what was decoded before it still shows until then.
-				if (next.kind === "gap" || next.kind === "end") {
-					const at =
-						next.kind === "gap" ? next.timestamp.asSecs() + next.duration.asSecs() : next.end.asSecs();
-					feed.reset(at);
-					continue;
+			let finished = false;
+			try {
+				for (;;) {
+					const next = await nextMedia(consumer, effect.abort);
+					if (!next) break;
+					if (next.kind === "finish") {
+						finished = true;
+						break;
+					}
+					// A gap, or the publisher declaring its media stopped: what follows starts from no state.
+					// The screen clears where the next frame lands, so what was decoded before still shows
+					// until then.
+					if (next.kind === "gap" || next.kind === "end") feed.break();
+					else feed.frame(next.frame.timestamp.asSecs(), next.frame.payload);
 				}
-				if (!feed.group(next.group)) continue;
-				feed.frame(next.frame.timestamp.asSecs(), next.frame.payload);
+			} finally {
+				if (!effect.abort.aborted) {
+					// The publisher finished the track where the other media had reached when the finish
+					// arrived. A subscription that ended or failed takes the caption down at once.
+					const at = finished ? this.sync.out.timestamp.peek() : this.sync.now();
+					feed.end(at?.asSecs() ?? 0);
+				}
 			}
 		});
 	}

@@ -37,7 +37,6 @@ afterAll(() => {
 test("lays rows out on the 608 grid and writes the text as text", () => {
 	const grid = Grid.create() as unknown as Node;
 	expect(grid.style.gridTemplateRows).toBe("repeat(15, 1fr)");
-	expect(grid.style.gridTemplateColumns).toBe("repeat(32, 1fr)");
 
 	const caption: Caption = {
 		rows: [
@@ -56,7 +55,10 @@ test("lays rows out on the 608 grid and writes the text as text", () => {
 	const [row] = grid.children;
 	expect(grid.children.length).toBe(1);
 	expect(row.style.gridRow).toBe("14");
-	expect(row.style.gridColumn).toBe("5 / -1");
+	// Indented by glyph advances, inside the centered 32 columns.
+	expect(row.style.marginLeft).toBe("calc((100cqw - 32ch) / 2 + 4ch)");
+	// Sized so 32 glyphs fit the grid's width as well as a row's height.
+	expect(row.style.fontSize).toMatch(/^min\([\d.]+cqh, [\d.]+cqw\)$/);
 	expect(row.children.map((span) => span.textContent)).toEqual(["<img src=x onerror=alert(1)>", " &amp;"]);
 	expect(row.children[0].style.color).toBe("#ff0");
 	expect(row.children[1].style.fontStyle).toBe("italic");
