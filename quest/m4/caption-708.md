@@ -35,7 +35,7 @@ Implementation guidance:
   at the subscribed group's first frame and display once the next complete
   window/caption sequence establishes state.
 - **Importer (`moq-mux` and `moq-hls`):** extend
-  [caption import](/quest/m3/transcribe/caption-import.md)'s shared A/53 `GA94`
+  [caption import](/rs/moq-mux/src/codec/cea608.rs)'s shared A/53 `GA94`
   extractor (invoked by `fmp4`, `ts`, `flv`, and `mkv` importers, with the same
   per-broadcast deduplication for multi-variant HLS import) to reassemble DTVCC
   packets (`cc_type == 3` start, `cc_type == 2` continuation) and demux service
@@ -78,6 +78,4 @@ Wire: new `"cea708"` value for `TextConfig.format` in
 
 ## Required
 
-- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - shared A/53 SEI extractor, `TextConfig.channel`, PTS reorder buffer, and caption track wiring in `moq-mux`
-- [Render cea608 text tracks in @moq/watch](/quest/m3/transcribe/caption-watch.md) - sequential binary caption track rendering path inside `Text.Renderer`
 - [Re-insert captions into exported video](/quest/m3/transcribe/caption-export.md) - push container SEI writer and `moq-hls` passthrough manifest signalling this extends for raw `cea708` service blocks

@@ -269,6 +269,8 @@ impl RelaySim {
 			cost,
 			priority: 0,
 			upstream,
+			local: false,
+			view_local: false,
 			role,
 		}
 	}

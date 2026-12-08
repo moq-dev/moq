@@ -168,6 +168,10 @@ just ci          # run the merge queue's gate locally before pushing
 
 See the [development guide](doc/setup/dev.md), [troubleshooting](https://doc.moq.dev/setup/troubleshooting), and [justfile](justfile) for full-repo checks (`--all`, `just gate`), cross-language interop tests, and Windows setup.
 
+## Sponsors
+
+MoQ is sponsored by [Variadic](https://variadic.sh), makers of [Pullfrog](https://pullfrog.com).
+
 ## License
 
 Licensed under either:
