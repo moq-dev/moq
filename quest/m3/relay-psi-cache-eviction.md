@@ -15,7 +15,9 @@ Decided 2026-12-06 (maintainer, [on moq-dev/moq#10871](https://github.com/moq-de
 - ✅ [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) lands the event-driven headroom governor (pool-growth step wakes, Linux PSI triggers, the 5 s timer wherever no trigger arms on the relay's own cgroup) and prompt shrink eviction alone, and this quest is rewritten down to pins and the history floor (rejected: keeping everything in that PR, which held the governor on these API decisions).
 - ✅ The pin handle is `track::Consumer::pin(groups: Range<u64>) -> Option<cache::Pin>`: one handle per segment's groups, unpinning on drop, lapsing after the track's retention, and `None` when the pin budget is full; a (broadcast, track, range) is what a cluster message can carry (rejected: `group::Consumer::pin() -> Option<cache::Pin>` per group, which needs one handle and one cluster message per group).
 - ✅ One new `[cache]` knob, `cache.pins`, a `Size` pin budget defaulting to "1%" of memory; the floor is fixed at min(5 s, retention) with no setting, charged to `live_edges`, which already bounds it per session (rejected: also a `cache.floor` duration, one more knob).
-- ✅ The Linux proof of the PSI wake stays a maintainer step (below) and does not hold that PR.
+- ✅ The Linux proof of the PSI wake stays a maintainer step and does not hold that PR.
+
+Proved 2026-12-07 (Fedora, kernel 7.3.3, at #10871's head): the governor listed the scope's and the host's `memory.pressure`, stayed silent while idle, and sampled about every 1.5 s while its `MemoryHigh` scope was squeezed. Sizing under a `MemoryHigh`-only limit is [moq-dev/moq#10945](https://github.com/moq-dev/moq/issues/10945).
 
 Today, after [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871), `rs/moq-relay/src/cache.rs`'s governor wakes on pool growth and Linux PSI, and `Pool::resize` below usage evicts stale whole groups across every registered track (`rs/moq-net/src/model/cache.rs`), never shedding records, frames being read, flights, or live edges.
 
@@ -28,10 +30,6 @@ Steps:
 - Document `cache.pins` in `doc/bin/relay/config.md`.
 
 Public API: `track::Consumer::pin` and `cache::Pin` in `moq-net`, and `cache.pins` in `moq-relay`'s config. Wire: none.
-
-## Waiting
-
-- Maintainer (PC): Prove the relay cache governor's PSI wake from [moq-dev/moq#10871](https://github.com/moq-dev/moq/pull/10871) on a Linux host (kernel 6.5+ for unprivileged triggers): run `quest gate cargo nextest run -p moq-relay -E 'test(/cache::/)'`, then start `moq-relay` with `RUST_LOG=moq_relay::cache=trace`. Check that the `cache governor enabled` line lists `memory.pressure` paths, and that `cache governor sample` lines follow when the relay's cgroup is squeezed (such as under `systemd-run --user --scope -p MemoryHigh=<below its usage>`). If either fails, fix `rs/moq-relay/src/cache/psi.rs` first.
 
 ## Related
 

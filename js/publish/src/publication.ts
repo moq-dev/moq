@@ -171,7 +171,7 @@ export type Identity = Record<string, unknown>;
 const IDENTITY: Record<Kind, readonly string[]> = {
 	video: ["codec", "description", "container", "displayAspectWidth", "displayAspectHeight", "interlaced"],
 	audio: ["codec", "description", "container", "sampleRate", "numberOfChannels"],
-	text: ["format", "container"],
+	text: ["format", "container", "channel"],
 };
 
 /**

@@ -32,8 +32,7 @@ Classify each quest by **release compatibility** first (per
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      PSI cache eviction, keep-alive jitter, archive finish/handoff,
      `quic-multipath`, `quic-path-return`, `route-health`,
-     `tls-any-client-cert`, `ts-import-bugs`, `ts-export-bugs`,
-     `srt-handshake-panics`.
+     `tls-any-client-cert`, `ts-import-bugs`, `ts-export-bugs`.
 3. **`0.22.x-later`** (Wave 2 patch-safe: no public API break and no wire
    change):
    - Next-horizon downstream features that `moq.pro` `m3` (`qos`, `stats`,

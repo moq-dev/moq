@@ -25,7 +25,16 @@ import { after } from "../util/timer.ts";
 import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps, VERSIONS } from "./handshake.ts";
+import {
+	type Carried,
+	checkCost,
+	connectTimeout,
+	handsOff,
+	link,
+	pinned,
+	type SessionProps,
+	VERSIONS,
+} from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
@@ -386,11 +395,12 @@ export function connect(props: ConnectProps): Promise<Session> {
 
 /**
  * {@link connect}, finishing the MoQ handshake over `reached`, a WebTransport session a
- * {@link reachable} probe opened, instead of racing the transports.
+ * {@link reachable} probe opened, instead of racing the transports. `signed` says a `Dials`
+ * signer made the tokens for this dial alone, so its moq-transport requests carry none.
  *
  * @internal
  */
-export async function establish({ url, ...props }: ConnectProps, reached?: Reached): Promise<Session> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Session> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	const offered = offer(normalizeVersions(props));
 	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
@@ -424,7 +434,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport);
+	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
@@ -510,6 +520,7 @@ async function connectInner(
 	offered: Offer,
 	abort: Promise<void>,
 	reached?: WebTransport,
+	signed = false,
 ): Promise<[Session, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
@@ -520,6 +531,7 @@ async function connectInner(
 		handle: props.auth,
 		client: true,
 		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		...link(props),
@@ -567,6 +579,21 @@ async function connectInner(
 		void connection.closed.then(forget, forget);
 	}
 	return [connection, won];
+}
+
+/**
+ * What the requests of a session `presented` dialed carry, from the winning dial's own decision.
+ * A `signed` proof a `Dials` signer made for this dial alone is presented once, in SETUP, so
+ * its requests carry nothing.
+ *
+ * @internal
+ */
+export function carried(presented: Presentation, signed: boolean): Carried {
+	const encode = (token: string) => new TextEncoder().encode(token);
+	if (presented.carried || signed) return { pinned: true };
+	if (presented.setup !== undefined) return { token: encode(presented.setup), pinned: false };
+	if (presented.connection !== undefined) return { token: encode(presented.connection), pinned: true };
+	return { pinned: false };
 }
 
 /** Race WebTransport against the WebSocket fallback to `url`, resolving with the winner. */

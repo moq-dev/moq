@@ -101,6 +101,110 @@ pub(super) fn cues(document: &[u8]) -> bool {
 		})
 }
 
+/// One paragraph of a TTML document: its span in nanoseconds and its plain text.
+pub(crate) struct Paragraph {
+	pub begin: u128,
+	/// `None` when nothing in the document ends it.
+	pub end: Option<u128>,
+	pub text: String,
+}
+
+/// The paragraphs (`p` elements) a catalog TTML `document` presents, with their times resolved.
+///
+/// The document is on the catalog clock already, as a `ttml` rendition's frames are. Only the
+/// paragraph's timing applies: a timed `span` inside it shows for the whole paragraph, and styling
+/// is dropped.
+pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str> {
+	let document = std::str::from_utf8(document).map_err(|_| "invalid TTML UTF-8")?;
+	let tree = roxmltree::Document::parse(document).map_err(|_| "malformed TTML document")?;
+	let root = tree.root_element();
+	if !is(root, "tt") {
+		return Err("TTML root is not a tt element in the TTML namespace");
+	}
+	let rates = Rates::from_root(root)?;
+	let mut output = Vec::new();
+	// Each element's begin and end; the root spans the whole timeline.
+	let mut pending = vec![(root, 0u128, None::<u128>)];
+	while let Some((element, parent_begin, parent_end)) = pending.pop() {
+		let mut begin = parent_begin;
+		let mut end = None;
+		let mut dur = None;
+		for attribute in element.attributes().filter(|attribute| attribute.namespace().is_none()) {
+			let value = attribute.value();
+			match attribute.name() {
+				"begin" => {
+					begin = parent_begin
+						.checked_add(rates.time(value)?)
+						.ok_or("TTML time overflow")?
+				}
+				"end" => end = Some(rates.time(value)?),
+				"dur" => dur = Some(rates.time(value)?),
+				"timeContainer" if value != "par" => return Err("unsupported TTML time container"),
+				_ => {}
+			}
+		}
+		let end = match (end, dur) {
+			(Some(end), _) => Some(parent_begin.checked_add(end).ok_or("TTML time overflow")?),
+			(None, Some(dur)) => Some(begin.checked_add(dur).ok_or("TTML time overflow")?),
+			(None, None) => parent_end,
+		};
+		// A child never outlasts its parent.
+		let end = match (end, parent_end) {
+			(Some(end), Some(parent)) => Some(end.min(parent)),
+			(end, _) => end,
+		};
+		if is(element, "p") {
+			let mut raw = String::new();
+			paragraph_text(element, &mut raw);
+			// XML's default whitespace handling: each run collapses to one space, trimmed per line.
+			let lines: Vec<String> = raw
+				.split('\n')
+				.map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+				.collect();
+			let text = lines.join("\n").trim_matches('\n').to_string();
+			if !text.is_empty() && end.is_none_or(|end| end > begin) {
+				output.push(Paragraph { begin, end, text });
+			}
+			continue;
+		}
+		// Reversed, so siblings pop in document order.
+		for child in element
+			.children()
+			.rev()
+			.filter(|child| child.is_element() && is_ttml(*child))
+		{
+			pending.push((child, begin, end));
+		}
+	}
+	output.sort_by_key(|paragraph| paragraph.begin);
+	Ok(output)
+}
+
+/// Append the raw text of a paragraph's TTML content, breaking lines at `br`.
+///
+/// Walked with a stack of its own rather than recursion, since a publisher picks the nesting depth.
+fn paragraph_text(node: roxmltree::Node, output: &mut String) {
+	let mut stack = vec![node.children()];
+	while let Some(children) = stack.last_mut() {
+		let Some(child) = children.next() else {
+			stack.pop();
+			continue;
+		};
+		if child.is_text() {
+			output.push_str(child.text().unwrap_or_default());
+		} else if is(child, "br") {
+			output.push('\n');
+		} else if child.is_element() && is_ttml(child) && !is(child, "metadata") {
+			stack.push(child.children());
+		}
+	}
+}
+
+/// Whether `node` is in the TTML namespace.
+fn is_ttml(node: roxmltree::Node) -> bool {
+	node.tag_name().namespace() == Some(NAMESPACE)
+}
+
 /// Whether `node` is the TTML element `name`.
 fn is(node: roxmltree::Node, name: &str) -> bool {
 	node.tag_name().namespace() == Some(NAMESPACE) && node.tag_name().name() == name
@@ -637,6 +741,19 @@ mod tests {
 		assert!(unset.time("1f").is_err());
 		assert!(unset.time("00:00:00:01").is_err());
 		assert!(unset.time("1t").is_err());
+	}
+
+	#[test]
+	fn deeply_nested_paragraphs_do_not_recurse() {
+		let depth = 100_000;
+		let document = format!(
+			r#"<tt xmlns="{NAMESPACE}"><body><div><p begin="0s" end="1s">{}deep{}</p></div></body></tt>"#,
+			"<span>".repeat(depth),
+			"</span>".repeat(depth),
+		);
+		let paragraphs = paragraphs(document.as_bytes()).unwrap();
+		assert_eq!(paragraphs.len(), 1);
+		assert_eq!(paragraphs[0].text, "deep");
 	}
 
 	#[test]

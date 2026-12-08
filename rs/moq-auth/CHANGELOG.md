@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `moq auth serve` refuses a query carrying more than one `jwt`, even an empty or escaped one, with `serve::Refusal::DuplicateJwt` instead of believing the last. The value is percent-decoded once.
+- `Client` ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`: requests carry a credential, so they go straight to the configured auth URL rather than through a proxy that could read or answer them.
 - `Client::connect` no longer times out on its own: the caller's deadline bounds it, and dropping the future drops the request. `attach`, revalidate, and end keep a ten-second bound, reported as `Error::Unavailable`.
 
 ## [0.2.4](https://github.com/moq-dev/moq/compare/moq-auth-v0.2.3...moq-auth-v0.2.4) - 2026-11-03

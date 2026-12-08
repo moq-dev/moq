@@ -11,8 +11,8 @@ mutation or loosening its `expect` is not a fix.
 
 Found in Nightly [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240)
 (`8cdf41b658`): `cancel_under_backpressure_releases_the_reader::loopback still
-passed with 'subscriber-leaks-broadcasts' applied`, beside the existing
-[fills-never-asked](/quest/m3/ci/nightly/drill-fills-never-asked.md) miss.
+passed with 'subscriber-leaks-broadcasts' applied`, beside the since-fixed
+`fills-never-asked` miss.
 Reproduced locally in 85 s with
 `nix develop --command just test drill-sensitivity subscriber-leaks-broadcasts`.
 A `git bisect` over that command from `01c79c6a8a` (detects it) landed on
@@ -42,6 +42,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [The cluster drill misses fills-never-asked](/quest/m3/ci/nightly/drill-fills-never-asked.md) -
-  the other mutation `Tests (test drill-sensitivity)` misses
 - [Drill sensitivity coverage](/quest/m3/drill-sensitivity-coverage.md)

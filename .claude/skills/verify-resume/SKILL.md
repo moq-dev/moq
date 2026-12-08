@@ -1,6 +1,8 @@
 ---
 name: verify-resume
 description: Model-check logical track resume across route switches (`rs/moq-net/src/model/resume.rs`) with TLA+. Use when changing switch boundaries, copy capping, backfill, copy retention, or track-end ordering.
+paths:
+  - "rs/moq-net/**"
 ---
 
 # Verify track resume
