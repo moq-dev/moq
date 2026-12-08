@@ -19,6 +19,9 @@ pub struct Client {
 	pub(crate) versions: Versions,
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
+	/// A [`Dials`](crate::reconnect::Dials) signer made `setup_token` for this dial alone, so
+	/// it is presented once, in SETUP, and never on requests.
+	signed: bool,
 	cost: Option<u64>,
 	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
@@ -180,7 +183,15 @@ impl Client {
 	/// [`Token::OUT_OF_BAND`](setup::Token::OUT_OF_BAND) reaches it; another type fails
 	/// the handshake.
 	pub fn with_token(mut self, token: setup::Token) -> Self {
+		self.signed = false;
 		self.setup_token = Some(token);
+		self
+	}
+
+	/// Mark this dial as one a [`Dials`](crate::reconnect::Dials) signer made: its SETUP token,
+	/// if any, is presented once, and requests carry no credential, not even the URL's own.
+	pub(crate) fn signed(mut self) -> Self {
+		self.signed = true;
 		self
 	}
 
@@ -303,11 +314,18 @@ impl Client {
 	/// subscriptions from the peer resolve to a source whose route excludes it.
 	/// A declared identity still wins inside each publisher; announce filtering
 	/// is per-protocol and handled there too.
-	fn origins(&self, peer_node: crate::Hop) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+	/// The publish side counts its subscriptions for `allocator`'s connection, which its
+	/// reservations tell apart from other readers.
+	fn origins(
+		&self,
+		peer_node: crate::Hop,
+		allocator: &crate::bandwidth::Allocator,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
 			tracing::warn!("not publishing or consuming anything");
 		}
-		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+		let egress = self.stats.clone().with_audience(allocator.audience());
+		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
 			.clone()
@@ -327,7 +345,8 @@ impl Client {
 		peer_node: crate::NodeId,
 		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.origins(peer_node.into());
+		let allocator = self.allocator();
+		let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -386,7 +405,7 @@ impl Client {
 				credential: start.credential,
 				estimate: Some(start.estimate),
 				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
+				bandwidth: allocator,
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
@@ -447,12 +466,29 @@ impl Client {
 				.start_lite(runtime, session, version, peer_node, None)
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
-				let (publish, subscribe) = self.origins(peer_node.into());
+				let allocator = self.allocator();
+				let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
 				// moq-transport carries no AUTH: a token rides the requests that name it.
 				let auth = self.link(false, true)?;
+				// Each request also carries the session credential, for a peer that reads tokens only
+				// there: SETUP's, which a token change renews, or else the URL's own, which it leaves.
+				// An anonymous dial carries none until a token change brings one. A signed dial's
+				// requests carry nothing, whatever its URL holds or a token change brings.
+				match &self.setup_token {
+					_ if self.signed => auth.carry(None, true),
+					Some(token) => auth.carry(Some(token.clone()), false),
+					None => {
+						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
+							kind: setup::Token::OUT_OF_BAND,
+							value: jwt.into_bytes(),
+						});
+						let pinned = jwt.is_some();
+						auth.carry(jwt, pinned);
+					}
+				}
 				let peer_implementation = setup::PeerImplementation::default();
 				let (protocol, goaway) = ietf::start(ietf::Config {
 					runtime: runtime.clone(),
@@ -492,7 +528,7 @@ impl Client {
 						credential: None,
 						estimate: None,
 						peer_target: None,
-						bandwidth: self.allocator(),
+						bandwidth: allocator,
 						viewers: self.viewers(),
 						peer_implementation,
 						datagrams_unrouted: None,

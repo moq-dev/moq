@@ -362,7 +362,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
 		self
@@ -840,7 +841,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.liveness.discontinuity();
 			self.si.discontinuity();
 			if changed {
-				self.reset_mux_rate()?;
+				self.mux_rate.discontinuity();
 			}
 			self.settle_placement()?;
 		}
@@ -1030,6 +1031,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						assembly
 					},
 					import: Box::new(h264::Import::new(track, self.reserve(), self.video_hint())?),
+					captions: Box::new(crate::container::captions::Captions::new(
+						self.catalog.clone(),
+						crate::codec::cea608::Codec::H264,
+					)),
 				}
 			}
 			Some(StreamType::H265) => {
@@ -1040,6 +1045,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					split: h265::Split::new(),
 					assembly: video::Assembly::new(video::Codec::Hevc),
 					import: Box::new(h265::Import::new(track, self.reserve(), self.video_hint())?),
+					captions: Box::new(crate::container::captions::Captions::new(
+						self.catalog.clone(),
+						crate::codec::cea608::Codec::H265,
+					)),
 				}
 			}
 			// Only ADTS-framed AAC (0x0F). 0x11 is LATM/LOAS, which uses a different
@@ -1723,20 +1732,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.published = false;
 		self.liveness.discontinuity();
 		self.si.discontinuity();
-		self.reset_mux_rate()?;
+		self.mux_rate.discontinuity();
 		tracing::debug!("MPEG-TS system time-base discontinuity");
-		Ok(())
-	}
-
-	/// The program clock changed, so the measured rate no longer holds. A leading flag starts this
-	/// identity's clock and cannot invalidate a window not begun.
-	fn reset_mux_rate(&mut self) -> Result<()> {
-		if !self.mux_rate.started() {
-			return Ok(());
-		}
-		if self.mux_rate.discontinuity() {
-			self.record_mux_rate()?;
-		}
 		Ok(())
 	}
 
@@ -3243,11 +3240,15 @@ enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 		split: h264::Split,
 		assembly: video::Assembly,
 		import: Box<h264::Import>,
+		/// The CEA-608 captions the video's SEI carries, published as `cea608` text tracks.
+		captions: Box<crate::container::captions::Captions>,
 	},
 	H265 {
 		split: h265::Split,
 		assembly: video::Assembly,
 		import: Box<h265::Import>,
+		/// The CEA-608 captions the video's SEI carries, published as `cea608` text tracks.
+		captions: Box<crate::container::captions::Captions>,
 	},
 	Aac(Box<FramedStream<E, Aac>>),
 	Opus(Box<OpusStream>),
@@ -3282,17 +3283,19 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
 				assembly.push(pending)?;
-				video::avc(split, import, assembly, false)?.into()
+				video::avc(split, import, captions, assembly, false)?.into()
 			}
 			Stream::H265 {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
 				assembly.push(pending)?;
-				video::hevc(split, import, assembly, false)?.into()
+				video::hevc(split, import, captions, assembly, false)?.into()
 			}
 			Stream::Aac(stream) => stream.write(pending, batched)?,
 			Stream::Opus(stream) => stream.write(pending)?.into(),
@@ -3380,8 +3383,14 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		}
 		self.desync();
 		match self {
-			Stream::H264 { import, .. } => import.cut(None)?,
-			Stream::H265 { import, .. } => import.cut(None)?,
+			Stream::H264 { import, captions, .. } => {
+				import.cut(None)?;
+				captions.rejoin();
+			}
+			Stream::H265 { import, captions, .. } => {
+				import.cut(None)?;
+				captions.rejoin();
+			}
 			Stream::PesPacket(stream) => stream.lost(),
 			_ => {}
 		}
@@ -3398,16 +3407,18 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// The program clock restarted: mark the break on this track.
 	fn discontinuity(&mut self, published: bool) -> Result<()> {
 		match self {
-			Stream::H264 { import, .. } => {
+			Stream::H264 { import, captions, .. } => {
 				if published {
 					import.discontinuity()?;
 				}
+				captions.discontinuity();
 				Ok(())
 			}
-			Stream::H265 { import, .. } => {
+			Stream::H265 { import, captions, .. } => {
 				if published {
 					import.discontinuity()?;
 				}
+				captions.discontinuity();
 				Ok(())
 			}
 			Stream::Aac(stream) => stream.discontinuity(published),
@@ -3430,10 +3441,12 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
-				let published = video::avc(split, import, assembly, true)?;
+				let published = video::avc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
+				captions.end();
 				import.finish_in_place()?;
 				return Ok(published);
 			}
@@ -3441,10 +3454,12 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				split,
 				assembly,
 				import,
+				captions,
 			} => {
-				let published = video::hevc(split, import, assembly, true)?;
+				let published = video::hevc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
+				captions.end();
 				import.finish_in_place()?;
 				return Ok(published);
 			}
@@ -9359,6 +9374,106 @@ pub(super) mod test {
 
 	const VIDEO: u16 = 0x0050;
 
+	/// An H.264 access unit in Annex-B, its SEI carrying `pairs` as A/53 `cc_data`.
+	fn captioned_au(keyframe: bool, pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
+		use crate::container::test_util::{IDR, PPS, SPS};
+		let sei = crate::codec::cea608::sei(pairs);
+		let nals: Vec<&[u8]> = match keyframe {
+			true => vec![SPS, PPS, &sei, IDR],
+			false => vec![&sei, &[0x41, 0x9a, 0x00, 0x01]],
+		};
+		let mut out = Vec::new();
+		for nal in nals {
+			out.extend_from_slice(&[0, 0, 0, 1]);
+			out.extend_from_slice(nal);
+		}
+		out
+	}
+
+	/// TS video's SEI captions publish as a `cea608` track per channel, opened by the captions
+	/// themselves: the PMT's analog caption service descriptor (0x86) names no channel and no
+	/// language, so it opens nothing and the tracks carry no `lang`.
+	#[tokio::test(start_paused = true)]
+	async fn h264_sei_captions_become_cea608_tracks() {
+		// One analog service: "eng", digital_cc 0, line21_field 0.
+		let descriptor: &[u8] = &[0x86, 0x07, 0xe1, b'e', b'n', b'g', 0x7e, 0x3f, 0xff];
+		let mut psi = crate::container::ts::fixture::Mux::default();
+		psi.pat(&[(1, 0x20)])
+			.pmt_with(0x20, 1, VIDEO, &[(0x1b, VIDEO, descriptor)], 0);
+		let mut mux = Mux {
+			out: psi.bytes(),
+			..Default::default()
+		};
+		// The PMT alone opens no caption track.
+		let (_consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		assert!(catalog.snapshot().text.renditions.is_empty());
+
+		for (n, keyframe, pairs) in [
+			(1, true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])][..]),
+			(2, false, &[(0, [0xc8, 0x49])]),
+			(3, false, &[(0, [0x94, 0x2f])]),
+			(4, true, &[(0, [0x80, 0x80])]),
+		] {
+			let cc = mux.cc(VIDEO);
+			mux.out
+				.extend_from_slice(&video_pes(VIDEO, cc, n * FRAME, None, &captioned_au(keyframe, pairs)));
+		}
+		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		let snapshot = catalog.snapshot();
+		assert!(snapshot.text.renditions.values().all(|config| config.lang.is_none()));
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"]);
+		let start = tracks["CC1"][0].0;
+		let cc1: Vec<_> = tracks["CC1"]
+			.iter()
+			.map(|(at, payload)| (at - start, payload.clone()))
+			.collect();
+		assert_eq!(
+			cc1,
+			[
+				(0, vec![0x94, 0x20]),
+				(33_333, vec![0xc8, 0x49]),
+				(66_667, vec![0x94, 0x2f])
+			]
+		);
+		assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])]);
+	}
+
+	/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+	/// still arrives, and the caption track keeps the good pairs.
+	#[tokio::test(start_paused = true)]
+	async fn truncated_cc_data_keeps_media_flowing() {
+		let mut psi = crate::container::ts::fixture::Mux::default();
+		psi.pat(&[(1, 0x20)]).pmt_with(0x20, 1, VIDEO, &[(0x1b, VIDEO, &[])], 0);
+		let mut mux = Mux {
+			out: psi.bytes(),
+			..Default::default()
+		};
+		let mut bad = captioned_au(false, &[(0, [0xc1, 0xc2])]);
+		crate::codec::cea608::truncate(&mut bad);
+		let units = [
+			captioned_au(true, &[(0, [0x94, 0x20])]),
+			bad,
+			captioned_au(false, &[(0, [0xc8, 0x49])]),
+			// The next keyframe ends the last access unit before it.
+			captioned_au(true, &[(0, [0x80, 0x80])]),
+		];
+		for (n, unit) in units.iter().enumerate() {
+			let cc = mux.cc(VIDEO);
+			mux.out
+				.extend_from_slice(&video_pes(VIDEO, cc, (n as u64 + 1) * FRAME, None, unit));
+		}
+		let (consumer, catalog, _import) = import_all(&mux.out).unwrap();
+		let snapshot = catalog.snapshot();
+		let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+		let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+		assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+		assert_eq!(
+			crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+			4
+		);
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn video_pes_continuation_keeps_the_access_unit_timestamp() {
 		let au = annexb_au(true);
@@ -9529,6 +9644,100 @@ pub(super) mod test {
 					"export {kind:?} {layout}"
 				);
 			}
+		}
+	}
+
+	/// Pictures whose timing fails to parse, two in a row under one retained parameter-set
+	/// snapshot, cost neither the clock its parser context nor the pictures after them, which
+	/// carry no parameter sets of their own, their POC timing.
+	#[tokio::test(start_paused = true)]
+	async fn video_poc_clock_recovers_parameter_sets_after_a_failed_picture() {
+		use crate::container::ts::fixture;
+		use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
+		use mpeg2ts::ts::TsPacketReader;
+		use std::io::Cursor;
+
+		// Rewrite the trailing slice's PPS id from 0 (`1`) to the undefined 1 (`010`), at bit `at`
+		// past its `header`-byte NAL header.
+		fn undefined_pps(data: &[u8], header: usize, at: usize) -> Vec<u8> {
+			let start = data.windows(3).rposition(|w| w == [0, 0, 1]).unwrap() + 3 + header;
+			let mut bits: Vec<bool> = data[start..]
+				.iter()
+				.flat_map(|byte| (0..8).rev().map(move |i| byte >> i & 1 == 1))
+				.collect();
+			assert!(bits[at], "PPS id 0");
+			bits.splice(at..=at, [false, true, false]);
+			bits.resize(bits.len().div_ceil(8) * 8, false);
+			let mut out = data[..start].to_vec();
+			out.extend(
+				bits.chunks(8)
+					.map(|byte| byte.iter().fold(0u8, |acc, bit| acc << 1 | u8::from(*bit))),
+			);
+			assert!(!out[start..].windows(3).any(|w| w[0] == 0 && w[1] == 0 && w[2] <= 3));
+			out
+		}
+
+		for (kind, fixture, header, at) in [
+			// AVC: first_mb_in_slice `1`, slice_type 5 `00110`, then the PPS id.
+			(StreamType::H264, &include_bytes!("test_data/poc-avc.ts")[..], 1, 6),
+			// HEVC: first_slice_segment_in_pic_flag, then the PPS id.
+			(StreamType::H265, &include_bytes!("test_data/poc-hevc.ts")[..], 2, 1),
+		] {
+			let mut reader = PesPacketReader::new(TsPacketReader::new(Cursor::new(fixture)));
+			let mut pictures = Vec::new();
+			while let Some(pes) = reader.read_pes_packet().unwrap() {
+				pictures.push((pes.header.pts.unwrap().as_u64(), pes.data));
+			}
+			let mut mux = fixture::Mux::default();
+			mux.pat(&[(1, 0x1000)]);
+			let descriptor = if kind == StreamType::H264 {
+				&[0x2a, 2, 0x7e, 0xdf][..]
+			} else {
+				&[]
+			};
+			mux.pmt_with(0x1000, 1, VIDEO, &[(kind as u8, VIDEO, descriptor)], 0);
+			for (n, (pts, data)) in pictures.iter().enumerate() {
+				// Pictures 1 and 2 cannot be timed by POC; picture 3 re-anchors the clock by PTS,
+				// and the rest are timed by POC alone.
+				let pts = (n <= 3).then_some(*pts);
+				let payload = if matches!(n, 1 | 2) {
+					undefined_pps(data, header, at)
+				} else {
+					data.to_vec()
+				};
+				let header_len = if pts.is_some() { 8 } else { 3 };
+				let len = header_len + payload.len();
+				let mut pes = vec![
+					0,
+					0,
+					1,
+					0xe0,
+					(len >> 8) as u8,
+					len as u8,
+					0x80,
+					if pts.is_some() { 0x80 } else { 0 },
+					if pts.is_some() { 5 } else { 0 },
+				];
+				if let Some(pts) = pts {
+					pes.extend(pes_timestamp(2, pts));
+				}
+				pes.extend(payload);
+				mux.whole(VIDEO, &pes);
+			}
+			let (consumer, catalog, _import) = import_all(&mux.out).unwrap_or_else(|err| panic!("{kind:?}: {err:#}"));
+			let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+			let frames = read_track(&consumer, &name, crate::container::Kind::Video).await;
+			assert_eq!(
+				frames
+					.iter()
+					.map(|f| f.timestamp.as_micros().unwrap())
+					.collect::<Vec<_>>(),
+				pictures
+					.iter()
+					.map(|(pts, _)| u128::from(*pts) * 1_000_000 / 90_000)
+					.collect::<Vec<_>>(),
+				"{kind:?}"
+			);
 		}
 	}
 
@@ -10627,7 +10836,7 @@ pub(super) mod test {
 
 	/// The catalog follows the clock: a stable multiplex rate is recorded, a source that
 	/// stops holding it clears the record, a fresh stable window records it again, and a
-	/// declared time-base break clears it at once.
+	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
 		use crate::catalog::hang::Catalog;
@@ -10672,8 +10881,12 @@ pub(super) mod test {
 		feed(&mut import, 4, &|_| 99);
 		assert_eq!(rate(), Some(3_760_000), "a fresh stable window records it again");
 
+		// The multiplex keeps its pace across a break of the clock stamping it, so the rate
+		// stands until a window on the new clock judges it.
 		import.decode(&clock_break_packet(PCR_PID)).unwrap();
-		assert_eq!(rate(), None, "a time-base break clears the record at once");
+		assert_eq!(rate(), Some(3_760_000), "a time-base break keeps the record");
+		feed(&mut import, 4, &|_| 99);
+		assert_eq!(rate(), Some(3_760_000), "the same rate after the break holds it");
 	}
 
 	/// The same flag on an elementary PID declares only that the continuity counter jumped.

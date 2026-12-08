@@ -25,10 +25,15 @@ export const SEGMENT_BYTES = 1024 * 1024;
 export interface Limits {
 	/** Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us. */
 	announces: number;
+	/**
+	 * Bytes of path the claims a moq-lite-07 peer has announced to us may name in all: a claim
+	 * may copy most of its path from another, so a few bytes on the wire can name a long path.
+	 */
+	announceBytes: number;
 }
 
 /** The default limits, matching moq-net's. @internal */
-export const LIMITS: Readonly<Limits> = Object.freeze({ announces: 100_000 });
+export const LIMITS: Readonly<Limits> = Object.freeze({ announces: 100_000, announceBytes: 16 << 20 });
 
 /** A session's count of live peer requests, which closes the session past its cap. @internal */
 export class Slots {
@@ -43,18 +48,18 @@ export class Slots {
 		this.#reason = reason;
 	}
 
-	/** Take one slot, or close the session with TOO_MANY_REQUESTS and throw at the cap. */
-	acquire() {
-		if (this.tryAcquire()) return;
+	/** Take `count` slots, or close the session with TOO_MANY_REQUESTS and throw past the cap. */
+	acquire(count = 1) {
+		if (this.tryAcquire(count)) return;
 		const err = new Session(SessionCode.TooManyRequests, { reason: this.#reason });
 		this.#quic?.close({ closeCode: err.code, reason: this.#reason });
 		throw err;
 	}
 
-	/** Take one slot, or leave the session alone and return false at the cap. */
-	tryAcquire(): boolean {
-		if (this.#live >= this.#max) return false;
-		this.#live += 1;
+	/** Take `count` slots, or leave the session alone and return false past the cap. */
+	tryAcquire(count = 1): boolean {
+		if (this.#live + count > this.#max) return false;
+		this.#live += count;
 		return true;
 	}
 

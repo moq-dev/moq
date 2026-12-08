@@ -58,6 +58,13 @@ informative:
     seriesinfo:
       CTA: 861.3
     date: false
+  cea608:
+    title: "Line 21 Data Services"
+    author:
+      - org: CTA
+    seriesinfo:
+      ANSI/CTA: 608-E
+    date: false
 
 --- abstract
 
@@ -139,7 +146,7 @@ A track name always refers to the same content. The following fields determine a
 
 - Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
 - Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
-- Text uses `format` and `container`.
+- Text uses `format`, `container`, and `channel`.
 
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
@@ -316,6 +323,7 @@ Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `A
 - `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
+- An AAC frame's timestamp is the presentation time of its first decoded sample, encoder priming included: a publisher stamps frames earlier by its encoder's priming, so the priming lands before the first source sample, and consumers present decoded output at the frame timestamp without trimming.
 
 ### warmup {#field-warmup}
 Integer pre-roll in milliseconds (rounded up; absent or `0` = none) after a group start before decoded output is presentable without the previous group (e.g., `80` for Opus).
@@ -333,9 +341,10 @@ type TextSchema = {
 }
 
 type TextConfig = {
-  "format": "vtt" | "ttml" | "utf8" | "transcript" | string,
+  "format": "vtt" | "ttml" | "utf8" | "transcript" | "cea608" | string,
   "role": "subtitle" | "caption" | string | undefined,
   "lang": string | undefined,
+  "channel": string | undefined,
   // plus CommonExtensions except bitrate and enabled
 }
 ~~~
@@ -345,10 +354,12 @@ type TextConfig = {
   - `ttml`: complete W3C IMSC1 TTML document in the `media` time base clipped to the frame; `body` begin MUST match the frame timestamp and `body` end bounds presentation.
   - `utf8`: raw UTF-8 cue displayed from its frame timestamp until the next cue (empty payload clears).
   - `transcript`: one UTF-8 JSON segment revision per frame ({{transcript}}).
+  - `cea608`: one or more raw CEA-608 {{cea608}} byte pairs of the channel `channel` names, odd parity preserved and padding pairs omitted, stamped at the carrying access unit's presentation time. A group ends at the source video's next keyframe and starts at its first pair, so it need not start on a keyframe; decoding is stateful across groups (a pop-on caption loaded in one group may display in the next), so a consumer joining at a later group may miss a caption loaded earlier, and resets its decoder on a track switch, group gap, or discontinuity.
 - `role`: `"subtitle"` (default) or `"caption"`. Unrecognized values MUST NOT be rejected: treat as `"subtitle"` while preserving verbatim on republish.
 - `lang`: BCP-47 {{!RFC5646}} language tag (disambiguate duplicates with `label`).
+- `channel`: the in-band caption channel carried (`CC1` to `CC4` for `cea608`); `label` stays display-only. Unrecognized values MUST be preserved verbatim on republish.
 
-Each frame's container timestamp is the authoritative cue start time; every frame is self-contained, so groups MAY hold multiple frames.
+Each frame's container timestamp is the authoritative cue start time; every frame except `cea608` is self-contained, so groups MAY hold multiple frames.
 An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing, refusing unrepresentable text packaging or missing codecs rather than guessing or dropping tracks.
 
 ### Transcript {#transcript}
@@ -498,7 +509,7 @@ type Container =
 Consumers MUST ignore renditions with unrecognized `kind`; a missing string `kind` or missing required fields for a recognized `kind` is malformed ({{malformed}}).
 
 ## Group Rules
-- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group).
+- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group). `cea608` text is the exception: its decoder state carries across groups (see Text).
 - Empty groups (zero objects) are permitted and mean nothing.
 
 ## Discontinuities
@@ -516,7 +527,7 @@ Consumers MUST ignore renditions with unrecognized `kind`; a missing string `kin
 Default when `container` is absent.
 Each frame is a timestamp in microseconds, encoded as a QUIC variable-length integer ({{!RFC9000, Section 16}}), followed by the codec payload.
 That prefix is the frame's presentation time; consumers MUST read it rather than the transport timestamp.
-A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its keyframe's presentation time.
+A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its first frame's presentation time (its keyframe's, except on `cea608` tracks, whose groups need not start on a keyframe).
 
 - **Video**: an empty codec payload marks the exclusive presentation end of the preceding frame (SHOULD end each group when known; MAY estimate from cadence, never from batching/reorder delay; omit for reordered video if the preceding decode-order frame's end is unknown). Consumers skip it and MUST NOT pass it to a decoder. H.264 without `description` is Annex B; with `description`, AVCC.
 - **Audio**: an empty codec payload marks the exclusive source-media endpoint for terminal trimming, placed *before* any codec drain packets in the same group; consumers decode drain packets and discard samples at or after the endpoint until a later group. AAC (`mp4a.40.*`) without `description` is one ADTS frame per payload; with AudioSpecificConfig in `description`, one raw AAC access unit.
@@ -610,8 +621,10 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
+- An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
+- Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.

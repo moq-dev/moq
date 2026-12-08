@@ -28,11 +28,14 @@ Implicit invariants to extract and check beyond existing `.tla` rules:
 - Copy retention, backfill boundaries, and `Ended` / track-finish ordering under concurrent route loss and recovery.
 - Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kla::live` replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
 
+Decided 2026-12-07 (maintainer, `/quest-import` of [#11099](https://github.com/moq-dev/moq/issues/11099)): ✅ model the non-aborting `max_age` cache-release path (`TrackState::let_go`, landed in [moq-dev/moq#11077](https://github.com/moq-dev/moq/pull/11077)) in the replacement `kla` resume state machine rather than patching `ResumeReader.tla` which this quest deletes (rejected: adding a `LetGo` action to `ResumeReader.tla`, matching the `#10493` precedent above). Cover an expired group whose live copy was released without aborting readers (`let_go`) so already-attached readers continue while new subscriptions refetch or observe expiry cleanly.
+
 Public API: none. Wire: none.
 
 ## Closes
 
 - [#10493](https://github.com/moq-dev/moq/issues/10493)
+- [#11099](https://github.com/moq-dev/moq/issues/11099)
 
 ## Related
 

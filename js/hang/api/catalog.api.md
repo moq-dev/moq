@@ -442,6 +442,7 @@ export const RootSchema: ZodMiniObject<{
 	text: ZodMiniOptional<ZodMiniObject<{
 		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
 			broadcast?: RelativeBroadcast | undefined;
+			channel?: string | undefined;
 			container: {
 				init: string;
 				kind: "cmaf";
@@ -585,6 +586,7 @@ export type TextConfig = infer<typeof TextConfigSchema>;
 
 export const TextConfigSchema: ZodMiniObject<{
 	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
+	channel: ZodMiniOptional<ZodMiniString<string>>;
 	container: ZodMiniDefault<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		kind: ZodMiniLiteral<"legacy">;
 	}, $strip>, ZodMiniObject<{
@@ -626,6 +628,7 @@ export const TextRoleSchema: ZodMiniString<string>;
 export const TextSchema: ZodMiniObject<{
 	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
 		broadcast?: RelativeBroadcast | undefined;
+		channel?: string | undefined;
 		container: {
 			init: string;
 			kind: "cmaf";

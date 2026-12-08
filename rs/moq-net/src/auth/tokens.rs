@@ -107,9 +107,14 @@ impl Tokens {
 	}
 
 	/// Replace every token, reaching the live session at once and every later dial.
+	///
+	/// On moq-transport the first is also what each new request carries, and every live
+	/// subscription and SUBSCRIBE_NAMESPACE is updated with it, unless the dial's URL brought
+	/// its own credential.
 	pub fn set(&self, tokens: Vec<Token>) {
 		let mut state = self.handle.state.lock();
 		if state.replace(tokens) {
+			state.carry();
 			state.hold();
 		}
 	}
@@ -422,6 +427,23 @@ impl State {
 		true
 	}
 
+	/// Make the configured connection credential what each active moq-transport session's
+	/// requests carry, unless its dial's URL pinned its own.
+	fn carry(&mut self) {
+		let configured = self.configured.as_ref().expect("built by Tokens::new");
+		let token = configured.tokens.first().map(|token| crate::setup::Token {
+			kind: crate::setup::Token::OUT_OF_BAND,
+			value: token.as_str().as_bytes().to_vec(),
+		});
+		for link in self.links.values_mut() {
+			if !link.requests || link.carried.pinned || !link.active() || link.carried.token == token {
+				continue;
+			}
+			link.carried.token = token.clone();
+			link.carried.revision += 1;
+		}
+	}
+
 	/// Whether token `id` is one a [`Tokens`] holds in band.
 	pub(super) fn configured(&self, id: u64) -> bool {
 		self.configured
@@ -689,7 +711,7 @@ fn target_query(url: &Url) -> Option<String> {
 }
 
 /// The non-empty `jwt` the URL's request target already carries.
-fn jwt(url: &Url) -> Option<String> {
+pub(crate) fn jwt(url: &Url) -> Option<String> {
 	let query = target_query(url)?;
 	url::form_urlencoded::parse(query.as_bytes())
 		.find(|(k, v)| k == "jwt" && !v.is_empty())

@@ -4251,6 +4251,15 @@ fn publish_sdt(
 	broadcast: &mut moq_net::broadcast::Producer,
 	catalog: &mut crate::catalog::Producer<tscat::Ext>,
 ) -> moq_net::track::Producer {
+	publish_sdt_within(broadcast, catalog, Duration::from_secs(2))
+}
+
+/// An SDT declaring `limit` as its repetition interval.
+fn publish_sdt_within(
+	broadcast: &mut moq_net::broadcast::Producer,
+	catalog: &mut crate::catalog::Producer<tscat::Ext>,
+	limit: Duration,
+) -> moq_net::track::Producer {
 	let mut track = broadcast.create_track("0x0011-0x42.si", timed()).unwrap();
 	track
 		.write_frame(moq_net::frame::Frame::new(
@@ -4270,7 +4279,7 @@ fn publish_sdt(
 			0x42,
 			tscat::SiEntry {
 				track: track.name().to_string(),
-				interval: Some(Duration::from_secs(2)),
+				interval: Some(limit),
 				..Default::default()
 			},
 		);
@@ -4399,9 +4408,6 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 #[tokio::test(start_paused = true)]
 async fn reordered_video_keeps_the_table_cadence() {
 	let (out, discontinuities) = export_reordered_with_sdt().await;
-
-	// 125 frames span 0..4.96s: ten 500ms slots and five 1s SDT slots, one emission each, and
-	// the grid's copy of the PAT in each 100ms period without a slot's copy.
 	assert_eq!(discontinuities, 0, "a reorder is not a rewind");
 	assert_eq!(
 		count_pid(&out, 0x0000),
@@ -4421,13 +4427,100 @@ async fn reordered_video_keeps_the_table_cadence() {
 #[tokio::test(start_paused = true)]
 async fn table_repeats_keep_inside_their_limits_on_the_wire() {
 	let (out, _) = export_reordered_with_sdt().await;
-	for (pid, limit) in [(0x0000, 500), (0x1000, 500), (0x0011, 2_000)] {
-		let gap = longest_wire_gap(&out, pid);
-		assert!(
-			gap < Duration::from_millis(limit),
-			"PID {pid:#06x} repeats {gap:?} apart on the wire, over its {limit}ms limit"
-		);
+	let spread = export_spread_with_sdt().await;
+	for (name, out, sdt) in [("reordered", &out, 2_000), ("spread", &spread, SPREAD_SDT_LIMIT)] {
+		for (pid, limit) in [(0x0000, 500), (0x1000, 500), (0x0011, sdt)] {
+			let gap = longest_wire_gap(out, pid);
+			assert!(
+				gap < Duration::from_millis(limit),
+				"{name}: PID {pid:#06x} repeats {gap:?} apart on the wire, over its {limit}ms limit"
+			);
+		}
 	}
+}
+
+/// The SDT's declared limit in [`export_spread_with_sdt`], tight enough that the spread between
+/// its frames' send-ahead is well past half of it.
+const SPREAD_SDT_LIMIT: u64 = 1_000;
+
+/// Video going out about a second ahead of its decode time, then audio alone going out
+/// barely ahead of its own, with an SDT beside them: a copy of the SDT that rode the last video
+/// frame leaves that far ahead of the first audio frame's.
+async fn export_spread_with_sdt() -> Vec<Frame> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+
+	let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap();
+	let video_track = broadcast
+		.create_track(
+			broadcast.unique_name(".avc1"),
+			hang::container::track_info(hang::catalog::PRIORITY.video),
+		)
+		.unwrap();
+	let audio_track = broadcast
+		.create_track(
+			broadcast.unique_name(".aac"),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	{
+		let mut guard = catalog.modify(None).unwrap();
+		let mut video = VideoConfig::new(H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: false,
+		});
+		video.container = Container::Legacy;
+		video.description = Some(avcc);
+		guard.video.renditions.insert(video_track.name().to_string(), video);
+		let mut audio = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		audio.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		audio.container = Container::Legacy;
+		guard.audio.renditions.insert(audio_track.name().to_string(), audio);
+	}
+	let _sdt = publish_sdt_within(&mut broadcast, &mut catalog, Duration::from_millis(SPREAD_SDT_LIMIT));
+
+	let mut idr = vec![0x65u8];
+	idr.extend(std::iter::repeat_n(0xAB, 300));
+	let mut slice = vec![0x41u8];
+	slice.extend(std::iter::repeat_n(0xCD, 20));
+	let mut video = Producer::new(video_track, HangWire::legacy(crate::container::Kind::Video));
+	let mut audio = Producer::new(audio_track, HangWire::legacy(crate::container::Kind::Audio));
+	// Small video frames reach their decoder buffer seconds ahead; video stops at 4s and the
+	// audio runs on to 8s.
+	for index in 0..100u64 {
+		video
+			.write(Frame {
+				timestamp: Timestamp::from_micros(index * 40_000).unwrap(),
+				decode: None,
+				duration: None,
+				payload: length_prefixed(&[if index == 0 { idr.as_slice() } else { slice.as_slice() }]),
+				keyframe: index == 0,
+			})
+			.unwrap();
+	}
+	video.cut(None).unwrap();
+	for index in 0..375u64 {
+		audio
+			.write(Frame {
+				timestamp: Timestamp::from_micros(index * 21_333).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from_iter((0..180u16).map(|b| (b ^ index as u16) as u8)),
+				keyframe: index % 47 == 0,
+			})
+			.unwrap();
+	}
+	audio.cut(None).unwrap();
+
+	let mut export = export_of(&consumer).await;
+	drain_frames(&mut export).await
 }
 
 /// The longest gap on the wire between two sections starting on `pid`, or from the last to the
@@ -4450,7 +4543,11 @@ fn longest_wire_gap(frames: &[Frame], pid: u16) -> Duration {
 		.collect();
 	assert!(starts.len() > 1, "PID {pid:#06x} repeats");
 	starts.push(at(pcrs.last().unwrap().0));
-	starts.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap()
+	starts
+		.windows(2)
+		.map(|pair| pair[1].saturating_sub(pair[0]))
+		.max()
+		.unwrap()
 }
 
 /// One keyframe, then frames at 40ms displayed and emitted in decode order as IPBB quads, with
@@ -13067,6 +13164,34 @@ async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_th
 	assert!(!err.contains("raise the multiplex rate"), "{err}");
 }
 
+/// A rate measured just after the source stalled once, so the frames it sent meanwhile arrived at
+/// once with little to spare, exports at the rate rather than refusing it: the frames around the
+/// stall had the delay to spare, which the send-ahead grows by, so a stall before the first whole
+/// second, across its end, or in the stretch since leaves the export running. Frames a later stall
+/// holds past their deadline drop as any late frame does.
+#[tokio::test(start_paused = true)]
+async fn a_rate_measured_after_a_stall_does_not_refuse_the_delay() {
+	for (name, data) in [
+		("aac", &include_bytes!("test_data/ffmpeg_aac.ts")[..]),
+		("ac3", include_bytes!("test_data/ffmpeg_ac3.ts")),
+		("eac3", include_bytes!("test_data/ffmpeg_eac3.ts")),
+		("mp2", include_bytes!("test_data/ffmpeg_mp2.ts")),
+	] {
+		let recorded = Clocked::of(data).rate();
+		for from in [300, 600, 900, 1_100].map(Duration::from_millis) {
+			let stall = Some((from, Duration::from_millis(900)));
+			let (ts, _dropped) = try_stalled_export(data, Rate::Measured, Duration::from_secs(1), stall)
+				.await
+				.unwrap_or_else(|err| panic!("{name}, stalled at {from:?}: {err}"));
+			let out = Clocked::of(&ts).rate();
+			assert!(
+				out > recorded,
+				"{name}, stalled at {from:?}: padded to {out} b/s, not past {recorded}"
+			);
+		}
+	}
+}
+
 /// Where [`paced_export`] takes its multiplex rate from.
 #[derive(Clone, Copy, Debug)]
 enum Rate {
@@ -13087,6 +13212,17 @@ async fn paced_export(data: &[u8], rate: Rate, delay: Duration) -> (BytesMut, u6
 
 /// [`paced_export`], returning the export's error rather than failing on it.
 async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(BytesMut, u64), crate::Error> {
+	try_stalled_export(data, rate, delay, None).await
+}
+
+/// [`try_paced_export`], its import held up once by a `stall` from `at` into the source: what
+/// the source sends meanwhile arrives at once as it ends, and the rest on time.
+async fn try_stalled_export(
+	data: &[u8],
+	rate: Rate,
+	delay: Duration,
+	stall: Option<(Duration, Duration)>,
+) -> Result<(BytesMut, u64), crate::Error> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(
@@ -13098,11 +13234,17 @@ async fn try_paced_export(data: &[u8], rate: Rate, delay: Duration) -> Result<(B
 
 	let chunks = pcr_chunks(data, 0x100);
 	assert!(chunks.len() > 10, "{} PCRs", chunks.len());
-	let (mut at, mut clock) = (0, chunks[0].1);
+	let (mut at, first) = (0, chunks[0].1);
+	let start = kio::clock::now();
 	let mut export = None;
 	for (end, pcr) in chunks {
-		kio::clock::sleep(Duration::from_nanos(pcr.saturating_sub(clock) * 1000 / 27)).await;
-		clock = pcr;
+		let mut due = Duration::from_nanos(pcr.saturating_sub(first) * 1000 / 27);
+		if let Some((from, stall)) = stall
+			&& (from..from + stall).contains(&due)
+		{
+			due = from + stall;
+		}
+		kio::clock::sleep(due.saturating_sub(start.elapsed())).await;
 		import.decode(&data[at * 188..end * 188]).unwrap();
 		at = end;
 		if export.is_none() {
