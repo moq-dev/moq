@@ -107,12 +107,15 @@ pub struct Config {
 	#[serde(default)]
 	pub handoff: crate::handoff::Config,
 
-	/// How long accepted sessions may keep running after a shutdown signal, e.g.
-	/// "10s" or "500ms". The first signal sends every session a GOAWAY and waits
-	/// up to this long for clients to reconnect elsewhere before force-closing
-	/// them, exiting as soon as they have all left; a second signal exits
-	/// immediately. Zero closes them at once, with no GOAWAY
-	/// they would have no time to act on. Defaults to 10 seconds.
+	/// How long accepted sessions may keep running after a shutdown signal, or
+	/// after their lease asks them to reconnect, e.g. "10s" or "500ms". The first
+	/// signal sends every session a GOAWAY and waits up to this long for clients
+	/// to reconnect elsewhere before force-closing them, exiting as soon as they
+	/// have all left; a second signal exits immediately. A lease revoked with
+	/// `reconnect` drains its session the same way while the relay keeps running.
+	/// Zero closes sessions at once on shutdown, with no GOAWAY they would have no
+	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,
+	/// likely before its GOAWAY is written. Defaults to 10 seconds.
 	#[usage(
 		name = "drain-timeout",
 		long = "drain-timeout",
