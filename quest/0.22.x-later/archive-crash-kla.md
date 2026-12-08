@@ -2,9 +2,9 @@
 
 ## Goal
 
-`moq-archive`'s producer and consumer storage protocol (`rs/moq-archive/src/{producer,consumer,layout,mock}.rs`) is exhaustively model-checked with `kla` and `kla::live` in `cargo nextest`, proving that recorder crashes between any two object writes (groups, track ends, broadcast completion markers), concurrent retention pruning, stale `LIST` vs `GET`, and 403/404/500/429 read failures never cause a consumer to invent content, misclassify a pruned group as never written, lose a committed track end, or permanently wedge live or historical reads once faults clear.
+Extract `moq-archive`'s crash, pruning, index reconciliation, and read-verdict transitions (`rs/moq-archive/src/producer/`, `rs/moq-archive/src/consumer/` including `consumer/index.rs`, and `layout.rs`) into a pure state machine exhaustively checked with `kla` and `kla::live` in `cargo nextest`, paired with async fault-injection regression tests extending `rs/moq-archive/src/mock.rs`. Prove that crashes between object writes (groups, track `end`, broadcast `.end`), concurrent retention pruning, stale `LIST` vs `GET`, and 403/404/500/429 read failures never invent content, never drop an indexed object on a failed `GET` alone, preserve durable track ends across crashes until `.end` is committed and visible, and settle once faults clear.
 
-Non-goals: adding standalone `.tla` specs, changing the stored archive wire layout (`archive-write-v3`), or duplicating real-bucket provisioning (`invariants-test-archive.md`).
+Non-goals: adding standalone `.tla` specs, driving async Tokio `object_store` code directly inside `kla`, duplicating `rs/moq-archive/src/mock.rs`, changing the stored archive wire layout (`archive-write-v3`), or duplicating real-bucket provisioning (`invariants-test-archive.md`).
 
 ## Plan
 
@@ -14,13 +14,14 @@ Decided 2026-12-07 (maintainer, `/quest-plan` on verification and coverage gaps)
 
 Implementation guidance:
 
-- Build a deterministic fault-injecting `Store` state machine in `rs/moq-archive` driven by `kla` (and `kla::live` for progress once faults cease) over the real producer/consumer logic in `rs/moq-archive/src/{producer,consumer,layout}.rs`:
-  - Model crash/restart boundaries between individual group object writes, `.info`/track-end writes, and the broadcast completion marker, including partial uploads and concurrent retention pruning.
+- Extract the pure state transitions behind `rs/moq-archive/src/producer/` and `rs/moq-archive/src/consumer/` (`consumer/index.rs`'s `Index::add`, `Index::reconcile`, `pruned`, and track/broadcast end loading) into a pure `kla` + `kla::live` state machine checked in `cargo nextest`:
+  - Model crash/restart boundaries between individual group object writes, `.info`/track `end` writes, and the broadcast `.end` completion marker, including partial uploads and concurrent retention pruning.
   - Model object-store anomalies: transient `500`/`429` errors, `403` vs `404` on missing/pruned keys, and stale `LIST` snapshots lagging behind `PUT`/`DELETE`.
-- Check core storage invariants:
+- Check core storage invariants matching observable archive semantics:
   - `NoInventedContent`: a consumer never yields bytes, skips, or ends the producer did not commit.
-  - `PrunedVsSkippedHonest`: a group removed by retention or obscured by a 403/read failure is confirmed via `LIST` and never misclassified as never published (include a negative-control mutant reproducing [moq-dev/moq#11005](https://github.com/moq-dev/moq/pull/11005) proving the model catches it).
-  - `CommittedEndPreserved`: a crash or prune after a track end or broadcast finish marker never drops that end or causes a reader to hang forever (`kla::live`).
+  - `PrunedConfirmedByList`: a failed `GET` alone leaves a previously indexed object present in `Index`; only a confirming `LIST` that excludes the key drops it (include a negative-control mutant reproducing [moq-dev/moq#11005](https://github.com/moq-dev/moq/pull/11005) proving the model catches it). History pruned before a fresh reader ever opens the archive is indistinguishable from never-written keys and follows the existing v2 hole compatibility rules (`archive-hole-verdicts.md`).
+  - `CommittedEndPreserved`: if the recorder crashes after writing a track's `end` but before writing the broadcast's `.end`, the durable track `end` survives the crash while replay waits; once `.end` is eventually committed and visible (and faults clear), replay loads the track `end` and settles cleanly (`kla::live`).
+- Reuse and extend `rs/moq-archive/src/mock.rs` (which already supports `fail_puts`, `fail_gets`, `stall_gets`, `fail_deletes`, `fail_lists`, `unordered`, `holds`, and `deny_missing`) for async producer/consumer regression tests exercising the same crash and fault scenarios end to end.
 - Fix small non-breaking root causes inline if counterexamples surface; file reproducible fix quests for larger ones. Keep the `kla` suite fast enough for `cargo nextest` in `just ci`.
 
 Public API: none. Wire: none.

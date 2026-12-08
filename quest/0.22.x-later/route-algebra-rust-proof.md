@@ -2,7 +2,7 @@
 
 ## Goal
 
-Close the two main semantic gaps documented in `rs/moq-net/verify/route-algebra/README.md`: mechanize the sticky next-hop settling induction in Agda (`--safe`, zero postulates, checked by Nightly `just test route-proof`) and prove with Kani (`just rs kani`) that `moq-net`'s Rust route and claim functions (`Offer::own`, `Offer::onward`, `Here::arrive`, `order`, `Claim::over`, `Claim::exported`, `Claim::adopted`, `precedence`, `claim_order`) satisfy the increasing-path-algebra axioms and match the pure algebraic specification for every bounded input, rather than relying only on the 649 sampled `refl` vectors.
+Close the two main semantic gaps documented in `rs/moq-net/verify/route-algebra/README.md`: mechanize the sticky next-hop settling induction in Agda (`--safe`, zero postulates, checked by Nightly `just test route-proof`) and prove with Kani (`just rs kani`) that `moq-net`'s Rust route and claim functions (`Offer::own`, `Offer::onward`, `Here::arrive`, `order`, `Claim::over`, `Claim::exported`, `Claim::adopted`, `precedence`, `claim_order`) satisfy the increasing-path-algebra monotonicity rules and match the pure algebraic specification for every bounded input, rather than relying only on the 649 sampled `refl` vectors.
 
 Non-goals: changing the routing or claim rule, retiring the Agda proof, or modeling the surrounding router session state machine (owned by `formal-invariants/moq-net-reconnect-warm.md`).
 
@@ -20,9 +20,9 @@ Implementation guidance:
   - Update `rs/moq-net/verify/route-algebra/README.md` to move sticky next-hop settling from "On paper" / "What this does not give" to "Mechanized".
 - **Kani (`rs/moq-net/src/route/`):**
   - Add `#[cfg(kani)]` harnesses exercised by `just rs kani` proving:
-    1. `order` and `claim_order` are strict/total orders (irreflexive, asymmetric, transitive, total over distinct keys).
-    2. `Offer::onward`, `Here::arrive`, `Claim::over`, `Claim::exported`, and `Claim::adopted` are strictly increasing with respect to the algebra's rank order and never panic or overflow on boundary inputs (32-hop limit, metric saturation, session floors, named drains, marked links).
-    3. Exact equivalence between the Rust functions and a clean, spec-mirroring pure reference matching `Route.agda` and `Claim.agda` (explicitly documenting any intentional boundary difference such as saturated claim cost).
+    1. Each individual step (`Offer::onward`, `Here::arrive`, `Claim::over`, `Claim::exported`, `Claim::adopted`) is non-decreasing in rank and never panics or overflows on boundary inputs (32-hop limit, `MAX_COST` saturation, session floors, named drains, marked links).
+    2. The complete forwarding route hop (`Offer::onward` composed with `Here::arrive` on a forwarding port with `port.cost >= 1`) strictly increases route rank whenever accepted, while claim steps (`Claim::over`, `Claim::exported`, `Claim::adopted`) never improve claim rank (including at `MAX_COST` saturation and zero-cost local routes).
+    3. Exact equivalence between the Rust functions (including `order`, `claim_order`, and `precedence`'s tuple field ordering) and a clean, spec-mirroring pure reference matching `Route.agda` and `Claim.agda` (explicitly documenting any intentional boundary difference such as `MAX_COST` claim saturation).
   - Keep `Vectors.agda` and `ClaimVectors.agda` (`rs/moq-net/src/route/tests/algebra.rs`) as cross-tool regression guards between Rust and Agda.
   - Keep every Kani harness finishing within minutes per `rs/justfile`'s `kani` rule.
 

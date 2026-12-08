@@ -22,6 +22,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - prerequisite breaking switch (sorts into `0.23.0`, ahead of `0.24.0`)
+- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - prerequisite breaking switch (sorts into `0.23.0`, ahead of `0.24.0`; `0.24.0/README.md` gates behind `0.23.0/README.md` once `resplit-milestones` lands)
 - [Prune and consolidate redundant unit tests](/quest/m4/prune-tests/README.md) - sibling pruning epic and guardrails
 - [Prove post-exporter moq-ffi handle, cancellation, and demand-release invariants with kla and Kani](/quest/0.24.0/ffi-lifecycle-proofs.md) - formal coverage of FFI lifecycle contracts
