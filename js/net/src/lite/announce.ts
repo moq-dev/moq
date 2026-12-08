@@ -20,6 +20,8 @@ import {
 	Version,
 } from "./version.ts";
 
+const UTF8 = new TextEncoder();
+
 // Pre-lite-06 inner status values, carried inside the single ANNOUNCE_BROADCAST body.
 const STATUS_ENDED = 0;
 const STATUS_ACTIVE = 1;
@@ -590,8 +592,6 @@ export async function decodeAnnounceBroadcastMaybe(
  * and ANNOUNCE_UPDATE reference, and what a lite-07 base copies from. Every
  * violation throws {@link ProtocolViolation}.
  */
-const UTF8 = new TextEncoder();
-
 export class AnnounceHistory {
 	#next = 0n;
 	#live = new Map<bigint, Path.Valid>();
