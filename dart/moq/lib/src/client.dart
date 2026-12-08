@@ -283,6 +283,11 @@ final class Moq {
   Future<BroadcastConsumer> request(String path, {Identity? identity}) =>
       session.consume().request(path: path, identity: identity);
 
+  /// Consume a named broadcast directly over this session without waiting for
+  /// prior announcements or discovery.
+  BroadcastConsumer consumeBroadcast(String path) =>
+      session.consumeBroadcast(path: path);
+
   /// The session's bandwidth allocator.
   ///
   /// Every call returns a handle to the same registry. [Allocator.reserve]

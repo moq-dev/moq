@@ -2,6 +2,7 @@ import type { GetPromise, Getter } from "@moq/signals";
 import type * as announce from "../announce.ts";
 import type { RouteOptions, Routes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
+import type * as Broadcast from "../broadcast.ts";
 import type * as Path from "../path.ts";
 import type { Goaway } from "./goaway.ts";
 import type { Liveness } from "./liveness.ts";
@@ -68,6 +69,16 @@ export interface Session {
 
 	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
 	routes(prefix?: Path.Valid, options?: RouteOptions): Routes;
+
+	/**
+	 * Consume a named broadcast directly over this session without waiting for prior
+	 * announcements or discovery.
+	 *
+	 * Track subscriptions (`SUBSCRIBE`), fetches (`FETCH`), datagrams, and track listings
+	 * (`TRACKS`) opened on the returned consumer go directly to the peer even when the peer
+	 * sent no `PUBLISH_NAMESPACE`/`ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	 */
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 
 	/**
 	 * Snapshot the transport's counters, querying it fresh on each call.

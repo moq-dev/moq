@@ -6054,7 +6054,7 @@ async fn the_session_end_closes_its_sources_before_its_subscriptions() {
 		node: None,
 		handlers: crate::model::broadcast::SourceHandlers::new(source.requests()),
 		source: crate::model::broadcast::SourceGuard::new(source, true),
-		route: route.consume(),
+		route: Some(route.consume()),
 	});
 	let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
 	let _ = driver.poll(&kio::Waiter::noop());
@@ -6101,7 +6101,7 @@ fn listed_source(
 			node: None,
 			source: crate::model::broadcast::SourceGuard::new(broadcast, true),
 			handlers,
-			route: route.consume(),
+			route: Some(route.consume()),
 		},
 	);
 	(serve, consumer, route)

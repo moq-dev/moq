@@ -276,6 +276,25 @@ pub struct Session {
 	datagrams_unrouted: Option<Arc<AtomicU64>>,
 	/// The peer's liveness, on a transport that probes it.
 	liveness: Option<kio::Consumer<Liveness>>,
+	/// Direct single-session broadcast consumption without discovery.
+	direct: Direct,
+}
+
+/// A direct unannounced broadcast requested on a [`Session`] without discovery.
+pub(crate) struct DirectRequest {
+	pub path: crate::Path,
+	pub source: crate::model::broadcast::SourceGuard,
+	pub handlers: crate::model::broadcast::SourceHandlers,
+}
+
+/// Session-side handle for creating direct unannounced broadcast sources served by the
+/// protocol driver without attaching an [`origin`](crate::origin).
+#[derive(Clone)]
+pub(crate) struct Direct {
+	pub queue: kio::Queue<DirectRequest>,
+	pub params: crate::origin::DirectParams,
+	pub kinds: bool,
+	pub meta: bool,
 }
 
 /// Two handles are equal when they are clones of the same session.
@@ -568,6 +587,50 @@ impl Session {
 		changed.map(Result::ok)
 	}
 
+	/// Consume a named broadcast directly over this session without waiting for prior
+	/// announcements or discovery.
+	///
+	/// Track subscriptions (`SUBSCRIBE`), fetches (`FETCH`), datagrams, and track listings
+	/// (`TRACKS`) opened on the returned [`broadcast::Consumer`](crate::broadcast::Consumer)
+	/// are sent directly to the peer on this session, even when the peer sent no
+	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	///
+	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
+	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
+	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
+	/// session's close error if the session has already ended.
+	pub fn consume_broadcast(
+		&self,
+		path: impl TryInto<crate::Path, Error: Into<Error>>,
+	) -> Result<crate::broadcast::Consumer, Error> {
+		let path = crate::path::convert(path)?;
+		crate::origin::validate_direct_path(&path)?;
+		let source =
+			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
+		if self.direct.meta {
+			source.serve_meta();
+		}
+		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
+		let consumer = source.consume();
+		let req = DirectRequest { path, source, handlers };
+		if self.direct.queue.try_push(req).is_err() {
+			return Err(self.closed_now().unwrap_or(Error::Session(SessionError::Cancel)));
+		}
+		Ok(consumer)
+	}
+
+	/// Synchronously read how the session ended, if it already has.
+	fn closed_now(&self) -> Option<Error> {
+		match self.closed.poll(&kio::Waiter::noop(), |state| match &**state {
+			Some(ended) => Poll::Ready(ended.err.clone()),
+			None => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(err)) => Some(err),
+			Poll::Ready(Err(_)) => Some(Error::Session(SessionError::Cancel)),
+			Poll::Pending => None,
+		}
+	}
+
 	/// The tokens this side presented and the grant they earned, plus the tokens
 	/// the peer presents. See [`auth`].
 	///
@@ -627,6 +690,8 @@ pub(super) struct Handles {
 	/// The driver's count of datagrams it routed to no datagram track, for a version that
 	/// carries datagrams.
 	pub datagrams_unrouted: Option<Arc<AtomicU64>>,
+	/// Direct unannounced broadcast handle served by the subscriber driver.
+	pub direct: Direct,
 }
 
 impl Session {
@@ -650,6 +715,7 @@ impl Session {
 			peer_target,
 			peer_implementation,
 			datagrams_unrouted,
+			direct,
 		} = handles;
 		let goaway = Arc::new(goaway);
 		auth.drain_with(goaway.clone());
@@ -732,6 +798,7 @@ impl Session {
 			work,
 			datagrams_unrouted,
 			liveness: session_liveness,
+			direct,
 		};
 		let driver = crate::Driver::new(
 			runtime.clone(),

@@ -232,6 +232,7 @@ export namespace Connection {
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
+		consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
 		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
@@ -286,6 +287,7 @@ export class Connection {
 	close(abort?: Error): void;
 	get closed(): Signals.GetPromise<Error | null>;
 	static readonly connect: (props: Connection.ConnectProps) => Promise<Connection.Session>;
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined;
 	enabled: Signals.Signal<boolean>;
 	readonly error: Signals.Getter<Error | undefined>;
 	readonly failure: Signals.Getter<Error | undefined>;

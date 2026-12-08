@@ -101,6 +101,7 @@ pub(crate) struct Driver {
 	pub(crate) withdrawal: crate::session::Withdrawal,
 	// Dispatched SUBSCRIBE and FETCH serves still owing the peer data.
 	owed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	direct: crate::session::Direct,
 	machine: Machine,
 	/// Keeps the test executor's registrations alive between polls of the future form.
 	#[cfg(test)]
@@ -111,6 +112,11 @@ impl Driver {
 	/// Whether withdrawals and dispatched serves have reached the peer.
 	pub(crate) fn drained(&self) -> bool {
 		self.withdrawal.drained() && self.owed.load(std::sync::atomic::Ordering::Relaxed) == 0
+	}
+
+	/// Direct single-session broadcast handle served by this driver.
+	pub(crate) fn direct(&self) -> crate::session::Direct {
+		self.direct.clone()
 	}
 
 	/// Run the session until it ends, with the error that ended it.
@@ -195,6 +201,27 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		.as_ref()
 		.map(|origin| crate::discovery::Discovery::new(origin, client, runtime.clone()));
 
+	// Our own Hop ID, taken from whichever origin the caller actually supplied so
+	// every session out of this process stamps the same one and cross-session loop
+	// detection works. Read BEFORE the placeholders below: their ids are random and
+	// identify nothing, so declaring one would compare incoming paths against an
+	// identity no other session shares.
+	let self_origin = self_origin(publish.as_ref(), subscribe.as_ref());
+
+	// Default and budget the subscribe origin once here so direct single-session
+	// broadcasts share the exact same cache pool, budgets, and stats without pinning
+	// the origin's driver.
+	let subscribe = subscribe
+		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
+		.with_own_budgets(limits.live_edges);
+	let direct_queue = kio::Queue::new();
+	let direct = crate::session::Direct {
+		queue: direct_queue.clone(),
+		params: subscribe.direct_params(),
+		kinds: false,
+		meta: false,
+	};
+
 	let withdrawal = crate::session::Withdrawal::default();
 	let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -220,6 +247,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		client,
 		publish,
 		subscribe,
+		self_origin,
 		peer_node,
 		cost,
 		version,
@@ -238,18 +266,27 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		owed: owed.clone(),
 		peer_setup,
 		setup_read,
+		direct: Some(direct_queue),
 	};
 
 	Ok((
 		Driver {
 			withdrawal,
 			owed,
+			direct,
 			machine: Machine::Start(Box::new(launch)),
 			#[cfg(test)]
 			park: Default::default(),
 		},
 		goaway_handle,
 	))
+}
+
+/// Close and drain a direct broadcast request queue so any unserved sources close cleanly.
+fn close_direct_queue(queue: &kio::Queue<crate::session::DirectRequest>) {
+	queue.close();
+	let noop = kio::Waiter::noop();
+	while let Poll::Ready(Ok(_)) = queue.poll_pop(&noop) {}
 }
 
 /// What [`start`] hands the session to build on its first poll.
@@ -261,7 +298,8 @@ struct Launch {
 	limits: crate::session::Limits,
 	client: bool,
 	publish: Option<origin::Consumer>,
-	subscribe: Option<origin::Producer>,
+	subscribe: origin::Producer,
+	self_origin: Hop,
 	peer_node: crate::NodeId,
 	cost: Option<u64>,
 	version: Version,
@@ -274,52 +312,58 @@ struct Launch {
 	owed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	peer_setup: peer::PeerSetup,
 	setup_read: bool,
+	direct: Option<kio::Queue<crate::session::DirectRequest>>,
+}
+
+impl Drop for Launch {
+	fn drop(&mut self) {
+		if let Some(direct) = &self.direct {
+			close_direct_queue(direct);
+		}
+	}
 }
 
 impl Launch {
-	fn run(self) -> Running {
-		let Self {
-			auth,
-			runtime,
-			stats,
-			session,
-			limits,
-			client,
-			publish,
-			subscribe,
-			peer_node,
-			cost,
-			version,
-			setup,
-			peer_setup_stream,
-			early_unis,
-			goaway,
-			discovery,
-			withdrawal,
-			owed,
-			peer_setup,
-			setup_read,
-		} = self;
+	fn run(mut self) -> Running {
+		let direct = self.direct.take().expect("Launch::run called once");
+		let auth = self.auth.clone();
+		let runtime = self.runtime.clone();
+		let stats = self.stats.clone();
+		let session = self.session.clone();
+		let limits = self.limits;
+		let client = self.client;
+		let publish = self.publish.take();
+		let subscribe = self.subscribe.clone();
+		let self_origin = self.self_origin;
+		let peer_node = self.peer_node;
+		let cost = self.cost;
+		let version = self.version;
+		let setup = SetupParams {
+			path: self.setup.path.take(),
+			authority: self.setup.authority.take(),
+			token: self.setup.token.take(),
+			implementation: self.setup.implementation.take(),
+			extensions: self.setup.extensions,
+		};
+		let peer_setup_stream = self.peer_setup_stream.take();
+		let early_unis = std::mem::take(&mut self.early_unis);
+		let goaway = self.goaway.clone();
+		let discovery = self.discovery.take();
+		let withdrawal = self.withdrawal.clone();
+		let owed = self.owed.clone();
+		let peer_setup = self.peer_setup.clone();
+		let setup_read = self.setup_read;
 
 		// Released on any exit, so nothing waits on a token the session will never answer.
 		let auth_close = AuthClose(auth.clone());
 		// Decided once, before any Auth request can be accepted: the app took the requests
 		// before running the driver, or the session answers itself.
 		let _ = auth.acceptor();
-		// Our own Hop ID, taken from whichever origin the caller actually supplied so
-		// every session out of this process stamps the same one and cross-session loop
-		// detection works. Read BEFORE the placeholders below: their ids are random and
-		// identify nothing, so declaring one would compare incoming paths against an
-		// identity no other session shares.
-		let self_origin = self_origin(publish.as_ref(), subscribe.as_ref());
 
 		// moq-transport threads concrete origins through the publisher/subscriber.
 		// An unset half gets an empty origin: an empty publish origin announces
 		// nothing, and an empty subscribe origin issues no SUBSCRIBE_NAMESPACE.
 		let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
-		let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
-		// Budgets of its own, so what the peer publishes crowds out no other session.
-		let subscribe = subscribe.with_own_budgets(limits.live_edges);
 		// Counted for the peak only: stream credit bounds them.
 		let subscriptions =
 			crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
@@ -420,6 +464,8 @@ impl Launch {
 				datagrams,
 				dispatch: Some(dispatch),
 				unis,
+				direct,
+				direct_broadcasts: kio::Tasks::new(),
 				subscriber,
 				tasks: task_set,
 				session,
@@ -446,6 +492,7 @@ impl Running {
 			Some(res) => res.clone(),
 			None => {
 				let res = ready!(self.race.poll(waiter));
+				close_direct_queue(&self.race.direct);
 				close(&mut self.race.session, &res);
 				self.auth.close(match &res {
 					Ok(()) => Error::Stream(StreamError::Cancel),
@@ -457,6 +504,7 @@ impl Running {
 		};
 		// Whichever side closed it, read what already arrived.
 		ready!(self.race.unis.poll_drain(waiter));
+		let _ = self.race.direct_broadcasts.poll(waiter);
 		let _ = self.race.tasks.poll(waiter);
 		if let Some(datagrams) = &mut self.race.datagrams {
 			let _ = datagrams.poll(waiter, false);
@@ -465,7 +513,11 @@ impl Running {
 			}
 		}
 		self.race.subscriber.datagrams_routed();
+		let _ = self.race.direct_broadcasts.poll(waiter);
 		let _ = self.race.tasks.poll(waiter);
+		for broadcast in self.race.direct_broadcasts.iter() {
+			broadcast.close_source();
+		}
 		// Closed cleanly by dropping or draining: readers see what the peer's clean
 		// close would have shown them.
 		if self.race.session.closing().is_local() {
@@ -509,9 +561,17 @@ struct Race {
 	datagrams: Option<Datagrams>,
 	dispatch: Option<Dispatch>,
 	unis: Unis,
+	direct: kio::Queue<crate::session::DirectRequest>,
+	direct_broadcasts: kio::Tasks<super::subscriber::RunBroadcast>,
 	subscriber: Subscriber,
 	tasks: TaskSet,
 	session: Transport,
+}
+
+impl Drop for Race {
+	fn drop(&mut self) {
+		close_direct_queue(&self.direct);
+	}
 }
 
 impl Race {
@@ -536,6 +596,16 @@ impl Race {
 		if let Poll::Ready(err) = poll_failed(&mut self.setup, |setup| setup.poll(waiter)) {
 			return Poll::Ready(Err(err));
 		}
+		while let Poll::Ready(Ok(req)) = self.direct.poll_pop(waiter) {
+			self.direct_broadcasts.push(super::subscriber::RunBroadcast::new(
+				self.subscriber.clone(),
+				req.path,
+				req.source,
+				req.handlers,
+				None,
+			));
+		}
+		let _ = self.direct_broadcasts.poll(waiter);
 		if self.tasks.poll(waiter).is_ready() {
 			return Poll::Ready(Ok(()));
 		}

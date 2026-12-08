@@ -316,7 +316,7 @@ impl Client {
 	/// is per-protocol and handled there too.
 	fn origins(&self, peer_node: crate::Hop) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
-			tracing::warn!("not publishing or consuming anything");
+			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
 		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
 		let subscribe = self
@@ -401,6 +401,7 @@ impl Client {
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
 			},
 		))
 	}
@@ -505,6 +506,7 @@ impl Client {
 				})?;
 
 				tracing::debug!(?version, "connected");
+				let direct = protocol.direct();
 				Ok(Connect::Started(Box::new(Session::new(
 					runtime,
 					session,
@@ -523,6 +525,7 @@ impl Client {
 						viewers: self.viewers(),
 						peer_implementation,
 						datagrams_unrouted: None,
+						direct,
 					},
 				))))
 			}

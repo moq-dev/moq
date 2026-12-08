@@ -136,6 +136,8 @@ pub(super) struct Shared {
 	/// Sources minted by the announce half, drained by the driver into
 	/// [`SourceServe`] machines.
 	sources: kio::Queue<MintedSource>,
+	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
+	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
 	/// allows the peer one.
 	announce_streams: kio::Queue<route_stream::Reader>,
@@ -710,6 +712,7 @@ impl Subscriber {
 			park_waits: Default::default(),
 			cost: config.cost,
 			sources: kio::Queue::new(),
+			direct: kio::Queue::new(),
 			announce_streams: kio::Queue::new(),
 			draining,
 			auth: config.auth,
@@ -1211,8 +1214,17 @@ impl SubscriberDriver {
 		}
 	}
 
+	/// Close the direct broadcast request queue and drop any unserved requests so their
+	/// sources close immediately.
+	pub fn close_direct(&self) {
+		self.subscriber.direct.close();
+		let noop = kio::Waiter::noop();
+		while let Poll::Ready(Ok(_)) = self.subscriber.direct.poll_pop(&noop) {}
+	}
+
 	/// End every active subscription with the error that ended the session.
 	pub fn abort(&self, err: &Error) {
+		self.close_direct();
 		// Before the subscribe map, so a TRACK_INFO request dropped with this driver
 		// rejects with `err` rather than `Dropped`.
 		self.subscriber.note_end(err);
@@ -1317,10 +1329,23 @@ impl SubscriberDriver {
 			return Poll::Ready(Err(err));
 		}
 
-		// Sources minted by the announce half; their completion never ends the
-		// session (the origin delivers the unannounce itself).
+		// Sources minted by the announce half and direct single-session requests; their
+		// completion never ends the session.
 		while let Poll::Ready(Ok(minted)) = self.subscriber.sources.poll_pop(waiter) {
 			self.sources.push(SourceServe::new(self.subscriber.clone(), minted));
+		}
+		while let Poll::Ready(Ok(req)) = self.subscriber.direct.poll_pop(waiter) {
+			self.sources.push(SourceServe::new(
+				self.subscriber.clone(),
+				MintedSource {
+					path: req.path,
+					identity: None,
+					node: None,
+					source: req.source,
+					handlers: req.handlers,
+					route: None,
+				},
+			));
 		}
 		let _ = self.sources.poll(waiter);
 
@@ -1353,6 +1378,7 @@ impl SubscriberDriver {
 
 impl Drop for SubscriberDriver {
 	fn drop(&mut self) {
+		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
 		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
@@ -2829,8 +2855,9 @@ struct MintedSource {
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's handlers, registered before its requester could ask it for anything.
 	handlers: crate::model::broadcast::SourceHandlers,
-	/// Closes when the route that minted the source goes.
-	route: kio::Consumer<()>,
+	/// Closes when the route that minted the source goes, or `None` for a direct
+	/// single-session broadcast with no announcing route.
+	route: Option<kio::Consumer<()>>,
 }
 
 /// Serves the origin's track requests for one minted source until it closes: its
@@ -2846,7 +2873,7 @@ struct SourceServe {
 	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	dynamic: crate::broadcast::Requests,
-	route: kio::Consumer<()>,
+	route: Option<kio::Consumer<()>>,
 	// A dedicated close-watch handle, since each pending operation needs its own.
 	closed: Transport,
 	tracks: kio::Tasks<TrackServeRun>,
@@ -3116,7 +3143,7 @@ impl kio::Task for SourceServe {
 				Poll::Ready(Ok(request)) => {
 					let serve = TrackServe {
 						validity: self.dynamic.validity().clone(),
-						route: Some(self.route.clone()),
+						route: self.route.clone(),
 						source: Some((*self.source).clone()),
 						subscriber: self.subscriber.clone(),
 						path: self.path.clone(),
@@ -3137,7 +3164,11 @@ impl kio::Task for SourceServe {
 				}
 				Poll::Pending => {
 					// The route that minted the source went: close it now.
-					if self.route.poll_closed(waiter).is_ready() {
+					if self
+						.route
+						.as_ref()
+						.is_some_and(|route| route.poll_closed(waiter).is_ready())
+					{
 						self.source.close();
 						continue;
 					}
@@ -4639,7 +4670,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			node,
 			source,
 			handlers,
-			route: entry.live.consume(),
+			route: Some(entry.live.consume()),
 		});
 	}
 }

@@ -1654,6 +1654,22 @@ impl Connection {
 		self.state.read().lifecycle.live().map(|live| live.session.version())
 	}
 
+	/// The currently live [`moq_net::Session`], or `None` while disconnected.
+	pub fn session(&self) -> Option<moq_net::Session> {
+		self.state.read().lifecycle.live().map(|live| live.session.clone())
+	}
+
+	/// Consume a named broadcast directly over the currently live session without waiting
+	/// for prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
+	///
+	/// Fails with [`moq_net::Error::Closed`] while no session is live.
+	pub fn consume_broadcast(
+		&self,
+		path: impl TryInto<moq_net::Path, Error: Into<moq_net::Error>>,
+	) -> Result<moq_net::broadcast::Consumer, moq_net::Error> {
+		self.session().ok_or(moq_net::Error::Closed)?.consume_broadcast(path)
+	}
+
 	/// What the live session runs on, or `None` while disconnected.
 	///
 	/// Fixed for a session's lifetime; a reconnect may land on a different one.

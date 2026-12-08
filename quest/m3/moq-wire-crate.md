@@ -4,7 +4,7 @@
 
 With `rs/kixel-net` already owning the media-agnostic primitives (`Path`, `Identity`, `Prefixes`, `transport` traits, `auth`, `goaway`, `probe`) and the `route/` router below `moq-net`, keep `moq-net` as the transport-agnostic pub/sub data model (`origin`, `broadcast`, `track`, `group`, `frame`, `announce`, `cache`, `time`, `bandwidth`, `stats`, plus re-exports of `kixel-net`'s core types) and move the MoQ wire/session engines (`lite/`, `ietf/`, wire routing adapters, `Client`, `Server`, `Driver`, `Session`) up into a new `moq-wire` crate depended on by `moq-tokio`, `moq-uring`, `moq-relay`, `moq-cli`, `moq-ffi`, and `libmoq`. Editing MoQ wire/session code (`lite/`, `ietf/`, wire routing adapters, `Client`/`Server`/`Driver`) then rebuilds ~6 crates instead of cascading across all 41 workspace crates, while media/mux/gateway crates keep their `moq-net` model imports and `moq-tokio`/`moq-uring` re-export session types so application callers need not add `moq-wire` directly.
 
-Non-goals: forcing application users of `moq-tokio` to import a third crate; duplicating `kixel-net`'s `route/` or `goaway` types back into `moq-wire`; changing wire behavior or runtime semantics; delaying the `0.22.0` cut (this quest requires the `0.22.0` release cut and [single-session moq-net](/quest/m3/kixel-net/single-session.md), so it runs after `0.22.0` and the `kixel-net` extraction).
+Non-goals: forcing application users of `moq-tokio` to import a third crate; duplicating `kixel-net`'s `route/` or `goaway` types back into `moq-wire`; changing wire behavior or runtime semantics; delaying the `0.22.0` cut (this quest requires the `0.22.0` release cut, so it runs after `0.22.0`).
 
 ## Plan
 
@@ -12,7 +12,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 - `moq-net` split: ✅ keep `moq-net` as the data model and move wire/session (`lite/`, `ietf/`, wire routing adapters, `Client`, `Server`, `Driver`, `Session`) up into `moq-wire` behind `moq-tokio` and `moq-uring` (rejected: extracting `moq-api` below `moq-net` with re-exports; 5-crate split `model`/`lite`/`ietf`/`route`/`moq-net`; keeping `moq-net` as one crate).
 
-Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md)): ✅ supersedes the `route::Node`, `transport`, `auth`, and `goaway` placement above. `rs/kixel-net` owns `Path`, `Identity`, `Prefixes`, `transport`, `auth`, `goaway`, `probe`, and `route/` below `moq-net` (with re-exports in `moq-net`), and [single-session moq-net](/quest/m3/kixel-net/single-session.md) runs first. This quest then moves only the MoQ wire/session engines (`lite/`, `ietf/`, `Client`, `Server`, `Driver`, `Session`, `discovery.rs`, and wire `coding/`) up into `rs/moq-wire`, yielding a clean 3-crate stack (`kixel-net` -> `moq-net` -> `moq-wire`).
+Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/m3/kixel-net/README.md)): ✅ supersedes the `route::Node`, `transport`, `auth`, and `goaway` placement above. `rs/kixel-net` owns `Path`, `Identity`, `Prefixes`, `transport`, `auth`, `goaway`, `probe`, and `route/` below `moq-net` (with re-exports in `moq-net`), and single-session `moq-net` decouples `Session` first. This quest then moves only the MoQ wire/session engines (`lite/`, `ietf/`, `Client`, `Server`, `Driver`, `Session`, `discovery.rs`, and wire `coding/`) up into `rs/moq-wire`, yielding a clean 3-crate stack (`kixel-net` -> `moq-net` -> `moq-wire`).
 
 Baseline (2026-11-28 workspace import audit):
 
@@ -35,7 +35,6 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 
 - [Release cut](/quest/m3/release/cut.md) - `0.22.0` ships before this breaking crate split starts
 - [Move moq-net's black-box unit tests into external test crates](/quest/m3/split-moq-net-tests.md) - moves black-box suites out of `moq-net`'s unit-test target before the wire code moves (the inline tests already live in their own files since [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872))
-- [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - extracts `kixel-net` below `moq-net` and decouples `Session` before moving MoQ wire/session engines up into `moq-wire`
 
 ## Related
 

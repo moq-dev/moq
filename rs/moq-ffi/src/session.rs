@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::auth::{MoqCredential, MoqGrantConsumer};
 use crate::bandwidth::MoqAllocator;
+use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::Task;
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
@@ -1231,6 +1232,27 @@ impl MoqSession {
 	/// neither was set.
 	pub fn consume(&self) -> Arc<MoqOriginConsumer> {
 		self.consumer.clone()
+	}
+
+	/// Consume a named broadcast directly over this session without waiting for prior
+	/// announcements or discovery.
+	///
+	/// Track subscriptions, fetches, datagrams, and track listings opened on the returned
+	/// consumer go directly to the peer even when the peer sent no `PUBLISH_NAMESPACE` or
+	/// `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	///
+	/// Fails with `Closed` while a reconnecting client session has no live connection or
+	/// once the session has ended.
+	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let broadcast = match &self.inner {
+			Inner::Connection(connection) => connection.consume_broadcast(path)?,
+			Inner::Session(session) => session.consume_broadcast(path)?,
+		};
+		Ok(Arc::new(MoqBroadcastConsumer::standalone(
+			broadcast,
+			self.consumer.driver.clone(),
+		)))
 	}
 
 	/// The session's bandwidth allocator, used to divide the connection's send

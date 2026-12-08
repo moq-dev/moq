@@ -135,12 +135,13 @@ enum Handed {
 
 impl Following {
 	pub(super) fn new(consumer: Consumer, path: Path, identity: Option<Identity>, follow: Follow) -> Self {
+		let unseen = consumer.has_router();
 		Self {
 			consumer,
 			path,
 			identity,
 			follow,
-			unseen: false,
+			unseen,
 			resolving: None,
 			last: None,
 			handed: Handed::Nothing,
@@ -199,6 +200,17 @@ impl Following {
 					last.moved = None;
 					self.unseen = true;
 				}
+			}
+			if !self.unseen
+				&& self.follow.serving().is_none()
+				&& self.consumer.has_router()
+				&& self.handed == Handed::Live
+				&& let Some(last) = &self.last
+				&& last.broadcast.consume().poll_closed(waiter).is_ready()
+			{
+				self.end();
+				self.handed = Handed::Nothing;
+				return Poll::Ready(Ok(None));
 			}
 			if !self.unseen {
 				return Poll::Pending;

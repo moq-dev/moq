@@ -4206,6 +4206,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 			epoch: 0,
 			selected,
 			refused: false,
+			custom: false,
 		});
 		state.fronts.insert(
 			key,
@@ -4223,7 +4224,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 		path,
 		horizon: Horizon::default(),
 		pin: None,
-		watch,
+		backend: FrontBackend::Table { watch, seen: 0 },
 		request,
 		timers: consumer.timers.clone(),
 	});

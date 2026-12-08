@@ -89,9 +89,13 @@ A relay operator can lower the [hop-path cap](/bin/relay/cluster#topology) to
 limit the detours explored after a withdrawal. It drops longer paths while
 preserving route selection among those within the cap.
 
-A broadcast exists only while it is announced, in the same process and across
-a session: one that is created but never announced can be neither discovered
-nor requested. Retracting a route stops new requests from resolving through it
+In a routed origin, a broadcast is discovered and routed through its announcements:
+one that is created but never announced is not listed or routed by the origin's route
+table. On a single session, a reader can also call `Session::consume_broadcast`
+(`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
+directly for a named broadcast path without prior announcements or discovery, or attach
+a pluggable per-request `Router` (`origin::Config::with_router`) for custom routing
+without gossip. Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its
 last subscriber leaves. A graceful session close withdraws its announcements
 and waits up to one second for them to be delivered. An abort skips that.

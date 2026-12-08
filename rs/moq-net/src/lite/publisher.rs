@@ -195,6 +195,12 @@ impl Shared {
 		node: Option<crate::route::NodeName>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<origin::Consumer>> {
+		if origin.has_router() {
+			return Poll::Ready(Some(match node {
+				Some(node) => origin.with_node(origin::NodeFilter::Route { node }),
+				None => origin,
+			}));
+		}
 		let claim = origin.resolve(broadcast).zip(identity.cloned());
 		let Some(node) = node else {
 			// The node shows a peer's claim to the sessions it reaches before the session

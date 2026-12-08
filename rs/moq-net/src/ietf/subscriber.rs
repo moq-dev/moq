@@ -3371,7 +3371,7 @@ impl kio::Task for RunRoute {
 /// Serves one minted source's track requests, taken through its `broadcast` handler,
 /// until it closes: its namespace is retracted (`route` closes), the peer stops
 /// selecting its identity, nothing holds it any more, or the session dies.
-struct RunBroadcast {
+pub(super) struct RunBroadcast {
 	datagrams: broadcast::DatagramRequests,
 	this: Subscriber,
 	path: Path,
@@ -3387,13 +3387,14 @@ struct RunBroadcast {
 }
 
 impl RunBroadcast {
-	fn new(
-		this: Subscriber,
+	pub(super) fn new(
+		mut this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
 		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
+		this.validity = handlers.tracks.validity().clone();
 		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
@@ -3407,6 +3408,11 @@ impl RunBroadcast {
 			listening: None,
 			draining: false,
 		}
+	}
+
+	/// Close this broadcast's source when the session ends.
+	pub(super) fn close_source(&self) {
+		self.source.close();
 	}
 
 	/// The next track requested of the source, or `None` once the session is gone.
