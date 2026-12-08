@@ -58,4 +58,23 @@ describe("Timeline", () => {
 		timeline.push(4, caption("FOUR"));
 		expect(timeline.at(4)).toEqual(caption("FOUR"));
 	});
+
+	it("shows captions queued past a finish, then nothing once past the last", () => {
+		const timeline = new Timeline();
+		timeline.push(10, caption("A"));
+		timeline.push(12, caption("B"));
+		// The finish arrived when the other media had only reached 11.
+		timeline.finish(11);
+		expect(timeline.at(11.5)).toEqual(caption("A"));
+		expect(timeline.at(12)).toEqual(caption("B"));
+		expect(timeline.at(12.1)).toEqual({ rows: [] });
+	});
+
+	it("keeps the last caption up until the playhead passes a later finish", () => {
+		const timeline = new Timeline();
+		timeline.push(10, caption("A"));
+		timeline.finish(20);
+		expect(timeline.at(20)).toEqual(caption("A"));
+		expect(timeline.at(20.1)).toEqual({ rows: [] });
+	});
 });

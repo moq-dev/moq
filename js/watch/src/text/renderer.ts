@@ -490,9 +490,11 @@ export class Renderer {
 			} finally {
 				if (!effect.abort.aborted) {
 					// The publisher finished the track where the other media had reached when the finish
-					// arrived. A subscription that ended or failed takes the caption down at once.
-					const at = finished ? this.sync.out.timestamp.peek() : this.sync.now();
-					feed.end(at?.asSecs() ?? 0);
+					// arrived, which can be behind the captions queued ahead of it (the text track has the
+					// highest priority), so those still show. A subscription that ended or failed takes the
+					// caption down at once.
+					if (finished) feed.finish(this.sync.out.timestamp.peek()?.asSecs() ?? 0);
+					else feed.end(this.sync.now()?.asSecs() ?? 0);
 				}
 			}
 		});

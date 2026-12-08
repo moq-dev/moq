@@ -88,6 +88,19 @@ describe("cea608 feed", () => {
 		expect(lines(feed, end + 3)).toEqual([]);
 	});
 
+	it("still shows the captions queued ahead of a finish", () => {
+		const feed = new Feed("CC1");
+		play(feed, 10, rollUp(1, "FIRST"));
+		// A carriage return, then the last row at 12 s.
+		feed.frame(11.9, pairs(0x14, 0x2d));
+		feed.frame(12, text("LAST"));
+		// The text track's finish arrived when the other media had only reached 11 s.
+		feed.finish(11);
+		expect(lines(feed, 11.5)).toEqual(["FIRST"]);
+		expect(lines(feed, 12)).toEqual(["FIRST", "LAST"]);
+		expect(lines(feed, 12.1)).toEqual([]);
+	});
+
 	it("takes the channel from `channel` alone", () => {
 		expect(of({ channel: "CC3", label: "English" })).toBe("CC3");
 		expect(of({ channel: "CC2", label: "CC1" })).toBe("CC2");

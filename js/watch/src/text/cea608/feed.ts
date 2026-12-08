@@ -38,7 +38,17 @@ export class Feed {
 		if (changed) this.timeline.push(time, this.decoder.caption());
 	}
 
-	/** No frame follows: show nothing from `time` on, keeping the captions due before it. */
+	/**
+	 * The publisher finished the track: show the captions already queued, then nothing once the
+	 * playhead passes both `time` and the last of them.
+	 */
+	finish(time: number): void {
+		this.decoder.reset();
+		this.#broken = false;
+		this.timeline.finish(time);
+	}
+
+	/** The subscription ended or failed: show nothing from `time` on, keeping the captions due before it. */
 	end(time: number): void {
 		this.decoder.reset();
 		this.#broken = false;

@@ -16,6 +16,8 @@ export class Timeline {
 	// Sorted by time. Of the entries due at the last `at`, only the one showing and the one before it
 	// are kept, so a playhead stepping back (a playout delay that grew) still finds what showed there.
 	#entries: { time: number; caption: Caption }[] = [];
+	// Where the track finished, if it has.
+	#finish: number | undefined;
 
 	/** Show `caption` from `time`, in seconds on the media clock, until a later entry. */
 	push(time: number, caption: Caption): void {
@@ -40,11 +42,21 @@ export class Timeline {
 	}
 
 	/**
+	 * No caption follows: show nothing once the playhead passes both `time` and the last queued
+	 * caption, so captions queued ahead of `time` still show and the last one still comes down.
+	 */
+	finish(time: number): void {
+		this.#finish = time;
+	}
+
+	/**
 	 * The caption showing at `now`, dropping all but the last of the ones it replaced. Empty before
-	 * the first is due.
+	 * the first is due, and once past a finish.
 	 */
 	at(now: number): Caption {
 		const entries = this.#entries;
+		const last = entries.at(-1);
+		if (this.#finish !== undefined && now > Math.max(this.#finish, last?.time ?? 0)) return EMPTY;
 		let due = 0;
 		while (due < entries.length && entries[due].time <= now) due++;
 		if (due === 0) return EMPTY;
