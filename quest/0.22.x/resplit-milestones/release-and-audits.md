@@ -18,9 +18,9 @@ Follow the shared rubric and mechanical rules in
 `0.22.0` already merged into `release` in
 [moq-dev/moq#10834](https://github.com/moq-dev/moq/pull/10834) (`c17e69b04d`);
 [moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802) is the
-post-publication PR targeting `main` that sets `version.json`
-`phase = "additive"` and updates the smoke clients. Once `#10802` merges to
-`main`:
+post-publication PR targeting `main` that set `version.json`
+`phase = "additive"` and updated the smoke clients; it merged on 2026-12-07.
+Then:
 
 1. **Retire or reconcile legacy cut artifacts from `#10802`:**
    - First create `/quest/0.24.0/cycle-cut.md` (below), and if `quest/m4/` or

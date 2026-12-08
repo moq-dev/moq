@@ -19,7 +19,7 @@ disabled later attempts on that ring. #3224 also filled the SQE `buf_index`
 with a raw-SQE adapter because the `io-uring` crate did not expose it for
 this opcode; check the current crate first.
 
-The TX pool grows lazily, and its slot payload allocations (`TxSlot::new` in `rs/moq-uring/src/udp.rs`) stay stable across `Vec` growth; coordinate buffer-registration and lease ownership with [slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md). If zero-copy send wins, registering those allocations lets send SQEs reference fixed buffers and can reduce repeated page accounting on the large-train path.
+The TX pool grows lazily, but its buffers are `Vec<u8>` handed out by lease (`TxBuf` derefs to `&mut Vec<u8>` in `rs/moq-uring/src/udp.rs`, so a holder can regrow it, and checkout swaps in a fresh allocation whenever the returned capacity differs), not permanently stable allocations; only the receive pool owns `Box<[u8]>`. Registration needs storage the lease cannot regrow or replace (such as a boxed slice owned by the slot), so it follows the transmit buffer contract [slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md) settles. If zero-copy send wins, registering those allocations lets send SQEs reference fixed buffers and can reduce repeated page accounting on the large-train path.
 
 #### Proposal
 

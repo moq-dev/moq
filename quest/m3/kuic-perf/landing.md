@@ -51,7 +51,7 @@ Guidance, for the implementer to confirm against the tree:
   pinned runners) rather than pinning a dedicated repository runner (rejected:
   pinning a dedicated per-repo runner; deleting this quest in favor of
   `batch-count.md` alone). Instruction builds export `MBX_DISABLE=1`
-  (`sh/rs/instructions.sh:40`, per `rs/kuic/AGENTS.md:8`), so shared `mbx`
+  (`sh/rs/instructions.sh:41`, per `rs/kuic/AGENTS.md:8`), so shared `mbx`
   caches never serve them: a `public` host that lacks a kept local
   `target/instructions` worktree pays a cold two-sided fat-LTO build (a few
   minutes to ~10 minutes depending on runner load), while a host that happens
@@ -70,7 +70,7 @@ Guidance, for the implementer to confirm against the tree:
   2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0-urgent`
   filing only for the specific rows and instruction increases covered by an
   accepted cost decision posted by a write-access maintainer (in a PR review or
-  comment, never plain PR body text, per `rs/kuic/AGENTS.md:11`);
+  comment, never plain PR body text; this decision's own rule, refining `rs/kuic/AGENTS.md:11`'s "accepted by a maintainer on the PR");
   any row over the bound beyond its accepted allowance, or any unaccepted row,
   still fails the workflow and files a `0-urgent` quest (rejected: skipping
   the whole landing on any acceptance marker; filing `0-urgent` even on

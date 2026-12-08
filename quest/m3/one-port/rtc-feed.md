@@ -115,4 +115,4 @@ and `RefUnwindSafe` on `moq_webrtc::Server` and preserving
 drop the `phase = "api"` wait (rejected: waiting for `phase = "api"` to re-land
 an accidental break).
 
-Public API: additive (`Server::feed` in `moq-webrtc`). Wire: none.
+Public API: additive (`Server::feed` in `moq-webrtc`, plus possibly a separate fallible `Demux` accessor in `moq-tokio`). Wire: none.

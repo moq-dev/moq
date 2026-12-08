@@ -26,8 +26,8 @@ of the cut that ships it (`sh/version.py`).
 The smoke client moves here rather than with
 [C consumers](/quest/m3/c/consumers.md) because it checks a published archive,
 and the generated one publishes only after that quest (decided 2026-10-31).
-The move also takes the client off `moq_origin_announced_broadcast` onto the
-generated `request`/`follow` (the other four smoke clients already migrated).
+The move also takes the client from hand-written libmoq's `moq_origin_follow`
+onto the generated `request`/`follow` (the other four smoke clients already migrated).
 
 ## Required
 
