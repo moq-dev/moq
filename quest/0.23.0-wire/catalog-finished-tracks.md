@@ -71,9 +71,10 @@ Publisher (`rs/moq-mux`):
   duration). An importer that cannot know a track's end (raw H.264 frames carry
   no duration) leaves its entry listed without a window, as today, rather than
   guessing one.
-- `rs/moq-mux`'s MSF conversion lists a finished entry with `isLive: false`, or
-  leaves it out of the MSF catalog, so MSF readers never pick a finished track
-  over its live replacement.
+- `rs/moq-mux`'s MSF conversion leaves a finished entry out of the MSF catalog,
+  so MSF readers never pick a finished track over its live replacement
+  (`js/watch/src/msf.ts` selects an MSF track without reading `isLive`, so
+  marking it `isLive: false` would not stop that).
 
 Player (`js/watch`):
 
