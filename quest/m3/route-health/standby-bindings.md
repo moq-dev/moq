@@ -27,8 +27,8 @@ language wrapper's origin constructor/config. Wire: none.
 
 ## Waiting
 
-- Maintainer (action): open the API or wire phase before this lands. Check: `version.json`'s
-  `"phase"` is `"api"` or `"wire"`.
+- Maintainer (action): open the breaking phase before this lands. Check: `version.json`'s
+  `"phase"` is `"breaking"`.
 
 ## Related
 

@@ -10,7 +10,7 @@ Non-goals: dropping MPEG-TS or any other container/gateway; changing `moq-mux` p
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning): ✅ keep all containers and gateways and prune MPEG-TS and `moq-mux` test bloat (rejected: dropping MPEG-TS, SRT, RTSP, MKV, or FLV/RTMP; keeping only fMP4).
 
-Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ pure-TS unit tests (`schedule`, `health`, `psi`, `mux_rate`, `step`, `video`, `video_timing`, and non-MoQ parser/muxer unit tests) move to `kodecs-mpegts` and consolidate there ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)); this quest runs after [kodecs-mpegts](/quest/0.22.x-later/kodecs-mpegts.md) lands to prune the remaining MoQ-TS integration tests, non-TS container tests, and `test/ts/`.
+Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ pure-TS unit tests (`schedule`, `health`, `psi`, `mux_rate`, `step`, `video`, `video_timing`, and non-MoQ parser/muxer unit tests) move to `kodecs-mpegts` and consolidate there ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)); this quest runs after [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) lands to prune the remaining MoQ-TS integration tests, non-TS container tests, and `test/ts/`.
 
 Baseline (2026-11-28, before `kodecs-mpegts` extraction):
 
@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - moves pure-TS unit tests out of `moq-mux` first
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves pure-TS unit tests out of `moq-mux` first
