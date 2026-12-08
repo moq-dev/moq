@@ -30,6 +30,8 @@ bytemuck = { version = "1", default-features = false, features = ["derive", "ext
 bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 chrono = { version = "0.4", features = ["serde"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
+clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
@@ -63,7 +65,7 @@ memchr = { version = "2" }
 mio = { version = "1", features = ["net", "os-ext"] }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-bigint = { version = "0.4" }
-num-complex = { version = "0.4" }
+num-complex = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128"] }
@@ -119,6 +121,8 @@ bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
+clack-extensions = { version = "0.2", default-features = false, features = ["audio-ports", "clack-host", "clack-plugin", "latency"] }
+clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
@@ -154,7 +158,7 @@ memchr = { version = "2" }
 mio = { version = "1", features = ["net", "os-ext"] }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-bigint = { version = "0.4" }
-num-complex = { version = "0.4" }
+num-complex = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128"] }

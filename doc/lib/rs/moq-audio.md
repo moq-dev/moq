@@ -1,6 +1,6 @@
 ---
 title: moq-audio
-description: Native audio capture, codecs, playback, and echo cancellation
+description: Native audio capture, filters, codecs, playback, and echo cancellation
 ---
 
 # moq-audio
@@ -20,6 +20,7 @@ capture or playback is enabled.
 | `decode` | Opus (up to 7.1), PCM, and AAC-LC (mono or stereo) back to PCM, resampled to the rate you want. On macOS and iOS, AudioToolbox adds HE-AAC v1 and v2, multichannel AAC, AC-3, E-AC-3, MP3, and FLAC. On Windows, Media Foundation adds HE-AAC v1 and v2 that the AudioSpecificConfig signals and multichannel AAC-LC (Windows N needs the Media Feature Pack for these; mono and stereo AAC-LC always decodes in software there) |
 | `playback` | One output device mixing every track in a call, with click-free volume ramps, each track's received audio stretched onto the caller's clock (`Sink::due`) |
 | `playout` | Plays a decoded track on a shared presentation clock beside its video, as `moq play` does: the [jitter rules](/concept/audio-jitter) a native player follows, into a bus or (with `playback`) a device |
+| `filter` | Per-source chains of noise suppression (WebRTC's, then RNNoise), noise gate, compressor, lookahead limiter, ducking, and third-party CLAP and VST3 plugins |
 | `aec` | Acoustic echo cancellation (a port of WebRTC's) for caller-supplied PCM or the built-in devices |
 | `bus` | Routes sources into several mixes, each with its own meter and mix-minus, advanced on the caller's clock |
 
@@ -37,6 +38,18 @@ stereo, and more discrete channels, and echo cancellation sees only the
 delivered inputs. To keep all n channels, set `capture::Config::channels` to
 n and encode with `Layout::Discrete(n)`. The bindings and JS don't expose capture configuration; when
 they do, inputs map to the same non-empty list of zero-based channels.
+
+A capture's `filter::Chain` runs before its readers split off, so the bus and
+the source's own track both carry the filtered sound; gain and mute stay in the
+bus strip. Change the chain while capture runs: a filter that keeps its place
+keeps its state, so dragging a threshold resets nothing. Ducking turns music
+down while another chain's output (the microphone's) is active. Each plugin
+runs in its own `moq-audio-plugin-host` process (the `plugin-host` feature), and
+the capture never waits on it: a block the plugin answers late passes through
+unfiltered, and a plugin that crashes, hangs, or keeps missing is bypassed and
+reported as failed. Noise suppression and the limiter delay the source by 20 ms
+and 5 ms, and a plugin by at least 20 ms plus the delay it reports for its own
+processing; the capture timestamps account for it.
 
 The bus owns no clock: whoever owns the audio clock, such as a program
 clock on `kio::clock` or a device callback, advances its one driver by the
@@ -119,7 +132,21 @@ cargo add moq-audio --features playback
 cargo add moq-audio --features capture,playback  # Built-in devices; Linux: cpal links libasound
 cargo add moq-audio                               # PCM echo processing needs no device feature
 cargo add moq-audio --features capture,pipewire
+cargo add moq-audio --features plugin-host        # Plugins: also ship a host program, below
 ```
+
+Cargo never builds a dependency's programs, so an app loading plugins ships
+their host one of two ways. Install `moq-audio-plugin-host` at the same
+version as the app's `moq-audio` (their pipe protocol is not versioned) and
+place it beside the app's executable, where `filter::plugin::Host::default()` looks:
+
+```bash
+cargo install moq-audio --version "=$MOQ_AUDIO_VERSION" --features plugin-host --bin moq-audio-plugin-host --root dist
+```
+
+Or ship one executable: point `filter::plugin::Host::new(std::env::current_exe()?)`
+with an argument such as `--plugin-host` at the app itself, and have its `main`
+call `filter::plugin::serve()` first thing when it sees that argument.
 
 `pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 

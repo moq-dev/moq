@@ -193,10 +193,10 @@ macos-test:
         -E 'test(/^render::renderer::tests::(the_metal_import_matches_the_cpu_path|imports_survive_decoder_pool_recycling)$/)'
     finish
 
-# Compile and lint the capture and playback features, which the default check skips.
+# Compile and lint the capture, playback, and plugin host features, which the default check skips.
 [positional-arguments]
 capture *args:
-    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@" -- -D warnings
+    bash sh/local.sh cargo clippy --locked -p moq-video -p moq-audio --all-targets --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@" -- -D warnings
 
 # kixel-net and moq-net without their `async` feature: the libs, tests, and (under CI_STRICT, as for `lint`) docs.
 no-async:
@@ -212,12 +212,16 @@ net-fuzz:
 media-defaults:
     bash sh/local.sh cargo clippy --locked -p moq-audio -p moq-video --tests -- -D warnings
 
-# The capture and playback tests drive synthetic devices, so they need no hardware.
+# Build the `test_plugins` example library that the plugin host's tests load.
+# nextest never builds examples, so every test run with `moq-audio/plugin-host` builds it first.
+test-plugins:
+    bash sh/local.sh cargo build --locked -p moq-audio --example test_plugins
 
-# Test the capture and playback features, which the default test pass skips.
+# Test the capture, playback, and plugin host features, which the default test pass skips.
+# The capture and playback tests drive synthetic devices, so they need no hardware.
 [positional-arguments]
-capture-test *args:
-    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback "$@"
+capture-test *args: test-plugins
+    just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/plugin-host "$@"
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
 # first); without one the tests skip, or fail under CI_STRICT.
