@@ -20,10 +20,10 @@ Public API: none. Wire and stored format: none beyond archive-skip-ranges.
 
 ## Waiting
 
-- Maintainer: How should a v2 object's holes answer once the strict rule lands? v2 objects record no skips, and recorders keep writing v2 until [archive-write-v3](/quest/0.23.0-wire/archive-write-v3.md) flips the default in the wire phase (a stored-format change is a wire change by RELEASE.md). On timed tracks every hole is a publisher skip, so answering v2 holes `NotFound` regresses moq-mux, moq-audio, and moq-transcode replays until then, which the strict decision on [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006) said must not happen where upstream did skip.
-  - Land strict with the default flip (Recommended) - move this quest to `0.23.0-wire` and require archive-write-v3, so strict answers ship only when recordings carry skips; nothing regresses, but the live-vs-historical divergence on v2 objects stays until the wire phase
-  - Strict only on v3 objects - v3 objects answer strictly now; v2 objects keep today's answers (live `Skipped`, historical `NotFound`), so the divergence this quest fixes remains on every v2 archive
-  - Strict everywhere now - v2 holes read `NotFound` live and historical, regressing timed-track replays until the wire-phase flip
+- Maintainer: How should holes in v2 objects answer once the strict rule lands? v2 objects record no skips, and recorders keep writing v2 until [archive-write-v3](/quest/0.23.0-wire/archive-write-v3.md) flips the default in the wire phase (a stored-format change is a wire change by RELEASE.md), so every production archive is v2 until then, and archives recorded before the flip stay v2 afterwards. On timed tracks every hole is a publisher skip, so `NotFound` regresses moq-mux, moq-audio, and moq-transcode replays of those archives, and `Live::end` today answers a v2 tail `Skipped` (`rs/moq-archive/src/consumer/track.rs`). The strict decision on [moq-dev/moq#11006](https://github.com/moq-dev/moq/pull/11006) says replays must not regress where upstream did skip.
+  - Strict only on v3 objects (Recommended) - v3 objects answer strictly; v2 objects keep today's answers (live `Skipped`, historical `NotFound`), so no existing recording regresses and this quest and hls-archive-vod stay in `0.22.x`, but the live-vs-historical divergence remains on v2 archives
+  - Strict everywhere - v2 holes read `NotFound` live and historical, regressing timed-track replays of every v2 archive, including those recorded before the flip
+  - Land with the default flip - move this quest, and hls-archive-vod which requires it, to `0.23.0-wire` behind archive-write-v3; v2 archives still need one of the answers above afterwards
 
 ## Required
 
