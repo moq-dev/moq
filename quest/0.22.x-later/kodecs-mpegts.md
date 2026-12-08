@@ -35,7 +35,6 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 
 - [Drop mpeg2ts dependency and From impl from moq-mux](/quest/0.23.0/drop-mpeg2ts.md) - removes the remaining `mpeg2ts` dependency and public `From<mpeg2ts::Error>` impl in `phase = "api"`
 - [Fix semantic TS import corruption, unbounded SI, and broadcast resilience](/quest/m3/ts-import-bugs/README.md) - ready `m3` PRs land before extraction starts
-- [Fix semantic TS export T-STD, table repeat, SCTE-35, and blackout bugs](/quest/m3/ts-export-bugs/README.md) - ready `m3` PRs land before extraction starts
 - [TS SI tables repeat on the schedule's grid](/quest/m3/ts-si-grid.md) - ready `m3` PR lands before extraction starts
 - Harden TS passthrough memory, stall shedding, warm stitch, and follower priming (ts-passthrough-hardening, landed in #10986) - ready `m3` PR lands before extraction starts
 - [Simplify TS import shell clocks, multiplex health wiring, and modules](/quest/m4/ts-simplify-import.md) - MoQ shell remainder after pure-TS clock/health consolidation moves to `moq-dev/kodecs#219`

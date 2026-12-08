@@ -3229,7 +3229,8 @@ export class Publisher {
 					closed?.catch(() => {});
 					break;
 				}
-				pendingRead ??= hooks.readGroupFrame(group, compress, 0, options.meta);
+				// From the requested start, so a reader its copy shed below it boards from there.
+				pendingRead ??= hooks.readGroupFrame(group, compress, startFrame, options.meta);
 				closed ??= stream.closed.then(() => undefined);
 				let disposeStop: Dispose | undefined;
 				let outcome: Awaited<ReturnType<typeof hooks.readGroupFrame>> | undefined | typeof stopWake;
@@ -3253,7 +3254,10 @@ export class Publisher {
 					// at, so this publisher can't serve the range at all. FINning here
 					// would claim an empty group under that index; reset so it reads
 					// as the gap it is.
-					if (!reached) throw new Error(`group ended before frame ${startFrame}`);
+					// The read skips the frames below the start itself, so the group's own frame count says
+					// whether it got there, whatever a copy that shed its prefix still holds.
+					if (!reached && group.frameCount < startFrame)
+						throw new Error(`group ended before frame ${startFrame}`);
 					whole = true;
 					break;
 				}

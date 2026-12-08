@@ -21,4 +21,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - moves pure-TS scheduling and packetization out of `export.rs` first
-- [Fix semantic TS export T-STD, table repeat, SCTE-35, and blackout bugs](/quest/m3/ts-export-bugs/README.md) - lands behavioral fixes before restructuring

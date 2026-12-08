@@ -27,6 +27,16 @@ and run the producer alongside them. They share samples and capture timestamps;
 a slow reader loses only its own expired audio. Dropping the producer releases
 the device, and a device failure ends every reader with the same error.
 
+A device opens at a format a bus or encoder can remix: its default when that
+is mono or stereo, else its mono or stereo format at another rate, else its
+first two inputs as stereo. `capture::Config::inputs` picks other inputs, such
+as `capture::Inputs::stereo(2, 3)` for the inputs an audio interface labels 3
+and 4: channels count from zero, so a UI adds 1. One input delivers mono, two
+stereo, and more discrete channels, and echo cancellation sees only the
+delivered inputs. To keep all n channels, set `capture::Config::channels` to
+n and encode with `Layout::Discrete(n)`. The bindings and JS don't expose capture configuration; when
+they do, inputs map to the same non-empty list of zero-based channels.
+
 The bus owns no clock: whoever owns the audio clock, such as a program
 clock on `kio::clock` or a device callback, advances its one driver by the
 frames that clock moved, so tests step it on virtual time. Each mix sums only

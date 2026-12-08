@@ -39,7 +39,6 @@ use super::{Layout, Samples, channel, unstamped};
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
-const DEFAULT_CHANNELS: u32 = 2;
 
 /// The stream still captures video, so ask for the smallest, slowest frame we
 /// can and never read it.
@@ -77,7 +76,7 @@ impl SystemAudio {
 	pub(super) fn format(sample_rate: Option<u32>, channels: Option<u32>) -> Layout {
 		Layout {
 			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
-			channels: channels.unwrap_or(DEFAULT_CHANNELS),
+			channels: channels.unwrap_or(super::LOOPBACK_CHANNELS),
 		}
 	}
 
