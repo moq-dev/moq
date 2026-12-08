@@ -102,8 +102,9 @@ Then:
        - Post-publication proofs whose artifacts `<v>` just shipped (such as
          `c-publish.md`) -> `<v>.x/release/` (dropping their cut `Required`).
        - Patch-safe non-breaking work and recurring audits -> `<v>.x` or
-         `<v>.x-later` by importance (updating each audit's next-run recurrence
-         to `<v+2>.0` requiring `/quest/<v+2>.0/cycle-cut.md`).
+         `<v>.x-later` by importance (updating each audit's and
+         `vendor-sync/README.md`'s next-run recurrence to `<v+2>.0` requiring
+         `/quest/<v+2>.0/cycle-cut.md`).
        - Breaking API work (including `c-retire.md`, preserving its existing
          `c-publish.md` `Required` link as rewritten by `quest mv` or omitting
          it once `c-publish.md` has finished, and dropping the finished cut

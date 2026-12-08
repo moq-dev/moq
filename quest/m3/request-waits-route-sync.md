@@ -20,7 +20,7 @@ Public API: none expected (a behavior change). Wire: none.
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to decide whether `origin::Consumer::request` holds every local answer until route sync, holds only a refusal or costlier local route, or answers at once and moves to a cheaper peer route once synced; weigh the first two against `rs/moq-net/AGENTS.md`'s "a relay never blocks on peers" rule (`poll_ok` already waits for sync on `Unroutable`), and update Goal and Guidance to the chosen rule (verify: chosen rule is recorded in Plan and this wait is deleted).
+- Maintainer (action): run a dedicated `/quest-plan` session to decide whether `origin::Consumer::request` holds every local answer until route sync, holds only a refusal or costlier local route, or answers at once and moves to a cheaper peer route once synced (which must then also say how a local refusal before sync recovers, since an immediate `Unroutable` ends the request, or keep the downstream workaround and narrow the Goal); weigh the first two against `rs/moq-net/AGENTS.md`'s "a relay never blocks on peers" rule (`poll_ok` already waits for sync on `Unroutable`), and update Goal and Guidance to the chosen rule (verify: chosen rule is recorded in Plan and this wait is deleted).
 
 ## Closes
 
