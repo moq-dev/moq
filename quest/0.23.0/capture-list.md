@@ -204,6 +204,3 @@ other 0.22 additive re-lands in
 
 - Maintainer (action): open the API or wire phase before this re-lands. Check: `version.json`'s
   `"phase"` is `"api"` or `"wire"`.
-
-## Related
-

@@ -31,6 +31,7 @@ class Interrupted(Exception):
         super().__init__(signum)
         self.signum = signum
 
+
 CONFIG = """
 context.properties = {
     core.daemon = true

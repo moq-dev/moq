@@ -403,11 +403,9 @@ mod tests {
 	/// its own runs until the last one exits.
 	#[test]
 	fn flatpak_sandboxes_are_found_by_app_id_and_live_pid() {
-		let nanos = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_nanos();
-		let dir = std::env::temp_dir().join(format!("moq-audio-flatpak-{}-{nanos}", std::process::id()));
+		// A random name, from the standard library's randomly seeded hasher.
+		let unique = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0u8);
+		let dir = std::env::temp_dir().join(format!("moq-audio-flatpak-{unique:016x}"));
 		// Fails rather than reuse a directory left by another run.
 		std::fs::create_dir(&dir).unwrap();
 		let record = |instance: &str, app: &str, pid: u32| {
