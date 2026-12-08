@@ -799,10 +799,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		match self.pcr_pid {
 			Some(pid) => {
 				if let Some(since) = self.unclocked_since.take()
-					&& let Some(&sample) = packet.pcrs.get(&pid.as_u16())
-					&& sample.at - PCR_OFFSET >= since
+					&& let Some(&pcr) = packet.pcrs.get(&pid.as_u16())
+					&& pcr.sample.at - PCR_OFFSET >= since
 				{
-					self.place_pcr(sample.ticks, sample.at - PCR_OFFSET)?;
+					self.place_pcr(pcr.sample.ticks, pcr.sample.at - PCR_OFFSET)?;
+					// SI between this PCR and the next ages from it, as it would had the PMT come first.
+					self.si.pcr(pcr.sample.ticks, pcr.count);
 				}
 			}
 			None => {

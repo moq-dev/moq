@@ -743,7 +743,9 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 		}
 		// A corrupt section is dropped before anything reads it, so the last good generation
 		// stays, and a rebuilt SDT's fresh CRC never certifies corruption the source's flags.
-		if (long_form(&section) || table_id == TOT) && !psi::crc_ok(&section) {
+		// EN 300 468 defines every table_id 0x40-0x6F long-form, so one whose syntax bit reads
+		// clear is checked too: its CRC covers that bit.
+		if (long_form(&section) || matches!(table_id, 0x40..=0x6F | TOT)) && !psi::crc_ok(&section) {
 			return Fold::Corrupt;
 		}
 		// A next-version section (current_next_indicator clear) describes a future
@@ -789,6 +791,16 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 	/// generation, less than the largest of the `SI_PIDS × 256` tables holds once the capture
 	/// is over (checked at compile time beside [`SECTION_COST`]).
 	fn enforce(&mut self) -> Option<u16> {
+		if self.retained <= BUDGET {
+			return None;
+		}
+		// Generations the clock already retired still count until the next flush expires them,
+		// and refusing over them would refuse a table the live SI fits beside.
+		for entry in self.entries.values_mut() {
+			let before = entry.retained;
+			entry.expire(self.now);
+			self.retained = self.retained - before + entry.retained;
+		}
 		if self.retained <= BUDGET {
 			return None;
 		}
@@ -1030,6 +1042,24 @@ mod tests {
 		assert!(catalog.snapshot().ext.mpegts.si.is_empty());
 	}
 
+	/// A PCR the PMT names only after it arrived still starts the SI clock.
+	#[kio::test]
+	async fn a_pcr_before_its_pmt_places_si() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
+		)
+		.unwrap();
+		let mut import = super::super::Import::new(broadcast, catalog.reserve());
+		let mut mux = Mux::default();
+		mux.packet(0x1ff, Flags::pcr(0));
+		mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x1ff, &[], 0);
+		mux.section(0x11, &psi::section(0x42, 1, 0, 0, 0, &[0, 1, 0xff]));
+		import.decode(&std::mem::take(&mut mux.out)).unwrap();
+		assert!(catalog.snapshot().ext.mpegts.si.contains_key(&0x11));
+	}
+
 	/// A section failing its CRC-32 is damage on its SI PID's row, and never reaches the
 	/// capture.
 	#[kio::test]
@@ -1195,6 +1225,11 @@ mod tests {
 		let nit = &capture.entries[&(0x10, 0x40)];
 		assert!(nit.pending.is_empty());
 		assert_eq!(nit.active[&Identity::Sub { ext: 1, scope: 0 }].sections[&0], good);
+		// A long-form table whose syntax bit was damaged clear is still checked.
+		let mut short = section(0x42, 1, 0, 0).to_vec();
+		short[1] &= 0x7f;
+		assert_eq!(capture.section(0x11, short.into(), input.count), Fold::Corrupt);
+		assert!(!capture.entries.contains_key(&(0x11, 0x42)));
 
 		let tot = |utc: u8| {
 			let mut tot = vec![0x73, 0x70, 11, 0xe7, 0x7b, 0x12, 0x00, utc, 0xf0, 0x00];
@@ -1326,6 +1361,26 @@ mod tests {
 		assert!(!si.contains_key(&0x12), "the refused table is retracted");
 		assert!(si[&0x10].contains_key(&0x40), "the others carry on");
 		assert!(!capture.entries[&(0x10, 0x40)].active.is_empty());
+	}
+
+	/// SI the clock retired, though no flush has expired it yet, never gets a live table refused.
+	#[kio::test]
+	async fn retired_si_expires_before_the_budget_refuses_a_table() {
+		let (mut capture, _) = capture();
+		let mut input = Input::new(&mut capture);
+		let body = vec![0; 4000];
+		let per = GENERATION_COST + SECTION_COST + 12 + body.len();
+		let mut id = 0;
+		while capture.retained + per <= BUDGET {
+			id += 1;
+			input.section(&mut capture, 0x12, psi::section(0x4e, id, 0, 0, 1, &body).into());
+		}
+		input.to(&mut capture, Duration::from_secs(120));
+		// Over budget counting the retired EIT, within it once that expires.
+		input.section(&mut capture, 0x10, psi::section(0x40, 1, 0, 0, 0, &body).into());
+		assert!(capture.entries.values().all(|entry| !entry.refused));
+		assert!(capture.entries[&(0x12, 0x4e)].active.is_empty());
+		check_retained(&capture);
 	}
 
 	#[kio::test]
