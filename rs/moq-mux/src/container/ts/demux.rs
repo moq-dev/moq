@@ -36,7 +36,7 @@ pub(super) struct Demux {
 	pat_crc_error: u64,
 	/// The latest PCR on each PID, so a program whose PMT names its clock starts from the PCR
 	/// already seen. The 13-bit PID namespace bounds it.
-	pcrs: HashMap<u16, Sample>,
+	pcrs: HashMap<u16, Pcr>,
 	/// Reassemblers for the standalone SI PIDs, when anything reads them.
 	si: Option<HashMap<u16, SectionReassembler>>,
 	/// The SI sections the current packet completed.
@@ -59,7 +59,15 @@ pub(super) struct Packet<'a> {
 	/// The SI sections this packet completed.
 	pub sections: &'a [Bytes],
 	/// The latest PCR on each PID, through this packet.
-	pub pcrs: &'a HashMap<u16, Sample>,
+	pub pcrs: &'a HashMap<u16, Pcr>,
+}
+
+/// A PID's latest PCR.
+#[derive(Clone, Copy)]
+pub(super) struct Pcr {
+	pub sample: Sample,
+	/// [`Packet::count`] of the packet carrying it.
+	pub count: u64,
 }
 
 impl Demux {
@@ -101,9 +109,12 @@ impl Demux {
 		{
 			self.pcrs.insert(
 				pid,
-				Sample {
-					at: offset + PCR_OFFSET,
-					ticks,
+				Pcr {
+					sample: Sample {
+						at: offset + PCR_OFFSET,
+						ticks,
+					},
+					count: self.packets,
 				},
 			);
 		}

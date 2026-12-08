@@ -12,8 +12,9 @@
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
-//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   system audio via ScreenCaptureKit on macOS, WASAPI process loopback on
+//!   Windows, or PipeWire on Linux (with `pipewire`), or one application's
+//!   audio on Windows or Linux (with `pipewire`). `capture::Source` picks
 //!   between them, and `capture::devices` and `capture::apps` list the inputs
 //!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:

@@ -17,6 +17,7 @@ pub(in super::super) fn successor(
 		// that takes the group over, which continues this reader too. One on a copy still
 		// arriving waits on that copy, which the reader takes instead.
 		if state
+			.copies
 			.holds
 			.get(&key)
 			.is_some_and(|held| held.iter().any(|copy| copy.is_read_by(reader) || copy.is_aborted()))
@@ -379,7 +380,7 @@ pub(in super::super) fn first_open(
 /// end that is not reached yet does not count: an idle copy's largest is still only what
 /// its ended feed left.
 pub(super) fn largest_live(state: &TrackState, waiter: &kio::Waiter) -> Poll<()> {
-	match state.feed.is_live() || state.outcome.is_final() || state.largest_settled() {
+	match state.upstream.feed.is_live() || state.outcome.is_final() || state.largest_settled() {
 		true => Poll::Ready(()),
 		false => {
 			state.watch_tail(waiter);
@@ -446,7 +447,7 @@ impl Drop for Hold {
 		let Ok(mut state) = track.write() else {
 			return;
 		};
-		if let btree_map::Entry::Occupied(mut holds) = state.holds.entry(self.key) {
+		if let btree_map::Entry::Occupied(mut holds) = state.copies.holds.entry(self.key) {
 			if let Some(at) = holds.get().iter().position(|held| held.is_copy(&self.arriving)) {
 				holds.get_mut().swap_remove(at);
 			}

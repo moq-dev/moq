@@ -561,7 +561,8 @@ multicast:
 ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
-# Run moq-audio's ignored output-device tests against a private PulseAudio null sink.
+# Run moq-audio's ignored device tests: output devices against a private PulseAudio
+# null sink, then system and per-application capture against a private PipeWire.
 audio-devices:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -569,6 +570,8 @@ audio-devices:
     trap 'rm -rf "$dir"' EXIT
     python3 test/lib/pulse.py --dir "$dir/run" -- \
         just rs test -p moq-audio --features capture,playback,pulseaudio --run-ignored only -E 'not test(/benchmark_/)'
+    python3 test/lib/pipewire.py --dir "$dir/pw" -- \
+        just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
 
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
 # crate's own tests instead. See the README in each rs/<crate>/fuzz/.

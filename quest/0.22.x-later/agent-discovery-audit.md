@@ -70,20 +70,30 @@ as an issue or a quest, and record the counts below for the next run.
 
 ### Next run
 
-Starts after the release cut merges and every package version the run
-installs (crates.io and npm, including `@moq/libav`,
-[#10476](https://github.com/moq-dev/moq/issues/10476)) is published; when this
-run finishes, re-gate the quest on the next cut. It recurs until the maintainer
-drops it.
+Starts after a release publishes and every package version the run installs
+(crates.io and npm, including `@moq/libav`,
+[#10476](https://github.com/moq-dev/moq/issues/10476)) is live. Do **not** add a
+`## Required` link to recurring `/quest/0.22.x/release/cut.md` (which stays open
+for the entire `0.22.x` line and would permanently deadlock this quest). Instead,
+when a run finishes, update `## Waiting` to name the next published release tag
+and maintainer VM/credential provisioning. It recurs until the maintainer drops
+it.
+
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ replace the
+recurring `cut.md` gate with a published-release trigger plus explicit maintainer
+VM and short-lived credential provisioning in `## Waiting` (rejected: dropping
+the audit; leaving the deadlocked `cut.md` link).
 
 ## Waiting
 
-- moq-dev/moq: the release cut, `/quest/0.22.x/release/cut.md`, does not exist yet
-  (`resplit-milestones` creates it); once it does, replace this item with a
-  `## Required` link to it, since this audit measures what the release ships.
 - moq-dev/moq: `@moq/libav` is unpublished
   ([#10476](https://github.com/moq-dev/moq/issues/10476), owned by the release
   cut); the first run waits until it is on npm, then delete this item.
+- Maintainer (action): provision disposable Linux and Windows VMs with network
+  access plus dedicated short-lived, budget-limited Claude API and Codex
+  `auth.json` credentials for phase 3, and confirm which published release tag to
+  audit (verify: credentials and VM access are handed to the run and revoked once
+  the report lands).
 
 ## Related
 
