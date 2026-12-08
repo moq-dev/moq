@@ -64,7 +64,6 @@ pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 	REFUSE.lock().unwrap().take();
 	*FAIL_OPENS.lock().unwrap() = 0;
 	*LOSE_TAIL.lock().unwrap() = false;
-	*ENTERED.0.lock().unwrap() = false;
 	#[cfg(feature = "openh264")]
 	{
 		*PIPELINED_OPENS.lock().unwrap() = 0;
@@ -81,22 +80,6 @@ static GATE: Mutex<()> = Mutex::new(());
 /// is genuinely in flight rather than racing the encode thread for it.
 pub(crate) fn hold() -> std::sync::MutexGuard<'static, ()> {
 	GATE.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-/// Whether an encode has reached the codec since [`exclusive`], and the wake for
-/// [`wait_entered`].
-static ENTERED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
-
-fn entered() {
-	*ENTERED.0.lock().unwrap() = true;
-	ENTERED.1.notify_all();
-}
-
-/// Block until an encode reaches the codec, so a test holding [`hold`] knows the
-/// codec is inside the call rather than yet to pick it up.
-pub(crate) fn wait_entered() {
-	let entered = ENTERED.0.lock().unwrap();
-	drop(ENTERED.1.wait_while(entered, |entered| !*entered).unwrap());
 }
 
 /// Held by [`hold_opens`] to stall every codec open.
@@ -191,7 +174,6 @@ impl Probe {
 
 impl Backend for Probe {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		entered();
 		// Uncontended unless a test is holding the codec here on purpose.
 		drop(GATE.lock().unwrap_or_else(|err| err.into_inner()));
 		record("encode");

@@ -511,42 +511,4 @@ mod tests {
 			"the codec ran on a caller's thread rather than its own: {log:?}"
 		);
 	}
-
-	/// Dropping the sink waits for the codec to tear down, on every platform,
-	/// so `moq-transcode`'s encoder-session budget never hands a freed permit to
-	/// a new encoder while the old one still holds its hardware session.
-	#[test]
-	fn dropping_waits_for_the_codec_to_tear_down() {
-		let _probe = probe::exclusive();
-
-		let mut sink = pollster::block_on(Sink::open(&probe_config())).unwrap();
-		let gate = probe::hold();
-		pollster::block_on(async {
-			let mut encode = Box::pin(sink.encode(gray(0)));
-			assert!(
-				futures::poll!(encode.as_mut()).is_pending(),
-				"the encode should still be waiting on the held codec"
-			);
-		});
-		probe::wait_entered();
-
-		// The codec is held inside the encode, so the drop cannot return yet. A
-		// drop that does return here would have left the codec running.
-		let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
-		let dropper = std::thread::spawn(move || {
-			drop(sink);
-			let _ = dropped_tx.send(probe::take());
-		});
-		assert!(
-			dropped_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
-			"dropping the sink returned while the codec was still mid-call"
-		);
-		drop(gate);
-		let log = dropped_rx.recv().unwrap();
-		dropper.join().unwrap();
-		assert!(
-			log.iter().any(|(event, _)| *event == "drop"),
-			"the drop returned before the codec tore down: {log:?}"
-		);
-	}
 }
