@@ -10033,3 +10033,105 @@ async fn sweep_respects_a_disabled_expiry() {
 		"a pool without an expiry window never reclaims"
 	);
 }
+
+/// A route at `prefix` for [`indexed_ranking_matches_a_full_sort`], its ranking fields from
+/// `seed`.
+fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
+	RouteEntry {
+		id,
+		since: id,
+		// A few identities, so routes share them and supersede or stand by for each other.
+		identity: format!("identity-{}", seed[0] % 3).parse().expect("a valid identity"),
+		epoch: u64::from(seed[1] % 3),
+		prefix: prefix.clone(),
+		below: 0,
+		excluded: Arc::from([]),
+		hidden: Arc::from([]),
+		hops: Hops::new(),
+		cost: Cost::new(u64::from(seed[2] % 3)),
+		auth: None,
+		priority: Priority::new(0),
+		via: Hop::UNKNOWN,
+		peer_node: None,
+		local: false,
+		link: Link::Peer,
+		marked: false,
+		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
+			relay: u64::from(seed[3] % 2),
+			marked: false,
+		}),
+		lane: Lane {
+			primary: seed[4].is_multiple_of(2),
+			priority: None,
+			above: seed[5] % 3,
+			lifecycle: u64::from(seed[5] / 3 % 2),
+		},
+		draining: seed[6].is_multiple_of(4),
+		available: !seed[6].is_multiple_of(5),
+		server: None,
+		job: None,
+		source: None,
+		advertised: !seed[7].is_multiple_of(7),
+		stale: seed[7].is_multiple_of(11),
+		retired: seed[7].is_multiple_of(13),
+	}
+}
+
+/// The best route a cursor presenting `prefix` sees among `entries`, as ranked before the
+/// table indexed them: every route sorted, then the epochs and closest ways of the visible ones.
+fn sorted_best(prefix: &Path, entries: &Entries, visible: impl Fn(&RouteEntry) -> bool) -> Option<u64> {
+	let mut sorted: Vec<_> = (entries.iter())
+		.map(|entry| {
+			(
+				(entry.lane.above, !entry.serves(prefix), route_order(prefix, entry)),
+				entry,
+			)
+		})
+		.collect();
+	sorted.sort_unstable_by_key(|(order, _)| *order);
+	let visible = (sorted.iter().map(|(_, entry)| *entry)).filter(|entry| entry.live() && visible(entry));
+	let epochs = Epochs::of(visible.clone());
+	let mut eligible = visible.filter(|entry| !epochs.superseded(entry));
+	let closest = Closest::of(eligible.clone());
+	eligible.find(|entry| !closest.standby(entry)).map(|entry| entry.id)
+}
+
+proptest::proptest! {
+	/// The ranking a prefix's routes keep as they arrive, change, and leave picks what sorting
+	/// them all would, for any cursor.
+	#[test]
+	fn indexed_ranking_matches_a_full_sort(
+		seeds in proptest::collection::vec(proptest::array::uniform8(proptest::prelude::any::<u8>()), 1..24),
+		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>())), 0..24),
+		hide in 0u64..4,
+	) {
+		let prefix = Path::from_static("a/b");
+		let mut entries = Entries::default();
+		for (id, seed) in seeds.iter().enumerate() {
+			entries.insert(ranked_entry(&prefix, id as u64, *seed));
+		}
+		// A cursor that sees every route, and one that hides some, as a split horizon does.
+		let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide);
+		proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+		for (pick, seed) in edits {
+			let ids: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
+			let Some(&id) = ids.get(usize::from(pick) % ids.len().max(1)) else {
+				break;
+			};
+			match pick % 3 {
+				0 => {
+					entries.remove(id);
+				}
+				_ => {
+					entries.edit(id, |entry| *entry = ranked_entry(&prefix, id, seed));
+				}
+			}
+			proptest::prop_assert_eq!(entries.best(visible).map(|entry| entry.id), sorted_best(&prefix, &entries, visible));
+			// The indexes hold exactly what the routes do.
+			let live = entries.iter().filter(|entry| entry.live()).count();
+			proptest::prop_assert_eq!(entries.ranked.len(), live);
+			let identified: usize = entries.identities.values().map(BTreeSet::len).sum();
+			proptest::prop_assert_eq!(identified, entries.iter().count());
+		}
+	}
+}

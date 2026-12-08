@@ -37,6 +37,8 @@ pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
 mod publisher;
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use publisher::RequestBench;
 #[cfg(all(feature = "async", any(test, feature = "fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
 #[cfg(feature = "async")]
@@ -48,6 +50,8 @@ mod stream;
 mod subscribe;
 #[cfg(feature = "async")]
 mod subscriber;
+#[cfg(all(feature = "async", feature = "fuzz"))]
+pub use subscriber::{ClaimBench, ClaimShape};
 #[cfg(all(test, feature = "async"))]
 pub(crate) mod test_transport;
 mod track;
