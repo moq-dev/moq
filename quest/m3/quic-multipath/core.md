@@ -154,8 +154,8 @@ The seam's PR cannot show this cost, so this one gates it, with
   byte-identical copy of the head's binary read 9% fewer than the head
   itself, and the refills had moved into code the seam never touched
   (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
-  9% here, not the 1.5% planning first saw, which is why the rule in
-  `rs/kuic/AGENTS.md` takes the A/A from several copies of each side
+  9% here, not the 1.5% planning first saw, which is why `just bench-kuic compare`
+  takes the A/A from several copies of each side
   ([the finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
 - Run the relay over QUIC against the merge-base (`just bench-relay
   <merge-base> quic`): its instruction footprint is many times a kuic

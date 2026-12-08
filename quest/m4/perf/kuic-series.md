@@ -10,9 +10,10 @@ relay's CPU under one-path and negotiated connections together. A change
 past a series' own noise files a regression, and its bisect runs on the
 same host.
 
-This is the slow, always-quiet half of measuring kuic. The half every
-change meets before it merges is
-[its own epic](/quest/m3/kuic-perf/README.md), and is not waiting on this.
+This is the hardware-benchmark half of measuring kuic, paired with pre-release
+hardware comparisons ([Performance audit](/quest/m3/audit-perf.md) and
+`RELEASE.md`). Per-PR instruction counts stay in
+[its own epic](/quest/m3/kuic-perf/README.md).
 
 ## Plan
 
@@ -23,9 +24,15 @@ quest, below the PR-time measurement in priority (rejected: one quest for
 both, landed with the multipath plan). The two alternatives that plan had
 offered beside a dedicated host, a scheduled job on the shared `desktop`
 workstation and hosted runners with instructions only, were not taken. It
-sits in the perf epic as bench tooling nobody is blocked on. Until the
-host exists the maintainer keeps the PR-time measurement host quiet, and
-[the rule](/quest/m3/kuic-perf/README.md) covers hardware there.
+sits in the perf epic as bench tooling nobody is blocked on.
+
+Decided 2026-12-08 (maintainer, triggered by
+[moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
+✅ hardware benchmarks are no longer required per PR; run them nightly (this
+quest) and before releases ([Performance audit](/quest/m3/audit-perf.md) and
+`RELEASE.md`) instead (superseding the 2026-11-30 PR-time hardware rule in
+[kuic-perf](/quest/m3/kuic-perf/README.md)). Until the dedicated nightly runner
+exists, pre-release runs on the quiet measurement host cover hardware.
 
 What exists, to build on and not beside:
 

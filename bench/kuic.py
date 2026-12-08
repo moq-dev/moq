@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md's Performance rule asks.
+"""Measure a kuic change against a base commit (see rs/kuic/AGENTS.md and bench/README.md).
 
-    bench/kuic.py count   [--base REV]   # instructions of every counted row, and their bounds
+    bench/kuic.py count   [--base REV]   # per-PR instruction counts of every counted row, and their bounds
     bench/kuic.py compare [--base REV] [--hardware] [--copies N] [--repetitions N] [--cpu N]
 
 The head is this checkout's working tree; the base defaults to its merge-base with origin/main.
-`compare` adds the benches' code size and, when a count or `.text` moved (or with `--hardware`),
-the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, time
+`count` is what PRs run under `rs/kuic/AGENTS.md`. `compare` adds the benches' code size and,
+when a count or `.text` moved (or with `--hardware`), the hardware pass for nightly, pre-release,
+or on-demand runs: cycles and instruction-cache refills per instruction under `perf stat`, time
 per iteration from normal Criterion runs, and the paired QUIC relay rounds, each against the
-A/A spread over copies of both sides' binaries. It prints the Markdown a PR pastes under
-`## Validation` and exits 1 on a miss, or 2 on a number it refuses to stand behind.
+A/A spread over copies of both sides' binaries. It prints the Markdown table and exits 1 on a
+miss, or 2 on a number it refuses to stand behind.
 """
 
 import argparse
@@ -57,7 +58,7 @@ AA_LIMIT = 0.15
 # Repetitions of one binary agreed within 0.6% on a quiet host; wider means something disturbed them.
 REPEAT_LIMIT = 0.03
 
-# The rows the hardware pass runs (rs/kuic/AGENTS.md): (bench target, Criterion id).
+# The rows the hardware pass runs (bench/README.md): (bench target, Criterion id).
 COUNTER_ROWS = (
     ("receive", "receive_lease/read/streams_256/packets_16"),
     ("streams", "send_write_counted/streams_1/bytes_16384"),
