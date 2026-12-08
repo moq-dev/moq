@@ -171,7 +171,7 @@ wants() {
 }
 
 if [[ "$action" == nvidia ]]; then
-    if wants '(moq-video|moq-transcode)' || grep -qxE '(flake\.(lock|nix)|nix/.*|sh/rs/nvidia\.sh|\.github/workflows/queue(-nvidia|-build)?\.yml)' "$list"; then
+    if wants '(moq-video|moq-transcode)' || grep -qxE '(flake\.(lock|nix)|nix/.*|sh/rs/nvidia\.sh|\.github/actions/rust-cache/.*|\.github/workflows/queue(-nvidia|-build)?\.yml)' "$list"; then
         echo true
     else
         echo false

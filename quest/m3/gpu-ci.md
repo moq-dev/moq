@@ -27,14 +27,12 @@ skipping inside the Nix shell.
   tests (Android, D3D11, PipeWire). Inside that selection a missing GPU fails
   the test instead of returning early. Keep the no-driver tests
   (`missing_driver_errors_instead_of_panicking`) outside it.
-- `just rs nvidia`, a one-line recipe over `sh/rs/nvidia.sh`: symlink only those three libraries (by
-  soname) from `/usr/lib/x86_64-linux-gnu` into a private directory, put that
-  on `LD_LIBRARY_PATH`, and run that selection. Fail when a library is missing
-  instead of skipping. `sh/rs/vulkan-cuda.sh`, the NVIDIA branch of
-  `just rs gpu`, already symlinks those three libraries for its `vulkan_cuda_`
-  tests; widen it into this script rather than adding a second one. They also need
-  the Vulkan loader to find the host NVIDIA ICD: point it at the ICD manifest
-  and expose the driver libraries it names, or keep them in their own recipe.
+- `just rs nvidia`, a one-line recipe over `sh/rs/nvidia.sh` (which replaced
+  `sh/rs/vulkan-cuda.sh`): symlink only the host's NVIDIA driver libraries
+  (from `/run/opengl-driver/lib` on NixOS, else the directory `ldconfig` gives
+  `libcuda.so.1`) into a private directory, put that on `LD_LIBRARY_PATH`,
+  point the Vulkan loader at the host NVIDIA ICD manifest, and run that
+  selection. Fail when anything is missing instead of skipping.
 - `just rs gpu` (added by #4975) detects the host's GPU vendors and runs
   each one's ignored tests. `just rs nvidia` is its NVIDIA branch, not a
   second detector.
@@ -108,7 +106,10 @@ Public API: none. Wire: none.
   `moq/.github/workflows/queue-nvidia.yml@refs/heads/main` for `moq-dev`
   (https://github.com/kixel-ai/dotfiles/issues/707); check that the `moq-dev`
   runner group `public-nvidia` lists it under its selected workflows.
-- Maintainer (action): once the caller in `queue.yml` is on `main`, add
+- Maintainer (action): once the caller in `queue.yml` is on `main` and
+  https://github.com/kixel-ai/dotfiles/pull/738 (lifting `nixos`'s NVENC
+  session cap) is deployed with `just rs nvidia` passing on `nixos` beside the
+  CARLA demo, add
   `NVIDIA gate / Tests` (GitHub Actions) to the `main` ruleset's required
   status checks beside `Merge queue / CI`, then dispatch
   `gh workflow run queue-pr.yml -f sha=<head>` for each open main PR whose head

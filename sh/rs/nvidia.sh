@@ -14,9 +14,15 @@ if [[ -d /run/opengl-driver/lib ]]; then
     host_lib=/run/opengl-driver/lib
     icd=/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json
 else
-    host_lib=/usr/lib/x86_64-linux-gnu
+    # Distributions differ on the directory (Debian's multiarch, Fedora's lib64)
+    # and the manifest name, so ask the loader cache and glob the manifests.
+    libcuda=$(/usr/sbin/ldconfig -p | awk '$1 == "libcuda.so.1" && /x86-64/ {print $NF; exit}')
+    [[ -n "$libcuda" ]] || fail 'missing libcuda.so.1 in the ldconfig cache'
+    host_lib=${libcuda%/*}
     icd=/usr/share/vulkan/icd.d/nvidia_icd.json
-    [[ -r "$icd" ]] || icd=/etc/vulkan/icd.d/nvidia_icd.json
+    for candidate in /usr/share/vulkan/icd.d/nvidia_icd*.json /etc/vulkan/icd.d/nvidia_icd*.json; do
+        [[ -r "$candidate" ]] && icd=$candidate && break
+    done
 fi
 
 # Keep the Nix shell's libc while exposing the host's NVIDIA driver.

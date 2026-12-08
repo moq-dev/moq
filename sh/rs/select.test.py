@@ -154,6 +154,7 @@ class SelectTest(unittest.TestCase):
                 ("Cargo.lock", "true"),
                 ("flake.lock", "true"),
                 ("sh/rs/nvidia.sh", "true"),
+                (".github/actions/rust-cache/action.yml", "true"),
                 ("rs/moq-video/src/frame.rs", "true"),
                 ("rs/moq-transcode/src/lib.rs", "true"),
                 ("rs/moq-mux/src/lib.rs", "true"),
