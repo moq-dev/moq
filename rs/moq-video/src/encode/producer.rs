@@ -1022,7 +1022,6 @@ mod tests {
 		high.apply(rate::Target::Disabled).await.unwrap();
 		assert!(!enabled(&catalog, "high"));
 		assert_eq!(high.bitrate(), None);
-		crate::worker::join_detached();
 		let disabled = probe::take();
 		assert!(disabled.iter().any(|(event, _)| *event == "flush"), "{disabled:?}");
 		assert!(disabled.iter().any(|(event, _)| *event == "drop"), "{disabled:?}");

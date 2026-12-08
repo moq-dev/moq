@@ -13,8 +13,7 @@
 //! macOS and iOS run on a thread too, for the caller's sake rather than the
 //! codec's: VideoToolbox decode and the NV12 download cost enough per picture
 //! that several 1080p60 streams decoded inline starve whichever executor drives
-//! them. Dropping the sink there returns without waiting for the codec, which
-//! finishes its current call and tears down on its own thread.
+//! them.
 
 use bytes::Bytes;
 use hang::catalog::VideoConfig;
@@ -47,6 +46,15 @@ use threaded::Inner;
 /// caller. Rather than let the next call carry on against a decoder that has moved,
 /// the sink refuses every call after a
 /// cancelled one. Drop it and open another.
+///
+/// # Drop
+///
+/// On macOS and iOS, dropping the sink returns at once: the codec finishes its
+/// current call and tears down on its own thread, so a reader closing
+/// mid-decode never parks the executor that dropped it behind VideoToolbox.
+/// Elsewhere drop blocks until that teardown completes, so the Windows COM
+/// apartment and any hardware session are released by the time it returns. A
+/// codec wedged in a call stalls the drop there.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -97,7 +105,7 @@ mod threaded {
 	use tokio::sync::{mpsc, oneshot};
 
 	use super::super::decoder::{Config, Decoder};
-	use crate::worker::{Queue, Ready, Worker};
+	use crate::worker::{Queue, Ready, Teardown, Worker};
 	use crate::{Error, Frame};
 
 	/// Work for the decode thread, in order with the frames around it.
@@ -179,7 +187,9 @@ mod threaded {
 			let config = config.clone();
 			let queue = Queue::default();
 			let filled = queue.clone();
-			let worker = Worker::open("moq-video-decode", move |ready, requests| {
+			// See the drop behavior on `Sink`.
+			let teardown = if cfg!(apple) { Teardown::Detach } else { Teardown::Join };
+			let worker = Worker::open("moq-video-decode", teardown, move |ready, requests| {
 				run(catalog, config, filled, ready, requests)
 			})
 			.await?;

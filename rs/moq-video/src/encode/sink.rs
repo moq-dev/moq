@@ -17,8 +17,7 @@
 //! macOS and iOS need the thread for the caller's sake rather than the codec's:
 //! VideoToolbox encode and the resize or upload ahead of it cost enough per
 //! picture that several 1080p60 streams encoded inline starve whichever executor
-//! drives them. Dropping the sink there returns without waiting for the codec,
-//! which finishes its current call and tears down on its own thread.
+//! drives them.
 
 use std::sync::Arc;
 
@@ -56,6 +55,15 @@ use threaded::Inner;
 ///
 /// Racing an encode against a shutdown signal is fine, since the sink is on its
 /// way out anyway. What does not work is cancelling one and carrying on.
+///
+/// # Drop
+///
+/// Dropping the sink blocks until the codec finishes its current call and tears
+/// down on its own thread, on every platform. A hardware session (Media
+/// Foundation, NVENC, VA-API, VideoToolbox) is released by the time drop
+/// returns, so a caller budgeting encoder sessions can open the next encoder at
+/// once. The wait is short (a 1080p VideoToolbox encoder drops in about 1 ms on
+/// Apple silicon), but a codec wedged in a call stalls it.
 pub struct Sink(Inner);
 
 impl Sink {
@@ -156,7 +164,7 @@ mod threaded {
 
 	use super::super::Encoded;
 	use super::super::encoder::{Applied, Config, Encoder};
-	use crate::worker::{Queue, Ready, Worker};
+	use crate::worker::{Queue, Ready, Teardown, Worker};
 	use crate::{Error, Frame};
 
 	/// Work for the encode thread. Every variant goes down the same channel so a
@@ -259,7 +267,7 @@ mod threaded {
 			let config = config.clone();
 			let queue = Queue::default();
 			let filled = queue.clone();
-			let worker = Worker::open("moq-video-encode", move |ready, requests| {
+			let worker = Worker::open("moq-video-encode", Teardown::Join, move |ready, requests| {
 				run(config, filled, ready, requests)
 			})
 			.await?;
@@ -343,7 +351,6 @@ mod tests {
 		pollster::block_on(sink.encode(gray(1))).unwrap();
 		pollster::block_on(sink.encode(gray(2))).unwrap();
 		drop(sink);
-		crate::worker::join_detached();
 
 		let events: Vec<_> = probe::take()
 			.into_iter()
@@ -374,7 +381,6 @@ mod tests {
 
 		pollster::block_on(sink.encode(gray(0))).unwrap();
 		drop(sink);
-		crate::worker::join_detached();
 		let log = probe::take();
 		assert!(
 			!log.iter().any(|(event, _)| *event == "cut"),
@@ -414,7 +420,6 @@ mod tests {
 		assert!(pollster::block_on(sink.flush()).is_err());
 
 		drop(sink);
-		crate::worker::join_detached();
 		let log = probe::take();
 		assert!(
 			log.iter().any(|(event, _)| *event == "encode"),
@@ -483,7 +488,6 @@ mod tests {
 				tail.push(frame.timestamp.as_micros().unwrap());
 			}
 			drop(sink);
-			crate::worker::join_detached();
 			(std::thread::current().id(), tail)
 		});
 		let (closer, tail) = closer.join().unwrap();
@@ -508,13 +512,11 @@ mod tests {
 		);
 	}
 
-	/// Regression: a publisher closed mid-encode drops its sink on whichever
-	/// executor thread ran it. On macOS and iOS that drop returns at once rather
-	/// than waiting out the codec's current call, which would park the binding's
-	/// host executor or a tokio worker behind VideoToolbox.
-	#[cfg(apple)]
+	/// Dropping the sink waits for the codec to tear down, on every platform,
+	/// so `moq-transcode`'s encoder-session budget never hands a freed permit to
+	/// a new encoder while the old one still holds its hardware session.
 	#[test]
-	fn dropping_mid_call_leaves_the_codec_to_finish_on_its_own() {
+	fn dropping_waits_for_the_codec_to_tear_down() {
 		let _probe = probe::exclusive();
 
 		let mut sink = pollster::block_on(Sink::open(&probe_config())).unwrap();
@@ -528,23 +530,23 @@ mod tests {
 		});
 		probe::wait_entered();
 
-		// The codec is held inside the encode, so a dropping thread that joined it
-		// would never come back.
+		// The codec is held inside the encode, so the drop cannot return yet. A
+		// drop that does return here would have left the codec running.
 		let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
 		let dropper = std::thread::spawn(move || {
 			drop(sink);
-			let _ = dropped_tx.send(());
-			crate::worker::join_detached();
+			let _ = dropped_tx.send(probe::take());
 		});
-		let dropped = dropped_rx.recv_timeout(std::time::Duration::from_secs(10));
+		assert!(
+			dropped_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+			"dropping the sink returned while the codec was still mid-call"
+		);
 		drop(gate);
+		let log = dropped_rx.recv().unwrap();
 		dropper.join().unwrap();
-		assert!(dropped.is_ok(), "dropping the sink waited on the codec's call");
-
-		let log = probe::take();
 		assert!(
 			log.iter().any(|(event, _)| *event == "drop"),
-			"the codec never tore down: {log:?}"
+			"the drop returned before the codec tore down: {log:?}"
 		);
 	}
 }

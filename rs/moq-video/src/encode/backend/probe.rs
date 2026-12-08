@@ -94,7 +94,6 @@ fn entered() {
 
 /// Block until an encode reaches the codec, so a test holding [`hold`] knows the
 /// codec is inside the call rather than yet to pick it up.
-#[cfg(apple)]
 pub(crate) fn wait_entered() {
 	let entered = ENTERED.0.lock().unwrap();
 	drop(ENTERED.1.wait_while(entered, |entered| !*entered).unwrap());
