@@ -117,9 +117,7 @@ impl Content {
 		}
 		// Retained bytes/frame limits remain per delivery. Combining valid disjoint
 		// ranges must not introduce a stricter aggregate admission policy.
-		if size > MAX_CACHE_BYTES || inflated.is_some_and(|size| size > MAX_CACHE_BYTES) {
-			return Err(Error::Stream(StreamError::FrameTooLarge));
-		}
+		check_size(size, inflated)?;
 		let shared = match input {
 			Input::Whole(payload) => frame::Shared::from_payload(payload),
 			Input::Stream(Some(buf)) => buf.shared(),
@@ -148,12 +146,14 @@ impl Content {
 		self.frame_charge.fetch_add(bytes, Ordering::Relaxed);
 	}
 
-	pub(in crate::model) fn forget_frame(&self, key: Key, address: usize, charge: u64) {
+	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
+	/// that frame's rather than a successor's.
+	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
 		self.frame_charge
 			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
 			.expect("canonical frame charge underflow");
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-		if state.get(&key).is_some_and(|row| row.content.address() == address) {
+		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
 		}
 	}
@@ -326,54 +326,4 @@ impl StorageBench {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn weak_indexes_remove_final_owners_without_losing_replacements() {
-		let pool = cache::Pool::unbounded();
-		let account = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let charge = account.charge();
-		let baseline = pool.used();
-		let contents = Contents::default();
-		let old = Content::new(&charge, None);
-		contents.insert(7, &old, &charge);
-		let current = Content::new(&charge, None);
-		contents.insert(7, &current, &charge);
-		drop(old);
-		assert!(Arc::ptr_eq(&contents.get(7).unwrap(), &current));
-		let mut frames = Vec::new();
-		for index in 0..1024 {
-			frames.push(
-				current
-					.row(
-						Spec {
-							key: Key::Frame(index),
-							size: 0,
-							inflated: None,
-						},
-						Input::Whole(Bytes::new().into()),
-						&charge,
-						None,
-					)
-					.unwrap(),
-			);
-		}
-		assert_eq!(current.cost().0, 1024);
-		// Unordered final releases exercise removal while other weak rows remain.
-		for index in (0..512).rev() {
-			frames.swap_remove(index);
-		}
-		assert_eq!(current.cost().0, 512);
-		drop(frames);
-		assert_eq!(current.cost().0, 0);
-		assert_eq!(current.state.lock().unwrap().allocation_size(), 0);
-		drop(current);
-		assert!(contents.get(7).is_none());
-		assert_eq!(
-			pool.used(),
-			baseline,
-			"frame and group weak indexes own no dead history"
-		);
-	}
-}
+mod tests;

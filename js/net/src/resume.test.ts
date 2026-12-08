@@ -269,7 +269,7 @@ test("returning to a route reuses its subscription and held group", async () => 
 	held.close();
 });
 
-// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track.rs: a pending
+// Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track/test.rs: a pending
 // refresh outlives the copy it asked, and only the logical track closing rejects it.
 test("a pending refresh moves to the next copy when the one it asked closes", async () => {
 	const { clock } = manual();
@@ -3239,7 +3239,7 @@ for (const [name, before, after] of [
 	});
 }
 
-// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
+// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin/tests.rs.
 test("a replacement that answers and then aborts before its first group leaves the incumbent serving", async () => {
 	const { a, b, swap, active, close } = await setup();
 	const ta = copy(a);
@@ -3290,7 +3290,7 @@ test("a replacement that aborts before its first group after the incumbent finis
 	close();
 });
 
-// Mirrors `readers_owed_nothing_below_the_incumbents_end_end_cleanly` in rs/moq-net/src/model/origin.rs:
+// Mirrors `readers_owed_nothing_below_the_incumbents_end_end_cleanly` in rs/moq-net/src/model/origin/tests.rs:
 // a reader owed nothing below the incumbent's end, and one joining while the replacement has yet
 // to deliver, end cleanly once the incumbent finished and the replacement aborted.
 test("readers owed nothing below the incumbent's end end cleanly when the replacement aborts", async () => {
@@ -3583,7 +3583,7 @@ test("a copy that fails mid-serve on a route still serving is subscribed afresh"
 	close();
 });
 
-// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front.rs.
+// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front/tests.rs.
 for (const delivered of [true, false]) {
 	test(`a copy that loses its route ${delivered ? "mid-serve" : "before delivering"} waits for the next route`, async () => {
 		const { a, b, active, swap, close } = await setup();
@@ -3610,7 +3610,7 @@ for (const delivered of [true, false]) {
 	});
 }
 
-// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front.rs:
+// Mirrors `an_unroutable_route_strands_the_track_until_the_table_moves` in rs/moq-net/src/model/front/tests.rs:
 // the same route winning again once the table moves asks it afresh.
 test("a read stranded on a route asks it again once the table moves", async () => {
 	const { origin, a, b, active, request, close } = await setup();
@@ -3641,7 +3641,7 @@ test("a read stranded on a route asks it again once the table moves", async () =
 	close();
 });
 
-// Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front.rs:
+// Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
 // the table moving toward a cheaper route that has yet to answer is no news for the stranded one.
 for (const answers of [true, false]) {
 	test(`a read stranded on a route waits out a takeover still pending, until it ${answers ? "answers" : "leaves"}`, async () => {
@@ -3724,7 +3724,7 @@ test("a read stranded on a route asks it again once a pending takeover leaves, a
 });
 
 // Mirrors the refusal half of `a_stranded_track_still_draining_asks_again_when_the_table_moves` in
-// rs/moq-net/src/model/front.rs: a replacement refusing the track as unroutable judged its route.
+// rs/moq-net/src/model/front/tests.rs: a replacement refusing the track as unroutable judged its route.
 test("a replacement that refuses a track as unroutable is asked again once the table moves, the replaced copy feeding meanwhile", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3794,7 +3794,7 @@ test("a concluded front's copy that loses its route ends the read", async () => 
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_stranded_track_still_draining_asks_again_when_the_table_moves` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_stranded_track_still_draining_asks_again_when_the_table_moves` in rs/moq-net/src/model/front/tests.rs.
 test("a replacement that loses its route is asked again once the table moves, the replaced copy feeding meanwhile", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3826,7 +3826,7 @@ test("a replacement that loses its route is asked again once the table moves, th
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_drained_copy_lost_as_unroutable_waits_on_the_serving_source` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_drained_copy_lost_as_unroutable_waits_on_the_serving_source` in rs/moq-net/src/model/front/tests.rs.
 test("a replaced copy that loses its route after its replacement did waits on the serving source", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -3862,7 +3862,7 @@ test("a replaced copy that loses its route after its replacement did waits on th
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// Mirrors `a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing` in rs/moq-net/src/model/front.rs.
+// Mirrors `a_drained_copy_lost_as_unroutable_leaves_the_serving_refusal_standing` in rs/moq-net/src/model/front/tests.rs.
 test("a replaced copy that loses its route leaves its replacement's refusal standing", async () => {
 	const front = new Front();
 	const [a, b] = [new BroadcastProducer(), new BroadcastProducer()];
@@ -5570,7 +5570,7 @@ test("a group a draining copy gives up is backfilled", async () => {
 	}
 });
 
-// Mirrors `a_switch_before_any_group_drops_the_replaced_copy` in rs/moq-net/src/model/resume.rs, once
+// Mirrors `a_switch_before_any_group_drops_the_replaced_copy` in rs/moq-net/src/model/resume/test.rs, once
 // the new route delivers: the Rust front splices a replacement only then.
 test("a switch before any group drops the replaced copy once the new route delivers", async () => {
 	const front = new Front();
@@ -7278,7 +7278,7 @@ test("a front's listing leaves no registration behind per event", async () => {
 });
 
 test("only delivery codes are a route failing", () => {
-	// Mirrors `only_delivery_codes_are_a_route_failing` in rs/moq-net/src/model/resume.rs.
+	// Mirrors `only_delivery_codes_are_a_route_failing` in rs/moq-net/src/model/resume/test.rs.
 	const delivery = [0x0, 0x1, 0x3, 0x4, 0x31, 0x36];
 	const codes = [...Array.from({ length: 0x40 }, (_, code) => code), 64, 64 + 5, 0xffffffff];
 	for (const code of codes) {
@@ -7328,7 +7328,7 @@ for (const fetched of [false, true]) {
 	test.each(["another route", "conclusion"] as const)(
 		`an unroutable ${fetched ? "fetched" : "read"} group waits for %s`,
 		async (end) => {
-			// Mirrors `an_unroutable_group_waits_for_another_route` in rs/moq-net/src/model/resume.rs.
+			// Mirrors `an_unroutable_group_waits_for_another_route` in rs/moq-net/src/model/resume/test.rs.
 			const front = new Front();
 			const a = new BroadcastProducer();
 			const b = new BroadcastProducer();
@@ -7373,7 +7373,7 @@ for (const fetched of [false, true]) {
 }
 
 test("a fetch its route already answered continues the group past that route's abort", async () => {
-	// Mirrors `an_answered_fetch_outlives_the_serving_routes_abort` in rs/moq-net/src/model/resume.rs.
+	// Mirrors `an_answered_fetch_outlives_the_serving_routes_abort` in rs/moq-net/src/model/resume/test.rs.
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const ta = copy(a);
@@ -7418,7 +7418,7 @@ test("a fetch its route already answered continues the group past that route's a
 // A copy's upstream resetting a group's stream as too old judged that copy's subscription, not
 // whether the group exists: a reader wider than the budget the copy asked asks the route for the
 // rest, as the route would answer its own request, and one no wider takes the verdict. Mirrors
-// `a_copys_stale_reset_stands_only_for_a_reader_no_wider` in rs/moq-net/src/model/resume.rs.
+// `a_copys_stale_reset_stands_only_for_a_reader_no_wider` in rs/moq-net/src/model/resume/test.rs.
 const staleReaders: [string, track.Subscription][] = [
 	["bounded", { ranges: [{ start: 0n, end: 0n }] }],
 	["longer", withMax({ delay: { max: Duration.millis(10_000) } })],
@@ -7479,7 +7479,7 @@ for (const [reader, subscription, dropped] of [false, true].flatMap((dropped) =>
 
 // The reader's own fetch answers under the reader's own terms, so a group it delivered failing too
 // old ends the read rather than asking the route again. Mirrors `a_fetched_groups_stale_reset_stands`
-// in rs/moq-net/src/model/resume.rs.
+// in rs/moq-net/src/model/resume/test.rs.
 test("a fetched group's stale reset stands", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7663,7 +7663,7 @@ test("a group an inner front hands out already failed still continues on the out
 	b.close();
 });
 
-// Mirrors `a_routed_reader_places_a_range_past_one_still_waiting` in rs/moq-net/src/model/resume.rs:
+// Mirrors `a_routed_reader_places_a_range_past_one_still_waiting` in rs/moq-net/src/model/resume/test.rs:
 // a range the copy placed is placed on the reader too while an earlier one still waits on a time
 // start, so a publisher names its start.
 test("a routed reader places a range past one still waiting", async () => {
@@ -7687,7 +7687,7 @@ test("a routed reader places a range past one still waiting", async () => {
 	expect(resolved[1]?.start).toBe(64n);
 });
 
-// Mirrors `an_ended_copy_leaves_a_time_start_to_the_serving_copy` in rs/moq-net/src/model/resume.rs:
+// Mirrors `an_ended_copy_leaves_a_time_start_to_the_serving_copy` in rs/moq-net/src/model/resume/test.rs:
 // a copy that failed holds nothing past its last group, so it reaches a time start past that group
 // back to its oldest. The copy continuing the track places it where the track holds it.
 test("a failed copy leaves a time start to the serving copy", async () => {
@@ -8331,7 +8331,7 @@ test("a nested front answers from the inner front's kept skips", async () => {
 	expect(hooks.skippedIn(sub, 0n, 5n)).toEqual([{ start: 1n, end: 3n }]);
 });
 
-// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front.rs: a lite-07
+// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front/tests.rs: a lite-07
 // claim whose identity lost the path refusing a copy that delivered nothing ends the track,
 // whichever is learned first, rather than ask the claim again. A claim whose identity still wins,
 // another route's refusal, and a copy that delivered first wait for the table and ask again.

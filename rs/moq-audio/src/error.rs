@@ -49,8 +49,9 @@ pub enum Error {
 	Codec(String),
 
 	/// A packet could not be decoded: truncated, corrupt, or using a codec
-	/// feature this build doesn't implement. The stream itself may be fine, so a
-	/// consumer can log this one and read the next packet.
+	/// feature this build doesn't implement. Only [`decode::Decoder::decode`](crate::decode::Decoder::decode)
+	/// returns it, and the decoder stays usable for the next packet;
+	/// [`decode::Consumer`](crate::decode::Consumer) drops such a packet itself.
 	#[error("audio decode: {0}")]
 	Decode(String),
 

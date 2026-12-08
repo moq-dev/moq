@@ -421,7 +421,7 @@ impl Lifecycle {
 				Some(true) => {
 					tracing::info!("accepted LAN peer");
 					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
-					return Ok((self.cluster.scope(lease, &request)?, None));
+					return Ok((self.cluster.scope_lan(lease, &request)?, None));
 				}
 				Some(false) => {
 					return Err(Rejection {

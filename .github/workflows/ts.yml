@@ -65,8 +65,8 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
         shell: bash -leo pipefail {0}
 
-      # KLV and DVB AC-3 the importer carries as whole PES: each PES comes back byte-equal
-      # outside its PTS and DTS, at its source placement, and the AC-3 passes the T-STD model.
+      # KLV the importer carries as whole PES: each PES comes back byte-equal outside its PTS
+      # and DTS, at its source placement. The DVB AC-3 beside it passes the T-STD model.
       - name: TS private PES
         if: ${{ !cancelled() }}
         run: nix develop --command just test ts --klv --strict

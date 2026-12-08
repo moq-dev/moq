@@ -1,16 +1,104 @@
 import { Duration } from "@moq/clock";
+import type { Getter } from "@moq/signals";
+import type * as Auth from "../auth.ts";
 import { closeReason, ProtocolViolation, StreamError } from "../error.ts";
-import { Cost, type Hop, randomHop } from "../hop.ts";
+import { Cost, randomHop } from "../hop.ts";
 import { IetfSessionCode } from "../ietf/error.ts";
 import * as Ietf from "../ietf/index.ts";
 import * as Message from "../ietf/message.ts";
 import * as Lite from "../lite/index.ts";
-import type { Producer as OriginProducer } from "../origin.ts";
+import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import { acceptBudget, Reader, Stream, UnexpectedEnd, Writer } from "../stream.ts";
 import { wireOf } from "../wire.ts";
+import type * as Liveness from "./liveness.ts";
+import type { Session } from "./session.ts";
 
-/** Default bound on a connection attempt, including its SETUP exchange. @internal */
-export const DEFAULT_TIMEOUT = Duration.millis(30_000);
+/** A supported version: the ALPN that negotiates it, and its moq-lite or moq-transport version. */
+type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf.IetfVersion };
+
+/**
+ * Each version name, most preferred first. moq-lite-01 and -02 share the `moql` ALPN, which
+ * negotiates moq-lite in SETUP (as does no ALPN at all); moq-transport has no version list in
+ * SETUP. @internal
+ */
+export const VERSIONS: Record<string, Version> = {
+	"moq-lite-08-wip": { alpn: Lite.ALPN_08_WIP, lite: Lite.Version.DRAFT_08 },
+	"moq-lite-07": { alpn: Lite.ALPN_07, lite: Lite.Version.DRAFT_07 },
+	"moq-lite-06": { alpn: Lite.ALPN_06, lite: Lite.Version.DRAFT_06 },
+	"moq-lite-05": { alpn: Lite.ALPN_05, lite: Lite.Version.DRAFT_05 },
+	"moq-lite-04": { alpn: Lite.ALPN_04, lite: Lite.Version.DRAFT_04 },
+	"moq-lite-03": { alpn: Lite.ALPN_03, lite: Lite.Version.DRAFT_03 },
+	"moq-lite-02": { alpn: Lite.ALPN, lite: Lite.Version.DRAFT_02 },
+	"moq-lite-01": { alpn: Lite.ALPN, lite: Lite.Version.DRAFT_01 },
+	"moq-transport-23": { alpn: Ietf.ALPN.DRAFT_23, ietf: Ietf.Version.DRAFT_23 },
+	"moq-transport-22": { alpn: Ietf.ALPN.DRAFT_22, ietf: Ietf.Version.DRAFT_22 },
+	"moq-transport-20": { alpn: Ietf.ALPN.DRAFT_20, ietf: Ietf.Version.DRAFT_20 },
+	"moq-transport-18": { alpn: Ietf.ALPN.DRAFT_18, ietf: Ietf.Version.DRAFT_18 },
+};
+
+// The version each ALPN pins; `moql` pins none.
+const PINNED = new Map(
+	Object.values(VERSIONS)
+		.filter((version) => version.alpn !== Lite.ALPN)
+		.map((version) => [version.alpn, version]),
+);
+
+/**
+ * The session credential a dialer's moq-transport requests carry: SETUP's, which a token change
+ * renews, or a `pinned` one its dial decided otherwise (the URL's own `jwt`, or none for a
+ * `urlAuth` dial, whose relay reads a token kind of its own), which a token change leaves.
+ */
+export interface Carried {
+	token?: Uint8Array;
+	pinned: boolean;
+}
+
+/** The per-session wiring shared by every negotiated protocol path. */
+export type SessionProps = {
+	publish?: OriginConsumer;
+	/** The auth handle the session is built on, or undefined for one of its own. */
+	handle?: Auth.Handle;
+	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
+	client: boolean;
+	/** The connection credential SETUP presents, on versions that carry one. */
+	token?: Uint8Array;
+	/** What this side's moq-transport requests carry; see {@link Carried}. */
+	carry?: Carried;
+	/** The implementation this side advertises in SETUP; empty sends nothing. */
+	implementation: string;
+	/** The PROBE target to send a peer that advertised `Increase`. */
+	probeTarget?: Getter<number>;
+	/** The peer's liveness, on a transport that probes it. */
+	liveness?: Getter<Liveness.Liveness>;
+} & Link;
+
+/**
+ * The session `protocol` pins, or undefined when it pins none (`moql`, or no subprotocol), leaving
+ * the version to the `moql` SETUP. Throws on a protocol no version negotiates.
+ */
+export async function pinned(
+	url: URL,
+	quic: WebTransport,
+	protocol: string | undefined,
+	wiring: SessionProps,
+): Promise<Session | undefined> {
+	if (protocol === undefined || protocol === Lite.ALPN) return undefined;
+	const version = PINNED.get(protocol);
+	if (!version) throw new Error(`unsupported WebTransport protocol: ${protocol}`);
+	if ("lite" in version) return new Lite.Connection({ url, quic, version: version.lite, ...wiring });
+
+	// The IETF session code loads on demand, since most sessions negotiate lite; the ALPN already
+	// committed to IETF, so fetch it alongside SETUP.
+	const [setup, { Connection }] = await Promise.all([
+		exchangeSetup(quic, version.ietf, wiring.implementation, wiring),
+		import("../ietf/connection.ts"),
+	]);
+	// Spread whole, so every negotiated flag reaches the connection.
+	return new Connection({ ...wiring, url, quic, ...setup, version: version.ietf });
+}
+
+// Default bound on a connection attempt, including its SETUP exchange.
+const DEFAULT_TIMEOUT = Duration.millis(30_000);
 
 /**
  * A connect or accept `timeout` option: the default when omitted, `null` to wait forever. A
@@ -72,16 +160,7 @@ export async function exchangeSetup(
 		/** Our price for this link, declared as RELAY_COST and winning over the peer's. */
 		cost?: Cost;
 	},
-): Promise<{
-	control: Stream;
-	early: Reader[];
-	solicit: boolean | undefined;
-	hidden: boolean;
-	activeCount: boolean;
-	cluster: Ietf.Cluster.Hops;
-	peerImplementation: string | undefined;
-	linkCost: Cost;
-}> {
+) {
 	const params = new Ietf.SetupOptions();
 	Ietf.implementationIntoSetup(params, implementation);
 	Ietf.solicitIntoSetup(params);
@@ -98,31 +177,28 @@ export async function exchangeSetup(
 
 	const setupMsg = new Ietf.Setup({ parameters: params });
 
-	let writer: Writer;
-	let received: Awaited<ReturnType<typeof receiveSetup>>;
 	try {
-		[writer, received] = await Promise.all([
+		const [writer, { reader, early, parameters }] = await Promise.all([
 			sendSetup(transport, version, setupMsg),
 			receiveSetup(transport, version, client),
 		]);
+		return {
+			control: new Stream({ writer, reader }),
+			early,
+			solicit: Ietf.solicitFromSetup(parameters),
+			hidden: Ietf.hiddenFromSetup(parameters),
+			activeCount: Ietf.activeCountFromSetup(parameters),
+			cluster: { self, peer: Ietf.Cluster.fromSetup(parameters) },
+			peerImplementation: Ietf.implementationFromSetup(parameters),
+			// RELAY_COST is directional: the peer's prices what we pull from it, unless we priced it.
+			linkCost: cost ?? parameters.getVarint(Ietf.SetupOption.RelayCost) ?? Cost.link,
+		};
 	} catch (err) {
 		// A SETUP we refuse closes with the code the draft names for it.
 		if (err instanceof ProtocolViolation)
 			transport.close({ closeCode: err.code, reason: closeReason(err.message) });
 		throw err;
 	}
-
-	return {
-		control: new Stream({ writer, reader: received.reader }),
-		early: received.early,
-		solicit: received.solicit,
-		hidden: received.hidden,
-		activeCount: received.activeCount,
-		cluster: { self, peer: received.cluster },
-		peerImplementation: received.implementation,
-		// RELAY_COST is directional: the peer's prices what we pull from it, unless we priced it.
-		linkCost: cost ?? received.cost ?? Cost.link,
-	};
 }
 
 async function sendSetup(transport: WebTransport, version: Ietf.IetfVersion, setupMsg: Ietf.Setup): Promise<Writer> {
@@ -139,20 +215,7 @@ async function sendSetup(transport: WebTransport, version: Ietf.IetfVersion, set
  * session to classify once it starts: the drafts say to buffer early data rather than
  * reject it. QUIC stream credit bounds how many can pile up.
  */
-async function receiveSetup(
-	transport: WebTransport,
-	version: Ietf.IetfVersion,
-	client: boolean,
-): Promise<{
-	reader: Reader;
-	early: Reader[];
-	solicit: boolean | undefined;
-	hidden: boolean;
-	activeCount: boolean;
-	cluster: Hop | undefined;
-	cost: Cost | undefined;
-	implementation: string | undefined;
-}> {
+async function receiveSetup(transport: WebTransport, version: Ietf.IetfVersion, client: boolean) {
 	const uniReader = transport.incomingUnidirectionalStreams.getReader() as ReadableStreamDefaultReader<
 		ReadableStream<Uint8Array>
 	>;
@@ -206,16 +269,7 @@ async function receiveSetup(
 	// session (draft-22 section 8.9).
 	Ietf.tokenFromSetup(setup.parameters);
 
-	return {
-		reader,
-		early,
-		solicit: Ietf.solicitFromSetup(setup.parameters),
-		hidden: Ietf.hiddenFromSetup(setup.parameters),
-		activeCount: Ietf.activeCountFromSetup(setup.parameters),
-		cluster: Ietf.Cluster.fromSetup(setup.parameters),
-		cost: setup.parameters.getVarint(Ietf.SetupOption.RelayCost),
-		implementation: Ietf.implementationFromSetup(setup.parameters),
-	};
+	return { reader, early, parameters: setup.parameters };
 }
 
 /** Whether SETUP selecting `version` ends the SETUP stream, the session continuing as its ALPN would. */
