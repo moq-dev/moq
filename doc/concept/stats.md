@@ -525,7 +525,8 @@ records its connection's cumulative totals on it, and holds the returned guard.
 Dropping the guard records the final reading.
 `moq-srt` fills one per connection through the `wire` field of its `Import` and
 `Export`: SRT packet bytes, headers and retransmits included, without IP and
-UDP, refreshed every 250 ms and once more when the connection ends.
+UDP, with the bytes it retransmitted as lost, refreshed every 250 ms and once
+more when the connection ends.
 
 A qmux session over TCP, which is every WebSocket session, counts the kernel's
 `TCP_INFO` bytes for its socket. `wire_tx` includes TLS, WebSocket, and qmux
@@ -539,7 +540,8 @@ Other unsupported transports, including browsers, contribute zero. Unavailable
 counters are never estimated from payload. Readers default missing wire fields
 to zero for older relays.
 
-`wire_lost` counts the sent bytes QUIC declared lost. It lands on the label and
+`wire_lost` counts the sent bytes QUIC declared lost, or an SRT sender
+retransmitted. It lands on the label and
 tier current when the loss is declared, so a session retagged in between moves
 loss away from the row that counted those bytes in `wire_tx`; across a whole
 node, the ratio of the two is the loss rate. `cwnd_blocked_us` and `pacing_blocked_us` count

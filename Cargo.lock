@@ -3744,9 +3744,8 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b75837889a5fab6e78a4b14971d10a5263afacae753e068fa621b61244fef4e"
+version = "0.4.0"
+source = "git+https://github.com/t0ms/kodecs?rev=f8617beb5cbbab3884b8ebaa4628e5f5e160ddc6#f8617beb5cbbab3884b8ebaa4628e5f5e160ddc6"
 dependencies = [
  "aes",
  "aes-kw",
@@ -4886,10 +4885,12 @@ dependencies = [
  "kodecs-srt",
  "moq-mux",
  "moq-net",
+ "moq-shaper",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tracing-test",
  "workspace-hack",
 ]
 

@@ -51,3 +51,10 @@ less than that flag's 1 s default: the send-ahead that fills a receiver's
 buffers comes out of the delay. A frame arriving later than that is dropped. A `--connect` URL needs a
 `streamid` query or a path; a listener bridges one `--broadcast` and ignores
 the stream id it is offered. The library is [`moq-srt`](https://docs.rs/moq-srt).
+
+Each connection logs `SRT link health` at `info` every 5 s and once more as it
+ends, for the way it carries media: the smoothed `rtt`; the packets `lost`,
+`retransmitted`, and given up `too_late` since the line before; and the media
+`buffered` against the negotiated `latency`. A loss SRT repairs in time shows as
+`retransmitted` with `too_late` at 0. `too_late` is the count that means the
+output has a hole: on a receiver, the latency is too short for the link.
