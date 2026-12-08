@@ -2,22 +2,24 @@
 
 ## Goal
 
-After [the video quality harness](/quest/m3/video-quality/harness.md) merges
-and completes seven scheduled nightlies on `main`, confirm the private R2
+Once the video quality harness
+([moq-dev/moq#10782](https://github.com/moq-dev/moq/pull/10782), merged
+2026-12-07) completes seven scheduled nightlies on `main`, confirm the private R2
 corpus probe passed on `main` and replace the provisional x86_64
 `ubuntu-24.04-arm` budgets in `test/video-quality/budgets.json` with budgets
 measured from the ARM nightly artifacts.
-
-Non-goals: changing the harness before it lands on `main`.
 
 ## Plan
 
 Decided 2026-12-06 (maintainer, `/quest-import` of
 [moq-dev/moq#10789](https://github.com/moq-dev/moq/issues/10789)): ✅ track the
 post-merge ARM budget re-measurement and private corpus probe confirmation as a
-child of `quest/m3/video-quality/` requiring `harness.md`.
+child of `quest/m3/video-quality/` requiring `harness.md`. Since then the
+harness merged and new quests go straight into versioned milestones, so this
+sits in `0.22.x-later` (the milestone the [video quality](/quest/m3/video-quality/README.md)
+epic is slated for) with no `Required`.
 
-Guidance (once `harness.md` / [moq-dev/moq#10782](https://github.com/moq-dev/moq/pull/10782) lands and seven scheduled nightlies complete on `main`):
+Guidance (once seven scheduled nightlies complete on `main`):
 
 - Confirm the first scheduled run on `main` passed its `Read the private
   corpus` step (`probe.txt` from `corpus-private-moq-dev` through the `corpus`
@@ -35,11 +37,11 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- ci: seven scheduled `Video quality` nightly runs on `main` after [harness](/quest/m3/video-quality/harness.md) merges. Check with `gh run list --workflow nightly.yml --branch main --event schedule --limit 10` and verify seven runs include `Video quality` and its `video-quality-run` artifact.
+- ci: seven scheduled `Video quality` nightly runs on `main` since [moq-dev/moq#10782](https://github.com/moq-dev/moq/pull/10782) merged (2026-12-07). Check with `gh run list --workflow nightly.yml --branch main --event schedule --limit 10` and verify seven runs include `Video quality` and its `video-quality-run` artifact.
 
-## Required
+## Related
 
-- [Video quality harness](/quest/m3/video-quality/harness.md) - introduces `test/video-quality/budgets.json` and the nightly `Video quality` job
+- [Video quality](/quest/m3/video-quality/README.md) - the epic whose harness these budgets gate
 
 ## Closes
 

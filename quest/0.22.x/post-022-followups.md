@@ -2,8 +2,9 @@
 
 ## Goal
 
-Finish the concrete review leftovers dropped from the `0.22.0` cut once
-[the release cut](/quest/m3/release/cut.md) lands: add the missing `moq-video`
+Finish the concrete review leftovers dropped from the `0.22.0` cut
+([moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), merged
+2026-12-07): add the missing `moq-video`
 and `moq-mux` CHANGELOG entries, confirm Nightly passes after
 [moq-dev/moq#10545](https://github.com/moq-dev/moq/pull/10545), and settle the
 two agent-declined API findings with the maintainer.
@@ -22,11 +23,9 @@ Decided 2026-12-06 (maintainer, `/quest-import` of
 the release baseline) and track only the concrete post-cut leftovers here,
 skipping full post-hoc API/Cargo/feature delta re-audits (rejected: keeping the
 full post-m2 API/Cargo/feature delta re-audits in an `[L]` quest; creating
-separate standalone quests for perf recheck and all three reviews). Placed at
-`quest/m3/post-022-followups.md` (outside `quest/m3/release/`) so it never
-gates the `0.22.0` cut.
+separate standalone quests for perf recheck and all three reviews).
 
-Checklist (after `cut.md` merges):
+Checklist:
 
 - Add missing `moq-video` CHANGELOG entries for
   [moq-dev/moq#10168](https://github.com/moq-dev/moq/pull/10168),
@@ -50,10 +49,6 @@ Checklist (after `cut.md` merges):
 
 Public API: none (unless the maintainer accepts one of the two declined API
 findings as a follow-up). Wire: none.
-
-## Required
-
-- [Cut and publish the prepared breaking release](/quest/m3/release/cut.md) - `0.22.0` ships before these post-cut follow-ups run
 
 ## Closes
 
