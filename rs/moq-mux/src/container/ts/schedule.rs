@@ -114,32 +114,89 @@ fn grid_pcr(index: u128) -> u128 {
 	(index % PCR_WRAP * SLOT_TICKS + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
 }
 
-/// How many packets `rate` bits per second carries before slot `index` on the media timeline.
-fn packets_before(index: u128, rate: u64) -> u128 {
-	index * u128::from(rate) / u128::from(PACKET)
+/// One packet in bits.
+const BITS: u128 = TsPacket::SIZE as u128 * 8;
+
+/// A multiplex rate and where its packets count from.
+///
+/// A rate laid from the start of the timeline, or after unpadded slots, counts from slot zero, so
+/// how many packets a slot carries and the PCR it opens with are functions of the slot alone and
+/// every exporter of a broadcast lays them alike. A rate that takes over from another counts on
+/// from where that one's last byte ends, so every byte keeps one clock across the change and each
+/// PCR stays the time of its first byte: counted from slot zero instead, the new rate's lattice
+/// would start its first slot up to a packet off the old one's. Exporters then lay slots alike
+/// only when they saw the same rate history: one that joins after the change counts from slot
+/// zero, at a different packet phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pace {
+	/// In bits per second.
+	pub rate: u64,
+	/// The first slot laid at the rate.
+	from: u128,
+	/// When that slot's first byte goes out, in nanoseconds on the media timeline.
+	at: u128,
 }
 
-fn packet_time(packet: u128, rate: u64) -> u128 {
-	packet * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(rate)
-}
+impl Pace {
+	/// `rate` counted from the start of the timeline.
+	pub fn new(rate: u64) -> Self {
+		Self { rate, from: 0, at: 0 }
+	}
 
-/// The padded slot's byte time on the same grid as its PCR, before backing off one slot.
-pub(super) fn rate_time(index: u128, rate: u64) -> u128 {
-	packet_time(packets_before(index, rate), rate)
-}
+	/// `rate` taking over from this one at slot `from`, its first byte where this one's last ends.
+	fn then(self, rate: u64, from: u128) -> Self {
+		Self {
+			rate,
+			from,
+			at: self.opens(from),
+		}
+	}
 
-/// A fixed offset at this rate keeps each byte-timed start at or after slot settlement.
-pub(super) fn rate_hold(rate: u64) -> u128 {
-	(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(rate))
-}
+	/// How many packets the rate carries from [`Self::from`] up to slot `index`'s boundary.
+	fn before(&self, index: u128) -> u128 {
+		match index.checked_sub(self.from) {
+			None | Some(0) => 0,
+			Some(_) => (index * PCR_INTERVAL.as_nanos() - self.at) * u128::from(self.rate) / (BITS * 1_000_000_000),
+		}
+	}
 
-/// The PCR that opens slot `index` at `rate`: the time of its first byte, the timeline's
-/// packets before it at the rate, one slot behind like [`grid_pcr`]. It is a function of the
-/// slot alone, so every exporter of a broadcast stamps a slot alike.
-fn rate_pcr(index: u128, rate: u64) -> u128 {
-	let at = packets_before(index, rate) * TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
-	(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
+	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
+	fn time(&self, packet: u128) -> u128 {
+		self.at + packet * BITS * 1_000_000_000 / u128::from(self.rate)
+	}
+
+	/// The first of the rate's packets from [`Self::from`] that starts at or after `time`, in
+	/// nanoseconds: the inverse of [`Self::time`].
+	fn packet_at(&self, time: u128) -> u128 {
+		(time.saturating_sub(self.at) * u128::from(self.rate)).div_ceil(BITS * 1_000_000_000)
+	}
+
+	/// When slot `index`'s first byte goes out, before backing off one slot like its PCR.
+	pub fn opens(&self, index: u128) -> u128 {
+		self.time(self.before(index))
+	}
+
+	/// An offset that keeps slot `index`'s byte-timed start at or after its settlement: its first
+	/// byte trails its boundary by less than a packet at the rate, or for the first slot, by less
+	/// than one at the rate it took over from.
+	pub fn hold(&self, index: u128) -> u128 {
+		let packet = (BITS * 1_000_000_000).div_ceil(u128::from(self.rate));
+		match index == self.from {
+			true => packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at)),
+			false => packet,
+		}
+	}
+
+	/// The PCR that opens slot `index`: the time of its first byte, one slot behind like
+	/// [`grid_pcr`], in one rounding from the exact packet time.
+	fn pcr(&self, index: u128) -> u128 {
+		let rate = u128::from(self.rate);
+		// The system clock is 27 ticks a microsecond.
+		let at = (self.at * rate + self.before(index) * BITS * 1_000_000_000) * 27 / (1_000 * rate);
+		(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
+	}
 }
+const _: () = assert!(SYSTEM_CLOCK * 1_000 == 27 * 1_000_000_000);
 
 /// A PID's buffers in a receiver, as the schedule respects them (ISO 13818-1 2.4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,8 +604,8 @@ fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
 /// One grid slot's worth of output.
 pub(super) struct Slot {
 	pub index: u128,
-	/// The rate used to place this slot's packets.
-	pub rate: Option<u64>,
+	/// The rate used to place this slot's packets, and where they count from.
+	pub pace: Option<Pace>,
 	/// The first PCR after skipped schedule slots declares a clock jump.
 	pub discontinuity: bool,
 	/// The PCR that opens the slot, in system clock ticks.
@@ -722,16 +779,16 @@ impl Slot {
 /// packets, and a unit that is not complete by its exact deadline fails the export rather than
 /// arrive late. Each slot's PCR is the time of its own first byte at the rate, so it matches
 /// its byte position exactly, and how many packets a slot carries and the PCR it opens with
-/// are functions of the slot alone, so two exporters of a broadcast lay a slot alike. Without a rate the stream is unpadded, its PCRs on the grid,
-/// and a unit still incomplete in its due slot goes out whole there. A rate that turns up
-/// mid-stream takes over from the next slot.
+/// are functions of the slot and its [`Pace`]. Without a rate the stream is unpadded, its PCRs on
+/// the grid, and a unit still incomplete in its due slot goes out whole there. A rate that turns
+/// up mid-stream takes over from the next slot.
 pub(super) struct Schedule {
 	/// In push order, which is each PID's decode order.
 	units: VecDeque<Unit>,
 	/// Slots before its due slot a unit may go out at most: the export's delay.
 	window: u128,
-	/// The multiplex rate, in bits per second.
-	rate: Option<u64>,
+	/// The multiplex rate and where its packets count from.
+	pace: Option<Pace>,
 	/// Full padded slots at the current rate since one last had a spare null position: how
 	/// long, with the slot being laid out, the backlog a deadline miss reports has built.
 	busy_slots: u128,
@@ -801,7 +858,7 @@ impl Schedule {
 		Self {
 			units: VecDeque::new(),
 			window: slot(window.as_nanos()),
-			rate: None,
+			pace: None,
 			busy_slots: 0,
 			next: None,
 			horizon: None,
@@ -870,12 +927,17 @@ impl Schedule {
 		self.ended
 	}
 
-	/// Pad to `rate` bits per second from the next slot on, or stop padding.
+	/// Pad to `rate` bits per second from the next slot on, or stop padding. A rate that takes
+	/// over from another once slots have gone out counts on from its last byte ([`Pace`]).
 	pub fn set_rate(&mut self, rate: Option<u64>) {
-		if self.rate != rate {
-			self.busy_slots = 0;
+		if self.rate() == rate {
+			return;
 		}
-		self.rate = rate;
+		self.busy_slots = 0;
+		self.pace = rate.map(|rate| match (self.pace, self.next) {
+			(Some(pace), Some(next)) => pace.then(rate, next),
+			_ => Pace::new(rate),
+		});
 	}
 
 	/// Hold the packets on `pid` to `buffer`.
@@ -1274,6 +1336,8 @@ impl Schedule {
 		self.system = None;
 		self.mb.clear();
 		self.next = None;
+		// A new timeline counts its rate from slot zero, as one set before any slot went out.
+		self.pace = self.pace.map(|pace| Pace::new(pace.rate));
 		self.busy_slots = 0;
 		self.horizon = None;
 		self.last = None;
@@ -1301,7 +1365,7 @@ impl Schedule {
 	fn release(&self, unit: &Unit) -> u128 {
 		if let Some((place, _)) = unit.place {
 			let slot = PCR_INTERVAL.as_nanos();
-			let release = match self.rate {
+			let release = match self.pace {
 				Some(_) => place / slot + 1,
 				None => place.div_ceil(slot) + 1,
 			};
@@ -1348,7 +1412,12 @@ impl Schedule {
 	}
 
 	pub fn rate(&self) -> Option<u64> {
-		self.rate
+		self.pace.map(|pace| pace.rate)
+	}
+
+	/// The rate the next slot is laid at, and where its packets count from.
+	pub fn pace(&self) -> Option<Pace> {
+		self.pace
 	}
 
 	/// Skip slots in an empty grid after its sink fell behind.
@@ -1398,8 +1467,8 @@ impl Schedule {
 		// still-queued slot on the old clock, nor the media slot after the backfill.
 		let discontinuity = self.next.is_some_and(|next| index > next);
 		self.next = Some(index + 1);
-		if let Some(rate) = self.rate {
-			let mut out = self.padded(index, rate)?;
+		if let Some(pace) = self.pace {
+			let mut out = self.padded(index, pace)?;
 			out.discontinuity = discontinuity;
 			return Ok(Some(out));
 		}
@@ -1463,7 +1532,7 @@ impl Schedule {
 		}
 		// The clock and rate the copies laid so far in the slot put in force, and the last one's
 		// unflagged version.
-		let (mut in_force, mut version) = ((self.clock, self.rate), None);
+		let (mut in_force, mut version) = ((self.clock, self.rate()), None);
 		for i in order {
 			let (unit, take) = (&mut self.units[i], take[i]);
 			if take == 0 {
@@ -1509,7 +1578,7 @@ impl Schedule {
 		self.retire();
 		Ok(Some(Slot {
 			index,
-			rate: None,
+			pace: None,
 			discontinuity,
 			pcr: grid_pcr(index) as u64,
 			packets,
@@ -1534,7 +1603,8 @@ impl Schedule {
 	/// as soon as TBsys and Bsys take it, past the copies the media leads when it matches them,
 	/// never past a different version; padded, a copy of the same tables still in Bsys covers
 	/// it ([`Self::covered`]), and unpadded, one laid before it in the same slot. Periods are
-	/// absolute on the grid, so two exporters of a broadcast repeat in the same slots.
+	/// absolute on the grid, so two exporters of a broadcast that saw the same rate history
+	/// repeat in the same slots.
 	fn repeat(&mut self, index: u128) {
 		let period = index / REPEAT_SLOTS;
 		// Tables too large for Bsys to take each period repeat as fast as it takes them.
@@ -1543,7 +1613,7 @@ impl Schedule {
 		let rerating = self
 			.units
 			.iter()
-			.any(|unit| unit.tables.as_ref().is_some_and(|program| program.rate != self.rate));
+			.any(|unit| unit.tables.as_ref().is_some_and(|program| program.rate != self.rate()));
 		// Only media still to go out is repeated around: a clock running on without it, through
 		// a stall or as a tail ahead of a switch, carries only the clock.
 		let flowing = self.units.iter().any(|unit| !unit.is_tables());
@@ -1578,16 +1648,16 @@ impl Schedule {
 
 	/// Plan the packets and null positions together, against the actual transport clock.
 	/// Decoder removal and the delivery deadline stay exact even between PCR grid points.
-	fn padded(&mut self, index: u128, rate: u64) -> Result<Slot> {
-		let first = packets_before(index, rate);
-		let count = (packets_before(index + 1, rate) - first).max(1) as usize;
-		let time =
-			|position: usize| packet_time(first + position as u128, rate) as i128 - PCR_INTERVAL.as_nanos() as i128;
+	fn padded(&mut self, index: u128, pace: Pace) -> Result<Slot> {
+		let rate = pace.rate;
+		let first = pace.before(index);
+		let count = (pace.before(index + 1) - first).max(1) as usize;
+		let time = |position: usize| pace.time(first + position as u128) as i128 - PCR_INTERVAL.as_nanos() as i128;
 		let mut out = Slot {
 			index,
-			rate: Some(rate),
+			pace: Some(pace),
 			discontinuity: false,
-			pcr: rate_pcr(index, rate) as u64,
+			pcr: pace.pcr(index) as u64,
 			packets: Vec::new(),
 			nulls: count - 1,
 			keyframe: false,
@@ -1824,7 +1894,7 @@ impl Schedule {
 				if let Some((_, duration)) = clock_buffer.filter(|&(clock, _)| clock == tb) {
 					let mut next = index + 1;
 					while busy - since <= TB_EMPTY.as_nanos() as i128 {
-						let start = (packets_before(next, rate) - first) as usize;
+						let start = (pace.before(next) - first) as usize;
 						if busy + TICK <= time(start) {
 							break;
 						}
@@ -1945,8 +2015,7 @@ impl Schedule {
 			} else if let Some(Reverse((next, _))) = waiting.peek() {
 				// Nothing can use intervening null positions. Jump to the first packet at the
 				// receiver event instead of scanning the multiplex rate's worth of padding.
-				let absolute = (*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128;
-				let packet = (absolute * u128::from(rate)).div_ceil(TsPacket::SIZE as u128 * 8 * 1_000_000_000);
+				let packet = pace.packet_at((*next + PCR_INTERVAL.as_nanos() as i128).max(0) as u128);
 				position = (packet.saturating_sub(first) as usize).max(position + 1);
 			} else {
 				break;
@@ -1971,7 +2040,7 @@ impl Schedule {
 		let changes = unit
 			.tables
 			.as_ref()
-			.is_some_and(|program| Some(program.clock) != self.clock || program.rate != self.rate);
+			.is_some_and(|program| Some(program.clock) != self.clock || program.rate != self.rate());
 		#[cfg(test)]
 		if !self.grid {
 			return false;
@@ -2170,7 +2239,7 @@ mod tests {
 	/// Check actual wire positions against the receiver's transport buffer, clock included,
 	/// and count the packets' worth of payload PID 1 sent.
 	fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
-		let rate = schedule.rate.unwrap();
+		let rate = schedule.rate().unwrap();
 		let rx = schedule.buffers[&1].rate;
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
@@ -2202,7 +2271,7 @@ mod tests {
 	/// Every packet laid until the schedule is empty, opening each slot with `clock` unless it
 	/// is clocked, with when its first byte goes out.
 	fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
-		let rate = schedule.rate.unwrap() as f64;
+		let rate = schedule.rate().unwrap() as f64;
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let mut out = Vec::new();
@@ -3177,7 +3246,7 @@ mod tests {
 			let (mut leave, mut at, mut level, mut drain, mut peak) = (f64::MIN, f64::MIN, 0.0f64, 0.0f64, 0.0f64);
 			let mut slots = 0;
 			while let Some(mut slot) = schedule.next(None).unwrap() {
-				let rate = schedule.rate.unwrap();
+				let rate = schedule.rate().unwrap();
 				let rsys = system_rate(rate) as f64;
 				let begin = slot.pcr as f64 / SYSTEM_CLOCK as f64;
 				if at < begin {
@@ -4050,8 +4119,8 @@ mod tests {
 
 	/// Each PCR is the time of its slot's first byte at the rate, to within a tick of the
 	/// system clock, so a rate that does not divide into whole packets per slot moves it off
-	/// the grid by less than a packet. Both are functions of the slot alone, so a schedule
-	/// started later lays the same slot alike.
+	/// the grid by less than a packet. Under a rate set from the start, both are functions of
+	/// the slot alone, so a schedule started later lays the same slot alike.
 	#[test]
 	fn the_pcr_is_its_byte_position_at_the_rate() {
 		let mut schedule = Schedule::new(Duration::ZERO);
@@ -4068,7 +4137,12 @@ mod tests {
 			let base = *first.get_or_insert(u128::from(slot.pcr));
 			let expected = base + laid * TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 			assert!(u128::from(slot.pcr).abs_diff(expected) <= 1, "slot {}", slot.index);
-			assert_eq!(u128::from(slot.pcr), rate_pcr(slot.index, rate), "slot {}", slot.index);
+			assert_eq!(
+				u128::from(slot.pcr),
+				Pace::new(rate).pcr(slot.index),
+				"slot {}",
+				slot.index
+			);
 			let grid = grid_pcr(slot.index);
 			let packet = TsPacket::SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 			assert!(
@@ -4078,6 +4152,142 @@ mod tests {
 			);
 			laid += 1 + (slot.packets.len() / TsPacket::SIZE + slot.nulls) as u128;
 		}
+	}
+
+	/// A rate that takes over from another mid-stream counts on from the last byte the old rate
+	/// laid, so each PCR stays the time of its first byte to within a tick or two (TR 101 290 asks
+	/// for 500 ns, 13.5 ticks) and the clock never steps back, however often the rate changes:
+	/// counted from the start of the timeline instead, the new rate's lattice would put its first
+	/// slot up to a packet off. Every slot still trails its grid boundary by less than a packet.
+	#[test]
+	fn a_rate_change_keeps_each_pcr_on_its_byte() {
+		let rates = [
+			10_000_000,
+			2_500_000,
+			7_300_001,
+			1_000_003,
+			999_999_937,
+			150_001,
+			3_000_000,
+		];
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(Some(rates[0]));
+		schedule.set_buffer(1, VIDEO);
+		for at in 0..80 {
+			schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		// The PCR, the rate and the packets of the slot before.
+		let mut last: Option<(u128, u64, u128)> = None;
+		let mut changes = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let pace = slot.pace.expect("padded");
+			let pcr = u128::from(slot.pcr);
+			if let Some((before, rate, packets)) = last {
+				let expected = before + packets * BITS * SYSTEM_CLOCK / u128::from(rate);
+				assert!(
+					pcr.abs_diff(expected) <= 2,
+					"slot {}: PCR {pcr} after {packets} packets at {rate} b/s from {before}, not {expected}",
+					slot.index
+				);
+				// The first slot at a new rate trails its boundary by less than a packet at the old one.
+				let packet = BITS * SYSTEM_CLOCK / u128::from(rate.min(pace.rate)) + 1;
+				assert!(
+					grid_pcr(slot.index) - pcr < packet,
+					"slot {} strays a packet off the grid",
+					slot.index
+				);
+			}
+			last = Some((
+				pcr,
+				pace.rate,
+				1 + (slot.packets.len() / TsPacket::SIZE + slot.nulls) as u128,
+			));
+			// Change the rate every few slots, at uneven spacing.
+			if slot.index % 7 == 3 {
+				changes += 1;
+				schedule.set_rate(Some(rates[changes % rates.len()]));
+			}
+		}
+		assert!(changes > rates.len(), "every rate change is crossed: {changes}");
+	}
+
+	/// After a rate takes over mid-stream, a PID waiting on its transport buffer resumes where
+	/// the buffer frees, counted from the pace's own first packet: counted from slot zero, the
+	/// jump would skip the rest of every slot the PID still fits in.
+	#[test]
+	fn a_waiting_pid_resumes_in_its_slot_after_a_rate_change() {
+		// 1 Mb/s is 16.6 packets a slot, a few at a time through a 512-byte transport buffer.
+		let slow = Buffer {
+			rate: 1_000_000,
+			leak: None,
+			size: Some(1_000_000),
+			transport: 512,
+			reach: Duration::from_secs(4),
+		};
+		let mut schedule = Schedule::new(Duration::from_secs(4));
+		schedule.set_rate(Some(20_000_000));
+		schedule.set_clock(7);
+		schedule.set_buffer(7, VIDEO);
+		schedule.set_buffer(9, slow);
+		schedule.push(9, timing(5_000), unit(9, 600), false).unwrap();
+		let mut sent = Vec::new();
+		let mut changed = false;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let packets = slot
+				.packets
+				.as_chunks::<{ TsPacket::SIZE }>()
+				.0
+				.iter()
+				.filter(|packet| pid(*packet) == 9)
+				.count();
+			if changed {
+				sent.push(packets);
+			} else if packets > 0 {
+				schedule.set_rate(Some(10_000_000));
+				changed = true;
+			}
+		}
+		while sent.last() == Some(&0) {
+			sent.pop();
+		}
+		assert!(sent.len() > 10, "the backlog spans the change: {sent:?}");
+		// Every slot but the backlog's last carries what the PID's Rx passes on.
+		assert!(sent[..sent.len() - 1].iter().all(|&packets| packets >= 15), "{sent:?}");
+	}
+
+	/// A cleared schedule starts a new timeline, which counts its rate from slot zero again
+	/// however the old one changed rate: counted on from a change later than its slots, each
+	/// would carry a single packet behind one stuck PCR.
+	#[test]
+	fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
+		let rate = 7_300_001;
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_rate(Some(10_000_000));
+		schedule.set_buffer(1, VIDEO);
+		for at in 0..40 {
+			schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		for _ in 0..20 {
+			schedule.next(Some(slot(ms(2_000)))).unwrap().expect("a slot");
+		}
+		schedule.set_rate(Some(rate));
+		while schedule.next(None).unwrap().is_some() {}
+		schedule.clear();
+		for at in 0..4 {
+			schedule.push(1, timing(200 + 25 * at), unit(1, 1), false).unwrap();
+		}
+		let mut laid = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			assert_eq!(slot.pace, Some(Pace::new(rate)), "slot {}", slot.index);
+			assert_eq!(
+				u128::from(slot.pcr),
+				Pace::new(rate).pcr(slot.index),
+				"slot {}",
+				slot.index
+			);
+			laid += 1;
+		}
+		assert!(laid > 0, "the new timeline lays slots");
 	}
 
 	/// A rate that turns up mid-stream takes over the queue from the next slot.
@@ -4143,7 +4353,7 @@ mod tests {
 		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
-			rate: None,
+			pace: None,
 			pcr: 0,
 			packets,
 			nulls: 416 - 1 - media,
@@ -4187,7 +4397,7 @@ mod tests {
 		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
-			rate: None,
+			pace: None,
 			pcr: 0,
 			packets,
 			nulls: 2,

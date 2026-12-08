@@ -209,7 +209,10 @@ An importer joining a live feed waits for what it needs before publishing.
   before it starts, so a variable-rate source costs it one wait. A subscriber
   joins at a keyframe, and the export puts a PAT and PMT ahead of it. From
   there a late exporter writes the same packets as a running one, but for
-  continuity counters.
+  continuity counters, as long as both saw the same mux rate history: after
+  the rate changes mid-stream, the running exporter counts the new rate's
+  packets on from the old rate's last byte to keep every PCR exact, so an
+  exporter that joins later lays its slots with a different packet phase.
 - **Passthrough:** nothing is published until the PAT, the clock program's
   PMT, a PCR, and a group start. Bytes before that, and bytes off the 188-byte
   grid, are dropped: the output equals the input over the *admitted interval*,
