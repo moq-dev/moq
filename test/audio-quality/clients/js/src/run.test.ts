@@ -53,6 +53,10 @@ test("the A/V rows play in the browser only, beyond each profile's last rate cha
 		"chromium-opus-48000-av-staircase",
 		"chromium-aac-44100-av-staircase",
 	]);
+	// Without --duration, an A/V profile plays long enough to cover its last change.
+	const defaulted = Bun.spawnSync(["bash", script, "--av", "--list"]);
+	expect(defaulted.exitCode).toBe(0);
+	expect(defaulted.stderr.toString()).toContain("at 85s each");
 	const short = Bun.spawnSync(["bash", script, "--profiles", "av-staircase", "--duration", "66", "--list"]);
 	expect(short.exitCode).toBe(2);
 	expect(short.stderr.toString()).toContain("must exceed av-staircase's change, which ends by 66s");

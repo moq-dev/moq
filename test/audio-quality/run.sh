@@ -37,7 +37,7 @@ done
 PROFILES=("${ALL_PROFILES[@]}" "${ALL_TRACES[@]}")
 RUNTIMES=("${ALL_RUNTIMES[@]}")
 CODECS=("${ALL_CODECS[@]}")
-DURATION=60
+DURATION=""
 SEED=7
 OUT=""
 LIST=0
@@ -127,6 +127,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# A minute, or 85 s with an A/V profile: twenty seconds past the staircase's last change at 66 s.
+if [[ -z "$DURATION" ]]; then
+    DURATION=60
+    for p in "${PROFILES[@]}"; do
+        [[ " ${AV_PROFILES[*]} " != *" $p "* ]] || DURATION=85
+    done
+fi
 if [[ ! "$DURATION" =~ ^[0-9]+$ ]] || ((DURATION <= 5)); then
     echo "error: --duration must be whole seconds, more than the 5s warmup (got '$DURATION')" >&2
     exit 2

@@ -1,9 +1,10 @@
 /**
  * Samples a `<moq-watch>` every 250 ms, from its public signals and a tap on its output.
  *
- * Nothing here patches the player or reaches past its `out` surface, so a number it reports is one
- * any consumer could read. What the player does not publish (how full each render quantum was) is
- * read off its output by the tap in `tap.ts`, every quantum rather than a sample of them.
+ * Nothing here patches the player, and it reaches past its `out` surface only for the renderer's
+ * `@internal` painted frame, since a picture's paint time is the A/V rows' measure and no public
+ * signal carries it. What the player does not publish (how full each render quantum was) is read off
+ * its output by the tap in `tap.ts`, every quantum rather than a sample of them.
  *
  * Adapted from the black-box probe in `debug-findings/analysis/blackbox.js` on the reporter's fork
  * (`fperex/moq`, branch `debug/rt-audio`). See ../../../README.md.

@@ -120,9 +120,9 @@ ladder. Two profiles, each in both codecs, in the browser only (the native playe
 The profiles are files under [`profiles/`](profiles), with 10 ms each way. Each low stair has room
 for audio and the next rung down but not the rung above, behind a queue that fills to a second of
 wait and drops the rest, as a bloated link does, rather than random loss. `--duration` must exceed a
-profile's last change, and 85 s leaves the staircase about twenty seconds to climb back. Each first
-change comes at 30 s, past the driver's 20 s startup allowance plus the warmup, so a slow start never
-voids the row.
+profile's last change, and 85 s (the default with an A/V profile) leaves the staircase about twenty
+seconds to climb back. Each first change comes at 30 s, past the driver's 20 s startup allowance
+plus the warmup, so a slow start never voids the row.
 
 The publisher sends media QA's pattern, as its native publisher does (`run_native_media` in
 [`../interop/interop.sh`](../interop/interop.sh)): ffmpeg's frame counter and sweeping bar as three
