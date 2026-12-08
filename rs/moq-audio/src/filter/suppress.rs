@@ -32,7 +32,7 @@ const DELAY: usize = 963;
 /// under speech. Both run at 48 kHz: a source at another rate is resampled on
 /// the way in and back on the way out. Delays the source by 20 ms; a source
 /// whose blocks are not 10 ms at 48 kHz waits up to another block and 20 ms
-/// more while its first second arrives. Clips at full scale.
+/// more while its first blocks arrive. Clips at full scale.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Suppress {}
