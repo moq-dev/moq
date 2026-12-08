@@ -184,6 +184,48 @@ delay, the runs that came due meanwhile are dropped rather than written in a
 burst once it drains, and the output carries on with the runs still to come;
 the drop shows as a continuity break. Only what goes out counts toward the
 viewer's traffic. It takes no `--mux-rate`.
+
+`--rtp udp://HOST:PORT` sends it as RTP (RFC 2250) instead, for an SMPTE ST
+2022-7 pair from a constant-rate source. Each datagram carries seven packets,
+and which ones, its sequence number and its 90 kHz timestamp follow from their
+place on the source's PCR at `--rtp-rate`, the multiplex's exact rate in b/s.
+Two exports reading the source through independent importers and relays so send
+the same datagrams, under the same `--ssrc`. By default that is an FNV-1a hash
+of the broadcast's path from the relay's root: the `--connect` URL's path as
+written, percent-encoding included, joined with `--broadcast`, so a leg may
+split the path between the two either way. Legs that reach one broadcast by
+different paths, as when relay grants mount it under different roots, must set
+the same `--ssrc` themselves.
+
+The export anchors on eight consecutive PCRs, then sends each datagram once the
+next PCR confirms that no packet before it was lost, about 125 ms after its last
+packet's time: ISO 13818-1's longest PCR interval of 100 ms, with margin for
+the release clock's drift and a late run. A datagram it cannot place as its
+partner does, at a join, around a loss, after a clock break or where the PCRs'
+phase crosses a packet boundary, it withholds, for the receiver to take from the
+other leg, as it does one already past its time when a PCR confirms it: the
+packets an anchoring waited on. A loss so costs a leg from the PCR before it
+until about 125 ms short of the eighth PCR after it, when it anchors again: at
+40 ms PCR intervals, about 195 ms. A datagram carrying a packet flagged with a
+transport error is withheld too, with a warning, so the receiver keeps the
+partner's intact copy, and that packet's PCR is not read, nor one in a
+malformed adaptation field.
+
+A clock break that steps the PCR back, as a looped playout, a splice or an
+encoder restart does, re-anchors like one stepping forward: the sequence numbers
+and timestamps jump back by the same amount on every leg, so the pair still
+merges, and the export logs a warning. It counts the PCR's 26.5 h wraps from the
+wall clock, so the legs need clocks within a minute of each other, and it fails
+rather than number a multiplex apart from its partner: PCRs moving off
+`--rtp-rate` in step with the packets counted, or sitting within their jitter
+or their 500 ns accuracy of a packet boundary; or a source whose PCR sits within
+a minute of half a wrap from the wall clock, about one in 800, which every
+attempt refuses until the two drift apart. A leg withholding packets for a whole
+second without anchoring again logs a warning: losses that persist, or a
+multiplex off `--rtp-rate` by whole packets each PCR interval. It sends from the
+operating system's default interface, and to a multicast group with its default
+TTL of 1.
+
 `--follow` and `--stitch` carry it across the broadcast's returns and
 replacements: a restarted import is a new publisher identity, so `--stitch`
 keeps the old identity playing until the replacement's live subscription

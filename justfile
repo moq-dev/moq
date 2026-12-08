@@ -59,8 +59,9 @@ bench-cc:
 bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh --relay "$BASE"
 
-# Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md asks: `just bench-kuic compare`.
-# `count` runs only the instruction count and its bounds. See bench/README.md's kuic section.
+# Measure a kuic change's instruction counts against its merge-base (`just bench-kuic count`,
+# as rs/kuic/AGENTS.md asks), or run the code-size and hardware pass (`just bench-kuic compare
+# --hardware --base <rev>` for nightly/pre-release runs; see bench/README.md's kuic section).
 [positional-arguments]
 bench-kuic *args:
     python3 bench/kuic.py "$@"

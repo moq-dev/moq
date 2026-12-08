@@ -10,8 +10,8 @@ functions that moved, and files a `0` quest, without a bisect. Nothing
 gates the merge queue.
 
 Non-goals: hardware counters or wall-clock timing per landing (the
-author's run under [the rule](/quest/m3/kuic-perf/README.md) and
-[the nightly series](/quest/m4/perf/kuic-series.md) cover those); other
+[nightly series](/quest/m4/perf/kuic-series.md) and pre-release
+[performance audit](/quest/m3/audit-perf.md) cover those); other
 crates, which [the batch count](/quest/m3/landing-counts/batch-count.md)
 covers.
 

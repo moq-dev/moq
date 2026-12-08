@@ -226,7 +226,7 @@ fn setup() -> (moq_mux::container::ts::Programs, impl Sized) {
 /// Import all of `input` and finish, for the counters.
 fn ingest(programs: u16, input: &[u8]) -> (moq_mux::container::ts::stats::Snapshot, impl Sized) {
 	let (mut importer, driver) = setup();
-	importer.decode(input).unwrap();
+	importer.decode_at(input, None).unwrap();
 	let finished = importer.finish().unwrap();
 	assert_eq!(finished.broadcasts().len(), usize::from(programs));
 	(finished.stats(), (driver, finished))
@@ -279,7 +279,7 @@ fn programs(c: &mut Criterion) {
 				setup,
 				|(mut programs, driver)| {
 					for chunk in input.chunks(188 * 7) {
-						programs.decode(chunk).unwrap();
+						programs.decode_at(chunk, None).unwrap();
 					}
 					(programs, driver)
 				},
@@ -326,7 +326,7 @@ fn stalled(c: &mut Criterion) {
 						setup,
 						|(mut programs, driver)| {
 							for chunk in input.chunks(188 * packets) {
-								programs.decode(chunk).unwrap();
+								programs.decode_at(chunk, None).unwrap();
 							}
 							(programs, driver)
 						},
