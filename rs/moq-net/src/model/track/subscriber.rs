@@ -2626,7 +2626,7 @@ impl Request {
 	/// fills answered before accept. Set by a tagged [`broadcast::Producer::reserve_track`].
 	pub(in super::super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope.clone();
+			state.attach_ingress(scope.clone());
 		}
 		self.stats = scope;
 		self

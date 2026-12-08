@@ -2603,6 +2603,13 @@ impl TrackState {
 	/// track must not keep open. The groups already written keep their own meters.
 	pub(super) fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
+		self.ingest = stats::Ingest::default();
+	}
+
+	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
+	pub(super) fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.ingest = scope.ingest();
+		self.ingress = scope;
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -2877,13 +2884,19 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone.
-	pub(super) fn new_group(&self, info: group::Info, track: Info) -> group::Producer {
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too: a subscription
+	/// may deliver history as well, which the timeline tells apart as its frames complete.
+	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		group.with_meter(self.ingress.meter())
+		let group = group.with_meter(self.ingress.meter());
+		match live {
+			true => group.with_timing(self.ingest.timing().clone()),
+			false => group,
+		}
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -3704,6 +3717,8 @@ impl TrackState {
 			tail,
 			settled: AtomicBool::new(settled),
 		});
+		// The feed ends here, though a copy may stay cached to serve what it holds.
+		self.ingest.stop();
 		self.cache.declare_end();
 		self.cache.wakes().arrived(fin..);
 		Ok(())
@@ -4001,6 +4016,7 @@ impl TrackState {
 	/// stale, so readers get nothing from it until the route answers again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn set_idle(&mut self) {
+		self.ingest.stop();
 		let newest = self
 			.lookup
 			.iter()
@@ -4163,6 +4179,7 @@ impl TrackState {
 		if !matches!(self.feed, Feed::Idle { .. }) {
 			return;
 		}
+		self.ingest.resume();
 		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
 		// late only from now.
 		let now = self.cache.pool().now_wall();
@@ -4393,7 +4410,7 @@ impl TrackState {
 			self.displace(key);
 		}
 
-		let mut group = self.new_group(group::Info { start: key }, info);
+		let mut group = self.new_group(group::Info { start: key }, info, false);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -4482,7 +4499,7 @@ impl TrackState {
 			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
 		}
 		let info = self.info.clone().unwrap();
-		let mut group = self.new_group(group::Info { start: key }, info.clone());
+		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {

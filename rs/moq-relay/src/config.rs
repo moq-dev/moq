@@ -1210,11 +1210,13 @@ max_streams = 64
 			let tracked = String::from_utf8(tracked.stdout).unwrap();
 			let mut checked = 0;
 			// test/mesh-replay/ holds mesh topologies and event scripts, not relay configs; the
-			// replay writes each relay's config at run time.
-			for name in tracked
-				.split('\0')
-				.filter(|name| !name.is_empty() && !name.contains("/test/mesh-replay/"))
-			{
+			// replay writes each relay's config at run time. test/audio-quality/profiles/ holds
+			// moq-shaper profiles.
+			for name in tracked.split('\0').filter(|name| {
+				!name.is_empty()
+					&& !name.contains("/test/mesh-replay/")
+					&& !name.contains("/test/audio-quality/profiles/")
+			}) {
 				let path = manifest.join(name);
 				if matches!(
 					path.file_name().and_then(|name| name.to_str()),

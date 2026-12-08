@@ -109,8 +109,8 @@ one utterance per group, each frame a JSON revision of one of its segments with
 optional word timings and speaker labels. A `cea608` rendition carries one
 CEA-608 caption channel (see the [hang draft](/draft/moq-hang#text)). The fMP4,
 MPEG-TS, FLV, and MKV importers extract these from H.264 and H.265 caption SEI
-and leave the SEI in the video; MPEG-TS passthrough, single-track codec
-importers, and raw codec streams do not. Bad caption data never stops the video or audio: a malformed
+and leave the SEI in the video; the regular MP4 importer, MPEG-TS passthrough,
+single-track codec importers, and raw codec streams do not. Bad caption data never stops the video or audio: a malformed
 caption message is skipped. Each frame's timestamp is the cue's start time on the
 same media clock, so cues schedule against the same playhead.
 

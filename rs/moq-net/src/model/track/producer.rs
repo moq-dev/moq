@@ -177,7 +177,7 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track);
+		let mut group = state.new_group(info, track, true);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -423,7 +423,7 @@ impl Producer {
 	pub(in super::super) fn with_stats(self, scope: stats::Scope) -> Self {
 		self.alive.publish(Some(&scope));
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope;
+			state.attach_ingress(scope);
 		}
 		self
 	}
@@ -569,7 +569,7 @@ impl Producer {
 
 		let track = state.info.clone().unwrap();
 
-		let group = state.new_group(group::Info { start }, track);
+		let group = state.new_group(group::Info { start }, track, true);
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle());
 		state.appended(start);

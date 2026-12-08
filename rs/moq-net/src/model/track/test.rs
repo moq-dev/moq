@@ -10582,6 +10582,62 @@ async fn a_header_read_continues_past_a_frame_its_copy_cut() {
 	assert!(reader.next_frame().await.unwrap().is_none());
 }
 
+/// A live copy whose frame disagrees with the content a fetched copy of its group holds is
+/// refused, whole or streamed, and sets no bar for the group after it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_conflicting_live_copy_sets_no_bar_for_the_next_group() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	for streamed in [false, true] {
+		let registry = stats::Registry::new(stats::Config::new());
+		let scope = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(crate::Path::from_static("root")))
+			.ingress(crate::Path::from_static("demo"));
+		let producer = received_producer(Info::timed()).with_stats(scope);
+		let mut fetched = producer
+			.state
+			.write()
+			.ok()
+			.unwrap()
+			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
+			.unwrap()
+			.expect("a fresh group");
+		fetched.write_frame(Frame::new(at(0), &b"key"[..])).unwrap();
+		let _fetched = fetched.finish().unwrap();
+
+		let Ok(Received::Group(mut live)) = producer.create_group_at(group::Info { start: 0 }, 0, 0..0) else {
+			panic!("the live copy opens");
+		};
+		assert!(
+			live.handle().content().is_some(),
+			"it shares the fetched copy's content"
+		);
+		let conflict = frame::Info {
+			size: 5,
+			timestamp: at(90_000),
+		};
+		match streamed {
+			false => {
+				live.write_frame(Frame::new(conflict.timestamp, &b"other"[..]))
+					.expect_err("frame 0 is `key`");
+			}
+			true => assert!(live.create_frame(conflict).is_err(), "frame 0 is `key`"),
+		}
+		let Ok(Received::Group(mut next)) = producer.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
+			panic!("the next group opens");
+		};
+		next.write_frame(Frame::new(at(40), &b"next"[..])).unwrap();
+		let regressions = registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.find(|(_, role, _)| *role == stats::Role::Subscriber)
+			.map_or(0, |(_, _, traffic)| traffic.timestamp_regressions);
+		assert_eq!(regressions, 0, "streamed: {streamed}");
+	}
+}
+
 /// A failed copy's end follows its frame reads: it waits out a held re-offer rather than
 /// report the failure, so a publisher watching it keeps the stream the re-offer continues.
 #[kio::test]
