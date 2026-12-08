@@ -196,7 +196,10 @@ pub struct Info {
 	/// A freshness bound on what may still be served, the inverse of an HTTP
 	/// `Cache-Control: max-age`. A live join's `max` is clamped to this, since a
 	/// group can't be waited for once it is stale. Reported in TRACK_INFO so
-	/// relays re-serve with the same bound.
+	/// relays re-serve with the same bound: a relay serves a group it holds without asking
+	/// upstream while this keeps it fresh. One it holds with no successor, no timed end, and
+	/// no live feed that would bring either expires by its arrival there instead, becoming a
+	/// cache miss that asks upstream.
 	///
 	/// An authored track defaults to `Some(Duration::ZERO)`: a superseded group is stale at once,
 	/// so only the live edge is served, and a publisher that wants a reader to reach history sets a
@@ -701,6 +704,15 @@ impl Fed {
 		match self {
 			Self::All => true,
 			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
+
+	/// Whether a subscription feeds every group from `key` on, so the successor of a group
+	/// held there reaches the copy: not a bounded read that stops past it.
+	fn feeds_from(&self, key: u64) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => groups.get(&key).is_some_and(|run| run.end == u64::MAX),
 		}
 	}
 }
@@ -2102,16 +2114,7 @@ impl TrackState {
 		let slot = self.lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
 		if fed {
-			let now = self.cache.pool().now_wall();
-			self.lost.expire(now, self.arrival_grace());
-			self.lost.evicted(key, now, size);
-			// Paid out of what evicting the group frees, by the payment that evicts it.
-			let billed = self.lost.len() as u64 * miss::LOST_OVERHEAD;
-			let before = self.lost_bill.size();
-			match billed.checked_sub(before) {
-				Some(grown) => self.lost_bill.add_paid(grown),
-				None => self.lost_bill.sub(before - billed),
-			}
+			self.lose(key, size);
 		}
 		let holders = self.fill_holds.holders(key).to_vec();
 		self.evict_group(key, group::Abort::Evicted);
@@ -2126,9 +2129,30 @@ impl TrackState {
 		}
 	}
 
+	/// Record live group `key`, of `size` bytes, as lost to the cache, so a reader yet to take
+	/// it asks again while a fill could hold it.
+	fn lose(&mut self, key: u64, size: u64) {
+		let now = self.cache.pool().now_wall();
+		self.lost.expire(now, self.arrival_grace());
+		self.lost.evicted(key, now, size);
+		// Paid out of what letting the group go frees, by whatever let it go.
+		let billed = self.lost.len() as u64 * miss::LOST_OVERHEAD;
+		let before = self.lost_bill.size();
+		match billed.checked_sub(before) {
+			Some(grown) => self.lost_bill.add_paid(grown),
+			None => self.lost_bill.sub(before - billed),
+		}
+	}
+
 	/// [`Self::uncache`] a servable group to free the cache and abort it with `abort`, recording
 	/// it for the readers that judged it cached to judge again.
 	fn evict_group(&mut self, key: u64, abort: impl Into<group::Abort>) {
+		self.let_go(key).abort(abort);
+	}
+
+	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
+	/// judged it cached to judge again: a reader holding it reads on.
+	fn let_go(&mut self, key: u64) -> Slot {
 		let slot = self.uncache(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
@@ -2137,7 +2161,6 @@ impl TrackState {
 		{
 			self.skip_groups(from..end);
 		}
-		slot.abort(abort);
 		let landed = self
 			.inboxes
 			.get_mut()
@@ -2146,6 +2169,70 @@ impl TrackState {
 		if landed {
 			self.evictions += 1;
 		}
+		slot
+	}
+
+	/// Whether held group `key` outlived the track's max age by its own arrival here with
+	/// nothing that would ever judge it against the publisher's live edge: no subscription feeds
+	/// this copy past it, it has no timed end, and no successor arrived. Upstream may since have
+	/// moved on, so the group expires from new lookups into a miss rather than this copy
+	/// answering `Old` for it. Judged for a lookup made at `opened`: a group that arrived since
+	/// may be the answer to it, so it stays, as does one a fill holds for a reader that has yet
+	/// to take it.
+	///
+	/// Only a copy whose wire answers a range by its start can ask for the group again: over an
+	/// older wire, a subscription starts at the latest group, so a miss would lose it instead.
+	fn unfed_expired(&self, key: u64, opened: crate::clock::Instant) -> bool {
+		let (Some(slot), Some(bound)) = (self.lookup.get(&key), self.max_age_bound()) else {
+			return false;
+		};
+		self.anchors == Anchors::Wire
+			&& slot.arrived < opened
+			&& slot.finished_whole()
+			&& !self.fed.feeds_from(key)
+			&& self.aged(slot.arrived, bound)
+			&& self.ended_at(key).is_none()
+			&& self.arrival(key, &Servable::ALL).is_none()
+			&& self.departed_above(key, &Servable::ALL, None).is_none()
+			&& !self.fill_held(key)
+	}
+
+	/// Let group `key` go if [`Self::unfed_expired`] still holds, a live one as lost to the
+	/// cache, as an eviction does, but without failing it: a reader holding it reads on.
+	/// Returns whether it did.
+	fn expire_unfed(&mut self, key: u64, opened: crate::clock::Instant) -> bool {
+		if !self.unfed_expired(key, opened) {
+			return false;
+		}
+		let slot = self.lookup.get(&key).expect("a cached group");
+		if slot.visible {
+			self.lose(key, slot.cache_size());
+		}
+		self.let_go(key);
+		true
+	}
+
+	/// The account leading to the track to take [`Self::expire_unfed`] on, once it is due: its
+	/// lock is taken only then.
+	fn expiring(&self, key: u64, opened: crate::clock::Instant) -> Option<Arc<cache::Track>> {
+		self.unfed_expired(key, opened).then(|| self.cache.clone())
+	}
+
+	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
+	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
+	/// left the cache, which a closed track's never does: nothing could ask for it again.
+	fn expire(cache: Option<Arc<cache::Track>>, key: u64, opened: crate::clock::Instant) -> bool {
+		let Some(track) = cache.and_then(|cache| cache.track()) else {
+			return false;
+		};
+		let Ok(mut track) = track.write() else {
+			return false;
+		};
+		let expired = track.expire_unfed(key, opened);
+		let deferred = track.deferred();
+		drop(track);
+		deferred.wake();
+		expired
 	}
 
 	/// Record live group `key`, which the cache let go of, for the groups below it: the
@@ -9856,6 +9943,9 @@ impl Consumer {
 		let copy = self.with_state(|state| state?.read().routes.as_ref()?.parked())?;
 		copy.with_state(|state| {
 			let state = state?;
+			let opened = state.read().cache.pool().now_wall();
+			let due = state.read().expiring(key, opened);
+			TrackState::expire(due, key, opened);
 			let group = {
 				let track = state.read();
 				let group = track.covering_group(key, frame_start)?;
@@ -10028,6 +10118,7 @@ impl Consumer {
 			});
 		}
 
+		let opened = state.read().cache.pool().now_wall();
 		kio::Pending::new(Fetching::cached_or_queued(
 			state,
 			key,
@@ -10036,6 +10127,7 @@ impl Consumer {
 				end: frame_end,
 			},
 			self.stats.clone(),
+			opened,
 		))
 	}
 
@@ -10644,11 +10736,14 @@ impl Fetching {
 		key: u64,
 		request: FetchOptions,
 		stats: stats::Scope,
+		opened: crate::clock::Instant,
 	) -> Self {
 		let frames = group::Bounds {
 			start: request.options.frame_start,
 			end: request.end,
 		};
+		let due = state.read().expiring(key, opened);
+		TrackState::expire(due, key, opened);
 		let (fills, cached) = {
 			let state = state.read();
 			(state.fills.clone(), state.poll_fetch_cached(key, frames))
@@ -14644,8 +14739,10 @@ impl Cursor {
 			end: None,
 		};
 		// The cursor judges the answer against its window when it hands it out.
+		// A group that arrived since this cursor's subscription asked may be its answer.
+		let opened = self.subscription.opened();
 		let mut fetching =
-			Fetching::cached_or_queued(self.state.clone(), key, request, stats::Scope::default()).unjudged();
+			Fetching::cached_or_queued(self.state.clone(), key, request, stats::Scope::default(), opened).unjudged();
 		let heads = self.heads.get_or_insert_default();
 		match kio::Task::poll(&mut fetching, waiter) {
 			Poll::Pending => {
@@ -15366,6 +15463,8 @@ impl Subscriber {
 				// Taken once for the whole read: taking it again may retire it for a fresh one,
 				// dropping what the read registered on so far.
 				let parked = idle.waiter();
+				// A group this read found due but could not let go.
+				let mut kept = None;
 				let polled = loop {
 					let peeked = match ordered {
 						true => cursor.poll_peek_next(parked),
@@ -15395,6 +15494,22 @@ impl Subscriber {
 						Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
 						Poll::Ready(Ok(Some(peeked))) => peeked,
 					};
+					// A bounded range reads a group held from before it asked only while the max
+					// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
+					// finds a miss and asks upstream, as it would had the cache never held it. One
+					// that stays, as on a closed copy, is served as held.
+					let key = peeked.group.start;
+					if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
+						let opened = cursor.subscription.opened();
+						let due = cursor.state.read().expiring(key, opened);
+						if due.is_some() {
+							drop(peeked);
+							if !TrackState::expire(due, key, opened) {
+								kept = Some(key);
+							}
+							continue;
+						}
+					}
 					if !cursor.record.delivered.contains(peeked.group.start) {
 						break Poll::Ready(Ok(Some(Reserved::Plain(peeked))));
 					}

@@ -3378,7 +3378,7 @@ class Recover implements GroupRecover {
 	 * Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a group
 	 * it reset or dropped as too old may have been judged under: that verdict settles a reader only as a stale
 	 * drop does (see {@link settles}), and the route still delivers the group to a request under the
-	 * reader's own terms. A cache only makes things faster. Mirrors the Rust
+	 * reader's own terms: caching never breaks stream correctness. Mirrors the Rust
 	 * `Recover::outgrows_judging`.
 	 */
 	#outgrowsJudging(copy: Copy): boolean {
