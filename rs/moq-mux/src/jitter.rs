@@ -721,10 +721,6 @@ struct Clock {
 	/// It was re-acquired on a lag past the delay and has not steered since: a lag that
 	/// outlasts the delay again on it is one the re-acquisition did not fix.
 	resynced: bool,
-	/// The last hold a late frame opened on it found the lag growing ([`Verdict::Growth`]), and
-	/// it has not steered since: a next that does too is a source falling further behind
-	/// without end, which no clock fixes.
-	grew: bool,
 }
 
 /// What opened an acquisition, which decides how it ends.
@@ -925,6 +921,11 @@ struct Steer<K> {
 	/// How far each track's phase has been rebased since the clock was acquired, in seconds: a
 	/// lag on top of it is judged as the lag the source has fallen behind in all.
 	absorbed: BTreeMap<K, f64>,
+	/// The tracks whose last hold a late frame opened found the lag growing
+	/// ([`Verdict::Growth`]), until they catch up within [`STEP`] or a later hold of them does
+	/// not: a next hold that grows on one of them is a source falling further behind without
+	/// end, which no clock fixes. Kept per track, so another track's steering clears nothing.
+	grew: BTreeSet<K>,
 }
 
 /// A track lagging a suspected step in the source's phase, while the step is judged.
@@ -953,6 +954,7 @@ impl<K> Default for Steer<K> {
 			suspect: BTreeMap::new(),
 			shifted: BTreeMap::new(),
 			absorbed: BTreeMap::new(),
+			grew: BTreeSet::new(),
 		}
 	}
 }
@@ -1411,8 +1413,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// re-acquisition cannot fix it: a track it does not hold was heard meanwhile without
 		// lagging the step, so the source kept sending and only the tracks it holds fell
 		// behind; or the clock has not steered since it was re-acquired for the last lag. A lag
-		// that grew through this hold and the last, with no floor fitted between them, fails
-		// too: the source falls further behind without end, and each hold would drop it all.
+		// that grows through a hold on a track whose last hold it grew through too, the track not
+		// having caught up between them, fails too: the source falls further behind without end,
+		// and each hold would drop it all.
 		if let (Opened::Lag(_), Some(clock)) = (&acquire.opened, self.clock) {
 			let fresh_on_time = (self.deadline(&clock, fresh.decode).max(fresh.deadline_floor))
 				.is_some_and(|deadline| deadline >= fresh.arrived);
@@ -1429,11 +1432,16 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			};
 			if verdict != Verdict::Pause || kept_sending || clock.resynced {
 				let grew = verdict == Verdict::Growth;
-				if verdict == Verdict::Pause || (grew && clock.grew) {
+				let again = grew && acquire.tracks.keys().any(|key| self.steer.grew.contains(key));
+				if verdict == Verdict::Pause || again {
 					self.failed = Some(Error::Lag);
 				}
-				let clock = Clock { grew, ..clock };
-				self.clock = Some(clock);
+				for key in acquire.tracks.keys() {
+					match grew {
+						true => self.steer.grew.insert(key.clone()),
+						false => self.steer.grew.remove(key),
+					};
+				}
 				self.settle(acquire, clock);
 				return;
 			}
@@ -1449,7 +1457,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			base: fresh.decode,
 			drift: self.clock.map_or(0.0, |clock| clock.drift),
 			resynced: matches!(acquire.opened, Opened::Lag(_)),
-			grew: false,
 		};
 		// Never ahead of a deadline already given out.
 		let kept = acquire
@@ -1509,6 +1516,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		for (key, (lag, latest)) in lagging {
 			if lag <= step {
 				self.steer.suspect.remove(&key);
+				self.steer.grew.remove(&key);
 				continue;
 			}
 			let before = from[&key];
@@ -1682,11 +1690,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// fragment per group) lags the burst before it until the rest of the burst catches up, so
 		// the floor waits for it: a floor always due on a burst's head would never be fitted.
 		if suspected {
-			// The resync and any growth are behind once a floor falls due on the clock, whether or
-			// not it is fitted.
+			// The resync is behind once a floor falls due on its clock, whether or not it is fitted.
 			self.clock = Some(Clock {
 				resynced: false,
-				grew: false,
 				..clock
 			});
 			let young = (self.steer.suspect.values()).all(|suspect| suspect.latest - suspect.since <= delay);
@@ -1702,7 +1708,6 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let floor = self.steer.floor.take().expect("a floor");
 		let clock = Clock {
 			resynced: false,
-			grew: false,
 			..clock
 		};
 		let (mut phase, mut at) = floor
@@ -1840,6 +1845,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				suspect.latest = now;
 				if suspect.lag <= step {
 					self.steer.suspect.remove(key);
+					self.steer.grew.remove(key);
 				}
 			}
 			None => {
@@ -2155,6 +2161,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.steer.suspect.remove(key);
 		self.steer.shifted.remove(key);
 		self.steer.absorbed.remove(key);
+		self.steer.grew.remove(key);
 	}
 
 	/// When the frame that goes out next is due, if one is queued.
@@ -4244,6 +4251,33 @@ mod tests {
 		})
 		.await;
 		assert_recovered(&run, LAGGED, 10.0, 0, 2 * 10 * 6, "a lag that grows once");
+	}
+
+	/// The same growing lag on one track while the other stays on time: the on-time track's
+	/// steering does not clear the lagging track's growth, so the export still fails.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_that_keeps_growing_on_one_track_fails() {
+		let delay = Duration::from_secs(3);
+		let run = paced(
+			delay,
+			10.0,
+			0.0,
+			120.0,
+			|track, sent| match track == 1 && sent >= 20.0 {
+				true => 4.0 + (sent - 20.0) / 9.0,
+				false => 0.0,
+			},
+			|_, _| 0.0,
+		)
+		.await;
+		assert!(
+			matches!(run.err, Some(Error::Lag)),
+			"{:?}, {} dropped",
+			run.err,
+			run.dropped
+		);
+		// Within the second growing hold: before 30 s of media went in.
+		assert!(run.pushed < 2 * 10 * 30, "failed only after {} frames", run.pushed);
 	}
 
 	/// The same lag, from a source that closes before the hold it opens is judged: the poll
