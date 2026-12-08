@@ -155,6 +155,9 @@ struct Output {
 	/// The keyframes of a followed track, as each presents, from the latest at or before the
 	/// earliest audio still to publish or to resume.
 	keyframes: VecDeque<Timestamp>,
+	/// The latest any sample of a followed track queued so far presents. Audio after it has no
+	/// video to group with.
+	reached: Option<Timestamp>,
 	/// The earliest video keyframe past an audio track's last sample, dropped while the track
 	/// paused, until it publishes a sample at or after a keyframe still kept. Resuming at or
 	/// after it, the track can't tell which group it belongs to.
@@ -198,8 +201,14 @@ impl Output {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 		if self.followed {
-			for sample in self.samples.range(queued..).filter(|sample| sample.keyframe) {
-				self.keyframes.push_back(sample.timestamp(self.declared.timescale)?);
+			for sample in self.samples.range(queued..) {
+				let at = sample.timestamp(self.declared.timescale)?;
+				if sample.keyframe {
+					self.keyframes.push_back(at);
+				}
+				if self.reached.is_none_or(|reached| at_or_before(reached, at)) {
+					self.reached = Some(at);
+				}
 			}
 		}
 		Ok(true)
@@ -445,6 +454,7 @@ impl<E: CatalogExt> Import<E> {
 				samples: VecDeque::new(),
 				followed: video == Some(index),
 				keyframes: VecDeque::new(),
+				reached: None,
 				missed: None,
 				follows: None,
 				last: None,
@@ -568,8 +578,7 @@ impl<E: CatalogExt> Import<E> {
 				(Media::Video(_), _) => sample.keyframe,
 				(Media::Audio(_), video) => {
 					// The video keyframe the sample follows, `None` before the video's first one or in a
-					// file without video, and whether the video has nothing queued or listed that presents
-					// after it.
+					// file without video, and whether no video queued or listed presents after it.
 					let (follows, exhausted) = match video {
 						Some(video) => {
 							tracks[video].reach(source, file.lookahead, &mut file.allowance)?;
@@ -577,15 +586,11 @@ impl<E: CatalogExt> Import<E> {
 							let keyframes = &followed.keyframes;
 							let passed = keyframes.partition_point(|keyframe| at_or_before(*keyframe, source));
 							let latest = passed.checked_sub(1).map(|at| keyframes[at]);
-							// Judged by time rather than by what is queued: a file storing its audio before
-							// its video queues the rest of the video, which may all present before this
-							// sample. `reach` stops at the first picture presenting after it, so the last
-							// one queued tells.
-							let timescale = followed.declared.timescale;
+							// Judged by when the video presents rather than by what it has queued: video
+							// stored after the audio is still queued past its end, and video stored before
+							// it, as a fragment stores it, has published the rest of its group.
 							let exhausted = passed == keyframes.len()
-								&& followed.samples.back().is_none_or(|last| {
-									last.timestamp(timescale).is_ok_and(|last| at_or_before(last, source))
-								});
+								&& followed.reached.is_none_or(|reached| !at_or_before(source, reached));
 							let track = &mut tracks[index];
 							let follows = match latest {
 								// It caught up to a keyframe still kept.
@@ -2052,6 +2057,30 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// Audio stored after a GOP longer than an audio group's second, as ffmpeg stores a fragment's
+	/// tracks, stays in the keyframe's group while the video presents past it.
+	#[tokio::test(start_paused = true)]
+	async fn audio_stored_after_a_long_gop_stays_in_its_group() {
+		use super::super::index::tests::video;
+
+		// Twenty 100 ms video samples, one keyframe, then twenty 100 ms audio samples.
+		let mut tables = stbl(20);
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1] });
+		let mut file = video(moov(tables, Vec::new()));
+		let mut audio = moov(stbl(20), Vec::new()).trak.remove(0);
+		audio.tkhd.track_id = 2;
+		audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
+			entries: vec![8 + 20 * SIZE],
+		});
+		file.trak.push(audio);
+		let mut data = mdat(40);
+		file.encode(&mut data).unwrap();
+
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(groups(&mut tracks[0]), [0]);
+		assert_eq!(groups(&mut tracks[1]), [0]);
 	}
 
 	/// Dropping an import before its input ended leaves every track unfinished, so a subscriber
