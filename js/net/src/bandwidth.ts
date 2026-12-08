@@ -587,8 +587,9 @@ export class Allocator implements Handle {
 	 *
 	 * {@link Reservation.peek} / {@link Reservation.rate} report `undefined`
 	 * while the connection has no estimate, telling a sender to hold its current
-	 * rate rather than encode at zero. While nothing is subscribed to the track they
-	 * report the slice the track would get back, without claiming it from the others.
+	 * rate rather than encode at zero. While nothing is subscribed to the track (on a
+	 * connection's allocator, nothing through that connection) they report the slice
+	 * the track would get back, without claiming it from the others.
 	 */
 	reserve(track: Demand, max: number): Reservation {
 		return this.#divider.claim(track, hooks.demandPriority(track), max);
@@ -845,7 +846,8 @@ export class Reservation implements Disposable {
 	 *
 	 * `undefined` while the connection has no estimate or this reservation has
 	 * been closed: hold the current rate rather than encode at zero. While nothing
-	 * is subscribed it is the slice the track would get back.
+	 * is subscribed (on a connection's allocator, nothing through that connection)
+	 * it is the slice the track would get back.
 	 */
 	get rate(): Getter<number | undefined> {
 		return this.#rate;

@@ -10315,7 +10315,11 @@ impl Subscribing {
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
-		let seat = (self.audience).map(|audience| Seat::new(self.state.read().subscriptions.clone(), audience));
+		let seat = (self.audience).map(|audience| {
+			// Seating wakes allocator watchers, so release the state guard first.
+			let subscriptions = self.state.read().subscriptions.clone();
+			Seat::new(subscriptions, audience)
+		});
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),

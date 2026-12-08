@@ -1179,7 +1179,12 @@ struct Share {
 impl Share {
 	/// This share's slice right now.
 	fn grant(&self) -> Option<Rate> {
-		self.reading().and_then(|reading| reading.rate)
+		// Without an estimate there is nothing to divide, and whether the track is read only
+		// matters to a combined reservation, so skip planning (and watching every track's demand).
+		let estimate = self.estimate.peek()?;
+		self.grants
+			.slice(&self.registry, estimate, self.id)
+			.map(|slice| slice.rate)
 	}
 
 	/// This share's slice right now and whether its connection reads the track, `None` once
@@ -1218,10 +1223,10 @@ impl Share {
 		registry.probes > 0 && registry.target() > Rate::ZERO
 	}
 
-	/// This share's slice and whether a session probes for it, arming `waiter` for
-	/// everything that could move either: the estimate, the registry, and each
-	/// track's demand. Errors once the estimate or the registry is gone for good.
-	fn poll_slice(&mut self, waiter: &kio::Waiter) -> Result<(Option<Reading>, bool)> {
+	/// Arm `waiter` for everything that could move this share's slice or whether a session
+	/// probes for it: the estimate, the registry, and each track's demand. Errors once the
+	/// estimate or the registry is gone for good. Read the slice after this returns.
+	fn poll_armed(&mut self, waiter: &kio::Waiter) -> Result<()> {
 		// Drain the estimate rather than polling it once. A poll that returns Ready
 		// registers no waker, and this share may still conclude its own slice didn't
 		// move (its reservation caps it, so most estimate changes don't reach it) and
@@ -1250,7 +1255,7 @@ impl Share {
 		// or wakes this waiter.
 		self.grants.watch.park(waiter);
 
-		Ok((self.reading(), self.probed()))
+		Ok(())
 	}
 }
 
@@ -1546,9 +1551,9 @@ fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rat
 	let mut lowest = Lowest::default();
 	for share in shares.iter_mut() {
 		// One gone for good drops out.
-		if let Ok((reading, probed)) = share.poll_slice(waiter) {
+		if share.poll_armed(waiter).is_ok() {
 			live = true;
-			lowest.add(reading, probed);
+			lowest.add(share.reading(), share.probed());
 		}
 	}
 	live.then(|| (lowest.rate(), lowest.probed()))
@@ -1645,7 +1650,7 @@ impl Consumer {
 
 		// A share recomputes its slice on every wakeup, so it filters the unchanged case
 		// here rather than inside the poll. Every waker that could move the slice was armed
-		// by `poll_slice` either way.
+		// by `poll_armed` either way.
 		let (bitrate, probed) = match &mut self.inner {
 			Inner::Whole(state) => match state.poll(waiter, |state| {
 				if state.bitrate != last {
@@ -1665,8 +1670,8 @@ impl Consumer {
 			// Nothing to report and nothing that could ever change it, so park without
 			// arming anything rather than reporting a `None` the caller would re-read forever.
 			Inner::Unavailable => return Poll::Pending,
-			Inner::Share(share) => match share.poll_slice(waiter) {
-				Ok((reading, probed)) => (reading.and_then(|reading| reading.rate), probed),
+			Inner::Share(share) => match share.poll_armed(waiter) {
+				Ok(()) => (share.grant(), share.probed()),
 				Err(err) => return Poll::Ready(Err(err)),
 			},
 			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {
