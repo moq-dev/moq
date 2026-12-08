@@ -13,9 +13,11 @@ allowlisting the video-quality workflow beside the queue's (dotfiles'
 moq-only runner on `nixos`.
 
 This is host setup outside this repository. Check it with
-`gh api repos/moq-dev/moq/actions/runners`, which should list each runner
-online with its labels, plus a nightly video-quality run whose `nixos`
-row ran on `public-nvidia`. Delete this quest once both hold.
+`gh api orgs/moq-dev/actions/runner-groups/<id>/runners` for the restricted
+group, which should list both runners online with their labels, and with
+dotfiles' `ci-nvidia-workflows.nix` allowlisting the video-quality workflow.
+Delete this quest once both hold; [the hardware rows](/quest/m3/video-quality/hardware.md)
+verify the first nightly run on all three hosts.
 
 ## Plan
 
