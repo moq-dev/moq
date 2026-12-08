@@ -160,6 +160,15 @@ pub struct Https {
 	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 }
 
+// The released `Https` and `Config` were unwind safe. A resolver is not
+// necessarily `RefUnwindSafe`, but these are plain settings: nothing here reads
+// the resolver, rustls only calls it through a TLS config built later, so a
+// panic caught around them cannot leave them half-updated.
+impl std::panic::UnwindSafe for Https {}
+impl std::panic::RefUnwindSafe for Https {}
+impl std::panic::UnwindSafe for Config {}
+impl std::panic::RefUnwindSafe for Config {}
+
 /// Shared state passed to all web handler routes. An internal detail: callers
 /// build a [`Web`] from its parts via [`Builder`] rather than constructing this.
 pub(crate) struct WebState {
