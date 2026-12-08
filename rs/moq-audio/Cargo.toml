@@ -61,10 +61,14 @@ capture = [
 playback = ["dep:cpal", "dep:tokio"]
 # Reach devices through the Linux sound server rather than its ALSA plugin, for
 # the server's own device names and routing. These customize cpal only when
-# `capture` or `playback` activates it, so a host flag alone pulls no audio I/O.
-# Off Linux and the BSDs they do nothing, so a dependent can enable them on
-# every platform.
-pipewire = ["cpal?/pipewire"]
+# `capture` or `playback` activates it. Off Linux and the BSDs they do nothing,
+# so a dependent can enable them on every platform.
+#
+# `pipewire` with `capture` also captures system and per-application audio on
+# Linux, which cpal does not expose. It links libpipewire-0.3 there, like
+# cpal's own PipeWire host, even without `capture` or `playback`: Cargo cannot
+# make a dependency need two features.
+pipewire = ["cpal?/pipewire", "dep:pipewire", "dep:libc"]
 pulseaudio = ["cpal?/pulseaudio"]
 
 [dependencies]
@@ -121,6 +125,14 @@ tracing = { workspace = true }
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = "0.3.2"
+
+# Linux system and per-application audio, behind the `pipewire` feature: a
+# capture stream linked to the default sink's monitor or to an application's
+# playback streams. The same crate cpal's PipeWire host links. `libc` opens a
+# pidfd, so capture ends when the application exits rather than on a timer.
+[target.'cfg(target_os="linux")'.dependencies]
+libc = { workspace = true, optional = true }
+pipewire = { version = "0.10", optional = true }
 
 # macOS-only, and only pulled in by the `capture` feature (see above); a no-op on
 # other platforms. AVFoundation queries/requests the microphone TCC permission so
