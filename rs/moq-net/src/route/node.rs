@@ -36,12 +36,27 @@ use super::{
 /// One session, or one mount a session answers through.
 pub(crate) type Key = u64;
 
-/// The origin's own claims, which any neighbour may be told.
-const LOCAL: Key = 0;
+/// The keys the origin's own claims are filed under, one per [`Filing`]; sessions are
+/// numbered past them.
+const OWN: std::ops::Range<Key> = 0..4;
 
-/// The origin's own claims that crossed a marked link before they reached it, which a
-/// marked neighbour is never told.
-const LOCAL_MARKED: Key = 1;
+/// How the origin files one of its own claims.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filing {
+	/// It crossed a marked link before it reached the origin, so a marked neighbour is
+	/// never told it.
+	pub marked: bool,
+	/// It entered the origin from a cluster peer or upstream, so a neighbour reading the
+	/// local view is never told it.
+	pub remote: bool,
+}
+
+impl Filing {
+	/// The key the claims filed so are given under.
+	fn key(self) -> Key {
+		Key::from(self.marked) | Key::from(self.remote) << 1
+	}
+}
 
 /// What a claim's publisher says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,8 +237,8 @@ struct State {
 	serving: HashMap<Key, BTreeSet<Broadcast>>,
 	/// Orphans to release once the lock is.
 	released: Vec<(Box<dyn Orphan>, Gone)>,
-	/// Whether each of the origin's own claims is filed as having crossed a marked link.
-	own: BTreeMap<Broadcast, bool>,
+	/// How each of the origin's own claims is filed.
+	own: BTreeMap<Broadcast, Filing>,
 	/// Where each session counts what its peer causes.
 	stats: HashMap<Key, crate::stats::Session>,
 	/// What the router changed since the last flush, each changed route with the session
@@ -317,12 +332,15 @@ impl Node {
 		}
 		router.clock(clock.now());
 		router.follow();
-		for (key, upstream) in [(LOCAL, false), (LOCAL_MARKED, true)] {
+		for (marked, remote) in [(false, false), (true, false), (false, true), (true, true)] {
+			let key = Filing { marked, remote }.key();
 			// Free, so a claim costs what the links it crossed do.
 			let port = Port {
 				cost: 0,
 				priority: i8::MAX,
-				upstream,
+				upstream: marked,
+				local: !remote,
+				view_local: false,
 				role: Role::Endpoint,
 			};
 			router.connect(key, port).expect("a fresh key");
@@ -337,7 +355,7 @@ impl Node {
 			state: Arc::new(Mutex::new(State {
 				router,
 				clock,
-				next_key: LOCAL_MARKED + 1,
+				next_key: OWN.end,
 				next_lifecycle: 0,
 				queues: HashMap::new(),
 				tags: HashMap::new(),
@@ -379,29 +397,25 @@ impl Node {
 		self.lock().router.me()
 	}
 
-	/// The origin's own claim of `broadcast` changed. `marked` files it among the claims
-	/// that crossed a marked link, which a marked neighbour is never told.
-	pub fn own(&self, marked: bool, broadcast: Broadcast, change: Change) {
+	/// The origin's own claim of `broadcast` changed, filed as `filing` says; an end
+	/// goes wherever the claim is filed.
+	pub fn own(&self, filing: Filing, broadcast: Broadcast, change: Change) {
 		let mut state = self.lock();
 		let now = state.clock.now();
 		state.router.clock(now);
-		let key = |marked| match marked {
-			true => LOCAL_MARKED,
-			false => LOCAL,
-		};
 		let was = match &change {
-			Change::Live(_) => state.own.insert(broadcast.clone(), marked),
+			Change::Live(_) => state.own.insert(broadcast.clone(), filing),
 			Change::Ended | Change::Lost => state.own.remove(&broadcast),
 		};
 		let live = matches!(change, Change::Live(_));
 		// An end goes to the key that holds the claim.
-		let to = key(if live { marked } else { was.unwrap_or(marked) });
+		let to = if live { filing } else { was.unwrap_or(filing) };
 		let changes = vec![(broadcast.clone(), change)];
-		let _ = state.router.recv(to, Msg::Announce { changes });
+		let _ = state.router.recv(to.key(), Msg::Announce { changes });
 		// A claim that moved between the keys leaves the old one after the new one holds it.
-		if live && was.is_some_and(|was| was != marked) {
+		if let Some(was) = was.filter(|was| live && *was != filing) {
 			let changes = vec![(broadcast, Change::Lost)];
-			let _ = state.router.recv(key(!marked), Msg::Announce { changes });
+			let _ = state.router.recv(was.key(), Msg::Announce { changes });
 		}
 		state.flush(self);
 	}
@@ -879,7 +893,7 @@ impl State {
 					Next::Local(session) => (session, None),
 				};
 				// The origin's own table already holds its own claims.
-				if session == LOCAL || session == LOCAL_MARKED {
+				if OWN.contains(&session) {
 					continue;
 				}
 				let served = Served {
@@ -1039,7 +1053,7 @@ impl State {
 		let claim = |above: Path| (above, identity.clone());
 		// A session not filed here yet is told nothing, so any claim may serve it.
 		let admits = |claim: &Broadcast| from.is_none_or(|from| self.router.admits(from, origin, claim));
-		if session == LOCAL || session == LOCAL_MARKED {
+		if OWN.contains(&session) {
 			let admitted = (ancestors(path).rev()).any(|above| admits(&claim(above)));
 			return Some(admitted.then_some(Via::Here));
 		}
