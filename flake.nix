@@ -39,7 +39,7 @@
     # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
     # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
     # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently.
+    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
       # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest

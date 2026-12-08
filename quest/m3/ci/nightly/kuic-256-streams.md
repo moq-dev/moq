@@ -35,7 +35,7 @@ cell without the library slowing down. Separate the two before fixing anything.
 
 Bisect with paired runs (the `receive` and `streams` benches require kuic's `fuzz` feature)
 ([Paired comparison](/bench/README.md#paired-comparison)), for example
-`BENCH_BASE=<commit> just gh criterion -p kuic --features kuic/fuzz --bench receive -- receive_lease/read/streams_256`.
+`BENCH_BASE=<commit> just gh criterion -p kuic --features kuic/fuzz --bench receive -- receive_lease/read/streams_256`. A commit before [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has Criterion benches, which swole cannot time, so pair those with that commit's own `just gh criterion` recipe; after it, use `just bench <commit> -- -p kuic --features fuzz --bench receive`.
 Then either fix the slowdown, or accept it if the culprit traded the time for
 something it needs, recording the culprit, the before/after numbers, and the
 reason in the PR. Confirm the fix with a paired run against the culprit's parent.
