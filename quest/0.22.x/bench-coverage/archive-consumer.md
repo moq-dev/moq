@@ -40,8 +40,12 @@ outside timed calls):
 - **Incremental index refresh (`refresh`):** hold the newly appended batch
   fixed (1 new object per track) and sweep existing indexed object count per
   track (64, 512, 4096) x tracks (1, 8), measuring a refresh occurring before
-  the consumer's scheduled full reconciliation so any accidental O(N) rescan
-  of existing indexed history appears as a slope across history size.
+  the consumer's scheduled full reconciliation. Back this row with a small
+  bench-local `ObjectStore` fixture (rather than `object_store::memory::InMemory`,
+  whose `list_with_delimiter` and `list_with_offset` linearly scan existing
+  keys) that returns track prefixes directly and seeks to the requested object
+  offset (`BTreeMap::range`), so only an accidental O(N) consumer rescan of
+  existing indexed history shows up as a slope across history size.
 - Register `[[bench]] name = "archive_consumer"` in `rs/moq-archive/Cargo.toml`
   and add `--bench archive_consumer` to `sh/gh/nightly.sh`.
 
