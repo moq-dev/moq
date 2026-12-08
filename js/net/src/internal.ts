@@ -7,6 +7,7 @@
  */
 import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
+import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
@@ -20,6 +21,7 @@ import * as Identity from "./identity.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
+	Consumer,
 	Demand,
 	Groups,
 	Info,
@@ -1038,6 +1040,15 @@ interface Hooks {
 	demandAsked: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
+	/**
+	 * How many subscriptions each audience holds on the track, whether or not they want it now.
+	 * Mirrors the Rust `Demand::poll_state_in`; assigned by `track.ts`.
+	 */
+	demandSeated: (demand: Demand) => Getter<ReadonlyMap<Audience, number>>;
+	/** {@link Producer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	subscribeIn: (producer: Producer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
+	/** {@link Consumer.subscribe}, counted in `audience` while it lasts; assigned by `track.ts`. */
+	consumeIn: (consumer: Consumer, options: Subscription | undefined, audience: Audience | undefined) => Subscriber;
 	/** Whether the producer declared the track's end, released or not. Assigned by `track.ts`. */
 	trackFinished: (producer: Producer) => boolean;
 	/**
@@ -1468,8 +1479,8 @@ interface Hooks {
 	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
-	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
-	 * makes things faster; mirrors the Rust publisher's `position_group`. `frameOf` answering
+	 * up once none can supply them. Through a front, each route copy asks its own fill. Caching
+	 * never breaks stream correctness; mirrors the Rust publisher's `position_group`. `frameOf` answering
 	 * undefined takes the group as held. Returns the subscriber.
 	 */
 	wholeGroups: (subscriber: Subscriber, frameOf: (key: bigint) => number | undefined) => Subscriber;

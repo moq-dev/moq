@@ -55,6 +55,7 @@ export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Signals.Getter<number | undefined>);
 		close(): void;
+		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
 		static unlimited(): Bandwidth.Allocator;
 	}
@@ -503,10 +504,26 @@ export namespace Meta {
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
 	}
+	export type Item = {
+		end: bigint;
+		error: Error;
+		group?: never;
+		kind: "gap";
+		landed?: Clock.Instant;
+		start: bigint;
+	} | {
+		group: Meta.Group;
+		kind: "group";
+	};
+	export class Ordered {
+		close(abort?: Error): void;
+		nextItem(): Promise<Meta.Item | undefined>;
+	}
 	export class Subscriber {
 		close(abort?: Error): void;
 		finished(): Promise<Track.Position>;
 		info(): Promise<Track.Info>;
+		ordered(): Meta.Ordered;
 		recvGroup(): Promise<Meta.Group | undefined>;
 		update(options: Track.Subscription): void;
 	}

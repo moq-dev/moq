@@ -4,6 +4,7 @@ import type * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
 import { encodeVarint, type Reader, type Writer } from "../stream.ts";
 import { SEGMENT_BYTES } from "../util/limits.ts";
+import { decodeUtf8 } from "../util/utf8.ts";
 import { decodeRoute, encodeRoute } from "./identity.ts";
 import * as Message from "./message.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
@@ -18,6 +19,8 @@ import {
 	hasSynced,
 	Version,
 } from "./version.ts";
+
+const UTF8 = new TextEncoder();
 
 // Pre-lite-06 inner status values, carried inside the single ANNOUNCE_BROADCAST body.
 const STATUS_ENDED = 0;
@@ -624,7 +627,9 @@ export class AnnounceHistory {
 		// A path that does not resolve, such as one too deep, is refused as content, as rs/moq-net does.
 		const kept = head.slice(0, keep);
 		if (suffix !== Path.empty()) kept.push(suffix);
-		return Path.tryDecode(kept.join("/"));
+		// A lone kept part is a slice of the base, which V8 keeps alive whole, so the claim would
+		// hold more than its budget charges once the base ends: copy it out.
+		return Path.tryDecode(kept.length === 1 ? decodeUtf8(UTF8.encode(kept[0])) : kept.join("/"));
 	}
 
 	/** The suffix of the live announcement `id`, which an update references. */

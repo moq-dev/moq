@@ -78,7 +78,6 @@ static GATE: Mutex<()> = Mutex::new(());
 ///
 /// Lets a test pin the codec mid-call, so a cancellation lands while the request
 /// is genuinely in flight rather than racing the encode thread for it.
-#[cfg(not(apple))]
 pub(crate) fn hold() -> std::sync::MutexGuard<'static, ()> {
 	GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -88,7 +87,7 @@ static OPEN_GATE: Mutex<()> = Mutex::new(());
 
 /// Stall every open until the returned guard drops, standing in for a hardware encoder that
 /// takes longer than a frame to open, while the encoders already open keep encoding.
-#[cfg(all(not(apple), feature = "openh264", feature = "capture"))]
+#[cfg(all(feature = "openh264", feature = "capture"))]
 pub(crate) fn hold_opens() -> std::sync::MutexGuard<'static, ()> {
 	OPEN_GATE.lock().unwrap_or_else(|err| err.into_inner())
 }

@@ -230,8 +230,9 @@ arrived yet; a receiver acquires them from the packets that follow.
 ## Loss
 
 Loss here means MoQ content that never arrives: a group skipped or expired at a
-relay, a group cut short, or a frame later than `--delay`. QUIC retransmits
-what the network drops, so random packet loss alone loses no content.
+relay, a group cut short, or a frame that a stall made later than `--delay`.
+QUIC retransmits what the network drops, so random packet loss alone loses no
+content.
 
 - **Semantic:** with a delay, the PCR continues on its grid through a media
   hole while the source stays open. An empty slot carries its PCR and, if
@@ -247,6 +248,16 @@ what the network drops, so random packet loss alone loses no content.
   `release` section's `gaps` and each late run in `dropped`
   ([stats](/concept/stats#mpeg-ts-sections)). Exact surviving bytes do not mean
   the output decodes, or meets the T-STD, across the gap.
+
+A source that pauses for longer than `--delay` and resumes where it stopped, as
+a stalled encoder or a playout server does, loses nothing: the export holds its
+late frames for up to `--delay` to tell the pause from a network stall, then
+re-anchors its clock a delay behind the frames after it, so the output pauses
+where the source did. A stall whose backlog catches up instead keeps the clock
+and drops what it made late. A source that falls that far behind again before
+the re-anchored clock has settled, a track that does while the others keep
+sending, or one that keeps falling further behind, ends the export with an
+error, so a supervisor can restart it rather than lose every frame.
 
 Damage in the source is the importer's concern, not MoQ's. In semantic mode a
 lost packet, or one the receiver flagged with the transport error indicator, is

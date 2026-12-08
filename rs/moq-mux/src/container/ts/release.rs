@@ -37,8 +37,11 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// Two releases that each receive every object before its deadline write the same bytes; where
 /// each held an object's successor when it came due, at the same times
 /// too, so a delay longer than the arrival jitter by a PCR interval keeps them in step. An
-/// object that arrives past its deadline is dropped and counted; the output shows a continuity
-/// error there, since nothing is rewritten, and carries on with the next object. A PCR clock
+/// object that arrives past its deadline is held for up to a delay: if what follows lags as a
+/// source that paused and resumed where it stopped, the clock re-anchors a delay behind it and
+/// nothing is lost; otherwise the late objects are dropped and counted, and the output shows a
+/// continuity error there, since nothing is rewritten, and carries on with the next object. A
+/// lag re-anchoring cannot fix fails with [`Error::Lag`](crate::Error::Lag). A PCR clock
 /// break opens a new clock. The bytes carry the break as the source sent it.
 ///
 /// A reader that falls more than half the delay behind (a sink that blocks, or drains slower than
@@ -296,7 +299,8 @@ impl Spread {
 impl Release {
 	/// Subscribe to the catalog of `source`, waiting for a Hang passthrough or MSFTS track.
 	///
-	/// Each object is written `delay` after its PCR time; late objects are dropped.
+	/// Each object is written `delay` after its PCR time; late objects are dropped, unless they
+	/// show the source paused, which re-anchors the clock (see [`Release`]).
 	#[cfg(feature = "async")]
 	pub async fn new(mut source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
 		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
@@ -448,6 +452,7 @@ impl Release {
 		if self.spread.is_none()
 			&& let Poll::Ready(ready) = self.jitter.poll_next(waiter)
 		{
+			let ready = ready?;
 			self.released = true;
 			// No delay releases an object as it arrives, ahead of its deadline, and none is spread
 			// up to an object that follows a loss, whose interval the source spent elsewhere.
@@ -458,7 +463,7 @@ impl Release {
 					self.jitter.front_deadline().zip(
 						self.jitter
 							.peek(&())
-							.filter(|held| !held.after_loss)
+							.filter(|held| !held.after_loss && !self.jitter.follows_loss(&()))
 							.map(|held| held.frame.timestamp),
 					),
 				),

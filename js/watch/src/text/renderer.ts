@@ -1,11 +1,14 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { subscribeMedia } from "../media.ts";
+import { nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
+import * as Cea608 from "./cea608/index.ts";
+import * as Grid from "./grid.ts";
 import { renderable, type Source } from "./source.ts";
 import { TranscriptOverlay } from "./transcript.ts";
 
@@ -218,6 +221,9 @@ export type RendererProps = Inputs<RendererInput> & {
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.
  * A caption-only broadcast (no audio/video to anchor the clock) shows nothing until media arrives.
+ *
+ * A `cea608` track is decoded byte pair by byte pair instead, and drawn on its own 15 x 32 grid of DOM
+ * text nodes.
  */
 export class Renderer {
 	/** The source picking the caption track. */
@@ -232,7 +238,10 @@ export class Renderer {
 	// The captions' hold on the clock: the selected rendition's catalog delay, so cues from a
 	// rendition that trails the others still line up with them.
 	readonly #clock: Track;
-	readonly #selection: Getter<Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> | undefined>;
+	readonly #selection: Getter<
+		| (Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> & { channel?: Cea608.Channel })
+		| undefined
+	>;
 
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
@@ -260,7 +269,9 @@ export class Renderer {
 			const config = effect.get(this.source.out.config);
 			if (!config || !renderable(config)) return undefined;
 			const { broadcast, track, format, container } = config;
-			return { broadcast, track, format, container };
+			// A `cea608` track decodes the channel it names, which a catalog update may change.
+			const channel = format === "cea608" ? Cea608.rendition(config) : undefined;
+			return { broadcast, track, format, container, channel };
 		});
 		this.#signals.run(this.#run.bind(this));
 	}
@@ -296,6 +307,11 @@ export class Renderer {
 			format = new Container.Cts.Format("data");
 		} else {
 			console.warn(`captions: unsupported container "${config.container.kind}" for track ${track}`);
+			return;
+		}
+
+		if (config.format === "cea608") {
+			this.#runCea608(effect, container, Catalog.track(config, track), config.channel, active, format);
 			return;
 		}
 
@@ -416,6 +432,77 @@ export class Renderer {
 					});
 				}
 			});
+		});
+	}
+
+	// Decode a `cea608` track. Its pairs are stateful across frames and groups, so groups are read one
+	// at a time in sequence order, and the decoder starts over wherever the stream may have lost some:
+	// a gap, which includes a group that ended in error, or a declared end.
+	#runCea608(
+		effect: Effect,
+		container: HTMLElement,
+		track: string,
+		channel: Cea608.Channel | undefined,
+		broadcast: Moq.Broadcast.Consumer,
+		format: Container.Format,
+	): void {
+		const delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		const sub = subscribeMedia(effect, { broadcast, track, priority: Catalog.PRIORITY.text, delay });
+		if (!sub) return;
+
+		const grid = Grid.create();
+		container.appendChild(grid);
+		effect.cleanup(() => grid.remove());
+
+		const feed = new Cea608.Feed(channel);
+
+		let shown: Cea608.Caption | undefined;
+		const tick = () => {
+			const at = this.sync.now();
+			if (at !== undefined) {
+				const caption = feed.timeline.at(at.asSecs());
+				if (caption !== shown) Grid.fill(grid, caption);
+				shown = caption;
+			}
+			effect.animate(tick);
+		};
+		effect.animate(tick);
+
+		// The container consumer reads the groups in sequence order and reports what it gave up as a gap.
+		const consumer = new Container.Consumer(sub, { format, delay });
+		effect.cleanup(() => consumer.close());
+		effect.spawn(async () => {
+			let finished = false;
+			try {
+				for (;;) {
+					const next = await nextMedia(consumer, effect.abort);
+					if (!next) break;
+					if (next.kind === "finish") {
+						finished = true;
+						break;
+					}
+					// A gap, or the publisher declaring its media stopped: what follows starts from no state.
+					// The screen clears where the next frame lands, so what was decoded before still shows
+					// until then.
+					if (next.kind === "gap" || next.kind === "end") feed.break();
+					else feed.frame(next.frame.timestamp.asSecs(), next.frame.payload);
+				}
+			} finally {
+				if (!effect.abort.aborted) {
+					// The publisher finished the track where the other media had reached when the finish
+					// arrived, which can be behind the captions queued ahead of it (the text track has the
+					// highest priority), so those still show. A subscription that ended or failed takes the
+					// caption down at once.
+					if (finished) {
+						feed.finish(this.sync.out.timestamp.peek()?.asSecs() ?? 0);
+					} else {
+						feed.end(this.sync.now()?.asSecs() ?? 0);
+						// Even while the clock is unanchored (paused or reset), when `tick` paints nothing.
+						shown = { rows: [] };
+						Grid.fill(grid, shown);
+					}
+				}
+			}
 		});
 	}
 
