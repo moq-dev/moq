@@ -59,7 +59,10 @@ post-publication PR targeting `main` that sets `version.json`
      ending wire cut moves it into `<v+1>.0/`.
 3. **Recurring cut quests (canonical versioned-milestone rollover rules):**
    - Ensure `/quest/0.22.x/release/cut.md` exists as the recurring on-demand
-     `additive` patch (or optional mid-cycle `api`) cut with `## Waiting` for
+     `additive` patch cut (moved into `0.23.0/release/cut.md` when opening
+     `phase = "api"` for an optional mid-cycle `api` cut, then deleted when
+     opening `phase = "wire"`, so it never holds the retired additive or API
+     milestone open behind `## Required`) with `## Waiting` for
      the maintainer's cut instruction, checking that `main`'s `quest/0-urgent/`
      holds no quest before queueing (per [Releases](/RELEASE.md#releases)), and
      carrying forward the `#11073` additive-cut rule from
@@ -76,14 +79,15 @@ post-publication PR targeting `main` that sets `version.json`
        post-publication proof whose artifact `<v>` just shipped (such as
        `c-publish.md`) into `<v>.x/release/` (dropping its cut `Required`).
      - Shifts the holding bucket from `<v+1>.0` (for example `0.24.0`, carrying
-       `cycle-cut.md` and `c-retire.md`) to `<v+2>.0` (`0.25.0`), moves
-       `<v>.0-wire`'s remaining quests into a new `<v+1>.0-wire` (`0.24.0-wire`,
-       parked until `phase = "wire"`) so `<v>.x < <v>.x-later < <v+1>.0-wire <
-       <v+2>.0 < parked` holds in `comparePaths`, preserves `c-retire.md`'s
-       existing `c-publish.md` `Required` link as rewritten by `quest mv` (or
-       absent if `c-publish.md` already finished) alongside
-       `/quest/<v+2>.0/cycle-cut.md`, and retires empty `<v>.0`, `<v>.0-wire`,
-       and `<v+1>.0` with `quest rm`.
+       `cycle-cut.md` and `c-retire.md`) to `<v+2>.0` (`0.25.0`, requiring
+       `<v+1>.0-wire`), moves `<v>.0-wire`'s remaining quests into a new
+       `<v+1>.0-wire` (`0.24.0-wire`, parked until `phase = "wire"` and
+       requiring `<v>.x` plus `<v>.x-later` if created) so `<v>.x <
+       <v>.x-later < <v+1>.0-wire < <v+2>.0 < parked` holds in `comparePaths`,
+       preserves `c-retire.md`'s existing `c-publish.md` `Required` link as
+       rewritten by `quest mv` (or absent if `c-publish.md` already finished)
+       alongside `/quest/<v+2>.0/cycle-cut.md`, and retires empty `<v>.0`,
+       `<v>.0-wire`, and `<v+1>.0` with `quest rm`.
    - Ensure `/quest/0.24.0/cycle-cut.md` exists as the current cycle's ending
      breaking/wire cut requiring `/quest/0.23.0/README.md`,
      `/quest/0.23.0-wire/README.md`, and `/quest/0.22.x-later/cut-gate/README.md`
@@ -95,8 +99,9 @@ post-publication PR targeting `main` that sets `version.json`
        shipped, or `0.24.0` if an optional `0.23.0` API cut shipped first).
      - Confirm `main`'s `quest/0-urgent/` holds no quest before queueing.
      - After `<v>` publishes, create the successor milestones from `<v>`:
-       `<v>.x`, `<v>.x-later`, `<v+1>.0` (unparked while sorting, then parked
-       for `phase = "api"`), `<v+1>.0-wire` (parked for `phase = "wire"`), and
+       `<v>.x`, `<v>.x-later`, `<v+1>.0` (requiring `<v>.x` and `<v>.x-later`,
+       unparked while sorting, then parked for `phase = "api"`),
+       `<v+1>.0-wire` (requiring `<v+1>.0`, parked for `phase = "wire"`), and
        `<v+2>.0` (requiring `<v+1>.0` and `<v+1>.0-wire`).
      - Sort every leftover quest from the old holding bucket (`0.24.0` when
        `<v>=0.23.0`, or `0.25.0` when `<v>=0.24.0`), including recurring audits

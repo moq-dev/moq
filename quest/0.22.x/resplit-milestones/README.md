@@ -100,12 +100,11 @@ Classify each quest by **release compatibility** first (per
    actively claimed by an open PR, record a `## Waiting` item on that PR or
    finish moving all unclaimed quests first.
 2. Confirm `quest/0.23.0/` and `quest/0.23.0-wire/` each hold at least one
-   quest and `/quest/0.24.0/cycle-cut.md` exists, then:
-   - Replace `quest/0.24.0/README.md`'s temporary `## Parked` section with
-     `## Required` pointing to `/quest/0.23.0/README.md` and
-     `/quest/0.23.0-wire/README.md`.
-   - Replace `quest/parked/README.md`'s temporary `## Parked` section with
-     `## Required` pointing to `/quest/0.24.0/cycle-cut.md`.
+   quest (their `## Required` chain already blocks `0.23.0` on `0.22.x` and
+   `0.22.x-later`, `0.23.0-wire` on `0.23.0`, and `0.24.0` on `0.23.0` and
+   `0.23.0-wire`) and `/quest/0.24.0/cycle-cut.md` exists, then replace
+   `quest/parked/README.md`'s temporary `## Parked` section with `## Required`
+   pointing to `/quest/0.24.0/cycle-cut.md`.
 3. Run `git grep 'quest/m[0-5]/'` across the whole repository and
    `git grep -E '\bm0\b' -- quest/` and update:
    - every live non-quest path reference (including `sh/gh/test-inventory.allow`,

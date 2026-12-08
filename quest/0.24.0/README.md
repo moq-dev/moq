@@ -21,10 +21,11 @@ optional API cut) live in
 [release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
 and carry into `/quest/0.24.0/cycle-cut.md`.
 
-Once [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) populates
-`0.23.0` and `0.23.0-wire`, its closing PR replaces `## Parked` below with
-`## Required` on `/quest/0.23.0/README.md` and `/quest/0.23.0-wire/README.md`.
+Blocked on [0.23.0](/quest/0.23.0/README.md) and
+[0.23.0-wire](/quest/0.23.0-wire/README.md) so `quest-run` never starts
+next-cycle work before the current breaking cycle finishes.
 
-## Parked
+## Required
 
-- until `0.23.0` and `0.23.0-wire` are populated - temporary gate while [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) migrates legacy `m1`-`m5`; its closing PR replaces this with `## Required` on `/quest/0.23.0/README.md` and `/quest/0.23.0-wire/README.md`
+- [0.23.0](/quest/0.23.0/README.md) - breaking API changes finish before next-cycle work starts
+- [0.23.0-wire](/quest/0.23.0-wire/README.md) - breaking wire changes finish before next-cycle work starts

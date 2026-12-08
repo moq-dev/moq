@@ -41,27 +41,32 @@ order, digits before letters), so finished version directories retire with
   (`interop-green` and `test-flakes-N`), CI cost, recurring audits, and
   relay/transport performance.
 - [0.23.0](/quest/0.23.0/README.md) (breaking API): semver-breaking public API,
-  CLI, config, env-var, and binding changes with no wire change. Parked while
-  `version.json` `phase = "additive"`; opens when the maintainer sets
-  `phase = "api"` and removes its `## Parked` heading.
+  CLI, config, env-var, and binding changes with no wire change. Blocked on
+  `0.22.x` and `0.22.x-later` and parked while `version.json`
+  `phase = "additive"`; opens when the maintainer finishes or defers remaining
+  additive work (moving any recurring on-demand `release/cut.md` into
+  `0.23.0/release/cut.md`), retires empty `0.22.x`/`0.22.x-later` (or updates
+  `## Required`), sets `phase = "api"`, and removes `## Parked`.
 - [0.23.0-wire](/quest/0.23.0-wire/README.md) (breaking wire): wire-changing
   and combined API+wire work for `0.23.0` (`kixel-01-wip`, `moq-lite-08-wip`,
-  catalog or container format breaks). Parked until the maintainer sets
-  `phase = "wire"` and removes its `## Parked` heading.
+  catalog or container format breaks). Blocked on `0.23.0` and parked until the
+  maintainer finishes or defers remaining `0.23.0` work (retiring any on-demand
+  `0.23.0/release/cut.md`), sets `phase = "wire"`, and removes `## Parked`.
 - [0.24.0](/quest/0.24.0/README.md) (next cycle and low-priority work):
   benchmarks, speculative optimizations, tooling, and features nobody waits on
   yet (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
   (`/quest/0.24.0/cycle-cut.md`), recurring cycle audits, post-publication
   proofs for artifacts the breaking cut will publish, and retirements waiting on
-  them. Held behind `0.23.0` and `0.23.0-wire`.
+  them. Blocked on `0.23.0` and `0.23.0-wire`.
 - [parked](/quest/parked/README.md) (outside-gated and speculative work): work
   waiting on the outside world or speculative ideas with no named consumer
   (`moq.pro` `m6`, `kixel.ai` `m3`), held behind the active cycle cut (each
   cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
   before retiring the finished cut).
 
-Empty `m0` and `m2` are retired; legacy `m1`, `m3`, `m4`, and `m5` are being
-drained and retired by
+Empty `m0` and `m2` are retired; legacy `m1`, `m3` (parked and blocked on
+`resplit-milestones` so `quest-run` never starts unclassified legacy quests),
+`m4`, and `m5` are being drained and retired by
 [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) (decoupled
 from the post-publication `0.22.0` cut PR
 [moq-dev/moq#10802](https://github.com/moq-dev/moq/pull/10802), which skips the
