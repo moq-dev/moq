@@ -245,7 +245,7 @@ impl VideoToolbox {
 		self.session = None;
 
 		// The SPS is the second-last parameter set for either codec.
-		let mut depth = reorder::depth(self.codec, &params[params.len() - 2])?;
+		let mut depth = reorder::depth(self.codec, &params[params.len() - 2]);
 		if let Some(declared) = self.declared_reorder {
 			depth = depth.min(declared.into());
 		}
@@ -382,14 +382,13 @@ impl Backend for VideoToolbox {
 	}
 }
 
-/// The access unit's timestamp at its own scale, as a `CMTime`. An unscaled
-/// timestamp has no time, and a value or scale too large for a `CMTime` does
-/// not fit one.
+/// The access unit's timestamp as a `CMTime`, refused when unscaled: such a
+/// timestamp has no time to order its picture by. VideoToolbox orders nothing
+/// by it, so microseconds suffice whatever the track's own scale.
 fn presentation_time(timestamp: Timestamp) -> Result<CMTime, TimeOverflow> {
-	let scale = timestamp.scale().ok_or(TimeOverflow)?;
-	let value = i64::try_from(timestamp.value()).map_err(|_| TimeOverflow)?;
-	let scale = i32::try_from(scale.as_u64()).map_err(|_| TimeOverflow)?;
-	Ok(unsafe { CMTime::new(value, scale) })
+	timestamp.scale().ok_or(TimeOverflow)?;
+	let micros = i64::try_from(timestamp.as_micros()?).map_err(|_| TimeOverflow)?;
+	Ok(unsafe { CMTime::new(micros, 1_000_000) })
 }
 
 /// C callback VideoToolbox invokes from decode for each decoded frame.
