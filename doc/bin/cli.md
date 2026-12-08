@@ -553,7 +553,14 @@ allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
 A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
-as at startup rather than read the step as drift.
+as at startup rather than read the step as drift. A source that pauses for longer
+than the delay and resumes where it stopped loses nothing: the export holds its
+late frames for up to the delay, then re-anchors the clock a delay behind the
+frames after the pause. A stall whose backlog catches up keeps the clock and
+drops what it made late. A source that falls that far behind again before the
+re-anchored clock has settled, a track that does while the others keep sending,
+or one that keeps falling further behind, ends the export with an error, so a
+supervisor can restart it.
 
 `export ts --passthrough` writes the source's packets back out unchanged; see
 [passthrough](/bin/ts#passthrough-mode).

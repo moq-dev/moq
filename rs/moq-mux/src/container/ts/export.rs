@@ -1852,7 +1852,11 @@ where
 				}
 				self.stop_old(waiter)?;
 				let ready = match self.jitter.poll_pending(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(Ok(ready)) => ready,
+					Poll::Ready(Err(err)) => {
+						self.reject_pending(err.into())?;
+						break;
+					}
 					Poll::Pending if !self.waiting_for_video(self.selected()) => {
 						let Some(ready) = self.jitter.resume_pending() else {
 							break;
@@ -1924,7 +1928,7 @@ where
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(ready) => ready?,
 					Poll::Pending => break,
 				},
 			};
@@ -3130,7 +3134,7 @@ where
 	/// holds the new generation's first frame behind the old one's tail. Returns its PID.
 	#[cfg(test)]
 	pub(super) fn hold_next(&mut self) -> Option<u16> {
-		let Poll::Ready(ready) = self.jitter.poll_next(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(ready)) = self.jitter.poll_next(&kio::Waiter::noop()) else {
 			return None;
 		};
 		let pid = self.program.tracks.get(&ready.track.name)?.pid;
@@ -6029,7 +6033,7 @@ mod tests {
 			);
 			tokio::time::advance(Duration::from_millis(500)).await;
 			let video = std::iter::from_fn(|| match jitter.poll_next(&waiter) {
-				std::task::Poll::Ready(ready) => Some(ready),
+				std::task::Poll::Ready(ready) => Some(ready.unwrap()),
 				std::task::Poll::Pending => None,
 			})
 			.find(|ready| ready.track.name == "video")
