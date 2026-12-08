@@ -533,7 +533,8 @@ async fn a_datagram_carrying_a_corrupt_packet_is_withheld() {
 		.collect();
 	assert_eq!(missing.len(), 1, "{missing:?}");
 	assert!(stamps(&b.sent[missing[0]].payload).contains(&Some(20_003)));
-	assert_eq!(a.packetizer.withheld(), b.packetizer.withheld() + PACKETS as u64);
+	assert_eq!(a.packetizer.withheld(), b.packetizer.withheld());
+	assert_eq!(a.packetizer.errored(), PACKETS as u64);
 	assert_eq!(a.packetizer.anchors(), 1);
 }
 

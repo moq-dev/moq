@@ -101,6 +101,7 @@ pub struct Packetizer {
 	state: State,
 	ready: VecDeque<Datagram>,
 	withheld: u64,
+	errored: u64,
 	anchors: u64,
 	steps_back: u64,
 	/// The stream index past the last datagram cut.
@@ -223,6 +224,7 @@ impl Packetizer {
 			state: State::acquiring(),
 			ready: VecDeque::new(),
 			withheld: 0,
+			errored: 0,
 			anchors: 0,
 			steps_back: 0,
 			next: None,
@@ -278,6 +280,12 @@ impl Packetizer {
 	/// How many packets were withheld for want of a place both legs agree on.
 	pub fn withheld(&self) -> u64 {
 		self.withheld
+	}
+
+	/// How many packets were withheld in datagrams carrying a packet flagged with a transport
+	/// error, apart from [`withheld`](Self::withheld).
+	pub fn errored(&self) -> u64 {
+		self.errored
 	}
 
 	/// How many times the packetizer anchored on the PCRs.
@@ -476,9 +484,13 @@ impl Packetizer {
 				return;
 			}
 			let released = self.pending[PACKETS - 1].1;
-			let errored = self.pending.range(..PACKETS).any(|(packet, _)| transport_error(packet));
-			if released.saturating_add(HOLD) < now || errored {
+			if released.saturating_add(HOLD) < now {
 				self.withhold(PACKETS);
+				continue;
+			}
+			if self.pending.range(..PACKETS).any(|(packet, _)| transport_error(packet)) {
+				self.pending.drain(..PACKETS);
+				self.errored += PACKETS as u64;
 				continue;
 			}
 			if self.next.is_some_and(|next| index < next) {

@@ -351,8 +351,9 @@ struct RtpSender {
 	packetizer: moq_mux::container::ts::rtp::Packetizer,
 	queue: std::collections::VecDeque<moq_mux::container::ts::rtp::Datagram>,
 	unsent: Unsent,
-	/// The packetizer's withheld packets, anchorings and steps back at the last report.
-	reported: (u64, u64, u64),
+	/// The packetizer's withheld packets, anchorings, steps back and errored packets at the last
+	/// report.
+	reported: (u64, u64, u64, u64),
 	/// The last report found packets withheld since the one before, and no anchoring.
 	withholding: bool,
 }
@@ -374,7 +375,7 @@ impl RtpSender {
 			packetizer,
 			queue: Default::default(),
 			unsent: Unsent::default(),
-			reported: (0, 0, 0),
+			reported: (0, 0, 0, 0),
 			withholding: false,
 		})
 	}
@@ -424,13 +425,20 @@ impl RtpSender {
 	/// rate off by whole packets each PCR interval, which numbering would split.
 	fn report(&mut self) {
 		self.unsent.report();
-		let (withheld, anchors, steps_back) = (
+		let (withheld, anchors, steps_back, errored) = (
 			self.packetizer.withheld(),
 			self.packetizer.anchors(),
 			self.packetizer.steps_back(),
+			self.packetizer.errored(),
 		);
-		let (last_withheld, last_anchors, last_steps_back) =
-			std::mem::replace(&mut self.reported, (withheld, anchors, steps_back));
+		let (last_withheld, last_anchors, last_steps_back, last_errored) =
+			std::mem::replace(&mut self.reported, (withheld, anchors, steps_back, errored));
+		if errored != last_errored {
+			tracing::warn!(
+				errored,
+				"TS passthrough RTP withheld datagrams carrying packets flagged with a transport error, for the partner leg's copy"
+			);
+		}
 		if steps_back != last_steps_back {
 			tracing::warn!(
 				steps_back,
