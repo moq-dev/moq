@@ -15285,7 +15285,7 @@ rec {
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
-          src = ../rs/kixel-net;
+          src = ./kixel-net;
         };
         libName = "kixel_net";
         authors = [
