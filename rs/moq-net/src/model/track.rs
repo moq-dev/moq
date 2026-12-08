@@ -35,10 +35,11 @@ pub(crate) use super::subscription::{budget, max_of};
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 mod demand;
+pub(crate) use demand::Audience;
 pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
-use demand::SubscriptionsLock;
+use demand::{Seat, SubscriptionsLock};
 
 /// Move the process-wide join tick, as another track's answer to a live join does.
 #[cfg(all(test, feature = "async"))]
@@ -51,6 +52,7 @@ pub(super) use admits::{Admits, Front};
 mod fill;
 mod held;
 mod hole;
+mod kept;
 mod miss;
 pub(super) use fill::Asking;
 pub use fill::FillGroups;
@@ -195,7 +197,10 @@ pub struct Info {
 	/// A freshness bound on what may still be served, the inverse of an HTTP
 	/// `Cache-Control: max-age`. A live join's `max` is clamped to this, since a
 	/// group can't be waited for once it is stale. Reported in TRACK_INFO so
-	/// relays re-serve with the same bound.
+	/// relays re-serve with the same bound: a relay serves a group it holds without asking
+	/// upstream while this keeps it fresh. One it holds with no successor, no timed end, and
+	/// no live feed that would bring either expires by its arrival there instead, becoming a
+	/// cache miss that asks upstream.
 	///
 	/// An authored track defaults to `Some(Duration::ZERO)`: a superseded group is stale at once,
 	/// so only the live edge is served, and a publisher that wants a reader to reach history sets a
@@ -702,6 +707,15 @@ impl Fed {
 			Self::Groups(groups) => groups.contains(&key),
 		}
 	}
+
+	/// Whether a subscription feeds every group from `key` on, so the successor of a group
+	/// held there reaches the copy: not a bounded read that stops past it.
+	fn feeds_from(&self, key: u64) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => groups.get(&key).is_some_and(|run| run.end == u64::MAX),
+		}
+	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
@@ -799,6 +813,9 @@ pub(crate) struct TrackState {
 	// Every group written into the track meters against it, whether the publisher wrote
 	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
 	ingress: stats::Scope,
+	// The track's timeline at ingest, which the live groups metered against `ingress`
+	// sample, held while `ingress` is attached. Empty until then.
+	ingest: stats::Ingest,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -911,6 +928,10 @@ pub(crate) struct TrackState {
 	// The groups taken fills hold for their readers until taken, which eviction, shedding,
 	// and expiry pass over; see [`held`].
 	fill_holds: held::Holds,
+	// The groups consumers in this process pin, and the floor behind the live edge,
+	// both of which pressure passes over; see [`kept`].
+	pins: kept::Pins,
+	floor: kept::Floor,
 
 	// A front's logical track: read straight from its routes' copies rather than this
 	// cache, which stays empty; see [`super::resume`].

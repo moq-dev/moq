@@ -45,6 +45,8 @@ pub(super) struct Reader {
 	pub(super) route: Consumer,
 	/// The reader's own preferences, mirrored into every copy's subscription.
 	pub(super) subscription: track::Preferences,
+	/// The connection the reader serves, which each copy's subscription counts in.
+	pub(super) audience: Option<track::Audience>,
 	pub(super) mirrored: Mirrored,
 	/// The preferences' revision [`Self::mirrored`] holds.
 	pub(super) revision: u64,
@@ -566,7 +568,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
-			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
+			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			track,
 			floor,
 			backfill: false,
@@ -2067,7 +2069,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
-			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
+			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			floor,
 			backfill: raised,
 			fills: true,

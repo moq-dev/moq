@@ -60,6 +60,32 @@ impl Consumer {
 }
 
 impl Consumer {
+	/// Pin the groups in `groups` this track caches now, so pressure eviction passes over them
+	/// until the returned pin drops or the track ends.
+	///
+	/// For a consumer in this process that still needs cached groups it has read past, such as
+	/// a segmenter whose playlist lists a segment, or a recorder that has yet to write a group
+	/// out. Groups cached later, even within `groups`, are not pinned, and idle expiry still
+	/// reclaims a pinned group nobody touches for the cache's idle window, as it would unpinned:
+	/// a stalled pin keeps only what idle expiry spares anyway, such as a live track's latest
+	/// group, which still spends the pin budget.
+	/// The pin protects only this process's cache: on a relay, the copy serving the track
+	/// when it was taken.
+	///
+	/// `None` when the pool's pin budget ([`cache::Config::with_pins`]) cannot fit the groups
+	/// no pin holds yet, or the track has ended: nothing is pinned then.
+	pub fn pin(&self, groups: impl RangeBounds<u64>) -> Option<cache::Pin> {
+		let bounds = (groups.start_bound().cloned(), groups.end_bound().cloned());
+		// A relay's front caches nothing itself: pin the copy that serves it now.
+		if let Some(serving) = self.serving() {
+			return serving.pin(bounds);
+		}
+		let account = self.with_state(|state| Some(state?.read().cache.clone()))?;
+		let state = account.track()?;
+		let id = TrackState::modify(&state).ok()?.pin(bounds)?;
+		Some(cache::Pin::new(account, id))
+	}
+
 	/// Whether these handles resolve to the same cached track, without subscribing.
 	pub(in super::super) fn same_channel(&self, other: &Self) -> bool {
 		self.with_state(|left| {
@@ -178,7 +204,7 @@ impl Consumer {
 
 	/// Attach an egress stats scope, inherited by the subscriptions, fetches, and
 	/// groups derived from this handle. Called by a tagged [`broadcast::Consumer`].
-	pub(in super::super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+	pub(crate) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.stats = scope;
 		self
 	}
@@ -227,6 +253,7 @@ impl Consumer {
 			broadcast: self.broadcast.clone(),
 			state,
 			subscription,
+			audience: self.stats.audience(),
 			stats: self.stats.clone(),
 			admits: None,
 		})
@@ -539,6 +566,9 @@ impl Consumer {
 		let copy = self.with_state(|state| state?.read().routes.as_ref()?.parked())?;
 		copy.with_state(|state| {
 			let state = state?;
+			let opened = state.read().cache.pool().now_wall();
+			let due = state.read().expiring(key, opened);
+			TrackState::expire(due, key, opened);
 			let group = {
 				let track = state.read();
 				let group = track.covering_group(key, frame_start)?;
@@ -714,6 +744,7 @@ impl Consumer {
 			});
 		}
 
+		let opened = state.read().cache.pool().now_wall();
 		kio::Pending::new(Fetching::cached_or_queued(
 			state,
 			key,
@@ -722,6 +753,7 @@ impl Consumer {
 				end: frame_end,
 			},
 			self.stats.clone(),
+			opened,
 		))
 	}
 
@@ -1078,6 +1110,8 @@ pub struct Subscribing {
 	pub(super) state: kio::Consumer<TrackState>,
 	pub(super) subscription: Preferences,
 	pub(super) stats: stats::Scope,
+	/// The connection the subscriber serves, if a session's: see [`Self::seat`].
+	pub(super) audience: Option<Audience>,
 	/// What this subscription counts before it has a cursor: see [`Self::reading`] and
 	/// [`Self::stand_in`]. Boxed: callers keep this in their own states.
 	pub(super) admits: Option<Box<Placeholder>>,
@@ -1110,6 +1144,12 @@ impl Subscribing {
 	pub(in super::super) fn stand_in(&mut self, front: Front) {
 		let cache = self.state.read().cache.clone();
 		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// Count the subscriber in `audience`, the connection a logical track's reader serves, so
+	/// a copy it reads knows that connection reads it too.
+	pub(in super::super) fn seat(&mut self, audience: Option<Audience>) {
+		self.audience = audience;
 	}
 
 	/// The relay front whose reader this subscription counts for, if one's.
@@ -1166,7 +1206,7 @@ impl Subscribing {
 		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
-				Box::new(resume.subscribe(self.subscription.clone())),
+				Box::new(resume.subscribe(self.subscription.clone(), self.audience)),
 				Logical {
 					state: self.state.clone(),
 					record: Record::default(),
@@ -1179,6 +1219,11 @@ impl Subscribing {
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
+		let seat = (self.audience).map(|audience| {
+			// Seating wakes allocator watchers, so release the state guard first.
+			let subscriptions = self.state.read().subscriptions.clone();
+			Seat::new(subscriptions, audience)
+		});
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
@@ -1186,6 +1231,7 @@ impl Subscribing {
 			inner,
 			stats: self.stats.clone(),
 			stats_sub,
+			_seat: seat,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -1335,11 +1381,14 @@ impl Fetching {
 		key: u64,
 		request: FetchOptions,
 		stats: stats::Scope,
+		opened: crate::clock::Instant,
 	) -> Self {
 		let frames = group::Bounds {
 			start: request.options.frame_start,
 			end: request.end,
 		};
+		let due = state.read().expiring(key, opened);
+		TrackState::expire(due, key, opened);
 		let (fills, cached) = {
 			let state = state.read();
 			(state.fills.clone(), state.poll_fetch_cached(key, frames))

@@ -404,10 +404,13 @@ impl TrackState {
 		// Judged while the slot still shows whether a copy of it finished.
 		self.retire_cut();
 		let slot = self.remove_slot(key)?;
-		// Its copies may live on for their holders, but no longer as the live edge, nor held.
+		// Its copies may live on for their holders, but no longer as the live edge, nor held,
+		// pinned, or kept in a floor.
 		for group in slot.copies() {
 			group.cache_leave_edge();
-			group.cache_hold(false);
+			for mark in cache::Mark::ALL {
+				group.cache_mark(mark, false);
+			}
 		}
 		if let Some(start) = slot.bound()
 			&& self.eviction.evicted.is_none_or(|(evicted, _)| key > evicted)
@@ -424,16 +427,7 @@ impl TrackState {
 		let slot = self.lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
 		if fed {
-			let now = self.cache.pool().now_wall();
-			self.eviction.lost.expire(now, self.arrival_grace());
-			self.eviction.lost.evicted(key, now, size);
-			// Paid out of what evicting the group frees, by the payment that evicts it.
-			let billed = self.eviction.lost.len() as u64 * miss::LOST_OVERHEAD;
-			let before = self.eviction.lost_bill.size();
-			match billed.checked_sub(before) {
-				Some(grown) => self.eviction.lost_bill.add_paid(grown),
-				None => self.eviction.lost_bill.sub(before - billed),
-			}
+			self.lose(key, size);
 		}
 		let holders = self.fill_holds.holders(key).to_vec();
 		self.evict_group(key, group::Abort::Evicted);
@@ -448,9 +442,30 @@ impl TrackState {
 		}
 	}
 
+	/// Record live group `key`, of `size` bytes, as lost to the cache, so a reader yet to take
+	/// it asks again while a fill could hold it.
+	fn lose(&mut self, key: u64, size: u64) {
+		let now = self.cache.pool().now_wall();
+		self.eviction.lost.expire(now, self.arrival_grace());
+		self.eviction.lost.evicted(key, now, size);
+		// Paid out of what letting the group go frees, by whatever let it go.
+		let billed = self.eviction.lost.len() as u64 * miss::LOST_OVERHEAD;
+		let before = self.eviction.lost_bill.size();
+		match billed.checked_sub(before) {
+			Some(grown) => self.eviction.lost_bill.add_paid(grown),
+			None => self.eviction.lost_bill.sub(before - billed),
+		}
+	}
+
 	/// [`Self::uncache`] a servable group to free the cache and abort it with `abort`, recording
 	/// it for the readers that judged it cached to judge again.
 	pub(super) fn evict_group(&mut self, key: u64, abort: impl Into<group::Abort>) {
+		self.let_go(key).abort(abort);
+	}
+
+	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
+	/// judged it cached to judge again: a reader holding it reads on.
+	fn let_go(&mut self, key: u64) -> Slot {
 		let slot = self.uncache(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
@@ -459,7 +474,6 @@ impl TrackState {
 		{
 			self.skip_groups(from..end);
 		}
-		slot.abort(abort);
 		let landed = self
 			.eviction
 			.inboxes
@@ -469,6 +483,70 @@ impl TrackState {
 		if landed {
 			self.eviction.evictions += 1;
 		}
+		slot
+	}
+
+	/// Whether held group `key` outlived the track's max age by its own arrival here with
+	/// nothing that would ever judge it against the publisher's live edge: no subscription feeds
+	/// this copy past it, it has no timed end, and no successor arrived. Upstream may since have
+	/// moved on, so the group expires from new lookups into a miss rather than this copy
+	/// answering `Old` for it. Judged for a lookup made at `opened`: a group that arrived since
+	/// may be the answer to it, so it stays, as does one a fill holds for a reader that has yet
+	/// to take it.
+	///
+	/// Only a copy whose wire answers a range by its start can ask for the group again: over an
+	/// older wire, a subscription starts at the latest group, so a miss would lose it instead.
+	fn unfed_expired(&self, key: u64, opened: crate::clock::Instant) -> bool {
+		let (Some(slot), Some(bound)) = (self.lookup.get(&key), self.max_age_bound()) else {
+			return false;
+		};
+		self.upstream.anchors == Anchors::Wire
+			&& slot.arrived < opened
+			&& slot.finished_whole()
+			&& !self.upstream.fed.feeds_from(key)
+			&& self.aged(slot.arrived, bound)
+			&& self.ended_at(key).is_none()
+			&& self.arrival(key, &Servable::ALL).is_none()
+			&& self.departed_above(key, &Servable::ALL, None).is_none()
+			&& !self.fill_held(key)
+	}
+
+	/// Let group `key` go if [`Self::unfed_expired`] still holds, a live one as lost to the
+	/// cache, as an eviction does, but without failing it: a reader holding it reads on.
+	/// Returns whether it did.
+	fn expire_unfed(&mut self, key: u64, opened: crate::clock::Instant) -> bool {
+		if !self.unfed_expired(key, opened) {
+			return false;
+		}
+		let slot = self.lookup.get(&key).expect("a cached group");
+		if slot.visible {
+			self.lose(key, slot.cache_size());
+		}
+		self.let_go(key);
+		true
+	}
+
+	/// The account leading to the track to take [`Self::expire_unfed`] on, once it is due: its
+	/// lock is taken only then.
+	pub(super) fn expiring(&self, key: u64, opened: crate::clock::Instant) -> Option<Arc<cache::Track>> {
+		self.unfed_expired(key, opened).then(|| self.cache.clone())
+	}
+
+	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
+	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
+	/// left the cache, which a closed track's never does: nothing could ask for it again.
+	pub(super) fn expire(cache: Option<Arc<cache::Track>>, key: u64, opened: crate::clock::Instant) -> bool {
+		let Some(track) = cache.and_then(|cache| cache.track()) else {
+			return false;
+		};
+		let Ok(mut track) = track.write() else {
+			return false;
+		};
+		let expired = track.expire_unfed(key, opened);
+		let deferred = track.deferred();
+		drop(track);
+		deferred.wake();
+		expired
 	}
 
 	/// Record live group `key`, which the cache let go of, for the groups below it: the
@@ -2328,7 +2406,7 @@ impl TrackState {
 		for (key, held) in flips {
 			if let Some(slot) = self.lookup.get(&key) {
 				for group in slot.copies() {
-					group.cache_hold(held);
+					group.cache_mark(cache::Mark::Held, held);
 				}
 			}
 		}
@@ -2352,10 +2430,146 @@ impl TrackState {
 		self.pin_held(flips);
 	}
 
+	/// Mark every copy of the group at `key` with `mark`, or stop, if it is still that
+	/// incarnation.
+	fn mark_kept(&self, (key, stamp): kept::Key, mark: cache::Mark, on: bool) {
+		if let Some(slot) = self.lookup.get(&key).filter(|slot| slot.stamp == stamp) {
+			for group in slot.copies() {
+				group.cache_mark(mark, on);
+			}
+		}
+	}
+
+	/// Whether pressure passes over group `key` at incarnation `stamp`: a consumer pins it, or
+	/// the track's floor keeps it while the floor is spared.
+	fn kept(&self, key: u64, stamp: u32) -> bool {
+		self.pins.pinned((key, stamp)) || (self.floor.contains((key, stamp)) && self.cache.floor_kept())
+	}
+
+	/// How long the cache retains the track's groups: the pool's idle window (or
+	/// [`cache::DEFAULT_EXPIRY`] when it has none), clamped by the track's max age if set. What
+	/// a floor may span.
+	fn retention(&self) -> Duration {
+		let expiry = self.cache.pool().expiry().unwrap_or(cache::DEFAULT_EXPIRY);
+		self.info
+			.as_ref()
+			.and_then(|info| info.max_age)
+			.map_or(expiry, |max_age| max_age.min(expiry))
+	}
+
+	/// Pin the groups in `groups` cached now, within the pool's pin budget, until
+	/// [`Self::unpin`]. Returns the pin's id, or `None` when the budget cannot fit the groups
+	/// no pin holds yet.
+	pub(super) fn pin(&mut self, groups: (ops::Bound<u64>, ops::Bound<u64>)) -> Option<u64> {
+		let pool = self.cache.pool().clone();
+		// An inverted range names no group, where `BTreeMap::range` would panic.
+		let inverted = match groups {
+			(ops::Bound::Excluded(start), ops::Bound::Excluded(end)) => start >= end,
+			(
+				ops::Bound::Included(start) | ops::Bound::Excluded(start),
+				ops::Bound::Included(end) | ops::Bound::Excluded(end),
+			) => start > end,
+			_ => false,
+		};
+		let keys: Vec<kept::Key> = match inverted {
+			true => Vec::new(),
+			false => self
+				.lookup
+				.range(groups)
+				.filter(|(_, slot)| !slot.is_aborted())
+				.map(|(key, slot)| (*key, slot.stamp))
+				.collect(),
+		};
+		let size = keys
+			.iter()
+			.filter(|key| !self.pins.pinned(**key))
+			.filter_map(|(key, _)| self.lookup.get(key))
+			.map(Slot::cache_size)
+			.fold(0u64, u64::saturating_add);
+		if !pool.reserve_pins(size) {
+			return None;
+		}
+		let (id, fresh) = self.pins.add(keys);
+		for key in fresh {
+			self.mark_kept(key, cache::Mark::Pinned, true);
+		}
+		pool.unreserve_pins(size);
+		Some(id)
+	}
+
+	/// Drop pin `id`; a no-op once the track ended.
+	pub(in super::super) fn unpin(&mut self, id: u64) {
+		for key in self.pins.remove(id) {
+			self.mark_kept(key, cache::Mark::Pinned, false);
+		}
+	}
+
+	/// The live edge moved past group `demoted`: admit it to the floor if the track keeps one
+	/// and its session's budget fits it, then drop the floor's oldest groups once the ones after
+	/// them span the floor alone. The floor is the pool's for a local track, clamped by the
+	/// retention.
+	fn floor_moved(&mut self, demoted: u64) {
+		let floor = self.cache.floor().min(self.retention());
+		if floor.is_zero() {
+			// A retention cut to zero (a new max age) leaves nothing for the floor to span.
+			self.release_floor();
+			return;
+		}
+		let Some(latest) = self.latest_group.and_then(|key| self.lookup.get(&key)) else {
+			return;
+		};
+		let latest = latest.arrived;
+		if let Some(slot) = self
+			.lookup
+			.get(&demoted)
+			.filter(|slot| slot.visible && !slot.is_aborted())
+		{
+			let key = (demoted, slot.stamp);
+			if self.cache.floor_admit(slot.cache_size(), self.floor.listed) {
+				self.floor.listed = true;
+				self.floor.push(key);
+				self.mark_kept(key, cache::Mark::Floor, true);
+			}
+		}
+		while let Some((oldest, next)) = self.floor.oldest() {
+			let current = self.is_current(oldest.0, oldest.1);
+			// Where the group after the oldest starts: the next kept, or the live edge.
+			let after = next
+				.and_then(|(key, stamp)| self.lookup.get(&key).filter(|slot| slot.stamp == stamp))
+				.map_or(latest, |slot| slot.arrived);
+			if current && latest.duration_since(after) < floor {
+				break;
+			}
+			self.floor.pop_oldest();
+			self.mark_kept(oldest, cache::Mark::Floor, false);
+		}
+	}
+
+	/// Give up the floor's protection, leaving its groups to eviction: the session is past its
+	/// budget, and floors go before any live edge.
+	pub(in super::super) fn release_floor(&mut self) {
+		for key in self.floor.take() {
+			self.mark_kept(key, cache::Mark::Floor, false);
+		}
+	}
+
+	/// How many groups the floor keeps.
+	#[cfg(test)]
+	pub(super) fn floor_len(&self) -> usize {
+		self.floor.len()
+	}
+
 	/// Publishing ended: drop the ingress scope, whose session a reader still draining the
 	/// track must not keep open. The groups already written keep their own meters.
 	pub(super) fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
+		self.ingest = stats::Ingest::default();
+	}
+
+	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
+	pub(super) fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.ingest = scope.ingest();
+		self.ingress = scope;
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -2368,6 +2582,14 @@ impl TrackState {
 		{
 			slot.cache_demote();
 			self.eviction.order.push_back((latest, slot.stamp));
+		}
+		// An ended track keeps no floor and no pin: nothing would release the floor once the
+		// producer is gone, and it would keep billing the session's live-edge budget, while a
+		// pin's drop finds the track closed and takes no write, so it would keep spending the
+		// pin budget.
+		self.release_floor();
+		for key in self.pins.clear() {
+			self.mark_kept(key, cache::Mark::Pinned, false);
 		}
 	}
 
@@ -2628,13 +2850,19 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone.
-	pub(super) fn new_group(&self, info: group::Info, track: Info) -> group::Producer {
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too: a subscription
+	/// may deliver history as well, which the timeline tells apart as its frames complete.
+	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		group.with_meter(self.ingress.meter())
+		let group = group.with_meter(self.ingress.meter());
+		match live {
+			true => group.with_timing(self.ingest.timing().clone()),
+			false => group,
+		}
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -2695,6 +2923,7 @@ impl TrackState {
 
 		// The live edge is tracked separately from `max_key`, which can run past
 		// any cached group: demotion must still fire when the next group lands beyond it.
+		let mut demoted = None;
 		if self.latest_group.is_none_or(|latest| key >= latest) {
 			// Demote the previous latest: it joins the eviction order (and the
 			// pool's access average) like any other cached group.
@@ -2704,6 +2933,7 @@ impl TrackState {
 			{
 				prev.cache_demote();
 				self.eviction.order.push_back((latest, prev.stamp));
+				demoted = Some(latest);
 			}
 			self.latest_group = Some(key);
 		}
@@ -2762,13 +2992,18 @@ impl TrackState {
 		// anything else before the fill's reader gets to it.
 		if let Some(replaced) = &replaced {
 			for copy in replaced.copies() {
-				copy.cache_hold(false);
+				for mark in cache::Mark::ALL {
+					copy.cache_mark(mark, false);
+				}
 			}
 		}
 		let flips = self.fill_holds.land(key);
 		self.pin_held(flips);
 		if self.fill_holds.holds(key) {
-			group.cache_hold(true);
+			group.cache_mark(cache::Mark::Held, true);
+		}
+		if let Some(demoted) = demoted {
+			self.floor_moved(demoted);
 		}
 		if replaced.is_some() {
 			self.bounds
@@ -2983,9 +3218,10 @@ impl TrackState {
 			// A spared group counts too, as the expiry scan's do, so held groups never stretch
 			// one payment over the whole queue.
 			scanned += 1;
-			if self.spares(key) {
+			if self.spares(key) || self.kept(key, stamp) {
 				// The live edge is never enqueued, but tolerate finding it anyway; a group a
-				// fill holds waits for its reader, which takes it next.
+				// fill holds waits for its reader, which takes it next; a consumer's pin or the
+				// floor keeps one past pressure.
 				self.eviction.order.push_back((key, stamp));
 				continue;
 			}
@@ -3038,10 +3274,15 @@ impl TrackState {
 		// No cold group left to pay with: shed the front of the groups that could not go
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A finished live edge is pinned instead: it no longer grows, and a new reader starts
-		// from it.
-		let latest = self
-			.latest_group
-			.filter(|latest| self.protects(*latest) && !self.fill_held(*latest));
+		// from it. A consumer's pin keeps a growing one whole too, as it keeps any group.
+		let latest = self.latest_group.filter(|latest| {
+			self.protects(*latest)
+				&& !self.fill_held(*latest)
+				&& self
+					.lookup
+					.get(latest)
+					.is_none_or(|slot| !self.kept(*latest, slot.stamp))
+		});
 		fresh.extend(latest);
 		for key in fresh {
 			if self.eviction.debt == 0 || paid >= cap {
@@ -3451,6 +3692,8 @@ impl TrackState {
 			tail,
 			settled: AtomicBool::new(settled),
 		});
+		// The feed ends here, though a copy may stay cached to serve what it holds.
+		self.ingest.stop();
 		self.cache.declare_end();
 		self.cache.wakes().arrived(fin..);
 		Ok(())
@@ -3750,6 +3993,7 @@ impl TrackState {
 	/// stale, so readers get nothing from it until the route answers again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn set_idle(&mut self) {
+		self.ingest.stop();
 		let newest = self
 			.lookup
 			.iter()
@@ -3912,6 +4156,7 @@ impl TrackState {
 		if !matches!(self.upstream.feed, Feed::Idle { .. }) {
 			return;
 		}
+		self.ingest.resume();
 		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
 		// late only from now.
 		let now = self.cache.pool().now_wall();
@@ -4142,7 +4387,7 @@ impl TrackState {
 			self.displace(key);
 		}
 
-		let mut group = self.new_group(group::Info { start: key }, info);
+		let mut group = self.new_group(group::Info { start: key }, info, false);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -4159,6 +4404,15 @@ impl TrackState {
 		// Settled first, like `commit_group`, which may evict the live slot itself.
 		self.charge_debt();
 		let protected = self.protects(key);
+		// What a consumer pin or the floor keeps of the slot's incarnation, which the new head
+		// inherits from the one it replaces.
+		let kept_marks = self.lookup.get(&key).map(|slot| {
+			let incarnation = (key, slot.stamp);
+			[
+				(cache::Mark::Pinned, self.pins.pinned(incarnation)),
+				(cache::Mark::Floor, self.floor.contains(incarnation)),
+			]
+		});
 		match self.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
@@ -4169,11 +4423,19 @@ impl TrackState {
 				}
 				if let Some(head) = slot.head.replace(Box::new(group.handle())) {
 					head.cache_leave_edge();
-					head.cache_hold(false);
+					// Detached, nothing would clear its marks later.
+					for mark in cache::Mark::ALL {
+						head.cache_mark(mark, false);
+					}
 					self.detach(&head);
 				}
 				if self.fill_holds.holds(key) {
-					group.handle().cache_hold(true);
+					group.handle().cache_mark(cache::Mark::Held, true);
+				}
+				for (mark, on) in kept_marks.into_iter().flatten() {
+					if on {
+						group.handle().cache_mark(mark, true);
+					}
 				}
 				// A head holding frame 0 gives a group received past it a start.
 				self.fetched += 1;
@@ -4214,7 +4476,7 @@ impl TrackState {
 			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
 		}
 		let info = self.info.clone().unwrap();
-		let mut group = self.new_group(group::Info { start: key }, info.clone());
+		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {

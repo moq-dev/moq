@@ -1,6 +1,8 @@
 ---
 name: verify-subscribe
 description: Model-check lite-07 subscription group accounting and a relay's N-to-1 deduplication across per-range Priority, Group Order, and Max Age (`rs/moq-net/verify/subscribe/`) with TLA+. Use when changing `SUBSCRIBE_DROP`/`SKIP`/`OLD`, the Max Age `SUBSCRIBE_OLD` names, `GROUP_END`, group stream resets, preemption/expiry, per-group priority, demand folding (`demand/ranges.rs`), stale settlement and recovery at a relay, or subscriber tail in `rs/moq-net`.
+paths:
+  - "rs/moq-net/**"
 ---
 
 # Verify subscription accounting

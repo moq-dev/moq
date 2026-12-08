@@ -257,7 +257,8 @@ A failure that belongs to one group is that group's: a raw reader gets a
 
 `moq_consume_meta` reads a track's metadata: each frame's group, index,
 declared size, and timestamp in a `moq_meta_read`'s `header`, without its
-payload, and a gap for a group that failed partway. Each read is borrowed for
+payload, group by group in start order, and a gap for groups it read past,
+skipped or failed partway, as a raw reader does. Each read is borrowed for
 its callback, so there is nothing to free. It is a subscription of its own
 beside any `moq_consume_track` of the same track.
 

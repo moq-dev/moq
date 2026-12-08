@@ -1,6 +1,9 @@
 ---
 name: verify-credit
 description: Model-check receive and send stream credit, pacing, paused budgets, and stuck-window eviction (`rs/moq-net/verify/credit/`) with TLA+. Use when changing flow-control, pacing, or credit-accounting code in `rs/kuic` or `rs/moq-net`.
+paths:
+  - "rs/kuic/**"
+  - "rs/moq-net/**"
 ---
 
 # Verify credit

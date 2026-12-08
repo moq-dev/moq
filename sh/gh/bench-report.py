@@ -381,6 +381,21 @@ BASELINE = 7
 TREND = 30
 
 
+# Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
+# delete once TREND scheduled points have accumulated under the new names.
+MOVED = {
+    f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
+    for label in ("qmux", "msf", "gst", "auth")
+}
+
+
+def renamed(name):
+    for old, new in MOVED.items():
+        if name.startswith(old):
+            return new + name[len(old) :]
+    return name
+
+
 def history(directory):
     """Read github-action-benchmark's stored runs into one point per series and commit."""
     series = {}
@@ -403,7 +418,7 @@ def history(directory):
                         "unit": bench["unit"],
                         "value": value(bench["value"]),
                     }
-                    points = series.setdefault(bench["name"], {})
+                    points = series.setdefault(renamed(bench["name"]), {})
                     # Re-running the site job records the same commit again; the latest run wins.
                     if commit["id"] not in points or points[commit["id"]]["date"] < run["date"]:
                         points[commit["id"]] = point
