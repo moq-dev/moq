@@ -80,12 +80,13 @@ const WARM_MAX: u64 = 2 * WARM;
 pub(super) const FLOOR: u64 = 1024 * 1024;
 
 /// How far behind a copy's fastest reader a reader may board it, when its writer runs up to
-/// `window` ahead of that reader: the live tail less that window, which may all be ahead of
-/// the reader, and less the most one shed frees at once. Half the tail for ingest at
-/// [`super::pace::AHEAD`]; nearly all of it for a local writer.
-pub(super) fn admit(window: u64) -> u64 {
+/// `lead` ahead of that reader (its pacing window plus the largest frame it may commit past
+/// it): the live tail less that lead, which may all be ahead of the reader, and less the most
+/// one shed frees at once. About half the tail for ingest at [`super::pace::AHEAD`]; most of
+/// it for a local writer of small frames.
+pub(super) fn admit(lead: u64) -> u64 {
 	MAX_CACHE_BYTES
-		.saturating_sub(window)
+		.saturating_sub(lead)
 		.saturating_sub(kio::log::Writer::<Entry>::SEGMENT_HEAP as u64)
 }
 
@@ -308,6 +309,9 @@ pub(super) struct GroupState {
 	// Every payload byte this copy held, shed or not: how far the group grew past frame 0,
 	// which a shed middle behind the warm head must not hide.
 	written: u64,
+	// The largest cost of a frame committed to the log: a writer within its pacing window may
+	// still commit a frame this large past it, so a reader boards no closer to the cap.
+	largest: u64,
 
 	// Bills payload and frame-slot growth to the track's shared cache pool, so its bytes count
 	// against the byte budget tracks evict toward.
@@ -1124,19 +1128,22 @@ impl GroupState {
 	}
 
 	/// Each frame's moq-timestamp Object ID in order, from frame 0 through any in flight, for
-	/// the group starting at `start`; `None` once this copy no longer holds frame 0.
+	/// the group starting at `start`; `None` once this copy no longer holds frame 0. A copy
+	/// that kept a warm head below a shed gap yields only the warm frames' IDs.
 	///
 	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
 	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
 	#[cfg(feature = "async")]
 	fn timed_ids(&self, start: u64) -> Option<impl Iterator<Item = u64> + '_> {
-		// Timestamp IDs skip ticks with no gap mark, so only a relayed copy from the group's
-		// first object whose IDs match the derived ones vouches for holding every frame.
-		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
-		if self.held() != 0 || !whole {
+		if !self.derives_timed_ids() {
 			return None;
 		}
-		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
+		// Past a gap, the frame in flight follows frames this copy no longer holds.
+		let partial = self
+			.partial
+			.as_ref()
+			.filter(|_| self.warm.is_empty())
+			.map(|partial| partial.timestamp);
 		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
 		let mut prior = None;
 		Some(stamps.chain(partial).map(move |timestamp| {
@@ -1150,9 +1157,7 @@ impl GroupState {
 	/// from the last one derived.
 	#[cfg(feature = "async")]
 	fn timed_id(&self, start: u64, last: usize) -> Option<u64> {
-		// The same proof `timed_ids` asks for.
-		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
-		if self.held() != 0 || !whole {
+		if !self.derives_timed_ids() {
 			return None;
 		}
 		let mut memo = self.timed_last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1174,6 +1179,16 @@ impl GroupState {
 			Some((index, id)) if index == last => Some(id),
 			_ => None,
 		}
+	}
+
+	/// Whether this copy holds frame 0, in its warm head or its tail, of a group whose
+	/// moq-timestamp Object IDs it derives: timestamp IDs skip ticks with no gap mark, so only
+	/// a relayed copy from the group's first object whose IDs match the derived ones vouches
+	/// for holding every frame.
+	#[cfg(feature = "async")]
+	fn derives_timed_ids(&self) -> bool {
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
+		whole && self.holds(0)
 	}
 
 	/// The committed frames held in `start..end`, in order and without a gap: from the first
@@ -1229,14 +1244,14 @@ impl GroupState {
 	/// A compressed group whose plain copy started inflates the slices first, so its plain
 	/// readers carry on past them; one that never started never will.
 	fn shed_to(&mut self, end: usize) -> u64 {
-		self.shed_frames(end, true)
+		self.shed_frames(end, true, true)
 	}
 
 	/// [`Self::shed_to`], inflating the slices for the plain copy first only when `inflate`:
-	/// not when that copy is about to be shed too.
-	fn shed_frames(&mut self, end: usize, inflate: bool) -> u64 {
+	/// not when that copy is about to be shed too. Keeps a warm head only when `warm`.
+	fn shed_frames(&mut self, end: usize, inflate: bool, warm: bool) -> u64 {
 		let end = end.min(self.committed());
-		if let Some(warm) = self.warm_end() {
+		if warm && let Some(warm) = self.warm_end() {
 			if end <= warm {
 				return 0;
 			}
@@ -1478,7 +1493,7 @@ impl GroupState {
 		let mut slots = self.slots();
 		let over = tail.saturating_add(slots) > MAX_CACHE_BYTES;
 		// Past the cap once already when it shed its front.
-		let floor = (over || self.held() > 0) && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
+		let floor = (over || self.held() > self.offset) && self.reflies() && self.held.load(Ordering::Relaxed) && !wanted;
 		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
 			false => MAX_CACHE_BYTES,
@@ -1552,7 +1567,7 @@ impl GroupState {
 		let compressing = self.flate.as_ref().is_some_and(|flate| flate.encoder.is_some());
 		let (held, end) = (self.held(), self.committed());
 		self.drop_warm();
-		self.shed_frames(end, compressing);
+		self.shed_frames(end, compressing, false);
 		if let Some(flate) = &self.flate {
 			let stranded = !compressing && held < end && flate.plain.len.load(Ordering::Acquire) < end;
 			match stranded {
@@ -1574,6 +1589,9 @@ impl GroupState {
 	/// took, by the `end` it kept. A long group's tail shed leaves inflated frames past `read`
 	/// to the plain reader owed them, so the slice front does not bound this. A copy whose
 	/// content other copies share leaves them: those readers' progress is not on its scale.
+	///
+	/// The warm head goes too once that reader took it: the session's live-edge budget bills
+	/// it, so keeping it would leave the budget to shed frames readers have yet to take.
 	fn shed_taken(&mut self, read: u64) {
 		if self.outcome.error().is_some() {
 			return;
@@ -1585,7 +1603,10 @@ impl GroupState {
 			},
 			None => usize::MAX,
 		};
-		let mut end = self.shed_start();
+		if self.warm.last().is_some_and(|entry| entry.end != 0 && entry.end <= read) {
+			self.drop_warm();
+		}
+		let mut end = self.held();
 		while end < inflated
 			&& let Some(entry) = self.entry(end)
 			&& entry.end != 0
@@ -1593,7 +1614,7 @@ impl GroupState {
 		{
 			end += 1;
 		}
-		self.shed_frames(end, false);
+		self.shed_frames(end, false, false);
 		if let Some(flate) = &self.flate
 			&& self.content.is_none()
 		{
@@ -1616,6 +1637,7 @@ impl GroupState {
 	/// Append a completed frame, returning the slot growth it charged.
 	fn push(&mut self, mut entry: Entry) -> u64 {
 		let slots = self.reserve_frame();
+		self.largest = self.largest.max(entry.cost());
 		entry.end = self.pace.commit(entry.cost());
 		self.log.push(entry);
 		slots
@@ -3329,7 +3351,8 @@ impl Handle {
 
 	/// Whether `reader` may ride this copy at its frame: it holds the frame, no further
 	/// than [`admit`] behind the end of the last frame its fastest reader took, so the
-	/// front shedding as the writer runs a whole window ahead still leaves it in place.
+	/// front shedding as the writer runs a whole window ahead, plus a frame as large as any
+	/// it committed, still leaves it in place.
 	pub(super) fn admits(&self, reader: &Consumer) -> bool {
 		let index = reader.cursor.index;
 		let state = self.state.read();
@@ -3351,7 +3374,8 @@ impl Handle {
 			None if index == state.committed() => state.pace.written(),
 			None => return false,
 		};
-		state.pace.read().saturating_sub(start) <= admit(state.pace.window())
+		let lead = state.pace.window().saturating_add(state.largest);
+		state.pace.read().saturating_sub(start) <= admit(lead)
 	}
 
 	/// One past the last frame this copy committed: how far its writer got.
@@ -4765,13 +4789,16 @@ impl Consumer {
 	}
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
-	/// written when none is yet; `None` when this copy no longer holds frame 0.
+	/// written when none is yet; `None` when this copy no longer holds frame 0, or holds it in
+	/// a warm head that ends before that ID.
 	#[cfg(feature = "async")]
 	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
 		let state = self.cursor.state.read();
 		let mut ids = state.timed_ids(self.start)?;
 		Some(match ids.position(|timed| timed >= id) {
 			Some(index) => index as u64,
+			// Past a warm head's gap, the frame with that ID may be one this copy shed.
+			None if !state.warm.is_empty() => return None,
 			None => state.next_index as u64,
 		})
 	}

@@ -4598,8 +4598,9 @@ impl TrackState {
 	}
 
 	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
-	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
-	/// never records, frames being read, or the live edge. Returns what it freed.
+	/// every track when it shrinks: what every reader of a reflyable live edge took, stalest
+	/// whole groups past the pool's mean access time, then the live edge's warm heads, never
+	/// records or frames a reader has yet to take. Returns what it freed.
 	pub(super) fn reclaim(&mut self, share: u64) -> u64 {
 		let pool = self.cache.pool().clone();
 		// Paid from a budget of its own, so what the shrink leaves unpaid never becomes debt a
@@ -4641,8 +4642,9 @@ impl TrackState {
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
 	///
 	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
-	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
-	/// justifies costing a reader its records or the frames it is reading.
+	/// write retries it, and stops after the whole groups and the live edge's warm heads: with
+	/// no write to pay for, nothing justifies costing a reader its records or the frames it is
+	/// reading, while a warm head costs only a later joiner a flight.
 	fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
 		// A write samples a handful of candidates; a shrink, which nothing retries, offers
@@ -4718,7 +4720,7 @@ impl TrackState {
 			paid = paid.saturating_add(size);
 		}
 		if payment == Payment::Shrink {
-			return paid;
+			return paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap)));
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -6088,11 +6090,20 @@ pub(super) fn board(track: &kio::Producer<TrackState>, reader: &group::Consumer)
 	}
 	drop(state);
 	let frame = if compress { 0 } else { reader.index() };
-	board_at(track, reader.start, frame, reader.asking()).map(Board::Wait)
+	// A group reader drains frames a flight starts it on before its own, so it may share one
+	// starting a little earlier.
+	board_at(track, reader.start, frame, reader.asking(), fill::NEAR).map(Board::Wait)
 }
 
-/// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`.
-fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Asking) -> Option<Boarding> {
+/// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`, sharing a
+/// pending one that starts at most `near` frames before it.
+fn board_at(
+	track: &kio::Producer<TrackState>,
+	key: u64,
+	frame: u64,
+	asking: Asking,
+	near: u64,
+) -> Option<Boarding> {
 	let fills = track.read().fills.clone();
 	// One group either way, so it never turns a wider fill it joins newest first.
 	let asking = fill::Asking {
@@ -6100,7 +6111,7 @@ fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Ask
 		..asking
 	};
 	// The flight may start a few frames before `frame`, which the reader then skips.
-	let (join, frame) = fills.lock().fly(&fills, key, frame, asking)?;
+	let (join, frame) = fills.lock().fly(&fills, key, frame, asking, near)?;
 	Some(Boarding {
 		join: Box::new(join),
 		key,
@@ -6160,7 +6171,9 @@ impl Refly {
 					if track.read().info.as_ref().is_none_or(|info| info.compressed()) {
 						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					}
-					let Some(boarding) = board_at(&track, self.key, self.frame, self.asking) else {
+					// Only a flight from this frame: skipping frames takes none of them, so on one
+					// starting earlier the writer could stall on them once no other rider reads.
+					let Some(boarding) = board_at(&track, self.key, self.frame, self.asking, 0) else {
 						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					};
 					self.state = ReflyState::Boarding(boarding);

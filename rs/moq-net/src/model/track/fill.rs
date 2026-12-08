@@ -829,15 +829,16 @@ impl FillState {
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
 	/// of its own, which no reader joins by key, since a copy shed past its readers
 	/// holds nothing for one asking earlier. A reader asking before it is answered shares
-	/// one starting at most [`NEAR`] frames before its own, the latest such, skipping what it
-	/// has already read. Returns the join and the frame the flight starts at, or `None` while
-	/// no handler can take it.
+	/// one starting at most `near` frames before its own (at most [`NEAR`] for a group
+	/// reader), the latest such, skipping what it has already read. Returns the join and the
+	/// frame the flight starts at, or `None` while no handler can take it.
 	pub(super) fn fly(
 		&mut self,
 		shared: &kio::Shared<FillState>,
 		key: u64,
 		frame: u64,
 		asking: Asking,
+		near: u64,
 	) -> Option<(Join, u64)> {
 		let groups = key..key.checked_add(1)?;
 		if !self.has_handlers() {
@@ -851,7 +852,7 @@ impl FillState {
 					&& pending.start.group == key
 					&& frame
 						.checked_sub(pending.start.frame)
-						.is_some_and(|behind| behind <= NEAR)
+						.is_some_and(|behind| behind <= near)
 					&& !pending.result.read().resolved.contains(&key)
 			})
 			.max_by_key(|(_, pending)| pending.start.frame);
