@@ -263,10 +263,12 @@ pub enum Transport {
 	Tls,
 	/// A transport the embedding application accepts sessions on itself and hands to
 	/// the relay; [`Request::identity`] names the peer it verified, if any.
-	Embedded,
+	// Numbered past `Unknown`, which keeps its released discriminant: serde needs
+	// `#[serde(other)]` on the last variant.
+	Embedded = 11,
 	/// A transport name this auth server does not recognize.
 	#[serde(other)]
-	Unknown,
+	Unknown = 10,
 }
 
 impl Transport {
