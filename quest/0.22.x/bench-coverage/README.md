@@ -4,14 +4,14 @@
 
 Every major unbenchmarked non-browser scaling surface in `moq` (a shared
 seeded network-simulation benchmark harness, protocol gateways including
-simulated-UDP `moq-srt` and `moq-webrtc`, HLS export, archive replay,
-high-stream-count sessions, ephemeral hidden-prefix churn, simulated-QUIC
-slow-viewer isolation and multi-relay failover, relay HTTP/ops endpoints,
-skewed-churn relay load, headless JS packages, and secondary Rust crates) has
-repeatable benchmarks using `swole` (for Rust) and headless CSV runners (for
-JS), with deterministic suites wired into Nightly and real-socket load
-workloads available locally, so scaling cliffs are caught before reaching
-production.
+simulated-UDP `moq-srt` and `moq-webrtc` running on `kio`'s simulator, HLS
+export, archive replay, high-stream-count `moq-lite-07` sessions, ephemeral
+hidden-prefix churn, simulated-QUIC slow-viewer isolation and multi-relay
+failover, relay HTTP/ops endpoints, skewed-churn relay load, headless JS
+packages, and secondary Rust crates) has repeatable benchmarks using `swole`
+(for Rust) and headless CSV runners (for JS), with deterministic suites wired
+into Nightly and real-socket load workloads available locally, so scaling
+cliffs are caught before reaching production.
 
 Non-goals: browser/Chromium benchmarks (`bench/browser/`), optimizations or
 protocol/API changes (measurement only; discovered bottlenecks become separate
@@ -19,7 +19,7 @@ follow-ups), and duplicating existing benchmark quests.
 
 Once the child quests land, this epic's own remaining work is verifying that
 `bench/README.md` documents every new benchmark target/workload (including
-`SIM_SEED` replay usage) and that each Nightly Rust bench leg in
+`KIO_SIM_SEED` replay usage) and that each Nightly Rust bench leg in
 `sh/gh/nightly.sh` and `.github/workflows/nightly.yml` stays comfortably under
 its 1-hour paired budget (splitting out a dedicated Nightly leg such as
 `rust-gateways` if any leg approaches the cap).
@@ -36,30 +36,38 @@ Decided 2026-12-08 (maintainer, `/quest-plan`):
   stay under the 1-hour paired cap, while keeping real-socket `moq-bench` load
   workloads local-only (`just bench-relay`, `just bench-profile`) (rejected:
   local-only for everything; Nightly for real-socket load workloads).
-- ✅ Place all new benchmark quests in `0.22.x` (patch-safe additive, no API
-  or wire changes) rather than splitting secondary crates into `m4` (rejected:
-  deferring secondary crates to `m4`; dropping secondary crates).
+- ✅ Place all new benchmark quests in `0.22.x` as an explicit exception to
+  `quest/README.md`'s default `0.24` placement for benchmarks: the maintainer
+  wants these non-browser scaling gaps closed during the active additive cycle
+  ahead of `0.23` rather than waiting behind `0.23` (rejected: deferring
+  benchmarks or secondary crates to `0.24`; dropping secondary crates).
 - ✅ Cover heterogeneous slow/fast viewers, churn, and multi-relay failover
   with both deterministic virtual-time simulated-QUIC `swole` benches (for
   Nightly regression detection under bufferbloat) and a skewed-churn
   `moq-bench` workload (for local CPU/lock/heap profiling of a real relay)
   (rejected: virtual-time sim only; real-socket `moq-bench` only).
 - ✅ Every new Rust benchmark target uses `swole`'s `#[bench]` harness (never
-  `#[ignore]` nextest tests) so paired comparisons, allocation counters, and
-  `retained_bytes` work uniformly across the workspace.
+  `#[ignore]` nextest tests) with workspace-unique target names so paired
+  comparisons, allocation counters, and `retained_bytes` work cleanly in
+  unified Cargo/Nightly invocations.
 - ✅ Build a shared seeded network-simulation benchmark harness on
-  `kio::clock::sim` + `moq_tokio::quic::driver::sim::Network` + `swole::Counter`
-  with fixed Nightly seeds and a `SIM_SEED` env override so any specific
-  network seed can be benchmarked and replayed deterministically (rejected:
-  ad-hoc fixed seeds per bench file with no shared harness or override).
-- ✅ Abstract `moq-srt` and `moq-webrtc` UDP sockets behind internal /
-  `test-support` simulated UDP adapters so both gateways also run on the same
-  seeded `Network` under deterministic bufferbloat and jitter (rejected:
-  keeping gateways loopback-only).
+  `kio::clock::sim::run_seeded` + `kuic::sim` / `moq_tokio::quic::driver::sim`
+  + `swole::Counter`, using fixed seeds by default in Nightly and reading
+  `kio`'s existing `KIO_SIM_SEED` env var locally so any specific network seed
+  can be benchmarked and replayed without adding a second seed env var
+  (rejected: a new `SIM_SEED` env var; ad-hoc fixed seeds per bench file).
+- ✅ Scope `moq-srt` and `moq-webrtc` benchmark plumbing to run both their
+  UDP sockets and their internal tasks on `kio`'s simulator (via internal /
+  `test-support` socket and task-spawner adapters) so both gateways execute on
+  the shared seeded network under deterministic bufferbloat and jitter
+  (rejected: replacing only the UDP socket while leaving `tokio::spawn` in
+  place; keeping gateways loopback-only).
 
 Conventions for every child quest:
 
 - Sweep both independent axes on every fan-out benchmark (`AGENTS.md`).
+- Give every new `[[bench]]` target a workspace-unique name so Nightly legs
+  and `bench/targets.py` never collide across crates.
 - Verify complete payload/output correctness before measuring so skipped work
   cannot read as a speedup.
 - Impair networks with bufferbloat (queuing until drop), never random loss.

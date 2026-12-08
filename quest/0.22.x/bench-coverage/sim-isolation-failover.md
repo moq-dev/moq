@@ -2,13 +2,13 @@
 
 ## Goal
 
-`rs/moq-relay/benches/sim.rs` runs deterministic, seeded virtual-time QUIC
-relay scenarios on `swole` covering bufferbloated slow-vs-fast viewer
+`rs/moq-relay/benches/relay_sim.rs` runs deterministic, seeded virtual-time
+QUIC relay scenarios on `swole` covering bufferbloated slow-vs-fast viewer
 isolation, 2-hop cluster failover and `GOAWAY` drain, mixed-priority video +
-control/telemetry under bufferbloat and outages, and simultaneous join/ramp
-bursts, reporting both compute/memory (`retained_bytes`, allocations,
-instructions) and simulated-network `swole::Counter` outcomes, wired into
-Nightly (`sh/gh/nightly.sh`).
+control/telemetry under bufferbloat and outages, and swept join/ramp bursts,
+reporting both compute/memory (`retained_bytes`, allocations, instructions)
+and simulated-network `swole::Counter` outcomes, wired into Nightly
+(`sh/gh/nightly.sh`).
 
 Non-goals: optimizing relay code, changing wire protocols, or duplicating the
 audience-ceiling event scenario in `/quest/m4/scale-sim/event.md`.
@@ -17,11 +17,12 @@ audience-ceiling event scenario in `/quest/m4/scale-sim/event.md`.
 
 Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ deterministic seeded
 simulated-QUIC `swole` benches wired into Nightly (using the shared sim
-harness and `SIM_SEED` override), alongside a separate real-socket churn
-workload for local profiling.
+harness with `kio::clock::sim::run_seeded` and `KIO_SIM_SEED` override),
+alongside a separate real-socket churn workload for local profiling.
 
-Implement `rs/moq-relay/benches/sim.rs` on `swole::bench` using the shared
-seeded harness (`driver::sim::Network` + `kio::clock::sim`):
+Implement `rs/moq-relay/benches/relay_sim.rs` (workspace-unique name) on
+`swole::bench` using the shared seeded harness (`driver::sim::Network` +
+`kio::clock::sim::run_seeded`):
 
 - **Slow-vs-fast viewer isolation (`slow_viewer_isolation`):** one publisher
   writing video+audio through a real `moq-relay` to fast viewers and
@@ -40,11 +41,12 @@ seeded harness (`driver::sim::Network` + `kio::clock::sim`):
   bufferbloated link with a scheduled outage window. Sweep link headroom
   (tight vs moderate congestion) x control rate (20, 100 Hz), reporting
   control p99 latency, stall ms, and video skip counts.
-- **Join burst / ramp loss (`join_ramp`):** 50 broadcasts x 20 subscriptions
-  per connection ramping simultaneously across a relay, reporting ramp-phase
+- **Join burst / ramp loss (`join_ramp`):** sweep broadcast count (10, 50,
+  100) x subscriptions per connection (4, 20, 40) independently (keeping 50 x
+  20 as one row) ramping simultaneously across a relay, reporting ramp-phase
   group loss separately from steady-state group loss (zero steady-state loss
   required).
-- Register `[[bench]] name = "sim"` in `rs/moq-relay/Cargo.toml` (with
+- Register `[[bench]] name = "relay_sim"` in `rs/moq-relay/Cargo.toml` (with
   `required-features = ["test-support"]`) and wire into `sh/gh/nightly.sh`
   (and `sh/rs/instructions.sh` if single-threaded instruction counting is
   clean and within budget).
@@ -53,7 +55,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Build a shared seeded network-simulation swole benchmark harness](/quest/0.22.x/bench-coverage/sim-harness.md) - provides the seeded `Network`, `SIM_SEED` override, and `swole::Counter` plumbing
+- [Build a shared seeded network-simulation swole benchmark harness](/quest/0.22.x/bench-coverage/sim-harness.md) - provides the seeded network, `KIO_SIM_SEED` runner, and `swole::Counter` plumbing
 
 ## Related
 
