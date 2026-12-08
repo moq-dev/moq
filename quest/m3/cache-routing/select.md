@@ -555,9 +555,7 @@ later step, a query naming an Instance, answered once with an offer, path,
 mark, and rank or none. A rank is a route cost and a Node ID. Nothing
 lite-07 freezes changes.
 
-## Waiting
-
-- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port on `kixel-00-wip` after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
+Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build the port on `kixel-00-wip` now that the lite-07 cut shipped. The trade is for cost: 20% fewer backbone link-groups means less duplicated traffic, worth +7 to 21% mean reader latency. Rejected: drop it; defer until re-measured.
 
 ## Required
 
