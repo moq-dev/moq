@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/moq-dev/moq/compare/kio-v0.7.0...kio-v0.7.1)
+
+### Other
+
+- No change to kio's source or public API since 0.7.0.
+
 ## [0.7.0](https://github.com/moq-dev/moq/compare/kio-v0.6.4...kio-v0.7.0) - 2026-11-30
 
 A breaking release: [MIGRATE.md](MIGRATE.md) lists every change that breaks 0.6.4 code, including the `async` feature gate, the wanted rename, and the thread-scoped `Hold`.
