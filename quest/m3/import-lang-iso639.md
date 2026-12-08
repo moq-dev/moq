@@ -38,4 +38,4 @@ were unset.
 
 ## Related
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - moves `psi.rs` to `kodecs-mpegts`; TS descriptor reading adapts to whichever copy is active
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves `psi.rs` to `kodecs-mpegts`; TS descriptor reading adapts to whichever copy is active

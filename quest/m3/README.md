@@ -122,15 +122,15 @@ would stall behind it.
   [release cut](/quest/m3/release/cut.md) and its migration audit.
 
 Updated 2026-12-08 (post-`0.22.0` migration): `m3` is now parked and blocked on
-[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) while legacy
+[resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) while legacy
 quests are classified into the versioned milestones, so `quest-run` never starts
 unclassified breaking quests or the completed `0.22.0`
 [release cut](/quest/m3/release/cut.md).
 
 ## Parked
 
-- until [resplit-milestones](/quest/0.22.x/resplit-milestones/README.md) drains and retires `m3` - holds unclassified legacy quests (including breaking API/wire work and the completed `0.22.0` cut) so `quest-run` never starts them before classification into the versioned milestones
+- until [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) drains and retires `m3` - holds unclassified legacy quests (including breaking API/wire work and the completed `0.22.0` cut) so `quest-run` never starts them before classification into the versioned milestones
 
 ## Required
 
-- [Re-split legacy m1-m5 quests into version-named milestones](/quest/0.22.x/resplit-milestones/README.md) - classifies and moves every remaining `m3` quest before retiring `m3`
+- [Re-split legacy m1-m5 quests into version-named milestones](/quest/0.22.0/resplit-milestones/README.md) - classifies and moves every remaining `m3` quest before retiring `m3`

@@ -5,7 +5,7 @@
 Right after a landing that can move kuic's counts reaches `main`, an exact
 instruction count of kuic's counted rows runs against that landing's
 parent. A row over the bound names that PR, its moved rows, and the
-functions that moved, and files a `0-urgent` quest, within minutes of the landing
+functions that moved, and files a `0` quest, within minutes of the landing
 and without a bisect. Nothing gates the merge queue.
 
 Non-goals: hardware counters or wall-clock timing per landing (the
@@ -56,11 +56,11 @@ Guidance, for the implementer to confirm against the tree:
 - **A miss** names the PR (from the squash commit's subject), the rows,
   and the functions that moved (Callgrind diff of the symbol builds), and
   fails the workflow. Kixel Quest's `quest land` files that red run in
-  `0-urgent` (the first milestone in `comparePaths` order), the way it files a red release check or Nightly batch suite: today
+  `0` (the first milestone in `comparePaths` order), the way it files a red release check or Nightly batch suite: today
   it files only those two, so this quest extends kixel-ai/quest's
   [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
   filer to the landing count (a kixel-ai/quest PR, or an issue there if
-  it cannot land one). The questline's `0-urgent` list in `quest/README.md` names
+  it cannot land one). The questline's `0` list in `quest/README.md` names
   the landing count. The quest holds every release until fixed, or until
   a maintainer accepts it by deleting it with the decision recorded. A
   cost the landing's PR already had accepted under the rule still files
@@ -80,7 +80,7 @@ Guidance, for the implementer to confirm against the tree:
   far above the 1% bound.
 
 Verify on the real surface: land a scratch change that adds a loop to one
-counted kuic row and check its `0-urgent` quest names that PR within minutes, then
+counted kuic row and check its `0` quest names that PR within minutes, then
 revert it and check the revert's count passes; and check a landing outside
 the trigger runs nothing.
 

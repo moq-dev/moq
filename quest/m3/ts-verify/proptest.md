@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x-later/kodecs-mpegts.md) - pure-TS property models move to `moq-dev/kodecs#220`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - pure-TS property models move to `moq-dev/kodecs#220`
 
 ## Related
 
