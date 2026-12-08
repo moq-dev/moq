@@ -1,7 +1,9 @@
 import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
 import { Session as Qmux } from "@moq/qmux";
+import { Signal } from "@moq/signals";
 import type * as Announce from "./announced.ts";
+import { Allocator } from "./bandwidth.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import {
 	type AcceptProps,
@@ -3183,3 +3185,66 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 		}
 	});
 }
+
+// One encoder publishing over two connections follows the lowest slice among those whose peer
+// reads its track, so a reader leaving the narrower one, or the narrower one closing, hands the
+// encoder the wider one's slice instead of stranding it.
+test.each([Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
+	"integration: %s lowest follows the connections reading",
+	async (alpn) => {
+		const origin = new OriginProducer();
+		const path = Path.from("test");
+		const broadcast = publish(origin, path);
+		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+
+		const link = async (rate: number) => {
+			const pair = createMockTransportPair(alpn);
+			const allocator = new Allocator(new Signal<number | undefined>(rate));
+			const [client, server] = await Promise.all([
+				connect(url, { transport: pair.client, publish: origin.consume(), allocator }),
+				accept(pair.server, url),
+			]);
+			return { allocator, client, server, remote: wireOf(server).consume(path) };
+		};
+		const primary = await link(2_000_000);
+		const backup = await link(5_000_000);
+
+		const reservation = Allocator.lowest([primary.allocator, backup.allocator]).reserve(
+			producer.demand(),
+			10_000_000,
+		);
+		const rate = (expected: number) =>
+			withTimeout(
+				waitFor(reservation.rate, (rate) => rate === expected),
+				Duration.millis(5_000),
+				`rate ${expected}`,
+			);
+
+		const fromPrimary = primary.remote.track("video").subscribe();
+		const fromBackup = backup.remote.track("video").subscribe();
+		await rate(2_000_000);
+
+		// The primary's reader left: only the backup's slice caps the encoder.
+		fromPrimary.close();
+		await rate(5_000_000);
+
+		const again = primary.remote.track("video").subscribe();
+		await rate(2_000_000);
+
+		// Losing the primary connection takes its readers with it, handing the encoder the backup's slice.
+		primary.client.abort();
+		await rate(5_000_000);
+
+		reservation.close();
+		again.close();
+		fromBackup.close();
+		broadcast.close();
+		primary.remote.close();
+		backup.remote.close();
+		backup.client.abort();
+		primary.server.abort();
+		backup.server.abort();
+		primary.allocator.close();
+		backup.allocator.close();
+	},
+);

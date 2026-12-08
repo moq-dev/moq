@@ -30,6 +30,8 @@ pub struct Subscriber {
 	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
 	// while the subscriber is a fetch, which counted in `fetches` instead.
 	pub(super) stats_sub: Option<stats::Subscription>,
+	/// Counts this subscription for the connection it serves, if a session's handle made it.
+	pub(super) _seat: Option<Seat>,
 	pub(super) largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.

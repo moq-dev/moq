@@ -55,6 +55,7 @@ export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Signals.Getter<number | undefined>);
 		close(): void;
+		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
 		static unlimited(): Bandwidth.Allocator;
 	}

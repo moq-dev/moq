@@ -204,7 +204,7 @@ impl Consumer {
 
 	/// Attach an egress stats scope, inherited by the subscriptions, fetches, and
 	/// groups derived from this handle. Called by a tagged [`broadcast::Consumer`].
-	pub(in super::super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+	pub(crate) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.stats = scope;
 		self
 	}
@@ -253,6 +253,7 @@ impl Consumer {
 			broadcast: self.broadcast.clone(),
 			state,
 			subscription,
+			audience: self.stats.audience(),
 			stats: self.stats.clone(),
 			admits: None,
 		})
@@ -1106,6 +1107,8 @@ pub struct Subscribing {
 	pub(super) state: kio::Consumer<TrackState>,
 	pub(super) subscription: Preferences,
 	pub(super) stats: stats::Scope,
+	/// The connection the subscriber serves, if a session's: see [`Self::seat`].
+	pub(super) audience: Option<Audience>,
 	/// What this subscription counts before it has a cursor: see [`Self::reading`] and
 	/// [`Self::stand_in`]. Boxed: callers keep this in their own states.
 	pub(super) admits: Option<Box<Placeholder>>,
@@ -1138,6 +1141,12 @@ impl Subscribing {
 	pub(in super::super) fn stand_in(&mut self, front: Front) {
 		let cache = self.state.read().cache.clone();
 		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// Count the subscriber in `audience`, the connection a logical track's reader serves, so
+	/// a copy it reads knows that connection reads it too.
+	pub(in super::super) fn seat(&mut self, audience: Option<Audience>) {
+		self.audience = audience;
 	}
 
 	/// The relay front whose reader this subscription counts for, if one's.
@@ -1194,7 +1203,7 @@ impl Subscribing {
 		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
-				Box::new(resume.subscribe(self.subscription.clone())),
+				Box::new(resume.subscribe(self.subscription.clone(), self.audience)),
 				Logical {
 					state: self.state.clone(),
 					record: Record::default(),
@@ -1207,6 +1216,11 @@ impl Subscribing {
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
+		let seat = (self.audience).map(|audience| {
+			// Seating wakes allocator watchers, so release the state guard first.
+			let subscriptions = self.state.read().subscriptions.clone();
+			Seat::new(subscriptions, audience)
+		});
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
@@ -1214,6 +1228,7 @@ impl Subscribing {
 			inner,
 			stats: self.stats.clone(),
 			stats_sub,
+			_seat: seat,
 			largest: Reported::default(),
 			parks: false,
 			held: None,

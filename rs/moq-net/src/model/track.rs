@@ -35,10 +35,11 @@ pub(crate) use super::subscription::{budget, max_of};
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 mod demand;
+pub(crate) use demand::Audience;
 pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
-use demand::SubscriptionsLock;
+use demand::{Seat, SubscriptionsLock};
 
 /// Move the process-wide join tick, as another track's answer to a live join does.
 #[cfg(all(test, feature = "async"))]

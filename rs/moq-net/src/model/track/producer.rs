@@ -1412,6 +1412,7 @@ impl Producer {
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			stats_sub: Some(stats::Subscription::default()),
+			_seat: None,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -2598,6 +2599,23 @@ impl Demand {
 					Poll::Ready(Ok(_)) => continue,
 				},
 			}
+		}
+	}
+
+	/// [`Self::poll_state`] counting only the subscriptions `audience`'s connection holds, or
+	/// every consumer without one.
+	pub(in super::super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> DemandState {
+		let state = self.poll_state(waiter);
+		match (state, audience) {
+			// A connection's subscription is a consumer, so an idle track has none of them.
+			(DemandState::Active, Some(audience)) => {
+				let subscriptions = self.state.read().subscriptions.clone();
+				match subscriptions.lock().poll_seated(audience, waiter) {
+					true => DemandState::Active,
+					false => DemandState::Idle,
+				}
+			}
+			_ => state,
 		}
 	}
 

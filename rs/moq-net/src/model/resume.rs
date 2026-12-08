@@ -614,8 +614,9 @@ impl Consumer {
 		}
 	}
 
-	/// Subscribe to the logical track with the reader's own preferences.
-	pub(super) fn subscribe(&self, subscription: track::Preferences) -> Subscriber {
+	/// Subscribe to the logical track with the reader's own preferences, counting each copy
+	/// it reads in `audience`.
+	pub(super) fn subscribe(&self, subscription: track::Preferences, audience: Option<track::Audience>) -> Subscriber {
 		let (mirrored, revision) = {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
@@ -635,6 +636,7 @@ impl Consumer {
 				this: this.clone(),
 				route: self.clone(),
 				subscription: subscription.clone(),
+				audience,
 				mirrored,
 				revision,
 				generation: None,
