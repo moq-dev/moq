@@ -2,7 +2,7 @@
 
 ## Goal
 
-Close the remaining untrusted-input parser, crypto, and protocol gaps not covered by [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, or [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md): fuzz and prove `moq-e2ee` / `js/e2ee` crypto framing and epoch rollovers, fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine once [srt-fork](/quest/m3/srt-fork.md) lands.
+Close the remaining untrusted-input parser, crypto, and protocol gaps not covered by [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md) (MoQ TS adapters), or [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220) (pure-TS engine): fuzz and prove `moq-e2ee` / `js/e2ee` crypto framing and epoch rollovers, fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine.
 
 Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, `hang` catalog) or the existing targets for `mp4::repair`, `moq-archive::layout`, and LOC frames (moq-mux's `loc`).
 
@@ -25,14 +25,13 @@ Implementation steps:
 - **`js/hang` binary parser fuzzing**:
   - Add `fast-check` / property-based fuzz suites in `js/hang` (and `js/e2ee`) for binary CMAF/fMP4 box parsing, `ESDS` / H.264 / H.265 / AV1 / Opus descriptor parsing, and varint/frame framing, asserting structured error returns (never uncaught `RangeError` or infinite loops) on arbitrary `Uint8Array` inputs. Run a fast deterministic seed count in `just ci` and a wider run in Nightly alongside [fuzz-corpus-js](/quest/m3/fuzz-corpus-js.md).
 - **`kodecs-srt` handshake/ARQ state-machine verification**:
-  - Once [srt-fork](/quest/m3/srt-fork.md) lands, add `kla` (or `proptest` state-machine) checks covering SRT handshake state transitions, NAK/retransmit window bounds, TLPKTDROP eviction, and wraparound sequence numbers (in `moq-dev/kodecs` with an integration check in `rs/moq-srt`). If this quest executes before `srt-fork` lands, ship the `moq-e2ee`, `moq-rtmp`, `moq-mux`, and `js/hang` fuzzers here and split the `kodecs-srt` model check into a small follow-up requiring `srt-fork` so the fuzzers do not stall.
+  - Add `kla` (or `proptest` state-machine) checks covering SRT handshake state transitions, NAK/retransmit window bounds, TLPKTDROP eviction, and wraparound sequence numbers (in `moq-dev/kodecs` with an integration check in `rs/moq-srt`).
 
 Public API: none. Wire: none.
 
 ## Related
 
 - [Fuzz gateway parsers](/quest/m3/fuzz-gateway-parsers.md) - covers `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, and `hang` catalog
-- [MPEG-TS fuzzer](/quest/m3/ts-verify/fuzz.md) - covers MPEG-TS demuxer/muxer fuzzing
+- [MPEG-TS adapter fuzzer](/quest/m3/ts-verify/fuzz.md) - covers MoQ-layer MPEG-TS catalog, passthrough, MPTS, and export fuzzing (pure-TS engine fuzzing moved to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220))
 - [JS fuzz corpus](/quest/m3/fuzz-corpus-js.md) - shared JS fuzz corpus infrastructure
-- [SRT fork](/quest/m3/srt-fork.md) - prerequisite for the `kodecs-srt` handshake/ARQ state-machine check
 - [E2EE format](/quest/m3/e2ee-format.md) - tracks E2EE framing changes

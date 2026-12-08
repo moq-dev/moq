@@ -1044,17 +1044,21 @@ async fn a_moved_root_closes_live_sessions() {
 	relay.abort();
 }
 
-/// A refusal on re-check closes the session, and the `end` says why.
-/// 403, 401, and an empty grant are all a no.
+/// A refusal on re-check closes the session, and the `end` says why: a 401 refuses the
+/// credential, while a 403 or an empty grant forbids a credential that reaches nothing here.
 #[tokio::test]
 async fn a_refusal_closes_live_sessions() {
 	let clock = crate::manual();
 	let answers = [
-		("403", Answer::Status(403)),
-		("401", Answer::Status(401)),
-		("empty grant", Answer::Grant(Grant::default())),
+		("403", Answer::Status(403), moq_auth::lease::Reason::Forbidden),
+		("401", Answer::Status(401), moq_auth::lease::Reason::Refused),
+		(
+			"empty grant",
+			Answer::Grant(Grant::default()),
+			moq_auth::lease::Reason::Forbidden,
+		),
 	];
-	for (label, answer) in answers {
+	for (label, answer, expected) in answers {
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
 		let (pub_session, sub_session) = connect_and_round_trip(&room_url("tcp", port)).await;
@@ -1070,7 +1074,7 @@ async fn a_refusal_closes_live_sessions() {
 			let Event::End { reason, .. } = &end.event else {
 				unreachable!()
 			};
-			assert_eq!(*reason, moq_auth::lease::Reason::Refused, "{label}");
+			assert_eq!(*reason, expected, "{label}");
 		}
 
 		relay.abort();
@@ -1209,8 +1213,8 @@ async fn http_routes_hold_a_lease() {
 	script.until("the fetch session ended", http_ends(2)).await;
 	let ended = ends(&script);
 	assert_eq!(ended.len(), 2, "the fetch session ended");
-	// Refused, not `done`: the lease was still held while the body streamed.
-	assert_eq!(end_reason(&ended[1]), moq_auth::lease::Reason::Refused);
+	// Forbidden, not `done`: the lease was still held while the body streamed.
+	assert_eq!(end_reason(&ended[1]), moq_auth::lease::Reason::Forbidden);
 	assert_open_until_closed(&script, [pub_session], "refusing the fetch").await;
 
 	drop(group);

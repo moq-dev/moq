@@ -1668,7 +1668,6 @@ mod tests {
 	/// A read dropped while a threaded flush is in flight loses nothing: the
 	/// next read finishes that same flush rather than issuing another into a
 	/// poisoned sink, and only then reports the end.
-	#[cfg(not(apple))]
 	#[tokio::test]
 	async fn a_cancelled_read_resumes_the_flush_in_flight() {
 		probe::prepare_blocking_flush();

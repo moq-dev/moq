@@ -5311,9 +5311,10 @@ pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 /// subscription and drops the payload. To read the payload after all, subscribe to the track
 /// from the group reached.
 ///
-/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in arrival
-/// order, and for each group that failed after it was received, a gap after which the track
-/// reads on. Each read is borrowed only for the call: copy what you keep. It is then
+/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in start
+/// order as [moq_consume_track] delivers frames, and with a `MOQ_RAW_READ_GAP` for groups the read
+/// gave up on: a group that failed partway, one stalled past `delay.max` behind newer groups, or
+/// ones the publisher dropped. The track reads on after a gap. Each read is borrowed only for the call: copy what you keep. It is then
 /// called exactly once more with a NULL read and a terminal code: `0` (closed cleanly) or a
 /// negative error, which means only that the track itself ended. After the terminal callback,
 /// `on_read` is never called again and `user_data` is never touched again, so release

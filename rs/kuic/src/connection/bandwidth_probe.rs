@@ -216,17 +216,17 @@ impl BandwidthProbe {
 
 impl<R: Route> Conn<R> {
 	/// Whether a packet of up to `segment` bytes resending in-flight data may go now, after the
-	/// `untracked` bytes already built but not yet in flight
-	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, untracked: u64, segment: u64) -> Ready {
+	/// `untracked` bytes already built but not yet in flight, on `path`
+	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, path: R::Path, untracked: u64, segment: u64) -> Ready {
 		let target = self.bandwidth_probe.target;
 		if target == 0
 			|| !self.state.is_established()
 			|| self.spaces[SpaceId::Data].crypto.is_none()
-			|| self.path.challenge.is_some()
+			|| self.paths[path].data.challenge.is_some()
 		{
 			return Ready::Idle;
 		}
-		let metrics = self.path.congestion.metrics();
+		let metrics = self.paths[path].data.congestion.metrics();
 		let probing = metrics.probe_inflight.is_some();
 		let space = &self.spaces[SpaceId::Data];
 		let rounds = Rounds {
@@ -249,7 +249,8 @@ impl<R: Route> Conn<R> {
 		// flight of a few packets, as a small BDP has, most of a packet short of the bound, which
 		// is the whole of the gain past BBR.bw the probe has to measure. A probe packet is also
 		// often smaller than the segment, holding only the little a sparse sender has in flight.
-		if self.path.in_flight.bytes + untracked >= inflight {
+		let data = &self.paths[path].data;
+		if data.in_flight.bytes + untracked >= inflight {
 			// Before the first duplicate, media alone past the bound, as when another flow's queue
 			// inflates the round trip over BBR.min_rtt, is all the sender has: taking its samples
 			// as the path's would age BBR3's model down to the media
@@ -260,8 +261,8 @@ impl<R: Route> Conn<R> {
 		}
 		// A controller that paces its own probe cluster reads it at the rate it was sent, so the
 		// target would cap the reading; the cluster's size bounds the duplicates instead
-		let mtu = self.path.current_mtu();
-		if !paces_probe(&*self.path.congestion)
+		let mtu = data.current_mtu();
+		if !paces_probe(&*data.congestion)
 			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
@@ -300,7 +301,7 @@ impl<R: Route> Conn<R> {
 
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
-		self.app_limited
+		self.paths[R::data_path(self)].app_limited
 	}
 
 	#[cfg(test)]

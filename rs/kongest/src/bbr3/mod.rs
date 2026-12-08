@@ -576,6 +576,8 @@ pub(crate) struct Bbr3 {
     round_min_rtt: Duration,
     /// Maximum delivery rate observed across ACKs in the current round (bottleneck ceiling).
     round_max_bw: f64,
+    #[cfg(feature = "_ablation")]
+    ablation: Ablation,
 }
 
 /// Lifecycle of the RTT-based lossless capacity-drop detector.
@@ -741,7 +743,23 @@ impl Bbr3 {
             aged_bw_estimate: config.aged_bw_estimate,
             round_min_rtt: Duration::MAX,
             round_max_bw: 0.0,
+            #[cfg(feature = "_ablation")]
+            ablation: config.ablation.clone(),
         }
+    }
+
+    /// The application-limited aged estimate, or infinite when the config doesn't age it (as
+    /// vanilla BBR3 doesn't), so every minimum it joins falls back to BBR.max_bw.
+    fn aged_bw(&self) -> f64 {
+        if !self.aged_bw_estimate {
+            return f64::INFINITY;
+        }
+        self.aged_bw_filter.max()
+    }
+
+    /// Whether an application-limited flow skips a due ProbeRTT, which [`Config::kbr`] enables.
+    fn skips_probe_rtt(&self) -> bool {
+        self.probe_rtt_skip && self.probe_rtt_skip_app_limited
     }
 
     /// equivalent to BBRUpdateModelAndState <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.3>
@@ -1325,12 +1343,7 @@ impl Bbr3 {
         let queued = self.probe_rtt_congested.is_some_and(|congested| {
             congested.as_secs_f64() > self.min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
         });
-        if self.probe_rtt_skip
-            && self.min_rtt_expired
-            && !self.idle_restart
-            && self.probe_rtt_skip_app_limited
-            && !queued
-        {
+        if self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued {
             self.min_rtt_expired = false;
             self.min_rtt = Ord::min(self.later_min_rtt, rate_sample.rtt);
             self.set_min_rtt_stamp(now);
@@ -1403,6 +1416,10 @@ impl Bbr3 {
 
     /// equivalent to BBREnterProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     fn enter_probe_rtt(&mut self) {
+        #[cfg(feature = "_ablation")]
+        if let Some(entries) = &self.ablation.probe_rtt_entries {
+            entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.state = BbrState::ProbeRtt;
         self.prev_probe_precautionary = false;
         self.pacing_gain = self.default_pacing_gain;
@@ -1929,11 +1946,7 @@ impl Bbr3 {
         if !probing || self.min_rtt == Duration::from_secs(u64::MAX) {
             return None;
         }
-        let bw = if self.aged_bw_estimate {
-            self.bw.min(self.aged_bw_filter.max())
-        } else {
-            self.bw
-        };
+        let bw = self.bw.min(self.aged_bw());
         let bdp = bw * self.min_rtt.as_secs_f64();
         let inflight = (self.probe_bw_up_pacing_gain * bdp) as u64;
         // BBRQuantizationBudget, without the side effects `get_inflight` has on BBR.bdp, nor the
@@ -1941,11 +1954,7 @@ impl Bbr3 {
         // more packets only queue ahead of the next frame, over a round trip at 10ms.
         // The offload budget is taken at the aged rates: at BBR.max_bw's pacing rate, a fast
         // path that slowed would keep a floor of up to 64 KiB queued.
-        let aged_max_bw = if self.aged_bw_estimate {
-            self.max_bw.min(self.aged_bw_filter.max())
-        } else {
-            self.max_bw
-        };
+        let aged_max_bw = self.max_bw.min(self.aged_bw());
         let scale = if self.bw > 0.0 { bw / self.bw } else { 1.0 };
         let quantum = self.send_quantum_at(self.pacing_rate * scale);
         let floor = self.offload_budget_at(quantum, aged_max_bw);
@@ -2361,14 +2370,14 @@ impl Controller for Bbr3 {
         // `bw_shortterm` and the delay bound's `bw_delay` both mark the path slower than
         // `max_bw`, so a bandwidth follower, such as an encoder, should follow them. Both are
         // infinite while unset.
-        let aged = if self.aged_bw_estimate {
-            self.aged_bw_filter.max()
-        } else {
-            f64::INFINITY
-        };
-        let estimate = [self.max_bw, aged, self.bw_shortterm, self.bw_delay]
-            .into_iter()
-            .fold(f64::INFINITY, f64::min);
+        let estimate = [
+            self.max_bw,
+            self.aged_bw(),
+            self.bw_shortterm,
+            self.bw_delay,
+        ]
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
         Metrics {
             congestion_window: self.window(),
             ssthresh: None,
@@ -2457,6 +2466,38 @@ pub struct Config {
     probe_rtt_skip: bool,
     aged_bw_estimate: bool,
     rtt_step_down: bool,
+    #[cfg(feature = "_ablation")]
+    ablation: Ablation,
+}
+
+/// What the `_ablation` feature turns off or observes in BBR3, for bench/cc-sim
+#[cfg(feature = "_ablation")]
+#[derive(Debug, Clone, Default)]
+struct Ablation {
+    /// Counts each ProbeRTT entry
+    probe_rtt_entries: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+#[cfg(feature = "_ablation")]
+impl Config {
+    /// Whether an application-limited flow may skip a due ProbeRTT; on in [`Config::kbr`].
+    pub fn probe_rtt_skip(&mut self, value: bool) -> &mut Self {
+        self.probe_rtt_skip = value;
+        self
+    }
+
+    /// Whether the reported estimate ages with application-limited samples; on in
+    /// [`Config::kbr`].
+    pub fn aged_estimate(&mut self, value: bool) -> &mut Self {
+        self.aged_bw_estimate = value;
+        self
+    }
+
+    /// Adds one to `counter` on each ProbeRTT entry.
+    pub fn probe_rtt_entries(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> &mut Self {
+        self.ablation.probe_rtt_entries = Some(counter);
+        self
+    }
 }
 
 impl Config {
@@ -2528,6 +2569,8 @@ impl Default for Config {
             probe_rtt_skip: false,
             aged_bw_estimate: false,
             rtt_step_down: false,
+            #[cfg(feature = "_ablation")]
+            ablation: Ablation::default(),
         }
     }
 }
