@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<title>Relay-free MoQ</title>
+		<link rel="stylesheet" href="/src/style.css">
+	</head>
+	<body>
+		<main>
+			<h1>Relay-free MoQ</h1>
+			<p id="status" role="status">Connecting…</p>
+			<p id="video-info" hidden></p>
+			<canvas id="view" width="320" height="180" aria-label="Live 3D scene" tabindex="0"></canvas>
+			<p>Focus the scene. Move with WASD. Look with the arrow keys or by dragging.</p>
+			<p><label for="latency">Input-to-canvas</label> <output id="latency">-</output></p>
+			<dl id="timings" aria-label="Latency breakdown">
+				<div><dt>Frame wait</dt><dd id="frame-wait">-</dd></div>
+				<div><dt>CPU scene generation</dt><dd id="scene-time">-</dd></div>
+				<div><dt>Encode + publish</dt><dd id="encode-time">-</dd></div>
+				<div><dt>Jitter buffer</dt><dd id="buffer-time">-</dd></div>
+				<div><dt>Decode</dt><dd id="decode-time">-</dd></div>
+				<div><dt>Canvas render</dt><dd id="render-time">-</dd></div>
+				<div><dt>QUIC RTT estimate</dt><dd id="rtt">-</dd></div>
+				<div><dt title="Input-to-canvas minus the measured stages and the QUIC RTT estimate">Timing residual</dt><dd id="residual">-</dd></div>
+			</dl>
+			<p id="timing-status" role="status" hidden>Producer timings unavailable. Check that the producer is running the current demo.</p>
+		</main>
+		<script type="module" src="/src/main.ts"></script>
+	</body>
+</html>

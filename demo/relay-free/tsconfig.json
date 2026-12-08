@@ -1,0 +1,8 @@
+{
+	"extends": "../../js/tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"types": ["bun", "vite/client"]
+	},
+	"include": ["src", "smoke.ts", "vite.config.ts", "../../js/common/worklet.d.ts"]
+}

@@ -1,0 +1,22 @@
+[package]
+name = "moq-demo-relay-free"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+kio = { workspace = true, features = ["async"] }
+moq-json = { workspace = true, features = ["async"] }
+moq-mux = { workspace = true }
+moq-net = { workspace = true }
+moq-tokio = { workspace = true }
+moq-video = { workspace = true, features = ["openh264"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync"] }
+
+[lints]
+workspace = true

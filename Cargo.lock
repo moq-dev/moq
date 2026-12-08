@@ -4488,6 +4488,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-demo-relay-free"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kio",
+ "moq-json",
+ "moq-mux",
+ "moq-net",
+ "moq-tokio",
+ "moq-video",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "moq-e2ee"
 version = "0.0.27"
 dependencies = [

@@ -1,4 +1,4 @@
-import { Duration, type Wall } from "@moq/clock";
+import { Duration, type Instant, now, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
@@ -63,7 +63,18 @@ export type DecoderProps = Inputs<DecoderInput> & {
 	source: Source;
 	/** Shared playback clock. */
 	sync: Sync;
+	/** Observe local timings for pictures offered to the renderer. */
+	onFrameTiming?: (timing: FrameTiming) => void;
 };
+
+/** Monotonic playback timestamps, keyed by the frame's presentation timestamp in microseconds. */
+export interface FrameTiming {
+	timestamp: number;
+	arrived: Instant;
+	submitted: Instant;
+	decoded: Instant;
+	ready: Instant;
+}
 
 /** Cumulative video statistics since the decoder started. */
 export interface Stats {
@@ -144,6 +155,7 @@ export class Decoder {
 	readonly sync: Sync;
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
+	readonly #onFrameTiming?: DecoderProps["onFrameTiming"];
 
 	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
@@ -194,6 +206,7 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
+		this.#onFrameTiming = props.onFrameTiming;
 		// "auto" holds the arrival estimate plus the active rendition's catalog `delay`, floored at the
 		// catalog requirement. The estimate cancels any offset between tracks, so the delay is added
 		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
@@ -359,6 +372,7 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
+			measureTiming: this.#onFrameTiming !== undefined,
 		});
 		this.#selection.set({ kind: "selected", rendition });
 		// Whether the rendition is still waiting to replace the active one: neither promoted nor failed.
@@ -441,6 +455,8 @@ export class Decoder {
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
 			this.#out.timestamp.set(Duration.micros(frame.timestamp));
 			this.#out.interlaced.set(active.config.interlaced);
+			const timing = active.frameTiming;
+			if (timing?.timestamp === frame.timestamp) this.#onFrameTiming?.({ ...timing, ready: now() });
 			this.#out.frame.update((prev) => {
 				prev?.close();
 				return frame.clone();
@@ -585,6 +601,7 @@ interface RenditionProps {
 	key: Key;
 	// The subscription's priority.
 	priority: Getter<number>;
+	measureTiming: boolean;
 }
 
 /** One rendition's playback through one WebCodecs decoder. */
@@ -603,6 +620,7 @@ class Rendition {
 	key: Key;
 	timestamp = new Signal<Duration | undefined>(undefined);
 	frame = new Signal<VideoFrame | undefined>(undefined);
+	frameTiming?: Omit<FrameTiming, "ready">;
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
 	// Its subscription and its consumer take the same delay.
@@ -634,6 +652,7 @@ class Rendition {
 	#holed = false;
 	// The newest timestamp fed to the codec since it last opened.
 	#submitted?: Duration;
+	#decodeTiming?: Map<number, Pick<FrameTiming, "arrived" | "submitted">>;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
@@ -667,6 +686,7 @@ class Rendition {
 		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
+		if (props.measureTiming) this.#decodeTiming = new Map();
 
 		this.#signals.run(this.#run.bind(this));
 	}
@@ -729,6 +749,9 @@ class Rendition {
 					// A cancelled codec must not recreate the poster its track already released. Firefox can
 					// still deliver output after close().
 					if (signal.aborted) return;
+					const timing = this.#decodeTiming?.get(frame.timestamp);
+					this.#decodeTiming?.delete(frame.timestamp);
+					const frameTiming = timing && { ...timing, timestamp: frame.timestamp, decoded: now() };
 					this.#count({ decoded: 1 });
 					const timestamp = Duration.micros(frame.timestamp);
 					const generation = this.#generation;
@@ -741,7 +764,9 @@ class Rendition {
 
 					// Render something while we wait for the sync to catch up, unless the frame is
 					// already off the timeline: WebCodecs can hold a picture past a reset or a skip.
-					if (this.frame.peek() === undefined && this.clock.presentable(timestamp)) {
+					const poster = this.frame.peek() === undefined && this.clock.presentable(timestamp);
+					if (poster) {
+						this.frameTiming = frameTiming;
 						this.frame.set(frame.clone());
 					}
 
@@ -763,6 +788,7 @@ class Rendition {
 					// Trim the decode buffer as frames are rendered
 					this.#trimBuffered(timestamp);
 
+					this.frameTiming = frameTiming;
 					this.frame.update((prev) => {
 						prev?.close();
 						return frame.clone(); // avoid closing the frame here
@@ -777,6 +803,7 @@ class Rendition {
 			},
 		});
 		effect.cleanup(() => {
+			this.#decodeTiming?.clear();
 			if (decoder.state !== "closed") decoder.close();
 		});
 
@@ -1038,17 +1065,27 @@ class Rendition {
 		// A closed decoder throws on reset.
 		if (!frame.keyframe || decoder.state === "closed") return;
 		decoder.reset();
+		this.#decodeTiming?.clear();
 		this.#configure(decoder);
 	}
 
 	// Feed `frame` to the codec, noting the newest timestamp it holds.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
+		const timestamp = frame.timestamp.asMicros();
+		const pending = this.#decodeTiming;
+		if (pending) {
+			pending.set(timestamp, { arrived: frame.arrival, submitted: now() });
+			if (pending.size > 256) {
+				const oldest = pending.keys().next();
+				if (!oldest.done) pending.delete(oldest.value);
+			}
+		}
 		decoder.decode(
 			new EncodedVideoChunk({
 				type: frame.keyframe ? "key" : "delta",
 				data: frame.payload,
-				timestamp: frame.timestamp.asMicros(),
+				timestamp,
 			}),
 		);
 	}
