@@ -506,14 +506,13 @@ impl Server {
 			if self.inner.config.named && !named(&broadcast) {
 				return Err(Unserved::Minted);
 			}
-			let mut subscribing =
-				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+			let mut subscribing = crate::export::Subscribing::new(&broadcast);
 			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
 			match answer {
 				Ok(Ok(catalog)) => break Some(crate::export::InitialCatalog::Ready(Box::new(catalog))),
 				Ok(Err(_)) => {}
 				// Keep the pending subscription alive so publisher demand is not withdrawn at the deadline.
-				Err(_) => break Some(crate::export::InitialCatalog::Subscribing(subscribing)),
+				Err(_) => break Some(crate::export::InitialCatalog::Subscribing(Box::new(subscribing))),
 			}
 			match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 				Ok(Ok(next)) if next.info().identity != broadcast.info().identity => broadcast = next,

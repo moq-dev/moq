@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
 use std::task::{Poll, ready};
+use std::time::Duration;
 
 use base64::Engine;
 use hang::catalog::{AudioCodec, AudioConfig, Container, TextConfig, TextFormat, TextRole, VideoCodec, VideoConfig};
@@ -116,6 +117,9 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// sections the hang catalog carries flat alongside `video`/`audio`. A member `E` does not
 /// declare is dropped, as it is on the hang track.
 ///
+/// The broadcast's join interval (`sync.interval`) is the longest `maxGroupDuration` of the audio
+/// and video tracks taken, and absent unless each of them declares one above zero.
+///
 /// Fields with no representation in `hang::Catalog` (`generated_at`, `is_complete`, `is_live`,
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
 /// dropped.
@@ -123,6 +127,8 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
 	let mut init_cache = InitDataCache::new();
+	// The longest group each audio and video track taken declares, by name.
+	let mut groups = HashMap::new();
 
 	for track in &msf.tracks {
 		// The track name is the rendition ID, so a later track with the name replaces the earlier
@@ -130,6 +136,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 		catalog.video.renditions.remove(&track.name);
 		catalog.audio.renditions.remove(&track.name);
 		catalog.text.renditions.remove(&track.name);
+		groups.remove(&track.name);
 		let broadcast = track
 			.namespace
 			.as_ref()
@@ -155,6 +162,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 			moq_msf::Role::Video => match video_config_from_msf(track, &mut init_cache)? {
 				Some(mut config) => {
 					config.broadcast = broadcast;
+					groups.insert(&track.name, track.max_group_duration);
 					catalog.video.renditions.insert(track.name.clone(), config);
 				}
 				None => {
@@ -168,6 +176,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 			moq_msf::Role::Audio => match audio_config_from_msf(track, &mut init_cache)? {
 				Some(mut config) => {
 					config.broadcast = broadcast;
+					groups.insert(&track.name, track.max_group_duration);
 					catalog.audio.renditions.insert(track.name.clone(), config);
 				}
 				None => {
@@ -198,6 +207,15 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 			}
 		}
 	}
+
+	// The hang catalog's join interval, which an HLS export needs, is the longest group of any
+	// track. It is a promise for every track, so one that declares none, or zero, leaves it unknown.
+	catalog.sync.interval = groups
+		.into_values()
+		.try_fold(Duration::ZERO, |longest, group| {
+			Some(longest.max(group.filter(|group| !group.is_zero())?))
+		})
+		.filter(|longest| !longest.is_zero());
 
 	Ok(catalog)
 }
@@ -586,6 +604,40 @@ mod test {
 		]);
 		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
 		assert_eq!(catalog.video.renditions["main"].codec.to_string(), "vp09.00.10.08");
+	}
+
+	/// The join interval is the longest group any audio or video track declares, and unknown
+	/// as soon as one of them declares none.
+	#[test]
+	fn the_join_interval_is_the_longest_declared_group() {
+		let track = |name: &str, role, codec: &str, group: Option<u64>| {
+			let mut track = moq_msf::Track::new(name, moq_msf::Packaging::Loc);
+			track.role = Some(role);
+			track.codec = Some(codec.into());
+			track.samplerate = Some(48_000);
+			track.channel_config = Some("2".into());
+			track.max_group_duration = group.map(Duration::from_millis);
+			track
+		};
+		let interval = |video, audio| {
+			let msf = moq_msf::Catalog::<()>::new(vec![
+				track("video", moq_msf::Role::Video, "vp8", video),
+				track("audio", moq_msf::Role::Audio, "opus", audio),
+			]);
+			from_msf(&msf, &moq_net::Path::empty()).unwrap().sync.interval
+		};
+		assert_eq!(interval(Some(2_000), Some(40)), Some(Duration::from_secs(2)));
+		assert_eq!(interval(Some(2_000), None), None);
+		assert_eq!(interval(Some(2_000), Some(0)), None);
+		assert_eq!(interval(None, None), None);
+
+		// A replaced track no longer counts.
+		let msf = moq_msf::Catalog::<()>::new(vec![
+			track("video", moq_msf::Role::Video, "vp8", Some(10_000)),
+			track("video", moq_msf::Role::Video, "vp8", Some(2_000)),
+		]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		assert_eq!(catalog.sync.interval, Some(Duration::from_secs(2)));
 	}
 
 	#[test]

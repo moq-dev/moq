@@ -1807,6 +1807,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		Some((name.to_string(), namespace))
 	};
 
+	// Audio and video start a group on every join interval, so that is their nominal longest group.
+	let interval = catalog.sync.interval.filter(|interval| !interval.is_zero());
 	let has_multiple_video = catalog.video.renditions.len() > 1;
 	for (name, config) in &catalog.video.renditions {
 		let packaging = packaging_of(&config.container);
@@ -1837,6 +1839,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_video { Some(1) } else { None };
 		track.max_grp_sap_starting_type = sap_type;
 		track.max_obj_sap_starting_type = sap_type;
+		track.max_group_duration = interval;
 		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
@@ -1873,6 +1876,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.render_group = Some(1);
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
+		track.max_group_duration = interval;
 		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
@@ -1943,6 +1947,25 @@ mod test {
 	use hang::catalog::{AudioCodec, AudioConfig, Container, H264, VideoConfig};
 
 	use super::*;
+
+	#[test]
+	fn msf_carries_the_join_interval_as_the_longest_group() {
+		let mut catalog = hang::Catalog::default();
+		let video = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		catalog.video.insert("video", video).unwrap();
+		let audio = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		catalog.audio.insert("audio", audio).unwrap();
+		let base = moq_net::Path::empty();
+		let restored = |catalog: &hang::Catalog| {
+			let wire = serde_json::to_vec(&to_msf_media::<()>(catalog, &base)).unwrap();
+			let decoded: moq_msf::Catalog = serde_json::from_slice(&wire).unwrap();
+			crate::catalog::msf::from_msf(&decoded, &base).unwrap().sync.interval
+		};
+		assert_eq!(restored(&catalog), None);
+
+		catalog.sync.interval = Some(std::time::Duration::from_secs(2));
+		assert_eq!(restored(&catalog), catalog.sync.interval);
+	}
 
 	#[test]
 	fn msf_preserves_audio_language_and_groups_only_alternates() {
