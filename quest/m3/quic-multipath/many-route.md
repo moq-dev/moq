@@ -186,8 +186,29 @@ refuses an unsolicited ACK_RECEIVE_TIMESTAMPS. It is decoded only where the
 RFC 10069 types are, joins `fuzz.rs`'s codepoint list, and keeps
 `just rs frame-drop` passing: each variant that needs dropping is moved out
 in an arm of its own
-([moq-dev/moq#10790](https://github.com/moq-dev/moq/pull/10790)). The
-codepoints and this placement wait on the maintainer (Waiting).
+([moq-dev/moq#10790](https://github.com/moq-dev/moq/pull/10790)).
+
+Decided 2026-12-09 (maintainer, through the coordinator session, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)): ✅ this piece decodes
+PATH_ACK_RECEIVE_TIMESTAMPS, at the codepoints section 5 of
+draft-ietf-quic-receive-ts-03 gives it (0x03178309, and 0x0317830a with ECN
+counts; draft-04 keeps both), refused with PROTOCOL_VIOLATION when this end
+asked for no timestamps (rejected: a separate small PR ahead of this
+piece).
+
+Decided 2026-12-09 (same comment): ✅ the negotiated connection's budget is
+measured first (rejected: adopting PR 9897's budget now; tightening it
+now). It stays undecided until this piece counts the `*_negotiated` rows:
+its PR then proposes a budget from those counts, against the same commit's
+one-path rows, as a `Maintainer:` decision for the maintainer to set, and
+writes the figure set into `rs/kuic/README.md`. PR 9897's 2026-12-01
+figures
+([the comment](https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806):
+at most 8% more instructions per packet at either path limit, and per
+handshake 8% more at a limit of one and 35% at four) are the starting
+proposal, not settled. This piece counts only a limit of one, so the
+limit-four handshake figure is proposed the same way by the path
+lifecycle's PR, the first to count those rows.
 
 Keep `main`'s `sent_with_keys` counting, which number spaces preserved:
 every packet number allocated counts toward the key phase, a skipped one
@@ -269,8 +290,9 @@ Verify:
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off and with it advertised by one end only (the same
   route), the `endpoint_tls/*` rows included. Confirm that each counted
-  bench binary that runs connection code holds `Conn<Many>`'s symbols, so fat LTO kept it. Report the
-  `*_negotiated` rows against their one-path rows at the head.
+  bench binary that runs connection code holds `Conn<Many>`'s symbols,
+  so fat LTO kept it. Count the `*_negotiated` rows against their one-path
+  rows at the head, and propose the budget from them (above).
 - Its own tests: the route change at authenticated handshake completion,
   with the Finished reordered behind 1-RTT packets, a close queued while
   the Finished is outstanding, and a Retry; a connection that moves sends
@@ -306,17 +328,6 @@ sends the same bytes.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Waiting
-
-- Maintainer: PATH_ACK_RECEIVE_TIMESTAMPS, which the 2026-12-08 decision has `Conn<Many>` decode and discard for rolling upgrades, is defined in section 5 of draft-ietf-quic-receive-ts-03 (the draft kuic speaks) at 0x03178309 and 0x0317830a (with ECN counts), beside ACK_RECEIVE_TIMESTAMPS's 0x03178307 and 0x03178308, and draft-04 (2026-11-16) keeps both frame codepoints. Which piece decodes it?
-  - This piece, at draft-03's codepoints (Recommended) - it lands the `Conn<Many>` PATH_ACK arm the frame shares and the log drop at promotion, so the compatibility rule lands whole in about 90 lines
-  - A small piece of its own ahead of this one - isolates the codec, but costs a full review and count round for about 90 lines
-  - Failover and the public API - waits until `max_paths` turns public and a real peer could first send it, but rewrites this piece's PATH_ACK arm
-- Maintainer: the maintainer set the negotiated connection's first-pass budget on PR 9897 on 2026-12-01 (https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806): at most 8% more instructions per packet at either path limit, and per handshake 8% more at a limit of one and 35% at four, than a connection that did not negotiate, held by the `*_negotiated` counted rows. `core.md` still asked to propose a budget from a fresh measurement, since that decision was recorded only on PR 9897's branch. Does it hold for the rebuilt pieces?
-  - It holds, from the piece that adds each row (Recommended) - this piece's rows at a limit of one, the path lifecycle's at four, and failover and the public API writes the figure into `rs/kuic/README.md`; a cost that grows shows in the piece that caused it
-  - It holds, checked only in the last piece - fewer gates, but a piece that blows the budget surfaces only after the next one is built on it
-  - Propose a new budget from the rebuilt pieces' count in the last piece - fits measurements of this code rather than the prototype's, but leaves the earlier pieces unbounded
 
 ## Related
 

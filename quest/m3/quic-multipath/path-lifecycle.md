@@ -73,7 +73,8 @@ first-PTO failover, the backup policy, and the public path API, which are
   `discard_path`, `awaits_reply`, `retire_path_id`, `raise_path_limit`,
   `path_abandon_heard`, `reset_path_idle`, `handle_route_timeout`,
   `received_path_abandon`, PATH_ABANDON in `populate_multipath`,
-  `NumberSpace::resend_in_flight` (which `abandon` calls, so what an
+  ending the abandoned path's congestion wait at `now` (decided
+  2026-12-09), `NumberSpace::resend_in_flight` (which `abandon` calls, so what an
   abandoned path had in flight goes again on another path rather than wait
   on loss detection that path no longer runs), `resend_path_frames`,
   `requeue_path_frames`, `Retransmits::forget_path`,
@@ -124,8 +125,14 @@ first-PTO failover, the backup policy, and the public path API, which are
   `path_stats(id)`. `Stats::path` stays one aggregate, summing every path's
   counters, freed paths' included, with its gauges from the data path; its
   doc says so and points at `path_stats`.
-- A crate-private surface for the tests: `path::{Local, Open, State,
-  Reason, OpenError, AbandonError}` without a status,
+- A crate-private surface for the tests, in the shape failover and the
+  public API publishes, as the maintainer decided on 2026-12-09
+  ([moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)): `path::Local`
+  deriving `Ord`; `path::Open` built with `Open::new(local, remote)` (its
+  status is failover's); `path::State` as a closed lifecycle; `path::Reason`
+  whose `Remote` carries a `TransportErrorCode`, not a `VarInt`; and one
+  `path::Error` in place of PR 9897's `OpenError` and `AbandonError`, its
+  connection-closed variant named `ConnectionLost`. Also
   `Connection::{open_path, abandon_path, path_state, paths}`, and
   `tests/util.rs`'s `ExtraPath`, `add_path`, `sent`, `inbound_from`, and
   `endpoint_events_only`. The crate-private `transmit` returns the path's
@@ -133,7 +140,8 @@ first-PTO failover, the backup policy, and the public path API, which are
   the public `poll_transmit` drops, so `Transmit` keeps its shape: it is
   exhaustive with only public fields and kuic is on crates.io, so any new
   field is a break Nightly's `api-diff --deny` refuses in the additive
-  phase (failover and the public API settles how it goes public).
+  phase (failover and the public API adds it as one breaking change, in
+  the cycle's breaking phase).
 - The config accepts a path limit over one, and `just rs kuic-many` runs
   with `KUIC_TEST_MAX_PATHS=4`; a test that counts frames the extra
   connection IDs change opts out where it says why. Bench `*_negotiated`
@@ -210,7 +218,11 @@ Verify:
   `just test interop --all`, which shows the unnegotiated wire unchanged.
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off, and the `*_negotiated` rows at limits of one and four
-  against their one-path rows.
+  against their one-path rows, within the budget the maintainer set on the
+  many-path route's PR. This PR is the first to count a limit of four, so
+  it proposes that handshake figure from its counts for the maintainer to
+  set, as the many-path route's PR does the rest (measure first, decided
+  2026-12-09), and writes it into `rs/kuic/README.md`.
 - Its own tests, on the seeded sim with mocked time and bufferbloat-shaped
   links, reading path events and per-path stats where the reference does: a
   second path opens and validates at both ends while path 0 carries the

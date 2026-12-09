@@ -77,7 +77,11 @@ negotiate the mix anyway. Then add a `bench/` relay workload that mixes
 one-path and negotiated publishers on one relay and report it for the head
 alone, as what a deployment pays.
 
-Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags.
+Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags,
+except kuic-sock's `Transmit`, which needs the local handle kuic's gains:
+like that one (decided 2026-12-09, maintainer, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)), it is a breaking change,
+so this piece lands in the cycle's breaking phase too.
 Wire: none beyond the protocol quest's.
 
 ## Hosts

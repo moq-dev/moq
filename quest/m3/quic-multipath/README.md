@@ -68,9 +68,15 @@ Recommended, open to review:
 - `Path` in moq-net is a broadcast's name. Inside kuic, `path` keeps
   QUIC's meaning; moq-tokio's public API namespaces the network path so the
   two cannot be confused.
-- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), liveness is per path: a path
-  unheard past the `Stale` threshold stops carrying traffic, and the session turns
-  Stale only when every path has.
+- With liveness from the idle timeout and PING interval ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130)), ✅ a path
+  that stops answering (no acknowledgement since its last probe timeout)
+  stops carrying data, so data fails over after one probe timeout; a path
+  unheard for its own idle timeout is abandoned; and the session turns
+  Stale only when every path is unheard, through `main`'s one
+  connection-wide stale timer, which is what moq-net's `Liveness::Stale`
+  should mean (decided 2026-12-09, maintainer, on
+  [moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497); rejected: a
+  per-path stale threshold at twice the ping interval).
 - Every path must reach the relay, and the worker, that holds the
   connection. Asked 2026-11-26, since few providers' balancers route by
   QUIC-LB:
