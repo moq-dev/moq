@@ -12,8 +12,9 @@ path. A connection that did not negotiate multipath sends the same bytes as
 today and runs the one-path route with no multipath layout, within
 [the kuic performance rule](/rs/kuic/AGENTS.md) against this piece's
 merge-base, measured with `Conn<Many>` compiled into every counted bench
-binary. The path limit stays crate-private, set only by kuic's tests and
-benches, so the public API is unchanged.
+binary. The path limit stays crate-private, set only by kuic's tests and,
+through the `fuzz` feature, its benches; the one public addition is
+`ConfigError::Multipath`, which PR 9897 settled.
 
 ## Plan
 
@@ -82,8 +83,9 @@ rind-rustls implements
   `start_multipath`, holding only what path 0 needs.
 - Negotiation: the crate-private `transport::Config::max_paths:
   Option<NonZeroU8>` with the test-only `many_route` and
-  `KUIC_TEST_MAX_PATHS`; `ConfigError::Multipath`; the server endpoint
-  config's `multipath()` and non-empty connection ID checks; `connect`'s
+  `KUIC_TEST_MAX_PATHS`; `ConfigError::Multipath`, a new variant of the
+  public, `#[non_exhaustive]` `ConfigError`; the server endpoint config's
+  `multipath()` and non-empty connection ID checks; `Endpoint::connect`'s
   path limit check; `start_accept` clearing `initial_max_path_id` for an
   empty source connection ID, which RFC 10069 section 2.1 has the client
   refuse; `TransportParameters::new` setting `initial_max_path_id`; and
@@ -97,26 +99,46 @@ rind-rustls implements
   `expect(dead_code)`.
 - `rs/justfile`'s `kuic-many` and `sh/rs/select.sh`: the kuic suite runs
   again with `KUIC_TEST_MAX_PATHS=1`, so every single-path test also runs
-  the many-path route. A test that cannot, because it counts frames the
-  extra connection IDs change, says why where it opts out.
-- Benches: `Setup::negotiated` through the setter, and `*_negotiated` rows
-  at a limit of one path on swole's harness (`main` moved the benches to
-  it after `540565525`), in every counted target that runs connection code.
+  the many-path route. A test that cannot says why where it opts out (a
+  one-path config): those that give a client receive timestamps
+  (`tests/receive_ts.rs`, `tests/realtime.rs`, `tests/scream.rs`,
+  `tests/probe.rs`, and the like), which the guard below refuses, and those with zero-length
+  connection IDs, which multipath refuses.
+- Benches: `Setup::negotiated` and `*_negotiated` rows at a limit of one
+  path on swole's harness (`main` moved the benches to it after
+  `540565525`), in every counted target that runs connection code. The
+  benches are their own crate, so the `fuzz` feature carries both halves:
+  the setter for the path limit and a getter beside `kuic::fuzz`'s
+  `is_handshaking`, with which `Pair` asserts that each negotiated row's
+  connections reached `Conn<Many>`, as the reference does through the
+  public `max_paths`.
+- The connection fuzz target negotiates a limit of one path, except its
+  extensions variant: there the client keeps receive timestamps and no
+  path limit, and the server sets both, so a multipath relay's `Conn<One>`
+  connections stay fuzzed with timestamps.
 - `rs/kuic/README.md`: a Multipath section crediting noq-proto (moq-dev/noq,
   the same quinn lineage and licenses) and describing the route change and
-  `just rs kuic-many`.
+  `just rs kuic-many`, and the Routes section, which still calls
+  `Conn<One>` the only route.
 
 This piece allows a path limit of one: an `initial_max_path_id` of 0, under
 which RFC 10069 section 2.1 makes a frame naming any path but 0 a
 PROTOCOL_VIOLATION. The config refuses a larger limit until the path
 lifecycle lands, since this end could not serve the paths it would
 advertise. On the many-path route, each RFC 10069 frame gets only the arm
-path 0 needs: PATH_ACK and path 0's connection ID frames are processed,
-MAX_PATH_ID and PATHS_BLOCKED are recorded, PATH_STATUS for path 0 is
-accepted and otherwise ignored until failover uses it, a PATH_ABANDON of
-path 0, the only path, closes with NO_VIABLE_PATH, and any frame naming
-another path is the unknown-path error. Path IDs convert at each boundary,
-so none aliases path 0. Drop each `#[allow(dead_code)]` in `frame.rs`
+path 0 needs, and `frame_path` refuses one naming a path above the limit
+with PROTOCOL_VIOLATION: PATH_ACK and the PATH_ forms of the connection ID
+frames naming path 0 are processed as their RFC 9000 forms;
+`received_max_path_id` refuses a MAX_PATH_ID below the peer's initial
+limit (RFC 10069 section 4.6) and records the raised one, for which this
+end has no path to issue; PATHS_BLOCKED is recorded;
+`received_path_cids_blocked` refuses a PATH_CIDS_BLOCKED for path 0 past
+the connection IDs issued (section 4.7); PATH_STATUS for path 0 is
+accepted and otherwise ignored until failover uses it; and a PATH_ABANDON
+of path 0, the only path, closes with NO_VIABLE_PATH. Path 0 keeps sending
+ACK and the RFC 9000 connection ID frames, as `main` does, so a moved
+connection's bytes match. Path IDs convert at each boundary, so none
+aliases path 0. Drop each `#[allow(dead_code)]` in `frame.rs`
 whose item this piece first uses, and point the rest's reasons, which name
 the deleted `core.md`, at the piece that first uses them.
 
@@ -130,7 +152,9 @@ path admits one, refuse it with PROTOCOL_VIOLATION.
 
 **No silent `receive_timestamps` mismatch** (decided 2026-12-08,
 maintainer, `/quest-plan`): ✅ fail loud in `kuic::client::Config`
-validation when a client sets both a path limit and `receive_timestamps`,
+validation when a client sets both a path limit and `receive_timestamps`
+(`Endpoint::connect`, where a client's config is checked, since
+`client::Config` has no validation of its own),
 since ClientHello sends both parameters before it knows whether the server
 accepts multipath, while `kuic::server::Config` may set both, so a
 multipath relay keeps receive timestamps on every `Conn<One>` connection.
@@ -145,11 +169,20 @@ them, and drop `receive_timestamps::Log` on both sides at promotion, so
 neither emits timestamps on `Conn<Many>` until that quest adds per-path
 emission (rejected: failing loud on server endpoint configs, which breaks
 receive timestamps on a multipath relay's one-path connections; letting a
-client combine both silently). The decoder keeps `main`'s unboxed
-`Frame::PathAck(PathAck)` and frame-owned `size_bound()`, is gated as
-`main` gates ACK_RECEIVE_TIMESTAMPS and the RFC 10069 types, joins
-`fuzz.rs`'s codepoint list, and keeps `just rs frame-drop` passing: each
-variant that needs dropping is moved out in an arm of its own
+client combine both silently). The client's refusal is
+`ConfigError::Multipath`, its message naming receive timestamps too,
+rather than a variant of its own that
+[PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md)
+would leave unused. The decoder keeps `main`'s unboxed
+`Frame::PathAck(PathAck)` and frame-owned `size_bound()`: `PathAck`, which
+says today that it never carries receive timestamps, records which type it
+was (a flag fits `Frame`'s 112 B), so `PathAck::ty` reports
+PATH_ACK_RECEIVE_TIMESTAMPS and `process_payload` refuses one with
+PROTOCOL_VIOLATION when this end set no `receive_timestamps`, as `main`
+refuses an unsolicited ACK_RECEIVE_TIMESTAMPS. It is decoded only where the
+RFC 10069 types are, joins `fuzz.rs`'s codepoint list, and keeps
+`just rs frame-drop` passing: each variant that needs dropping is moved out
+in an arm of its own
 ([moq-dev/moq#10790](https://github.com/moq-dev/moq/pull/10790)). The
 codepoints and this placement wait on the maintainer (Waiting).
 
@@ -171,8 +204,9 @@ writer, `#[inline(never)]` on `populate_packet` and on the credit accrual,
 `packet_received`, `unprotect_header`, `MtuDiscovery::on_acked`, and the
 frame writers. Leave out too the reshapes number spaces declined (the probe
 loop's `loss_probes_due` precheck, `get_mut` in `on_packet_authenticated`,
-and deferring `on_ack_frequency_update` in `populate_packet`). Re-add one
-only where a count shows a route needs it. The same holds for the per-path
+and deferring `on_ack_frequency_update` in `populate_packet`, which the
+path lifecycle restores for its fan-out to every path). Re-add one only
+where a count shows a route needs it. The same holds for the per-path
 packet protection calls, which
 [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551) kept out of
 line: split them only if a negotiated count shows the call matters.
@@ -239,24 +273,29 @@ Verify:
   the Finished is outstanding, and a Retry; a connection that moves sends
   what one built on the many-path route sends, byte for byte; negotiation
   only when both ends opt in; a frame naming path 1 refused under a limit
-  of one; the one-path route refusing multipath frames; no discarded
+  of one, and a MAX_PATH_ID below the initial limit and a PATH_CIDS_BLOCKED
+  past what was issued refused; the one-path route refusing multipath
+  frames; no discarded
   handshake spaces kept after the move; the promoting datagram counted
   once; a server advertising no path limit to a client with zero-length
   connection IDs; a provider whose `multipath()` answers false advertising
   nothing; the client config refusing a path limit with receive
   timestamps; a server keeping receive timestamps on `Conn<One>` while
   dropping its log on `Conn<Many>`; a PATH_ACK_RECEIVE_TIMESTAMPS whose
-  ranges acknowledge and whose deltas are dropped; and the 0-RTT case
-  above.
-- A second way: the connection fuzz target negotiates a limit of one path,
-  so promotion and the many-path route take its injected and reordered
-  packets, and an in-process check against a pinned noq-proto negotiates
+  ranges acknowledge and whose deltas are dropped, and one refused when
+  this end asked for no timestamps; each negotiated bench row's
+  connections on `Conn<Many>`; and the 0-RTT case above.
+- A second way: the connection fuzz target (above) negotiates a limit of
+  one path, so promotion and the many-path route take its injected and
+  reordered packets, and an in-process check against a pinned noq-proto negotiates
   multipath in both roles (scratch, recorded under the PR's Validation).
 
 The outside review covers `replace_inner`'s `unsafe`, promotion in the
 middle of a datagram, the receive timestamps handling, and the 1% count.
 
-Public API: none. Wire: RFC 10069 negotiation and the frames path 0 needs,
+Public API: additive, `ConfigError::Multipath` (as PR 9897 settled it),
+plus the path limit's setter and getter under the `fuzz` feature, which the
+last piece deletes. Wire: RFC 10069 negotiation and the frames path 0 needs,
 reachable only from kuic's tests and benches, plus PATH_ACK_RECEIVE_TIMESTAMPS
 decoding on a negotiated connection; a connection that did not negotiate
 sends the same bytes.
@@ -271,7 +310,7 @@ sends the same bytes.
   - This piece, at draft-03's codepoints (Recommended) - it lands the `Conn<Many>` PATH_ACK arm the frame shares and the log drop at promotion, so the compatibility rule lands whole in about 90 lines
   - A small piece of its own ahead of this one - isolates the codec, but costs a full review and count round for about 90 lines
   - Failover and the public API - waits until `max_paths` turns public and a real peer could first send it, but rewrites this piece's PATH_ACK arm
-- Maintainer: the maintainer set the negotiated connection's first-pass budget on PR 9897 on 2026-12-01 (https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806): at most 8% more instructions per packet and 8% per handshake than a connection that did not negotiate, at a path limit of one, and 35% per handshake at four, held by the `*_negotiated` counted rows. `core.md` still asked to propose a budget from a fresh measurement, since that decision was recorded only on PR 9897's branch. Does it hold for the rebuilt pieces?
+- Maintainer: the maintainer set the negotiated connection's first-pass budget on PR 9897 on 2026-12-01 (https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806): at most 8% more instructions per packet at either path limit, and per handshake 8% more at a limit of one and 35% at four, than a connection that did not negotiate, held by the `*_negotiated` counted rows. `core.md` still asked to propose a budget from a fresh measurement, since that decision was recorded only on PR 9897's branch. Does it hold for the rebuilt pieces?
   - It holds, from the piece that adds each row (Recommended) - this piece's rows at a limit of one, the path lifecycle's at four, and failover and the public API writes the figure into `rs/kuic/README.md`; a cost that grows shows in the piece that caused it
   - It holds, checked only in the last piece - fewer gates, but a piece that blows the budget surfaces only after the next one is built on it
   - Propose a new budget from the rebuilt pieces' count in the last piece - fits measurements of this code rather than the prototype's, but leaves the earlier pieces unbounded
