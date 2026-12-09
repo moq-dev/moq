@@ -494,6 +494,7 @@ impl Routed {
 	pub(in crate::lite) fn finish(&mut self) {
 		self.finished = true;
 		self.orphan();
+		self.trim();
 		self.stream.finished();
 	}
 
@@ -512,7 +513,6 @@ impl Routed {
 			let left = Left(served.route.dynamic.clone());
 			self.stream.orphan(origin, &(path, identity), Box::new(left));
 		}
-		self.trim();
 	}
 
 	/// Give back what a burst of routes and claims grew the session's tables to, which
