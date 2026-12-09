@@ -599,7 +599,7 @@ impl Present {
 		}
 		let _ = self.tokens.poll(waiter);
 		// A token sets it from inside the poll above, so nothing needs waking.
-		match self.violation.lock().take() {
+		match self.violation.take() {
 			Some(err) => Poll::Ready(err),
 			None => Poll::Pending,
 		}

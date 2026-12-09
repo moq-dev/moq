@@ -1087,12 +1087,12 @@ impl Unis {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.fatal.take() {
 			return Poll::Ready(Err(err));
 		}
 		self.accept(waiter);
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.fatal.take() {
 			return Poll::Ready(Err(err));
 		}
 		match &self.ended {

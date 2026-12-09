@@ -30,24 +30,22 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
   channel, a wake), and it rejects wakes from other threads, so a test that
   hands work to a host thread fails the probe rather than finding a bug. Keep
   such tests on one thread.
-- `KIO_SIM_PROBE=1` fails every integration test that sets the mock
-  transport's `latency` (`fetch_fanout::a_cold_relay_asks_upstream_once_for_an_older_group`,
-  `claim_refused_exact_route`), blaming a task spawned through
-  `tests/integration/support/schedule.rs`, even at the `fifo` schedule. Find
-  whether the mock's delivery timer progresses without a wake or the probe
-  misreads it before sweeping those suites (found on
-  [moq-dev/moq#10102](https://github.com/moq-dev/moq/pull/10102)).
-  [#10485](https://github.com/moq-dev/moq/issues/10485) reports the same probe
-  failure in the session driver that `moq_tokio::Client::dial` spawns
-  (`rs/moq-tokio/src/client.rs`, `moq_net::clock::run(driver)`) for a dial
-  through `moq_relay::sim::Net`, whose `memory::Config::latency` is always
-  10 ms (`rs/moq-relay/src/sim.rs`). A smaller repro than the downstream
-  simulation it came from: `rs/moq-relay/tests/integration/cluster_drain.rs`
-  (which uses `Net::new()`) under `KIO_SIM_PROBE=1`. Start at the landing
-  sleep in `rs/moq-net/src/transport/memory.rs`. Settle whether it is a real
-  lost wakeup (a session stalls until an unrelated wake) or the probe misreading
-  that timer, and fix the root either way (folded here 2026-12-03, maintainer,
-  `/quest-import`; rejected: a separate quest).
+- `KIO_SIM_PROBE=1` failed every integration test that sets the mock
+  transport's `latency` (`fetch_fanout`, `claim_refused_exact_route`) and the
+  session driver [#10485](https://github.com/moq-dev/moq/issues/10485) reports.
+  The probe was right that the driver progressed, but the progress was a
+  spurious publish on a poll that changed nothing: `lock().take()` on an empty
+  `kio::Shared<Option<_>>` (now `Shared::take`) and `end_datagrams` dropping an
+  unawaited `applied` producer. Those suites pass under the probe now. Still
+  failing under `KIO_SIM_PROBE=1` at `fifo`:
+  `rs/moq-relay/tests/integration/cluster_drain.rs` (two of three cases), where
+  `route_stream::Running::poll` calls `Routed::goaway` on every poll and
+  `relay::Router::goaway` restates every claim the peer gave each time,
+  publishing `Node::moved` again (an early return once `draining` is set clears
+  that event, but the cases still fail on another), plus `goaway`,
+  `session_close`, `drain`, and `goaway_cluster` integration cases and
+  `ietf::session::tests::a_request_stream_goaway_leaves_the_session_up`. Trace
+  each with a backtrace in `kio::clock::sim::event` while probing.
 - Known finding: `a_group_fetched_as_written_is_asked_upstream_once`
   (`rs/moq-net/tests/integration/fetch_fanout.rs`) fails under
   `KIO_SIM_SCHEDULE=random` (seeds 1, 2, 4, 5): a round counts one upstream
