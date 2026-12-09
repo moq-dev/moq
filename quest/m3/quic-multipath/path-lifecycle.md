@@ -121,10 +121,23 @@ first-PTO failover, the backup policy, and the public path API, which are
   no other path still has a probe the send rate cap held back.
 - Path events and per-path stats, crate-private: `path::Event`,
   `poll_path_event` with `report`, the `unreported` flag, the queue of
-  freed paths, and `waits.rs`'s `register_paths` and `wake_paths`, and
-  `path_stats(id)`. `Stats::path` stays one aggregate, summing every path's
-  counters, freed paths' included, with its gauges from the data path; its
-  doc says so and points at `path_stats`.
+  freed paths, and `path_stats(id)`. The waiters for path events are a
+  `WaiterList` in `ManyState`, behind `Route::State`, which `report` and
+  freeing a path wake, and which `Conn::lose` wakes through a route hook.
+  On `Conn<One>`, `poll_path_event` registers on `Waits::closed`, since
+  losing the connection is the only path event a one-path connection
+  reports. Nothing multipath joins `Waits`, which every `Conn<One>` and
+  QMux connection holds inline: a `WaiterList` is 56 B, and
+  `one_path_layout` holds `Conn<One>` to 7,744 B. Don't lift the
+  reference's `register_paths` and `wake_paths`, which share
+  `Waits::closed` and so wake every waiter on the connection's loss for
+  each path event (decided 2026-12-09, maintainer, on [moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545614703)).
+  `Stats::path` stays one aggregate, summing every path's counters, freed
+  paths' included, with its gauges from the data path; its doc says so
+  without linking `path_stats`, which is crate-private here, so
+  `cargo doc` under `RUSTDOCFLAGS="-D warnings"` (`rs/justfile`) does not
+  fail on a private intra-doc link. Failover and the public API adds the
+  link.
 - A crate-private surface for the tests, in the shape failover and the
   public API publishes, as the maintainer decided on 2026-12-09
   ([moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)): `path::Local`
@@ -218,8 +231,9 @@ Verify:
   `just test interop --all`, which shows the unnegotiated wire unchanged.
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off, and the `*_negotiated` rows at limits of one and four
-  against their one-path rows, within the budget the maintainer set on the
-  many-path route's PR. This PR is the first to count a limit of four, so
+  within the budget the maintainer set on the many-path route's PR, which
+  `bench/kuic.py` checks against each row's paired one-path row at the
+  head instead of the merge-base bound (the many-path route). This PR is the first to count a limit of four, so
   it proposes that handshake figure from its counts for the maintainer to
   set, as the many-path route's PR does the rest (measure first, decided
   2026-12-09), and writes it into `rs/kuic/README.md`.

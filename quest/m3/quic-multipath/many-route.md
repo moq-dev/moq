@@ -118,7 +118,22 @@ rind-rustls implements
 - The connection fuzz target negotiates a limit of one path, except its
   extensions variant: there the client keeps receive timestamps and no
   path limit, and the server sets both, so a multipath relay's `Conn<One>`
-  connections stay fuzzed with timestamps.
+  connections stay fuzzed with timestamps. `Peer::taint`
+  (`fuzz/connection.rs`) decodes with multipath enabled wherever its
+  connections negotiated it: it calls `frame::Iter::new(.., false)` today,
+  which stops at the first RFC 10069 frame, so a forged STREAM or DATAGRAM
+  behind one would go untainted.
+- `bench/kuic.py`: `rows()` holds every row both sides have to
+  `ROW_BOUND`, 1% over the merge-base, and knows nothing of negotiated
+  rows. Teach it to pair each `*_negotiated` row with the one-path row of
+  the same workload at the head, exempt it from the merge-base bound, and
+  report its ratio while the budget is undecided (this piece). Once the
+  maintainer sets the budget, it sits beside `ROW_BOUND`, and the count
+  fails a negotiated row over it, from the path lifecycle on. Otherwise,
+  once this piece lands, the path lifecycle's and failover's count would
+  hold these rows to 1% over this piece and fail on the work they add on
+  purpose. Cover it in `bench/kuic.test.py`, and say so in
+  `bench/README.md`'s kuic section.
 - `rs/kuic/README.md`: a Multipath section crediting noq-proto (moq-dev/noq,
   the same quinn lineage and licenses) and describing the route change and
   `just rs kuic-many`, and the Routes section, which still calls
@@ -135,8 +150,10 @@ frames naming path 0 are processed as their RFC 9000 forms;
 `received_max_path_id` refuses a MAX_PATH_ID below the peer's initial
 limit (RFC 10069 section 4.6) and records the raised one, for which this
 end has no path to issue; PATHS_BLOCKED is recorded;
-`received_path_cids_blocked` refuses a PATH_CIDS_BLOCKED for path 0 past
-the connection IDs issued (section 4.7); PATH_STATUS for path 0 is
+`received_path_cids_blocked` refuses a PATH_CIDS_BLOCKED for path 0 whose
+Next Sequence Number is above the next one this end would issue (section
+4.7; the reference compares it with `issued`, a count, so the next
+sequence itself is accepted); PATH_STATUS for path 0 is
 accepted and otherwise ignored until failover uses it; and a PATH_ABANDON
 of path 0, the only path, closes with NO_VIABLE_PATH. Path 0 keeps sending
 ACK and the RFC 9000 connection ID frames, as `main` does, so a moved
@@ -183,7 +200,11 @@ was (a flag fits `Frame`'s 112 B), so `PathAck::ty` reports
 PATH_ACK_RECEIVE_TIMESTAMPS and `process_payload` refuses one with
 PROTOCOL_VIOLATION when this end set no `receive_timestamps`, as `main`
 refuses an unsolicited ACK_RECEIVE_TIMESTAMPS. It is decoded only where the
-RFC 10069 types are, joins `fuzz.rs`'s codepoint list, and keeps
+RFC 10069 types are, joins both of `fuzz.rs`'s lists of frame types
+(`MULTIPATH_FRAME_TYPES`, the types the differential `frame` target
+expects decoding without multipath to refuse, and `frame_types()`, which
+`seeds_reach_every_frame` holds to a decoding seed each),
+and keeps
 `just rs frame-drop` passing: each variant that needs dropping is moved out
 in an arm of its own
 ([moq-dev/moq#10790](https://github.com/moq-dev/moq/pull/10790)).
@@ -200,8 +221,9 @@ Decided 2026-12-09 (same comment): ✅ the negotiated connection's budget is
 measured first (rejected: adopting PR 9897's budget now; tightening it
 now). It stays undecided until this piece counts the `*_negotiated` rows:
 its PR then proposes a budget from those counts, against the same commit's
-one-path rows, as a `Maintainer:` decision for the maintainer to set, and
-writes the figure set into `rs/kuic/README.md`. PR 9897's 2026-12-01
+one-path rows as `bench/kuic.py` pairs them (above), as a `Maintainer:`
+decision for the maintainer to set, and writes the figure set into
+`rs/kuic/README.md` and beside `ROW_BOUND`. PR 9897's 2026-12-01
 figures
 ([the comment](https://github.com/moq-dev/moq/pull/9897#issuecomment-7310555806):
 at most 8% more instructions per packet at either path limit, and per
@@ -291,8 +313,9 @@ Verify:
   with multipath off and with it advertised by one end only (the same
   route), the `endpoint_tls/*` rows included. Confirm that each counted
   bench binary that runs connection code holds `Conn<Many>`'s symbols,
-  so fat LTO kept it. Count the `*_negotiated` rows against their one-path
-  rows at the head, and propose the budget from them (above).
+  so fat LTO kept it. The `*_negotiated` rows report their ratio to their
+  paired one-path rows at the head, from which this piece proposes the
+  budget (above), and stay out of the merge-base bound.
 - Its own tests: the route change at authenticated handshake completion,
   with the Finished reordered behind 1-RTT packets, a close queued while
   the Finished is outstanding, and a Retry; a connection that moves sends

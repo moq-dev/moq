@@ -60,7 +60,9 @@ Lift from `540565525`:
   set_path_status, abandon_path, path_state, paths, max_paths,
   poll_path_event, path_stats}` with `poll_path_event` coalescing and
   `path_stats` per path beside `Stats::path`, which stays one aggregate
-  over every path, and the five `FrameStats` counters for RFC 10069 frames
+  over every path and whose doc now links `Connection::path_stats` (the
+  path lifecycle leaves the link out while `path_stats` is crate-private,
+  so `cargo doc -D warnings` passes), and the five `FrameStats` counters for RFC 10069 frames
   that the frames piece left to the protocol
   ([moq-dev/moq#10451](https://github.com/moq-dev/moq/pull/10451)). The
   earlier pieces already added the rest PR 9897 settled:
@@ -137,8 +139,10 @@ still abandoned. Staleness follows the stale rule above.
 negotiated connection on one path against one that did not negotiate at the
 same commit, on the receive, send, and handshake rows at path limits of one
 and four (the prototype read 2.2% to 4.1% more per packet and 82% more per
-handshake before the many-path route's fixes); hold the `*_negotiated` rows
-to the budget the maintainer set from
+handshake before the many-path route's fixes); hold the `*_negotiated` rows,
+which `bench/kuic.py` compares with their paired one-path rows at the head
+rather than the merge-base (the many-path route), to the budget the
+maintainer set from
 [the many-path route](/quest/m3/quic-multipath/many-route.md)'s and the
 path lifecycle's counts (measure first, decided 2026-12-09), and keep the
 rows in the counted suites so the series holds it. The maintainer's 2026-12-01
@@ -155,7 +159,8 @@ Verify:
 - `just bench-kuic count` at this piece's merge-base and head, with
   multipath off, advertised by one end only, and negotiated on one path.
   Off and advertised are the same route and meet the 1% bound, the
-  `endpoint_tls/*` rows included; negotiated meets its budget.
+  `endpoint_tls/*` rows included; negotiated meets its budget against the
+  paired one-path rows, as `bench/kuic.py` checks it.
 - Its own tests, on the seeded sim with mocked time and bufferbloat-shaped
   links: a silent cut of the sending path moves the transfer within a few
   probe timeouts, from either end, including after the backup sat idle past

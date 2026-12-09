@@ -30,8 +30,8 @@ Recommended:
   a congestion controller whose `kongest::Factory::receive_timestamps` is
   `Some(_)` (such as default `Kbr` after `/quest/0.22.x/quic-kbr-receive-ts.md`
   lands), skip auto-enabling `receive_timestamps` on that client so default
-  `Kbr` + `max_paths > 0` does not trip `kuic::client::Config`'s fail-loud
-  guard until `/quest/0.24/quic-multipath-receive-ts.md` lands; relays keep
+  `Kbr` + `max_paths > 0` does not trip the fail-loud guard that
+  `Endpoint::connect` applies to a client's config until `/quest/0.24/quic-multipath-receive-ts.md` lands; relays keep
   `receive_timestamps` enabled on their endpoint config so single-path
   `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
   connection.
@@ -78,10 +78,16 @@ one-path and negotiated publishers on one relay and report it for the head
 alone, as what a deployment pays.
 
 Public API: additive in moq-tokio, moq-relay's config, and `moq`'s flags,
-except kuic-sock's `Transmit`, which needs the local handle kuic's gains:
-like that one (decided 2026-12-09, maintainer, on
-[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)), it is a breaking change,
-so this piece lands in the cycle's breaking phase too.
+except kuic-sock's `Transmit` (`kuic_sock::udp::Transmit`, which kuic-sock
+defines without depending on kuic). The driver maps each kuic transmit's
+local handle to an egress interface, so that `Transmit` gains an egress
+interface index of its own (`Option<u32>`, matching
+`RecvMeta::interface_index`) and `#[non_exhaustive]`: it is exhaustive with
+only public fields today, so like kuic's `Transmit` (decided 2026-12-09,
+maintainer, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497))
+this is a breaking change, and this piece lands in the cycle's breaking
+phase too.
 Wire: none beyond the protocol quest's.
 
 ## Hosts
