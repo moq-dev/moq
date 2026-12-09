@@ -436,7 +436,9 @@ pub fn seeds() -> Vec<Seed> {
 			let mut data = vec![0; len];
 			StdRng::seed_from_u64(seed as u64).fill_bytes(&mut data);
 			if target == "connection" {
-				let extended = [connection::EXTENSIONS, &data].concat();
+				// The extensions' run on the one-path route, whatever its noise drew for the mode
+				let mut extended = [connection::EXTENSIONS, &data].concat();
+				extended[connection::EXTENSIONS.len()] &= !connection::MULTIPATH_MODE;
 				seeds.push(Seed { target, data: extended });
 				// The extensions' run that negotiates multipath, whose injected datagrams carry ECN
 				let mut multipath = [connection::EXTENSIONS, &data].concat();
@@ -590,6 +592,11 @@ mod tests {
 				}
 				let data = std::fs::read(&path).expect("could not read a regression input");
 				target(&data);
+				// The plain run negotiates multipath since the many-path route landed, and the
+				// inputs found before then crashed the one-path route, so each replays on both
+				if *name == "connection" && !data.starts_with(connection::EXTENSIONS) {
+					connection::connection_on_one_path(&data);
+				}
 			}
 		}
 	}

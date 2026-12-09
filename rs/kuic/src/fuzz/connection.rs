@@ -1009,12 +1009,27 @@ fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 /// written, at the offset it was written to, except on the streams and datagrams a
 /// corrupted or injected packet carried.
 pub fn connection(data: &[u8]) -> bool {
+	run(data, true)
+}
+
+/// [`connection`] with the plain ops on the one-path route, where they ran before they negotiated
+/// multipath, so the regressions found there still replay there
+#[cfg(test)]
+pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
+	run(data, false)
+}
+
+/// [`connection`], negotiating multipath in the plain run when `plain_multipath`
+fn run(data: &[u8], plain_multipath: bool) -> bool {
 	let extended = data.strip_prefix(EXTENSIONS);
 	let mut u = Unstructured::new(extended.unwrap_or(data));
 	let mode = extended.and_then(|_| u.arbitrary::<u8>().ok());
 	let mut pair = Pair::with_variant(Variant {
 		extensions: extended.is_some(),
-		multipath: extended.is_none() || mode.is_some_and(|mode| mode & MULTIPATH_MODE != 0),
+		multipath: match mode {
+			Some(mode) => mode & MULTIPATH_MODE != 0,
+			None => extended.is_none() && plain_multipath,
+		},
 	});
 	if let Some(mode) = mode
 		&& mode & 4 != 0
