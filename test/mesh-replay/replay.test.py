@@ -344,6 +344,88 @@ class KnownTest(unittest.TestCase):
         self.assertNotIn("known", fresh)
 
 
+class HungryTest(unittest.TestCase):
+    """Who `hungry` counts unfed: a's reader follows b's one broadcast, and a publishes none."""
+
+    def run_of(self, shows):
+        run = SimpleNamespace(
+            script=SimpleNamespace(stall=3.0, known=[]),
+            broadcasts=1,
+            follow=0,
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.relays = {}
+        for name in "ab":
+            relay = replay.Relay.__new__(replay.Relay)
+            relay.run, relay.name = run, name
+            relay.proc = SimpleNamespace(alive=True)
+            relay.publisher = SimpleNamespace(alive=True)
+            relay.readout = replay.ReaderLog(Path("/nonexistent"))
+            relay.announced = lambda: shows
+            run.relays[name] = relay
+        # a publishes nothing, so b's reader owes no read.
+        run.relays["a"].paths = lambda: []
+        run.readers = lambda: replay.Run.readers(run)
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        run.baseline = lambda kind: kind == "start"
+        return run
+
+    def status(self, run, ms, online, last):
+        paths = {"replay/b/0": {"online": online, "groups": 1, "last": last}}
+        run.relays["a"].readout.apply({"ms": ms, "event": "status", "paths": paths})
+
+    def event(self, run, name, restored, now):
+        unfed, unrouted = replay.Run.hungry(run, now, restored)
+        report = {"name": name, "kind": name}
+        replay.Run.check(run, report, unfed, unrouted)
+        return unfed, unrouted, report.get("violations", [])
+
+    def test_an_online_follow_stalled_across_events_fails_where_it_began(self):
+        # Its relay stopped showing the broadcast, or stopped answering, yet the follow still holds
+        # it online and reads nothing: a stall no later event clears.
+        for shows in (set(), None):
+            with self.subTest(shows=shows):
+                run = self.run_of(shows)
+                self.status(run, 120_000, True, 100_000)
+                unfed, unrouted, violations = self.event(run, "kill", 110.0, 120.0)
+                self.assertEqual([(v["check"], v["kind"]) for v in violations], [("unfed", "starved")])
+                self.assertEqual(unfed[0]["since_s"], 20.0)
+                self.assertEqual(len(unrouted), 0 if shows is None else 1)
+                # Unread through the next event: carried, measured from its last read, counted once.
+                self.status(run, 160_000, True, 100_000)
+                unfed, _, violations = self.event(run, "reopen-link", 150.0, 160.0)
+                self.assertEqual((violations[0]["began"], unfed[0]["since_s"]), ("kill", 60.0))
+                self.assertEqual([v["event"] for v in run.violations], ["kill"])
+                # Reading again, it is fed.
+                self.status(run, 171_000, True, 170_500)
+                self.assertEqual(self.event(run, "roll", 165.0, 171.0)[2], [])
+
+    def test_a_reader_nothing_owes_a_read_is_not_unfed(self):
+        # Offline and not shown: unrouted, which only the start fails.
+        run = self.run_of(set())
+        self.status(run, 120_000, False, 100_000)
+        unfed, unrouted, _ = self.event(run, "kill", 110.0, 120.0)
+        self.assertEqual((unfed, unrouted), ([], [{"reader": "a", "path": "replay/b/0"}]))
+        # Offline behind a relay that did not answer: nothing is known of its route.
+        run = self.run_of(None)
+        self.status(run, 120_000, False, 100_000)
+        self.assertEqual(self.event(run, "kill", 110.0, 120.0)[:2], ([], []))
+        # Online, but its relay or its source is down, or its source stopped publishing.
+        for down in ("a.proc", "b.proc", "b.publisher"):
+            with self.subTest(down=down):
+                run = self.run_of({"replay/b/0"})
+                self.status(run, 120_000, True, 100_000)
+                relay, proc = down.split(".")
+                setattr(run.relays[relay], proc, SimpleNamespace(alive=False))
+                self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
+        # Shown, online, and read within `stall` since the fault ended.
+        run = self.run_of({"replay/b/0"})
+        self.status(run, 120_000, True, 118_000)
+        self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
+
+
 class ProcTest(unittest.TestCase):
     def test_only_an_exit_the_run_did_not_ask_for_is_a_death(self):
         log = Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "proc.log"
