@@ -102,17 +102,22 @@ class Negotiated(unittest.TestCase):
         self.assertIsNone(kuic.one_path(LEASE))
 
     def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
-        result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1100)})
+        result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})
         row = result["endpoint_handshake::plaintext_negotiated"]
         self.assertEqual(row.paired.head, 1005)
         self.assertEqual(row.bound, "paired (below)")
         self.assertFalse(row.miss)
         self.assertIsNone(result["endpoint_handshake::plaintext"].paired)
 
-    def test_a_negotiated_row_is_not_held_to_the_merge_base(self):
-        # Ten times its base and its pair: reported while the budget is unset
-        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED: (1000, 10_000)})
+    def test_a_negotiated_row_is_held_to_its_pair_not_the_merge_base(self):
+        # Ten times its base, and within the budget of its pair at the head
+        result = self.judge({LEASE: (1000, 10_000), LEASE_NEGOTIATED: (1000, 10_800)})
         self.assertFalse(result["receive_lease_counted_negotiated[read/streams_1/packets_2]"].miss)
+
+    def test_a_negotiated_row_over_the_budget_misses(self):
+        result = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1081)})
+        self.assertTrue(result["endpoint_handshake::plaintext_negotiated"].miss)
+        self.assertFalse(result["endpoint_handshake::plaintext"].miss)
 
     def test_a_negotiated_row_without_its_pair_is_refused(self):
         with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
@@ -131,7 +136,9 @@ class Negotiated(unittest.TestCase):
         counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
         text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
-        self.assertIn("| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% |", text)
+        self.assertIn(
+            "| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% | ≤ +8.00% | ok |", text
+        )
 
 
 class Hardware(unittest.TestCase):

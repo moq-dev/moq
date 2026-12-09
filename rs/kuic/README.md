@@ -158,7 +158,7 @@ Until the path lifecycle lands, a path limit over one is refused, and the many-p
 `PATH_ACK_RECEIVE_TIMESTAMPS` ([draft-ietf-quic-receive-ts-03](https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html) section 5) acknowledges its ranges and drops its timestamps, and neither end emits receive timestamps on the many-path route yet.
 
 `just rs kuic-many` runs kuic's tests again with both ends setting a limit of one path, so every test that does not opt out also runs the many-path route; one that cannot keeps one path (`tests::util::one_path`) and says why.
-The many-path route's cost is counted by the `*_negotiated` bench rows, which `just bench-kuic count` compares with the one-path rows of the same workload at the head (`bench/README.md`).
+The many-path route's cost is counted by the `*_negotiated` bench rows, which `just bench-kuic count` compares with the one-path rows of the same workload at the head (`bench/README.md`): at a limit of one path, a negotiated connection may cost at most 8% more per packet and 8% more per handshake than one that did not negotiate.
 
 ### ACK frequency
 

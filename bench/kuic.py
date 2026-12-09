@@ -34,9 +34,11 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
 # A `*_negotiated` row counts a connection that negotiated multipath, on its own budget rather than
-# ROW_BOUND: it is compared at the head with the one-path row of its workload, the row named without
-# `_negotiated`. The maintainer has not set that budget yet (quest/m3/quic-multipath/many-route.md),
-# so its ratio is reported, not judged.
+# ROW_BOUND: it may cost at most this much more than the one-path row of its workload at the head,
+# the row named without `_negotiated`. The maintainer set 8% per packet and 8% per handshake at a
+# path limit of one (moq-dev/moq#11208, 2026-12-09); the path lifecycle proposes the figure for a
+# limit of four.
+NEGOTIATED_BOUND = 0.08
 NEGOTIATED = "_negotiated"
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
@@ -297,6 +299,8 @@ def rows(report, touched):
         row.paired = by_name.get(paired)
         if row.paired is None or row.paired.head is None:
             raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
+        # Compared as a difference, so exactly the budget is inside it.
+        row.miss = row.head - row.paired.head > NEGOTIATED_BOUND * row.paired.head
     return result
 
 
@@ -794,14 +798,17 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
     if negotiated:
         lines += [
             "",
-            "#### Negotiated multipath (head, against the one-path row; budget unset, reported)",
+            "#### Negotiated multipath (head, against the one-path row)",
             "",
-            "| row | one-path | negotiated | ratio |",
-            "|---|---:|---:|---:|",
+            "| row | one-path | negotiated | ratio | bound | |",
+            "|---|---:|---:|---:|---|---|",
         ]
         for r in negotiated:
             ratio = pct(change(r.paired.head, r.head))
-            lines.append(f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} |")
+            lines.append(
+                f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
+                f"≤ {pct(NEGOTIATED_BOUND)} | {'**miss**' if r.miss else 'ok'} |"
+            )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
         for name, (a, b) in sorted(sizes.items()):
