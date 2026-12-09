@@ -98,7 +98,7 @@ becoming a remote panic once other paths exist
 the per-path state on the one-path route
 ([the path route](https://github.com/moq-dev/moq/pull/10967),
 [number spaces](https://github.com/moq-dev/moq/pull/11158), and
-[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)).
+[connection IDs and ack frequency](https://github.com/moq-dev/moq/pull/11159)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
 its test providers in `per_path`.
@@ -285,10 +285,6 @@ moq-lite change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - the last piece split out of this PR
 
 ## Related
 

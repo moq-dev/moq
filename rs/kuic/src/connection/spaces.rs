@@ -14,7 +14,8 @@ use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
 	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, cid_queue::CidQueue, congestion,
-	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet, shared::IssuedCid,
+	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
+	shared::IssuedCid,
 };
 
 /// What a connection keeps per encryption level, whatever path its packets take
@@ -432,7 +433,8 @@ pub(crate) struct Retransmits {
 	pub(super) stream_data_blocked: FxHashSet<StreamId>,
 	pub(super) crypto: VecDeque<frame::Crypto>,
 	pub(super) new_cids: Vec<IssuedCid>,
-	pub(super) retire_cids: Vec<u64>,
+	/// Each retired remote CID, by its path and sequence number
+	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
@@ -455,7 +457,8 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
-	pub(super) fn retire_cids(&mut self, cids: Range<u64>) -> Result<(), TransportError> {
+	/// Queue the retirement of the peer's `cids` on `path`
+	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		let num = cids.end.saturating_sub(cids.start);
 		if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
@@ -464,7 +467,7 @@ impl Retransmits {
 			));
 		}
 
-		self.retire_cids.extend(cids);
+		self.retire_cids.extend(cids.map(|seq| (path, seq)));
 		Ok(())
 	}
 

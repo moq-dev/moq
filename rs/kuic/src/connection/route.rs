@@ -34,6 +34,10 @@ pub(crate) trait Route: Sized + 'static {
 	/// The path's ID on the wire
 	fn id(path: Self::Path) -> PathId;
 
+	/// The path `id` names, or `None` where this route cannot hold it: on the one-path route, any
+	/// but path 0
+	fn path(id: PathId) -> Option<Self::Path>;
+
 	/// The path carrying data
 	fn data_path(conn: &Conn<Self>) -> Self::Path;
 
@@ -64,6 +68,10 @@ pub(crate) trait Paths<P, T>: Index<P, Output = T> + IndexMut<P> {
 	fn fold<B>(&self, init: B, f: impl FnMut(B, &T) -> B) -> B;
 	/// [`Self::fold`]'s counterpart that changes each value
 	fn for_each_mut(&mut self, f: impl FnMut(&mut T));
+	/// Each path with its value to change, in path order
+	fn iter_mut<'a>(&'a mut self) -> impl Iterator<Item = (P, &'a mut T)>
+	where
+		T: 'a;
 }
 
 /// A connection with one path
@@ -81,6 +89,11 @@ impl Route for One {
 	#[inline(always)]
 	fn id(_: OnlyPath) -> PathId {
 		PathId::ZERO
+	}
+
+	#[inline(always)]
+	fn path(id: PathId) -> Option<OnlyPath> {
+		(id == PathId::ZERO).then_some(OnlyPath)
 	}
 
 	#[inline(always)]
@@ -164,6 +177,14 @@ impl<T> Paths<OnlyPath, T> for OnePath<T> {
 	#[inline(always)]
 	fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
 		f(&mut self.0)
+	}
+
+	#[inline(always)]
+	fn iter_mut<'a>(&'a mut self) -> impl Iterator<Item = (OnlyPath, &'a mut T)>
+	where
+		T: 'a,
+	{
+		std::iter::once((OnlyPath, &mut self.0))
 	}
 }
 
