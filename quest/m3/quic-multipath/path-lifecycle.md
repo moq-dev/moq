@@ -242,10 +242,13 @@ Verify:
   `just test interop --all`, which shows the unnegotiated wire unchanged.
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off, and the `*_negotiated` rows at limits of one and four
-  within the budget the maintainer set on the many-path route's PR, which
-  `bench/kuic.py` checks against each row's paired one-path row at the
-  head instead of the merge-base bound (the many-path route). This PR is the first to count a limit of four, so
-  it proposes that handshake figure from its counts for the maintainer to
+  within the budget the maintainer set on the many-path route's PR (8% per
+  packet and 8% per handshake at a limit of one path, decided 2026-12-09;
+  rejected: 6% per packet and per handshake), which `bench/kuic.py` checks
+  against each row's paired one-path row at the head instead of the
+  merge-base bound (the many-path route). This PR is the first to count a
+  limit of four, so it proposes that handshake figure from its counts for
+  the maintainer to
   set, as the many-path route's PR does the rest (measure first, decided
   2026-12-09), and writes it into `rs/kuic/README.md`.
 - Its own tests, on the seeded sim with mocked time and bufferbloat-shaped

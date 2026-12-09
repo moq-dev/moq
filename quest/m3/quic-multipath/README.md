@@ -130,9 +130,12 @@ and an outside review of both):
   for its own quest (rejected: a chain adding a route per landed
   extension; one route per combination).
 - **Negotiated, one path open.** ✅ the many-path route, with its own
-  measured budget, and three fixes to PR 9897: one connection ID per
-  unopened path, topped up when the path opens; no heap allocation per
-  reset token; and the route taken at authenticated handshake completion
+  measured budget: 8% per packet and 8% per handshake over the paired
+  one-path row at a limit of one path (decided 2026-12-09 on
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208);
+  rejected: 6% per packet and per handshake), and three fixes to PR 9897: one connection ID per
+  unopened path, topped up when the path opens; no heap allocation per reset
+  token; and the route taken at authenticated handshake completion
   on both sides, never on the server's first packet (rejected: holding
   that case to the 1% bound; a third route).
 - **Cargo feature.** ✅ none (rejected: a feature on by default; off by
