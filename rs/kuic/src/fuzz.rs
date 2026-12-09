@@ -438,6 +438,13 @@ pub fn seeds() -> Vec<Seed> {
 			if target == "connection" {
 				let extended = [connection::EXTENSIONS, &data].concat();
 				seeds.push(Seed { target, data: extended });
+				// The extensions' run that negotiates multipath, whose injected datagrams carry ECN
+				let mut multipath = [connection::EXTENSIONS, &data].concat();
+				multipath[connection::EXTENSIONS.len()] |= connection::MULTIPATH_MODE;
+				seeds.push(Seed {
+					target,
+					data: multipath,
+				});
 			}
 			seeds.push(Seed { target, data });
 		}

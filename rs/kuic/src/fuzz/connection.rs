@@ -47,22 +47,45 @@ const MAX_WRITE: usize = 16 * 1024;
 /// Each side's connection receive window: four of the largest writes.
 const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
+/// Which run an input gets: from its prefix, and with the extensions from its mode byte
+#[derive(Clone, Copy)]
+struct Variant {
+	/// ACK frequency and receive timestamps on, and datagrams keep their ECN codepoint
+	extensions: bool,
+	/// Both ends set a path limit of one, so the connection moves to the many-path route
+	multipath: bool,
+}
+
+impl Variant {
+	/// The plain ops alone, which negotiate multipath
+	const PLAIN: Self = Self {
+		extensions: false,
+		multipath: true,
+	};
+}
+
+/// The mode bit that has the extensions' run negotiate multipath too, which the checked-in
+/// regressions leave clear
+pub(super) const MULTIPATH_MODE: u8 = 0x80;
+
 /// `side`'s transport: a receive window a few writes fill, so leases that wait spend it and the
 /// stuck-window eviction runs.
 ///
-/// Without the extensions both ends negotiate multipath at a limit of one path, so the route
-/// change and the many-path route take the injected and reordered packets. With them the client
-/// asks for receive timestamps, which multipath refuses on a client, and sets no path limit,
-/// while the server sets both, as a multipath relay may: its one-path connections stay fuzzed
-/// with timestamps.
-fn transport(side: Side, extensions: bool) -> transport::Config {
+/// With multipath both ends set a limit of one path, so the route change and the many-path route
+/// take the injected and reordered packets. With the extensions the server asks for receive
+/// timestamps and sets a path limit, as a multipath relay may. Its client asks for receive
+/// timestamps and sets no limit, so the one-path connections stay fuzzed with timestamps, unless
+/// it negotiates multipath, which refuses receive timestamps on a client.
+fn transport(side: Side, variant: Variant) -> transport::Config {
 	let mut transport = transport::Config::default();
 	transport.limits.receive_window = NonZeroU64::new(RECEIVE_WINDOW.into());
-	if extensions {
+	if variant.extensions {
 		transport.ack_frequency = Some(Default::default());
-		transport.receive_timestamps = std::num::NonZeroU32::new(16);
+		if side.is_server() || !variant.multipath {
+			transport.receive_timestamps = std::num::NonZeroU32::new(16);
+		}
 	}
-	transport.max_paths = (!extensions || side.is_server()).then_some(std::num::NonZeroU8::MIN);
+	transport.max_paths = (variant.multipath || side.is_server()).then_some(std::num::NonZeroU8::MIN);
 	transport
 }
 
@@ -239,10 +262,10 @@ struct Peer {
 }
 
 impl Peer {
-	fn new(side: Side, port: u16, extensions: bool) -> Self {
+	fn new(side: Side, port: u16, variant: Variant) -> Self {
 		let server = side.is_server().then(|| {
 			let mut config = Plaintext::server();
-			config.transport = transport(side, extensions);
+			config.transport = transport(side, variant);
 			config
 		});
 		// A fixed seed per side keeps connection IDs and packet number skips stable across
@@ -267,7 +290,7 @@ impl Peer {
 			datagrams_received: HashSet::new(),
 			forged_streams: HashSet::new(),
 			forged_datagrams: HashSet::new(),
-			multipath: !extensions,
+			multipath: variant.multipath,
 		}
 	}
 
@@ -349,6 +372,9 @@ struct Wire {
 	/// Whether datagrams keep the ECN codepoint they were sent with, so ECN validation passes and
 	/// a later CE mark reaches congestion control; the plain ops' runs strip it, as they always did.
 	ecn: bool,
+	/// Whether injected datagrams arrive with an ECN codepoint too, which only a run that
+	/// negotiates multipath with the extensions gives them, so no checked-in regression changes
+	mark_injected: bool,
 }
 
 impl Wire {
@@ -376,24 +402,25 @@ impl Wire {
 impl Pair {
 	/// A client and server with a connection mid-handshake.
 	fn new() -> Self {
-		Self::with_extensions(false)
+		Self::with_variant(Variant::PLAIN)
 	}
 
-	fn with_extensions(extensions: bool) -> Self {
+	fn with_variant(variant: Variant) -> Self {
 		let mut pair = Self {
 			now: Instant::ZERO.saturating_add(Duration::from_secs(1)),
-			client: Peer::new(Side::Client, 4433, extensions),
-			server: Peer::new(Side::Server, 4434, extensions),
+			client: Peer::new(Side::Client, 4433, variant),
+			server: Peer::new(Side::Server, 4434, variant),
 			sent: HashMap::new(),
 			wire: Wire {
 				capture: None,
 				rules: Rules::new(),
-				ecn: extensions,
+				ecn: variant.extensions,
+				mark_injected: variant.extensions && variant.multipath,
 			},
 		};
 
 		let mut config = Plaintext::client();
-		config.transport = transport(Side::Client, extensions);
+		config.transport = transport(Side::Client, variant);
 		let (ch, conn) = pair
 			.client
 			.endpoint
@@ -765,10 +792,12 @@ impl Pair {
 					Who::Client => self.server.addr,
 					Who::Server => self.client.addr,
 				};
+				let marks = [EcnCodepoint::Ect0, EcnCodepoint::Ect1, EcnCodepoint::Ce];
+				let ecn = self.wire.mark_injected.then(|| marks[data.len() % marks.len()]);
 				self.peer(to).inbound.push_back(Inbound {
 					data: BytesMut::from(&data[..]),
 					remote,
-					ecn: None,
+					ecn,
 					tampered: Some(0),
 				});
 			}
@@ -981,10 +1010,13 @@ fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 /// corrupted or injected packet carried.
 pub fn connection(data: &[u8]) -> bool {
 	let extended = data.strip_prefix(EXTENSIONS);
-	let mut pair = Pair::with_extensions(extended.is_some());
 	let mut u = Unstructured::new(extended.unwrap_or(data));
-	if extended.is_some()
-		&& let Ok(mode) = u.arbitrary::<u8>()
+	let mode = extended.and_then(|_| u.arbitrary::<u8>().ok());
+	let mut pair = Pair::with_variant(Variant {
+		extensions: extended.is_some(),
+		multipath: extended.is_none() || mode.is_some_and(|mode| mode & MULTIPATH_MODE != 0),
+	});
+	if let Some(mode) = mode
 		&& mode & 4 != 0
 	{
 		extensions::perturb_handshake(&mut pair, mode);
