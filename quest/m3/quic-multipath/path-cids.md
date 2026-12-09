@@ -56,10 +56,12 @@ with one.
 
 It changes no behavior, so verify it as the path route does: the whole kuic
 suite and every drill mutation, `one_path_layout`, and no counted row more
-than 1% over the merge-base with hardware counters against A/A copies. The
+than 1% over the merge-base (`just bench-kuic count`, per `rs/kuic/AGENTS.md`;
+hardware counters run before release and in the planned nightly series, not per
+PR). The
 outside review is a behavior-equivalence review of connection ID issue,
 rotation, retirement, stateless reset tokens, and ACK_FREQUENCY.
 
 ## Hosts
 
-- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+- linux - acceptance counts instructions under Valgrind

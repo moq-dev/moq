@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Measure a kuic change against its merge-base, as rs/kuic/AGENTS.md's Performance rule asks.
+"""Measure a kuic change against a base commit (see rs/kuic/AGENTS.md and bench/README.md).
 
-    bench/kuic.py count   [--base REV]   # instructions of every counted row, and their bounds
+    bench/kuic.py count   [--base REV]   # per-PR instruction counts of every counted row, and their bounds
     bench/kuic.py compare [--base REV] [--hardware] [--copies N] [--repetitions N] [--cpu N]
 
 The head is this checkout's working tree; the base defaults to its merge-base with origin/main.
-`compare` adds the benches' code size and, when a count or `.text` moved (or with `--hardware`),
-the hardware pass: cycles and instruction-cache refills per instruction under `perf stat`, time
-per iteration from normal Criterion runs, and the paired QUIC relay rounds, each against the
-A/A spread over copies of both sides' binaries. It prints the Markdown a PR pastes under
-`## Validation` and exits 1 on a miss, or 2 on a number it refuses to stand behind.
+`count` is what PRs run under `rs/kuic/AGENTS.md`. `compare` adds the benches' code size and,
+when a count or `.text` moved (or unconditionally with `--hardware`, as planned nightly and
+pre-release runs do), the hardware pass: cycles and instruction-cache refills per instruction
+under `perf stat`, each against the A/A spread over copies of both sides' binaries, time per call
+from `swole bench`'s paired change against its noise floor, and the paired QUIC relay rounds
+against their A/A. It prints the Markdown table and exits 1 on a miss, or 2 on a number it
+refuses to stand behind.
 """
 
 import argparse
@@ -28,14 +30,15 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "kuic"
 TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
-# The bounds rs/kuic/AGENTS.md sets, in one place.
+# Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
-# Rows of benches that run no connection code, by name prefix, and the sources each measures: they
-# move only when the change touched those sources, or what builds them, and are then held to ROW_BOUND.
+# Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
+# measures: they move only when the change touched those sources, or what builds them, and are
+# then held to ROW_BOUND.
 CONTROLS = {
-    "schedule/": ("rs/kuic/src/connection/streams/schedule.rs",),
-    "sent_packets/": (
+    "streams.rs::schedule::": ("rs/kuic/src/connection/streams/schedule.rs",),
+    "sent_packets.rs::": (
         "rs/kuic/src/connection/sent_packets.rs",
         "rs/kuic/src/connection/slots.rs",
         "rs/kuic/src/connection/spaces.rs",
@@ -57,15 +60,21 @@ AA_LIMIT = 0.15
 # Repetitions of one binary agreed within 0.6% on a quiet host; wider means something disturbed them.
 REPEAT_LIMIT = 0.03
 
-# The rows the hardware pass runs (rs/kuic/AGENTS.md): (bench target, Criterion id).
-COUNTER_ROWS = (
-    ("receive", "receive_lease/read/streams_256/packets_16"),
-    ("streams", "send_write_counted/streams_1/bytes_16384"),
-    ("streams", "send_write_size/streams_1/bytes_64"),
-    ("endpoint", "endpoint_handshake/plaintext"),
+# The targets the hardware pass counts under `perf stat`. swole's harness runs no single row outside
+# swole (kixel-ai/swole#276), so a run with no arguments calls each of the target's rows once after
+# its setup: a count holds every row and setup, and compares only as a ratio between copies.
+COUNTER_TARGETS = ("receive", "streams", "endpoint")
+# The rows `swole bench` times paired (bench/README.md), by swole name.
+TIMING_ROWS = tuple(
+    f"rs/kuic/benches/{name}"
+    for name in (
+        "receive.rs::receive_lease[read/streams_256/packets_16]",
+        "streams.rs::send_write_counted[streams_1/bytes_16384]",
+        "streams.rs::send_write_size[streams_1/bytes_64]",
+        "endpoint.rs::endpoint_handshake::plaintext",
+        "streams.rs::connection_blocked[live_64/churn_256]",
+    )
 )
-# Criterion times only its routine, so the timing runs can also take the blocked-writer row.
-TIMING_ROWS = COUNTER_ROWS + (("streams", "connection_blocked/live_64/churn_256"),)
 # User space only, no more than the five counters the measurement host has free. AMD's refill
 # events, since the generic L1-icache-load-misses differed by up to 13% between identical copies.
 EVENTS = ("instructions:u", "cycles:u", "branch-misses:u", "ic_cache_fill_l2:u", "ic_cache_fill_sys:u")
@@ -225,15 +234,17 @@ def count(sides, scratch):
     return rows(json.loads(report.read_text()), touched_controls(sides.changed))
 
 
-def criterion_id(name):
-    """The Criterion id of a row swole names by its function's path.
+def row_id(name):
+    """A swole row name without its target's path: `streams.rs::schedule::pop[groups_1_queued_1]`
+    is `schedule::pop[groups_1_queued_1]`."""
+    return name.split("::", 1)[1]
 
-    `.../streams.rs::benches::bench_write_size::send_write_size::window_64k[bytes_64]` is
-    `send_write_size/window_64k/bytes_64`; a `c.bench_function` row's last segment is its whole id.
-    """
-    path = name.split("::")[1:]
-    last = re.sub(r"\[(.*)\]$", r"/\1", path[-1])
-    return last if len(path) < 2 or path[-2] == "benches" else f"{path[-2]}/{last}"
+
+def local(name):
+    """A swole row name from its target's file on: `rs/kuic/benches/streams.rs::schedule::pop[...]`
+    is `streams.rs::schedule::pop[...]`."""
+    path, rest = name.split("::", 1)
+    return f"{path.rsplit('/', 1)[-1]}::{rest}"
 
 
 def target(name):
@@ -247,7 +258,7 @@ def rows(report, touched):
     for name, sides in sorted(report["benchmarks"].items()):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
-        control = next((prefix for prefix in CONTROLS if criterion_id(name).startswith(prefix)), None)
+        control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
         if row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"
         elif control and control not in touched:
@@ -263,12 +274,12 @@ def rows(report, touched):
     return result
 
 
-def callgrind(binaries, bench, row, scratch):
-    """Per-function instructions of one run of `row` on each side, by Callgrind, largest changes first."""
+def callgrind(binaries, bench, scratch):
+    """Per-function instructions of one run of `bench` on each side, by Callgrind, largest changes first."""
     profile = {}
     for side, binary in binaries.items():
         out = scratch / f"callgrind.{side}.{bench}"
-        # Without --bench, Criterion runs the row once, as a test: the same work on each side.
+        # With no arguments, swole's harness calls each row once after its setup: the same work on each side.
         run(
             [
                 "nix",
@@ -281,8 +292,6 @@ def callgrind(binaries, bench, row, scratch):
                 "--quiet",
                 f"--callgrind-out-file={out}",
                 binary,
-                "--exact",
-                row,
             ],
             stdout=subprocess.DEVNULL,
             cwd=ROOT,
@@ -455,11 +464,11 @@ class Watch:
         return f" ({'; '.join(parts)})" if parts else ""
 
 
-def perf_stat(binary, events, args, cpu, scratch):
+def perf_stat(binary, events, cpu, scratch):
     """One pinned `perf stat` run's counts by event, refusing any event the kernel multiplexed."""
     out = scratch / "perf.csv"
     subprocess.run(
-        ["perf", "stat", "-x,", "-o", str(out), "-e", ",".join(events), "--", str(binary), *args],
+        ["perf", "stat", "-x,", "-o", str(out), "-e", ",".join(events), "--", str(binary)],
         check=True,
         stdout=subprocess.DEVNULL,
         preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
@@ -538,10 +547,10 @@ def check_events():
 
 
 def counters(sets, cpu, repetitions, scratch, watch):
-    """Cycles, refills, and branch misses per instruction for every counter row, A/A'd over the copies."""
+    """Cycles, refills, and branch misses per instruction for every counter target, A/A'd over the copies."""
     figures = []
-    for bench, row in COUNTER_ROWS:
-        args = ["--bench", "--profile-time", "2", "--exact", row]
+    for bench in COUNTER_TARGETS:
+        row = f"{bench} (every row once)"
         runs = {i: [] for i in range(len(sets))}
         reported = {}
         for repetition in range(repetitions):
@@ -549,10 +558,10 @@ def counters(sets, cpu, repetitions, scratch, watch):
             order = list(range(len(sets)))
             order = order[repetition % len(order) :] + order[: repetition % len(order)]
             for i in order:
-                runs[i].append(perf_stat(sets[i][1][bench], EVENTS, args, cpu, scratch))
+                runs[i].append(perf_stat(sets[i][1][bench], EVENTS, cpu, scratch))
         for i, (_, binaries) in enumerate(sets):
-            # A fixed-duration pass runs its own number of iterations, so it counts its own instructions.
-            reported[i] = perf_stat(binaries[bench], REPORTED + ("instructions:u",), args, cpu, scratch)
+            # A pass of its own, so it counts its own instructions.
+            reported[i] = perf_stat(binaries[bench], REPORTED + ("instructions:u",), cpu, scratch)
         log(f"counted {row}")
         per = {
             "cycles/instruction": lambda c: c["cycles:u"] / c["instructions:u"],
@@ -598,38 +607,56 @@ def side_figure(row, metric, sets, medians, judged, watch):
     return figure
 
 
-def timing(sets, cpu, scratch, watch):
-    """Criterion's thread-CPU estimate per iteration, every copy, base and head alternating."""
+@dataclass
+class Timed:
+    """One row's time per call, `swole bench`'s paired change judged against its noise floor."""
+
+    row: str
+    base: float  # median nanoseconds per call
+    head: float
+    change: float  # head/base
+    lower: float
+    upper: float
+    verdict: str  # swole's: unchanged, slower, or faster
+
+    @property
+    def miss(self):
+        return self.verdict == "slower"
+
+
+def timing(sides, env, scratch):
+    """Each timing row's paired change, from one `swole bench` of the counted base against the head."""
+    rows = scratch / "timing-rows.txt"
+    rows.write_text("".join(f"{name}\n" for name in TIMING_ROWS))
+    report = scratch / "timing.json"
+    targets = sorted({target(name) for name in TIMING_ROWS})
+    command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
+    command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
+    command += ["--features", f"{PACKAGE}/fuzz", *(arg for name in targets for arg in ("--bench", name))]
+    # swole leases its own core and times both sides in pairs; the head is this checkout.
+    run(command, stdout=sys.stderr, env=env)
+    return timed(json.loads(report.read_text()))
+
+
+def timed(report):
     figures = []
-    order = [
-        i
-        for pair in zip(*([i for i, (s, _) in enumerate(sets) if s == side] for side in ("base", "head")))
-        for i in pair
-    ]
-    for bench, row in TIMING_ROWS:
-        estimates = {}
-        for i in order:
-            home = scratch / f"criterion-{i}"
-            shutil.rmtree(home, ignore_errors=True)
-            subprocess.run(
-                [str(sets[i][1][bench]), "--bench", "--exact", row],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                env=dict(os.environ, CRITERION_HOME=str(home)),
-                preexec_fn=lambda: os.sched_setaffinity(0, {cpu}),
+    for name in TIMING_ROWS:
+        benchmark = report["benchmarks"].get(name)
+        change = (benchmark or {}).get("change")
+        if change is None or "verdict" not in change:
+            raise Refused(f"swole bench paired no change with a verdict for {name}")
+        figures.append(
+            Timed(
+                row_id(name),
+                benchmark["base"]["time"]["value"],
+                benchmark["head"]["time"]["value"],
+                change["value"],
+                change["lower"],
+                change["upper"],
+                change["verdict"],
             )
-            estimates[i] = criterion_estimate(home)
-        log(f"timed {row}")
-        figures.append(side_figure(row, "time/iteration (ns)", sets, estimates, judged=True, watch=watch))
+        )
     return figures
-
-
-def criterion_estimate(home):
-    found = list(home.glob("**/new/estimates.json"))
-    if len(found) != 1:
-        raise Refused(f"Criterion left {len(found)} estimates under {home}, not one")
-    estimates = json.loads(found[0].read_text())
-    return (estimates.get("slope") or estimates["mean"])["point_estimate"]
 
 
 def relay(sides):
@@ -640,7 +667,7 @@ def relay(sides):
 def relay_rounds(base):
     env = dict(os.environ, BENCH_TRANSPORTS="quic")
     # run.sh measures the checkout it lives in, which is the head's.
-    result = subprocess.run([Path.cwd() / "bench/run.sh", "--relay", base], env=env, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run([Path.cwd() / "bench/run.sh", base], env=env, stdout=subprocess.PIPE, text=True)
     sys.stderr.write(result.stdout)
     if result.returncode:
         raise Refused(f"the relay rounds failed (exit {result.returncode}); see above")
@@ -732,7 +759,7 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
         for r in moved:
             delta = pct(change(r.base, r.head)) if r.base and r.head is not None else ""
             lines.append(
-                f"| {target(r.name)}: {criterion_id(r.name)} | {r.base or ''} | {r.head or ''} | {delta} | "
+                f"| {target(r.name)}: {row_id(r.name)} | {r.base or ''} | {r.head or ''} | {delta} | "
                 f"{r.bound} | {'**miss**' if r.miss else 'ok'} |"
             )
     else:
@@ -755,6 +782,19 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             lines.append(
                 f"| {f.row} | {f.metric} | {statistics.median(f.base):.4g} | {statistics.median(f.head):.4g} | "
                 f"{pct(f.change)} | ±{f.noise:.2%} | {verdict} |"
+            )
+        lines += [
+            "",
+            "#### Time per call (`swole bench`, paired)",
+            "",
+            "| row | base ns | head ns | change | 95% interval | verdict |",
+            "|---|---:|---:|---:|---:|---|",
+        ]
+        for t in hardware["timed"]:
+            verdict = f"**{t.verdict}**" if t.miss else t.verdict
+            lines.append(
+                f"| {t.row} | {t.base:.4g} | {t.head:.4g} | {pct(t.change - 1)} | "
+                f"{pct(t.lower - 1)} to {pct(t.upper - 1)} | {verdict} |"
             )
     elif sizes:
         lines += ["", "Hardware: skipped, since no count and no `.text` moved."]
@@ -812,12 +852,10 @@ def main(argv=None):
         both = [name for name in TARGETS if name in binaries.get("base", {}) and name in binaries.get("head", {})]
         for bench in sorted({target(r.name) for r in missed} & set(both)):
             # The bench's worst miss stands for it: one Callgrind run a side takes a while.
-            worst = max((r for r in missed if target(r.name) == bench), key=lambda r: change(r.base, r.head))
-            row = criterion_id(worst.name)
             attribution.append(
                 (
-                    f"Instructions by function, one run of {bench}: {row} (Callgrind)",
-                    callgrind({s: binaries[s][bench] for s in ("base", "head")}, bench, row, scratch),
+                    f"Instructions by function, one run of every {bench} row (Callgrind)",
+                    callgrind({s: binaries[s][bench] for s in ("base", "head")}, bench, scratch),
                 )
             )
         if args.mode == "compare":
@@ -831,10 +869,17 @@ def main(argv=None):
                 log(f"hardware pass on CPU {cpu}, its SMT siblings {sorted(siblings(cpu)) or 'none'} left idle")
                 sets = copies(binaries, args.copies, scratch)
                 watch = Watch(cpu)
-                figures = counters(sets, cpu, args.repetitions, scratch, watch) + timing(sets, cpu, scratch, watch)
-                hardware = dict(cpu=cpu, copies=args.copies, repetitions=args.repetitions, figures=figures)
+                figures = counters(sets, cpu, args.repetitions, scratch, watch)
+                hardware = dict(
+                    cpu=cpu,
+                    copies=args.copies,
+                    repetitions=args.repetitions,
+                    figures=figures,
+                    timed=timing(sides, env, scratch),
+                )
                 relays = relay(sides)
-        if missed or (hardware and any(f.miss for f in hardware["figures"])):
+        hardware_misses = sum(f.miss for f in hardware["figures"] + hardware["timed"]) if hardware else 0
+        if missed or hardware_misses:
             for bench in both:
                 attribution.append(
                     (f"Size by function, {bench} (bytes)", bloat(binaries["base"][bench], binaries["head"][bench]))
@@ -843,7 +888,7 @@ def main(argv=None):
         print(text, end="")
         if args.out:
             args.out.write_text(text)
-        misses = len(missed) + sum(f.miss for f in (hardware or {}).get("figures", [])) + sum(c[5] for c in relays)
+        misses = len(missed) + hardware_misses + sum(c[5] for c in relays)
         if misses:
             log(f"{misses} figure(s) outside their bound")
             return 1

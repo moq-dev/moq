@@ -802,9 +802,10 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 
 	// A reader on lite-07, served from the relay's origin.
 	let reader = crate::origin::Config::new(std::num::NonZeroU64::new(3).unwrap()).produce();
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version.into())

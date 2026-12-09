@@ -51,7 +51,7 @@ Once that first reply is read, the reader has **synced**: a broadcast not
 announced by then is absent rather than late, so a player can say "offline"
 instead of waiting. A relay replies from what it holds now and never waits on
 its own upstreams. moq-lite 05 and later, and moq-transport with the
-[active-count](/draft/moq-active-count) extension, mark exactly where the first
+[namespace-count](/draft/moq-namespace-count) extension, mark exactly where the first
 reply ends. Older versions sync on the peer's answer, or as soon as the
 request is sent, as a best effort. Reading an origin fed by sessions, a reader
 has synced once every current session's first reply is in, so a reconnect

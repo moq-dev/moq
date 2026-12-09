@@ -60,3 +60,7 @@ export error as the guest leaving only if the broadcast already reads as
 closed (`is_closed` in `rs/moq-studio/src/record.rs`), so a departure whose
 track error arrives first marks the recording failed. The studio drops that
 check when it next bumps `moq`.
+
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to settle how the error-first shutdown race resolves without matching on `moq_net::Error` variants (violating `AGENTS.md`) and accounting for `StreamError::Unroutable` after [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) (verify: settled mechanism is recorded in Plan and this wait is deleted).

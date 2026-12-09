@@ -1492,26 +1492,34 @@ mod tests {
 				for index in 0..5 {
 					push(&samples, &mut observer, epoch, ms(2_000 + index * 20), 0.25).await;
 				}
+				// The mute publishes the codec's lookahead as a tail bounded by its own end, then marks
+				// the break.
+				let (ends, frame) = next_frame(&mut track).await;
+				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 200_000));
 				let (ends, frame) = next_frame(&mut track).await;
 				assert_eq!((ends, frame.timestamp.as_micros().unwrap()), (1, 2_000_000));
 
-				let (mut before, mut after, mut ends) = (Vec::new(), Vec::new(), 0);
-				while after.is_empty() {
+				// Everything captured before the mute is heard, its tail included, and nothing during it.
+				let (mut before, mut heard, mut ends) = (Vec::new(), 0, 0);
+				let resumed = loop {
 					match player.read().await.unwrap().expect("the track goes on") {
 						crate::decode::Read::Frame(frame) => {
 							let at = frame.timestamp.as_micros().unwrap();
-							match ends {
-								0 => before.push(at),
-								_ => after.push(at),
+							if at >= 2_000_000 {
+								break at;
 							}
+							before.push(at);
+							heard += crate::Format::F32.as_interleaved_f32(&frame.data, 2).unwrap().len() / 2;
 						}
 						crate::decode::Read::End { .. } => ends += 1,
 						crate::decode::Read::Gap { .. } => panic!("a mute read as loss"),
 					}
-				}
-				assert_eq!(ends, 1);
+				};
+				// The tail's own end, then the mute's.
+				assert_eq!(ends, 2);
 				assert!(before.iter().all(|at| *at < 200_000), "{before:?}");
-				assert_eq!(after[0], 2_000_000);
+				assert_eq!(heard, player.sample_rate() as usize / 10);
+				assert_eq!(resumed, 2_000_000);
 
 				encode_task.abort();
 				assert!(encode_task.await.unwrap_err().is_cancelled());

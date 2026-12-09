@@ -266,20 +266,20 @@ impl Consumer {
 	/// whatever it last declared, since nothing will resolve it anymore.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_state_start(state: &kio::Consumer<TrackState>, waiter: &kio::Waiter) -> Poll<Option<u64>> {
-		let res = state.poll(waiter, |state| match state.start {
+		let res = state.poll(waiter, |state| match state.upstream.start {
 			FeedStart::Pending(_) if state.outcome.aborted().is_none() => Poll::Pending,
 			start => Poll::Ready(start.key()),
 		});
 		match ready!(res) {
 			Ok(start) => Poll::Ready(start),
-			Err(state) => Poll::Ready(state.start.key()),
+			Err(state) => Poll::Ready(state.upstream.start.key()),
 		}
 	}
 
 	/// The narrowest budget an upstream subscription feeding this copy asked (see
 	/// [`Producer::judge_under`]), `None` while none asked one.
 	pub(crate) fn judged_under(&self) -> Option<Duration> {
-		self.with_state(|state| state?.read().judging)
+		self.with_state(|state| state?.read().upstream.judging)
 	}
 
 	/// The upstream publisher's Largest Object, independently of which groups are cached.
@@ -306,7 +306,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_moq_transport_upstream();
 		}
-		self.with_state(|state| state.is_some_and(|state| state.read().moq_transport_upstream))
+		self.with_state(|state| state.is_some_and(|state| state.read().upstream.moq_transport))
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
@@ -379,7 +379,7 @@ impl Consumer {
 				let now = state.cache.pool().now_wall();
 				let res = state.poll_arrival(key, now, grace, waiter);
 				if res.is_pending() {
-					let Some(at) = state.arrivals.folds_at(key, grace) else {
+					let Some(at) = state.production.arrivals.folds_at(key, grace) else {
 						// No later arrival yet: only this wait uses the track's change channel.
 						return Poll::Pending;
 					};
@@ -522,7 +522,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_proven();
 		}
-		self.with_state(|state| state.is_some_and(|state| state.read().proven))
+		self.with_state(|state| state.is_some_and(|state| state.read().upstream.proven))
 	}
 
 	/// The wall clock this track's cache judges ages by.
@@ -634,7 +634,10 @@ impl Consumer {
 		self.with_state(|state| {
 			state.is_some_and(|state| {
 				let state = state.read();
-				state.routes.is_none() && state.minted() && !state.outcome.is_released() && state.feed.is_live()
+				state.routes.is_none()
+					&& state.minted()
+					&& !state.outcome.is_released()
+					&& state.upstream.feed.is_live()
 			})
 		})
 	}
@@ -815,11 +818,11 @@ impl Consumer {
 			// Read once under the lock: a closed channel still runs this before it says so.
 			let mut found = RangeSet::new();
 			let _ = state?.poll(waiter, |state| {
-				found = (state.drops_changes.since(seen.revision))
+				found = (state.drops.changes.since(seen.revision))
 					.filter(|run| run.start < below && state.skipped(run.start))
 					.map(|run| run.start..run.end.min(below))
 					.collect();
-				seen.revision = state.drops_changes.revision();
+				seen.revision = state.drops.changes.revision();
 				Poll::<()>::Pending
 			});
 			Some(found)

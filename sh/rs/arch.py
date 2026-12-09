@@ -28,6 +28,7 @@ FORBIDDEN_QUIC_PREFIXES = ("quinn", "noq", "web-transport")
 # it builds on these workspace crates only (dev-dependencies such as test harnesses aside).
 RELAY_DEP_ALLOWLIST = {
     "kio",
+    "kixel-net",
     "kuic",
     "kuic-sock",
     "moq-auth",
@@ -187,8 +188,8 @@ def check(root: Path = ROOT) -> list[str]:
                 if (name, dep_name, kind) not in QUIC_DEP_ALLOWLIST:
                     errors.append(f"{name}: forbidden dependency on `{dep_name}` (kind={kind or 'normal'}); use kuic")
 
-            # kio stays free of MoQ protocol assumptions.
-            if name in ("kio", "kio-macros") and (dep_name == "hang" or dep_name.startswith("moq-")):
+            # kio and kixel-net stay free of MoQ protocol assumptions.
+            if name in ("kio", "kio-macros", "kixel-net") and (dep_name == "hang" or dep_name.startswith("moq-")):
                 errors.append(f"{name}: must remain MoQ-agnostic; cannot depend on `{dep_name}`")
 
             # moq-relay is media-agnostic.
@@ -198,23 +199,30 @@ def check(root: Path = ROOT) -> list[str]:
                     "or moq-mux, and a crate with none may join the allowlist"
                 )
 
-            # moq-net library stays runtime-agnostic (no normal tokio dependency).
-            if name == "moq-net" and kind is None and (dep_name == "tokio" or dep_name.startswith("tokio-")):
-                errors.append(f"moq-net: library must not depend on `{dep_name}`; use kio")
+            # kixel-net and moq-net libraries stay runtime-agnostic (no normal tokio dependency).
+            if (
+                name in ("kixel-net", "moq-net")
+                and kind is None
+                and (dep_name == "tokio" or dep_name.startswith("tokio-"))
+            ):
+                errors.append(f"{name}: library must not depend on `{dep_name}`; use kio")
 
-    # moq-net library sources never call tokio:: directly (unit tests use kio::test).
-    moq_net_src = root / "rs/moq-net/src"
-    if not moq_net_src.is_dir():
-        errors.append("rs/moq-net/src is missing")
-    else:
-        for path in sorted(moq_net_src.rglob("*.rs")):
-            for lineno, line in enumerate(path.read_text().splitlines(), 1):
-                stripped = line.lstrip()
-                if stripped.startswith("//"):
-                    continue
-                if TOKIO_CALL.search(line):
-                    rel = path.relative_to(root)
-                    errors.append(f"{rel}:{lineno}: moq-net library/unit tests must not call `tokio::`; use kio")
+    # kixel-net and moq-net library sources never call tokio:: directly (unit tests use kio::test).
+    for crate in ("kixel-net", "moq-net"):
+        if crate != "moq-net" and crate not in members:
+            continue
+        crate_src = root / f"rs/{crate}/src"
+        if not crate_src.is_dir():
+            errors.append(f"rs/{crate}/src is missing")
+        else:
+            for path in sorted(crate_src.rglob("*.rs")):
+                for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                    stripped = line.lstrip()
+                    if stripped.startswith("//"):
+                        continue
+                    if TOKIO_CALL.search(line):
+                        rel = path.relative_to(root)
+                        errors.append(f"{rel}:{lineno}: {crate} library/unit tests must not call `tokio::`; use kio")
 
     errors.extend(verus_sync(root))
     return errors

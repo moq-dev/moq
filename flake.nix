@@ -39,7 +39,7 @@
     # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
     # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
     # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently.
+    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
       # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
@@ -207,6 +207,11 @@
             # time (bindgenHook above provides libclang). Linux-only; macOS uses
             # ScreenCaptureKit.
             pkgs.pipewire
+            # The session manager `rs audio-devices` runs beside a private
+            # PipeWire, which links moq-audio's system audio capture to the
+            # default output and gives each stream the ports an application
+            # capture links.
+            pkgs.wireplumber
             # Isolated X11 server for SHM/GetImage capture measurements.
             pkgs.xvfb-run
           ];

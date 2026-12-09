@@ -13,8 +13,10 @@
 //!
 //! Run with `cargo bench -p moq-net --features fuzz --bench claims`.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::fmt;
+
 use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench};
+use swole::bench;
 
 /// Claims the session holds.
 const CLAIMS: [usize; 3] = [100, 1_000, 10_000];
@@ -25,41 +27,74 @@ const BYTES: [usize; 2] = [16, 4_096];
 /// Claims held while sweeping the path bytes.
 const HELD: usize = 1_000;
 
-fn bench(c: &mut Criterion) {
-	let mut group = c.benchmark_group("claims");
-	// One END and one START.
-	group.throughput(Throughput::Elements(2));
-	for (name, shape) in [("shared", ClaimShape::Shared), ("distinct", ClaimShape::Distinct)] {
-		for claims in CLAIMS {
-			group.bench_function(BenchmarkId::new(name, claims), |b| {
-				let mut bench = ClaimBench::new(claims, shape, BYTES[0]);
-				b.iter(|| bench.churn());
-			});
-		}
-		for bytes in BYTES {
-			group.bench_function(BenchmarkId::new(format!("{name}_bytes"), bytes), |b| {
-				let mut bench = ClaimBench::new(HELD, shape, bytes);
-				b.iter(|| bench.churn());
-			});
+/// A claim layout, the claims held, and the bytes of each claim's path, named
+/// `<shape>/<claims>` over the claims held or `<shape>_bytes/<bytes>` over the path bytes.
+#[derive(Clone, Copy)]
+struct Held {
+	name: &'static str,
+	shape: ClaimShape,
+	claims: usize,
+	bytes: usize,
+	sweep: Sweep,
+}
+
+/// What a case's name sweeps over.
+#[derive(Clone, Copy)]
+enum Sweep {
+	Claims,
+	Bytes,
+}
+
+impl fmt::Display for Held {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self.sweep {
+			Sweep::Claims => write!(f, "{}/{}", self.name, self.claims),
+			Sweep::Bytes => write!(f, "{}_bytes/{}", self.name, self.bytes),
 		}
 	}
-	group.finish();
+}
+
+fn held() -> Vec<Held> {
+	[("shared", ClaimShape::Shared), ("distinct", ClaimShape::Distinct)]
+		.into_iter()
+		.flat_map(|(name, shape)| {
+			let claims = CLAIMS.map(|claims| Held {
+				name,
+				shape,
+				claims,
+				bytes: BYTES[0],
+				sweep: Sweep::Claims,
+			});
+			let bytes = BYTES.map(|bytes| Held {
+				name,
+				shape,
+				claims: HELD,
+				bytes,
+				sweep: Sweep::Bytes,
+			});
+			claims.into_iter().chain(bytes)
+		})
+		.collect()
+}
+
+fn claim_bench(held: Held) -> ClaimBench {
+	ClaimBench::new(held.claims, held.shape, held.bytes)
+}
+
+/// One END and one START.
+#[bench(args = held(), setup = claim_bench, items = |_: Held| 2)]
+fn claims(bench: &mut ClaimBench) {
+	bench.churn();
 }
 
 /// Prefixes the peer holds: up to about the most that fit one message.
 const PREFIXES: [usize; 3] = [100, 1_000, 10_000];
 
-fn request(c: &mut Criterion) {
-	let mut group = c.benchmark_group("request");
-	group.throughput(Throughput::Elements(1));
-	for prefixes in PREFIXES {
-		group.bench_function(BenchmarkId::new("edit", prefixes), |b| {
-			let mut bench = RequestBench::new(prefixes);
-			b.iter(|| bench.churn());
-		});
-	}
-	group.finish();
+#[bench(args = PREFIXES, setup = RequestBench::new)]
+fn request(bench: &mut RequestBench) {
+	bench.churn();
 }
 
-criterion_group!(benches, bench, request);
-criterion_main!(benches);
+fn main() {
+	swole::main();
+}

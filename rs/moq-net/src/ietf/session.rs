@@ -373,7 +373,7 @@ impl Launch {
 			cost,
 			version,
 			tasks,
-			goaway.going_away.clone(),
+			goaway.going_away().clone(),
 		)
 		.with_auth(auth.clone());
 
@@ -939,9 +939,9 @@ impl SendSetup {
 						unreachable!("matched above");
 					};
 
-					let timeout_ms = payload.timeout.map(|d| d.as_millis() as u64).unwrap_or(0);
+					let timeout_ms = payload.timeout().map(|d| d.as_millis() as u64).unwrap_or(0);
 					let msg = ietf::GoAway {
-						new_session_uri: std::borrow::Cow::Borrowed(payload.uri.as_ref()),
+						new_session_uri: std::borrow::Cow::Borrowed(payload.uri()),
 						timeout: timeout_ms,
 						request_id: (self.version == Version::Draft18)
 							.then(|| self.control.goaway())
@@ -1696,13 +1696,16 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 
 			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
-			if !self.goaway.going_away.is_set() {
+			if !self.goaway.going_away().is_set() {
 				tracing::info!(message = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
-				self.goaway.record(crate::goaway::Goaway {
-					uri: msg.new_session_uri.into_owned(),
-					timeout,
-				})?;
+				let uri = msg.new_session_uri.into_owned();
+				let goaway = match uri.is_empty() {
+					true => crate::goaway::Goaway::new(),
+					false => crate::goaway::Goaway::redirect(uri),
+				}
+				.with_timeout(timeout);
+				self.goaway.record(goaway)?;
 			}
 		}
 	}

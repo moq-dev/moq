@@ -575,8 +575,11 @@ pub(crate) async fn serve_publish(
 	// Run the read/feed loop so an error surfaces here instead of unwinding past
 	// the publisher, which would drop it (and its tracks) with a bare Error::Dropped.
 	let result: Result<()> = async {
-		while let Some((_instant, bytes)) = socket.recv().await {
-			publisher.feed(bytes)?;
+		while let Some((sent, bytes)) = socket.recv().await {
+			// TSBPD releases a payload one receive latency after the sender sent it. Counting the
+			// clock from the send time keeps that latency out of the broadcast's wall clock.
+			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
+			publisher.feed(bytes, sent)?;
 		}
 		Ok(())
 	}
@@ -779,6 +782,88 @@ mod tests {
 				.expect("SRT sender closed before the burst finished");
 			assert_eq!(payload.as_ref(), sequence.to_be_bytes());
 		}
+	}
+
+	/// An ingest's clock starts when the sender sent its first timestamp, not once TSBPD released
+	/// it a receive latency later.
+	#[tokio::test]
+	async fn an_ingest_clock_starts_at_the_send_time() {
+		kio::clock::host_time(); // real SRT sockets
+		const LATENCY: Duration = Duration::from_millis(300);
+		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap();
+		let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+		let Some(Request::Publish(publish)) = server.accept().await else {
+			panic!("m=publish must create a publish request");
+		};
+		let (origin, driver) = origin::Producer::new(origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let consumer = origin.consume();
+
+		let send = async {
+			use moq_mux::catalog::Stream as _;
+			let mut sender = caller.await.unwrap();
+			let sent = kio::clock::wall();
+			for payload in CLIP.chunks(SRT_PAYLOAD) {
+				sender
+					.send(kio::clock::now(), Bytes::copy_from_slice(payload))
+					.await
+					.unwrap();
+			}
+			let broadcast = consumer
+				.follow("live", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+			let mut catalog = moq_mux::catalog::Consumer::<moq_mux::container::ts::Ext>::new(
+				&broadcast,
+				moq_mux::catalog::CatalogFormat::Hang,
+			)
+			.await
+			.unwrap();
+			let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
+			(sent, snapshot.sync.clock.expect("a clock"))
+		};
+		let (sent, clock) = tokio::select! {
+			result = publish.accept(Import::new(&origin, moq_net::Path::from_static("live"))) => panic!("the ingest ended: {result:?}"),
+			read = kio::clock::timeout(Duration::from_secs(10), send) => read.expect("no catalog"),
+		};
+
+		// The import anchors on the clip's first PTS, in its first few payloads.
+		let pts = CLIP
+			.as_chunks::<188>()
+			.0
+			.iter()
+			.find_map(|pkt| {
+				// The payload, past any adaptation field, of a packet starting a PES.
+				let start = match pkt[3] & 0x20 {
+					0 => 4,
+					_ => 5 + usize::from(pkt[4]),
+				};
+				let pes = pkt.get(start..).filter(|_| pkt[1] & 0x40 != 0)?;
+				let b = pes.strip_prefix(&[0, 0, 1])?.get(6..11)?;
+				Some(
+					u64::from(b[0] >> 1 & 7) << 30
+						| u64::from(b[1]) << 22
+						| u64::from(b[2] >> 1) << 15
+						| u64::from(b[3]) << 7
+						| u64::from(b[4] >> 1),
+				)
+			})
+			.expect("a PES");
+		let placed = clock
+			.wall_clock(moq_net::Timestamp::from_scale(pts, 90_000).unwrap())
+			.unwrap();
+		let gap = placed.checked_duration_since(sent).unwrap_or_default()
+			+ sent.checked_duration_since(placed).unwrap_or_default();
+		assert!(
+			gap < LATENCY / 3,
+			"placed {gap:?} from the send time, under a {LATENCY:?} latency"
+		);
 	}
 
 	/// A report counting `packets` packets of `payload` SRT payload bytes each, the way

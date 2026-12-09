@@ -1308,11 +1308,12 @@ async fn raw_audio_codec_default_frame() {
 	broadcast.close().unwrap();
 }
 
-/// AAC opens through Windows' Media Foundation encoder, whose frames are 1024
-/// samples, and is refused on hosts with no platform encoder.
+/// AAC opens through a platform encoder (AudioToolbox on macOS and iOS, Media
+/// Foundation on Windows), whose frames are 1024 samples, and is refused on hosts
+/// with no platform encoder.
 fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
-	if cfg!(target_os = "windows") {
-		aac.unwrap().finish().unwrap();
+	if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
+		aac.expect("the platform encodes AAC").finish().unwrap();
 		return;
 	}
 	let Err(MoqError::Audio { reason: message }) = aac else {

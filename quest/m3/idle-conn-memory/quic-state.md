@@ -47,12 +47,6 @@ The rest of the profile's items stay: the current and next 1-RTT keys
 waits table (entries live only while a waiter is), and `kongest::Lost`
 (only a temporary `Vec` in `detect_lost_packets`; nothing keeps one).
 
-## Waiting
-
-- moq-dev/moq: the `0.22.0` release ships; the maintainer deferred this work past
-  the cut. Check that the cut merged into `release`: `git show
-  origin/release:rs/moq-net/Cargo.toml` reads `version = "0.22.0"` or later.
-
 ## Related
 
 - [The multipath protocol](/quest/m3/quic-multipath/core.md) - puts the many-path route's spaces behind `Route::Spaces` with the handshake pair boxed on path 0 (`NumberSpaces::end_handshake`, which the one-path route leaves a no-op): the same seam, so whichever lands second builds on the first's type

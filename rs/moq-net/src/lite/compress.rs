@@ -48,14 +48,10 @@ fn resolve(base: Option<&Path>, path: PathRef) -> Result<Option<Path>, Error> {
 		return Ok(Some(path.rest));
 	};
 	let keep = usize::try_from(path.keep).map_err(|_| Error::ProtocolViolation)?;
-	let end = base.head_len(keep).ok_or(Error::ProtocolViolation)?;
-	let head = &base.as_str()[..end];
-	let suffix = match (head.is_empty(), path.rest.is_empty()) {
-		(true, _) => Ok(path.rest),
-		(false, true) => Path::new(head),
-		(false, false) => Path::concat(head, path.rest.as_str()),
-	};
-	Ok(suffix.ok().filter(|suffix| suffix.depth() <= Path::MAX_PARTS))
+	let suffix = base.head_join(keep, &path.rest).ok_or(Error::ProtocolViolation)?;
+	Ok(suffix
+		.ok()
+		.filter(|suffix| crate::path::wire_depth(suffix) <= Path::MAX_PARTS))
 }
 
 /// Resolves the bases on a received announce stream. Only used on versions with
@@ -238,10 +234,7 @@ impl AnnounceEncoder {
 			return literal();
 		};
 		// Where the segments after `keep` start, sharing the suffix's buffer.
-		let end = suffix
-			.head_len(keep)
-			.expect("the longest shared head is within the suffix");
-		let rest = suffix.slice_from((end + 1).min(suffix.len()));
+		let rest = suffix.skip(keep).expect("the longest shared head is within the suffix");
 
 		let base = next - id;
 		let keep = keep as u64;

@@ -12,8 +12,9 @@
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
-//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   system audio via ScreenCaptureKit on macOS, WASAPI process loopback on
+//!   Windows, or PipeWire on Linux (with `pipewire`), or one application's
+//!   audio on Windows or Linux (with `pipewire`). `capture::Source` picks
 //!   between them, and `capture::devices` and `capture::apps` list the inputs
 //!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
@@ -38,6 +39,9 @@
 //! - [`playout`] places a decoded track on a shared presentation clock, as a
 //!   native player plays it beside video, writing to a [`bus`] or any
 //!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
+//! - [`filter`] runs a per-source chain of noise suppression, gate,
+//!   compressor, limiter, ducking, and out-of-process CLAP and VST3 plugins on a
+//!   capture before it fans out, configured live through `capture::Config::filters`.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -67,6 +71,8 @@ pub(crate) fn single<T: std::fmt::Debug>(outputs: Vec<T>) -> T {
 
 mod aac;
 mod activity;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod comfort;
 mod error;
 mod format;
@@ -88,6 +94,13 @@ pub mod bus;
 pub mod capture;
 pub mod decode;
 pub mod encode;
+// Only a capture source runs a chain; without `capture` the types still build
+// so a configuration can be written once for every build.
+#[cfg_attr(
+	not(any(test, feature = "capture")),
+	allow(dead_code, reason = "only capture runs a filter chain")
+)]
+pub mod filter;
 
 #[cfg(feature = "playback")]
 pub mod playback;
