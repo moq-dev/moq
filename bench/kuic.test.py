@@ -145,21 +145,29 @@ class Negotiated(unittest.TestCase):
 
 
 class Environment(unittest.TestCase):
+    def environment(self, paths):
+        """`environment()` in an environment holding only `paths`, so nothing a developer exported (a
+        wrapper, encoded flags) is refused first."""
+        env = {"HOME": kuic.os.environ.get("HOME", "/")}
+        if paths is not None:
+            env["KUIC_BENCH_MAX_PATHS"] = paths
+        with mock.patch.dict(kuic.os.environ, env, clear=True):
+            return kuic.environment()
+
     def test_a_limit_on_both_ends_is_refused(self):
-        with mock.patch.dict(kuic.os.environ, {"KUIC_BENCH_MAX_PATHS": "1"}):
-            with self.assertRaisesRegex(kuic.Refused, "negotiates multipath on every row"):
-                kuic.environment()
+        with self.assertRaisesRegex(kuic.Refused, "negotiates multipath on every row"):
+            self.environment("1")
 
     def test_a_limit_on_one_end_or_none_counts(self):
-        for paths in ("server:1", "client:1", None):
-            with mock.patch.dict(kuic.os.environ, clear=False):
-                kuic.os.environ.pop("KUIC_BENCH_MAX_PATHS", None)
-                if paths:
-                    kuic.os.environ["KUIC_BENCH_MAX_PATHS"] = paths
-                for name in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
-                    kuic.os.environ.pop(name, None)
-                kuic.os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
-                self.assertEqual(kuic.environment().get("KUIC_BENCH_MAX_PATHS"), paths)
+        for paths in ("server:1", "client:1", "server:255", None):
+            self.assertEqual(self.environment(paths).get("KUIC_BENCH_MAX_PATHS"), paths)
+
+    def test_a_count_the_benches_cannot_read_is_refused_before_building(self):
+        for paths in ("server:0", "client:256", "server:x", "client:", "server:-1"):
+            with self.assertRaisesRegex(kuic.Refused, "from 1 to 255", msg=paths):
+                self.environment(paths)
+        with self.assertRaisesRegex(kuic.Refused, "neither"):
+            self.environment("peer:1")
 
 
 class Hardware(unittest.TestCase):

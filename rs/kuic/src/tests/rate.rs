@@ -182,12 +182,13 @@ fn an_unoffered_datagram_past_the_cap_is_refused() {
 	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
 	pair.drive();
 
-	match pair.server_conn_mut(server_ch).error() {
-		Some(ConnectionError::TransportError(err)) => {
-			assert_eq!(err.code, TransportErrorCode::PROTOCOL_VIOLATION)
-		}
-		err => panic!("closed with {err:?}"),
-	}
+	// A transport error compares by its code
+	assert_eq!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(&ConnectionError::TransportError(TransportError::PROTOCOL_VIOLATION(
+			"unexpected DATAGRAM frame"
+		)))
+	);
 }
 
 /// Stream data and datagrams under the cap together lose nothing, though unspent stream

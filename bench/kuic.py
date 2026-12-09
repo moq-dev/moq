@@ -128,11 +128,18 @@ def environment():
     # limit on both would negotiate the one-path rows too, which the base and each `*_negotiated`
     # row's pair are then compared against.
     paths = os.environ.get("KUIC_BENCH_MAX_PATHS", "")
-    if paths and not paths.startswith(("server:", "client:")):
-        raise Refused(
-            f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
-            "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
-        )
+    if paths:
+        end, colon, count = paths.partition(":")
+        if not colon:
+            raise Refused(
+                f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
+                "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
+            )
+        if end not in ("server", "client"):
+            raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} names neither `server:` nor `client:`")
+        # The benches read it as a nonzero u8, and would panic on anything else after building
+        if not (count.isdigit() and 1 <= int(count) <= 255):
+            raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} needs a path count from 1 to 255 after `{end}:`")
     # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
     # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
     env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
