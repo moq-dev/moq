@@ -421,21 +421,6 @@ impl<R: Route> Path<R> {
 		spurious_loss(&mut self.data, space, ack, largest_before)
 	}
 
-	/// Forget the losses in `space` we reasonably think will never arrive late
-	///
-	/// The criterion is copied from `msquic`: two probe timeouts after the packet was sent.
-	pub(super) fn drain_lost(&mut self, now: Instant, space: SpaceId) {
-		let two_pto = 2 * self.data.rtt.pto_base();
-
-		// Packets are sent, and so declared lost, in send-time order.
-		let lost_packets = &mut self.spaces[space].lost_packets;
-		while let Some((_, info)) = lost_packets.first()
-			&& now.saturating_duration_since(info.time_sent) > two_pto
-		{
-			lost_packets.pop_first();
-		}
-	}
-
 	/// Heard from the peer at its current address: a probe timeout that waited for that fires now
 	///
 	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_BACKOFF_EXPONENT` times
