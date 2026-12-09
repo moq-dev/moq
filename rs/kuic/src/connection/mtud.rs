@@ -151,9 +151,6 @@ impl MtuDiscovery {
 	/// When done notifying of lost packets, [`MtuDiscovery::black_hole_detected`] must be called, to
 	/// ensure the last loss burst is properly processed and to trigger black hole recovery logic if
 	/// necessary.
-	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn on_non_probe_lost(&mut self, space: SpaceId, pn: u64, len: u16) {
 		// The detector orders losses against probes by packet number, so only probes' own space
 		if space != SpaceId::Data {
@@ -451,9 +448,6 @@ impl BlackHoleDetector {
 			.retain(|burst| burst.smallest_packet_size > len);
 	}
 
-	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	fn on_non_probe_lost(&mut self, pn: u64, len: u16) {
 		// A loss burst is a group of consecutive packets that are declared lost, so a distance
 		// greater than 1 indicates a new burst

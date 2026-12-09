@@ -9,8 +9,8 @@ use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
 /// Removes header protection of a packet, or returns `None` if the packet was dropped
-// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-// many-path route's second call kept LLVM from it
+// Forced inline for `wire_decode[frames_1/packets_64]`: a per-packet leaf the one-path
+// route inlined as its only caller, which the many-path route's second call moves out of line
 #[inline(always)]
 pub(super) fn unprotect_header(
 	partial_decode: PartialDecode,

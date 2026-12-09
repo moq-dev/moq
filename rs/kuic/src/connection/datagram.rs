@@ -170,9 +170,6 @@ pub(super) struct DatagramState {
 }
 
 impl DatagramState {
-	// Forced inline for `wire_decode[frames_16/packets_1024]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(super) fn received(&mut self, datagram: Datagram, window: &Option<usize>) -> Result<bool, TransportError> {
 		let window = match window {
 			None => {
@@ -216,9 +213,6 @@ pub(super) struct DatagramBuffer {
 }
 
 impl DatagramBuffer {
-	// Forced inline for `wire_decode[frames_16/packets_1024]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	fn push_back(&mut self, datagram: Datagram) {
 		self.payload_bytes += datagram.data.len();
 		self.queue.push_back(datagram);

@@ -199,9 +199,6 @@ impl PathData {
 	}
 
 	/// Account for transmission of `packet` with number `pn` in `space`
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
 		self.in_flight.insert(&packet);
 		if self.first_packet.is_none() {
@@ -417,42 +414,11 @@ impl<R: Route> Path<R> {
 	/// path's congestion response; `largest_before` is the largest packet acknowledged before
 	/// `ack`, so how far past a late packet the peer's ACKs had reached
 	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
-		let generation = self.data.generation();
 		let space = &mut self.spaces[space];
-
 		if space.lost_packets.is_empty() {
 			return false;
 		}
-
-		let mut answered = false;
-		for range in ack.iter() {
-			let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
-
-			for pn in spurious_losses {
-				// A late packet still carried its mark into the peer's counts
-				let lost = space.lost_packets.remove(pn).expect("listed above");
-				if lost.ecn_path.is_some_and(|path| path != generation) {
-					space.on_prior_path_acked(ack.ecn);
-				}
-				if lost.congestion_path == Some(generation) {
-					answered = true;
-					// The path delivered it this far behind a later packet, so a gap that deep is
-					// reordering there, not loss. The time threshold still bounds detection.
-					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
-					self.data.reordering = cmp::max(self.data.reordering, overtaken);
-				}
-			}
-		}
-
-		// Once this ACK covers every loss this path's controller answered, its response was
-		// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
-		// of one would undo an unrelated cut.
-		answered
-			&& !space
-				.lost_packets
-				.range(..)
-				.any(|(_, lost)| lost.congestion_path == Some(generation))
+		spurious_loss(&mut self.data, space, ack, largest_before)
 	}
 
 	/// Forget the losses in `space` we reasonably think will never arrive late
@@ -523,6 +489,44 @@ impl<R: Route> Path<R> {
 		}
 		self.route.stop_timers();
 	}
+}
+
+/// [`Path::spurious_loss`] once `space` holds losses, on the 4-tuple `data` the path runs on
+///
+/// Out of line and route-independent, so both routes call one body and the lost history's range
+/// walk inlines once, as it did while the one-path route was its only caller.
+#[inline(never)]
+fn spurious_loss(data: &mut PathData, space: &mut NumberSpace, ack: &frame::Ack, largest_before: Option<u64>) -> bool {
+	let generation = data.generation();
+	let mut answered = false;
+	for range in ack.iter() {
+		let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
+
+		for pn in spurious_losses {
+			// A late packet still carried its mark into the peer's counts
+			let lost = space.lost_packets.remove(pn).expect("listed above");
+			if lost.ecn_path.is_some_and(|path| path != generation) {
+				space.on_prior_path_acked(ack.ecn);
+			}
+			if lost.congestion_path == Some(generation) {
+				answered = true;
+				// The path delivered it this far behind a later packet, so a gap that deep is
+				// reordering there, not loss. The time threshold still bounds detection.
+				let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+				let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
+				data.reordering = cmp::max(data.reordering, overtaken);
+			}
+		}
+	}
+
+	// Once this ACK covers every loss this path's controller answered, its response was
+	// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
+	// of one would undo an unrelated cut.
+	answered
+		&& !space
+			.lost_packets
+			.range(..)
+			.any(|(_, lost)| lost.congestion_path == Some(generation))
 }
 
 /// One value per path of a many-path connection, in path ID order
@@ -765,8 +769,8 @@ impl RttEstimator {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 	}
 
-	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
+	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(super) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
 		self.latest = rtt;
@@ -842,9 +846,6 @@ impl PathResponses {
 	}
 
 	/// Take the oldest queued answer to a challenge from `remote`
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
 		let index = self.pending.iter().position(|x| x.remote == remote)?;
 		Some(self.pending.remove(index).token)

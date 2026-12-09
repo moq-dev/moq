@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 use tracing::trace;
 
 use super::assembler::Assembler;
+use super::paths::PathData;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
@@ -17,6 +18,39 @@ use crate::{
 	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
 	shared::IssuedCid,
 };
+
+/// What [`NumberSpace::scan_lost`] judges a space's packets by
+pub(super) struct LossScan {
+	pub(super) now: Instant,
+	pub(super) space: SpaceId,
+	/// The largest packet the peer acknowledged in the space
+	pub(super) largest_acked: u64,
+	/// How long after it was sent a packet below that counts as lost
+	pub(super) loss_delay: Duration,
+	/// How far below that a packet counts as lost
+	pub(super) packet_threshold: u64,
+	/// The MTU probes in flight, which are lost apart from the congestion response
+	pub(super) mtu_probes: [Option<u64>; 2],
+	/// Whether an ACK prompted the scan, which only then judges persistent congestion
+	pub(super) due_to_ack: bool,
+	/// How far apart two lost ack-eliciting packets show persistent congestion
+	pub(super) congestion_period: Duration,
+	/// The first packet sent after the path's first RTT sample, from which persistent congestion
+	/// counts
+	pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
+}
+
+/// What [`NumberSpace::scan_lost`] found lost
+pub(super) struct LossFound {
+	/// The packets lost, MTU probes aside
+	pub(super) packets: Vec<u64>,
+	/// The lost MTU probes, by their place in [`LossScan::mtu_probes`]
+	pub(super) mtu_probes: [Option<u64>; 2],
+	/// The bytes of `packets`
+	pub(super) bytes: u64,
+	/// Whether the losses show persistent congestion
+	pub(super) persistent: bool,
+}
 
 /// What a connection keeps per encryption level, whatever path its packets take
 pub(super) struct PacketSpace {
@@ -59,8 +93,8 @@ impl PacketSpace {
 	}
 
 	/// Whether `numbers` has something to send here: ACKs, or anything ack-eliciting
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
+	// Forced inline for `receive_lease_counted[read/streams_1/packets_2]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
@@ -144,7 +178,131 @@ pub(crate) struct NumberSpace {
 	pub(super) immediate_ack_pending: bool,
 }
 
+// Each loop over the sent and lost history lives in one body out of line, which both routes call:
+// inlined into each route's caller, the history's range walk would get a second caller too, and
+// LLVM would move it out of line for the one-path route, which inlined it as its only caller.
 impl NumberSpace {
+	/// Add the packets `ack` newly acknowledges in this space, `space`, to `newly_acked`, refusing
+	/// one `filter` skipped
+	///
+	/// Filled in place rather than returned, which would copy the whole set out per ACK.
+	#[inline(never)]
+	pub(super) fn newly_acked(
+		&self,
+		filter: &PacketNumberFilter,
+		space: SpaceId,
+		ack: &frame::Ack,
+		newly_acked: &mut ArrayRangeSet,
+	) -> Result<(), TransportError> {
+		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+		for range in ack.iter() {
+			filter.check_ack(space, range.clone())?;
+			for (pn, _) in self.sent_packets.range(range) {
+				newly_acked.insert_one(pn);
+			}
+		}
+		Ok(())
+	}
+
+	/// The packets below the largest acknowledged that count as lost (RFC 9002 section 6.1),
+	/// arming the time threshold for the rest
+	#[inline(never)]
+	pub(super) fn scan_lost(&mut self, scan: &LossScan) -> LossFound {
+		let mut found = LossFound {
+			packets: Vec::new(),
+			mtu_probes: [None; 2],
+			bytes: 0,
+			persistent: false,
+		};
+		// InPersistentCongestion: Determine if all packets in the time period before the newest
+		// lost packet, including the edges, are marked lost.
+		let mut persistent_congestion_start: Option<Instant> = None;
+		let mut prev_packet = None;
+		self.loss_time = None;
+
+		for (packet, info) in self.sent_packets.range(0..scan.largest_acked) {
+			if prev_packet != Some(packet.wrapping_sub(1)) {
+				// An intervening packet was acknowledged
+				persistent_congestion_start = None;
+			}
+
+			// Packets sent before now - loss_delay are deemed lost.
+			// However, we avoid this subtraction as it can panic and there's no
+			// saturating equivalent of this substraction operation with a Duration.
+			let packet_too_old = scan.now.saturating_duration_since(info.time_sent) >= scan.loss_delay;
+			if packet_too_old || scan.largest_acked >= packet + scan.packet_threshold {
+				if let Some(i) = scan.mtu_probes.iter().position(|&probe| probe == Some(packet)) {
+					// Lost MTU probes are not included in `packets`, because they should not
+					// trigger a congestion control response
+					found.mtu_probes[i] = Some(packet);
+				} else {
+					found.packets.push(packet);
+					found.bytes += info.size as u64;
+					if info.ack_eliciting && scan.due_to_ack {
+						match persistent_congestion_start {
+							// Two ACK-eliciting packets lost more than congestion_period apart, with no
+							// ACKed packets in between
+							Some(start) if info.time_sent.saturating_duration_since(start) > scan.congestion_period => {
+								found.persistent = true;
+							}
+							// Persistent congestion must start after the first RTT sample
+							None if scan
+								.first_packet_after_rtt_sample
+								.is_some_and(|x| x < (scan.space, packet)) =>
+							{
+								persistent_congestion_start = Some(info.time_sent);
+							}
+							_ => {}
+						}
+					}
+				}
+			} else {
+				let next_loss_time = info.time_sent.saturating_add(scan.loss_delay);
+				self.loss_time = Some(self.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
+				persistent_congestion_start = None;
+			}
+
+			prev_packet = Some(packet);
+		}
+		found
+	}
+
+	/// Move lost `packet` of this space, `space`, from the sent history to the lost one, where a
+	/// late ACK can show the loss spurious, returning what it carried
+	///
+	/// `controller` is the generation of the 4-tuple whose controller hears losses now, if one
+	/// does. The MTU discovery of the 4-tuple that sent it, `data` or the one before, `prev`,
+	/// judges the loss against that 4-tuple's ACKs, which `on_ack` feeds the same way.
+	#[inline(never)]
+	pub(super) fn lose(
+		&mut self,
+		space: SpaceId,
+		packet: u64,
+		controller: Option<u64>,
+		data: &mut PathData,
+		prev: Option<&mut PathData>,
+	) -> SentPacket {
+		let info = self
+			.sent_packets
+			.remove(packet)
+			.expect("found lost in the sent history");
+		let sent = match prev {
+			Some(prev) if prev.generation() == info.path_generation => prev,
+			_ => data,
+		};
+		sent.mtud.on_non_probe_lost(space, packet, info.size);
+		let answered = info.congestion.is_some() && controller == Some(info.path_generation);
+		self.lost_packets.insert(
+			packet,
+			LostPacket {
+				time_sent: info.time_sent,
+				ecn_path: info.ecn.then_some(info.path_generation),
+				congestion_path: answered.then_some(info.path_generation),
+			},
+		);
+		info
+	}
+
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
 			dedup: Dedup::new(),
@@ -898,8 +1056,8 @@ impl PendingAcks {
 	/// Handle receipt of a new packet
 	///
 	/// Returns true if the max ack delay timer should be armed
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
+	// Forced inline for `wire_decode[frames_1/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(super) fn packet_received(
 		&mut self,
@@ -937,6 +1095,9 @@ impl PendingAcks {
 		false
 	}
 
+	// Forced inline for `wire_decode[frames_1/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	fn is_out_of_order(&self, packet_number: u64, prev_largest_ack_eliciting: u64, dedup: &Dedup) -> bool {
 		match self.reordering_threshold {
 			0 => false,
@@ -1003,6 +1164,9 @@ impl PendingAcks {
 	}
 
 	/// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
+	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(super) fn subtract_below(&mut self, max: u64) {
 		self.ranges.remove(0..(max + 1));
 	}
@@ -1082,8 +1246,8 @@ impl PacketNumberFilter {
 		n + 1
 	}
 
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
+	// Forced inline for `receive_lease_counted[read/streams_1/packets_2]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		let n = space.get_tx_number();

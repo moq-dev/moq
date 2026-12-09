@@ -69,9 +69,6 @@ impl SentPackets {
 	}
 
 	/// Iterate present entries in `range`, in increasing packet-number order.
-	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(super) fn range(&self, range: impl RangeBounds<u64>) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
 		self.packets.range(range)
 	}

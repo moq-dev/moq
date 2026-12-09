@@ -23,7 +23,6 @@ use crate::{
 	TransportErrorCode, VarInt, Version,
 	cid_queue::CidQueue,
 	coding::BufMutExt,
-	connection::spaces::LostPacket,
 	crypto::{self, KeyPair, Keys, PacketKey},
 	frame::{self, Close, FrameStruct, NewConnectionId, NewToken},
 	packet::{
@@ -31,7 +30,6 @@ use crate::{
 		PartialDecode, SpaceId,
 	},
 	path::Id as PathId,
-	range_set::ArrayRangeSet,
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
@@ -93,7 +91,10 @@ mod slots;
 mod spaces;
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) use spaces::Retransmits;
-use spaces::{NumberSpace, NumberSpaces, PacketNumberFilter, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
+use spaces::{
+	LossFound, LossScan, NumberSpace, NumberSpaces, PacketNumberFilter, PacketSpace, SendableFrames, SentPacket,
+	ThinRetransmits,
+};
 
 mod stats;
 use stats::Counters;
@@ -2132,14 +2133,9 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_spurious_loss();
 		}
 
-		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-		let mut newly_acked = ArrayRangeSet::new();
-		for range in ack.iter() {
-			self.paths[path].packet_number_filter.check_ack(space, range.clone())?;
-			for (pn, _) in self.paths[path].spaces[space].sent_packets.range(range) {
-				newly_acked.insert_one(pn);
-			}
-		}
+		let p = &self.paths[path];
+		let mut newly_acked = crate::range_set::ArrayRangeSet::new();
+		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
 			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
@@ -2349,12 +2345,11 @@ impl<R: Route> Conn<R> {
 
 		// A PTO with nothing in flight before the peer completed address validation guards
 		// against the handshake anti-amplification deadlock; any other is a conventional loss probe
-		let count = match self.paths[path].data.in_flight.ack_eliciting == 0
-			&& !self.peer_completed_address_validation()
-		{
-			true => 1,
-			false => 2,
-		};
+		let count =
+			match self.paths[path].data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
+				true => 1,
+				false => 2,
+			};
 		let numbers = &mut self.paths[path].spaces[space];
 		numbers.loss_probes = numbers.loss_probes.saturating_add(count);
 		if space != SpaceId::Data {
@@ -2437,8 +2432,6 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn detect_lost_packets(&mut self, now: Instant, path: R::Path, pn_space: SpaceId, due_to_ack: bool) {
-		let mut lost_packets = Vec::<u64>::new();
-		let mut lost_mtu_probes = [None; 2];
 		// The previous path's probe too, which stays that path's
 		let in_flight_mtu_probes = [
 			self.paths[path].data.mtud.in_flight_mtu_probe(pn_space),
@@ -2450,70 +2443,29 @@ impl<R: Route> Conn<R> {
 		let rtt = self.paths[path].data.rtt.conservative();
 		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
-		let largest_acked_packet = self.paths[path].spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = u64::from(self.paths[path].data.reordering);
-		let mut size_of_lost_packets = 0u64;
-
-		// InPersistentCongestion: Determine if all packets in the time period before the newest
-		// lost packet, including the edges, are marked lost. PTO computation must always
-		// include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
-		let congestion_period = self
-			.pto(path, SpaceId::Data)
-			.saturating_mul(self.config.persistent_congestion_threshold);
-		let mut persistent_congestion_start: Option<Instant> = None;
-		let mut prev_packet = None;
-		let mut in_persistent_congestion = false;
-
+		let p = &self.paths[path];
+		let scan = LossScan {
+			now,
+			space: pn_space,
+			largest_acked: p.spaces[pn_space].largest_acked_packet.unwrap(),
+			loss_delay,
+			packet_threshold: u64::from(p.data.reordering),
+			mtu_probes: in_flight_mtu_probes,
+			due_to_ack,
+			// PTO computation must always include max ACK delay, i.e. operate as if in Data space
+			// (see RFC9001 §7.6.1).
+			congestion_period: self
+				.pto(path, SpaceId::Data)
+				.saturating_mul(self.config.persistent_congestion_threshold),
+			first_packet_after_rtt_sample: p.data.first_packet_after_rtt_sample,
+		};
 		let p = &mut self.paths[path];
-		let space = &mut p.spaces[pn_space];
-		space.loss_time = None;
-
-		for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
-			if prev_packet != Some(packet.wrapping_sub(1)) {
-				// An intervening packet was acknowledged
-				persistent_congestion_start = None;
-			}
-
-			// Packets sent before now - loss_delay are deemed lost.
-			// However, we avoid this subtraction as it can panic and there's no
-			// saturating equivalent of this substraction operation with a Duration.
-			let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-			if packet_too_old || largest_acked_packet >= packet + packet_threshold {
-				if let Some(i) = in_flight_mtu_probes.iter().position(|&probe| probe == Some(packet)) {
-					// Lost MTU probes are not included in `lost_packets`, because they should not
-					// trigger a congestion control response
-					lost_mtu_probes[i] = Some(packet);
-				} else {
-					lost_packets.push(packet);
-					size_of_lost_packets += info.size as u64;
-					if info.ack_eliciting && due_to_ack {
-						match persistent_congestion_start {
-							// Two ACK-eliciting packets lost more than congestion_period apart, with no
-							// ACKed packets in between
-							Some(start) if info.time_sent.saturating_duration_since(start) > congestion_period => {
-								in_persistent_congestion = true;
-							}
-							// Persistent congestion must start after the first RTT sample
-							None if p
-								.data
-								.first_packet_after_rtt_sample
-								.is_some_and(|x| x < (pn_space, packet)) =>
-							{
-								persistent_congestion_start = Some(info.time_sent);
-							}
-							_ => {}
-						}
-					}
-				}
-			} else {
-				let next_loss_time = info.time_sent.saturating_add(loss_delay);
-				space.loss_time = Some(space.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
-				persistent_congestion_start = None;
-			}
-
-			prev_packet = Some(packet);
-		}
-
+		let LossFound {
+			packets: lost_packets,
+			mtu_probes: lost_mtu_probes,
+			bytes: size_of_lost_packets,
+			persistent: in_persistent_congestion,
+		} = p.spaces[pn_space].scan_lost(&scan);
 		p.drain_lost(now, pn_space);
 
 		// OnPacketsLost
@@ -2524,14 +2476,14 @@ impl<R: Route> Conn<R> {
 			trace!("packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
 
 			for &packet in &lost_packets {
-				let info = self.paths[path].spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
 				// A packet from another path carries another controller's state. While the path
 				// validates, its controller hears no loss, as it hears no ACK (see
 				// `on_packet_acked`): losses alone read as a path that delivers nothing.
-				let generation = self.paths[path].data.generation();
-				let state = info
-					.congestion
-					.filter(|_| self.paths[path].data.challenge.is_none() && info.path_generation == generation);
+				let p = &mut self.paths[path];
+				let controller = p.data.challenge.is_none().then_some(p.data.generation());
+				let prev = p.prev.as_deref_mut().map(|(_, prev)| prev);
+				let info = p.spaces[pn_space].lose(pn_space, packet, controller, &mut p.data, prev);
+				let state = info.congestion.filter(|_| controller == Some(info.path_generation));
 				if let Some(state) = state {
 					lost.push(congestion::Lost::new(info.time_sent, info.size, state));
 				}
@@ -2549,20 +2501,6 @@ impl<R: Route> Conn<R> {
 					self.ack_frequency.on_lost(R::id(path), packet);
 				}
 				self.spaces[pn_space].pending |= info.retransmits;
-				// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
-				self.paths[path]
-					.sent_data(info.path_generation)
-					.mtud
-					.on_non_probe_lost(pn_space, packet, info.size);
-
-				self.paths[path].spaces[pn_space].lost_packets.insert(
-					packet,
-					LostPacket {
-						time_sent: info.time_sent,
-						ecn_path: info.ecn.then_some(info.path_generation),
-						congestion_path: state.is_some().then_some(generation),
-					},
-				);
 			}
 
 			let p = &mut self.paths[path];

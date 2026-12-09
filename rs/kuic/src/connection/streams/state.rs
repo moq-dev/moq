@@ -321,9 +321,6 @@ impl StreamsState {
 	/// Process incoming stream frame
 	///
 	/// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn received(&mut self, frame: frame::Stream, payload_len: usize) -> Result<bool, TransportError> {
 		let id = frame.id;
 		self.validate_receive_id(id).inspect_err(|_| {
@@ -408,9 +405,6 @@ impl StreamsState {
 	/// Process incoming RESET_STREAM frame
 	///
 	/// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
-	// Forced inline for `receive_reset[streams_16/bytes_16384]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn received_reset(&mut self, frame: frame::ResetStream) -> Result<bool, TransportError> {
 		let frame::ResetStream {
 			id,
@@ -587,9 +581,6 @@ impl StreamsState {
 	///
 	/// Returns the Reliable Size of 0 for a reset to send now, since the peer will not read the
 	/// data a reset still delivers: one already reset, or one a quiesce stopped and nobody reset.
-	// Forced inline for `receive_stop[streams_16/bytes_16384]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn received_stop_sending(
 		&mut self,
 		id: StreamId,
@@ -641,9 +632,6 @@ impl StreamsState {
 	}
 
 	/// Handle acknowledgement of a reset frame sent while the Reliable Size was `reliable_size`
-	// Forced inline for `receive_reset[streams_16/bytes_16384]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn reset_acked(&mut self, id: StreamId, reliable_size: u64) {
 		let hash_map::Entry::Occupied(mut e) = self.send.entry(id) else {
 			return;
@@ -718,8 +706,8 @@ impl StreamsState {
 	///
 	/// Called wherever the connection is driven with a `now`: after it handles what it received
 	/// or a timeout, before it transmits, and once it closes, which ends both.
-	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
+	// Forced inline for `wire_decode[frames_16/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
 		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
@@ -1011,9 +999,6 @@ impl StreamsState {
 	/// Each STREAM frame, which is retransmitted when lost, is recorded in `written`, the sent
 	/// packet's own list, so no list is copied per packet. Returns how many DATAGRAM frames it
 	/// wrote, which are not.
-	// Forced inline for `send_write_counted[streams_1/bytes_16384]`: `Conn<One>` inlined it as its only caller, and the
-	// many-path route's second call kept LLVM from it
-	#[inline(always)]
 	pub(crate) fn write_frames(
 		&mut self,
 		buf: &mut impl FrameBuf,

@@ -969,9 +969,7 @@ impl Iter {
 			| FrameType::PATH_RETIRE_CONNECTION_ID
 			| FrameType::MAX_PATH_ID
 			| FrameType::PATHS_BLOCKED
-			| FrameType::PATH_CIDS_BLOCKED
-			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS
-			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => self.multipath_frame(ty)?,
+			| FrameType::PATH_CIDS_BLOCKED => self.multipath_frame(ty)?,
 			_ => {
 				if let Some(s) = ty.stream() {
 					Frame::Stream(Stream {
@@ -992,6 +990,13 @@ impl Iter {
 							self.take_remaining()
 						},
 					})
+				} else if matches!(
+					ty,
+					FrameType::PATH_ACK_RECEIVE_TIMESTAMPS | FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN
+				) {
+					// Past STREAM and DATAGRAM, so the match above keeps the shape it had before
+					// these two 32-bit types, which every frame's decode would otherwise pay for
+					self.multipath_frame(ty)?
 				} else {
 					return Err(IterErr::InvalidFrameId);
 				}
