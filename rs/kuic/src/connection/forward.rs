@@ -67,7 +67,7 @@ impl Connection {
 
 	/// The path limit this end negotiated multipath with, once it did, which runs the many-path
 	/// route
-	#[cfg(any(test, feature = "_multipath"))]
+	#[cfg(any(test, all(feature = "fuzz", feature = "_multipath")))]
 	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
 		match &self.inner {
 			Inner::One(_) => None,
