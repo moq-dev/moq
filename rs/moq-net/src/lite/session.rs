@@ -568,7 +568,7 @@ struct Present {
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
 	/// Set by a token whose peer broke the protocol, which ends the session.
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	/// Whether the first poll decided who answers the peer's tokens.
 	started: bool,
 	/// The connection's own credential, held for the life of the session.
@@ -614,7 +614,7 @@ struct PresentToken {
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	id: u64,
 	/// Its place in line for the peer's stream credit while a request stream opens.
 	open: crate::transport::open::Open,
