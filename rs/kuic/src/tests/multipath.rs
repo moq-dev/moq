@@ -80,8 +80,14 @@ fn negotiates_only_when_both_ends_opt_in() {
 			"{server:?} {client:?}"
 		);
 		// Each end advertises its limit whether or not the other end takes it
-		assert_eq!(pair.client_conn_mut(client_ch).peer_initial_max_path_id().is_some(), server.is_some());
-		assert_eq!(pair.server_conn_mut(server_ch).peer_initial_max_path_id().is_some(), client.is_some());
+		assert_eq!(
+			pair.client_conn_mut(client_ch).peer_initial_max_path_id().is_some(),
+			server.is_some()
+		);
+		assert_eq!(
+			pair.server_conn_mut(server_ch).peer_initial_max_path_id().is_some(),
+			client.is_some()
+		);
 	}
 }
 
@@ -146,7 +152,9 @@ fn one_rtt_ahead_of_the_finished_waits_for_the_route() {
 	}
 	.encode(&mut status);
 	let now = pair.time;
-	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &status);
+	let packet = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &status);
 	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
 	pair.drive_server();
 	let server = pair.server_conn_mut(server_ch);

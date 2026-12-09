@@ -47,16 +47,16 @@ pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
 }
 
-/// Sets the most paths each connection keeps, which kuic keeps crate-private until its public path
-/// API lands, so the benches count connections that negotiate multipath.
-#[doc(hidden)]
+/// Sets the most paths each of `transport`'s connections keeps (RFC 10069 multipath), or `None` to
+/// refuse it, for the benches to count connections that negotiate it.
+///
+/// The path limit is otherwise crate-private until kuic's public path API replaces this.
 pub fn set_max_paths(transport: &mut crate::transport::Config, paths: Option<std::num::NonZeroU8>) {
 	transport.max_paths = paths;
 }
 
-/// The path limit `conn` negotiated multipath with, which it does on the many-path route, or
-/// `None` without, for the benches to check what a row counts.
-#[doc(hidden)]
+/// The path limit `conn` negotiated multipath with, once it moved to the many-path route, or `None`
+/// on one path, for the benches to check what a row counts.
 pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZeroU8> {
 	conn.max_paths()
 }

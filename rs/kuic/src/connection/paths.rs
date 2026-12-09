@@ -917,7 +917,13 @@ mod tests {
 		}
 		let ids = |map: &PathMap<u32>| map.ids().map(|id| id.0).collect::<Vec<_>>();
 		assert_eq!(ids(&map), [0, 1, 3, 4, 5]);
-		assert_eq!(map.fold(Vec::new(), |mut v, &x| { v.push(x); v }), [10, 11, 13, 14, 15]);
+		assert_eq!(
+			map.fold(Vec::new(), |mut v, &x| {
+				v.push(x);
+				v
+			}),
+			[10, 11, 13, 14, 15]
+		);
 		assert_eq!(map.after(PathId(1)), Some(PathId(3)));
 		assert_eq!(map.after(PathId(2)), Some(PathId(3)));
 		assert_eq!(map.after(PathId(5)), None);
