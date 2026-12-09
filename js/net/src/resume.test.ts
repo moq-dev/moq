@@ -3688,7 +3688,7 @@ test("a group cut short by a loss after the table moved continues on the route a
 	const first = copy(a);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe();
-	first.write(0n, 1, false);
+	const open = first.write(0n, 1, false);
 	const group = await sub.recvGroup();
 	if (!group) throw new Error("expected group 0");
 	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
@@ -3696,6 +3696,9 @@ test("a group cut short by a loss after the table moved continues on the route a
 	front.moved();
 	await settle();
 	const next = group.readFrame();
+	// The group's reset lands before the subscription's.
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
 	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
 	copy(a).write(0n, 3);
 	expect(dec.decode((await next)?.payload)).toBe("0.1");

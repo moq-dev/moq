@@ -3482,9 +3482,14 @@ class Recover implements GroupRecover {
 			}
 			// An unroutable copy waits for another route rather than asking its own again.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
-			// A read of the group's frames may be all that polls: strand the route here too, so a table
-			// that already moved asks it again, as the track's read would.
-			if (withdrawn && !route.concluded && route.source === current.source) route.strand(current.source, true);
+			// A read of the group's frames may be all that polls: once the serving subscription fails
+			// unroutable too, which may land after the group's reset, strand the route here, so a
+			// table that already moved asks it again, as the track's read would.
+			if (withdrawn && !route.concluded && route.source === current.source) {
+				const closed = current.sub.closed.peek();
+				if (closed instanceof Error && unroutable(closed)) route.strand(current.source, true);
+				else if (closed === undefined) waits.push(current.sub.closed);
+			}
 			if (!serving) {
 				// Nothing replaced a copy that closed the group, as when its track parks, so its
 				// close stands, unless its route failed: then it waits for a route as a failed
