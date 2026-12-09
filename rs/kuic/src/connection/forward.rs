@@ -698,6 +698,11 @@ impl Connection {
 		route!(&self.inner, c => c.cids[c.cids.lowest()].local.issued())
 	}
 
+	/// Whether path 0 has received an ECN codepoint, which its ACKs then report counts for
+	pub(crate) fn receiving_ecn(&self) -> bool {
+		route!(&self.inner, c => c.paths[c.paths.lowest()].receiving_ecn)
+	}
+
 	/// Arm path 0's loss detection timer for `at`, whatever it holds in flight, as a timer left
 	/// from an earlier state would be
 	pub(crate) fn arm_loss_detection(&mut self, at: Instant) {

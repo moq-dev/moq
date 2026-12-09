@@ -520,13 +520,14 @@ pub(crate) struct PathAck {
 	pub(crate) delay: u64,
 	pub(crate) additional: Bytes,
 	pub(crate) ecn: Option<EcnCounts>,
-	/// Whether it was a PATH_ACK_RECEIVE_TIMESTAMPS, whose timestamps were dropped
-	pub(crate) timestamps: bool,
+	/// How many receive timestamps it carried, if it was a PATH_ACK_RECEIVE_TIMESTAMPS, whose
+	/// timestamps were dropped: counted, past `u32::MAX` as that, so the limit holds
+	pub(crate) timestamps: Option<u32>,
 }
 
 impl PathAck {
 	pub(crate) fn ty(&self) -> FrameType {
-		match (self.ecn.is_some(), self.timestamps) {
+		match (self.ecn.is_some(), self.timestamps.is_some()) {
 			(false, false) => FrameType::PATH_ACK,
 			(true, false) => FrameType::PATH_ACK_ECN,
 			(false, true) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
@@ -1025,7 +1026,7 @@ impl Iter {
 		};
 		let timestamps = match ty {
 			FrameType::ACK_RECEIVE_TIMESTAMPS | FrameType::ACK_RECEIVE_TIMESTAMPS_ECN => {
-				let n = scan_receive_timestamps(&self.bytes, largest)?;
+				let (n, _) = scan_receive_timestamps(&self.bytes, largest)?;
 				Some(self.bytes.split_to(n))
 			}
 			_ => None,
@@ -1103,11 +1104,15 @@ impl Iter {
 					ecn,
 					..
 				} = self.ack(ranges)?;
-				if timestamps {
-					// Checked as an ACK_RECEIVE_TIMESTAMPS's are, then dropped
-					let n = scan_receive_timestamps(&self.bytes, largest)?;
-					self.bytes.advance(n);
-				}
+				// Checked as an ACK_RECEIVE_TIMESTAMPS's are, then dropped, keeping their count
+				let timestamps = match timestamps {
+					true => {
+						let (n, count) = scan_receive_timestamps(&self.bytes, largest)?;
+						self.bytes.advance(n);
+						Some(u32::try_from(count).unwrap_or(u32::MAX))
+					}
+					false => None,
+				};
 				Frame::PathAck(PathAck {
 					path,
 					largest,
@@ -1206,10 +1211,11 @@ fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: u64) -> Result<usize, IterEr
 /// Checks a Receive Timestamps field, returning its length
 ///
 /// Every packet it names is at most `largest`, and no delta steps back past the basis.
-fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterErr> {
+fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<(usize, u64), IterErr> {
 	let total_len = buf.remaining();
 	let ranges = buf.get_var()?;
 	let mut time = None;
+	let mut timestamps = 0u64;
 	for _ in 0..ranges {
 		let packet = largest.checked_sub(buf.get_var()?).ok_or(IterErr::Malformed)?;
 		let count = buf.get_var()?;
@@ -1217,6 +1223,7 @@ fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterEr
 		if count > packet.saturating_add(1) {
 			return Err(IterErr::Malformed);
 		}
+		timestamps = timestamps.saturating_add(count);
 		for _ in 0..count {
 			let delta = buf.get_var()?;
 			time = Some(match time {
@@ -1225,7 +1232,7 @@ fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterEr
 			});
 		}
 	}
-	Ok(total_len - buf.remaining())
+	Ok((total_len - buf.remaining(), timestamps))
 }
 
 fn varint_size(x: u64) -> usize {
@@ -1960,10 +1967,10 @@ mod test {
 			panic!("incorrect frames {decoded:?}");
 		};
 		for (ack, ecn, timestamps) in [
-			(ack, None, false),
-			(ack_ecn, Some(ECN), false),
-			(ack_ts, None, true),
-			(ack_ts_ecn, Some(ECN), true),
+			(ack, None, None),
+			(ack_ecn, Some(ECN), None),
+			(ack_ts, None, Some(3)),
+			(ack_ts_ecn, Some(ECN), Some(3)),
 		] {
 			assert_eq!(
 				(ack.path, ack.largest, ack.delay, ack.ecn, ack.timestamps),

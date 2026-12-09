@@ -8,7 +8,7 @@ use crate::{
 	coding::BufMutExt,
 	crypto,
 	endpoint::ConnectError,
-	frame::{NewConnectionId, PathAbandon, PathAck, PathStatus, RetireConnectionId},
+	frame::{EcnCounts, NewConnectionId, PathAbandon, PathAck, PathStatus, RetireConnectionId},
 	path::{Id as PathId, Status},
 };
 
@@ -497,38 +497,52 @@ fn route_change_keeps_no_discarded_handshake_spaces() {
 	assert!(!pair.client_conn_mut(client_ch).holds_handshake_spaces());
 }
 
-/// The datagram that completes the handshake counts its bytes once when packets follow the one
-/// that changes routes, as a peer that coalesces an Initial, its Finished, and 1-RTT data sends
+/// What a negotiated connection's server can run on from its first datagram: the one-path route,
+/// with no path limit; the many-path route it moves to; and the many-path route it is built on
+const ROUTES: [(Option<NonZeroU8>, bool); 3] = [(None, false), (ONE, false), (ONE, true)];
+
+/// The datagram that completes the handshake counts once, whichever route reads the packets in
+/// it, when packets follow the one that changes routes, as a peer that coalesces an Initial, its
+/// Finished, and 1-RTT data sends
 #[test]
 fn route_change_counts_its_datagram_once() {
 	let _guard = subscribe();
-	let (mut pair, config) = pair(ONE, ONE);
-	let server_addr = pair.server.addr;
-	let client_ch = pair.begin_connect(config);
-	pair.drive_client();
-	pair.drive_server();
-	// The client takes the server's flight without answering yet, so it still holds its Initial
-	// keys, then sends its Finished
-	let now = pair.time;
-	pair.client.receive_only(now, server_addr);
-	let initial = pair
-		.client_conn_mut(client_ch)
-		.forge_packet(now, SpaceId::Initial, &[0x01]);
-	pair.drive_client();
-	let (at, ecn, finished) = pair.server.inbound.pop_front().unwrap();
-	let one_rtt = pair
-		.client_conn_mut(client_ch)
-		.forge_packet(now, SpaceId::Data, &[0; 1200]);
-	let mut datagram = initial;
-	datagram.extend_from_slice(&finished);
-	datagram.extend_from_slice(&one_rtt);
-	let server_ch = *pair.server.connections.keys().next().unwrap();
-	let before = pair.server_conn_mut(server_ch).stats().udp_rx.bytes;
-	pair.server.inbound.push_front((at, ecn, datagram.as_slice().into()));
-	pair.drive_server();
-	let server = pair.server_conn_mut(server_ch);
-	assert!(server.is_many(), "the Finished changed routes");
-	assert_eq!(server.stats().udp_rx.bytes - before, datagram.len() as u64);
+	for (paths, many_route) in ROUTES {
+		let (mut pair, mut config) = pair(paths, paths);
+		config.transport.many_route = many_route;
+		let server_addr = pair.server.addr;
+		let client_ch = pair.begin_connect(config);
+		pair.drive_client();
+		pair.drive_server();
+		// The client takes the server's flight without answering yet, so it still holds its
+		// Initial keys, then sends its Finished
+		let now = pair.time;
+		pair.client.receive_only(now, server_addr);
+		let initial = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Initial, &[0x01]);
+		pair.drive_client();
+		let (at, ecn, finished) = pair.server.inbound.pop_front().unwrap();
+		let one_rtt = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &[0; 1200]);
+		let mut datagram = initial;
+		datagram.extend_from_slice(&finished);
+		datagram.extend_from_slice(&one_rtt);
+		let server_ch = *pair.server.connections.keys().next().unwrap();
+		let before = pair.server_conn_mut(server_ch).stats().udp_rx;
+		pair.server.inbound.push_front((at, ecn, datagram.as_slice().into()));
+		pair.drive_server();
+		let server = pair.server_conn_mut(server_ch);
+		assert_eq!(server.is_many(), paths.is_some(), "{paths:?} {many_route}");
+		let after = server.stats().udp_rx;
+		assert_eq!(after.datagrams - before.datagrams, 1, "{paths:?} {many_route}");
+		assert_eq!(
+			after.bytes - before.bytes,
+			datagram.len() as u64,
+			"{paths:?} {many_route}"
+		);
+	}
 }
 
 /// A server that keeps a path limit sends a client using zero-length connection IDs none, which
@@ -723,14 +737,15 @@ fn receive_timestamps_stay_on_the_one_path_route() {
 
 /// A PATH_ACK_RECEIVE_TIMESTAMPS of path 0, from a peer that sends RFC 10069's ACKs with their
 /// receive timestamps, acknowledges its ranges and drops its timestamps, at an end that asked for
-/// them; an end that did not refuses it, as it does an ACK_RECEIVE_TIMESTAMPS
+/// them; an end that did not refuses it, as it does an ACK_RECEIVE_TIMESTAMPS, and so does one that
+/// asked for fewer timestamps than it carries, with or without ECN counts
 #[test]
 fn path_ack_receive_timestamps() {
 	let _guard = subscribe();
-	for asked in [true, false] {
+	for (limit, ecn) in [(16, false), (16, true), (0, false), (4, false), (4, true)] {
 		let mut server_config = server_config();
 		with_paths(&mut server_config.transport, ONE);
-		server_config.transport.receive_timestamps = asked.then_some(NonZeroU32::new(8).unwrap());
+		server_config.transport.receive_timestamps = NonZeroU32::new(limit);
 		let mut pair = Pair::new(Default::default(), server_config);
 		let mut config = client_config();
 		with_paths(&mut config.transport, ONE);
@@ -746,20 +761,23 @@ fn path_ack_receive_timestamps() {
 		pair.client.inbound.clear();
 		let (next, _) = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data);
 		assert!(pair.server_conn_mut(server_ch).bytes_in_flight() > 0);
+		// One timestamp a packet, so more than four and no more than sixteen
+		assert!((5..=16).contains(&next), "{next} packets");
 
 		let mut ranges = ArrayRangeSet::new();
 		ranges.insert(0..next);
 		let mut frame = Vec::new();
 		let received = (0..next).rev().map(|packet| (packet, 1000 + packet));
-		PathAck::encode_receive_timestamps(PathId::ZERO, 0, &ranges, None, received, &mut frame);
+		let counts = ecn.then_some(EcnCounts::ZERO);
+		PathAck::encode_receive_timestamps(PathId::ZERO, 0, &ranges, counts.as_ref(), received, &mut frame);
 		let now = pair.time;
 		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
 		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
 		pair.drive_server();
 		let server = pair.server_conn_mut(server_ch);
-		match asked {
+		match u64::from(limit) >= next {
 			true => {
-				assert!(server.error().is_none());
+				assert!(server.error().is_none(), "limit {limit} ecn {ecn}");
 				assert_eq!(server.bytes_in_flight(), 0, "its ranges acknowledged everything");
 				assert_eq!(server.packet_numbers(SpaceId::Data).1, Some(next - 1));
 			}
@@ -768,7 +786,8 @@ fn path_ack_receive_timestamps() {
 				Some(ConnectionError::TransportError(TransportError {
 					code: TransportErrorCode::PROTOCOL_VIOLATION,
 					..
-				}))
+				})),
+				"limit {limit} ecn {ecn}"
 			),
 		}
 	}
@@ -902,53 +921,124 @@ fn stale_loss_timer_on_the_many_path_route() {
 	stale_loss_timer(ONE, ONE);
 }
 
+/// A Version Negotiation or Retry packet naming an established connection, marked ECT(0) or CE,
+/// changes nothing at either end: unprotected, it belongs to no packet number space whose ACKs
+/// report ECN counts (RFC 9000 section 13.4.1), and the many-path route holds no Initial space for
+/// it to be counted in
+fn unprotected_packet_with_ecn(server: Option<NonZeroU8>, client: Option<NonZeroU8>) {
+	for ecn in [EcnCodepoint::Ect0, EcnCodepoint::Ce] {
+		for retry in [false, true] {
+			for to_server in [false, true] {
+				let (mut pair, config) = pair(server, client);
+				// A path that bleaches ECN, so nothing else tells either end of it
+				pair.rewrite_ecn = Some(None);
+				let (client_ch, server_ch) = pair.connect_with(config);
+				pair.drive();
+				let now = pair.time;
+				// A 1-RTT packet names the receiver's connection ID after its first byte
+				let named = match to_server {
+					true => pair
+						.client_conn_mut(client_ch)
+						.forge_packet(now, SpaceId::Data, &[0x01]),
+					false => pair
+						.server_conn_mut(server_ch)
+						.forge_packet(now, SpaceId::Data, &[0x01]),
+				};
+				let dcid = &named[1..9];
+				let mut packet = match retry {
+					true => vec![0xf0, 0, 0, 0, 1],
+					false => vec![0x80, 0, 0, 0, 0],
+				};
+				packet.push(dcid.len() as u8);
+				packet.extend_from_slice(dcid);
+				packet.push(0);
+				packet.extend_from_slice(&[0xaa; 40]);
+				let inbound = match to_server {
+					true => &mut pair.server.inbound,
+					false => &mut pair.client.inbound,
+				};
+				inbound.push_back((now, Some(ecn), packet.as_slice().into()));
+				pair.drive();
+				let case = format!("{ecn:?} retry={retry} to_server={to_server}");
+				assert_eq!(pair.server_conn_mut(server_ch).error(), None, "{case}");
+				assert_eq!(pair.client_conn_mut(client_ch).error(), None, "{case}");
+				assert!(!pair.server_conn_mut(server_ch).receiving_ecn(), "{case}");
+				assert!(!pair.client_conn_mut(client_ch).receiving_ecn(), "{case}");
+			}
+		}
+	}
+}
+
+/// [`unprotected_packet_with_ecn`] on the one-path route
+#[test]
+fn unprotected_packet_with_ecn_on_one_path() {
+	let _guard = subscribe();
+	unprotected_packet_with_ecn(None, None);
+}
+
+/// [`unprotected_packet_with_ecn`] on the many-path route
+#[test]
+fn unprotected_packet_with_ecn_on_the_many_path_route() {
+	let _guard = subscribe();
+	unprotected_packet_with_ecn(ONE, ONE);
+}
+
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside
 /// the endpoint's first-packet path, which moves the connection there too. TLS cannot send that
 /// datagram, but a peer can, and `Plaintext`'s handshake does: the server's flight needs nothing
-/// back but the Finished.
+/// back but the Finished. What the datagram holds behind it, here bytes no packet parses from,
+/// goes to whichever route the connection runs, and the datagram counts the same on each.
 #[test]
 fn promotion_in_the_first_datagram() {
 	let _guard = subscribe();
-	let transport = |mut t: transport::Config| {
-		t.max_paths = ONE;
-		t
-	};
-	let mut server = crate::fuzz::Plaintext::server();
-	server.transport = transport(server.transport);
-	let mut client = crate::fuzz::Plaintext::client();
-	client.transport = transport(client.transport);
-	let mut pair = Pair::new(Default::default(), server);
-	pair.begin_connect(client);
-	pair.drive_client();
-	let (at, ecn, initial) = pair.server.inbound.pop_front().expect("the client's Initial");
+	let mut udp_rx = Vec::new();
+	for (paths, many_route) in ROUTES {
+		let transport = |mut t: transport::Config| {
+			t.max_paths = paths;
+			t.many_route = many_route;
+			t
+		};
+		let mut server = crate::fuzz::Plaintext::server();
+		server.transport = transport(server.transport);
+		let mut client = crate::fuzz::Plaintext::client();
+		client.transport = transport(client.transport);
+		let mut pair = Pair::new(Default::default(), server);
+		pair.begin_connect(client);
+		pair.drive_client();
+		let (at, ecn, initial) = pair.server.inbound.pop_front().expect("the client's Initial");
 
-	// The Initial's long header names both connection IDs
-	let dcid_len = usize::from(initial[5]);
-	let dcid = &initial[6..6 + dcid_len];
-	let scid_len = usize::from(initial[6 + dcid_len]);
-	let scid = &initial[7 + dcid_len..7 + dcid_len + scid_len];
-	// A Handshake packet with a one-byte packet number, CRYPTO holding the Finished (an empty
-	// message), and the 16-byte tag plaintext keys leave zeroed
-	let frames = [0x06, 0x00, 0x01, 0x00];
-	let mut finished = vec![0xe0];
-	finished.extend_from_slice(&crate::Version::V1.wire().to_be_bytes());
-	finished.push(dcid_len as u8);
-	finished.extend_from_slice(dcid);
-	finished.push(scid_len as u8);
-	finished.extend_from_slice(scid);
-	finished.write_var((1 + frames.len() + 16) as u64);
-	finished.push(0);
-	finished.extend_from_slice(&frames);
-	finished.extend_from_slice(&[0; 16]);
-
-	let mut datagram = BytesMut::from(&initial[..]);
-	datagram.extend_from_slice(&finished);
-	pair.server.inbound.push_front((at, ecn, datagram));
-	pair.drive_server();
-	let server_ch = pair.server.assert_accept();
-	let server = pair.server_conn_mut(server_ch);
-	assert_eq!(server.error(), None);
-	assert!(!server.is_handshaking(), "the Finished completed the handshake");
-	assert!(server.is_many(), "and moved the connection");
-	assert_eq!(server.max_paths(), ONE);
+		// The Initial's long header names both connection IDs
+		let dcid_len = usize::from(initial[5]);
+		let dcid = &initial[6..6 + dcid_len];
+		let scid_len = usize::from(initial[6 + dcid_len]);
+		let scid = &initial[7 + dcid_len..7 + dcid_len + scid_len];
+		// A Handshake packet with a one-byte packet number, CRYPTO holding the Finished (an empty
+		// message), and the 16-byte tag plaintext keys leave zeroed
+		let frames = [0x06, 0x00, 0x01, 0x00];
+		let mut finished = vec![0xe0];
+		finished.extend_from_slice(&crate::Version::V1.wire().to_be_bytes());
+		finished.push(dcid_len as u8);
+		finished.extend_from_slice(dcid);
+		finished.push(scid_len as u8);
+		finished.extend_from_slice(scid);
+		finished.write_var((1 + frames.len() + 16) as u64);
+		finished.push(0);
+		finished.extend_from_slice(&frames);
+		finished.extend_from_slice(&[0; 16]);
+		let mut datagram = BytesMut::from(&initial[..]);
+		datagram.extend_from_slice(&finished);
+		datagram.extend_from_slice(&[0; 30]);
+		pair.server.inbound.push_front((at, ecn, datagram));
+		pair.drive_server();
+		let server_ch = pair.server.assert_accept();
+		let server = pair.server_conn_mut(server_ch);
+		let case = format!("{paths:?} {many_route}");
+		assert_eq!(server.error(), None, "{case}");
+		assert!(!server.is_handshaking(), "the Finished completed the handshake: {case}");
+		assert_eq!(server.is_many(), paths.is_some(), "and moved the connection: {case}");
+		assert_eq!(server.max_paths(), paths, "{case}");
+		let stats = server.stats().udp_rx;
+		udp_rx.push((stats.datagrams, stats.bytes, stats.ios));
+	}
+	assert!(udp_rx.iter().all(|x| *x == udp_rx[0]), "{udp_rx:?}");
 }

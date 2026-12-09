@@ -1587,8 +1587,9 @@ impl<R: Route> Conn<R> {
 
 		let was_anti_amplification_blocked = self.paths[path].data.anti_amplification_blocked(1);
 
+		// The whole datagram counts here once, whichever route reads the packets it coalesces
 		self.stats.udp_rx.datagrams += 1;
-		self.stats.udp_rx.bytes += first_decode.len() as u64;
+		self.stats.udp_rx.bytes += (first_decode.len() + remaining.as_ref().map_or(0, |rest| rest.len())) as u64;
 		let data_len = first_decode.len();
 
 		// Coalesced packets share the datagram's arrival
@@ -1602,15 +1603,7 @@ impl<R: Route> Conn<R> {
 
 		let rest = match step {
 			Step::Promote => Some(remaining),
-			Step::Next => remaining.and_then(|data| {
-				self.stats.udp_rx.bytes += data.len() as u64;
-				let rest = self.handle_coalesced(now, path, remote, ecn, data);
-				// What follows the packet that changed routes counts once the new route reads it
-				if let Some(Some(tail)) = &rest {
-					self.stats.udp_rx.bytes -= tail.len() as u64;
-				}
-				rest
-			}),
+			Step::Next => remaining.and_then(|data| self.handle_coalesced(now, path, remote, ecn, data)),
 		};
 		self.arrival = None;
 		if let Some(rest) = rest {
@@ -2632,6 +2625,11 @@ impl<R: Route> Conn<R> {
 			self.reset_idle_timeout(now, space_id);
 			self.permit_idle_reset = true;
 		}
+		let Some(packet) = packet else {
+			return;
+		};
+		// ECN counts are kept per packet number space (RFC 9000 section 13.4.1), which a Retry or
+		// Version Negotiation packet has none of, and, unprotected, could come from anyone
 		self.paths[path].receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
 			let space = &mut self.paths[path].spaces[space_id];
@@ -2641,10 +2639,6 @@ impl<R: Route> Conn<R> {
 				space.pending_acks.set_immediate_ack_required();
 			}
 		}
-
-		let Some(packet) = packet else {
-			return;
-		};
 		if self.side.is_server() && self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
 			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
 			self.discard_space(now, SpaceId::Initial);
@@ -3280,7 +3274,6 @@ impl<R: Route> Conn<R> {
 		self.arrival = arrival;
 		self.replay_early_1rtt(now);
 		if let Some(data) = rest {
-			self.stats.udp_rx.bytes += data.len() as u64;
 			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data);
 			debug_assert!(promoted.is_none(), "the handshake completes once");
 		}
@@ -3935,10 +3928,16 @@ impl<R: Route> Conn<R> {
 				// multipath, which runs the many-path route by then. PATH_ACK needs dropping, so its
 				// arm moves it out (see `Frame`).
 				Frame::PathAck(ack) => {
-					// Its receive timestamps, like an ACK's, only to an end that asked for them. Their
-					// deltas are dropped until per-path timestamps land.
-					if ack.timestamps && self.config.receive_timestamps.is_none() {
-						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
+					// Its receive timestamps, like an ACK's, only to an end that asked for them, and
+					// no more than it asked for. Their deltas are dropped until per-path timestamps
+					// land.
+					if let Some(count) = ack.timestamps {
+						let Some(max) = self.config.receive_timestamps else {
+							return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
+						};
+						if count > max.get() {
+							return Err(TransportError::PROTOCOL_VIOLATION("too many receive timestamps"));
+						}
 					}
 					let acked = self.path_named(ack.path)?;
 					self.on_ack_received(now, acked, SpaceId::Data, ack.into())?;
