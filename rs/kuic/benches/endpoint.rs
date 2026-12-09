@@ -128,6 +128,13 @@ mod endpoint_handshake {
 	fn plaintext() -> [Pair; HANDSHAKES] {
 		std::array::from_fn(|_| Pair::new(Setup::default()))
 	}
+
+	/// [`plaintext`]'s handshakes negotiating multipath at a limit of one path, which move to the
+	/// many-path route as they complete
+	#[bench(items = HANDSHAKES)]
+	fn plaintext_negotiated() -> [Pair; HANDSHAKES] {
+		std::array::from_fn(|_| Pair::new(Setup::negotiated()))
+	}
 }
 
 /// TLS 1.3 on the process's rustls provider, since the other benches run plaintext crypto.

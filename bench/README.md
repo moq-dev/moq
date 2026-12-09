@@ -482,7 +482,16 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
-   nothing judges them.
+   nothing judges them. A `*_negotiated` row counts a connection that
+   negotiated multipath (at a limit of one path, on the many-path route) and is
+   held to no merge-base bound: it is paired with the one-path row of its
+   workload at the head, the row named without `_negotiated`, and its ratio
+   to that row is reported beside the table until the maintainer sets the
+   negotiated budget. A negotiated row without that one-path row is refused.
+   `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
+   server (or client) a path limit, so a count shows multipath advertised by
+   one end costing a connection that stays on the one-path route nothing;
+   `1` negotiates it on every row.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each

@@ -228,6 +228,30 @@ fn receive_lease_counted((case, pair, data): &mut (Ingest, Pair, Bytes)) {
 	}
 }
 
+/// [`lease_warmed`] on a connection that negotiated multipath at a limit of one path.
+fn lease_warmed_negotiated(case: Lease) -> (Ingest, Pair, Bytes) {
+	let mut pair = Pair::new(Setup::negotiated());
+	pair.server.sink = if case.lease { Sink::Lease(1) } else { Sink::Read };
+	let data = payload(case.ingest.packets * PACKET);
+	for _ in 0..LEASE_WARM {
+		receive(&mut pair, &data, case.ingest.streams);
+	}
+	(case.ingest, pair, data)
+}
+
+/// `receive_lease_counted` on a connection that negotiated multipath, which runs the many-path
+/// route on path 0.
+#[bench(
+	args = counted_leases(),
+	setup = lease_warmed_negotiated,
+	bytes = |case: Lease| LEASE_COUNTED * case.ingest.bytes()
+)]
+fn receive_lease_counted_negotiated((case, pair, data): &mut (Ingest, Pair, Bytes)) {
+	for _ in 0..LEASE_COUNTED {
+		receive(pair, data, case.streams);
+	}
+}
+
 /// A pair whose server's receive window fits `streams` packets, each reader waiting for all of
 /// it, which no single stream fills.
 fn stuck(streams: usize) -> (usize, Pair) {

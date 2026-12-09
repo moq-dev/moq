@@ -86,6 +86,47 @@ class Bounds(unittest.TestCase):
         self.assertFalse(kuic.bench_only([]))
 
 
+NEGOTIATED = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negotiated"
+LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
+LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
+
+
+class Negotiated(unittest.TestCase):
+    def judge(self, rows):
+        return {kuic.row_id(r.name): r for r in kuic.rows(report(rows), set())}
+
+    def test_one_path_names(self):
+        self.assertEqual(kuic.one_path(NEGOTIATED), HANDSHAKE)
+        self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
+        self.assertIsNone(kuic.one_path(HANDSHAKE))
+        self.assertIsNone(kuic.one_path(LEASE))
+
+    def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
+        result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1100)})
+        row = result["endpoint_handshake::plaintext_negotiated"]
+        self.assertEqual(row.paired.head, 1005)
+        self.assertEqual(row.bound, "paired (below)")
+        self.assertFalse(row.miss)
+        self.assertIsNone(result["endpoint_handshake::plaintext"].paired)
+
+    def test_a_negotiated_row_is_not_held_to_the_merge_base(self):
+        # Ten times its base and its pair: reported while the budget is unset
+        result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED: (1000, 10_000)})
+        self.assertFalse(result["receive_lease_counted_negotiated[read/streams_1/packets_2]"].miss)
+
+    def test_a_negotiated_row_without_its_pair_is_refused(self):
+        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
+            self.judge({NEGOTIATED: (None, 1100)})
+        with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
+            self.judge({HANDSHAKE: (1000, None), NEGOTIATED: (None, 1100)})
+
+    def test_the_table_reports_each_ratio(self):
+        counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
+        sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
+        text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
+        self.assertIn("| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% |", text)
+
+
 class Hardware(unittest.TestCase):
     def test_perf_counts(self):
         text = "# started\n\n100,,instructions:u,10,100.00,,\n150,,cycles:u,10,100.00,,\n"

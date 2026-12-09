@@ -331,6 +331,11 @@ case "$action" in
         if [[ "$fail" -eq 0 && "$action" == lint ]] && seeded libmoq; then just rs c-tests --syntax || fail=1; fi
         # moq-cli's media tasks are behind `play`; only check-test runs tests.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && wants moq-cli; then just rs play || fail=1; fi
+        # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
+        # `kuic-sock` for kuic.
+        if [[ "$fail" -eq 0 && "$action" == check-test ]] && [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
+            just rs kuic-many || fail=1
+        fi
         if [[ -n "$send_depth_pid" ]]; then
             send_depth_rc=0
             wait "$send_depth_pid" || send_depth_rc=$?
@@ -383,6 +388,8 @@ case "$action" in
         # The plugin host's tests load an example library, which nextest never builds.
         if [[ " ${features[*]-} " == *" moq-audio/plugin-host "* ]]; then just rs test-plugins; fi
         just rs test "${flags[@]}" ${timings[@]+"${timings[@]}"}
+        # kuic's suite again on the many-path route.
+        if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then just rs kuic-many; fi
         ;;
     platform | cross)
         # A local cross lint covers only the selected crates that name a

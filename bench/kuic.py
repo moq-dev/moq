@@ -33,6 +33,11 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
+# A `*_negotiated` row counts a connection that negotiated multipath, on its own budget rather than
+# ROW_BOUND: it is compared at the head with the one-path row of its workload, the row named without
+# `_negotiated`. The maintainer has not set that budget yet (quest/m3/quic-multipath/many-route.md),
+# so its ratio is reported, not judged.
+NEGOTIATED = "_negotiated"
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then held to ROW_BOUND.
@@ -201,6 +206,8 @@ class Row:
     head: int | None
     bound: str = ""  # what the row is held to
     miss: bool = False
+    # A negotiated row's one-path row, whose count at the head it is compared with
+    paired: "Row | None" = None
 
     @property
     def moved(self):
@@ -252,14 +259,25 @@ def target(name):
     return name.split("::", 1)[0].rsplit("/", 1)[-1].removesuffix(".rs")
 
 
+def one_path(name):
+    """The one-path row a `*_negotiated` row pairs with, or None for any other row:
+    `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
+    `receive.rs::receive_lease_counted_negotiated[read/...]` with `...::receive_lease_counted[read/...]`."""
+    paired = re.sub(f"{NEGOTIATED}(?=\\[|$)", "", name, count=1)
+    return None if paired == name else paired
+
+
 def rows(report, touched):
-    """Each counted row's instructions both sides, judged against the bounds."""
+    """Each counted row's instructions both sides, judged against the bounds, and each negotiated
+    row paired with its one-path row at the head."""
     result = []
     for name, sides in sorted(report["benchmarks"].items()):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
         control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
-        if row.base is None or row.head is None:
+        if one_path(name):
+            row.bound = "paired (below)"
+        elif row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"
         elif control and control not in touched:
             row.bound = "unmoved (control)"
@@ -271,6 +289,14 @@ def rows(report, touched):
         result.append(row)
     if not result:
         raise Refused("the count reported no kuic rows")
+    by_name = {row.name: row for row in result}
+    for row in result:
+        paired = one_path(row.name)
+        if paired is None or row.head is None:
+            continue
+        row.paired = by_name.get(paired)
+        if row.paired is None or row.paired.head is None:
+            raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
     return result
 
 
@@ -764,6 +790,18 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             )
     else:
         lines.append("No row moved.")
+    negotiated = [r for r in counted if r.paired is not None]
+    if negotiated:
+        lines += [
+            "",
+            "#### Negotiated multipath (head, against the one-path row; budget unset, reported)",
+            "",
+            "| row | one-path | negotiated | ratio |",
+            "|---|---:|---:|---:|",
+        ]
+        for r in negotiated:
+            ratio = pct(change(r.paired.head, r.head))
+            lines.append(f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} |")
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
         for name, (a, b) in sorted(sizes.items()):
