@@ -1261,10 +1261,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				self.unask(prefix, peer);
 			}
 		}
-		for broadcast in gone.given.into_keys() {
-			self.ungive(&broadcast, peer);
-			self.restate(broadcast, Change::Lost);
-		}
+		let lost: Vec<_> = gone
+			.given
+			.into_keys()
+			.map(|broadcast| {
+				self.ungive(&broadcast, peer);
+				(broadcast, Change::Lost)
+			})
+			.collect();
+		self.restate_batch(lost);
 		// The session is named before any route it carried is withdrawn: a neighbour that
 		// hears only the withdrawal still takes the routes others offer through it.
 		// A floor covers every session of its pair at or below it, so a session closing while
@@ -1300,10 +1305,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		state.draining = true;
 		let Some(node) = state.routing() else {
 			// The claims it gave this node now lead through a draining neighbour.
-			let broadcasts: Vec<Broadcast<I>> = state.given.keys().cloned().collect();
-			for broadcast in broadcasts {
-				self.restate(broadcast, Change::Lost);
-			}
+			let broadcasts: Vec<_> = state
+				.given
+				.keys()
+				.cloned()
+				.map(|broadcast| (broadcast, Change::Lost))
+				.collect();
+			self.restate_batch(broadcasts);
 			self.done();
 			return;
 		};
@@ -1332,9 +1340,11 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		for origin in origins {
 			self.reselect(origin);
 		}
-		for broadcast in broadcasts {
-			self.restate(broadcast, Change::Lost);
-		}
+		let broadcasts: Vec<_> = broadcasts
+			.into_iter()
+			.map(|broadcast| (broadcast, Change::Lost))
+			.collect();
+		self.restate_batch(broadcasts);
 		self.done();
 	}
 
@@ -1490,11 +1500,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				for prefix in &edit.add {
 					peer.asked.insert(prefix.clone(), false);
 				}
-				for broadcast in lost {
-					self.peers.get_mut(&from).expect("a neighbour").given.remove(&broadcast);
-					self.ungive(&broadcast, from);
-					self.restate(broadcast, Change::Lost);
-				}
+				let restated: Vec<_> = lost
+					.into_iter()
+					.map(|broadcast| {
+						self.peers.get_mut(&from).expect("a neighbour").given.remove(&broadcast);
+						self.ungive(&broadcast, from);
+						(broadcast, Change::Lost)
+					})
+					.collect();
+				self.restate_batch(restated);
 				self.done();
 				return Ok(());
 			}
@@ -2126,7 +2140,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.count(visited);
 		let known = self.known.get_mut(&origin).expect("known");
 		known.floor = known.floor.max(floor);
-		self.publish(origin, changes);
+		let restated = self.publish(origin, changes);
+		self.restate_batch(restated);
 		// `origin` holds no copy it held before.
 		if lagged {
 			self.unhold_origin(origin);
@@ -2135,8 +2150,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// Apply `changes` to this node's view of `origin` and pass them, with its floor, to
-	/// every neighbour it offers `origin` to.
-	fn publish(&mut self, origin: NodeName, changes: Vec<(Broadcast<I>, Change<A>)>) {
+	/// every neighbour it offers `origin` to. Returns any adopted copies newly held by an
+	/// end in `changes` for the caller to restate.
+	#[must_use]
+	fn publish(&mut self, origin: NodeName, changes: Vec<(Broadcast<I>, Change<A>)>) -> Vec<(Broadcast<I>, Change<A>)> {
 		// A withdrawal goes after every other route that started before it, so a claim
 		// moving to another node, such as this node's other identity, arrives before it
 		// leaves, at every hop it is forwarded. `origin`'s own route stays for the drain:
@@ -2229,27 +2246,41 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		// Its publisher ended the claim: every copy of it standing now is stale, and this
-		// node's own, taken across a grant from one, ends with it.
-		for (broadcast, of, epoch) in ended {
-			for held in self.withdraw(&broadcast, of, epoch, &gone) {
+		// node's own, taken across a grant from one, ends with it. Index lost claims by
+		// identity once per batch so mixed batches avoid O(ended * lost) scans.
+		let mut lost_by_id: BTreeMap<&I, Vec<(Path, Of, u64)>> = BTreeMap::new();
+		if !ended.is_empty() {
+			for ((path, identity), of, epoch) in &gone {
+				lost_by_id
+					.entry(identity)
+					.or_default()
+					.push((path.clone(), *of, *epoch));
+			}
+		}
+		let mut restated = Vec::new();
+		for (broadcast, of, epoch) in &ended {
+			let lost = lost_by_id.get(&broadcast.1).map_or(&[][..], Vec::as_slice);
+			for held in self.withdraw(broadcast, *of, *epoch, lost) {
 				if self.givers.contains_key(&held) {
-					self.restate(held, Change::Ended);
+					restated.push((held, Change::Ended));
 				}
 			}
 		}
+		restated
 	}
 
 	/// Hold back each copy standing now of the claim of `broadcast` its publisher ended,
 	/// `ended`, at no newer than `epoch`, at every path a copy is presented at: at or below
 	/// the ended one's path, lowered by as many segments. Returns the broadcasts where
-	/// any stands. `lost` are the claims the same message lost, each with what it was a
-	/// copy of and its epoch: a copy among them ends with the claim, held back or not.
+	/// any stands. `lost` are the claims of `broadcast`'s identity that the same message
+	/// lost, each with its path, what it was a copy of, and its epoch: a copy among them
+	/// ends with the claim, held back or not.
 	fn withdraw(
 		&mut self,
 		broadcast: &Broadcast<I>,
 		ended: Of,
 		epoch: u64,
-		lost: &[(Broadcast<I>, Of, u64)],
+		lost: &[(Path, Of, u64)],
 	) -> Vec<Broadcast<I>> {
 		let (path, identity) = broadcast;
 		let (announcer, above) = ended;
@@ -2263,8 +2294,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// A copy a neighbour gives is this node's own claim there, unless already held.
 		let mut paths: BTreeSet<Path> = below(&self.claimants, path).map(|(path, _)| path.clone()).collect();
 		// A copy this message lost has no claimant left to find it by.
-		let lost_at = (lost.iter()).filter(|((at, lost), ..)| lost == identity && super::prefix::within(at, path));
-		paths.extend(lost_at.map(|((at, _), ..)| at.clone()));
+		let lost_at = (lost.iter()).filter(|(at, ..)| super::prefix::within(at, path));
+		paths.extend(lost_at.map(|(at, ..)| at.clone()));
 		paths.insert(path.clone());
 		self.count(paths.len());
 		let mut held = Vec::new();
@@ -2274,10 +2305,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let here = (at, identity.clone());
 			// The reader there showed a copy, a claim that stands, or one that went with this
 			// end: a lost claim that was no copy of the ended one waits out the debounce.
-			let other =
-				|(at, by, at_epoch): &(Broadcast<I>, Of, u64)| *at == here && !(*by == of && *at_epoch <= epoch);
-			let lost_copy =
-				|(at, by, at_epoch): &(Broadcast<I>, Of, u64)| *at == here && *by == of && *at_epoch <= epoch;
+			let other = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && !(*by == of && *at_epoch <= epoch);
+			let lost_copy = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && *by == of && *at_epoch <= epoch;
 			let origins: BTreeSet<NodeName> = (self.claimants.get(&here.0).and_then(|claims| claims.get(identity)))
 				.into_iter()
 				.flatten()
@@ -2471,17 +2500,60 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 	}
 
+	/// Apply several endpoint or scoped-grant batches together, assigning at most one
+	/// revision per changed claimant across them all (or up to three revisions on
+	/// simultaneous opposite-direction moves/takeovers between `me` and `me_marked`).
+	/// Validates every batch before mutating `given`/`givers` so an error leaves no
+	/// half-applied state.
+	pub(super) fn adopt_many(
+		&mut self,
+		batches: impl IntoIterator<Item = (N, Vec<(Broadcast<I>, Change<A>)>)>,
+	) -> Result<(), Error> {
+		let batches: Vec<_> = batches.into_iter().collect();
+		for (from, changes) in &batches {
+			self.check_adopt(*from, changes)?;
+		}
+		let mut touched = BTreeMap::new();
+		for (from, changes) in batches {
+			self.apply_adopt(from, changes, &mut touched);
+		}
+		self.restate_batch(touched);
+		self.done();
+		Ok(())
+	}
+
 	/// Claims from an endpoint or across a scoped grant become this node's own.
 	fn adopt(&mut self, from: N, changes: Vec<(Broadcast<I>, Change<A>)>) -> Result<(), Error> {
-		let peer = &self.peers[&from];
+		self.check_adopt(from, &changes)?;
+		let mut touched = BTreeMap::new();
+		self.apply_adopt(from, changes, &mut touched);
+		self.restate_batch(touched);
+		Ok(())
+	}
+
+	/// Verify that `from` is a known neighbour, every path in `changes` falls within what
+	/// this node asked it for, and `changes` is well-built.
+	fn check_adopt(&self, from: N, changes: &[(Broadcast<I>, Change<A>)]) -> Result<(), Error> {
+		let peer = self.peers.get(&from).ok_or(Error::UnknownNeighbor)?;
 		// Only within what this node asked it for.
 		let asked: BTreeSet<Path> = peer.asked.keys().cloned().collect();
 		if changes.iter().any(|((path, _), _)| !within_any(path, &asked)) {
 			return Err(Error::Unasked);
 		}
-		if !well_built(&changes) {
+		if !well_built(changes) {
 			return Err(Error::Malformed);
 		}
+		Ok(())
+	}
+
+	/// Record `from`'s validated claim changes in `given`/`givers` and queue every touched
+	/// broadcast for a single batched restatement.
+	fn apply_adopt(
+		&mut self,
+		from: N,
+		changes: Vec<(Broadcast<I>, Change<A>)>,
+		touched: &mut BTreeMap<Broadcast<I>, Change<A>>,
+	) {
 		for (broadcast, change) in changes {
 			self.visit();
 			let change = match change {
@@ -2523,17 +2595,16 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							ended.peers.remove(&from);
 						}
 					});
-					self.restate(broadcast, Change::Lost);
+					touched.insert(broadcast, Change::Lost);
 				}
 				cause => {
 					if peer.given.remove(&broadcast).is_some() {
 						self.ungive(&broadcast, from);
-						self.restate(broadcast, cause);
+						touched.insert(broadcast, cause);
 					}
 				}
 			}
 		}
-		Ok(())
 	}
 
 	fn ungive(&mut self, broadcast: &Broadcast<I>, peer: N) {
@@ -2546,76 +2617,186 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.unhold(broadcast, |_, ended| _ = ended.peers.remove(&peer));
 	}
 
-	/// Announce the cheapest claim any neighbour gave this node for `broadcast`, or
-	/// withdraw it for `cause` when none is left. One that crossed a marked link goes under
-	/// the marked identity, and moves between the two as its source does.
-	fn restate(&mut self, broadcast: Broadcast<I>, cause: Change<A>) {
-		let cheapest = (self.givers.get(&broadcast).into_iter().flatten())
-			.filter(|(peer, claim)| !self.stale_copy(&broadcast, claim, Holder::Peer(**peer)))
-			.map(|(&peer, claim)| {
-				self.visit();
-				// A claim from a neighbour that sent GOAWAY, or is stale, is draining from here
-				// on. Applied here rather than kept on the claim, so being heard again
-				// restores it without waiting for the neighbour to announce it again.
-				let mut claim = claim.clone();
-				claim.draining |= self.peers.get(&peer).is_some_and(Peer::demoted);
-				(claim, peer)
-			})
-			// Precedence first and then the order `closest` takes, an unavailable claim last.
-			.min_by_key(|(claim, peer)| {
-				let owner = match claim.marked {
-					true => self.me_marked,
-					false => self.me,
-				};
-				(
-					precedence(&claim.item),
-					claim.unavailable,
-					claim_order(claim, None, owner),
-					*peer,
-				)
-			});
-		let filed = [self.me, self.me_marked].into_iter().find(|id| {
-			self.known
-				.get(id)
-				.is_some_and(|known| known.items.contains_key(&broadcast))
-		});
-		match cheapest {
-			Some((claim, peer)) => {
-				let local = self.peers.get(&peer).is_some_and(|state| state.port.local);
-				self.sources.insert(broadcast.clone(), Source { peer, local });
-				let owner = match claim.marked {
-					true => self.me_marked,
-					false => self.me,
-				};
-				let was = filed.and_then(|id| self.known[&id].items.get(&broadcast));
-				if filed == Some(owner) && was == Some(&claim) {
-					// The source alone moved, which a scoped neighbour must hear of.
-					self.dirty.insert(broadcast);
-					return;
-				}
-				self.revise(owner, broadcast.clone(), Change::Live(claim));
-				// A claim that moved between the identities leaves the old one after the new
-				// one holds it, and `publish` sends the new one's route first.
-				if let Some(old) = filed.filter(|old| *old != owner) {
-					self.revise(old, broadcast, Change::Lost);
+	/// Announce the cheapest claim any neighbour gave this node for each broadcast in
+	/// `items`, or withdraw it for its `cause` when none is left, assigning one revision
+	/// per changed claimant (`me` and `me_marked`) across the whole batch (or up to three
+	/// revisions when a batch moves or replaces claims in both directions between `me` and
+	/// `me_marked`, preserving arrival-before-departure).
+	///
+	/// Recomputes from current `givers`, `withdrawn`, and `known` before each claimant
+	/// revision so copies held by `withdraw` during one claimant's `publish` are never
+	/// republished from a stale snapshot.
+	fn restate_batch(&mut self, items: impl IntoIterator<Item = (Broadcast<I>, Change<A>)>) {
+		let mut pending: BTreeMap<Broadcast<I>, Change<A>> = BTreeMap::new();
+		for (broadcast, cause) in items {
+			pending
+				.entry(broadcast)
+				.and_modify(|existing| {
+					if cause == Change::Ended {
+						*existing = Change::Ended;
+					}
+				})
+				.or_insert(cause);
+		}
+		type PendingChanges<I, A> = BTreeMap<NodeName, Vec<(Broadcast<I>, Change<A>)>>;
+
+		while !pending.is_empty() {
+			let mut live: PendingChanges<I, A> = BTreeMap::new();
+			let mut gone: PendingChanges<I, A> = BTreeMap::new();
+			let mut dropped: BTreeMap<(NodeName, Broadcast<I>), Claim<A>> = BTreeMap::new();
+
+			for (broadcast, cause) in &pending {
+				let cheapest = (self.givers.get(broadcast).into_iter().flatten())
+					.filter(|(peer, claim)| !self.stale_copy(broadcast, claim, Holder::Peer(**peer)))
+					.map(|(&peer, claim)| {
+						self.visit();
+						// A claim from a neighbour that sent GOAWAY, or is stale, is draining from here
+						// on. Applied here rather than kept on the claim, so being heard again
+						// restores it without waiting for the neighbour to announce it again.
+						let mut claim = claim.clone();
+						claim.draining |= self.peers.get(&peer).is_some_and(Peer::demoted);
+						(claim, peer)
+					})
+					// Precedence first and then the order `closest` takes, an unavailable claim last.
+					.min_by_key(|(claim, peer)| {
+						let owner = match claim.marked {
+							true => self.me_marked,
+							false => self.me,
+						};
+						(
+							precedence(&claim.item),
+							claim.unavailable,
+							claim_order(claim, None, owner),
+							*peer,
+						)
+					});
+				let held_me = self.known.get(&self.me).and_then(|known| known.items.get(broadcast));
+				let held_marked = self
+					.known
+					.get(&self.me_marked)
+					.and_then(|known| known.items.get(broadcast));
+
+				match cheapest {
+					Some((claim, peer)) => {
+						let local = self.peers.get(&peer).is_some_and(|state| state.port.local);
+						self.sources.insert(broadcast.clone(), Source { peer, local });
+						let (owner, other, held_owner, held_other) = match claim.marked {
+							true => (self.me_marked, self.me, held_marked, held_me),
+							false => (self.me, self.me_marked, held_me, held_marked),
+						};
+						let need_live = held_owner != Some(&claim);
+						let need_gone = held_other.is_some();
+						if !need_live && !need_gone {
+							// The source alone moved, which a scoped neighbour must hear of.
+							self.dirty.insert(broadcast.clone());
+							continue;
+						}
+						if need_live {
+							live.entry(owner)
+								.or_default()
+								.push((broadcast.clone(), Change::Live(claim)));
+						}
+						if need_gone {
+							gone.entry(other).or_default().push((broadcast.clone(), Change::Lost));
+						}
+					}
+					None => {
+						if held_me.is_none() && held_marked.is_none() {
+							self.sources.remove(broadcast);
+							continue;
+						}
+						for (id, held) in [(self.me, held_me), (self.me_marked, held_marked)] {
+							let Some(was) = held else {
+								continue;
+							};
+							if *cause == Change::Lost {
+								dropped.insert((id, broadcast.clone()), was.clone());
+							}
+							gone.entry(id).or_default().push((broadcast.clone(), cause.clone()));
+						}
+					}
 				}
 			}
-			None => {
-				let source = self.sources.remove(&broadcast);
-				let Some(old) = filed else {
-					return;
+
+			// Preserve arrival-before-departure when a claim moves between `me` and
+			// `me_marked`, or when a replacement identity takes over the same path on the
+			// other claimant. In the common case (no simultaneous opposite-direction
+			// move/takeover), ordering the destination claimant first keeps both its live
+			// updates and withdrawals in one revision and one ANNOUNCE_FLOOR per claimant.
+			let has_path = |list: Option<&Vec<(Broadcast<I>, Change<A>)>>, paths: &BTreeSet<&Path>| {
+				list.is_some_and(|changes| changes.iter().any(|((path, _), _)| paths.contains(path)))
+			};
+			let live_paths = |id: NodeName| -> BTreeSet<&Path> {
+				live.get(&id).into_iter().flatten().map(|((path, _), _)| path).collect()
+			};
+			let marked_first = has_path(gone.get(&self.me), &live_paths(self.me_marked));
+			let unmarked_first = has_path(gone.get(&self.me_marked), &live_paths(self.me));
+
+			let step = if marked_first && unmarked_first {
+				[self.me, self.me_marked]
+					.into_iter()
+					.find_map(|id| live.remove(&id).map(|changes| (id, changes, true)))
+			} else {
+				let order = match marked_first {
+					true => [self.me_marked, self.me],
+					false => [self.me, self.me_marked],
 				};
-				if cause == Change::Lost {
-					let was = self.known[&old].items[&broadcast].clone();
-					self.drop_claim(broadcast.clone(), old, was, source);
+				order.into_iter().find_map(|id| {
+					let mut changes = live.remove(&id).unwrap_or_default();
+					if let Some(removed) = gone.remove(&id) {
+						changes.extend(removed);
+					}
+					(!changes.is_empty()).then_some((id, changes, false))
+				})
+			};
+
+			let Some((id, changes, live_only)) = step else {
+				break;
+			};
+
+			// Keep in `pending` any broadcast that still needs an update after this step.
+			let mut keep = BTreeSet::new();
+			for remaining in live.values().chain(gone.values()) {
+				for (broadcast, _) in remaining {
+					keep.insert(broadcast.clone());
 				}
-				self.revise(old, broadcast, cause);
+			}
+			if !live_only {
+				for (broadcast, change) in &changes {
+					if *change == Change::Lost {
+						if let Some(was) = dropped.remove(&(id, broadcast.clone())) {
+							let source = self.sources.remove(broadcast);
+							self.drop_claim(broadcast.clone(), id, was, source);
+						}
+					} else if *change == Change::Ended {
+						self.sources.remove(broadcast);
+					}
+				}
+			}
+
+			pending.retain(|broadcast, _| keep.contains(broadcast));
+			let extra = self.revise_batch(id, changes);
+			for (broadcast, cause) in extra {
+				pending
+					.entry(broadcast)
+					.and_modify(|existing| {
+						if cause == Change::Ended {
+							*existing = Change::Ended;
+						}
+					})
+					.or_insert(cause);
 			}
 		}
 	}
 
-	/// Change the claims this node announces under its identity `id`, at a new revision.
-	fn revise(&mut self, id: NodeName, broadcast: Broadcast<I>, change: Change<A>) {
+	/// Change the claims this node announces under its identity `id`, at one new revision.
+	/// Returns any adopted copies newly held by an end in `changes`.
+	#[must_use]
+	fn revise_batch(
+		&mut self,
+		id: NodeName,
+		changes: Vec<(Broadcast<I>, Change<A>)>,
+	) -> Vec<(Broadcast<I>, Change<A>)> {
 		let rev = self.revs.get(&id).copied();
 		if rev.is_none() {
 			// Its first claim: the route starts, and brings the claim with it.
@@ -2624,9 +2805,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let rev = rev.unwrap_or_default() + 1;
 		self.revs.insert(id, rev);
 		self.known.entry(id).or_default().floor = rev;
-		self.publish(id, vec![(broadcast, change)]);
+		let restated = self.publish(id, changes);
 		#[cfg(test)]
 		self.history.entry(id).or_default().push(self.known[&id].items.clone());
+		restated
 	}
 
 	// --- Requests ---
@@ -3043,7 +3225,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let ended = |claim: &Path| ended.contains(&(claim.clone(), identity.clone()));
 			reader.apply(identity.clone(), |_| true, claims, ended);
 		}
-		for broadcast in &dirty {
+		// Export live/shown broadcasts before ended ones so a successor taking over a
+		// path in the same batch reaches scoped peers before the predecessor ends.
+		let (shown, gone): (Vec<_>, Vec<_>) = dirty
+			.iter()
+			.partition(|(path, identity)| self.reader.get(identity.clone(), path).is_some());
+		for broadcast in shown.into_iter().chain(gone) {
 			self.exports(broadcast);
 		}
 		for broadcast in dirty {
