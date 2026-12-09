@@ -25,7 +25,7 @@ sending on several paths at once is
 
 The last of the three pieces the multipath protocol split into on
 2026-12-09 (maintainer; see
-[the many-path route](/quest/m3/quic-multipath/many-route.md)), rebuilt
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)), rebuilt
 fresh from `main` with
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
 `540565525` as the reference. It finishes what
@@ -143,7 +143,7 @@ handshake before the many-path route's fixes); hold the `*_negotiated` rows,
 which `bench/kuic.py` compares with their paired one-path rows at the head
 rather than the merge-base (the many-path route), to the budget the
 maintainer set from
-[the many-path route](/quest/m3/quic-multipath/many-route.md)'s and the
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)'s and the
 path lifecycle's counts (measure first, decided 2026-12-09), and keep the
 rows in the counted suites so the series holds it. The maintainer's 2026-12-01
 decision calls this a first pass that later optimization drives down; this

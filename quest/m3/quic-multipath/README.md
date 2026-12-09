@@ -144,7 +144,7 @@ and an outside review of both):
   PRs). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
-  [the many-path route](/quest/m3/quic-multipath/many-route.md) verifies the
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208) verifies the
   instruction cost against its merge-base (hardware counters and relay timing
   run before release and in the planned nightly series, per the 2026-12-08
   decision below).
@@ -200,7 +200,7 @@ outside review proposed the split): the protocol lands as a stack of smaller
 PRs, so multipath arrives stable and secure even if it takes longer.
 
 - ✅ Seven prerequisite quests ahead of
-  [the protocol](/quest/m3/quic-multipath/many-route.md), each rebuilt fresh from
+  [the protocol](https://github.com/moq-dev/moq/pull/11208), each rebuilt fresh from
   `main` with PR 9897's head `540565525` as the reference, not cherry-picked
   (rejected: splitting out only the crypto, frame, and endpoint pieces;
   keeping one PR). PR 9897 stays the final PR and keeps only the many-path
@@ -255,7 +255,7 @@ Decided 2026-12-09 (maintainer, through the coordinator session, on
 outside analysis of the XL protocol quest against `main` at `d713dad54`):
 
 - ✅ The protocol splits into three pieces that land one after another,
-  each [L]: [the many-path route](/quest/m3/quic-multipath/many-route.md),
+  each [L]: [the many-path route](https://github.com/moq-dev/moq/pull/11208),
   then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
   then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
   (rejected: two pieces, the second about 4.1k lines; one XL piece of about
@@ -287,12 +287,11 @@ with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
 phase; and the stale rule above.
 
 The remaining children, in merge order (their `Required` links say what
-waits for what):
-[the many-path route](/quest/m3/quic-multipath/many-route.md),
+waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208):
 [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
 [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
-[striping](/quest/m3/quic-multipath/stripe.md). The first two land in
+[striping](/quest/m3/quic-multipath/stripe.md). The path lifecycle lands in
 either phase; failover and paths on Linux land in the cycle's breaking
 phase.
 

@@ -136,13 +136,29 @@ Recheck the BBR3 changes when porting quinn#2481 updates, or if it merges, and t
 
 ### Routes
 
-A route is a compiled copy of the connection: `Conn<One>`, the one-path route, is the only one today, and multipath is planned as the second.
+A route is a compiled copy of the connection: `Conn<One>`, the one-path route, runs every connection that did not negotiate multipath, and `Conn<Many>`, the many-path route, every one that did ([Multipath](#multipath)).
+`Connection` holds the one-path route inline, as the drivers hold it by value, and the many-path route boxed, whose forwards run out of line (`forward.rs`'s cold `many`).
 What only a route needs lives behind its `Route` type, so another route's state costs it nothing, and `connection::route`'s test pins the one-path route's layout.
+A helper the one-path route inlined as its only caller loses that inlining once the many-path route calls it too: those the counts name carry `#[inline(always)]` with the row that needs it.
 
 1. Each route costs every other in inlining, instruction cache, code size, and a run of the counted suites. Only an extension that changes what every packet carries or keeps, as multipath's per-path packet numbers do, earns one, and only when a count shows its run-time tests cannot stay.
 2. A cold-path extension stays outside routes, as `RESET_STREAM_AT` does: a frame arm, a transport parameter, a field nothing reads per packet.
 3. An extension that taps every packet without changing the layout is measured before it is placed. A forward error correction experiment cost connections that never used it 1.0% to 1.9% as run-time tests and 1.1% to 2.4% as a hook object, and nothing once compiled out of a route. Its transport parameter only offered to receive, so neither end knew from the handshake whether it would be used: an extension that earns a route settles that in the handshake, in each direction.
 4. A route never makes another slower: the PR that adds one counts every route on the full counted suites against its merge-base (`just bench-kuic count`, per `rs/kuic/AGENTS.md`); hardware counters and relay timing run before release and in the planned nightly series.
+
+### Multipath
+
+Multipath follows [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069), ported by hand from noq-proto (moq-dev/noq, the same quinn lineage under the same MIT or Apache-2.0 licenses), whose design it keeps; credit for it goes to noq's developers.
+Both ends opt in with a path limit (`transport::Config::max_paths`, crate-private until the public path API lands), which a connection advertises as `initial_max_path_id` and negotiates only when the peer advertises one too, on non-empty connection IDs and a TLS provider that protects packets per path; a client cannot also ask for receive timestamps.
+A connection that did not negotiate it runs the one-path route and sends exactly what it would without, whichever end advertised.
+
+A negotiated connection moves to the many-path route at authenticated handshake completion, on both sides, never on the server's first packet: `Conn<One>::into_many` rebuilds it with path 0's state as it stood, the handshake's packet number spaces boxed until they are discarded, and the rest of the datagram whose packet completed the handshake, with the 1-RTT packets buffered behind the Finished, is handled there, so the one-path route never decodes a multipath frame and a datagram's bytes count once.
+A connection built on the many-path route sends the same bytes as one that moves there.
+Until the path lifecycle lands, a path limit over one is refused, and the many-path route runs path 0 alone: `PATH_ACK` and the `PATH_` connection ID frames naming path 0 act as their RFC 9000 forms, which path 0 keeps sending, and a frame naming any other path is a `PROTOCOL_VIOLATION`.
+`PATH_ACK_RECEIVE_TIMESTAMPS` ([draft-ietf-quic-receive-ts-03](https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html) section 5) acknowledges its ranges and drops its timestamps, and neither end emits receive timestamps on the many-path route yet.
+
+`just rs kuic-many` runs kuic's tests again with both ends setting a limit of one path, so every test that does not opt out also runs the many-path route; one that cannot keeps one path (`tests::util::one_path`) and says why.
+The many-path route's cost is counted by the `*_negotiated` bench rows, which `just bench-kuic count` compares with the one-path rows of the same workload at the head (`bench/README.md`).
 
 ### ACK frequency
 

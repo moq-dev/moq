@@ -23,7 +23,7 @@ targets, and a connection that did not negotiate multipath stays within
 
 The second of the three pieces the multipath protocol split into on
 2026-12-09 (maintainer; see
-[the many-path route](/quest/m3/quic-multipath/many-route.md)), rebuilt
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)), rebuilt
 fresh from `main` with
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
 `540565525` as the reference. Opening and abandoning a path stay together
@@ -281,7 +281,3 @@ only kuic's tests and benches can negotiate.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [kuic moves a negotiated connection onto the many-path route](/quest/m3/quic-multipath/many-route.md) - `Conn<Many>`, promotion, and path 0 on the many-path route
