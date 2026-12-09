@@ -28,4 +28,4 @@ Public API: additive (defaulted Startup signal on `kongest::Controller`). Wire: 
 ## Related
 
 - [Reduce ACK packet count with configurable max_ack_delay and tail-room piggybacking](/quest/m3/quic-ack-packing-and-pto-duplication.md) - cuts standalone ACKs sent by the local receiver
-- [Connection IDs and ack frequency per path](/quest/m3/quic-multipath/path-cids.md) - scopes `ACK_FREQUENCY` bookkeeping per path on multipath
+- [Connection IDs and ack frequency per path](https://github.com/moq-dev/moq/pull/11159) - scopes `ACK_FREQUENCY` bookkeeping per path on multipath
