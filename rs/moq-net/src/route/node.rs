@@ -462,6 +462,7 @@ impl Node {
 
 	/// The origin's own claim of `broadcast` changed, filed as `filing` says; an end
 	/// goes wherever the claim is filed.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub fn own(&self, filing: Filing, broadcast: Broadcast, change: Change) {
 		self.own_batch([(filing, broadcast, change)]);
 	}
