@@ -232,6 +232,26 @@ fn each_claimant_exports_its_best_way() {
 	);
 }
 
+/// Of the neighbours giving this node its own claim, only the one it restates the claim
+/// from is the way it sends on.
+#[test]
+fn an_own_claim_exports_only_its_source() {
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	open(&mut router, 2, Role::Endpoint);
+	open(&mut router, 3, Role::Endpoint);
+	let broadcast = (p("live"), 7);
+	for (peer, cost) in [(2, 0), (3, 5)] {
+		let announce = Msg::Announce {
+			changes: vec![(broadcast.clone(), claim(run(1), cost))],
+		};
+		router.recv(peer, announce).unwrap();
+	}
+	let ways: Vec<_> = (router.ways(&broadcast).into_iter())
+		.map(|way| (way.next, way.exported))
+		.collect();
+	assert_eq!(ways, [(Next::Local(2), true), (Next::Local(3), false)]);
+}
+
 /// A request naming a forwarding node whose claims this node has yet to hear follows the
 /// route to that node, but never back to the neighbour that asked.
 #[test]

@@ -667,7 +667,12 @@ fn a_closed_session_leaves_the_others_slots_alone() {
 	confirm(&first);
 	confirm(&second);
 	drop(first);
-	assert!(serves(&second).is_empty(), "nothing changed for the second session");
+	// The claim is restated from the second session now, which only that moves.
+	let moved = serves(&second);
+	assert!(
+		matches!(&moved[..], [Output::Serve { served, .. }] if served.exported),
+		"the second session only takes over the export: {moved:?}"
+	);
 	assert_eq!(
 		node.poll_forward(3, None, &room, &kio::Waiter::noop()),
 		Poll::Ready(Some(Via::Route { node: node.me() }))

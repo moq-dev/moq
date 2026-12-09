@@ -3057,8 +3057,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						next: Next::Local(*peer),
 						claim: given,
 						closest: closest == Some(origin),
-						// This node sends its own claim on as its own, whoever gave it.
-						exported: true,
+						// This node restates its own claim from one giver alone, which decides
+						// whether the claim is marked.
+						exported: self.sources.get(broadcast).is_some_and(|source| source.peer == *peer),
 					});
 				}
 				continue;
