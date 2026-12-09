@@ -98,18 +98,6 @@ impl<T> Shared<T> {
 	}
 }
 
-impl<T> Shared<Option<T>> {
-	/// Take the value if one is set, waking parked polls only then: an empty slot
-	/// stays unwritten, where `lock().take()` always counts as a write.
-	pub fn take(&self) -> Option<T> {
-		let mut value = self.lock();
-		match value.is_some() {
-			true => value.take(),
-			false => None,
-		}
-	}
-}
-
 impl<T> Clone for Shared<T> {
 	fn clone(&self) -> Self {
 		Self {
@@ -217,27 +205,6 @@ mod test {
 		assert!(guard.is_empty());
 		drop(guard);
 		assert_eq!(waker.count(), 0, "reads spuriously woke a parked poll");
-	}
-
-	#[test]
-	fn take_wakes_only_when_set() {
-		let shared = Shared::<Option<u32>>::default();
-		let parked = shared.clone();
-
-		let (waker, w) = counting();
-		let mut cx = Context::from_waker(&w);
-		let mut fut = Box::pin(crate::wait(|waiter| parked.poll(waiter, |_| Poll::Pending)));
-		assert!(fut.as_mut().poll(&mut cx).is_pending());
-
-		assert_eq!(shared.take(), None);
-		assert_eq!(waker.count(), 0, "taking an empty slot woke a parked poll");
-
-		*shared.lock() = Some(3);
-		let woken = waker.count();
-		assert!(woken >= 1);
-		assert!(fut.as_mut().poll(&mut cx).is_pending());
-		assert_eq!(shared.take(), Some(3));
-		assert!(waker.count() > woken, "taking a set value should wake a parked poll");
 	}
 
 	/// The async sibling of `poll`: parks until another handle enqueues, then hands

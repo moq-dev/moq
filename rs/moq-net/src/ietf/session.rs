@@ -1040,7 +1040,7 @@ struct Unis {
 	uni: Uni,
 	early: std::collections::VecDeque<Reader<RecvStream, crate::Version>>,
 	tasks: TaskSet,
-	fatal: kio::Shared<Option<Error>>,
+	fatal: kio::Lock<Option<Error>>,
 	ended: Option<Error>,
 }
 
@@ -1087,12 +1087,12 @@ impl Unis {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.take() {
+		if let Some(err) = self.fatal.lock().take() {
 			return Poll::Ready(Err(err));
 		}
 		self.accept(waiter);
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.take() {
+		if let Some(err) = self.fatal.lock().take() {
 			return Poll::Ready(Err(err));
 		}
 		match &self.ended {
@@ -1135,7 +1135,7 @@ struct Uni {
 struct UniServe {
 	uni: Uni,
 	step: UniStep,
-	fatal: kio::Shared<Option<Error>>,
+	fatal: kio::Lock<Option<Error>>,
 }
 
 /// Where [`UniServe`] waits.
@@ -1154,7 +1154,7 @@ enum UniStep {
 }
 
 impl UniServe {
-	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Shared<Option<Error>>) -> Self {
+	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Lock<Option<Error>>) -> Self {
 		let reader = reader.with_stats(uni.subscriber.stats());
 		Self {
 			uni,

@@ -34,16 +34,18 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
   transport's `latency` (`fetch_fanout`, `claim_refused_exact_route`) and the
   session driver [#10485](https://github.com/moq-dev/moq/issues/10485) reports.
   The probe was right that the driver progressed, but the progress was a
-  spurious publish on a poll that changed nothing: `lock().take()` on an empty
-  `kio::Shared<Option<_>>` (now `Shared::take`) and `end_datagrams` dropping an
-  unawaited `applied` producer. Those suites pass under the probe now. Still
-  failing under `KIO_SIM_PROBE=1` at `fifo`:
-  `rs/moq-relay/tests/integration/cluster_drain.rs` (two of three cases), where
-  `route_stream::Running::poll` calls `Routed::goaway` on every poll and
+  publish on a poll that changed nothing: `lock().take()` on an empty
+  `kio::Shared<Option<_>>` error slot (now a plain `kio::Lock`), an owner-only
+  `TaskSet` draining its always-empty queue through the guard, and
+  `end_datagrams` dropping an unawaited `applied` producer. Those suites pass
+  under the probe now. Still failing under `KIO_SIM_PROBE=1` at `fifo`:
+  `rs/moq-relay/tests/integration/cluster_drain.rs` (two of three cases).
+  `route_stream::Running::poll` calls `Routed::goaway` on every poll, and
   `relay::Router::goaway` restates every claim the peer gave each time,
-  publishing `Node::moved` again (an early return once `draining` is set clears
-  that event, but the cases still fail on another), plus `goaway`,
-  `session_close`, `drain`, and `goaway_cluster` integration cases and
+  publishing `Node::moved` again. A local experiment returning early once
+  `draining` is set (not landed) cleared that event, but the cases then failed
+  on another. Also failing: the `goaway`, `drain`, `goaway_cluster`, and
+  `session_close` integration cases and
   `ietf::session::tests::a_request_stream_goaway_leaves_the_session_up`. Trace
   each with a backtrace in `kio::clock::sim::event` while probing.
 - Known finding: `a_group_fetched_as_written_is_asked_upstream_once`

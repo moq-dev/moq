@@ -173,8 +173,12 @@ impl TaskSet {
 			}) else {
 				break;
 			};
-			while let Some(task) = state.queued.pop_front() {
-				self.active.push(task);
+			// Drain through the guard only when there is something to take: a write
+			// publishes, and an owner-only set is orphaned on every pass.
+			if !state.queued.is_empty() {
+				for task in state.queued.drain(..) {
+					self.active.push(task);
+				}
 			}
 			// No handles left: nothing can ever submit again.
 			if orphaned {
