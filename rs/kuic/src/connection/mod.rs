@@ -1599,15 +1599,17 @@ impl<R: Route> Conn<R> {
 		// could have triggered a migration. Make sure the data received is accounted for the most
 		// recent one by reading it after `handle_decode`. A datagram from any other address, which
 		// was dropped or answered there, raises no path's anti-amplification limit (RFC 9000
-		// section 8.1).
+		// section 8.1). A validated path has no limit, and never will again, so it counts without
+		// asking where the datagram came from.
 		let data = &mut self.paths[path].data;
-		if data.remote == remote {
+		let credited = data.validated || data.remote == remote;
+		if credited {
 			data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
 		}
 
 		let rest = match step {
 			Step::Promote => Some(remaining),
-			Step::Next => remaining.and_then(|data| self.handle_coalesced(now, path, remote, ecn, data)),
+			Step::Next => remaining.and_then(|data| self.handle_coalesced(now, path, remote, ecn, data, credited)),
 		};
 		self.arrival = None;
 		if let Some(rest) = rest {
@@ -2868,9 +2870,10 @@ impl<R: Route> Conn<R> {
 		// its first flight reached us, which needs the bookkeeping of any other packet.
 		self.finish_packet(now, path, remote, Ok(()), false, false);
 		// A packet coalesced behind may complete the handshake, as a peer's Finished can, which
-		// moves the connection with the rest of the datagram
+		// moves the connection with the rest of the datagram. The path took this datagram's
+		// address, so all of it counts.
 		if let Some(data) = remaining
-			&& let Some(rest) = self.handle_coalesced(now, path, remote, ecn, data)
+			&& let Some(rest) = self.handle_coalesced(now, path, remote, ecn, data, true)
 		{
 			return Ok(Some(Promote {
 				now,
@@ -3026,6 +3029,10 @@ impl<R: Route> Conn<R> {
 
 	/// Handle the packets coalesced after a datagram's first, returning what follows the one that
 	/// completed the handshake having negotiated multipath, which the many-path route handles
+	///
+	/// `credited` is whether the datagram's bytes count toward the path's anti-amplification
+	/// limit: whether it came from the path's address, after any migration its first packet made,
+	/// while the path still has a limit.
 	fn handle_coalesced(
 		&mut self,
 		now: Instant,
@@ -3033,10 +3040,8 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		data: BytesMut,
+		credited: bool,
 	) -> Option<Option<BytesMut>> {
-		// The first packet of the datagram moved the path to `remote` if it migrated, so packets
-		// from another address were dropped or answered there, as `handle_datagram` counts them
-		let credited = remote == self.paths[path].data.remote;
 		if credited {
 			self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
 		}
@@ -3283,7 +3288,9 @@ impl<R: Route> Conn<R> {
 		self.arrival = arrival;
 		self.replay_early_1rtt(now);
 		if let Some(data) = rest {
-			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data);
+			// The packet that completed the handshake came from path 0's address, as the
+			// handshake accepts no other
+			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data, true);
 			debug_assert!(promoted.is_none(), "the handshake completes once");
 		}
 		self.arrival = None;
