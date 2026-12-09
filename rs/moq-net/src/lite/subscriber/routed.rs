@@ -22,6 +22,7 @@ use crate::{
 		relay,
 	},
 	stats::{RouteClose, RouteRefusal, Withdrawal},
+	util::shrink,
 };
 
 use super::{AnnouncedRoute, Subscriber};
@@ -511,6 +512,18 @@ impl Routed {
 			let left = Left(served.route.dynamic.clone());
 			self.stream.orphan(origin, &(path, identity), Box::new(left));
 		}
+		self.trim();
+	}
+
+	/// Give back what a burst of routes and claims grew the session's tables to, which
+	/// would otherwise hold their peak for as long as the session lives.
+	fn trim(&mut self) {
+		shrink(&mut self.routes);
+		shrink(&mut self.named);
+		shrink(&mut self.claims);
+		shrink(&mut self.held);
+		shrink(&mut self.pending.live);
+		shrink(&mut self.served);
 	}
 
 	/// This side finished its stream: the prefixes asked of the peer stay as they are.
@@ -767,6 +780,7 @@ impl Routed {
 				return Err(Error::ProtocolViolation);
 			}
 		}
+		self.trim();
 		Ok(())
 	}
 
@@ -969,6 +983,7 @@ impl Routed {
 			}
 			_ => {}
 		}
+		self.trim();
 	}
 
 	/// Serve a claim through this session, or update how it is served. Fails when the

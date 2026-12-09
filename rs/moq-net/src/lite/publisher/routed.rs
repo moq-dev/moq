@@ -37,6 +37,7 @@ use crate::{
 		relay,
 	},
 	stats::{RouteClose, Withdrawal},
+	util::shrink,
 };
 
 /// A node key the answer reads: the session's own, or a mount's.
@@ -620,6 +621,8 @@ impl Answer {
 		self.routes.clear();
 		self.told.clear();
 		self.live.clear();
+		shrink(&mut self.routes);
+		shrink(&mut self.live);
 	}
 
 	/// The requested prefix the handle-side `path` lies in, and its Prefix ID.
@@ -662,6 +665,7 @@ impl Answer {
 				let (announce, _) = self.live.remove(&key).expect("listed above");
 				self.encoder.end(announce);
 			}
+			shrink(&mut self.live);
 			self.told.retain(|key, _| !gone(key));
 			// A routing peer asked for the whole tree, and now for nothing.
 			for (_, sent) in self.routes.drain() {
@@ -669,6 +673,7 @@ impl Answer {
 					self.encoder.end(announce);
 				}
 			}
+			shrink(&mut self.routes);
 		}
 		let mut ready = Vec::new();
 		for (id, mut prefix) in request.add {
@@ -861,6 +866,7 @@ impl Answer {
 				let Some(sent) = self.routes.remove(&origin) else {
 					return Ok(());
 				};
+				shrink(&mut self.routes);
 				for announce in sent.claims.into_values() {
 					self.encoder.end(announce);
 				}
@@ -905,6 +911,7 @@ impl Answer {
 				(None, _) => {}
 			}
 		}
+		shrink(&mut sent.claims);
 		writer.buffer(&Wire::Floor {
 			id: sent.id,
 			revision: floor,
@@ -1017,6 +1024,7 @@ impl Answer {
 			}
 			(Some(_), None) => {
 				let (id, _) = self.live.remove(&key).expect("matched above");
+				shrink(&mut self.live);
 				// Still told, it left because the answer no longer shows it, as when a change
 				// queued before a grant change is judged by the new grant: its publisher never
 				// ended it.
