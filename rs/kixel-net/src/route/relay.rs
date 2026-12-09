@@ -801,8 +801,12 @@ pub struct Way<N, A> {
 	/// The claim as it stands at this node: its cost, priority, and drain joined with
 	/// the route's.
 	pub claim: Claim<A>,
-	/// The one a request naming no node takes.
+	/// The one a request naming no node takes: one way per broadcast, across every claimant,
+	/// except that every local giver of this node's own claim is closest when it wins.
 	pub closest: bool,
+	/// The way this node sends its claimant's route on by, so the only one of the claimant's
+	/// ways a neighbour's readers reach through it: one per claimant, unlike `closest`.
+	pub exported: bool,
 }
 
 /// What a router retains, for budgets and leak checks.
@@ -3054,6 +3058,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						next: Next::Local(*peer),
 						claim: given,
 						closest: closest == Some(origin),
+						// This node restates its own claim from one giver alone, which decides
+						// whether the claim is marked.
+						exported: self.sources.get(broadcast).is_some_and(|source| source.peer == *peer),
 					});
 				}
 				continue;
@@ -3061,6 +3068,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			// Every usable route to its claimant whose neighbour holds the claim serves it,
 			// for the same reason.
 			let lead = self.lead(origin, broadcast, None);
+			// Only the best route is sent on to neighbours, as in `Self::offer_for`.
+			let best = self.best.get(&origin).map(|best| best.via);
 			for route in self.usable(origin) {
 				if !self.holds(origin, route.via, broadcast) {
 					continue;
@@ -3070,6 +3079,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					next: Next::Via(route.via),
 					claim: claim.over(&route.offer),
 					closest: closest == Some(origin) && lead == Some(route.via),
+					exported: best == Some(route.via),
 				});
 			}
 		}

@@ -197,6 +197,61 @@ fn a_request_follows_only_a_neighbour_that_holds_the_claim() {
 	assert_eq!(router.step(node(5), &broadcast, None), Some(Next::Via(2)));
 }
 
+/// Each claimant's best route is the way this node sends on, whichever claimant a reader
+/// here follows: `exported` marks one way per claimant, `closest` one per broadcast.
+#[test]
+fn each_claimant_exports_its_best_way() {
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	open(&mut router, 2, Role::Routing(node(2)));
+	open(&mut router, 3, Role::Routing(node(3)));
+	let broadcast = (p("live"), 7);
+	// Node 5 is cheaper through 2 than through 3; node 4, only through 3, costs more still.
+	for (origin, via, cost) in [(5, 2, 1), (5, 3, 2), (4, 3, 3)] {
+		router.recv(via, route(origin, via as Id, cost)).unwrap();
+		let claims = Msg::Claims {
+			origin: node(origin),
+			changes: vec![(broadcast.clone(), claim(run(1), 0))],
+			floor: 1,
+		};
+		router.recv(via, claims).unwrap();
+	}
+	let mut ways: Vec<_> = (router.ways(&broadcast).into_iter())
+		.map(|way| (way.origin, way.next, way.closest, way.exported))
+		.collect();
+	ways.sort_by_key(|(origin, next, ..)| {
+		let (Next::Via(session) | Next::Local(session)) = *next;
+		(origin.relay, session)
+	});
+	assert_eq!(
+		ways,
+		[
+			(node(4), Next::Via(3), false, true),
+			(node(5), Next::Via(2), true, true),
+			(node(5), Next::Via(3), false, false),
+		]
+	);
+}
+
+/// Of the neighbours giving this node its own claim, only the one it restates the claim
+/// from is the way it sends on.
+#[test]
+fn an_own_claim_exports_only_its_source() {
+	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	open(&mut router, 2, Role::Endpoint);
+	open(&mut router, 3, Role::Endpoint);
+	let broadcast = (p("live"), 7);
+	for (peer, cost) in [(2, 0), (3, 5)] {
+		let announce = Msg::Announce {
+			changes: vec![(broadcast.clone(), claim(run(1), cost))],
+		};
+		router.recv(peer, announce).unwrap();
+	}
+	let ways: Vec<_> = (router.ways(&broadcast).into_iter())
+		.map(|way| (way.next, way.exported))
+		.collect();
+	assert_eq!(ways, [(Next::Local(2), true), (Next::Local(3), false)]);
+}
+
 /// A request naming a forwarding node whose claims this node has yet to hear follows the
 /// route to that node, but never back to the neighbour that asked.
 #[test]

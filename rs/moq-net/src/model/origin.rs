@@ -645,7 +645,11 @@ impl RouteInfo {
 /// follows; a request a peer forwards follows the one it names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Lane {
+	/// The closest way across every claimant of the broadcast, which a reader here follows.
 	pub primary: bool,
+	/// The way the route layer sends its claimant's route on by, so the only one of that
+	/// claimant's ways a neighbour's readers reach through this node: one per claimant.
+	pub exported: bool,
 	/// The lowest priority of a link on the way to the publisher, which ranks the route
 	/// where a session's priority does, or `None` for a route the route layer does not
 	/// serve.
@@ -665,6 +669,7 @@ impl Default for Lane {
 	fn default() -> Self {
 		Self {
 			primary: true,
+			exported: true,
 			priority: None,
 			above: 0,
 			lifecycle: 0,
@@ -1113,7 +1118,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	let Some(other_node) = other.node else {
 		return false;
 	};
-	if !other.live() || !other.available || !other.authorizes_subtree() {
+	// The route layer sends on only each claimant's exported way, so another way never
+	// reaches the readers a minted claim would.
+	if !other.lane.exported || !other.live() || !other.available || !other.authorizes_subtree() {
 		return false;
 	}
 	// Never let a broader claim suppress a narrower broadcast.
@@ -1122,7 +1129,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	}
 	// An unmarked peer route reaches upstream peers, so only a lite-07 route visible to
 	// upstream readers may suppress it (matching `Horizon::admits` with `upstream: true`).
-	if entry.link != Link::Upstream && (other.marked || other.link == Link::Upstream) {
+	// A scoped upstream is told only the closest claimant's claim (`Router::stands`), so
+	// only that claimant's way may.
+	if entry.link != Link::Upstream && (!other.lane.primary || other.marked || other.link == Link::Upstream) {
 		return false;
 	}
 
@@ -6379,7 +6388,7 @@ struct Entries {
 	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 upstream transit routes
 	/// (`node.is_none() && link == Link::Upstream`).
 	legacy_upstream: usize,
-	/// TEMPORARY MIGRATION (lite-06 -> lite-07): indexed live/available lite-07 dominators
+	/// TEMPORARY MIGRATION (lite-06 -> lite-07): indexed live/available exported lite-07 dominators
 	/// at this prefix, so dominance checks and wakeups never scan all routes at a prefix.
 	dominators: Option<Box<Dominators>>,
 }
@@ -6411,7 +6420,8 @@ enum DominatorKind {
 impl DominatorSummary {
 	fn of(entry: &RouteEntry) -> Option<Self> {
 		let node = entry.node?;
-		if !entry.live() || !entry.available || !entry.authorizes_subtree() {
+		// Only the claimant's exported way, the one the route layer sends on ([`dominated_by`]).
+		if !entry.lane.exported || !entry.live() || !entry.available || !entry.authorizes_subtree() {
 			return None;
 		}
 		let priority = Reverse(entry.link_priority());
@@ -6424,7 +6434,9 @@ impl DominatorSummary {
 			},
 		};
 		Some(Self {
-			upstream_visible: !entry.marked && entry.link != Link::Upstream,
+			// A scoped upstream is told only the closest claimant's claim (`Router::stands`),
+			// so only that way may suppress a peer-learned route.
+			upstream_visible: entry.lane.primary && !entry.marked && entry.link != Link::Upstream,
 			above: entry.lane.above,
 			kind,
 		})
@@ -6434,8 +6446,9 @@ impl DominatorSummary {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
 #[derive(Default)]
 struct Dominators {
-	/// `[0]` = marked or upstream lite-07 routes (dominate `Link::Upstream` legacy routes only);
-	/// `[1]` = unmarked non-upstream lite-07 routes (dominate both peer and upstream legacy routes).
+	/// `[1]` = the closest claimant's unmarked non-upstream exported way (dominates both peer
+	/// and upstream legacy routes); `[0]` = every other exported way, including a non-closest
+	/// claimant's unmarked one (dominates `Link::Upstream` legacy routes only).
 	buckets: [DominatorBucket; 2],
 	count: usize,
 }
