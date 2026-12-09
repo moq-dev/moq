@@ -208,8 +208,16 @@ struct Outbox {
 	serve: VecDeque<Output>,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
-	/// The most wire units a reader that keeps up leaves unread.
+	/// The most wire units a reader that keeps up leaves unread. Never shrinks below the
+	/// pre-withdrawal budget until queued withdrawals drain.
 	limit: usize,
+	/// The post-drain limit for the claims the peer currently holds.
+	target_limit: usize,
+	/// Monotonic counts of pushed and popped wire messages, used to shrink `limit` down
+	/// to `target_limit` once the withdrawal that lowered `target_limit` is popped.
+	pushed: u64,
+	popped: u64,
+	shrink_at: u64,
 }
 
 impl Outbox {
@@ -222,18 +230,40 @@ impl Outbox {
 
 	fn push_wire(&mut self, msg: Msg) {
 		self.queued = self.queued.saturating_add(Self::weight(&msg));
+		self.pushed += 1;
 		self.wire.push_back(msg);
 	}
 
 	fn pop_wire(&mut self) -> Option<Msg> {
 		let msg = self.wire.pop_front()?;
 		self.queued = self.queued.saturating_sub(Self::weight(&msg));
+		self.popped += 1;
+		if self.popped >= self.shrink_at && self.limit > self.target_limit {
+			self.limit = self.target_limit;
+		}
 		Some(msg)
+	}
+
+	fn set_limit(&mut self, limit: usize) {
+		if limit >= self.limit {
+			self.limit = limit;
+			self.target_limit = limit;
+			return;
+		}
+		if limit < self.target_limit {
+			self.shrink_at = self.pushed;
+		}
+		self.target_limit = limit;
+		if self.wire.is_empty() || self.popped >= self.shrink_at {
+			self.limit = limit;
+		}
 	}
 
 	fn clear_wire(&mut self) {
 		self.wire.clear();
 		self.queued = 0;
+		self.limit = self.target_limit;
+		self.shrink_at = self.pushed;
 	}
 }
 
@@ -950,10 +980,14 @@ impl State {
 		}
 		for to in sent {
 			let limit = self.router.held(to).saturating_mul(2).saturating_add(SLACK);
-			if let Some(queue) = self.queues.get(&to)
-				&& queue.read().limit != limit
-			{
-				queue.lock().limit = limit;
+			if let Some(queue) = self.queues.get(&to) {
+				let needs_update = {
+					let outbox = queue.read();
+					outbox.target_limit != limit || outbox.limit < limit
+				};
+				if needs_update {
+					queue.lock().set_limit(limit);
+				}
 			}
 		}
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())

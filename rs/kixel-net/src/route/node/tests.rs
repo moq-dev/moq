@@ -1513,3 +1513,36 @@ fn poll_overrun_charges_batched_claim_changes() {
 	}
 	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
 }
+
+/// A bulk withdrawal does not trip `poll_overrun` by shrinking the budget before the
+/// withdrawal drains, shrinks back once drained, and still trips on repeated unread flaps.
+#[test]
+fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let waiter = kio::Waiter::noop();
+
+	let names: Vec<Broadcast> = (0..2000).map(|i| cast(&format!("feed/{i}"))).collect();
+	// Announce 2,000 claims and leave that revision unread while a full withdrawal arrives
+	// right behind it (total 4,002 wire units <= pre-withdrawal limit 5,024).
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	assert_eq!(
+		peer.poll_overrun(&waiter),
+		Poll::Pending,
+		"bulk withdrawal behind the preceding revision must fit in the pre-withdrawal budget"
+	);
+
+	// Drain both batches; the limit must now shrink back to the post-withdrawal SLACK (1,024).
+	let _ = claim_batches(&peer);
+	assert_eq!(peer.poll_overrun(&waiter), Poll::Pending);
+
+	// Announcing and withdrawing 600 claims twice (4 * 601 = 2,404 > 2 * 600 + 1,024 = 2,224)
+	// still trips overrun even though the final held count is 0.
+	let small = &names[..600];
+	for _ in 0..2 {
+		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	}
+	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
+}
