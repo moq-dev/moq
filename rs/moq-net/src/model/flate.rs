@@ -213,7 +213,10 @@ impl Output {
 				self.filled = 0;
 			}
 			let full = self.segment_len();
-			self.open.resize((self.open.len() * 2).clamp(CHUNK.min(full), full), 0);
+			let len = (self.open.len() * 2).clamp(CHUNK.min(full), full);
+			// `resize` alone may double capacity past `len`, slack `Bytes::from` would keep.
+			self.open.reserve_exact(len - self.open.len());
+			self.open.resize(len, 0);
 		}
 		Some(&mut self.open[self.filled..])
 	}
@@ -394,6 +397,19 @@ mod test {
 		// A short frame's only segment is no longer than the frame.
 		let mut out = Output::new(5);
 		assert_eq!(out.spare().unwrap().len(), 5);
+	}
+
+	/// A segment holds no capacity past its length, even where growth clamps short of doubling.
+	#[test]
+	fn output_capacity_matches_its_length() {
+		let size = SEGMENT + 600 * 1024;
+		let mut out = Output::new(size);
+		while let Some(room) = out.spare().map(|room| room.len()) {
+			assert_eq!(out.open.capacity(), out.open.len());
+			out.advance(room).unwrap();
+		}
+		assert_eq!(out.open.capacity(), 600 * 1024);
+		assert_eq!(out.finish().unwrap().len(), size);
 	}
 
 	/// A bomb stops inflating at its declared size: past it, the decoder produces at most
