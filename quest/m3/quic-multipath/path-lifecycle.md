@@ -184,8 +184,9 @@ Also from the reference's review, open to review:
 - A path is abandoned after its own idle timeout, and only a packet
   received on the path resets its idle deadline, so a path whose probes go
   unanswered is still abandoned.
-- `Transmit` names the path's local end with an opaque handle the driver
-  maps to a socket and an interface: Linux can pick the interface per
+- Each transmit names the path's local end with an opaque handle the
+  driver maps to a socket and an interface (beside the `Transmit` here,
+  on it once public): Linux can pick the interface per
   packet on one socket, while Android binds a socket per network, so the
   core must assume neither.
 - Bound what a peer can make this end hold by the local path limit:
