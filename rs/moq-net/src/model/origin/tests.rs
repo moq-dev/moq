@@ -10132,6 +10132,239 @@ proptest::proptest! {
 			proptest::prop_assert_eq!(entries.ranked.len(), live);
 			let identified: usize = entries.identities.values().map(BTreeSet::len).sum();
 			proptest::prop_assert_eq!(identified, entries.iter().count());
+			let legacy_transit = entries
+				.iter()
+				.filter(|entry| entry.node.is_none() && entry.link != Link::Local)
+				.count();
+			proptest::prop_assert_eq!(entries.legacy_transit, legacy_transit);
 		}
 	}
+}
+
+/// Dominance suppression in `NodeFilter::Own` enforces all safety guards:
+/// local clients are never suppressed; broader lite-07 claims never suppress narrower routes;
+/// marked or `Link::Upstream` lite-07 routes never suppress unmarked `Link::Peer` routes;
+/// independent minted origins with different first non-anonymous hops never suppress each
+/// other; chains starting with an anonymous hop match on first non-anonymous hop; and
+/// domination withdraws with `RouteKind::Offline` (`Change::Lost`), staying suppressed while
+/// `draining && available` and unsuppressing immediately at 0 ms when `!available`.
+#[kio::test]
+async fn own_cursor_dominance_guards_and_offline_withdrawal() {
+	let producer = origin(99).produce();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+
+	let hops_of = hops;
+	let node = node_id;
+	let peer_handle = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
+	let upstream_handle = producer
+		.clone()
+		.with_link(Link::Upstream)
+		.with_priority(Priority::new(-1));
+	let lite07_peer = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+	let lite07_upstream = producer
+		.clone()
+		.with_link(Link::Upstream)
+		.with_priority(Priority::new(0));
+
+	// 1. Link::Local lite-06 client is never suppressed by a lite-07 route.
+	let local_id = crate::identity::minted();
+	let _local = producer
+		.announce(
+			"local",
+			RouteInfo::new()
+				.with_identity(local_id.clone(), 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(10),
+		)
+		.unwrap();
+	own.expect_next_active("local").await;
+	let _l7_local = lite07_peer
+		.announce(
+			"local",
+			RouteInfo::new()
+				.with_identity(Identity::random(), 0)
+				.with_node(Some(node(2)))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	// 2. Broader lite-07 claim (lane.above > 0) never suppresses narrower lite-06 route.
+	let narrow_id = crate::identity::minted();
+	let _narrow = peer_handle
+		.announce(
+			"room/alice",
+			RouteInfo::new()
+				.with_identity(narrow_id, 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("room/alice").await;
+	let _broad = lite07_peer
+		.announce(
+			"room/alice",
+			RouteInfo::new()
+				.with_identity(Identity::random(), 0)
+				.with_node(Some(node(2)))
+				.with_lane(Lane {
+					primary: true,
+					above: 1,
+					..Lane::default()
+				})
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	// 3. Marked or Link::Upstream lite-07 routes never suppress an unmarked Link::Peer route,
+	//    while an unmarked Link::Peer lite-07 route does (and suppresses with RouteKind::Offline).
+	let peer_id = crate::identity::minted();
+	let _peer_legacy = peer_handle
+		.announce(
+			"vis",
+			RouteInfo::new()
+				.with_identity(peer_id.clone(), 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("vis").await;
+	let _marked_l7 = lite07_peer
+		.announce(
+			"vis",
+			RouteInfo::new()
+				.with_identity(Identity::random(), 0)
+				.with_node(Some(node(2)))
+				.with_marked(true)
+				.with_cost(1),
+		)
+		.unwrap();
+	let _direct_upstream_l7 = lite07_upstream
+		.announce(
+			"vis",
+			RouteInfo::new()
+				.with_identity(Identity::random(), 0)
+				.with_node(Some(node(3)))
+				.with_marked(false)
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	// A Link::Upstream lite-06 route IS suppressed by a direct Link::Upstream lite-07 route.
+	let _up_legacy = upstream_handle
+		.announce(
+			"vis",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	// Unmarked lite-07 route dominates `peer_legacy`, withdrawing it as Offline (Change::Lost),
+	// staying suppressed while draining && available, and unsuppressing at 0 ms when !available.
+	let unmarked_l7_id = Identity::random();
+	let unmarked_l7 = lite07_peer
+		.announce(
+			"vis",
+			RouteInfo::new()
+				.with_identity(unmarked_l7_id.clone(), 0)
+				.with_node(Some(node(4)))
+				.with_cost(1),
+		)
+		.unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "vis" && announce.route.identity == Some(peer_id.clone())
+	));
+	// Draining while still available keeps E suppressed.
+	unmarked_l7
+		.update(
+			RouteInfo::new()
+				.with_identity(unmarked_l7_id.clone(), 0)
+				.with_node(Some(node(4)))
+				.with_draining(true)
+				.with_available(true)
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+	// Going unavailable unsuppresses E immediately at 0 ms.
+	let before = kio::clock::now();
+	unmarked_l7
+		.update(
+			RouteInfo::new()
+				.with_identity(unmarked_l7_id, 0)
+				.with_node(Some(node(4)))
+				.with_available(false)
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("vis").await;
+	assert_eq!(
+		kio::clock::now(),
+		before,
+		"unsuppression must not wait on hold/quarantine"
+	);
+	drop(unmarked_l7);
+
+	// 4. Two independent lite-06 publishers with different first non-anonymous hops never
+	//    suppress each other.
+	let _indep_e = peer_handle
+		.announce(
+			"indep",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[20, 21]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("indep").await;
+	let _indep_l = peer_handle
+		.announce(
+			"indep",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[10, 30]))
+				.with_node(Some(node(30)))
+				.with_cost(50),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	// 5. A chain starting with an anonymous hop ([0, 10, 11]) matches [10, 30] on its first
+	//    non-anonymous hop 10 and is suppressed because 1 < 2 lite-06 hops.
+	let _anon_e = peer_handle
+		.announce(
+			"anon-head",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[0, 10, 11]))
+				.with_cost(2),
+		)
+		.unwrap();
+	own.expect_next_active("anon-head").await;
+	let _anon_l = peer_handle
+		.announce(
+			"anon-head",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[10, 30]))
+				.with_node(Some(node(30)))
+				.with_cost(50),
+		)
+		.unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "anon-head"
+	));
 }

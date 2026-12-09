@@ -1270,3 +1270,81 @@ fn stats_observers_drop_outside_the_node_lock() {
 	drop(relay);
 	assert_eq!(dropped.load(Ordering::Relaxed), 2);
 }
+
+/// A routing neighbour asking for the whole tree, synced and ready to receive `Msg::Claims`.
+fn routing_peer(node: &Node, tag: u64, peer_id: u64) -> Stream {
+	let stream = node.connect(tag, port(Role::Routing(id(peer_id)))).unwrap();
+	let ask = Edit {
+		remove: Vec::new(),
+		add: vec![Path::empty()],
+	};
+	stream.recv(Msg::Ask(ask)).unwrap();
+	stream.flush();
+	// Drain initial Ask/Edited/Synced.
+	while stream.try_wire().is_some() {}
+	stream
+}
+
+/// Every `Msg::Claims` queued for a routing neighbour: `(origin, change_count, floor)`.
+fn claim_batches(stream: &Stream) -> Vec<(NodeName, usize, crate::route::Rev)> {
+	std::iter::from_fn(|| stream.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, floor } => Some((origin, changes.len(), floor)),
+			_ => None,
+		})
+		.collect()
+}
+
+/// Batching own claims assigns one revision and emits one `Msg::Claims` (`ANNOUNCE_FLOOR`)
+/// per changed claimant (`me` and/or `me_marked`), rather than one per claim.
+#[test]
+fn own_batch_emits_one_revision_and_floor_per_changed_claimant() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	// Seed one unmarked claim so the route to `me` is already open on `peer`.
+	node.own(Filing::default(), cast("seed"), live(0));
+	let seeded = claim_batches(&peer);
+	assert_eq!(seeded, vec![(me, 1, 1)]);
+
+	// Announcing N unmarked claims in one batch produces 1 revision and 1 floor.
+	let names: Vec<Broadcast> = (0..10).map(|i| cast(&format!("live/{i}"))).collect();
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	assert_eq!(claim_batches(&peer), vec![(me, 10, 2)]);
+
+	// Withdrawing all N unmarked claims in one batch produces 1 revision and 1 floor.
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	assert_eq!(claim_batches(&peer), vec![(me, 10, 3)]);
+
+	// Seed one marked claim so `me_marked`'s route is open too.
+	node.own(MARKED, cast("seed-marked"), live(0));
+	assert_eq!(claim_batches(&peer), vec![(me_marked, 1, 1)]);
+
+	// A batch changing both unmarked (`me`) and marked (`me_marked`) claims emits 1 floor
+	// per changed claimant (2 total, not 10).
+	let unmarked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("u/{i}"))).collect();
+	let marked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("m/{i}"))).collect();
+	node.own_batch(
+		(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))))
+			.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), live(0)))),
+	);
+	assert_eq!(claim_batches(&peer), vec![(me, 5, 4), (me_marked, 5, 2)]);
+
+	// Withdrawing both sets in one pass emits 1 floor per changed claimant (2 total, not 10).
+	node.own_batch(
+		(unmarked_batch
+			.iter()
+			.map(|b| (Filing::default(), b.clone(), Change::Ended)))
+		.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), Change::Lost))),
+	);
+	assert_eq!(claim_batches(&peer), vec![(me, 5, 5), (me_marked, 5, 3)]);
+
+	// Moving claims from unmarked to marked publishes the destination claimant (`me_marked`)
+	// before withdrawing from the old claimant (`me`), still 1 floor per claimant.
+	node.own_batch(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	let _ = claim_batches(&peer);
+	node.own_batch(unmarked_batch.iter().map(|b| (MARKED, b.clone(), live(0))));
+	assert_eq!(claim_batches(&peer), vec![(me_marked, 5, 4), (me, 5, 7)]);
+}

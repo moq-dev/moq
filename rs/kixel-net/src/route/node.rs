@@ -444,23 +444,55 @@ impl Node {
 	/// The origin's own claim of `broadcast` changed, filed as `filing` says; an end
 	/// goes wherever the claim is filed.
 	pub fn own(&self, filing: Filing, broadcast: Broadcast, change: Change) {
+		self.own_batch([(filing, broadcast, change)]);
+	}
+
+	/// Apply a batch of the origin's own claim changes under one lock and one flush,
+	/// assigning at most one revision and `ANNOUNCE_FLOOR` per changed claimant.
+	pub fn own_batch(&self, changes: impl IntoIterator<Item = (Filing, Broadcast, Change)>) {
 		let mut state = self.lock();
 		let now = state.clock.now();
 		state.router.clock(now);
-		let was = match &change {
-			Change::Live(_) => state.own.insert(broadcast.clone(), filing),
-			Change::Ended | Change::Lost => state.own.remove(&broadcast),
-		};
-		let live = matches!(change, Change::Live(_));
-		// An end goes to the key that holds the claim.
-		let to = if live { filing } else { was.unwrap_or(filing) };
-		let changes = vec![(broadcast.clone(), change)];
-		let _ = state.router.recv(to.key(), Msg::Announce { changes });
-		// A claim that moved between the keys leaves the old one after the new one holds it.
-		if let Some(was) = was.filter(|was| live && *was != filing) {
-			let changes = vec![(broadcast, Change::Lost)];
-			let _ = state.router.recv(was.key(), Msg::Announce { changes });
+		let mut before: HashMap<Broadcast, Option<Filing>> = HashMap::new();
+		let mut after: BTreeMap<Broadcast, (Filing, Change)> = BTreeMap::new();
+		for (filing, broadcast, change) in changes {
+			before
+				.entry(broadcast.clone())
+				.or_insert_with(|| state.own.get(&broadcast).copied());
+			match &change {
+				Change::Live(_) => {
+					state.own.insert(broadcast.clone(), filing);
+				}
+				Change::Ended | Change::Lost => {
+					state.own.remove(&broadcast);
+				}
+			}
+			after.insert(broadcast, (filing, change));
 		}
+		if after.is_empty() {
+			return;
+		}
+		let mut live: [Vec<(Broadcast, Change)>; 4] = Default::default();
+		let mut gone: [Vec<(Broadcast, Change)>; 4] = Default::default();
+		for (broadcast, (filing, change)) in after {
+			let was = before.get(&broadcast).copied().flatten();
+			if matches!(change, Change::Live(_)) {
+				live[filing.key() as usize].push((broadcast.clone(), change));
+				// A claim that moved between the keys leaves the old one after the new one holds it.
+				if let Some(was) = was.filter(|was| *was != filing) {
+					gone[was.key() as usize].push((broadcast, Change::Lost));
+				}
+			} else {
+				// An end goes to the key that holds the claim.
+				let to = was.unwrap_or(filing);
+				gone[to.key() as usize].push((broadcast, change));
+			}
+		}
+		let batches = (live.into_iter().enumerate())
+			.chain(gone.into_iter().enumerate())
+			.filter(|(_, batch)| !batch.is_empty())
+			.map(|(key, batch)| (key as Key, batch));
+		let _ = state.router.adopt_many(batches);
 		state.flush(self);
 	}
 
