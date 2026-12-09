@@ -241,7 +241,8 @@ only because that quest rewrote `process_payload`; it shares about five
 lines with the refactor (rejected: one XL piece; the receive fix plus one
 XL piece).
 
-Decided 2026-12-09 (maintainer, through the coordinator session, from an
+Decided 2026-12-09 (maintainer, through the coordinator session, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206), from an
 outside analysis of the XL protocol quest against `main` at `d713dad54`):
 
 - ✅ The protocol splits into three pieces that land one after another,

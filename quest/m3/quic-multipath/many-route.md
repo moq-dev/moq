@@ -17,7 +17,8 @@ benches, so the public API is unchanged.
 
 ## Plan
 
-Decided 2026-12-09 (maintainer, through the coordinator session): ✅ the
+Decided 2026-12-09 (maintainer, through the coordinator session, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206)): ✅ the
 multipath protocol lands as three pieces, one after another, each [L]: this
 one, then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
 then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
