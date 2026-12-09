@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import unittest
+from unittest import mock
 
 import kuic
 
@@ -135,7 +136,9 @@ class Negotiated(unittest.TestCase):
     def test_the_table_reports_each_ratio(self):
         counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
-        text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
+        # The host line reads /proc/cpuinfo, which only Linux has
+        with mock.patch.object(kuic, "host", return_value="host"):
+            text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
         self.assertIn(
             "| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% | ≤ +8.00% | ok |", text
         )

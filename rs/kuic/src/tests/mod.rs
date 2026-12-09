@@ -4276,9 +4276,8 @@ fn early_handshake_done_drops_initial_keys() {
 	pair.client.receive_only(now, server);
 	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
 
-	// An Initial PING the client still held keys for would be read. The many-path route drops the
-	// space with its keys, so it has none to read it into.
-	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
+	// An Initial PING the client still held keys for would be read, on either route
+	let pings = pair.client_conn_mut(client_ch).stats().frame_rx.ping;
 	let ping = pair
 		.server_conn_mut(server_ch)
 		.forge_packet(now, SpaceId::Initial, &[0x01]);
@@ -4287,7 +4286,7 @@ fn early_handshake_done_drops_initial_keys() {
 	let client = pair.client_conn_mut(client_ch);
 	// A closed connection would leave it unread too
 	assert!(client.error().is_none());
-	assert_eq!(client.largest_received(SpaceId::Initial), largest);
+	assert_eq!(client.stats().frame_rx.ping, pings);
 }
 
 /// The ack-eliciting frames the client has sent, which its probes carry

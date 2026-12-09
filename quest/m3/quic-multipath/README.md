@@ -270,12 +270,12 @@ outside analysis of the XL protocol quest against `main` at `d713dad54`):
   its XL review floor and a large merge). This supersedes the 2026-12-01
   decision that PR 9897 stays the final PR and the 2026-11-30 Landing
   decision that PR 9897 adds the many-path route.
-- ✅ The many-path route adds a `#[cfg(feature = "fuzz")]` path limit
-  setter that the benches use, so `just bench-kuic count` measures
-  `Conn<Many>`'s real cost to `Conn<One>` from the first piece, since fat
-  LTO would otherwise delete the unreachable `Conn<Many>`; the last piece
-  deletes it when `max_paths` turns public (rejected: first measuring the
-  real cost in the last piece).
+- ✅ The many-path route adds a path limit setter that the benches use,
+  under `fuzz` and the private `_multipath` feature, so
+  `just bench-kuic count` measures `Conn<Many>`'s real cost to `Conn<One>`
+  from the first piece, since fat LTO would otherwise delete the
+  unreachable `Conn<Many>`; the last piece deletes it when `max_paths`
+  turns public (rejected: first measuring the real cost in the last piece).
 
 Decided 2026-12-09 (maintainer, through the coordinator session after
 outside advice from gemini-4-neon, on

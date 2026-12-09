@@ -510,7 +510,10 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    goes first. swole's harness runs no single row outside swole
    ([kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276)), so each
    run calls every row of its target once after its setup, and its count
-   compares only as a ratio between copies. That yields user-space cycles
+   compares only as a ratio between copies. Across the change that added the
+   `*_negotiated` rows ([moq-dev/moq#11208](https://github.com/moq-dev/moq/pull/11208)),
+   such as a pre-release pass against a release without it, only the head
+   runs them, so those ratios compare a different mix of rows there. That yields user-space cycles
    and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
    `ic_cache_fill_sys`) per instruction, with branch misses,
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.

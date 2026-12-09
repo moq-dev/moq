@@ -155,8 +155,8 @@ pub struct Config {
 	/// without. It needs non-empty local connection IDs and a TLS provider that protects packets
 	/// per path, and a client cannot also ask for receive timestamps. Until the path lifecycle
 	/// lands, a limit over one path is refused, as this end could not serve the paths it would
-	/// advertise. Crate-private until then: kuic's tests set it, and its benches through the `fuzz`
-	/// feature.
+	/// advertise. Crate-private until then: kuic's tests set it, and its benches through
+	/// `fuzz::set_max_paths`, under the `fuzz` and private `_multipath` features.
 	///
 	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 	pub(crate) max_paths: Option<NonZeroU8>,

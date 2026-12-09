@@ -413,7 +413,8 @@ quic-features *args:
     }
     run dependencies
     run bash sh/local.sh cargo clippy --locked -p kuic "${targets[@]}" --no-default-features -- -D warnings
-    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
+    # The tests' self dev-dependency turns `_quiesce` and `_multipath` on, so check the library
+    # without them too.
     run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
     finish
 

@@ -69,8 +69,11 @@ Lift from `540565525`:
   `ConfigError::Multipath` (the many-path route) and the four abandon codes
   with `From<TransportErrorCode> for VarInt` (the path lifecycle). Path IDs
   from the API convert at the boundary, so none aliases path 0. Delete the
-  many-path route's `#[cfg(feature = "fuzz")]` setter and getter, so the
-  benches use the public field and `Connection::max_paths`, and every
+  many-path route's `fuzz::set_max_paths` and `fuzz::max_paths`, so the
+  benches use the public field and `Connection::max_paths`, with the private
+  `_multipath` feature that gates them (its entry in `rs/kuic/Cargo.toml`,
+  kuic's own dev-dependency features, `rs/Cargo.nix`, and the `max_paths`
+  doc and `rs/justfile` comment that name it), and every
   `#[allow(dead_code)]` left in `frame.rs`.
 - Before `max_paths` turns public, cache the TLS provider's `multipath()`
   answer per provider rather than per config: a server asks it once per

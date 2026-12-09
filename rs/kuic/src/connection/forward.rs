@@ -698,6 +698,15 @@ impl Connection {
 		route!(&self.inner, c => c.cids[c.cids.lowest()].local.issued())
 	}
 
+	/// Arm path 0's loss detection timer for `at`, whatever it holds in flight, as a timer left
+	/// from an earlier state would be
+	pub(crate) fn arm_loss_detection(&mut self, at: Instant) {
+		route!(&mut self.inner, c => {
+			let path = c.paths.lowest();
+			c.paths[path].timers.set(PathTimer::LossDetection, at)
+		})
+	}
+
 	/// Whether path 0 still keeps the handshake's packet number spaces, which the many-path route
 	/// drops once both are discarded
 	pub(crate) fn holds_handshake_spaces(&self) -> bool {

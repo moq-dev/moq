@@ -4173,7 +4173,8 @@ impl<R: Route> Conn<R> {
 			.timers
 			.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
-		// with it (moq-dev/moq#11210)
+		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
+		// datagram that moved here, it stops until a send there arms it again.
 		self.set_loss_detection_timer(now, path);
 	}
 

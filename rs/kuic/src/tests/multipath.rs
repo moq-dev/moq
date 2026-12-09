@@ -822,9 +822,9 @@ fn zero_rtt_multipath_frame_never_reaches_the_connection() {
 	assert_eq!(pings(&mut pair), before + 1, "the 1-RTT packet behind it was read");
 }
 
-/// The client moves to another port while a server packet is in flight, and the server's loss
-/// detection timer, armed for that packet, fires before it sends anything on the new 4-tuple,
-/// whose fresh counters hold nothing in flight (moq-dev/moq#11210)
+/// The client moves to another port while a server packet is in flight, and the server runs its
+/// timers before it sends anything on the new 4-tuple, whose fresh counters hold nothing in flight
+/// (moq-dev/moq#11210): the loss detection timer armed for the old 4-tuple's packet no longer fires
 fn migration_then_pto(server: Option<NonZeroU8>, client: Option<NonZeroU8>) {
 	let (mut pair, config) = pair(server, client);
 	let (client_ch, server_ch) = pair.connect_with(config);
@@ -871,6 +871,35 @@ fn migration_then_pto_on_one_path() {
 fn migration_then_pto_on_the_many_path_route() {
 	let _guard = subscribe();
 	migration_then_pto(ONE, ONE);
+}
+
+/// A loss detection timer that fires with nothing in flight, once the peer validated this end's
+/// address, probes no handshake space, which the many-path route no longer holds
+/// (moq-dev/moq#11210)
+fn stale_loss_timer(server: Option<NonZeroU8>, client: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(server, client);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).arm_loss_detection(now);
+	pair.server_conn_mut(server_ch).handle_timeout(now);
+	pair.drive();
+	assert_eq!(pair.server_conn_mut(server_ch).error(), None);
+	assert_eq!(pair.client_conn_mut(client_ch).error(), None);
+}
+
+/// [`stale_loss_timer`] on the one-path route
+#[test]
+fn stale_loss_timer_on_one_path() {
+	let _guard = subscribe();
+	stale_loss_timer(None, None);
+}
+
+/// [`stale_loss_timer`] on the many-path route
+#[test]
+fn stale_loss_timer_on_the_many_path_route() {
+	let _guard = subscribe();
+	stale_loss_timer(ONE, ONE);
 }
 
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside
