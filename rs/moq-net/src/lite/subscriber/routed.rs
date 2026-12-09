@@ -1029,6 +1029,7 @@ impl Routed {
 		}
 		let lane = crate::origin::Lane {
 			primary: served.primary,
+			exported: served.exported,
 			priority: Some(served.priority),
 			// A receiver refuses a claim above its path by more than the path's segments.
 			above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),

@@ -111,8 +111,12 @@ pub struct Served {
 	pub draining: bool,
 	/// Whether a route reaches it; while none does it stays shown, and serves nothing.
 	pub available: bool,
-	/// The one a reader here follows, and a request naming no node.
+	/// The one a reader here follows, and a request naming no node: one per broadcast,
+	/// across every claimant ([`relay::Way::closest`]).
 	pub primary: bool,
+	/// The claimant's way this node sends on to its neighbours: one per claimant
+	/// ([`relay::Way::exported`]).
+	pub exported: bool,
 	/// Each relay it entered or left a routing domain by, as [`relay::Claim::chain`].
 	pub chain: Vec<Id>,
 	/// The way to it crossed a marked link, so the origin never offers it to an upstream.
@@ -1071,6 +1075,7 @@ impl State {
 					draining: way.claim.draining,
 					available: true,
 					primary: way.closest,
+					exported: way.exported,
 					chain: way.claim.chain,
 					marked: way.claim.marked,
 					named,

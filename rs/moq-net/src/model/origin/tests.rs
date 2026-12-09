@@ -10062,6 +10062,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		}),
 		lane: Lane {
 			primary: seed[4].is_multiple_of(2),
+			exported: (seed[4] / 2).is_multiple_of(2),
 			priority: None,
 			above: seed[5] % 3,
 			lifecycle: u64::from(seed[5] / 3 % 2),
@@ -10157,8 +10158,8 @@ proptest::proptest! {
 	}
 
 	/// Indexed `Dominators` matches the full-scan `dominated_by` oracle across every
-	/// combination of link, marked, primary, priority, cost, above, minted/real identity, and
-	/// hop chains, through inserts, in-place edits, and removals, and `dominance_affected_by`
+	/// combination of link, marked, primary, exported, priority, cost, above, minted/real
+	/// identity, and hop chains, through inserts, in-place edits, and removals, and `dominance_affected_by`
 	/// never misses a dominance flip on insert/remove.
 	#[test]
 	fn indexed_dominators_match_full_scan(
@@ -10226,6 +10227,7 @@ proptest::proptest! {
 				node,
 				lane: Lane {
 					primary: !(seed[5] / 4).is_multiple_of(3),
+					exported: !(seed[5] / 12).is_multiple_of(3),
 					priority: None,
 					above: seed[7] % 4,
 					lifecycle: 0,
@@ -10572,12 +10574,12 @@ async fn own_cursor_dominance_guards_and_offline_withdrawal() {
 	));
 }
 
-/// Only a claimant's primary way dominates a lite-06 transit route: the route layer exports
-/// that way alone, so an unmarked standby behind a marked primary never reaches the upstream
-/// readers a minted claim would, and suppressing it would hide the path from them. Promoting
-/// the standby (a lane flip on update) then suppresses it.
+/// Only a claimant's exported way dominates a lite-06 transit route: the route layer sends
+/// that way alone on, so an unmarked standby behind a marked exported way never reaches the
+/// upstream readers a minted claim would, and suppressing it would hide the path from them.
+/// Moving the export to the unmarked way (a lane flip on update) then suppresses it.
 #[kio::test]
-async fn own_cursor_dominance_counts_only_the_primary_way() {
+async fn own_cursor_dominance_counts_only_the_exported_way() {
 	let producer = origin(99).produce();
 	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
 	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
@@ -10595,26 +10597,83 @@ async fn own_cursor_dominance_counts_only_the_primary_way() {
 		.unwrap();
 	own.expect_next_active("room").await;
 
-	// One claim from relay 2 over two ways: a cheaper marked primary and a costlier unmarked standby.
+	// One claim from relay 2 over two ways: a cheaper marked exported way and a costlier
+	// unmarked standby.
 	let claim = Identity::random();
-	let way = |primary: bool, marked: bool, cost: u64| {
+	let way = |exported: bool, marked: bool, cost: u64| {
 		RouteInfo::new()
 			.with_identity(claim.clone(), 0)
 			.with_node(Some(node_id(2)))
 			.with_lane(Lane {
-				primary,
+				primary: exported,
+				exported,
 				..Lane::default()
 			})
 			.with_marked(marked)
 			.with_cost(cost)
 	};
-	let primary = lite07.announce("room", way(true, true, 1)).unwrap();
+	let best = lite07.announce("room", way(true, true, 1)).unwrap();
 	let standby = lite07.announce("room", way(false, false, 3)).unwrap();
 	own.assert_next_wait();
 
 	// The route layer moves the claim to the unmarked way, which upstream readers now see.
-	primary.update(way(false, true, 1)).unwrap();
+	best.update(way(false, true, 1)).unwrap();
 	standby.update(way(true, false, 3)).unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
+	));
+}
+
+/// Every claimant's exported way dominates a lite-06 transit route, not only the closest
+/// claimant's: the route layer sends each claimant's best route on, so an unmarked one makes
+/// a minted claim beside it redundant upstream even while a reader here follows another
+/// claimant. That claimant's unexported standby still never dominates.
+#[kio::test]
+async fn own_cursor_dominance_counts_every_claimants_exported_way() {
+	let producer = origin(99).produce();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
+	let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+	let legacy_id = crate::identity::minted();
+	let _legacy = legacy
+		.announce(
+			"room",
+			RouteInfo::new()
+				.with_identity(legacy_id.clone(), 0)
+				.with_hops(hops(&[10]))
+				.with_cost(5),
+		)
+		.unwrap();
+	own.expect_next_active("room").await;
+
+	let claim = Identity::random();
+	let way = |relay: u64, primary: bool, exported: bool, marked: bool, cost: u64| {
+		RouteInfo::new()
+			.with_identity(claim.clone(), 0)
+			.with_node(Some(node_id(relay)))
+			.with_lane(Lane {
+				primary,
+				exported,
+				..Lane::default()
+			})
+			.with_marked(marked)
+			.with_cost(cost)
+	};
+	// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
+	// too, with an unmarked standby behind it, so nothing upstream sees dominates yet.
+	let _closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
+	let best = lite07.announce("room", way(3, false, true, true, 2)).unwrap();
+	let _standby = lite07.announce("room", way(3, false, false, false, 3)).unwrap();
+	own.assert_next_wait();
+
+	// Relay 3's exported way loses its mark, so upstream readers see relay 3's claim though
+	// a reader here still follows relay 2's.
+	best.update(way(3, false, true, false, 2)).unwrap();
 	assert!(matches!(
 		own.expect_next().await,
 		RouteEvent {
