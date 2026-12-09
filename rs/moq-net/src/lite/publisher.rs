@@ -1356,6 +1356,7 @@ impl AnnounceRun {
 			// Filtered on the way out; the peer never saw it.
 			return Ok(());
 		};
+		crate::util::shrink(&mut self.live);
 		tracing::debug!(route = %absolute, "unannounce");
 		match advertised.id {
 			Some(id) => {

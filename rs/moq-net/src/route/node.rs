@@ -108,8 +108,13 @@ pub(crate) struct Served {
 	pub draining: bool,
 	/// Whether a route reaches it; while none does it stays shown, and serves nothing.
 	pub available: bool,
-	/// The one a reader here follows, and a request naming no node.
+	/// The one a reader here follows, and a request naming no node: one per broadcast,
+	/// across every claimant, or each local giver of this node's own winning claim
+	/// ([`relay::Way::closest`]).
 	pub primary: bool,
+	/// The claimant's way this node sends on to its neighbours: one per claimant
+	/// ([`relay::Way::exported`]).
+	pub exported: bool,
 	/// Each relay it entered or left a routing domain by, as [`relay::Claim::chain`].
 	pub chain: Vec<Id>,
 	/// The way to it crossed a marked link, so the origin never offers it to an upstream.
@@ -181,11 +186,74 @@ const SLACK: usize = 1024;
 #[derive(Default)]
 struct Outbox {
 	wire: VecDeque<Msg>,
+	/// Unread wire weight: 1 per message envelope plus the number of changes in batched
+	/// claim messages, so large `Msg::Claims` / `Msg::Announce` batches cannot bypass the
+	/// peer's overrun limit.
+	queued: usize,
 	serve: VecDeque<Output>,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
-	/// The most messages a reader that keeps up leaves unread.
+	/// The most wire units a reader that keeps up leaves unread. Never shrinks below the
+	/// pre-withdrawal budget until queued withdrawals drain.
 	limit: usize,
+	/// The post-drain limit for the claims the peer currently holds.
+	target_limit: usize,
+	/// Monotonic counts of pushed and popped wire messages, used to shrink `limit` down
+	/// to `target_limit` once the withdrawal that lowered `target_limit` is popped.
+	pushed: u64,
+	popped: u64,
+	shrink_at: u64,
+}
+
+impl Outbox {
+	fn weight(msg: &Msg) -> usize {
+		match msg {
+			// `Msg::Claims` sends a separate `ANNOUNCE_FLOOR` envelope plus its changes;
+			// `Msg::Announce` sends only its changes (at least 1 unit per message so
+			// singleton scoped announces are not charged twice).
+			Msg::Claims { changes, .. } => 1 + changes.len(),
+			Msg::Announce { changes } => changes.len().max(1),
+			_ => 1,
+		}
+	}
+
+	fn push_wire(&mut self, msg: Msg) {
+		self.queued = self.queued.saturating_add(Self::weight(&msg));
+		self.pushed += 1;
+		self.wire.push_back(msg);
+	}
+
+	fn pop_wire(&mut self) -> Option<Msg> {
+		let msg = self.wire.pop_front()?;
+		self.queued = self.queued.saturating_sub(Self::weight(&msg));
+		self.popped += 1;
+		if self.popped >= self.shrink_at && self.limit > self.target_limit {
+			self.limit = self.target_limit;
+		}
+		Some(msg)
+	}
+
+	fn set_limit(&mut self, limit: usize) {
+		if limit >= self.limit {
+			self.limit = limit;
+			self.target_limit = limit;
+			return;
+		}
+		if limit < self.target_limit {
+			self.shrink_at = self.pushed;
+		}
+		self.target_limit = limit;
+		if self.wire.is_empty() || self.popped >= self.shrink_at {
+			self.limit = limit;
+		}
+	}
+
+	fn clear_wire(&mut self) {
+		self.wire.clear();
+		self.queued = 0;
+		self.limit = self.target_limit;
+		self.shrink_at = self.pushed;
+	}
 }
 
 /// Whether a session serves a claim it was handed.
@@ -399,24 +467,72 @@ impl Node {
 
 	/// The origin's own claim of `broadcast` changed, filed as `filing` says; an end
 	/// goes wherever the claim is filed.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub fn own(&self, filing: Filing, broadcast: Broadcast, change: Change) {
+		self.own_batch([(filing, broadcast, change)]);
+	}
+
+	/// Apply a batch of the origin's own claim changes under one lock and one flush,
+	/// assigning at most one revision and `ANNOUNCE_FLOOR` per changed claimant (or up
+	/// to three floors when a single batch moves or replaces claims in both directions
+	/// between `me` and `me_marked`, preserving arrival-before-departure).
+	pub fn own_batch(&self, changes: impl IntoIterator<Item = (Filing, Broadcast, Change)>) {
+		// Consume the caller's iterator before taking the node lock so a lazy iterator
+		// that calls back into `Node` cannot self-deadlock.
+		let changes: Vec<_> = changes.into_iter().collect();
+		if changes.is_empty() {
+			return;
+		}
 		let mut state = self.lock();
 		let now = state.clock.now();
 		state.router.clock(now);
-		let was = match &change {
-			Change::Live(_) => state.own.insert(broadcast.clone(), filing),
-			Change::Ended | Change::Lost => state.own.remove(&broadcast),
-		};
-		let live = matches!(change, Change::Live(_));
-		// An end goes to the key that holds the claim.
-		let to = if live { filing } else { was.unwrap_or(filing) };
-		let changes = vec![(broadcast.clone(), change)];
-		let _ = state.router.recv(to.key(), Msg::Announce { changes });
-		// A claim that moved between the keys leaves the old one after the new one holds it.
-		if let Some(was) = was.filter(|was| live && *was != filing) {
-			let changes = vec![(broadcast, Change::Lost)];
-			let _ = state.router.recv(was.key(), Msg::Announce { changes });
+		let mut before: HashMap<Broadcast, Option<Filing>> = HashMap::new();
+		let mut after: BTreeMap<Broadcast, (Filing, Change)> = BTreeMap::new();
+		for (filing, broadcast, change) in changes {
+			// A lite-06 route whose hop chain already hits `MAX_HOPS` cannot be adopted
+			// by the router; treat that single claim as lost so it never rejects valid
+			// sibling claims in the same batch.
+			let change = match change {
+				Change::Live(claim) if claim.chain.len() >= super::MAX_HOPS => Change::Lost,
+				change => change,
+			};
+			before
+				.entry(broadcast.clone())
+				.or_insert_with(|| state.own.get(&broadcast).copied());
+			match &change {
+				Change::Live(_) => {
+					state.own.insert(broadcast.clone(), filing);
+				}
+				Change::Ended | Change::Lost => {
+					state.own.remove(&broadcast);
+				}
+			}
+			after.insert(broadcast, (filing, change));
 		}
+		if after.is_empty() {
+			return;
+		}
+		let mut live: [Vec<(Broadcast, Change)>; 4] = Default::default();
+		let mut gone: [Vec<(Broadcast, Change)>; 4] = Default::default();
+		for (broadcast, (filing, change)) in after {
+			let was = before.get(&broadcast).copied().flatten();
+			if matches!(change, Change::Live(_)) {
+				live[filing.key() as usize].push((broadcast.clone(), change));
+				// A claim that moved between the keys leaves the old one after the new one holds it.
+				if let Some(was) = was.filter(|was| *was != filing) {
+					gone[was.key() as usize].push((broadcast, Change::Lost));
+				}
+			} else {
+				// An end goes to the key that holds the claim.
+				let to = was.unwrap_or(filing);
+				gone[to.key() as usize].push((broadcast, change));
+			}
+		}
+		let batches = (live.into_iter().enumerate())
+			.chain(gone.into_iter().enumerate())
+			.filter(|(_, batch)| !batch.is_empty())
+			.map(|(key, batch)| (key as Key, batch));
+		let _ = state.router.adopt_many(batches);
 		state.flush(self);
 	}
 
@@ -545,7 +661,7 @@ impl Stream {
 			false => Poll::Ready(()),
 		};
 		let mut outbox = ready!(self.queue.poll(waiter, ready));
-		Poll::Ready(outbox.wire.pop_front().expect("checked above"))
+		Poll::Ready(outbox.pop_wire().expect("checked above"))
 	}
 
 	/// The next message to send the peer already queued, without waiting.
@@ -555,7 +671,7 @@ impl Stream {
 		let empty = self.queue.read().wire.is_empty();
 		match empty {
 			true => None,
-			false => self.queue.lock().wire.pop_front(),
+			false => self.queue.lock().pop_wire(),
 		}
 	}
 
@@ -584,7 +700,7 @@ impl Stream {
 	/// while what it is sent changes faster, so the session cuts it off, as it does a
 	/// reader that stops.
 	pub fn poll_overrun(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let overrun = |outbox: &kio::Ref<'_, Outbox>| match outbox.wire.len() > outbox.limit {
+		let overrun = |outbox: &kio::Ref<'_, Outbox>| match outbox.queued > outbox.limit {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		};
@@ -683,7 +799,7 @@ impl Stream {
 		let _state = self.node.lock();
 		let mut outbox = self.queue.lock();
 		outbox.muted = true;
-		outbox.wire.clear();
+		outbox.clear_wire();
 	}
 
 	/// The peer finished its stream: it is leaving, so everything it gave goes, and it is
@@ -772,7 +888,7 @@ impl State {
 		if let Some(queue) = self.queues.get(&key) {
 			let mut outbox = queue.lock();
 			outbox.muted = true;
-			outbox.wire.clear();
+			outbox.clear_wire();
 			outbox.serve.clear();
 		}
 		for broadcast in self.serving.remove(&key).unwrap_or_default() {
@@ -822,16 +938,20 @@ impl State {
 			};
 			let mut outbox = queue.lock();
 			if !outbox.muted {
-				outbox.wire.push_back(msg);
+				outbox.push_wire(msg);
 				sent.insert(to);
 			}
 		}
 		for to in sent {
 			let limit = self.router.held(to).saturating_mul(2).saturating_add(SLACK);
-			if let Some(queue) = self.queues.get(&to)
-				&& queue.read().limit != limit
-			{
-				queue.lock().limit = limit;
+			if let Some(queue) = self.queues.get(&to) {
+				let needs_update = {
+					let outbox = queue.read();
+					outbox.target_limit != limit || outbox.limit < limit
+				};
+				if needs_update {
+					queue.lock().set_limit(limit);
+				}
 			}
 		}
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())
@@ -903,6 +1023,7 @@ impl State {
 					draining: way.claim.draining,
 					available: true,
 					primary: way.closest,
+					exported: way.exported,
 					chain: way.claim.chain,
 					marked: way.claim.marked,
 					named,

@@ -667,7 +667,12 @@ fn a_closed_session_leaves_the_others_slots_alone() {
 	confirm(&first);
 	confirm(&second);
 	drop(first);
-	assert!(serves(&second).is_empty(), "nothing changed for the second session");
+	// The claim is restated from the second session now, which only that moves.
+	let moved = serves(&second);
+	assert!(
+		matches!(&moved[..], [Output::Serve { served, .. }] if served.exported),
+		"the second session only takes over the export: {moved:?}"
+	);
 	assert_eq!(
 		node.poll_forward(3, None, &room, &kio::Waiter::noop()),
 		Poll::Ready(Some(Via::Route { node: node.me() }))
@@ -1156,4 +1161,359 @@ fn a_withdrawn_copy_waiting_on_another_session_still_ends() {
 		),
 		"{unserved:?}"
 	);
+}
+
+/// A routing neighbour asking for the whole tree, synced and ready to receive `Msg::Claims`.
+fn routing_peer(node: &Node, tag: u64, peer_id: u64) -> Stream {
+	let stream = node.connect(tag, port(Role::Routing(id(peer_id)))).unwrap();
+	let ask = Edit {
+		remove: Vec::new(),
+		add: vec![Path::empty()],
+	};
+	stream.recv(Msg::Ask(ask)).unwrap();
+	stream.flush();
+	// Drain initial Ask/Edited/Synced.
+	while stream.try_wire().is_some() {}
+	stream
+}
+
+/// Every `Msg::Claims` queued for a routing neighbour: `(origin, change_count, floor)`.
+fn claim_batches(stream: &Stream) -> Vec<(NodeName, usize, crate::route::Rev)> {
+	std::iter::from_fn(|| stream.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, floor } => Some((origin, changes.len(), floor)),
+			_ => None,
+		})
+		.collect()
+}
+
+/// Batching own claims assigns one revision and emits one `Msg::Claims` (`ANNOUNCE_FLOOR`)
+/// per changed claimant (`me` and/or `me_marked`), rather than one per claim.
+#[test]
+fn own_batch_emits_one_revision_and_floor_per_changed_claimant() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	// Seed one unmarked claim so the route to `me` is already open on `peer`.
+	node.own(Filing::default(), cast("seed"), live(0));
+	let seeded = claim_batches(&peer);
+	assert_eq!(seeded, vec![(me, 1, 1)]);
+
+	// Announcing N unmarked claims in one batch produces 1 revision and 1 floor.
+	let names: Vec<Broadcast> = (0..10).map(|i| cast(&format!("live/{i}"))).collect();
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	assert_eq!(claim_batches(&peer), vec![(me, 10, 2)]);
+
+	// Withdrawing all N unmarked claims in one batch produces 1 revision and 1 floor.
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	assert_eq!(claim_batches(&peer), vec![(me, 10, 3)]);
+
+	// Seed one marked claim so `me_marked`'s route is open too.
+	node.own(MARKED, cast("seed-marked"), live(0));
+	assert_eq!(claim_batches(&peer), vec![(me_marked, 1, 1)]);
+
+	// A batch changing both unmarked (`me`) and marked (`me_marked`) claims emits 1 floor
+	// per changed claimant (2 total, not 10).
+	let unmarked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("u/{i}"))).collect();
+	let marked_batch: Vec<Broadcast> = (0..5).map(|i| cast(&format!("m/{i}"))).collect();
+	node.own_batch(
+		(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))))
+			.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), live(0)))),
+	);
+	assert_eq!(claim_batches(&peer), vec![(me, 5, 4), (me_marked, 5, 2)]);
+
+	// Withdrawing both sets in one pass emits 1 floor per changed claimant (2 total, not 10).
+	node.own_batch(
+		(unmarked_batch
+			.iter()
+			.map(|b| (Filing::default(), b.clone(), Change::Ended)))
+		.chain(marked_batch.iter().map(|b| (MARKED, b.clone(), Change::Lost))),
+	);
+	assert_eq!(claim_batches(&peer), vec![(me, 5, 5), (me_marked, 5, 3)]);
+
+	// Moving claims from unmarked to marked publishes the destination claimant (`me_marked`)
+	// before withdrawing from the old claimant (`me`), still 1 floor per claimant.
+	node.own_batch(unmarked_batch.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	let _ = claim_batches(&peer);
+	node.own_batch(unmarked_batch.iter().map(|b| (MARKED, b.clone(), live(0))));
+	assert_eq!(claim_batches(&peer), vec![(me_marked, 5, 4), (me, 5, 7)]);
+}
+
+/// An overlong (`MAX_HOPS`) claim in `own_batch` only withdraws or drops itself and never
+/// rejects valid sibling claims in the same batch.
+#[test]
+fn own_batch_overlong_claim_only_affects_itself() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+
+	let bad = cast("bad");
+	let good = cast("good");
+	let never = cast("never");
+
+	node.own(Filing::default(), bad.clone(), live(0));
+	assert_eq!(claim_batches(&peer), vec![(me, 1, 1)]);
+
+	let overlong = Change::Live(Claim {
+		item: Attr { epoch: 0, above: 0 },
+		cost: 0,
+		priority: i8::MAX,
+		draining: false,
+		unavailable: false,
+		chain: (10..10 + crate::route::MAX_HOPS as u64).collect(),
+		marked: false,
+	});
+	node.own_batch([
+		(Filing::default(), bad.clone(), overlong.clone()),
+		(Filing::default(), good.clone(), live(0)),
+		(Filing::default(), never, overlong),
+	]);
+
+	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, floor } => Some((origin, changes, floor)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(msgs.len(), 1);
+	let (origin, changes, floor) = &msgs[0];
+	assert_eq!(*origin, me);
+	assert_eq!(*floor, 2);
+	assert_eq!(changes.len(), 2);
+	assert!(changes.iter().any(|(b, c)| *b == good && matches!(c, Change::Live(_))));
+	assert!(changes.iter().any(|(b, c)| *b == bad && *c == Change::Lost));
+}
+
+/// When an unmarked publisher ends and a marked backup takes over the same path with a
+/// different identity in one batch, the marked successor publishes before the unmarked
+/// predecessor ends.
+#[test]
+fn own_batch_marked_takeover_announces_successor_before_ending_unmarked() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	let old: Broadcast = (Path::new("live").unwrap(), "old".parse().unwrap());
+	let new: Broadcast = (Path::new("live").unwrap(), "new".parse().unwrap());
+	node.own(Filing::default(), old.clone(), live(0));
+	node.own(MARKED, cast("seed-marked"), live(0));
+	let _ = claim_batches(&peer);
+
+	node.own_batch([
+		(Filing::default(), old.clone(), Change::Ended),
+		(MARKED, new.clone(), live(0)),
+	]);
+
+	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(msgs.len(), 2);
+	assert_eq!(msgs[0].0, me_marked);
+	assert!(msgs[0].1.iter().any(|(b, c)| *b == new && matches!(c, Change::Live(_))));
+	assert_eq!(msgs[1].0, me);
+	assert!(msgs[1].1.iter().any(|(b, c)| *b == old && *c == Change::Ended));
+}
+
+/// Ending a claim under `me` whose `withdraw` holds a stale copy queued under `me_marked`
+/// in the same `restate_batch` withdraws the copy rather than republishing it as live.
+#[test]
+fn restate_batch_does_not_republish_copy_held_by_withdraw() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	let identity: Identity = "x".parse().unwrap();
+	let root: Broadcast = (Path::new("live").unwrap(), identity.clone());
+	let copy: Broadcast = (Path::new("live/sub").unwrap(), identity);
+	let claim = |above: u64, cost: u64| {
+		Change::Live(Claim {
+			item: Attr { epoch: 0, above },
+			cost,
+			priority: 0,
+			draining: false,
+			unavailable: false,
+			chain: vec![50],
+			marked: false,
+		})
+	};
+
+	node.own_batch([
+		(Filing::default(), root.clone(), claim(0, 1)),
+		(MARKED, copy.clone(), claim(1, 1)),
+	]);
+	let _ = claim_batches(&peer);
+
+	// Ending `root` on `me` holds `copy` on `me_marked` via `withdraw`; the queued cost
+	// update for `copy` in the same batch must not resurrect it as `Live`.
+	node.own_batch([
+		(Filing::default(), root.clone(), Change::Ended),
+		(MARKED, copy.clone(), claim(1, 5)),
+	]);
+
+	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(msgs.len(), 2);
+	assert_eq!(msgs[0].0, me);
+	assert!(msgs[0].1.iter().any(|(b, c)| *b == root && *c == Change::Ended));
+	assert_eq!(msgs[1].0, me_marked);
+	assert!(msgs[1].1.iter().any(|(b, c)| *b == copy && *c == Change::Ended));
+	assert!(
+		!msgs[1]
+			.1
+			.iter()
+			.any(|(b, c)| *b == copy && matches!(c, Change::Live(_)))
+	);
+}
+
+/// Outbox overrun accounting charges batched `Msg::Claims` by envelope plus change count,
+/// not just one slot per revision.
+#[test]
+fn poll_overrun_charges_batched_claim_changes() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+
+	let names: Vec<Broadcast> = (0..600).map(|i| cast(&format!("bulk/{i}"))).collect();
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	let _ = claim_batches(&peer);
+
+	let waiter = kio::Waiter::noop();
+
+	// Limit for 600 held claims is 2 * 600 + 1024 = 2224. Four unread 600-claim revisions
+	// carry 4 * 601 = 2404 wire units (> 2224) with only 4 envelopes.
+	for cost in 1..=4 {
+		let update = Change::Live(Claim {
+			item: Attr { epoch: 0, above: 0 },
+			cost,
+			priority: i8::MAX,
+			draining: false,
+			unavailable: false,
+			chain: Vec::new(),
+			marked: false,
+		});
+		node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), update.clone())));
+	}
+	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
+}
+
+/// A bulk withdrawal does not trip `poll_overrun` by shrinking the budget before the
+/// withdrawal drains, shrinks back once drained, and still trips on repeated unread flaps.
+#[test]
+fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let waiter = kio::Waiter::noop();
+
+	let names: Vec<Broadcast> = (0..2000).map(|i| cast(&format!("feed/{i}"))).collect();
+	// Announce 2,000 claims and leave that revision unread while a full withdrawal arrives
+	// right behind it (total 4,002 wire units <= pre-withdrawal limit 5,024).
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	assert_eq!(
+		peer.poll_overrun(&waiter),
+		Poll::Pending,
+		"bulk withdrawal behind the preceding revision must fit in the pre-withdrawal budget"
+	);
+
+	// Drain both batches; the limit must now shrink back to the post-withdrawal SLACK (1,024).
+	let _ = claim_batches(&peer);
+	assert_eq!(peer.poll_overrun(&waiter), Poll::Pending);
+
+	// Announcing and withdrawing 600 claims twice (4 * 601 = 2,404 > 2 * 600 + 1,024 = 2,224)
+	// still trips overrun even though the final held count is 0.
+	let small = &names[..600];
+	for _ in 0..2 {
+		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
+	}
+	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
+}
+
+/// Singleton `Msg::Announce` messages to a scoped viewer charge 1 unit each (not 2), so
+/// replacing all 600 held identities in one batch stays within `2 * 600 + SLACK`.
+#[test]
+fn poll_overrun_does_not_double_charge_singleton_announces() {
+	let (node, _clock) = node();
+	let viewer = viewer(&node, 1);
+	let waiter = kio::Waiter::noop();
+
+	let old: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("old-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+	let new: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("new-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+
+	node.own_batch(old.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	while viewer.try_wire().is_some() {}
+
+	// One batch replaces all 600 identities (600 starts + 600 ends = 1,200 singleton
+	// `Msg::Announce` messages <= 2 * 600 + 1,024 = 2,224).
+	node.own_batch(
+		(new.iter().map(|b| (Filing::default(), b.clone(), live(0))))
+			.chain(old.iter().map(|b| (Filing::default(), b.clone(), Change::Ended))),
+	);
+	assert_eq!(
+		viewer.poll_overrun(&waiter),
+		Poll::Pending,
+		"1,200 singleton Announce messages must not double-charge past the 2,224 limit"
+	);
+}
+
+/// Moving A from unmarked to marked and B from marked to unmarked in one batch preserves
+/// arrival-before-departure across three floors: `me` adds B, `me_marked` adds A and
+/// removes B, then `me` removes A.
+#[test]
+fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	let a = cast("a");
+	let b = cast("b");
+	node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
+	let _ = claim_batches(&peer);
+
+	node.own_batch([(MARKED, a.clone(), live(0)), (Filing::default(), b.clone(), live(0))]);
+
+	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(msgs.len(), 3);
+	assert_eq!(msgs[0].0, me);
+	assert_eq!(msgs[0].1.len(), 1);
+	assert!(msgs[0].1.iter().any(|(x, c)| *x == b && matches!(c, Change::Live(_))));
+
+	assert_eq!(msgs[1].0, me_marked);
+	assert_eq!(msgs[1].1.len(), 2);
+	assert!(msgs[1].1.iter().any(|(x, c)| *x == a && matches!(c, Change::Live(_))));
+	assert!(msgs[1].1.iter().any(|(x, c)| *x == b && *c == Change::Lost));
+
+	assert_eq!(msgs[2].0, me);
+	assert_eq!(msgs[2].1.len(), 1);
+	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
 }

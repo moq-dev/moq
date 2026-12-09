@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::{
 	Error, Path,
 	coding::{Form, varint},
+	util::shrink,
 };
 
 use super::{PathRef, Version};
@@ -105,10 +106,14 @@ impl AnnounceDecoder {
 	/// An ANNOUNCE_END: retire the id, returning its suffix, or `None` if it was refused.
 	pub fn end(&mut self, id: u64) -> Result<Option<Path>, Error> {
 		if let Some(suffix) = self.live.suffixes.remove(&id) {
+			shrink(&mut self.live.suffixes);
 			return Ok(Some(suffix));
 		}
 		match self.refused.remove(&id) {
-			true => Ok(None),
+			true => {
+				shrink(&mut self.refused);
+				Ok(None)
+			}
 			false => Err(Error::ProtocolViolation),
 		}
 	}
@@ -157,6 +162,7 @@ impl Trie {
 		// Nothing else passes through here, so nothing else is beneath it either.
 		if node.ids.is_empty() {
 			children.remove(key);
+			shrink(children);
 			return;
 		}
 		Self::remove_from(&mut node.children, keys, id);
@@ -227,6 +233,7 @@ impl AnnounceEncoder {
 			return;
 		}
 		let suffix = self.live.suffixes.remove(&id).expect("end for a live id");
+		shrink(&mut self.live.suffixes);
 		self.heads.remove(suffix.parts(), id);
 	}
 
@@ -572,5 +579,52 @@ mod tests {
 		let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
 		assert_eq!(hex, BOM_LITE06);
 		assert_eq!(crate::fuzz::decode_announces(&encoded, false), announced);
+	}
+
+	/// A stream that once held a burst of live announcements gives back the room for them as
+	/// they end, rather than holding it for as long as the stream lives.
+	#[test]
+	fn ended_announcements_give_back_their_room() {
+		const BURST: u64 = 4096;
+		// Far below room for the whole burst, whatever the table rounds to.
+		const DRAINED: usize = BURST as usize / 8;
+
+		let mut encoder = AnnounceEncoder::new(VERSION);
+		let mut decoder = AnnounceDecoder::default();
+		let mut wires = Vec::new();
+		for i in 0..BURST {
+			let (id, wire) = encoder.start(Path::new(&format!("room/{i}")).unwrap());
+			assert_eq!(id, Some(i));
+			wires.push(wire);
+		}
+		for wire in wires {
+			decoder.start(Some(wire)).unwrap();
+		}
+		// Refused paths take ids too.
+		for _ in 0..BURST {
+			decoder.start(None).unwrap();
+		}
+
+		// One stays live, holding the trie's `room` node and its table of children.
+		for id in 1..BURST {
+			encoder.end(id);
+		}
+		for id in 1..2 * BURST {
+			decoder.end(id).unwrap();
+		}
+
+		assert!(
+			encoder.live.suffixes.capacity() <= DRAINED,
+			"{}",
+			encoder.live.suffixes.capacity()
+		);
+		let room = &encoder.heads.children["room"];
+		assert!(room.children.capacity() <= DRAINED, "{}", room.children.capacity());
+		assert!(
+			decoder.live.suffixes.capacity() <= DRAINED,
+			"{}",
+			decoder.live.suffixes.capacity()
+		);
+		assert!(decoder.refused.capacity() <= DRAINED, "{}", decoder.refused.capacity());
 	}
 }

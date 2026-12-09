@@ -215,9 +215,14 @@ struct Track {
 	draining: Option<u64>,
 	/// The source whose route lost the track, failing or refusing it as unroutable, which
 	/// judges the route, not the track. The track waits for another source, or for the
-	/// table to move, rather than ask that source again at once or end; a draining copy
-	/// keeps feeding it meanwhile.
+	/// table to move, rather than ask that source again at once or end, unless the table
+	/// already moved since it asked ([`Self::asked`]); a draining copy keeps feeding it
+	/// meanwhile.
 	stranded: Option<u64>,
+	/// [`Front::moves`] when the track last asked a source for a copy. A route's loss can
+	/// arrive after the table moved past it, on another stream than the route news, so a
+	/// track the table moved under since it asked asks again at once rather than wait.
+	asked: u64,
 	/// How the track ended, once it did. It stays only until it goes unread for the linger.
 	ended: Option<Ended>,
 }
@@ -247,6 +252,9 @@ pub(super) struct Front {
 	/// Whether the front's identity lost its path, as of the last selection.
 	/// See [`Event::Selected`].
 	superseded: bool,
+	/// How many times the routes were re-read ([`Event::Selected`]), the evidence a track a
+	/// route lost waits for.
+	moves: u64,
 	/// Routes excluded from selection: their source ended while still advertised.
 	excluded: HashSet<u64>,
 	/// The excluded routes that are claims, while the table still shows them.
@@ -279,6 +287,7 @@ impl Front {
 			serving_closing: false,
 			upstream: None,
 			superseded: false,
+			moves: 0,
 			excluded: HashSet::new(),
 			orphans: HashSet::new(),
 			resolved: false,
@@ -384,6 +393,7 @@ impl Front {
 						ended: None,
 						draining: None,
 						stranded: None,
+						asked: self.moves,
 					},
 				);
 			}
@@ -417,6 +427,14 @@ impl Front {
 			// Ended here, not by a source: nothing failed.
 			Event::Retired => self.end(Error::Stream(crate::StreamError::Cancel), &mut actions),
 			Event::Closed => self.end(Error::Closed, &mut actions),
+		}
+		// Every ask is made under the table as it stands now; see [`Track::asked`].
+		for action in &actions {
+			if let Action::Query { track, .. } | Action::Reroute { track, .. } = action
+				&& let Some(track) = self.tracks.get_mut(track)
+			{
+				track.asked = self.moves;
+			}
 		}
 		if let Some(name) = touched {
 			let after = self.parked_at(&name);
@@ -461,6 +479,7 @@ impl Front {
 			self.serving_closing = serving_closing;
 		}
 		self.superseded = superseded;
+		self.moves += 1;
 		let serving_route = self.serving.map(|(_, serving)| serving.route);
 		match best {
 			// The serving route is still the best one. The table moved, which is the
@@ -641,7 +660,7 @@ impl Front {
 				// The route lost it: ask again once the table moves, as for an open track. A
 				// local or minted route's word is the verdict, as it is there, and a claim that
 				// lost the path has the last word unless a replacement is on its way.
-				Err(err) if err.unroutable() && strands && !concludes => track.stranded = Some(source),
+				Err(err) if err.unroutable() && strands && !concludes => self.strand(name, source, actions),
 				Err(_) => {
 					track.ended = Some(Ended::Concluded);
 					actions.push(Action::Conclude { track: name });
@@ -780,7 +799,7 @@ impl Front {
 				track.state = TrackState::Idle;
 				track.lost = Some(err);
 				if self.serving.is_some_and(|(serving, _)| serving == source) {
-					track.stranded = Some(source);
+					self.strand(name, source, actions);
 				} else {
 					self.redispatch(name, actions);
 				}
@@ -837,9 +856,9 @@ impl Front {
 				return;
 			}
 			if serving {
-				track.stranded = Some(source);
 				// Kept for the track's end, should the route's identity lose the path.
 				track.refusal = Some(refusal);
+				self.strand(name, source, actions);
 			}
 			return;
 		}
@@ -952,44 +971,52 @@ impl Front {
 		}
 	}
 
-	/// Ask the serving source again for every track it lost as unroutable. One still read from
-	/// a draining copy keeps reading it until the answer, as during any handover.
+	/// Leave `name` waiting on `source`, whose route lost it, until the table moves. A table
+	/// that moved since the track asked already did: that news came before the loss, and
+	/// waiting for more would wait for good, so it asks `source` again now, as
+	/// [`Self::selected`] would. A switch under way asks its new source anyway.
+	fn strand(&mut self, name: track::Key, source: u64, actions: &mut Vec<Action>) {
+		let track = self.tracks.get_mut(&name).expect("stranding a known track");
+		track.stranded = Some(source);
+		if track.asked != self.moves && self.upstream.is_none() {
+			self.ask_again(name, source, actions);
+		}
+	}
+
+	/// Ask the serving source again for every track it lost as unroutable.
 	fn unstrand(&mut self, actions: &mut Vec<Action>) {
 		let Some((source, _)) = self.serving else {
 			return;
 		};
-		let mut idle = Vec::new();
-		for (name, track) in &mut self.tracks {
-			if track.stranded != Some(source) {
-				continue;
-			}
-			track.stranded = None;
-			match track.state {
-				TrackState::Spliced { source: draining }
-					if track.draining == Some(draining)
-						&& track.wanted && track.ended.is_none()
-						&& !self.serving_closing =>
-				{
-					track.state = TrackState::Querying { source };
-					actions.push(Action::Query {
-						track: name.clone(),
-						source,
-					});
-				}
-				// A finished track asks for a rerouted copy anew; its state stays as it lingers.
-				_ if track.ended == Some(Ended::Finished) => {
-					if !self.serving_closing {
-						actions.push(Action::Reroute {
-							track: name.clone(),
-							source,
-						});
-					}
-				}
-				_ => idle.push(name.clone()),
-			}
+		let stranded: Vec<track::Key> = (self.tracks.iter())
+			.filter(|(_, track)| track.stranded == Some(source))
+			.map(|(name, _)| name.clone())
+			.collect();
+		for name in stranded {
+			self.ask_again(name, source, actions);
 		}
-		for name in idle {
-			self.redispatch(name, actions);
+	}
+
+	/// Ask the serving `source` again for `name`, stranded on it. One still read from a
+	/// draining copy keeps reading it until the answer, as during any handover.
+	fn ask_again(&mut self, name: track::Key, source: u64, actions: &mut Vec<Action>) {
+		let serving_closing = self.serving_closing;
+		let track = self.tracks.get_mut(&name).expect("asking a known track again");
+		track.stranded = None;
+		match track.state {
+			TrackState::Spliced { source: draining }
+				if track.draining == Some(draining) && track.wanted && track.ended.is_none() && !serving_closing =>
+			{
+				track.state = TrackState::Querying { source };
+				actions.push(Action::Query { track: name, source });
+			}
+			// A finished track asks for a rerouted copy anew; its state stays as it lingers.
+			_ if track.ended == Some(Ended::Finished) => {
+				if !serving_closing {
+					actions.push(Action::Reroute { track: name, source });
+				}
+			}
+			_ => self.redispatch(name, actions),
 		}
 	}
 
@@ -2113,6 +2140,96 @@ mod tests {
 		}
 	}
 
+	/// A relay sends the news of a route change and the reset that change caused on different
+	/// streams, so the table can move before the loss arrives. A loss after the table moved since
+	/// the track asked already has its news, and waiting for another move would wait for good: the
+	/// track asks the same route again at once, whether its copy failed, the route refused it, or
+	/// a finished track's reroute was refused. A loss with no move since still waits for one, so a
+	/// stale route costs one ask per move, and a switch under way asks its new route anyway.
+	#[test]
+	fn a_loss_after_the_table_moved_asks_again_at_once() {
+		let same = || Event::Selected {
+			best: Some(remote(1)),
+			serving_closing: false,
+			superseded: false,
+		};
+		let refused = || Event::TrackInfo {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::Stream(crate::StreamError::Unroutable)),
+			retry: None,
+		};
+		let query = [Action::Query {
+			track: name("video"),
+			source: 100,
+		}];
+
+		// The copy delivered, then was reset after the table moved.
+		let mut front = serving(remote(1), 100);
+		assert_actions(front.step(same()), &[]);
+		let lost = Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::Stream(crate::StreamError::Unroutable)),
+			delivered: true,
+		};
+		assert_actions(front.step(lost), &query);
+		// Refused with no move since: it waits for the next.
+		assert_actions(front.step(refused()), &[]);
+		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
+		assert_actions(front.step(same()), &query);
+
+		// The route refused the ask after the table moved while it was in flight.
+		let mut front = querying(remote(1), 100);
+		assert_actions(front.step(same()), &[]);
+		assert_actions(front.step(refused()), &query);
+		assert_actions(front.step(refused()), &[]);
+
+		// A finished track's reroute refused after the table moved.
+		let mut front = serving(remote(1), 100);
+		front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(()),
+			delivered: true,
+		});
+		assert_actions(front.step(same()), &[]);
+		let reroute = [Action::Reroute {
+			track: name("video"),
+			source: 100,
+		}];
+		assert_actions(front.step(refused()), &reroute);
+		assert_actions(front.step(refused()), &[]);
+
+		// A switch under way asks its new route, not the one that refused.
+		let mut front = querying(remote(1), 100);
+		front.step(Event::Selected {
+			best: Some(remote(2)),
+			serving_closing: false,
+			superseded: false,
+		});
+		assert_actions(front.step(refused()), &[]);
+		assert_actions(
+			front.step(Event::Resolved {
+				route: 2,
+				result: Ok(200),
+			}),
+			&[
+				Action::Detach {
+					source: 100,
+					drain: false,
+				},
+				Action::Query {
+					track: name("video"),
+					source: 200,
+				},
+			],
+		);
+	}
+
 	/// A claim whose identity another one now wins the path from refuses nothing it could later
 	/// answer: a track it refused unroutable ends with the refusal, whether the loss of the path
 	/// is learned after the refusal or before it, rather than ask the claim again. A track it
@@ -2150,10 +2267,16 @@ mod tests {
 		front.step(selected(claim(1), true));
 		assert_actions(front.step(refused()), &abort);
 
-		// The identity winning again leaves a refusal to wait for the table, as before.
+		// The identity winning again leaves a refusal to wait for the table, as before. The table
+		// moved since the track asked, so it asks once more first.
+		let query = [Action::Query {
+			track: name("video"),
+			source: 100,
+		}];
 		let mut front = querying(claim(1), 100);
 		front.step(selected(claim(1), true));
 		front.step(selected(claim(1), false));
+		assert_actions(front.step(refused()), &query);
 		assert_actions(front.step(refused()), &[]);
 
 		// A route that is no claim leaves it to another route of the identity, the loss learned
@@ -2169,10 +2292,12 @@ mod tests {
 		);
 		let mut front = querying(remote(1), 100);
 		front.step(selected(remote(1), true));
+		assert_actions(front.step(refused()), &query);
 		assert_actions(front.step(refused()), &[]);
 
 		// A copy that delivered and lost its claim waits for another route of the identity,
-		// and a refusal after the loss was learned does not end it either.
+		// and a refusal after the loss was learned does not end it either. The loss came after
+		// the table moved, so the claim is asked once more first.
 		let mut front = serving(claim(1), 100);
 		front.step(selected(claim(1), true));
 		let lost = || Event::TrackEnded {
@@ -2182,7 +2307,8 @@ mod tests {
 			result: Err(Error::Stream(crate::StreamError::Unroutable)),
 			delivered: true,
 		};
-		assert_actions(front.step(lost()), &[]);
+		assert_actions(front.step(lost()), &query);
+		assert_actions(front.step(refused()), &[]);
 		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
 		front.step(selected(claim(2), true));
 		assert_actions(

@@ -251,3 +251,215 @@ async fn a_broadcast_behind_lite06_still_bridges() {
 		"S reaches live through the moq-lite-06 bridge when no moq-lite-07 path exists"
 	);
 }
+
+/// Bidirectional peer link between `a` and `b` at `version` and `cost` each way.
+async fn link_peers(
+	a: &origin::Producer,
+	b: &origin::Producer,
+	version: &str,
+	cost_a_to_b: u64,
+	cost_b_to_a: u64,
+) -> MockPair {
+	let mut options = MockConnectOptions::new(version.parse().unwrap());
+	options.client_publish = Some(a.consume());
+	options.client_subscribe = Some(handle(a, origin::Link::Peer, 0));
+	options.server_publish = Some(b.consume());
+	options.server_subscribe = Some(handle(b, origin::Link::Peer, 0));
+	options.cost = Some(cost_b_to_a);
+	options.server_cost = Some(cost_a_to_b);
+	connect_mock(options).await
+}
+
+/// The best identity currently serving `path` on `relay`.
+fn identity_at(relay: &origin::Producer, path: &str) -> Option<moq_net::Identity> {
+	let mut routes = relay.consume().routes();
+	let mut best = None;
+	while let Some(event) = routes.try_next() {
+		if event.announce.prefix.as_str() != path {
+			continue;
+		}
+		match event.kind {
+			origin::RouteKind::Start | origin::RouteKind::Update | origin::RouteKind::Restart => {
+				best = Some(event.announce.route.identity().clone());
+			}
+			origin::RouteKind::End | origin::RouteKind::Offline => best = None,
+			_ => {}
+		}
+	}
+	best
+}
+
+/// A lite-07 broadcast echoing through a lite-06 hub to multiple lite-07 border relays
+/// produces zero minted claims in the lite-07 mesh, and closing the lite-06 hub emits
+/// zero announce churn to downstream lite-07 observers.
+#[kio::test]
+async fn lite07_broadcast_echoing_through_lite06_hub_produces_no_minted_claims() {
+	let r1 = produce_origin(1);
+	let h6 = produce_origin(2);
+	let n1 = produce_origin(3);
+	let n2 = produce_origin(4);
+	let observer = produce_origin(5);
+
+	let broadcast = r1.route("live", origin::RouteOptions::default()).unwrap();
+	let real_id = broadcast.identity().clone();
+
+	let _r1_n1 = link_peers(&r1, &n1, "moq-lite-07", 50, 50).await;
+	let _n1_n2 = link_peers(&n1, &n2, "moq-lite-07", 50, 50).await;
+
+	let registry = moq_net::stats::Registry::new(Default::default());
+	let tier = moq_net::stats::Tier::new(moq_net::Path::from_static("mesh"));
+	let mut obs_opts = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	obs_opts.client_publish = Some(observer.consume());
+	obs_opts.client_subscribe = Some(handle(&observer, origin::Link::Peer, 0));
+	obs_opts.server_publish = Some(n2.consume());
+	obs_opts.server_subscribe = Some(handle(&n2, origin::Link::Peer, 0));
+	obs_opts.cost = Some(1);
+	obs_opts.server_cost = Some(1);
+	obs_opts.server_stats = registry
+		.tier(tier.clone())
+		.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("")));
+	let _n2_obs = connect_mock(obs_opts).await;
+
+	let h6_r1 = link_peers(&r1, &h6, "moq-lite-06", 1, 1).await;
+	let h6_n1 = link_peers(&n1, &h6, "moq-lite-06", 1, 1).await;
+	let h6_n2 = link_peers(&n2, &h6, "moq-lite-06", 1, 1).await;
+	settle().await;
+
+	assert_eq!(identity_at(&observer, "live"), Some(real_id));
+
+	let announce_tx = || -> u64 {
+		registry
+			.snapshot()
+			.control()
+			.into_iter()
+			.filter(|(t, c, _)| *t == tier && *c == moq_net::stats::Message::Announce)
+			.map(|(_, _, b)| b.tx)
+			.sum()
+	};
+	let before = announce_tx();
+
+	// Rolling the late lite-06 hub causes zero announce bytes on the lite-07 observer link
+	// because neither N1 nor N2 advertised minted claims for R1's lite-07 broadcast.
+	drop((h6_r1, h6_n1, h6_n2));
+	settle().await;
+	assert_eq!(
+		announce_tx(),
+		before,
+		"closing the lite-06 hub must not trigger any lite-07 claim withdrawals for R1's broadcast"
+	);
+}
+
+/// Wave 2 multi-hop lite-06 origin (single routing domain):
+/// - A 1-hop bridge (B1, cost 1) suppresses a 2-hop bridge (B_deep, lite-06 cost 2) even
+///   when the lite-07 path costs 50.
+/// - B1 suppresses a remote expensive 1-hop bridge (B_far, lite-06 cost 250) when B1 reaches
+///   B_far cheaper over lite-07 (1 + 50 < 250).
+/// - Two same-PoP 1-hop bridges (B1 and B2, cost 1 each) both stay live for local failover.
+#[kio::test]
+async fn wave2_lite06_origin_one_hop_bridge_suppresses_deeper_and_pricier_bridges() {
+	let h1 = produce_origin(10);
+	let h2 = produce_origin(11);
+	let b1 = produce_origin(21);
+	let b2 = produce_origin(22);
+	let b_far = produce_origin(23);
+	let b_deep = produce_origin(24);
+	let obs_b2 = produce_origin(31);
+	let obs_far = produce_origin(32);
+	let obs_deep = produce_origin(33);
+
+	let _broadcast = h1.route("live", origin::RouteOptions::default()).unwrap();
+
+	let _h1_h2 = link_peers(&h1, &h2, "moq-lite-06", 1, 1).await;
+	let _h1_b1 = link_peers(&h1, &b1, "moq-lite-06", 1, 1).await;
+	let _h1_b2 = link_peers(&h1, &b2, "moq-lite-06", 1, 1).await;
+	let _h1_far = link_peers(&h1, &b_far, "moq-lite-06", 250, 250).await;
+	let _h2_deep = link_peers(&h2, &b_deep, "moq-lite-06", 1, 1).await;
+
+	let _b1_b2 = link_peers(&b1, &b2, "moq-lite-07", 5, 5).await;
+	let _b1_far = link_peers(&b1, &b_far, "moq-lite-07", 50, 50).await;
+	let _b1_deep = link_peers(&b1, &b_deep, "moq-lite-07", 50, 50).await;
+
+	let _obs_b2 = link_peers(&b2, &obs_b2, "moq-lite-07", 1, 1).await;
+	let _obs_far = link_peers(&b_far, &obs_far, "moq-lite-07", 1, 1).await;
+	let _obs_deep = link_peers(&b_deep, &obs_deep, "moq-lite-07", 1, 1).await;
+	settle().await;
+
+	// B2 stays live (cost 1 to H1 + 1 to obs_b2 = 2), rather than detouring through B1 (7).
+	assert_eq!(
+		cost_to_live(&obs_b2),
+		2,
+		"same-PoP 1-hop bridge B2 stays live beside B1"
+	);
+	// B_deep suppressed its own 2-hop lite-06 claim (which would have cost 2 + 1 = 3),
+	// so obs_deep receives B1's 1-hop claim at cost 1 + 50 + 1 = 52.
+	assert!(
+		cost_to_live(&obs_deep) >= 50,
+		"2-hop bridge B_deep is suppressed by 1-hop bridge B1 (got {})",
+		cost_to_live(&obs_deep)
+	);
+	// B_far suppressed its expensive 1-hop lite-06 claim (250 + 1 = 251), so obs_far
+	// receives B1's claim at cost 1 + 50 + 1 = 52.
+	assert!(
+		cost_to_live(&obs_far) < 100,
+		"expensive 1-hop bridge B_far is suppressed by B1 over lite-07 (got {})",
+		cost_to_live(&obs_far)
+	);
+}
+
+/// When a previously advertised lite-06 fallback claim is suppressed by a returning lite-07
+/// route (`Change::Lost`), it stays suppressed while the lite-07 route drains (`GOAWAY`) and
+/// unsuppresses immediately on partition without `withdrawn` holds blocking a scoped copy.
+#[kio::test]
+async fn suppressed_lite06_bridge_unsuppresses_on_partition_across_scoped_copy() {
+	let r1 = produce_origin(1);
+	let h6 = produce_origin(2);
+	let bridge = produce_origin(3);
+	let scoped = produce_origin(4);
+
+	let broadcast = r1.route("live", origin::RouteOptions::default()).unwrap();
+	let real_id = broadcast.identity().clone();
+
+	let _r1_h6 = link_peers(&r1, &h6, "moq-lite-06", 1, 1).await;
+	let _h6_b = link_peers(&h6, &bridge, "moq-lite-06", 1, 1).await;
+
+	// Scoped lite-07 link: `scoped` adopts `bridge`'s claims under its own identity.
+	let mut scoped_opts = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	scoped_opts.server_publish = Some(
+		bridge
+			.consume()
+			.scope("", &moq_net::Prefixes::from(moq_net::Prefix::try_from("live").unwrap()))
+			.unwrap(),
+	);
+	scoped_opts.client_subscribe = Some(handle(&scoped, origin::Link::Peer, 0));
+	scoped_opts.cost = Some(1);
+	let _b_scoped = connect_mock(scoped_opts).await;
+	settle().await;
+
+	let minted_id = identity_at(&scoped, "live").expect("scoped sees initial lite-06 fallback");
+	assert!(minted_id.is_minted());
+
+	// Now bring up the direct lite-07 link: `bridge` suppresses its minted claim via Lost,
+	// and `scoped` moves onto R1's real lite-07 identity.
+	let r1_b = link_peers(&r1, &bridge, "moq-lite-07", 10, 10).await;
+	settle().await;
+	assert_eq!(identity_at(&scoped, "live"), Some(real_id.clone()));
+
+	// Clean GOAWAY on R1 <-> bridge keeps the lite-06 fallback suppressed while R1 is available.
+	r1_b.client.goaway(Goaway::new()).unwrap();
+	kio::clock::sleep(Duration::from_millis(50)).await;
+	assert_eq!(
+		identity_at(&scoped, "live"),
+		Some(real_id),
+		"draining lite-07 route keeps lite-06 fallback suppressed"
+	);
+
+	// Partition R1 <-> bridge: bridge unsuppresses its minted claim immediately (well before
+	// the 800 ms debounce), and `scoped` sees the same minted identity again with no hold.
+	drop(r1_b);
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	assert_eq!(
+		identity_at(&scoped, "live"),
+		Some(minted_id),
+		"scoped copy receives unsuppressed minted fallback with no withdrawn hold"
+	);
+}
