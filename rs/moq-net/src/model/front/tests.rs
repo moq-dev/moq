@@ -1475,6 +1475,96 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 	}
 }
 
+/// A relay sends the news of a route change and the reset that change caused on different
+/// streams, so the table can move before the loss arrives. A loss after the table moved since
+/// the track asked already has its news, and waiting for another move would wait for good: the
+/// track asks the same route again at once, whether its copy failed, the route refused it, or
+/// a finished track's reroute was refused. A loss with no move since still waits for one, so a
+/// stale route costs one ask per move, and a switch under way asks its new route anyway.
+#[test]
+fn a_loss_after_the_table_moved_asks_again_at_once() {
+	let same = || Event::Selected {
+		best: Some(remote(1)),
+		serving_closing: false,
+		superseded: false,
+	};
+	let refused = || Event::TrackInfo {
+		track: name("video"),
+		source: 100,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable)),
+		retry: None,
+	};
+	let query = [Action::Query {
+		track: name("video"),
+		source: 100,
+	}];
+
+	// The copy delivered, then was reset after the table moved.
+	let mut front = serving(remote(1), 100);
+	assert_actions(front.step(same()), &[]);
+	let lost = Event::TrackEnded {
+		track: name("video"),
+		source: 100,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable)),
+		delivered: true,
+	};
+	assert_actions(front.step(lost), &query);
+	// Refused with no move since: it waits for the next.
+	assert_actions(front.step(refused()), &[]);
+	assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
+	assert_actions(front.step(same()), &query);
+
+	// The route refused the ask after the table moved while it was in flight.
+	let mut front = querying(remote(1), 100);
+	assert_actions(front.step(same()), &[]);
+	assert_actions(front.step(refused()), &query);
+	assert_actions(front.step(refused()), &[]);
+
+	// A finished track's reroute refused after the table moved.
+	let mut front = serving(remote(1), 100);
+	front.step(Event::TrackEnded {
+		track: name("video"),
+		source: 100,
+		closing: false,
+		result: Ok(()),
+		delivered: true,
+	});
+	assert_actions(front.step(same()), &[]);
+	let reroute = [Action::Reroute {
+		track: name("video"),
+		source: 100,
+	}];
+	assert_actions(front.step(refused()), &reroute);
+	assert_actions(front.step(refused()), &[]);
+
+	// A switch under way asks its new route, not the one that refused.
+	let mut front = querying(remote(1), 100);
+	front.step(Event::Selected {
+		best: Some(remote(2)),
+		serving_closing: false,
+		superseded: false,
+	});
+	assert_actions(front.step(refused()), &[]);
+	assert_actions(
+		front.step(Event::Resolved {
+			route: 2,
+			result: Ok(200),
+		}),
+		&[
+			Action::Detach {
+				source: 100,
+				drain: false,
+			},
+			Action::Query {
+				track: name("video"),
+				source: 200,
+			},
+		],
+	);
+}
+
 /// A claim whose identity another one now wins the path from refuses nothing it could later
 /// answer: a track it refused unroutable ends with the refusal, whether the loss of the path
 /// is learned after the refusal or before it, rather than ask the claim again. A track it
@@ -1512,10 +1602,16 @@ fn a_superseded_claims_refusal_ends_the_track() {
 	front.step(selected(claim(1), true));
 	assert_actions(front.step(refused()), &abort);
 
-	// The identity winning again leaves a refusal to wait for the table, as before.
+	// The identity winning again leaves a refusal to wait for the table, as before. The table
+	// moved since the track asked, so it asks once more first.
+	let query = [Action::Query {
+		track: name("video"),
+		source: 100,
+	}];
 	let mut front = querying(claim(1), 100);
 	front.step(selected(claim(1), true));
 	front.step(selected(claim(1), false));
+	assert_actions(front.step(refused()), &query);
 	assert_actions(front.step(refused()), &[]);
 
 	// A route that is no claim leaves it to another route of the identity, the loss learned
@@ -1531,10 +1627,12 @@ fn a_superseded_claims_refusal_ends_the_track() {
 	);
 	let mut front = querying(remote(1), 100);
 	front.step(selected(remote(1), true));
+	assert_actions(front.step(refused()), &query);
 	assert_actions(front.step(refused()), &[]);
 
 	// A copy that delivered and lost its claim waits for another route of the identity,
-	// and a refusal after the loss was learned does not end it either.
+	// and a refusal after the loss was learned does not end it either. The loss came after
+	// the table moved, so the claim is asked once more first.
 	let mut front = serving(claim(1), 100);
 	front.step(selected(claim(1), true));
 	let lost = || Event::TrackEnded {
@@ -1544,7 +1642,8 @@ fn a_superseded_claims_refusal_ends_the_track() {
 		result: Err(Error::Stream(crate::StreamError::Unroutable)),
 		delivered: true,
 	};
-	assert_actions(front.step(lost()), &[]);
+	assert_actions(front.step(lost()), &query);
+	assert_actions(front.step(refused()), &[]);
 	assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
 	front.step(selected(claim(2), true));
 	assert_actions(

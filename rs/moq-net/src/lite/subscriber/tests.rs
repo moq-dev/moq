@@ -7245,9 +7245,10 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 				continue;
 			}
 			// One queued message per stream, so a peer that stops reading stalls the writer.
-			let config = crate::transport::memory::Config {
-				stream_buffer: 0,
-				..Default::default()
+			let config = {
+				let mut config = crate::transport::memory::Config::default();
+				config.stream_buffer = 0;
+				config
 			};
 			let (session, peer) = crate::transport::memory::pair(config);
 			let subscriber = Subscriber::new(SubscriberConfig {
@@ -7503,9 +7504,10 @@ async fn a_stalled_probe_writer_sends_only_the_latest_target() {
 	use crate::transport::poll::{RecvStream as _, Session as _};
 	let version = Version::Lite06;
 	// One queued message per stream, so a peer that stops reading stalls the writer.
-	let config = crate::transport::memory::Config {
-		stream_buffer: 0,
-		..Default::default()
+	let config = {
+		let mut config = crate::transport::memory::Config::default();
+		config.stream_buffer = 0;
+		config
 	};
 	let (session, peer) = crate::transport::memory::pair(config);
 	let producer = bandwidth::Producer::new();

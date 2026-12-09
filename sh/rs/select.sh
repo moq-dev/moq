@@ -380,6 +380,8 @@ case "$action" in
             [[ " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
+        # The plugin host's tests load an example library, which nextest never builds.
+        if [[ " ${features[*]-} " == *" moq-audio/plugin-host "* ]]; then just rs test-plugins; fi
         just rs test "${flags[@]}" ${timings[@]+"${timings[@]}"}
         ;;
     platform | cross)

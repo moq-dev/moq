@@ -91,12 +91,10 @@ when one attribute moved.
 - [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025) added
   the warmed receive, send, and handshake rows, and made
   `sh/rs/instructions.sh` bypass `mbx` (`MBX_DISABLE=1`).
-- [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moves every
-  bench to swole's harness, after which `just bench <base> -- -p kuic ...`
-  times each bench under the benchmark lock and reads the hardware
-  counters the host allows. Until it lands, swole's `bench` mode refuses
-  kuic's benches and the counters come from `perf stat` on the bench
-  binaries.
+- [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moved every
+  bench to swole's harness: `just bench <base> -- -p kuic ...` times each
+  bench in pairs under the benchmark lock, on one leased core, and counts
+  its calls with the hardware counters the host allows.
 - `just bench-relay <base> quic` compares the relay workloads over QUIC in
   paired rounds, and [loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   plans the rule for refusing a run another process disturbed.
@@ -133,35 +131,39 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    --target-dir "${CARGO_TARGET_DIR:-target}/kuic-perf-<base|head>"`).
    Compare `.text` of each kuic bench binary (`size`), and of the send and
    receive paths' largest functions (`cargo bloat`), both sides.
-3. **Hardware**, when step 1 or 2 moved. Copy step 2's binaries several
-   times a side for the A/A, and for each of four rows (the large
-   `receive_lease` read, `send_write_counted`'s 16 KiB send,
-   `send_write_size/streams_1/bytes_64`, `endpoint_handshake`) run every
-   binary as `perf stat -e <events> -- <binary> --bench --profile-time 2
-   '<row>'` (without `--bench` Criterion runs each row once, in test mode),
-   ten repetitions, rotating which binary goes first.
-   `connection_blocked` is not one of them: it rebuilds a connection and up
-   to 1024 blocked writers every iteration, which `perf stat` counts with
-   the row, so the 64-byte write stands in for the stream calls. The rows
-   kept still count what Criterion leaves untimed (the handshake row's
-   teardown, `receive_lease`'s client half), so counters compare only as
-   ratios between copies of the same row, never as the row's own cost.
-   - Pin every run to one core of one type, the same for all, with its SMT
-     sibling (`thread_siblings_list` under the CPU's `topology` in sysfs)
-     left idle, since the two share the instruction cache and front end
-     this pass measures. On the measurement host, `g14` (Ryzen AI 9 HX
-     370), CPUs 0 to 3 are Zen 5 and 4 to 11 are Zen 5c with half the L3.
+3. **Hardware**, when step 1 or 2 moved. Name four rows in a file (the
+   large `receive_lease` read, `send_write_counted`'s 16 KiB send,
+   `send_write_size/streams_1/bytes_64`, `endpoint_handshake`) and run
+   `just bench <merge-base> --benchmarks <file> -- -p kuic --features fuzz
+   --bench receive --bench streams --bench endpoint`. It builds both sides,
+   times them in pairs on one leased core with an interval on the change,
+   and counts each side's calls with every counter the host allows, in
+   passes the CPU counts without multiplexing.
+   - Time per call is the paired change, never a fixed-duration run's
+     `task-clock`, which fills that time with fewer calls of a slower row.
+     A row that returns its own `Duration` (`receive_lease`, `receive_loss`,
+     `receive_reset_debt`, `receive`'s `streams` rows, `receive_bursts`)
+     times the server's thread CPU, leaving out the client half; every
+     other row, `receive_reset`, `receive_stop`, and
+     `receive_lease_counted` among them, times the wall clock.
+   - Counters cover only the calls, not their setup. swole reads
+     `L1-icache-load-misses` but not the vendor refill events below, and
+     times one build a side, not several copies
+     ([kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276)).
+     Its harness runs no single row outside swole, so until then read
+     those two with `perf stat` over copies of step 2's bench binaries
+     run with no arguments, which calls every row once after its setup:
+     each count holds every row and setup of its target, so it compares
+     only as a ratio between copies, never as a row's cost.
+   - Pin every `perf stat` run to one core of one type, the same for all,
+     with its SMT sibling (`thread_siblings_list` under the CPU's
+     `topology` in sysfs) left idle, since the two share the instruction
+     cache and front end this pass measures. On the measurement host,
+     `g14` (Ryzen AI 9 HX 370), CPUs 0 to 3 are Zen 5 and 4 to 11 are
+     Zen 5c with half the L3.
    - No more events a pass than the CPU has counters free: five on `g14`,
      where the NMI watchdog holds the sixth. One more multiplexes them
      all, which `perf stat` shows as a running share under 100%.
-   - Time per iteration comes from normal Criterion runs of the same
-     binaries and copies, base and head alternating (`<binary> --bench
-     '<row>'`, no `--profile-time`), compared on Criterion's estimate of
-     thread-CPU time per iteration (the benches measure `ThreadCpu`,
-     `benches/common/mod.rs`). Never the `--profile-time` runs'
-     `task-clock`: Criterion fills that fixed time with fewer iterations of
-     a slower row, so it barely moves. These runs can also time
-     `connection_blocked`, since Criterion times only its routine.
    - Events, user space only: `instructions`, `cycles`, `branch-misses`,
      and for the instruction cache `ic_cache_fill_l2` plus
      `ic_cache_fill_sys`. Two copies of one binary agree on those refills
@@ -179,13 +181,9 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    - Report `stalled-cycles-frontend` (8% between copies) and
      `iTLB-load-misses` (a few per hundred million instructions) without
      judging by them.
-   The four rows' counter runs took about ten minutes for a base, one
-   copy, and a head; each further copy, and the timing runs, add a few
-   minutes.
 4. **Relay**, whenever step 3 runs: `just bench-relay <merge-base> quic`,
    the relay workloads over QUIC in paired rounds, one-path traffic on both
-   sides, within noise. (`just bench` would also time every workspace
-   Criterion target, base first.) A relay's
+   sides, within noise. A relay's
    instruction footprint is many times a bench's, so it is where a larger
    hot path costs time first, with or without more refills.
 5. **A miss is attributed.** A Callgrind diff between the two symbol

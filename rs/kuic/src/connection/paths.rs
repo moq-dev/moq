@@ -6,12 +6,20 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{PacketSpace, SentPacket},
+	spaces::{NumberSpace, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
-use crate::{ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, packet::SpaceId, transport};
+use crate::{ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame, packet::SpaceId, transport};
 
 use qlog::events::{ExData, quic::RecoveryMetricsUpdated};
+
+/// The most a late ACK raises a path's packet threshold to; a configured threshold may start higher
+///
+/// Past it, a gap is left to the time threshold. Uncapped, one packet the peer acknowledges late,
+/// or a path that delivers a burst late, could raise the threshold past the packets a congestion
+/// window holds, where packet threshold detection never fires and every loss waits out 9/8 RTT.
+/// 20 is Cloudflare quiche's `MAX_PACKET_THRESHOLD`: about a 30 KB window at a 1,500-byte MTU.
+const MAX_REORDERING: u32 = 20;
 
 /// An unanswered PATH_CHALLENGE
 #[derive(Clone, Copy)]
@@ -188,7 +196,7 @@ impl PathData {
 	}
 
 	/// Account for transmission of `packet` with number `pn` in `space`
-	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut PacketSpace) {
+	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
 		self.in_flight.insert(&packet);
 		if self.first_packet.is_none() {
 			self.first_packet = Some(pn);
@@ -244,6 +252,8 @@ pub(super) struct Path<R: Route> {
 	pub(super) data: PathData,
 	/// The 4-tuple before a migration and the CID it used, boxed since most paths never migrate
 	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
+	/// Its packet number spaces; only path 0 uses the Initial and Handshake ones
+	pub(super) spaces: R::Spaces,
 	pub(super) timers: PathTimerTable,
 	/// Responses to PATH_CHALLENGE frames received on it
 	pub(super) responses: PathResponses,
@@ -326,10 +336,11 @@ impl PathState for () {
 }
 
 impl<R: Route> Path<R> {
-	pub(super) fn new(data: PathData, route: R::PathState) -> Self {
+	pub(super) fn new(data: PathData, spaces: R::Spaces, route: R::PathState) -> Self {
 		Self {
 			data,
 			prev: None,
+			spaces,
 			timers: PathTimerTable::default(),
 			responses: PathResponses::default(),
 			pto_count: 0,
@@ -386,6 +397,63 @@ impl<R: Route> Path<R> {
 				acked.received = received;
 				acked
 			})
+	}
+
+	/// Forget the losses in `space` that `ack` shows were not, returning whether that undoes this
+	/// path's congestion response; `largest_before` is the largest packet acknowledged before
+	/// `ack`, so how far past a late packet the peer's ACKs had reached
+	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
+		let generation = self.data.generation();
+		let space = &mut self.spaces[space];
+
+		if space.lost_packets.is_empty() {
+			return false;
+		}
+
+		let mut answered = false;
+		for range in ack.iter() {
+			let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
+
+			for pn in spurious_losses {
+				// A late packet still carried its mark into the peer's counts
+				let lost = space.lost_packets.remove(pn).expect("listed above");
+				if lost.ecn_path.is_some_and(|path| path != generation) {
+					space.on_prior_path_acked(ack.ecn);
+				}
+				if lost.congestion_path == Some(generation) {
+					answered = true;
+					// The path delivered it this far behind a later packet, so a gap that deep is
+					// reordering there, not loss. The time threshold still bounds detection.
+					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
+					self.data.reordering = cmp::max(self.data.reordering, overtaken);
+				}
+			}
+		}
+
+		// Once this ACK covers every loss this path's controller answered, its response was
+		// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
+		// of one would undo an unrelated cut.
+		answered
+			&& !space
+				.lost_packets
+				.range(..)
+				.any(|(_, lost)| lost.congestion_path == Some(generation))
+	}
+
+	/// Forget the losses in `space` we reasonably think will never arrive late
+	///
+	/// The criterion is copied from `msquic`: two probe timeouts after the packet was sent.
+	pub(super) fn drain_lost(&mut self, now: Instant, space: SpaceId) {
+		let two_pto = 2 * self.data.rtt.pto_base();
+
+		// Packets are sent, and so declared lost, in send-time order.
+		let lost_packets = &mut self.spaces[space].lost_packets;
+		while let Some((_, info)) = lost_packets.first()
+			&& now.saturating_duration_since(info.time_sent) > two_pto
+		{
+			lost_packets.pop_first();
+		}
 	}
 
 	/// Heard from the peer at its current address: a probe timeout that waited for that fires now

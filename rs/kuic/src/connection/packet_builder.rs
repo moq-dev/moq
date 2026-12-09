@@ -83,15 +83,18 @@ impl<P: Copy> PacketBuilder<P> {
 			}
 		}
 
-		let space = &mut conn.spaces[space_id];
+		let numbers = &mut conn.paths[path].spaces[space_id];
+		let next = numbers.next_packet_number;
 		let exact_number = match space_id {
-			SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, space),
-			_ => space.get_tx_number(),
+			SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, numbers),
+			_ => numbers.get_tx_number(),
 		};
+		// A skipped packet number counts toward the key phase as one sent does
+		conn.spaces[space_id].sent_with_keys += numbers.next_packet_number - next;
 
 		let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-		let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
+		let number = PacketNumber::new(exact_number, numbers.largest_acked_packet.unwrap_or(0));
 		let header = match space_id {
 			SpaceId::Data => Header::Short {
 				dst_cid,
@@ -126,7 +129,7 @@ impl<P: Copy> PacketBuilder<P> {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = space.crypto.as_ref().unwrap();
+		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined
@@ -231,11 +234,11 @@ impl<P: Copy> PacketBuilder<P> {
 			ecn: p.data.sending_ecn && !sent.off_path,
 		};
 
-		p.data.sent(exact_number, packet, &mut conn.spaces[space_id]);
+		p.data.sent(exact_number, packet, &mut p.spaces[space_id]);
 		p.stats.sent_packets += 1;
 		if size != 0 {
 			if ack_eliciting {
-				conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
 				if space_id == SpaceId::Data {
 					p.heard_since_sent = false;
 				}

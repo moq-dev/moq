@@ -220,11 +220,14 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.map(|via| {
-			origin.with_node(match via {
+		Poll::Ready(via.and_then(|via| {
+			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
-				crate::route::node::Via::Route { node } => origin::NodeFilter::Route { node },
-			})
+				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
+				// A way this build cannot follow reaches nothing.
+				_ => return None,
+			};
+			Some(origin.with_node(filter))
 		}))
 	}
 
@@ -520,10 +523,10 @@ impl Control {
 					if !self.shared.client && !uri.is_empty() {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let goaway = crate::goaway::Goaway {
-						uri: uri.clone(),
-						// moq-lite has no timeout field on the wire.
-						timeout: None,
+					// moq-lite has no timeout field on the wire.
+					let goaway = match uri.is_empty() {
+						true => crate::goaway::Goaway::new(),
+						false => crate::goaway::Goaway::redirect(uri),
 					};
 
 					self.shared.goaway.record(goaway)?;
@@ -1361,6 +1364,7 @@ impl AnnounceRun {
 			// Filtered on the way out; the peer never saw it.
 			return Ok(());
 		};
+		crate::util::shrink(&mut self.live);
 		tracing::debug!(route = %absolute, "unannounce");
 		match advertised.id {
 			Some(id) => {

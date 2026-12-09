@@ -274,13 +274,18 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-relay/tests/integration/cluster_drain.rs", "moq-relay/test-support"),
         ):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
+                calls = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
                 self.assertEqual(len(calls), 1, calls)
                 # The targets' required features follow the device ones.
                 self.assertIn(f" --features {features}", calls[0])
-        # A dependency of the media crates still runs both their device tests.
+        # A dependency of the media crates still runs both their device tests,
+        # after building the example library the plugin host's tests load.
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
-        self.assertIn("--package moq-video --package moq-audio", calls[0])
+        self.assertEqual(calls[0], "rs test-plugins", calls)
+        self.assertIn("--package moq-video --package moq-audio", calls[1])
+        self.assertIn(" moq-audio/plugin-host", calls[1])
+        # A run without the plugin host's feature skips the example build.
+        self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
 
     def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
@@ -330,7 +335,7 @@ class SelectTest(unittest.TestCase):
             "triple": ("Cargo.toml", '[target.x86_64-pc-windows-msvc.dependencies]\nwindows = "1"\n'),
             "plain": ("src/lib.rs", "// Credit windows in unix time.\n#[cfg(test)]\nmod tests {}\n"),
             "width": ("src/lib.rs", '#[cfg(target_pointer_width = "64")]\nfn f() {}\n'),
-            "codspeed": ("Cargo.toml", "[target.'cfg(codspeed)'.dependencies]\nx = \"1\"\n"),
+            "custom": ("Cargo.toml", "[target.'cfg(loom)'.dependencies]\nx = \"1\"\n"),
         }
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)

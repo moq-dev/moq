@@ -95,6 +95,23 @@ class ArchLintTest(unittest.TestCase):
         errors = self.run_arch({"rs/hang/Cargo.toml": package("hang"), "rs/kio/Cargo.toml": kio})
         self.assertEqual(errors, ["error: kio: must remain MoQ-agnostic; cannot depend on `hang`"])
 
+    def test_rejects_kixel_net_moq_dependency(self):
+        kixel = package("kixel-net", '[dependencies]\nmoq-net = { path = "../moq-net" }\n')
+        errors = self.run_arch({"rs/kixel-net/Cargo.toml": kixel})
+        self.assertEqual(errors, ["error: kixel-net: must remain MoQ-agnostic; cannot depend on `moq-net`"])
+
+    def test_rejects_kixel_net_tokio_dependency(self):
+        kixel = package("kixel-net", '[dependencies]\ntokio = { path = "../tokio" }\n')
+        errors = self.run_arch({"rs/tokio/Cargo.toml": package("tokio"), "rs/kixel-net/Cargo.toml": kixel})
+        self.assertEqual(errors, ["error: kixel-net: library must not depend on `tokio`; use kio"])
+
+    def test_rejects_kixel_net_tokio_call(self):
+        source = "// tokio::spawn in a comment is fine\npub fn bad() { tokio::spawn(); }\n"
+        errors = self.run_arch({"rs/kixel-net/Cargo.toml": package("kixel-net"), "rs/kixel-net/src/lib.rs": source})
+        self.assertEqual(
+            errors, ["error: rs/kixel-net/src/lib.rs:2: kixel-net library/unit tests must not call `tokio::`; use kio"]
+        )
+
     def test_relay_allowlist(self):
         hang = {"rs/hang/Cargo.toml": package("hang")}
         relay = BASE["rs/moq-relay/Cargo.toml"] + 'hang = { path = "../hang" }\n'

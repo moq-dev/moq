@@ -18,7 +18,7 @@ Core design:
 
 Acceptance:
 
-- Measure concrete unboxed transports with paired real-relay profiles (`just bench-profile instructions`, `just bench-profile heap`, and `just bench-relay` across `quic`, `ws`, `wss`, `tcp`, and `tls` on `chat`, `fanout`, and `video`), plus `SESSION_ALLOCS=1` (`rs/moq-net` / `rs/moq-relay` session benches) and `just test interop --all`. Keep `just bench-fanout` (`transport::memory`, which exercises the boxed fallback) as a fallback regression check rather than the unboxed measurement.
+- Measure concrete unboxed transports with paired real-relay profiles (`just bench-profile instructions`, `just bench-profile heap`, and `just bench-relay` across `quic`, `ws`, `wss`, `tcp`, and `tls` on `chat`, `fanout`, and `video`), plus the `alloc_count` swole reports for the `rs/moq-net` and `rs/moq-relay` session benches (`just bench <base> -- -p moq-net --features fuzz --bench session` and `just bench <base> -- -p moq-relay --features test-support --bench session`, on x86-64 Linux or macOS, where swole counts allocations) and `just test interop --all`. Keep `just bench-fanout` (`transport::memory`, which exercises the boxed fallback) as a fallback regression check rather than the unboxed measurement.
 - Target: drop steady-state heap allocations per delivered frame from 34 to 49 down to <=2 on complete payload groups, and cut session + erasure CPU from ~50k to 66k down to ~1.5k to 3k instructions/frame across QUIC and `qmux`.
 
 Public API: none (internal workspace hooks between `moq-net`/`moq-wire`, `moq-tokio`, `moq-uring`, `qmux`, and `moq-relay`). Wire: none.

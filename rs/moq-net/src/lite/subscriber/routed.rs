@@ -22,6 +22,7 @@ use crate::{
 		relay,
 	},
 	stats::{RouteClose, RouteRefusal, Withdrawal},
+	util::shrink,
 };
 
 use super::{AnnouncedRoute, Subscriber};
@@ -159,6 +160,7 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 		node::Gone::Lost => claim.retire(false),
 		node::Gone::Ended => claim.retire(true),
 		node::Gone::Withdrawn => claim.withdrawn(),
+		_ => claim.retire(false),
 	}
 }
 
@@ -356,11 +358,11 @@ impl Routed {
 			// Said here, since the peer is told only that it broke the protocol.
 			.inspect_err(|err| tracing::warn!(%err, peer = ?routing, "the route layer refused the session"))
 			.map_err(|err| {
-				subscriber.origin.stats().route_closed(err.close());
+				subscriber.origin.stats().route_closed(route::close(err));
 				Error::ProtocolViolation
 			})?
 			.with_clock(subscriber.runtime.clone())
-			.with_stats(subscriber.origin.stats().clone());
+			.with_stats(Arc::new(subscriber.origin.stats().clone()));
 		Ok(Self {
 			me: node.me(),
 			stream: Arc::new(stream),
@@ -498,7 +500,8 @@ impl Routed {
 	/// Leave what the session served in the origin, serving nothing, until another
 	/// session serves it or the node's reader lets it go.
 	fn orphan(&mut self) {
-		for ((origin, path, identity), mut served) in self.served.drain() {
+		// Taken rather than drained, so the table's room goes with it.
+		for ((origin, path, identity), mut served) in std::mem::take(&mut self.served) {
 			// No longer any showing's closest way, so it never holds back a live one.
 			let lane = crate::origin::Lane {
 				primary: false,
@@ -510,6 +513,17 @@ impl Routed {
 			let left = Left(served.route.dynamic.clone());
 			self.stream.orphan(origin, &(path, identity), Box::new(left));
 		}
+	}
+
+	/// Give back what a burst of routes and claims grew the session's tables to, which
+	/// would otherwise hold their peak for as long as the session lives.
+	fn trim(&mut self) {
+		shrink(&mut self.routes);
+		shrink(&mut self.named);
+		shrink(&mut self.claims);
+		shrink(&mut self.held);
+		shrink(&mut self.pending.live);
+		shrink(&mut self.served);
 	}
 
 	/// This side finished its stream: the prefixes asked of the peer stay as they are.
@@ -766,6 +780,7 @@ impl Routed {
 				return Err(Error::ProtocolViolation);
 			}
 		}
+		self.trim();
 		Ok(())
 	}
 
@@ -939,6 +954,7 @@ impl Routed {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let key = (origin, path, identity);
 				let served = self.serve(subscriber, &key, served);
@@ -959,12 +975,15 @@ impl Routed {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(served) = self.served.remove(&(origin, path, identity)) {
 					release(served.route.dynamic, gone);
 				}
 			}
+			_ => {}
 		}
+		self.trim();
 	}
 
 	/// Serve a claim through this session, or update how it is served. Fails when the
@@ -999,7 +1018,7 @@ impl Routed {
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();
 		for relay in relays {
-			let pushed = route::node::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
+			let pushed = route::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
 			if !pushed {
 				return Err(Some(RouteRefusal::Looped));
 			}
@@ -1074,7 +1093,7 @@ impl Drop for Routed {
 /// The node refuses what no node following the rule sends, closing the session for the
 /// `cause` it notes.
 fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
-	*cause = Some(err.close());
+	*cause = Some(route::close(err));
 	Error::ProtocolViolation
 }
 
@@ -1107,14 +1126,17 @@ fn refile(
 	filing: Vec<Path>,
 	changed: bool,
 ) -> Vec<(node::Broadcast, Change)> {
-	let depth = wire.path.as_ref().map_or(0, |path| path.depth());
+	let depth = wire.path.as_ref().map_or(0, crate::path::wire_depth);
 	let mut changes = Vec::new();
 	for path in &filing {
 		if !changed && wire.filed.contains(path) {
 			continue;
 		}
 		let mut claim = wire.claim.clone();
-		claim.item.above = claim.item.above.saturating_add((path.depth() - depth) as u64);
+		claim.item.above = claim
+			.item
+			.above
+			.saturating_add((crate::path::wire_depth(path) - depth) as u64);
 		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
 	}
 	for path in &wire.filed {

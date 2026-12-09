@@ -105,8 +105,8 @@ where a new relay sits between a new one and an old one.
 
 ## What fails a run
 
-- **unfed**: once an event settles, a reader whose relay shows its live broadcast read
-  nothing since the fault ended or for `stall`. `stuck` means its follow holds a
+- **unfed**: once an event settles, a reader whose relay shows its live broadcast, or whose
+  follow holds it online, read nothing since the fault ended or for `stall`. `stuck` means its follow holds a
   broadcast whose track ended and never handed out another; `starved` means it holds
   one whose groups stopped. A reader still unfed from an earlier event, having read
   nothing since, is reported as unfed since that event and matched against its known
@@ -133,8 +133,8 @@ passing run deletes its run directory, so keep its reports with `--report DIR`, 
 reports and logs together with `HARNESS_KEEP=1`. For each event:
 
 - **Quiet**: seconds after the fault ended until the last route or announce message
-  moved, once nothing more moved for `quiet`; **Fed**: until every reader with a route
-  read a group sent after the fault ended.
+  moved, once nothing more moved for `quiet`; **Fed**: until every reader with a route, or
+  with a follow online, read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
 - **Changed**, **Rewritten**, **DEAD**, **DRAIN**: the route counters

@@ -10,9 +10,9 @@ Imported 2026-12-08 from [moq-dev/moq#11141](https://github.com/moq-dev/moq/issu
 
 Verified state on `main`:
 - `.release-plz.toml:2` sets `dependencies_update = true`.
-- `queue-build.yml:76-80` runs `just gate` on `release` merge groups, while `.github/workflows/release-rs.yml:99-120` only regenerates `nix/Cargo.nix` on `release-plz` PRs (not `cargo hakari generate`, `cargo deny`, or `opus_license`).
+- `queue-build.yml:76-80` runs `just gate` on `release` merge groups, while `.github/workflows/release-rs.yml:102-123` only regenerates `rs/Cargo.nix` on `release-plz` PRs (not `cargo hakari generate`, `cargo deny`, or `opus_license`).
 - On [moq-dev/moq#10963](https://github.com/moq-dev/moq/pull/10963) and [moq-dev/moq#11024](https://github.com/moq-dev/moq/pull/11024), third-party upgrades (`rustls`, `kodecs-h264`, `kodecs-h265`, `kodecs-opus`) broke `kuic` lints, `moq-ffi` linking, `opus_license`, and `workspace-hack`, requiring manual lock-restore commits that `release-plz` force-pushes away on the next `release` push.
-- Third-party dependency updates are already owned by Dependabot on `main` with a 7-day supply-chain cooldown (`.github/dependabot.yml:72-85`) and reach `release` through cuts after `main`'s checks pass.
+- Third-party dependency updates are already owned by Dependabot on `main` with a 7-day supply-chain cooldown (`.github/dependabot.yml:73-86`) and reach `release` through cuts after `main`'s checks pass.
 - Compatible with `sh/version.py` and `sh/version.test.py:285-327` (which copies `.release-plz.toml` and runs offline `release-plz update`).
 
 Implementation guidance:

@@ -45,7 +45,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # `join_all`, so the ladder bench feeds every rung at once like the rung tasks do.
 futures = { workspace = true }
 kio = { workspace = true, features = ["manual", "runtime", "sim"] }
@@ -56,15 +55,12 @@ moq-video = { path = "../moq-video", features = ["openh264"] }
 # The video-quality example's reports.
 serde = { workspace = true }
 serde_json = { workspace = true }
+swole = { workspace = true }
 # test-util unlocks tokio::time::pause for the deterministic live-feed tests.
 tokio = { workspace = true, features = ["full", "test-util"] }
 url = { workspace = true }
 usage-rs = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
-
-# The ladder bench reads the driving thread's CPU clock.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
 
 [[bench]]
 name = "ladder"
