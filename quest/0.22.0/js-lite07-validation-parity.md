@@ -8,7 +8,7 @@ Non-goals: `AnnounceStream` 10s write-progress stall timeout (already owned by `
 
 ## Plan
 
-Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11185](https://github.com/moq-dev/moq/issues/11185)): ✅ fix items 1, 2, 3, 4a, and 4b in `0.22.0`, link 4c to [js-announce-edit-deadline](/quest/m4/js-announce-edit-deadline.md), and drop item 5 (JS `ietf/` MOQT FLATE) (rejected: splitting JS MOQT FLATE into `0.24`).
+Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11185](https://github.com/moq-dev/moq/issues/11185)): ✅ fix the five `@moq/net` `lite-07` validation gaps below in `0.22.0`, leave the `AnnounceStream` stall timeout to [js-announce-edit-deadline](/quest/m4/js-announce-edit-deadline.md), and drop JS `ietf/` MOQT FLATE signaling (rejected: splitting JS MOQT FLATE into `0.24`).
 
 1. **`AUTH` unknown reply type (`js/net/src/lite/auth.ts:170,196`)**: Throw `ProtocolViolation` instead of plain `Error` so `closeViolation` closes the session (matching `rs/moq-net/src/lite/auth.rs:185`).
 2. **Empty `SUBSCRIBE`/`SUBSCRIBE_UPDATE` ranges ending at `Position(0, 0)` (`js/net/src/lite/subscribe.ts:565,668`)**: Accept valid empty ranges such as `[Position(0, 0), Position(0, 0))` and `[None, Position(0, 0))` instead of throwing `EMPTY_RANGE` (matching `rs/moq-net/src/lite/subscribe.rs:426-445` and `draft-lcurley-moq-lite.md:794`).
