@@ -508,7 +508,12 @@ const ROUTES: [(Option<NonZeroU8>, bool); 3] = [(None, false), (ONE, false), (ON
 fn route_change_counts_its_datagram_once() {
 	let _guard = subscribe();
 	for (paths, many_route) in ROUTES {
-		let (mut pair, mut config) = pair(paths, paths);
+		let mut server_config = server_config();
+		with_paths(&mut server_config.transport, paths);
+		server_config.transport.many_route = many_route;
+		let mut pair = Pair::new(Default::default(), server_config);
+		let mut config = client_config();
+		with_paths(&mut config.transport, paths);
 		config.transport.many_route = many_route;
 		let server_addr = pair.server.addr;
 		let client_ch = pair.begin_connect(config);
