@@ -6,11 +6,13 @@ mod cell;
 mod idle;
 #[cfg(feature = "async")]
 mod later;
+mod shrink;
 mod wake;
 pub(crate) use cell::SendCell;
 pub(crate) use idle::Idle;
 #[cfg(feature = "async")]
 pub(crate) use later::{Later, Learning};
+pub(crate) use shrink::shrink;
 pub(crate) use wake::QueueWake;
 
 /// A boxed [`kio::Tasks`] task.
