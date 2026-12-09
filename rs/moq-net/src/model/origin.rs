@@ -1129,7 +1129,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	}
 	// An unmarked peer route reaches upstream peers, so only a lite-07 route visible to
 	// upstream readers may suppress it (matching `Horizon::admits` with `upstream: true`).
-	if entry.link != Link::Upstream && (other.marked || other.link == Link::Upstream) {
+	// A scoped upstream is told only the closest claimant's claim (`Router::stands`), so
+	// only that claimant's way may.
+	if entry.link != Link::Upstream && (!other.lane.primary || other.marked || other.link == Link::Upstream) {
 		return false;
 	}
 
@@ -6432,7 +6434,9 @@ impl DominatorSummary {
 			},
 		};
 		Some(Self {
-			upstream_visible: !entry.marked && entry.link != Link::Upstream,
+			// A scoped upstream is told only the closest claimant's claim (`Router::stands`),
+			// so only that way may suppress a peer-learned route.
+			upstream_visible: entry.lane.primary && !entry.marked && entry.link != Link::Upstream,
 			above: entry.lane.above,
 			kind,
 		})
@@ -6442,8 +6446,9 @@ impl DominatorSummary {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
 #[derive(Default)]
 struct Dominators {
-	/// `[0]` = marked or upstream lite-07 routes (dominate `Link::Upstream` legacy routes only);
-	/// `[1]` = unmarked non-upstream lite-07 routes (dominate both peer and upstream legacy routes).
+	/// `[1]` = the closest claimant's unmarked non-upstream exported way (dominates both peer
+	/// and upstream legacy routes); `[0]` = every other exported way, including a non-closest
+	/// claimant's unmarked one (dominates `Link::Upstream` legacy routes only).
 	buckets: [DominatorBucket; 2],
 	count: usize,
 }

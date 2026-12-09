@@ -10628,12 +10628,12 @@ async fn own_cursor_dominance_counts_only_the_exported_way() {
 	));
 }
 
-/// Every claimant's exported way dominates a lite-06 transit route, not only the closest
-/// claimant's: the route layer sends each claimant's best route on, so an unmarked one makes
-/// a minted claim beside it redundant upstream even while a reader here follows another
-/// claimant. That claimant's unexported standby still never dominates.
+/// Only the closest claimant's exported way dominates a peer-learned lite-06 transit route:
+/// a scoped upstream is told only that claimant's claim (`Router::stands`), so another
+/// claimant's unmarked way never reaches it, and suppressing the minted claim would hide
+/// the path from it.
 #[kio::test]
-async fn own_cursor_dominance_counts_every_claimants_exported_way() {
+async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes() {
 	let producer = origin(99).produce();
 	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
 	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
@@ -10665,15 +10665,72 @@ async fn own_cursor_dominance_counts_every_claimants_exported_way() {
 			.with_cost(cost)
 	};
 	// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
-	// too, with an unmarked standby behind it, so nothing upstream sees dominates yet.
-	let _closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
+	// too, with an unmarked standby behind it.
+	let closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
 	let best = lite07.announce("room", way(3, false, true, true, 2)).unwrap();
 	let _standby = lite07.announce("room", way(3, false, false, false, 3)).unwrap();
 	own.assert_next_wait();
 
-	// Relay 3's exported way loses its mark, so upstream readers see relay 3's claim though
-	// a reader here still follows relay 2's.
+	// Relay 3's exported way loses its mark, but a scoped upstream still hears only relay
+	// 2's claim, so the minted claim stays.
 	best.update(way(3, false, true, false, 2)).unwrap();
+	own.assert_next_wait();
+
+	// Relay 2's way loses its mark, so the upstream hears the closest claim.
+	closest.update(way(2, true, true, false, 1)).unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
+	));
+}
+
+/// Every claimant's exported way dominates an upstream-learned lite-06 transit route: the
+/// minted claim would only reach peers, which hear every claimant's exported way. That
+/// claimant's unexported standby still never dominates.
+#[kio::test]
+async fn own_cursor_dominance_counts_every_claimants_exported_way_for_upstream_routes() {
+	let producer = origin(99).produce();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let legacy = producer
+		.clone()
+		.with_link(Link::Upstream)
+		.with_priority(Priority::new(-1));
+	let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+	let legacy_id = crate::identity::minted();
+	let _legacy = legacy
+		.announce(
+			"room",
+			RouteInfo::new()
+				.with_identity(legacy_id.clone(), 0)
+				.with_hops(hops(&[10]))
+				.with_cost(5),
+		)
+		.unwrap();
+	own.expect_next_active("room").await;
+
+	let claim = Identity::random();
+	let way = |exported: bool, marked: bool, cost: u64| {
+		RouteInfo::new()
+			.with_identity(claim.clone(), 0)
+			.with_node(Some(node_id(3)))
+			.with_lane(Lane {
+				primary: false,
+				exported,
+				..Lane::default()
+			})
+			.with_marked(marked)
+			.with_cost(cost)
+	};
+	// A non-closest claimant's unexported standby never dominates.
+	let _standby = lite07.announce("room", way(false, false, 3)).unwrap();
+	own.assert_next_wait();
+
+	// Its exported way does, marked or not.
+	let _best = lite07.announce("room", way(true, true, 2)).unwrap();
 	assert!(matches!(
 		own.expect_next().await,
 		RouteEvent {
