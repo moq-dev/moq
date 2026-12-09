@@ -11,10 +11,10 @@ import { Version as LiteVersion } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
-import type { Limits } from "./util/limits.ts";
+import { LIMITS, type Limits } from "./util/limits.ts";
 
 // Small caps keep each case fast.
-const limits: Limits = { announces: 8 };
+const limits: Limits = { ...LIMITS, announces: 8 };
 
 test.each(["lite", "ietf"] as const)("%s closes on the first advertisement beyond its cap", async (protocol) => {
 	const pair = createMockTransportPair();

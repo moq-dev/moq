@@ -117,9 +117,7 @@ impl Content {
 		}
 		// Retained bytes/frame limits remain per delivery. Combining valid disjoint
 		// ranges must not introduce a stricter aggregate admission policy.
-		if size > MAX_CACHE_BYTES || inflated.is_some_and(|size| size > MAX_CACHE_BYTES) {
-			return Err(Error::Stream(StreamError::FrameTooLarge));
-		}
+		check_size(size, inflated)?;
 		let shared = match input {
 			Input::Whole(payload) => frame::Shared::from_payload(payload),
 			Input::Stream(Some(buf)) => buf.shared(),

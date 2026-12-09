@@ -345,11 +345,47 @@ impl Weak {
 /// than building one: an allocator from [`new`](Self::new) divides an estimate but
 /// probes for nothing.
 ///
+/// A held [`Reservation`] (or a [`Consumer`] read from one) is what requests the
+/// estimate, so a session samples its transport only while a sender reserves; holding
+/// the allocator alone is not demand, as holding [`Viewers`] is not.
+///
 /// Clones share one registry, so hand a clone to each sender.
 #[derive(Clone)]
 pub struct Allocator {
-	estimate: Consumer,
+	estimate: Source,
 	registry: kio::Producer<Registry>,
+}
+
+/// What an [`Allocator`] divides, held without requesting it: each reservation mints its own
+/// [`Consumer`].
+#[derive(Clone)]
+enum Source {
+	/// A whole estimate, read only through the consumers minted from it.
+	Whole(kio::ConsumerPassive<State>),
+	/// A reservation's slice, or nothing. A slice's demand is its reservation's.
+	Held(Consumer),
+}
+
+impl Source {
+	fn consume(&self) -> Consumer {
+		match self {
+			Self::Whole(state) => Consumer {
+				inner: Inner::Whole(state.consume()),
+				last: None,
+				probed: false,
+			},
+			Self::Held(consumer) => consumer.clone(),
+		}
+	}
+}
+
+impl From<Consumer> for Source {
+	fn from(consumer: Consumer) -> Self {
+		match &consumer.inner {
+			Inner::Whole(state) => Self::Whole(state.passive()),
+			Inner::Share(_) | Inner::Unavailable => Self::Held(consumer),
+		}
+	}
 }
 
 impl Allocator {
@@ -360,7 +396,7 @@ impl Allocator {
 	/// `Session::allocator` with the `async` feature.
 	pub fn new(estimate: Consumer) -> Self {
 		Self {
-			estimate,
+			estimate: estimate.into(),
 			registry: kio::Producer::default(),
 		}
 	}
@@ -370,11 +406,13 @@ impl Allocator {
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
 		Self {
-			estimate: estimate.unwrap_or(Consumer {
-				inner: Inner::Unavailable,
-				last: None,
-				probed: false,
-			}),
+			estimate: estimate
+				.unwrap_or(Consumer {
+					inner: Inner::Unavailable,
+					last: None,
+					probed: false,
+				})
+				.into(),
 			registry: self.registry.clone(),
 		}
 	}
@@ -430,11 +468,11 @@ impl Allocator {
 	/// also [`Default`], so a config that never sets one encodes at its configured rate.
 	pub fn unlimited() -> Self {
 		Self {
-			estimate: Consumer {
+			estimate: Source::Held(Consumer {
 				inner: Inner::Unavailable,
 				last: None,
 				probed: false,
-			},
+			}),
 			registry: kio::Producer::default(),
 		}
 	}
@@ -477,7 +515,7 @@ impl Allocator {
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
 		// Read the track before taking the registry lock, so the two are never held
 		// at once and there's no order to get wrong.
-		let claimed = self.claim(self.estimate.clone(), Some(track.clone()), track.priority(), max);
+		let claimed = self.claim(self.estimate.consume(), Some(track.clone()), track.priority(), max);
 		let Ok(reservation) = claimed else {
 			unreachable!("an allocator's registry has no limit")
 		};
@@ -2114,6 +2152,27 @@ mod tests {
 		assert_eq!(target.poll_changed(&waiter), Poll::Ready(bps(1_000_000)));
 		viewers.set_target(Some(Viewers::MAX_TARGET)).unwrap();
 		assert_eq!(target.poll_changed(&waiter), Poll::Ready(Viewers::MAX_TARGET));
+	}
+
+	/// A held reservation is what requests the send estimate; the allocator alone is not, so
+	/// a session whose allocator nobody reserves on leaves its transport unsampled.
+	#[test]
+	fn a_reservation_requests_the_estimate() {
+		let estimate = Producer::new();
+		let allocator = Allocator::new(estimate.consume());
+		assert!(!estimate.demand().wanted());
+
+		let (_broadcast, track) = track(VIDEO);
+		let reservation = allocator.reserve(&track.demand(), bps(1_000_000));
+		assert!(estimate.demand().wanted());
+		let share = reservation.consume();
+		drop(reservation);
+		assert!(
+			estimate.demand().wanted(),
+			"a share read from the reservation still wants it"
+		);
+		drop(share);
+		assert!(!estimate.demand().wanted());
 	}
 
 	/// A held viewer is what requests the receive estimate (and so PROBE); the registry

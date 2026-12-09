@@ -258,10 +258,19 @@ impl Prefetch {
 			match job.get(local + i) {
 				Ok(payload) => {
 					// SAFETY: slots in `pos..len` are initialized (written by `push`, not yet popped).
-					unsafe { batch.frames[i].assume_init_mut() }.payload = payload;
-					if let Some(chains) = &mut batch.chains {
-						chains[i] = None;
-					}
+					let slot = unsafe { batch.frames[i].assume_init_mut() };
+					// A frame inflated past one segment stays in segments, as `push` keeps one.
+					slot.payload = match (payload, &mut batch.chains) {
+						(Payload::Whole(bytes), Some(chains)) => {
+							chains[i] = None;
+							bytes
+						}
+						(Payload::Whole(bytes), None) => bytes,
+						(Payload::Chain(chain), chains) => {
+							chains.get_or_insert_default()[i] = Some(chain);
+							Bytes::new()
+						}
+					};
 				}
 				Err(err) => {
 					for slot in &mut batch.frames[i..batch.len] {

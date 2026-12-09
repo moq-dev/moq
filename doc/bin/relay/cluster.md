@@ -42,6 +42,13 @@ moq-lite-07 only by listing it. A list that names the retired
 `moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
 `moq-lite-06` while older relays remain.
 
+While a mesh mixes versions, a peer or upstream link that negotiates a version
+older than moq-lite-07 ranks one step below its priority (a positive one counts
+as 0), and a route ranks by the lowest link on its path. A route through an
+older relay therefore loses to any moq-lite-07 path at the same priority, even
+a costlier one, while a broadcast reachable only through that relay still
+bridges.
+
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
 always offer the [ietf extension](/draft/moq-ietf) that carries them. Over an
