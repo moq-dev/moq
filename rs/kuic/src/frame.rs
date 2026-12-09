@@ -570,6 +570,28 @@ impl PathAck {
 		buf.write(VarInt::from(path));
 		Ack::encode_fields(delay, ranges, ecn, buf);
 	}
+
+	/// Writes a PATH_ACK_RECEIVE_TIMESTAMPS of `path`'s packets in `ranges` with the packets and
+	/// arrivals `received`, as [`ReceiveTimestamps::encode`] takes them, which this end never
+	/// sends until per-path timestamps land, but a newer peer does
+	#[cfg(test)]
+	pub(crate) fn encode_receive_timestamps<W: BufMut>(
+		path: crate::path::Id,
+		delay: u64,
+		ranges: &ArrayRangeSet,
+		ecn: Option<&EcnCounts>,
+		received: impl Iterator<Item = (u64, u64)>,
+		buf: &mut W,
+	) {
+		buf.write(match ecn {
+			None => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+			Some(_) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
+		});
+		buf.write(VarInt::from(path));
+		Ack::encode_fields(delay, ranges, ecn, buf);
+		let largest = ranges.max().expect("an ACK acknowledges a packet");
+		ReceiveTimestamps::encode(largest, received, usize::MAX, buf);
+	}
 }
 
 /// The ACK a PATH_ACK carries, without its path
@@ -1875,9 +1897,12 @@ mod test {
 		ranges.insert(3..9);
 		ranges.insert(12..13);
 		let wire = VarInt::from(path);
-		let encoders: [Encode<'_>; 10] = [
+		let received = || [(12, 50), (8, 40), (7, 35)].into_iter();
+		let encoders: [Encode<'_>; 12] = [
 			&|buf| PathAck::encode(path, 3, &ranges, None, buf),
 			&|buf| PathAck::encode(path, 3, &ranges, Some(&ECN), buf),
+			&|buf| PathAck::encode_receive_timestamps(path, 3, &ranges, None, received(), buf),
+			&|buf| PathAck::encode_receive_timestamps(path, 3, &ranges, Some(&ECN), received(), buf),
 			&|buf| {
 				PathAbandon {
 					path: wire,
@@ -1929,6 +1954,8 @@ mod test {
 		let [
 			Frame::PathAck(ack),
 			Frame::PathAck(ack_ecn),
+			Frame::PathAck(ack_ts),
+			Frame::PathAck(ack_ts_ecn),
 			Frame::PathAbandon(abandon),
 			Frame::PathStatus(backup),
 			Frame::PathStatus(available),
@@ -1944,8 +1971,16 @@ mod test {
 		else {
 			panic!("incorrect frames {decoded:?}");
 		};
-		for (ack, ecn) in [(ack, None), (ack_ecn, Some(ECN))] {
-			assert_eq!((ack.path, ack.largest, ack.delay, ack.ecn), (wire, 12, 3, ecn));
+		for (ack, ecn, timestamps) in [
+			(ack, None, false),
+			(ack_ecn, Some(ECN), false),
+			(ack_ts, None, true),
+			(ack_ts_ecn, Some(ECN), true),
+		] {
+			assert_eq!(
+				(ack.path, ack.largest, ack.delay, ack.ecn, ack.timestamps),
+				(wire, 12, 3, ecn, timestamps)
+			);
 			let ack = Ack::from(PathAck {
 				additional: ack.additional.clone(),
 				..*ack

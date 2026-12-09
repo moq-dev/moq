@@ -44,6 +44,7 @@ mod acked;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;
+mod multipath;
 mod probe;
 mod provider;
 mod quiesce;

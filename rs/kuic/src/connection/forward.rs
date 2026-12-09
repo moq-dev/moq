@@ -668,6 +668,35 @@ impl Connection {
 
 #[cfg(test)]
 impl Connection {
+	/// The largest path ID the peer lets this end use, once multipath started
+	pub(crate) fn remote_max_path_id(&self) -> Option<crate::path::Id> {
+		match &self.inner {
+			Inner::One(_) => None,
+			Inner::Many(c) => c.remote_max_path_id(),
+		}
+	}
+
+	/// The largest path ID the peer's transport parameters let this end use at first
+	pub(crate) fn peer_initial_max_path_id(&self) -> Option<crate::path::Id> {
+		route!(&self.inner, c => c.peer_params.initial_max_path_id)
+	}
+
+	/// How many connection IDs of path 0 this end issued
+	pub(crate) fn issued_cids(&self) -> u64 {
+		route!(&self.inner, c => c.cids[c.cids.lowest()].local.issued())
+	}
+
+	/// Whether path 0 still keeps the handshake's packet number spaces, which the many-path route
+	/// drops once both are discarded
+	pub(crate) fn holds_handshake_spaces(&self) -> bool {
+		route!(&self.inner, c => c.paths[c.paths.lowest()].spaces.has(SpaceId::Initial))
+	}
+
+	/// Whether this end keeps the arrival times it reports in receive timestamps
+	pub(crate) fn logs_receive_timestamps(&self) -> bool {
+		route!(&self.inner, c => c.receive_timestamps.is_some())
+	}
+
 	/// Whether the last transmit reported the sender application-limited
 	pub(crate) fn app_limited(&self) -> bool {
 		route!(&self.inner, c => c.app_limited())

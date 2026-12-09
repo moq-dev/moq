@@ -1,0 +1,815 @@
+//! Multipath (RFC 10069) at a limit of one path: negotiating it, the move to the many-path route
+//! at authenticated handshake completion, and the frames path 0 takes there
+
+use std::num::NonZeroU8;
+
+use super::*;
+use crate::{
+	coding::BufMutExt,
+	crypto,
+	endpoint::ConnectError,
+	frame::{NewConnectionId, PathAbandon, PathAck, PathStatus, RetireConnectionId},
+	path::{Id as PathId, Status},
+};
+
+/// Writes one frame
+type Encode<'a> = &'a dyn Fn(&mut Vec<u8>);
+
+/// The one path limit this release negotiates
+const ONE: Option<NonZeroU8> = Some(NonZeroU8::MIN);
+
+fn with_paths(transport: &mut transport::Config, paths: Option<NonZeroU8>) {
+	transport.max_paths = paths;
+}
+
+/// A pair whose server keeps up to `server` paths, and the client config to dial it keeping up to
+/// `client`, each `None` to refuse multipath
+fn pair(server: Option<NonZeroU8>, client: Option<NonZeroU8>) -> (Pair, client::Config) {
+	let mut server_config = server_config();
+	with_paths(&mut server_config.transport, server);
+	let pair = Pair::new(Default::default(), server_config);
+	let mut client_config = client_config();
+	with_paths(&mut client_config.transport, client);
+	(pair, client_config)
+}
+
+/// A connected pair that negotiated multipath at a limit of one path
+fn connected() -> (Pair, ConnectionHandle, ConnectionHandle) {
+	let (mut pair, config) = pair(ONE, ONE);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	(pair, client_ch, server_ch)
+}
+
+/// Deliver `frames` to the server in a 1-RTT packet of the client's, and drive both
+fn client_sends(pair: &mut Pair, client_ch: ConnectionHandle, frames: &[u8]) {
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, frames);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+}
+
+/// The transport error code the server's connection closed with, if it did
+fn server_error(pair: &mut Pair, server_ch: ConnectionHandle) -> Option<TransportErrorCode> {
+	match pair.server_conn_mut(server_ch).error()? {
+		ConnectionError::TransportError(err) => Some(err.code),
+		err => panic!("closed with {err:?}"),
+	}
+}
+
+/// Both ends negotiate multipath only when both set a path limit, and the connection runs the
+/// many-path route only then
+#[test]
+fn negotiates_only_when_both_ends_opt_in() {
+	let _guard = subscribe();
+	for (server, client) in [(ONE, ONE), (None, ONE), (ONE, None), (None, None)] {
+		let negotiated = server.is_some() && client.is_some();
+		let (mut pair, config) = pair(server, client);
+		let (client_ch, server_ch) = pair.connect_with(config);
+		let client_conn = pair.client_conn_mut(client_ch);
+		assert_eq!(
+			(client_conn.max_paths(), client_conn.is_many()),
+			(client.filter(|_| negotiated), negotiated),
+			"{server:?} {client:?}"
+		);
+		let server_conn = pair.server_conn_mut(server_ch);
+		assert_eq!(
+			(server_conn.max_paths(), server_conn.is_many()),
+			(server.filter(|_| negotiated), negotiated),
+			"{server:?} {client:?}"
+		);
+		// Each end advertises its limit whether or not the other end takes it
+		assert_eq!(pair.client_conn_mut(client_ch).peer_initial_max_path_id().is_some(), server.is_some());
+		assert_eq!(pair.server_conn_mut(server_ch).peer_initial_max_path_id().is_some(), client.is_some());
+	}
+}
+
+/// A connection takes the many-path route as its handshake completes, and only then: a server's
+/// stays on one path through the client's first flight and moves on the client's Finished
+#[test]
+fn route_changes_at_handshake_completion() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(ONE, ONE);
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	assert!(
+		!pair.server_conn_mut(server_ch).is_many(),
+		"on the client's first Initial"
+	);
+	assert!(!pair.client_conn_mut(client_ch).is_many(), "before the server's flight");
+	pair.drive();
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+}
+
+/// The client's 1-RTT packets that overtake its Finished wait for the server's route change,
+/// including one carrying a multipath frame only the many-path route decodes
+#[test]
+fn one_rtt_ahead_of_the_finished_waits_for_the_route() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(ONE, ONE);
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	// The client completes the handshake on the server's flight; hold its Finished back
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	pair.client.delay_outbound();
+
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	const MSG: &[u8] = b"hello";
+	pair.client_send(client_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	// Once the pacer lets the data go, after the handshake flights
+	pair.time = pair.client.next_wakeup().unwrap();
+	pair.client.drive(pair.time, pair.server.addr);
+	let early = pair.client.outbound.len();
+	assert!(early > 0);
+
+	// The 1-RTT datagrams reach the server first, which buffers them on the one-path route, with
+	// a PATH_STATUS that route would refuse as an unknown frame type
+	pair.client.finish_delay();
+	pair.drive_client();
+	let rest = pair.server.inbound.split_off(early);
+	let mut status = Vec::new();
+	PathStatus {
+		path: VarInt(0),
+		sequence: VarInt(1),
+		status: Status::Backup,
+	}
+	.encode(&mut status);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &status);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_handshaking());
+	assert!(!server.is_many());
+
+	// The Finished moves it, then the buffered packets run
+	pair.server.inbound.extend(rest);
+	pair.drive();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_many());
+	assert!(server.error().is_none());
+	assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
+}
+
+/// A close queued while the Finished is outstanding ends the connection whichever end queued it:
+/// the client's rides after its Finished, which still moves the server; the server's comes before
+/// it, and a closed connection has no route to take
+#[test]
+fn close_queued_while_the_finished_is_outstanding() {
+	let _guard = subscribe();
+	const REASON: &str = "bye";
+
+	let (mut pair, config) = pair(ONE, ONE);
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	pair.client.drive(pair.time, pair.server.addr);
+	pair.client.delay_outbound();
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(42), REASON.into());
+	pair.client.drive(pair.time, pair.server.addr);
+	pair.client.finish_delay();
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(is_connected(server));
+	assert!(server.is_many());
+	assert_matches!(server.error(),
+		Some(ConnectionError::ApplicationClosed(ApplicationClose { error_code: VarInt(42), reason }))
+			if reason == REASON);
+
+	let (mut second, config) = self::pair(ONE, ONE);
+	let client_ch = second.begin_connect(config);
+	second.drive_client();
+	second.drive_server();
+	let server_ch = second.server.assert_accept();
+	let now = second.time;
+	second.server_conn_mut(server_ch).close(now, VarInt(7), REASON.into());
+	second.drive();
+	assert!(!second.server_conn_mut(server_ch).is_many());
+	// Before the handshake completes, an application close goes as a transport one (RFC 9000
+	// section 10.2.3)
+	assert_matches!(second.client_conn_mut(client_ch).error(),
+		Some(ConnectionError::ConnectionClosed(close)) if close.error_code == TransportErrorCode::APPLICATION_ERROR);
+}
+
+/// A Retry restarts the handshake on a new connection ID, after which both ends still move routes
+/// at its completion and carry data
+#[test]
+fn route_changes_after_a_retry() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(ONE, ONE);
+	pair.server.handle_incoming = Box::new(|incoming| match incoming.remote_address_validated() {
+		true => IncomingConnectionBehavior::Accept,
+		false => IncomingConnectionBehavior::Retry,
+	});
+	let (client_ch, server_ch) = pair.connect_with(config);
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &b"after retry"[..]).unwrap();
+	pair.drive();
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if &chunk[..] == b"after retry");
+}
+
+/// Every datagram a negotiated connection's handshake and first transfer send, on plaintext
+/// crypto from a fixed seed, with each connection built on the many-path route or moving there
+fn route_trace(many_route: bool) -> Vec<Bytes> {
+	crate::entropy::reseed(5);
+	let transport = |base: transport::Config| transport::Config {
+		max_paths: ONE,
+		deterministic_packet_numbers: true,
+		many_route,
+		..base
+	};
+	let mut server = crate::fuzz::Plaintext::server();
+	server.transport = transport(server.transport);
+	let mut client = crate::fuzz::Plaintext::client();
+	client.transport = transport(client.transport);
+	let mut pair = Pair::new(Default::default(), server);
+	pair.sent = Some(Vec::new());
+	// Plaintext crypto has no handshake data, which `connect_with` waits on
+	let client_ch = pair.begin_connect(client);
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	assert!(pair.client_conn_mut(client_ch).max_paths().is_some());
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[7; 20_000][..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	pair.drive();
+	pair.sent.take().unwrap()
+}
+
+/// A connection that moves to the many-path route at handshake completion sends what one built
+/// on it sends, byte for byte, so the move changes nothing on the wire
+#[test]
+fn moving_routes_sends_what_one_built_there_sends() {
+	let _guard = subscribe();
+	let moved = route_trace(false);
+	let built = route_trace(true);
+	assert!(moved.len() > 10, "a handshake and a transfer");
+	assert_eq!(moved.len(), built.len());
+	for (i, (moved, built)) in moved.iter().zip(&built).enumerate() {
+		assert_eq!(moved, built, "datagram {i}");
+	}
+}
+
+/// Each of RFC 10069's frames naming path 1 is refused under a limit of one path, which allows
+/// path 0 alone (section 4)
+#[test]
+fn refuses_a_path_past_the_limit() {
+	let _guard = subscribe();
+	let path = PathId(1);
+	let wire = VarInt::from(path);
+	let mut ranges = ArrayRangeSet::new();
+	ranges.insert(0..1);
+	let frames: [Encode<'_>; 8] = [
+		&|buf| PathAck::encode(path, 0, &ranges, None, buf),
+		&|buf| {
+			PathAbandon {
+				path: wire,
+				error_code: VarInt(0),
+			}
+			.encode(buf)
+		},
+		&|buf| {
+			PathStatus {
+				path: wire,
+				sequence: VarInt(1),
+				status: Status::Available,
+			}
+			.encode(buf)
+		},
+		&|buf| {
+			NewConnectionId {
+				path: Some(wire),
+				sequence: 0,
+				retire_prior_to: 0,
+				id: ConnectionId::new(&[0xab; 8]),
+				reset_token: [0xcd; crate::RESET_TOKEN_SIZE].into(),
+			}
+			.encode(buf)
+		},
+		&|buf| {
+			RetireConnectionId {
+				path: Some(wire),
+				sequence: 0,
+			}
+			.encode(buf)
+		},
+		&|buf| frame::encode_paths_blocked(path, buf),
+		&|buf| frame::encode_path_cids_blocked(path, VarInt(0), buf),
+		// Past the 32 bits a path ID has (section 2.1)
+		&|buf| {
+			buf.write(FrameType::PATH_STATUS_AVAILABLE);
+			buf.write(VarInt::from_u64(1 << 32).unwrap());
+			buf.write(VarInt(1));
+		},
+	];
+	for (i, encode) in frames.iter().enumerate() {
+		let (mut pair, client_ch, server_ch) = connected();
+		let mut frame = Vec::new();
+		encode(&mut frame);
+		client_sends(&mut pair, client_ch, &frame);
+		assert_eq!(
+			server_error(&mut pair, server_ch),
+			Some(TransportErrorCode::PROTOCOL_VIOLATION),
+			"frame {i}"
+		);
+	}
+}
+
+/// Path 0's frames are taken: a PATH_STATUS or PATHS_BLOCKED is noted, and a raised MAX_PATH_ID
+/// is recorded while a later lower one is ignored (RFC 10069 section 4.6)
+#[test]
+fn path_zero_frames_are_taken() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected();
+	let mut frames = Vec::new();
+	PathStatus {
+		path: VarInt(0),
+		sequence: VarInt(1),
+		status: Status::Backup,
+	}
+	.encode(&mut frames);
+	frame::encode_paths_blocked(PathId::ZERO, &mut frames);
+	frame::encode_max_path_id(PathId(7), &mut frames);
+	frame::encode_max_path_id(PathId(3), &mut frames);
+	client_sends(&mut pair, client_ch, &frames);
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.error(), None);
+	assert_eq!(server.remote_max_path_id(), Some(PathId(7)));
+}
+
+/// The PATH_ forms of the connection ID frames naming path 0 act as their RFC 9000 forms (RFC
+/// 10069 section 3.2): each overflowing the peer's limit, or retiring a sequence never issued,
+/// fails as the RFC 9000 form does
+#[test]
+fn path_cid_frames_act_as_their_rfc9000_forms() {
+	let _guard = subscribe();
+	for path in [None, Some(VarInt(0))] {
+		let (mut pair, client_ch, server_ch) = connected();
+		let mut frame = Vec::new();
+		NewConnectionId {
+			path,
+			sequence: 100,
+			retire_prior_to: 0,
+			id: ConnectionId::new(&[0xab; 8]),
+			reset_token: [0xcd; crate::RESET_TOKEN_SIZE].into(),
+		}
+		.encode(&mut frame);
+		client_sends(&mut pair, client_ch, &frame);
+		assert_eq!(
+			server_error(&mut pair, server_ch),
+			Some(TransportErrorCode::CONNECTION_ID_LIMIT_ERROR),
+			"{path:?}"
+		);
+
+		let (mut pair, client_ch, server_ch) = connected();
+		let mut frame = Vec::new();
+		RetireConnectionId { path, sequence: 100 }.encode(&mut frame);
+		client_sends(&mut pair, client_ch, &frame);
+		assert_eq!(
+			server_error(&mut pair, server_ch),
+			Some(TransportErrorCode::PROTOCOL_VIOLATION),
+			"{path:?}"
+		);
+	}
+}
+
+/// A MAX_PATH_ID below the peer's initial limit is refused (RFC 10069 section 4.6)
+#[test]
+fn max_path_id_below_the_initial_limit_is_refused() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(ONE, ONE);
+	// `set_server_config` skips the check that refuses a limit over one, so the server advertises
+	// path ID 2 as its initial limit
+	let mut server_config = server_config();
+	with_paths(&mut server_config.transport, NonZeroU8::new(3));
+	pair.server.endpoint.set_server_config(Some(server_config));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	assert_eq!(pair.client_conn_mut(client_ch).remote_max_path_id(), Some(PathId(2)));
+	let mut frame = Vec::new();
+	frame::encode_max_path_id(PathId(1), &mut frame);
+	let now = pair.time;
+	let packet = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.client.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.client_conn_mut(client_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::PROTOCOL_VIOLATION,
+			..
+		}))
+	);
+}
+
+/// A PATH_CIDS_BLOCKED may name the next sequence number this end issues for path 0, but not past
+/// it (RFC 10069 section 4.7)
+#[test]
+fn path_cids_blocked_past_what_was_issued_is_refused() {
+	let _guard = subscribe();
+	for past in [false, true] {
+		let (mut pair, client_ch, server_ch) = connected();
+		let next = pair.server_conn_mut(server_ch).issued_cids() + u64::from(past);
+		let mut frame = Vec::new();
+		frame::encode_path_cids_blocked(PathId::ZERO, VarInt::from_u64(next).unwrap(), &mut frame);
+		client_sends(&mut pair, client_ch, &frame);
+		let expected = past.then_some(TransportErrorCode::PROTOCOL_VIOLATION);
+		assert_eq!(server_error(&mut pair, server_ch), expected, "{past}");
+	}
+}
+
+/// A peer that abandons path 0, the only path, closes the connection with NO_VIABLE_PATH
+#[test]
+fn peer_abandoning_the_only_path_closes() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected();
+	let mut frame = Vec::new();
+	PathAbandon {
+		path: VarInt(0),
+		error_code: VarInt(0),
+	}
+	.encode(&mut frame);
+	client_sends(&mut pair, client_ch, &frame);
+	assert_eq!(
+		server_error(&mut pair, server_ch),
+		Some(TransportErrorCode::NO_VIABLE_PATH)
+	);
+}
+
+/// A multipath frame is an unknown frame type to a connection that did not negotiate multipath,
+/// on the one-path route
+#[test]
+fn refuses_multipath_frames_without_multipath() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(None, ONE);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	assert!(!pair.server_conn_mut(server_ch).is_many());
+	let mut frame = Vec::new();
+	frame::encode_max_path_id(PathId(4), &mut frame);
+	client_sends(&mut pair, client_ch, &frame);
+	assert_eq!(
+		server_error(&mut pair, server_ch),
+		Some(TransportErrorCode::FRAME_ENCODING_ERROR)
+	);
+}
+
+/// Each end's path 0 drops the handshake's packet number spaces once the handshake is confirmed,
+/// including a server's, which discarded them before it changed routes
+#[test]
+fn route_change_keeps_no_discarded_handshake_spaces() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected();
+	assert!(!pair.server_conn_mut(server_ch).holds_handshake_spaces());
+	assert!(!pair.client_conn_mut(client_ch).holds_handshake_spaces());
+}
+
+/// The datagram that completes the handshake counts its bytes once when packets follow the one
+/// that changes routes, as a peer that coalesces an Initial, its Finished, and 1-RTT data sends
+#[test]
+fn route_change_counts_its_datagram_once() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(ONE, ONE);
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	// The client takes the server's flight without answering yet, so it still holds its Initial
+	// keys, then sends its Finished
+	let now = pair.time;
+	pair.client.receive_only(now, server_addr);
+	let initial = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Initial, &[0x01]);
+	pair.drive_client();
+	let (at, ecn, finished) = pair.server.inbound.pop_front().unwrap();
+	let one_rtt = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &[0; 1200]);
+	let mut datagram = initial;
+	datagram.extend_from_slice(&finished);
+	datagram.extend_from_slice(&one_rtt);
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let before = pair.server_conn_mut(server_ch).stats().udp_rx.bytes;
+	pair.server.inbound.push_front((at, ecn, datagram.as_slice().into()));
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert!(server.is_many(), "the Finished changed routes");
+	assert_eq!(server.stats().udp_rx.bytes - before, datagram.len() as u64);
+}
+
+/// A server that keeps a path limit sends a client using zero-length connection IDs none, which
+/// RFC 10069 section 2.1 has that client refuse
+#[test]
+fn zero_length_cid_client_hears_no_path_limit() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	with_paths(&mut server_config.transport, ONE);
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_config),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(
+		endpoint::Config {
+			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	// The client keeps one path, as zero-length connection IDs require
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
+	assert_eq!(pair.client_conn_mut(client_ch).peer_initial_max_path_id(), None);
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+	assert!(!pair.server_conn_mut(server_ch).is_closed());
+}
+
+/// A client's crypto that refuses to protect packets on any path but 0, as a provider without
+/// rustls's per-path methods does
+struct NoPaths(Arc<dyn crypto::ClientConfig>);
+
+impl crypto::ClientConfig for NoPaths {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		self.0.provider()
+	}
+
+	fn start_session(
+		self: Arc<Self>,
+		version: crate::Version,
+		server_name: &str,
+		params: &TransportParameters,
+	) -> Result<Box<dyn crypto::Session>, ConnectError> {
+		self.0.clone().start_session(version, server_name, params)
+	}
+
+	fn multipath(&self) -> bool {
+		false
+	}
+}
+
+/// [`NoPaths`] for a server
+struct NoServerPaths(Arc<dyn crypto::ServerConfig>);
+
+impl crypto::ServerConfig for NoServerPaths {
+	fn provider(&self) -> Option<&Arc<rustls::crypto::CryptoProvider>> {
+		self.0.provider()
+	}
+
+	fn initial_keys(&self, version: crate::Version, dst_cid: ConnectionId) -> Option<crypto::Keys> {
+		self.0.initial_keys(version, dst_cid)
+	}
+
+	fn retry_tag(&self, version: crate::Version, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+		self.0.retry_tag(version, orig_dst_cid, packet)
+	}
+
+	fn start_session(
+		self: Arc<Self>,
+		version: crate::Version,
+		params: &TransportParameters,
+	) -> Result<Box<dyn crypto::Session>, TransportError> {
+		self.0.clone().start_session(version, params)
+	}
+
+	fn multipath(&self) -> bool {
+		false
+	}
+}
+
+/// A path limit on crypto that cannot seal per path, or with zero-length connection IDs, or on a
+/// client with receive timestamps, is refused where the config is checked, so nothing is
+/// advertised that the connection could not honor; without a limit the same configs run
+#[test]
+fn multipath_configs_are_refused_where_checked() {
+	let _guard = subscribe();
+	let remote = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433);
+	let dial = |endpoint: &mut Endpoint, config: &client::Config| {
+		endpoint
+			.connect(
+				Instant::now(),
+				Dial {
+					config,
+					remote,
+					server_name: "localhost",
+				},
+			)
+			.map(|_| ())
+	};
+	let refused = |result: Result<(), ConnectError>| {
+		assert_matches!(result, Err(ConnectError::Config(ConfigError::Multipath)));
+	};
+	let mut endpoint = Endpoint::new(endpoint::Config::default(), true).unwrap();
+
+	let quic = Arc::new(crypto::rustls::QuicClientConfig::new(Arc::new(client_crypto())));
+	let mut no_paths = client::Config::from_crypto(Arc::new(NoPaths(quic)));
+	with_paths(&mut no_paths.transport, ONE);
+	refused(dial(&mut endpoint, &no_paths));
+	with_paths(&mut no_paths.transport, None);
+	dial(&mut endpoint, &no_paths).unwrap();
+
+	let mut timestamps = client_config();
+	with_paths(&mut timestamps.transport, ONE);
+	timestamps.transport.receive_timestamps = NonZeroU32::new(8);
+	refused(dial(&mut endpoint, &timestamps));
+	with_paths(&mut timestamps.transport, None);
+	dial(&mut endpoint, &timestamps).unwrap();
+
+	let mut more = client_config();
+	with_paths(&mut more.transport, NonZeroU8::new(2));
+	refused(dial(&mut endpoint, &more));
+
+	let empty = || -> Box<dyn ConnectionIdGenerator> { Box::new(RandomConnectionIdGenerator::new(0)) };
+	let mut empty_cids = Endpoint::new(
+		endpoint::Config {
+			cid_generator: Some(Arc::new(empty)),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut config = client_config();
+	with_paths(&mut config.transport, ONE);
+	refused(dial(&mut empty_cids, &config));
+
+	// A server, at its endpoint
+	let serve = |crypto: Arc<dyn crypto::ServerConfig>, cids: Option<fn() -> Box<dyn ConnectionIdGenerator>>| {
+		let mut server = server::Config::from_crypto(crypto);
+		with_paths(&mut server.transport, ONE);
+		Endpoint::new(
+			endpoint::Config {
+				server: Some(server),
+				cid_generator: cids.map(|cids| Arc::new(cids) as crate::endpoint::CidGenerator),
+				..endpoint::Config::default()
+			},
+			true,
+		)
+		.map(|_| ())
+	};
+	let rustls = || -> Arc<dyn crypto::ServerConfig> {
+		Arc::new(crypto::rustls::QuicServerConfig::new(Arc::new(server_crypto())))
+	};
+	serve(rustls(), None).unwrap();
+	assert_eq!(
+		serve(Arc::new(NoServerPaths(rustls())), None),
+		Err(ConfigError::Multipath)
+	);
+	assert_eq!(serve(rustls(), Some(empty)), Err(ConfigError::Multipath));
+}
+
+/// A server that keeps receive timestamps and a path limit keeps them on a connection that did
+/// not negotiate multipath, while neither end of one that did emits them, though the server asked
+/// for them
+#[test]
+fn receive_timestamps_stay_on_the_one_path_route() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	with_paths(&mut server_config.transport, ONE);
+	server_config.transport.receive_timestamps = NonZeroU32::new(8);
+	let mut pair = Pair::new(Default::default(), server_config);
+
+	let mut one = client_config();
+	with_paths(&mut one.transport, None);
+	one.transport.receive_timestamps = NonZeroU32::new(8);
+	let (client_ch, server_ch) = pair.connect_with(one);
+	assert!(!pair.server_conn_mut(server_ch).is_many());
+	assert!(pair.server_conn_mut(server_ch).logs_receive_timestamps());
+	assert!(pair.client_conn_mut(client_ch).logs_receive_timestamps());
+
+	let mut many = client_config();
+	with_paths(&mut many.transport, ONE);
+	let (client_ch, server_ch) = pair.connect_with(many);
+	assert!(pair.server_conn_mut(server_ch).is_many());
+	assert!(!pair.server_conn_mut(server_ch).logs_receive_timestamps());
+	assert!(!pair.client_conn_mut(client_ch).logs_receive_timestamps());
+}
+
+/// A PATH_ACK_RECEIVE_TIMESTAMPS of path 0, from a peer that sends RFC 10069's ACKs with their
+/// receive timestamps, acknowledges its ranges and drops its timestamps, at an end that asked for
+/// them; an end that did not refuses it, as it does an ACK_RECEIVE_TIMESTAMPS
+#[test]
+fn path_ack_receive_timestamps() {
+	let _guard = subscribe();
+	for asked in [true, false] {
+		let mut server_config = server_config();
+		with_paths(&mut server_config.transport, ONE);
+		server_config.transport.receive_timestamps = asked.then_some(NonZeroU32::new(8).unwrap());
+		let mut pair = Pair::new(Default::default(), server_config);
+		let mut config = client_config();
+		with_paths(&mut config.transport, ONE);
+		let (client_ch, server_ch) = pair.connect_with(config);
+
+		// Data the client acknowledges only with the forged frame below
+		let s = pair
+			.server_streams(server_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.server_send(server_ch, s).write(&mut &[1; 3000][..]).unwrap();
+		pair.drive_server();
+		pair.client.inbound.clear();
+		let (next, _) = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data);
+		assert!(pair.server_conn_mut(server_ch).bytes_in_flight() > 0);
+
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert(0..next);
+		let mut frame = Vec::new();
+		let received = (0..next).rev().map(|packet| (packet, 1000 + packet));
+		PathAck::encode_receive_timestamps(PathId::ZERO, 0, &ranges, None, received, &mut frame);
+		let now = pair.time;
+		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.drive_server();
+		let server = pair.server_conn_mut(server_ch);
+		match asked {
+			true => {
+				assert!(server.error().is_none());
+				assert_eq!(server.bytes_in_flight(), 0, "its ranges acknowledged everything");
+				assert_eq!(server.packet_numbers(SpaceId::Data).1, Some(next - 1));
+			}
+			false => assert_matches!(
+				server.error(),
+				Some(ConnectionError::TransportError(TransportError {
+					code: TransportErrorCode::PROTOCOL_VIOLATION,
+					..
+				}))
+			),
+		}
+	}
+}
+
+/// RFC 10069 section 4 refuses a multipath frame in any packet but 1-RTT. A 0-RTT packet never
+/// reaches a connection, alone or coalesced ahead of a 1-RTT packet, so one carrying a multipath
+/// frame after the route change does nothing while the 1-RTT packet behind it is read.
+#[test]
+fn zero_rtt_multipath_frame_never_reaches_the_connection() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected();
+	// A PATH_ABANDON of the only path, which would close the connection were it read
+	let mut abandon = Vec::new();
+	PathAbandon {
+		path: VarInt(0),
+		error_code: VarInt(0),
+	}
+	.encode(&mut abandon);
+	let zero_rtt = {
+		let cid = [0x5a; 8];
+		let mut packet = vec![0xd0];
+		packet.extend_from_slice(&crate::Version::V1.wire().to_be_bytes());
+		packet.push(cid.len() as u8);
+		packet.extend_from_slice(&cid);
+		packet.push(cid.len() as u8);
+		packet.extend_from_slice(&cid);
+		// The length, a one-byte packet number, then the frame
+		packet.write_var(1 + abandon.len() as u64);
+		packet.push(0);
+		packet.extend_from_slice(&abandon);
+		packet
+	};
+	let pings = |pair: &mut Pair| pair.server_conn_mut(server_ch).stats().frame_rx.ping;
+	let before = pings(&mut pair);
+
+	let now = pair.time;
+	pair.server.inbound.push_back((now, None, zero_rtt.as_slice().into()));
+	pair.drive();
+	assert!(pair.server_conn_mut(server_ch).error().is_none());
+
+	let ping = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &[0x01]);
+	let mut datagram = zero_rtt;
+	datagram.extend_from_slice(&ping);
+	let now = pair.time;
+	pair.server.inbound.push_back((now, None, datagram.as_slice().into()));
+	pair.drive();
+	assert!(pair.server_conn_mut(server_ch).error().is_none());
+	assert_eq!(pings(&mut pair), before + 1, "the 1-RTT packet behind it was read");
+}

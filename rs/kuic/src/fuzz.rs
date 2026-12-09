@@ -339,10 +339,13 @@ pub fn frame(data: &[u8]) -> bool {
 	decoded
 }
 
-/// RFC 10069's frame types, which decode only with multipath
-const MULTIPATH_FRAME_TYPES: [FrameType; 10] = [
+/// RFC 10069's frame types and draft-ietf-quic-receive-ts's PATH_ACK_RECEIVE_TIMESTAMPS, which
+/// decode only with multipath
+const MULTIPATH_FRAME_TYPES: [FrameType; 12] = [
 	FrameType::PATH_ACK,
 	FrameType::PATH_ACK_ECN,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
 	FrameType::PATH_ABANDON,
 	FrameType::PATH_STATUS_BACKUP,
 	FrameType::PATH_STATUS_AVAILABLE,
@@ -481,7 +484,7 @@ fn frame_types() -> impl Iterator<Item = u64> {
 	(0x00..=0x1f)
 		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
 		.chain(0x3e75..=0x3e7c)
-		.chain([0x03178307, 0x03178308])
+		.chain([0x03178307, 0x03178308, 0x03178309, 0x0317830a])
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,

@@ -60,6 +60,8 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
 }
 
 impl Pair {
@@ -106,6 +108,7 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
 		};
 		pair.server.bind();
 		pair.client.bind();
@@ -185,6 +188,9 @@ impl Pair {
 			if let Some(socket) = &self.client.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
 			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			if let Err(violation) = self.rules.sent(self.time, self.client.addr, packet.remote, &buffer) {
 				panic!("{violation}");
 			}
@@ -215,6 +221,9 @@ impl Pair {
 			}
 			if let Some(socket) = &self.server.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
+			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
 			}
 			if let Err(violation) = self.rules.sent(self.time, self.server.addr, packet.remote, &buffer) {
 				panic!("{violation}");
