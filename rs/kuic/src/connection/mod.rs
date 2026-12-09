@@ -4991,6 +4991,8 @@ impl<R: Route> Conn<R> {
 		let n = self.cids[R::ZERO].local.assign_retire_seq(v);
 		self.endpoint_events
 			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
+		// Moving Retire Prior To can leave no expiry due, which `Timer::PushNewCid` must follow
+		self.reset_cid_retirement();
 	}
 
 	#[cfg(test)]

@@ -368,5 +368,16 @@ mod tests {
 		state.on_acked(other, 3);
 		assert_eq!(state.peer_max_ack_delay, ms(30));
 		assert_eq!(state.max_ack_delay_for_pto(), ms(30));
+
+		// Acknowledging the older frame first leaves the newer one, with the same packet number on
+		// the other path, in flight
+		state.ack_frequency_sent(PathId::ZERO, 11, VarInt(4), ms(50));
+		state.ack_frequency_sent(other, 11, VarInt(5), ms(60));
+		state.on_acked(PathId::ZERO, 11);
+		assert_eq!(state.peer_max_ack_delay, ms(50));
+		assert_eq!(state.max_ack_delay_for_pto(), ms(60));
+		state.on_acked(other, 11);
+		assert_eq!(state.peer_max_ack_delay, ms(60));
+		assert_eq!(state.max_ack_delay_for_pto(), ms(60));
 	}
 }
