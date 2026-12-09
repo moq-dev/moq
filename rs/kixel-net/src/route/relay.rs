@@ -801,7 +801,8 @@ pub struct Way<N, A> {
 	/// The claim as it stands at this node: its cost, priority, and drain joined with
 	/// the route's.
 	pub claim: Claim<A>,
-	/// The one a request naming no node takes: one way per broadcast, across every claimant.
+	/// The one a request naming no node takes: one way per broadcast, across every claimant,
+	/// except that every local giver of this node's own claim is closest when it wins.
 	pub closest: bool,
 	/// The way this node sends its claimant's route on by, so the only one of the claimant's
 	/// ways a neighbour's readers reach through it: one per claimant, unlike `closest`.

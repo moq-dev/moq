@@ -112,7 +112,8 @@ pub struct Served {
 	/// Whether a route reaches it; while none does it stays shown, and serves nothing.
 	pub available: bool,
 	/// The one a reader here follows, and a request naming no node: one per broadcast,
-	/// across every claimant ([`relay::Way::closest`]).
+	/// across every claimant, or each local giver of this node's own winning claim
+	/// ([`relay::Way::closest`]).
 	pub primary: bool,
 	/// The claimant's way this node sends on to its neighbours: one per claimant
 	/// ([`relay::Way::exported`]).
