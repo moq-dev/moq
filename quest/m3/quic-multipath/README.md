@@ -217,7 +217,8 @@ PRs, so multipath arrives stable and secure even if it takes longer.
   security-sensitive pieces; the counted review alone).
 
 Every piece meets the measurement above with multipath off, adds no public
-API that PR 9897 does not already settle, and sends the same bytes as
+API that PR 9897 does not already settle (as the 2026-12-09 decisions below
+reshape it), and sends the same bytes as
 `main` unless its quest says otherwise. Code a piece adds ahead of its
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
@@ -273,13 +274,27 @@ outside analysis of the XL protocol quest against `main` at `d713dad54`):
   deletes it when `max_paths` turns public (rejected: first measuring the
   real cost in the last piece).
 
+Decided 2026-12-09 (maintainer, through the coordinator session after
+outside advice from gemini-4-neon, on
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7545111497)), each
+recorded with its rejected alternatives in the piece that builds it: the
+many-path route decodes PATH_ACK_RECEIVE_TIMESTAMPS and proposes the
+negotiated budget from its own counts (measure first); failover and the
+public API publishes PR 9897's path API with one `path::Error`,
+`Open::new`, and the other changes listed there, and adds `Transmit::local`
+with `#[non_exhaustive]` as one breaking change, so it and paths on Linux
+(whose kuic-sock `Transmit` needs the same) land in the cycle's breaking
+phase; and the stale rule above.
+
 The remaining children, in merge order (their `Required` links say what
 waits for what):
 [the many-path route](/quest/m3/quic-multipath/many-route.md),
 [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
 [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
-[striping](/quest/m3/quic-multipath/stripe.md).
+[striping](/quest/m3/quic-multipath/stripe.md). The first two land in
+either phase; failover and paths on Linux land in the cycle's breaking
+phase.
 
 The epic's own work, once they land: a `doc/` guide to bonded contribution
 that says what it needs on both ends, when a backup path carries traffic,
