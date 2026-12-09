@@ -106,6 +106,12 @@ No piece rebuilds them, since kuic calls rustls's standard per-path methods
 implements them since 0.23.5, so merging `main` leaves them in place without a
 conflict.
 
+Keep `main`'s `sent_with_keys` counting, which
+[number spaces](https://github.com/moq-dev/moq/pull/11158) preserved: every
+packet number allocated counts toward the key phase, a skipped one included.
+`540565525` counts once per packet built, which fires the routine key update
+one packet later for each number skipped in the phase.
+
 What stays here, already built on the PR and reviewed there:
 
 - **The route is taken at authenticated handshake completion, on both
