@@ -13,6 +13,14 @@ use crate::{ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, fram
 
 use qlog::events::{ExData, quic::RecoveryMetricsUpdated};
 
+/// The most a late ACK raises a path's packet threshold to; a configured threshold may start higher
+///
+/// Past it, a gap is left to the time threshold. Uncapped, one packet the peer acknowledges late,
+/// or a path that delivers a burst late, could raise the threshold past the packets a congestion
+/// window holds, where packet threshold detection never fires and every loss waits out 9/8 RTT.
+/// 20 is Cloudflare quiche's `MAX_PACKET_THRESHOLD`: about a 30 KB window at a 1,500-byte MTU.
+const MAX_REORDERING: u32 = 20;
+
 /// An unanswered PATH_CHALLENGE
 #[derive(Clone, Copy)]
 pub(super) struct Challenge {
@@ -417,7 +425,7 @@ impl<R: Route> Path<R> {
 					// The path delivered it this far behind a later packet, so a gap that deep is
 					// reordering there, not loss. The time threshold still bounds detection.
 					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-					let overtaken = overtaken.min(u64::from(super::MAX_REORDERING)) as u32;
+					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
 					self.data.reordering = cmp::max(self.data.reordering, overtaken);
 				}
 			}

@@ -1,10 +1,10 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
+use crate::connection::route::Route;
 use crate::connection::spaces::{NumberSpaces, PacketSpace};
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
-use crate::path::Id as PathId;
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
@@ -58,20 +58,14 @@ pub(super) struct UnprotectHeaderResult {
 	pub(super) stateless_reset: bool,
 }
 
-/// Decrypts a packet's body in-place, a packet that arrived on `path`, which is `id` on the wire,
-/// numbered in `numbers`
-#[expect(
-	clippy::too_many_arguments,
-	reason = "private plumbing; a single-use argument struct would only rename the parameters"
-)]
-pub(super) fn decrypt_packet_body<P: Copy + Eq>(
+/// Decrypts a packet's body in-place, a packet that arrived on `path`, numbered in `numbers`
+pub(super) fn decrypt_packet_body<R: Route>(
 	packet: &mut Packet,
-	path: P,
-	id: PathId,
+	path: R::Path,
 	spaces: &[PacketSpace; 3],
-	numbers: &impl NumberSpaces,
+	numbers: &R::Spaces,
 	conn_key_phase: bool,
-	prev_crypto: Option<&PrevCrypto<P>>,
+	prev_crypto: Option<&PrevCrypto<R::Path>>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
 	if !packet.header.is_protected() {
@@ -91,8 +85,9 @@ pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	} else if let Some(prev) = prev_crypto.filter(|&crypto| match crypto.end_packet {
 		None => true,
 		Some((p, pn, _)) if p == path => number < pn,
-		// Packet numbers order packets within a path alone, so another path's cannot be placed
-		// before the packet that ended the phase
+		// Unreachable while the one-path route names a single path. Packet numbers order packets
+		// within a path alone, so the protocol places another path's by where that path began
+		// the current phase (RFC 10069 section 2.5).
 		Some(_) => false,
 	}) {
 		&prev.crypto.remote
@@ -106,7 +101,7 @@ pub(super) fn decrypt_packet_body<P: Copy + Eq>(
 	};
 
 	crypto
-		.decrypt(id, number, &packet.header_data, &mut packet.payload)
+		.decrypt(R::id(path), number, &packet.header_data, &mut packet.payload)
 		.map_err(|_| {
 			trace!("decryption failed with packet number {}", number);
 			None

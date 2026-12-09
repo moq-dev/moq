@@ -656,7 +656,7 @@ impl<R: Route> Conn<R> {
 			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
 			let has_ack_eliciting_data = self.can_send_1rtt(
 				path,
-				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(path, Some(pn))),
+				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(path, pn)),
 			);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
@@ -761,7 +761,7 @@ impl<R: Route> Conn<R> {
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
 			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
-			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
+			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, pn));
 
 			// Is there data or a close message to send in this space?
 			let can_send = self.space_can_send(path, space_id, frame_space_1rtt);
@@ -1020,8 +1020,7 @@ impl<R: Route> Conn<R> {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
-							let frame_space_1rtt =
-								segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
+							let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, pn));
 							if self.space_can_send(path, space_id, frame_space_1rtt).is_empty() {
 								break;
 							}
@@ -3479,7 +3478,8 @@ impl<R: Route> Conn<R> {
 				self.rem_cids.update_initial_cid(rem_cid);
 				self.rem_handshake_cid = rem_cid;
 
-				if let Some(info) = self.paths[path].spaces[SpaceId::Initial].sent_packets.remove(0)
+				// Only path 0 runs the handshake
+				if let Some(info) = self.paths[R::ZERO].spaces[SpaceId::Initial].sent_packets.remove(0)
 					&& let Some(acked) = self.on_packet_acked(path, info, None)
 				{
 					let acked = [acked];
@@ -3497,7 +3497,7 @@ impl<R: Route> Conn<R> {
 					..PacketSpace::new()
 				};
 				// Packet numbers keep counting up past the Retry
-				let numbers = &mut self.paths[path].spaces[SpaceId::Initial];
+				let numbers = &mut self.paths[R::ZERO].spaces[SpaceId::Initial];
 				*numbers = NumberSpace {
 					next_packet_number: numbers.next_packet_number,
 					..NumberSpace::new(now)
@@ -4692,10 +4692,9 @@ impl<R: Route> Conn<R> {
 		path: R::Path,
 		packet: &mut Packet,
 	) -> Result<Option<u64>, Option<TransportError>> {
-		let result = packet_crypto::decrypt_packet_body(
+		let result = packet_crypto::decrypt_packet_body::<R>(
 			packet,
 			path,
-			R::id(path),
 			&self.spaces,
 			&self.paths[path].spaces,
 			self.key_phase,
@@ -4793,10 +4792,9 @@ impl<R: Route> Conn<R> {
 
 		let mut packet = decrypted_header.packet?;
 		let path = R::data_path(self);
-		packet_crypto::decrypt_packet_body(
+		packet_crypto::decrypt_packet_body::<R>(
 			&mut packet,
 			path,
-			R::id(path),
 			&self.spaces,
 			&self.paths[path].spaces,
 			self.key_phase,
@@ -5022,18 +5020,11 @@ impl<R: Route> Conn<R> {
 	///
 	/// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
 	/// frames. Changes if the length of the remote connection ID changes, which is expected to be
-	/// rare. If `pn` is specified, may additionally change unpredictably due to variations in
-	/// latency and packet loss on `path`.
-	fn predict_1rtt_overhead(&self, path: R::Path, pn: Option<u64>) -> usize {
-		let pn_len = match pn {
-			Some(pn) => PacketNumber::new(
-				pn,
-				self.paths[path].spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
-			)
-			.len(),
-			// Upper bound
-			None => 4,
-		};
+	/// rare. Also changes unpredictably with `pn`'s encoding, which follows `path`'s latency and
+	/// packet loss.
+	fn predict_1rtt_overhead(&self, path: R::Path, pn: u64) -> usize {
+		let largest_acked = self.paths[path].spaces[SpaceId::Data].largest_acked_packet;
+		let pn_len = PacketNumber::new(pn, largest_acked.unwrap_or(0)).len();
 		self.spaces[SpaceId::Data].overhead_1rtt(self.rem_cids.active().len(), pn_len)
 	}
 
@@ -5357,14 +5348,6 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
-
-/// The most a late ACK raises a path's packet threshold to; a configured threshold may start higher
-///
-/// Past it, a gap is left to the time threshold. Uncapped, one packet the peer acknowledges late,
-/// or a path that delivers a burst late, could raise the threshold past the packets a congestion
-/// window holds, where packet threshold detection never fires and every loss waits out 9/8 RTT.
-/// 20 is Cloudflare quiche's `MAX_PACKET_THRESHOLD`: about a 30 KB window at a 1,500-byte MTU.
-const MAX_REORDERING: u32 = 20;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
