@@ -275,7 +275,7 @@ def rows(report, touched):
         value = lambda side: sides.get(side, {}).get("instructions", {}).get("value")  # noqa: E731
         row = Row(name, value("base"), value("head"))
         control = next((prefix for prefix in CONTROLS if local(name).startswith(prefix)), None)
-        if one_path(name):
+        if one_path(name) and row.head is not None:
             row.bound = "paired (below)"
         elif row.base is None or row.head is None:
             row.bound = "head only" if row.base is None else "removed"

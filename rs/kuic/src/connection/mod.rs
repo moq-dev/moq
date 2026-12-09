@@ -2347,15 +2347,13 @@ impl<R: Route> Conn<R> {
 			"PTO fired"
 		);
 
-		let count = match self.paths[path].data.in_flight.ack_eliciting {
-			// A PTO when we're not expecting any ACKs must be due to handshake anti-amplification
-			// deadlock preventions
-			0 => {
-				debug_assert!(!self.peer_completed_address_validation());
-				1
-			}
-			// Conventional loss probe
-			_ => 2,
+		// A PTO with nothing in flight before the peer completed address validation guards
+		// against the handshake anti-amplification deadlock; any other is a conventional loss probe
+		let count = match self.paths[path].data.in_flight.ack_eliciting == 0
+			&& !self.peer_completed_address_validation()
+		{
+			true => 1,
+			false => 2,
 		};
 		let numbers = &mut self.paths[path].spaces[space];
 		numbers.loss_probes = numbers.loss_probes.saturating_add(count);
@@ -2614,17 +2612,21 @@ impl<R: Route> Conn<R> {
 		let backoff = 2u32.pow(self.paths[path].pto_count.min(MAX_BACKOFF_EXPONENT));
 		let mut duration = self.paths[path].data.rtt.pto_base() * backoff;
 
-		if self.paths[path].data.in_flight.ack_eliciting == 0 {
-			debug_assert!(!self.peer_completed_address_validation());
+		let spaces = &self.paths[path].spaces;
+		// A client with nothing in flight arms a PTO while the server may be held by its
+		// anti-amplification limit (RFC 9002 section 6.2.2.1), which ends once the server
+		// validated its address. The path still holds the handshake's spaces until then.
+		if self.paths[path].data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
 			let space = match self.highest_space {
 				SpaceId::Handshake => SpaceId::Handshake,
 				_ => SpaceId::Initial,
 			};
-			return Some((now.saturating_add(duration), space));
+			if spaces.has(space) {
+				return Some((now.saturating_add(duration), space));
+			}
 		}
 
 		let mut result = None;
-		let spaces = &self.paths[path].spaces;
 		for space in SpaceId::iter().filter(|&space| spaces.has(space)) {
 			if !spaces[space].has_in_flight() {
 				continue;
@@ -2980,7 +2982,7 @@ impl<R: Route> Conn<R> {
 		packet_number: u64,
 		packet: InitialPacket,
 		remaining: Option<BytesMut>,
-	) -> Result<(), Error> {
+	) -> Result<Option<Promote>, Error> {
 		let span = trace_span!("first recv");
 		let _guard = span.enter();
 		debug_assert!(self.side.is_server());
@@ -3010,15 +3012,26 @@ impl<R: Route> Conn<R> {
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
 		self.finish_packet(now, path, remote, Ok(()), false, false);
-		if let Some(data) = remaining {
-			self.handle_coalesced(now, path, remote, ecn, data);
+		// A packet coalesced behind may complete the handshake, as a peer's Finished can, which
+		// moves the connection with the rest of the datagram
+		if let Some(data) = remaining
+			&& let Some(rest) = self.handle_coalesced(now, path, remote, ecn, data)
+		{
+			return Ok(Some(Promote {
+				now,
+				arrival: None,
+				remote,
+				ecn,
+				rest,
+				was_anti_amplification_blocked: false,
+			}));
 		}
 
 		let p = &mut self.paths[path];
 		self.qlog
 			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
 
-		Ok(())
+		Ok(None)
 	}
 
 	fn read_crypto(
@@ -4305,6 +4318,9 @@ impl<R: Route> Conn<R> {
 		self.paths[path]
 			.timers
 			.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
+		// with it (moq-dev/moq#11210)
+		self.set_loss_detection_timer(now, path);
 	}
 
 	/// Return to the path the peer left, abandoning the unvalidated ones it moved to

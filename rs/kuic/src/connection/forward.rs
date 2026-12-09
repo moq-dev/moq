@@ -67,7 +67,7 @@ impl Connection {
 
 	/// The path limit this end negotiated multipath with, once it did, which runs the many-path
 	/// route
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_multipath"))]
 	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
 		match &self.inner {
 			Inner::One(_) => None,
@@ -502,7 +502,19 @@ impl Connection {
 		packet: InitialPacket,
 		remaining: Option<BytesMut>,
 	) -> Result<(), Error> {
-		route!(&mut self.inner, c => c.handle_first_packet(now, remote, ecn, packet_number, packet, remaining))
+		match &mut self.inner {
+			Inner::One(c) => {
+				if let Some(promote) = c.handle_first_packet(now, remote, ecn, packet_number, packet, remaining)? {
+					self.promote(promote);
+				}
+			}
+			Inner::Many(c) => many(move || {
+				let promoted = c.handle_first_packet(now, remote, ecn, packet_number, packet, remaining)?;
+				debug_assert!(promoted.is_none(), "a connection moves routes once");
+				Ok::<_, Error>(())
+			})?,
+		}
+		Ok(())
 	}
 
 	/// Handle a change in the local address, i.e. an active migration

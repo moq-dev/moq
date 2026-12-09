@@ -163,6 +163,17 @@ first-PTO failover, the backup policy, and the public path API, which are
   entries for what abandoning a path does to loss recovery and for
   `max_pto`, so a quinn sync knows which upstream fixes need adapting by
   hand.
+- What [the many-path route](https://github.com/moq-dev/moq/pull/11208)
+  left for this piece, since path 0 alone never runs it: `PathFrames` and
+  `PathState::take_sent`, which carry the multipath frames a packet held
+  back to the queue when it is lost; `NumberSpaces::{get_mut, iter}`;
+  `Multipath`'s retired path IDs with `unretired` and its
+  `unretired_skips_retired_ranges` test; `PathMap::{insert, remove}` out of
+  `#[cfg(test)]`; `ManyState`'s data path, pending frames, remote statuses,
+  and reset tokens, and `ManyPath`'s lifecycle and `heard`, where its
+  `PathState` impl now copies the one-path route's; and `OnlyPath`'s
+  `Default`, `Ord`, and `Display` where the many-path route's generic code
+  needs them.
 
 Until failover ranks paths, the many-path route keeps data on the current
 path while it is open and otherwise moves it to the lowest open path. A

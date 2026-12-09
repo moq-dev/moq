@@ -821,3 +821,105 @@ fn zero_rtt_multipath_frame_never_reaches_the_connection() {
 	assert!(pair.server_conn_mut(server_ch).error().is_none());
 	assert_eq!(pings(&mut pair), before + 1, "the 1-RTT packet behind it was read");
 }
+
+/// The client moves to another port while a server packet is in flight, and the server's loss
+/// detection timer, armed for that packet, fires before it sends anything on the new 4-tuple,
+/// whose fresh counters hold nothing in flight (moq-dev/moq#11210)
+fn migration_then_pto(server: Option<NonZeroU8>, client: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(server, client);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	// A packet of the server's the client never acknowledges
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &b"in flight"[..]).unwrap();
+	pair.drive_server();
+	pair.client.inbound.clear();
+
+	pair.client.addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	let now = pair.time;
+	pair.server.receive_only(now, pair.client.addr);
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+
+	// Every timer the server runs before it sends again, the loss detection one among them
+	let until = now.saturating_add(Duration::from_secs(1));
+	while let Some(at) = pair.server_conn_mut(server_ch).poll_timeout().filter(|&at| at <= until) {
+		pair.time = pair.time.max(at);
+		pair.server_conn_mut(server_ch).handle_timeout(at);
+	}
+	pair.drive();
+	assert_eq!(pair.server_conn_mut(server_ch).error(), None);
+	assert_eq!(pair.client_conn_mut(client_ch).error(), None);
+	let mut recv = pair.client_recv(client_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if &chunk[..] == b"in flight");
+}
+
+/// [`migration_then_pto`] on the one-path route
+#[test]
+fn migration_then_pto_on_one_path() {
+	let _guard = subscribe();
+	migration_then_pto(None, None);
+}
+
+/// [`migration_then_pto`] on the many-path route, which no longer holds the handshake's spaces
+#[test]
+fn migration_then_pto_on_the_many_path_route() {
+	let _guard = subscribe();
+	migration_then_pto(ONE, ONE);
+}
+
+/// A client's Finished coalesced behind its first Initial completes the server's handshake inside
+/// the endpoint's first-packet path, which moves the connection there too. TLS cannot send that
+/// datagram, but a peer can, and `Plaintext`'s handshake does: the server's flight needs nothing
+/// back but the Finished.
+#[test]
+fn promotion_in_the_first_datagram() {
+	let _guard = subscribe();
+	let transport = |mut t: transport::Config| {
+		t.max_paths = ONE;
+		t
+	};
+	let mut server = crate::fuzz::Plaintext::server();
+	server.transport = transport(server.transport);
+	let mut client = crate::fuzz::Plaintext::client();
+	client.transport = transport(client.transport);
+	let mut pair = Pair::new(Default::default(), server);
+	pair.begin_connect(client);
+	pair.drive_client();
+	let (at, ecn, initial) = pair.server.inbound.pop_front().expect("the client's Initial");
+
+	// The Initial's long header names both connection IDs
+	let dcid_len = usize::from(initial[5]);
+	let dcid = &initial[6..6 + dcid_len];
+	let scid_len = usize::from(initial[6 + dcid_len]);
+	let scid = &initial[7 + dcid_len..7 + dcid_len + scid_len];
+	// A Handshake packet with a one-byte packet number, CRYPTO holding the Finished (an empty
+	// message), and the 16-byte tag plaintext keys leave zeroed
+	let frames = [0x06, 0x00, 0x01, 0x00];
+	let mut finished = vec![0xe0];
+	finished.extend_from_slice(&crate::Version::V1.wire().to_be_bytes());
+	finished.push(dcid_len as u8);
+	finished.extend_from_slice(dcid);
+	finished.push(scid_len as u8);
+	finished.extend_from_slice(scid);
+	finished.write_var((1 + frames.len() + 16) as u64);
+	finished.push(0);
+	finished.extend_from_slice(&frames);
+	finished.extend_from_slice(&[0; 16]);
+
+	let mut datagram = BytesMut::from(&initial[..]);
+	datagram.extend_from_slice(&finished);
+	pair.server.inbound.push_front((at, ecn, datagram));
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.error(), None);
+	assert!(!server.is_handshaking(), "the Finished completed the handshake");
+	assert!(server.is_many(), "and moved the connection");
+	assert_eq!(server.max_paths(), ONE);
+}

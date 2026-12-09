@@ -120,6 +120,12 @@ class Negotiated(unittest.TestCase):
         with self.assertRaisesRegex(kuic.Refused, "no one-path row"):
             self.judge({HANDSHAKE: (1000, None), NEGOTIATED: (None, 1100)})
 
+    def test_a_removed_negotiated_row_reads_removed(self):
+        row = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (1100, None)})["endpoint_handshake::plaintext_negotiated"]
+        self.assertEqual(row.bound, "removed")
+        self.assertIsNone(row.paired)
+        self.assertFalse(row.miss)
+
     def test_the_table_reports_each_ratio(self):
         counted = kuic.rows(report({HANDSHAKE: (1000, 1000), NEGOTIATED: (None, 1056)}), set())
         sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)

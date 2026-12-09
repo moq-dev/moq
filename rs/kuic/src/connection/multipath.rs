@@ -155,7 +155,7 @@ impl Conn<Many> {
 	}
 
 	/// This end's path limit, once the extension started
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_multipath"))]
 	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
 		self.route.multipath.as_ref().and(self.config.max_paths)
 	}
