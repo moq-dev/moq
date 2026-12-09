@@ -93,9 +93,6 @@ impl PacketSpace {
 	}
 
 	/// Whether `numbers` has something to send here: ACKs, or anything ack-eliciting
-	// Forced inline for `receive_lease_counted[read/streams_1/packets_2]`: a per-packet leaf the one-path
-	// route inlined as its only caller, which the many-path route's second call moves out of line
-	#[inline(always)]
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
 		let pending = !self.pending.is_empty(streams);
