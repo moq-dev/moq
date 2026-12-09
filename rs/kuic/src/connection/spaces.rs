@@ -1164,9 +1164,6 @@ impl PendingAcks {
 	}
 
 	/// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
-	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
-	// route inlined as its only caller, which the many-path route's second call moves out of line
-	#[inline(always)]
 	pub(super) fn subtract_below(&mut self, max: u64) {
 		self.ranges.remove(0..(max + 1));
 	}
