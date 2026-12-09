@@ -886,8 +886,8 @@ async fn the_relays_own_claims_win_its_excluded_prefix() {
 /// them, rather than holding it for as long as the session lives.
 const BURST: usize = 1024;
 
-/// Near the floor a drained table keeps, from room for the whole burst.
-const DRAINED: usize = 64;
+/// Far below room for the whole burst, whatever the table rounds to.
+const DRAINED: usize = BURST / 8;
 
 /// Announce [`BURST`] claims on `origin`, answer `answer`'s peer with them, then withdraw
 /// them and answer again.

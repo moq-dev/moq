@@ -18,16 +18,17 @@ pub(crate) trait Shrink {
 	fn sizes(&self) -> (usize, usize);
 
 	/// Reallocate to hold at least `min` entries, if that takes less room.
-	fn reserve_only(&mut self, min: usize);
+	fn shrink_to(&mut self, min: usize);
 }
 
 /// Give back most of `collection`'s capacity once it holds under a quarter of it, keeping
-/// room for it to double again. A reallocation only follows a quarter of the entries
-/// leaving, so calling this after every removal costs amortized O(1).
+/// room for it to double again. Each reallocation at least halves the room, and a hash
+/// table's rounding up to a power of two lets at most two follow each halving of its
+/// entries, so calling this after every removal costs amortized O(1).
 pub(crate) fn shrink(collection: &mut impl Shrink) {
 	let (len, capacity) = collection.sizes();
 	if capacity > FLOOR && len * 4 < capacity {
-		collection.reserve_only((len * 2).max(FLOOR));
+		collection.shrink_to((len * 2).max(FLOOR));
 	}
 }
 
@@ -36,8 +37,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> Shrink for HashMap<K, V, S> {
 		(self.len(), self.capacity())
 	}
 
-	fn reserve_only(&mut self, min: usize) {
-		self.shrink_to(min);
+	fn shrink_to(&mut self, min: usize) {
+		HashMap::shrink_to(self, min);
 	}
 }
 
@@ -46,8 +47,8 @@ impl<T: Eq + Hash, S: BuildHasher> Shrink for HashSet<T, S> {
 		(self.len(), self.capacity())
 	}
 
-	fn reserve_only(&mut self, min: usize) {
-		self.shrink_to(min);
+	fn shrink_to(&mut self, min: usize) {
+		HashSet::shrink_to(self, min);
 	}
 }
 
@@ -56,8 +57,8 @@ impl<T> Shrink for Vec<T> {
 		(self.len(), self.capacity())
 	}
 
-	fn reserve_only(&mut self, min: usize) {
-		self.shrink_to(min);
+	fn shrink_to(&mut self, min: usize) {
+		Vec::shrink_to(self, min);
 	}
 }
 

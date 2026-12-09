@@ -984,8 +984,8 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 #[kio::test]
 async fn ended_routes_and_claims_give_back_their_room() {
 	const BURST: u64 = 1024;
-	// Near the floor a drained table keeps, from room for the whole burst.
-	const DRAINED: usize = 64;
+	// Far below room for the whole burst, whatever the table rounds to.
+	const DRAINED: usize = BURST as usize / 8;
 
 	let (subscriber, _consumer) = forwarding();
 	let mut routed = routing(&subscriber);

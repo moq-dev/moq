@@ -494,14 +494,14 @@ impl Routed {
 	pub(in crate::lite) fn finish(&mut self) {
 		self.finished = true;
 		self.orphan();
-		self.trim();
 		self.stream.finished();
 	}
 
 	/// Leave what the session served in the origin, serving nothing, until another
 	/// session serves it or the node's reader lets it go.
 	fn orphan(&mut self) {
-		for ((origin, path, identity), mut served) in self.served.drain() {
+		// Taken rather than drained, so the table's room goes with it.
+		for ((origin, path, identity), mut served) in std::mem::take(&mut self.served) {
 			// No longer any showing's closest way, so it never holds back a live one.
 			let lane = crate::origin::Lane {
 				primary: false,

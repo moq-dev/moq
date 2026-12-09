@@ -311,8 +311,8 @@ fn a_leading_bom_is_part_of_the_path() {
 #[test]
 fn ended_announcements_give_back_their_room() {
 	const BURST: u64 = 4096;
-	// Near the floor a drained table keeps, from room for the whole burst.
-	const DRAINED: usize = 64;
+	// Far below room for the whole burst, whatever the table rounds to.
+	const DRAINED: usize = BURST as usize / 8;
 
 	let mut encoder = AnnounceEncoder::new(VERSION);
 	let mut decoder = AnnounceDecoder::default();

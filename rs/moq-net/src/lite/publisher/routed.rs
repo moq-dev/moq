@@ -618,11 +618,11 @@ impl Answer {
 		}
 		self.main.mute();
 		self.mounts.clear();
-		self.routes.clear();
 		self.told.clear();
-		self.live.clear();
-		shrink(&mut self.routes);
-		shrink(&mut self.live);
+		// Nothing more is encoded, so what held the claims goes rather than shrinking.
+		self.routes = HashMap::new();
+		self.live = HashMap::new();
+		self.encoder = lite::AnnounceEncoder::new(Version::Lite07);
 	}
 
 	/// The requested prefix the handle-side `path` lies in, and its Prefix ID.
