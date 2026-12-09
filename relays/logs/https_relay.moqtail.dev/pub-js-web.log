@@ -1,22 +1,22 @@
-publishing smoke-js-web-4396-31773.hang (fake camera, vite) to https://relay.moqtail.dev
-[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+publishing smoke-js-web-4608-26520.hang (fake camera, vite) to https://relay.moqtail.dev
 [page] negotiated protocol: moqt-22
 [page] https://relay.moqtail.dev:443 connected via WebTransport
 [page] https://relay.moqtail.dev:443 negotiated ALPN: moqt-22
 [page] peer SETUP options: vars=[0x6=32, 0x8=0, 0x40b54=980118522272201067, 0x40b56=1] bytes=[0x7:22B]
-[page] announced: broadcast=moqtail/ch06 active=true
-[page] announced: broadcast=moqtail/ch03 active=true
-[page] announced: broadcast=smoke-rust-4396-10759.hang active=true
+[page] announced: broadcast=moqtail/ch07 active=true
+[page] announced: broadcast=moqtail/ch07_all active=true
 [page] announced: broadcast=moqtail/testsrc active=true
 [page] announced: broadcast=moqtail/ch00_all active=true
-[page] announced: broadcast=moqtail/ch07 active=true
+[page] announced: broadcast=moqtail/ch01 active=true
 [page] announced: broadcast=moqtail/ch07_vod active=true
+[page] announced: broadcast=moqtail/ch03 active=true
+[page] announced: broadcast=moqtail/ch06 active=true
+[page] announced: broadcast=moqtail/ch04 active=true
+[page] announced: broadcast=moqtail/ch02 active=true
 [page] announced: broadcast=moqtail/ch00 active=true
 [page] announced: broadcast=moqtail/ch05 active=true
-[page] announced: broadcast=moqtail/ch02 active=true
-[page] announced: broadcast=moqtail/ch07_all active=true
-[page] announced: broadcast=moqtail/ch04 active=true
-[page] announced: broadcast=moqtail/ch01 active=true
-[page] publish ok: broadcast=smoke-js-web-4396-31773.hang track=catalog.json
-[page] announced: broadcast=smoke-rust-4396-10759.hang active=false
-[page] publish done: broadcast=smoke-js-web-4396-31773.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4608-8776.hang active=true
+[page] encoding audio {codec: opus, sampleRate: 48000, numberOfChannels: 2, bitrate: 64000, opus: Object}
+[page] publish ok: broadcast=smoke-js-web-4608-26520.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4608-8776.hang active=false
+[page] publish done: broadcast=smoke-js-web-4608-26520.hang track=catalog.json

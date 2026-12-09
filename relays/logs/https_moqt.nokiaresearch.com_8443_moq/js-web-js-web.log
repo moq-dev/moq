@@ -1,12 +1,10 @@
 [page] No available adapters.
 [page] [video] rendering with Canvas2D: no adapter
-[page] https://moqt.nokiaresearch.com:8443 WebTransport not open after 500ms; dialing a second
-[page] Failed to establish a connection to https://moqt.nokiaresearch.com:8443/moq: net::ERR_QUIC_PROTOCOL_ERROR.
 [page] Failed to establish a connection to https://moqt.nokiaresearch.com:8443/moq: net::ERR_QUIC_PROTOCOL_ERROR.
 [page] connection failed, not retrying: Error: no transport connected: WebSocket is disabled for this relay; Opening handshake failed.
-    at http://localhost:40315/assets/index-DyXZtlGF.js:1:530885
-    at async y6 (http://localhost:40315/assets/index-DyXZtlGF.js:1:530744)
-    at async v6 (http://localhost:40315/assets/index-DyXZtlGF.js:1:529333)
-    at async h6 (http://localhost:40315/assets/index-DyXZtlGF.js:1:527918)
-    at async http://localhost:40315/assets/index-DyXZtlGF.js:1:628327
-decoded 0 frames from smoke-js-web-4396-14822.hang (vite)
+    at http://localhost:43327/assets/index-DyXZtlGF.js:1:530885
+    at async y6 (http://localhost:43327/assets/index-DyXZtlGF.js:1:530744)
+    at async v6 (http://localhost:43327/assets/index-DyXZtlGF.js:1:529333)
+    at async h6 (http://localhost:43327/assets/index-DyXZtlGF.js:1:527918)
+    at async http://localhost:43327/assets/index-DyXZtlGF.js:1:628327
+decoded 0 frames from smoke-js-web-4608-5070.hang (vite)
