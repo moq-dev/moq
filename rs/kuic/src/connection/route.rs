@@ -1,4 +1,4 @@
-//! What a connection is compiled for: each [`Route`] is one compiled copy of [`Conn`](super::Conn).
+//! What a connection is compiled for: each [`Route`] is one compiled copy of [`Conn`].
 
 use std::{
 	fmt,
@@ -6,7 +6,11 @@ use std::{
 	ops::{Index, IndexMut},
 };
 
-use super::{Conn, paths::PathState};
+use super::{
+	Conn,
+	paths::PathState,
+	spaces::{NumberSpace, NumberSpaces},
+};
 use crate::path::Id as PathId;
 
 /// What a connection is compiled for; each implementor is one compiled copy
@@ -18,6 +22,8 @@ pub(crate) trait Route: Sized + 'static {
 	type Path: Copy + Eq + fmt::Debug;
 	/// One value per path the route can hold
 	type Paths<T>: Paths<Self::Path, T>;
+	/// How a path keeps its packet number spaces
+	type Spaces: NumberSpaces;
 	/// What only this route keeps for each path
 	type PathState: PathState;
 	/// What only this route keeps for the whole connection
@@ -75,6 +81,7 @@ pub(crate) struct One;
 impl Route for One {
 	type Path = OnlyPath;
 	type Paths<T> = OnePath<T>;
+	type Spaces = [NumberSpace; 3];
 	type PathState = ();
 	type State = OneState;
 	const ZERO: OnlyPath = OnlyPath;

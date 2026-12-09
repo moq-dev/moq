@@ -243,8 +243,6 @@ XL piece).
 
 The remaining children, in merge order (their `Required` links say what
 waits for what):
-[number spaces](/quest/m3/quic-multipath/number-spaces.md) (built in parallel with
-[connection IDs and ack frequency](https://github.com/moq-dev/moq/pull/11159)),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

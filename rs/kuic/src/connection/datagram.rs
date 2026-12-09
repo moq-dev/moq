@@ -95,7 +95,7 @@ impl Datagrams<'_> {
 		// datagrams to suffer avoidable packet loss.
 		// A path the peer issued no connection ID for yet counts the longest it could
 		let cid_len = self.rem_cids.map_or(MAX_CID_SIZE, |cids| cids.active().len());
-		let overhead = self.data.overhead_1rtt(cid_len, None);
+		let overhead = self.data.overhead_1rtt(cid_len, 4);
 		let max_size = Datagram::max_payload((self.path.current_mtu() as usize - overhead) as u64)?;
 		let limit = Datagram::max_payload(self.peer_params.max_datagram_frame_size?.into_inner())?;
 		Some(limit.min(max_size) as usize)

@@ -97,7 +97,7 @@ becoming a remote panic once other paths exist
 ([moq-dev/moq#10452](https://github.com/moq-dev/moq/pull/10452)), the real-TLS rows (`endpoint_tls/*`), and
 the per-path state on the one-path route
 ([the path route](https://github.com/moq-dev/moq/pull/10967),
-[number spaces](/quest/m3/quic-multipath/number-spaces.md), and
+[number spaces](https://github.com/moq-dev/moq/pull/11158), and
 [connection IDs and ack frequency](https://github.com/moq-dev/moq/pull/11159)).
 Delete the PR's own per-path nonce outright: `rs/moq-crypto/src/multipath.rs`,
 the public `moq_crypto::provider::per_path`, and `tests/util.rs` wrapping
@@ -106,6 +106,12 @@ No piece rebuilds them, since kuic calls rustls's standard per-path methods
 (per-path packet protection, [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)) and rind-rustls
 implements them since 0.23.5, so merging `main` leaves them in place without a
 conflict.
+
+Keep `main`'s `sent_with_keys` counting, which
+[number spaces](https://github.com/moq-dev/moq/pull/11158) preserved: every
+packet number allocated counts toward the key phase, a skipped one included.
+`540565525` counts once per packet built, which fires the routine key update
+one packet later for each number skipped in the phase.
 
 What stays here, already built on the PR and reviewed there:
 
@@ -279,10 +285,6 @@ moq-lite change.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [Number spaces on the path](/quest/m3/quic-multipath/number-spaces.md) - the last piece split out of this PR, after the path route, the receive fix, per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), and connection IDs and ack frequency ([moq-dev/moq#11159](https://github.com/moq-dev/moq/pull/11159))
 
 ## Related
 
