@@ -3641,6 +3641,48 @@ test("a read stranded on a route asks it again once the table moves", async () =
 	close();
 });
 
+// Mirrors `a_loss_after_the_table_moved_asks_again_at_once` in rs/moq-net/src/model/front/tests.rs:
+// the route's news can overtake its loss, so a table that moved since the copy was asked is the news
+// the read would wait for, and it asks again at once; a loss with no move since still waits.
+test("a copy that loses its route after the table moved asks it again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// The relay's route news lands before the reset it sent with it.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	await settle();
+	expect(drain(sub)).toEqual([1n]);
+
+	// No move since the read asked again: the next loss waits for one.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
 // Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
 // the table moving toward a cheaper route that has yet to answer is no news for the stranded one.
 for (const answers of [true, false]) {

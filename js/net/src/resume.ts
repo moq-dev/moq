@@ -279,6 +279,12 @@ class Route {
 	 */
 	#stranded?: { source: Source; delivered: boolean };
 	/**
+	 * Whether the table moved since the route last asked a source for a copy. A route's loss can
+	 * arrive after the table moved past it, on another stream than the route news, so a read that
+	 * strands then asks again at once rather than wait. Mirrors the Rust `Track::asked`.
+	 */
+	#moved = false;
+	/**
 	 * The source the front is splicing in while its copy's info is in flight: a short close on the
 	 * serving copy waits for it rather than standing. Mirrors the Rust route's `staged`.
 	 */
@@ -294,6 +300,8 @@ class Route {
 	idle: () => void = () => {};
 	/** Called once a reader subscribes a copy, or moves one onto a new source. */
 	copied: () => void = () => {};
+	/** Called once a read strands after the table already moved, to ask again. */
+	again: () => void = () => {};
 
 	constructor(name: string, meta: boolean) {
 		this.name = name;
@@ -314,6 +322,7 @@ class Route {
 		// A refusal ends the track: no later source continues it, compatible or not.
 		if (this.concluded || this.refusal || this.source === source) return;
 		this.#stranded = undefined;
+		this.#moved = false;
 		this.generation++;
 		// An undelivered source hands over the incumbent it held, not itself.
 		if (!this.incumbent) this.#hold(this.source);
@@ -359,6 +368,7 @@ class Route {
 	/** The front asks `source` to take over, until {@link unstage} settles it. */
 	stage(source: Source): void {
 		this.staged = source;
+		this.#moved = false;
 		this.#bump();
 	}
 
@@ -371,13 +381,20 @@ class Route {
 
 	/**
 	 * A read idles on `source`, which lost the route after its copy `delivered` or not, until the
-	 * table moves: see {@link Front.moved}.
+	 * table moves: see {@link Front.moved}. A table that moved since the route asked already did,
+	 * so the read asks again once the caller is done.
 	 */
 	strand(source: Source, delivered: boolean): void {
 		this.#stranded = { source, delivered };
+		if (this.#moved) queueMicrotask(() => this.again());
 	}
 
-	/** The read idling on a lost route, which the table moving now ends, if any. */
+	/** The table moved for the path while the same route still wins. */
+	moved(): void {
+		this.#moved = true;
+	}
+
+	/** The read idling on a lost route, which the table moving ends, if any. */
 	unstrand(): { source: Source; delivered: boolean } | undefined {
 		const stranded = this.#stranded;
 		this.#stranded = undefined;
@@ -387,6 +404,7 @@ class Route {
 	/** Subscribe every reader afresh to the source that still serves, once its copy failed. */
 	resubscribe(): void {
 		if (!this.source) return;
+		this.#moved = false;
 		this.generation++;
 		this.#bump();
 		for (const reader of [...this.readers]) reader.sync();
@@ -3911,21 +3929,26 @@ export class Front {
 	 * `unstrand` and `refuse_stranded`.
 	 */
 	moved(): void {
+		for (const route of this.#everyRoute()) {
+			route.moved();
+			this.#unstrand(route);
+		}
+	}
+
+	// Ask the serving source again for the read stranded on `route`, if any; see `moved`.
+	#unstrand(route: Route): void {
 		const current = this.#source;
 		if (this.#concluded || !current) return;
-		const lost = current.claimLost();
-		for (const route of this.#everyRoute()) {
-			const stranded = route.unstrand();
-			if (!stranded) continue;
-			if (lost && stranded.source === current && !stranded.delivered) {
-				route.refuse(new StreamError(StreamCode.Unroutable, { message: "unroutable" }));
-				continue;
-			}
-			// Read from the serving source: subscribe afresh. Otherwise the read is on a copy the
-			// serving source replaced, which takes over again as any handover does.
-			if (route.source === current) route.resubscribe();
-			else this.#splice(route, current);
+		const stranded = route.unstrand();
+		if (!stranded) return;
+		if (current.claimLost() && stranded.source === current && !stranded.delivered) {
+			route.refuse(new StreamError(StreamCode.Unroutable, { message: "unroutable" }));
+			return;
 		}
+		// Read from the serving source: subscribe afresh. Otherwise the read is on a copy the
+		// serving source replaced, which takes over again as any handover does.
+		if (route.source === current) route.resubscribe();
+		else this.#splice(route, current);
 	}
 
 	/** Between routes: readers keep what they have and wait for the next one. */
@@ -4321,6 +4344,7 @@ export class Front {
 			this.#watches.get(created)?.wake?.();
 		};
 		created.copied = () => this.#copied.update((n) => n + 1);
+		created.again = () => this.#unstrand(created);
 		routes.set(name, created);
 		// A track whose properties another source already gave is checked like any replacement.
 		if (this.#concluded) created.conclude();

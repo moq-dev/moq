@@ -1111,3 +1111,52 @@ async fn a_track_released_while_announced_ends_every_reader() {
 	assert!(ended(&mut at_r).is_some(), "the next relay's reader ends too");
 	drop(broadcast);
 }
+
+/// `C` reads `live` through the relay `R`, which reaches the publisher `P` over one link. The
+/// link closes and a new one opens after `gap`, for each gap up to past the claim's debounce
+/// and each latency on the link. While `R` shows the claim unavailable, the new link's route
+/// can land just after its debounce ran out: `R`'s front ends, resetting `C`'s subscription
+/// `Unroutable`, and `R` serves the claim again at once. `C` sees the two as one update,
+/// which can arrive on its announce stream before the reset on the subscription's.
+///
+/// Proves the reset after the table moved is the news `C`'s front waits for: no reader on a
+/// relay that never showed the path gone stalls, so each gets every frame once, in order.
+#[kio::test]
+async fn a_route_back_within_its_debounce_strands_no_reader() {
+	for latency in [5, 20, 40, 80] {
+		for gap in (300..1000).step_by(50) {
+			restored_case(Duration::from_millis(latency), Duration::from_millis(gap)).await;
+		}
+	}
+}
+
+async fn restored_case(latency: Duration, gap: Duration) {
+	let [p, r, c] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
+	let p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	let mut options = MockConnectOptions::new(lite07());
+	options.server_publish = Some(r.consume());
+	options.client_subscribe = Some(c.clone());
+	options.latency = Duration::from_millis(20);
+	let _r_c = connect_mock(options).await;
+	let start = kio::clock::now();
+	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut feed = Feed::new(track, start, MESH_STEP);
+	broadcast.announce().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let mut at_c = Watch::new(&c, "live", start);
+	let mut rx = reader(&c, "live", start).await;
+	feed.run(5).await;
+	cut(&p_r);
+	kio::clock::sleep(gap).await;
+	let _p_r = peer_with_latency(lite07(), &p, &r, latency).await;
+	feed.run(30).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+
+	let gone = (at_c.seen().iter()).any(|seen| matches!(seen.kind, Kind::End | Kind::Offline));
+	let live = Liveness::of(&mut rx, &feed);
+	if !gone {
+		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
+	}
+	drop(broadcast);
+}
