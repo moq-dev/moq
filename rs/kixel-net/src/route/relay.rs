@@ -2246,10 +2246,21 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		// Its publisher ended the claim: every copy of it standing now is stale, and this
-		// node's own, taken across a grant from one, ends with it.
+		// node's own, taken across a grant from one, ends with it. Index lost claims by
+		// identity once per batch so mixed batches avoid O(ended * lost) scans.
+		let mut lost_by_id: BTreeMap<&I, Vec<(Path, Of, u64)>> = BTreeMap::new();
+		if !ended.is_empty() {
+			for ((path, identity), of, epoch) in &gone {
+				lost_by_id
+					.entry(identity)
+					.or_default()
+					.push((path.clone(), *of, *epoch));
+			}
+		}
 		let mut restated = Vec::new();
-		for (broadcast, of, epoch) in ended {
-			for held in self.withdraw(&broadcast, of, epoch, &gone) {
+		for (broadcast, of, epoch) in &ended {
+			let lost = lost_by_id.get(&broadcast.1).map_or(&[][..], Vec::as_slice);
+			for held in self.withdraw(broadcast, *of, *epoch, lost) {
 				if self.givers.contains_key(&held) {
 					restated.push((held, Change::Ended));
 				}
@@ -2261,14 +2272,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// Hold back each copy standing now of the claim of `broadcast` its publisher ended,
 	/// `ended`, at no newer than `epoch`, at every path a copy is presented at: at or below
 	/// the ended one's path, lowered by as many segments. Returns the broadcasts where
-	/// any stands. `lost` are the claims the same message lost, each with what it was a
-	/// copy of and its epoch: a copy among them ends with the claim, held back or not.
+	/// any stands. `lost` are the claims of `broadcast`'s identity that the same message
+	/// lost, each with its path, what it was a copy of, and its epoch: a copy among them
+	/// ends with the claim, held back or not.
 	fn withdraw(
 		&mut self,
 		broadcast: &Broadcast<I>,
 		ended: Of,
 		epoch: u64,
-		lost: &[(Broadcast<I>, Of, u64)],
+		lost: &[(Path, Of, u64)],
 	) -> Vec<Broadcast<I>> {
 		let (path, identity) = broadcast;
 		let (announcer, above) = ended;
@@ -2282,8 +2294,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// A copy a neighbour gives is this node's own claim there, unless already held.
 		let mut paths: BTreeSet<Path> = below(&self.claimants, path).map(|(path, _)| path.clone()).collect();
 		// A copy this message lost has no claimant left to find it by.
-		let lost_at = (lost.iter()).filter(|((at, lost), ..)| lost == identity && super::prefix::within(at, path));
-		paths.extend(lost_at.map(|((at, _), ..)| at.clone()));
+		let lost_at = (lost.iter()).filter(|(at, ..)| super::prefix::within(at, path));
+		paths.extend(lost_at.map(|(at, ..)| at.clone()));
 		paths.insert(path.clone());
 		self.count(paths.len());
 		let mut held = Vec::new();
@@ -2293,10 +2305,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let here = (at, identity.clone());
 			// The reader there showed a copy, a claim that stands, or one that went with this
 			// end: a lost claim that was no copy of the ended one waits out the debounce.
-			let other =
-				|(at, by, at_epoch): &(Broadcast<I>, Of, u64)| *at == here && !(*by == of && *at_epoch <= epoch);
-			let lost_copy =
-				|(at, by, at_epoch): &(Broadcast<I>, Of, u64)| *at == here && *by == of && *at_epoch <= epoch;
+			let other = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && !(*by == of && *at_epoch <= epoch);
+			let lost_copy = |(at, by, at_epoch): &(Path, Of, u64)| *at == here.0 && *by == of && *at_epoch <= epoch;
 			let origins: BTreeSet<NodeName> = (self.claimants.get(&here.0).and_then(|claims| claims.get(identity)))
 				.into_iter()
 				.flatten()
@@ -2491,8 +2501,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// Apply several endpoint or scoped-grant batches together, assigning at most one
-	/// revision per changed claimant across them all. Validates every batch before
-	/// mutating `given`/`givers` so an error leaves no half-applied state.
+	/// revision per changed claimant across them all (or up to three revisions on
+	/// simultaneous opposite-direction moves/takeovers between `me` and `me_marked`).
+	/// Validates every batch before mutating `given`/`givers` so an error leaves no
+	/// half-applied state.
 	pub(super) fn adopt_many(
 		&mut self,
 		batches: impl IntoIterator<Item = (N, Vec<(Broadcast<I>, Change<A>)>)>,
@@ -2607,7 +2619,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// Announce the cheapest claim any neighbour gave this node for each broadcast in
 	/// `items`, or withdraw it for its `cause` when none is left, assigning one revision
-	/// per changed claimant (`me` and `me_marked`) across the whole batch.
+	/// per changed claimant (`me` and `me_marked`) across the whole batch (or up to three
+	/// revisions when a batch moves or replaces claims in both directions between `me` and
+	/// `me_marked`, preserving arrival-before-departure).
 	///
 	/// Recomputes from current `givers`, `withdrawn`, and `known` before each claimant
 	/// revision so copies held by `withdraw` during one claimant's `publish` are never

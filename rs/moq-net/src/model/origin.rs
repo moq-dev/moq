@@ -1113,7 +1113,7 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	let Some(other_node) = other.node else {
 		return false;
 	};
-	if !other.live() || !other.available || !other.authorizes(&entry.prefix) {
+	if !other.live() || !other.available || !other.authorizes_subtree() {
 		return false;
 	}
 	// Never let a broader claim suppress a narrower broadcast.
@@ -1765,6 +1765,19 @@ impl RouteEntry {
 	/// grant covers the entry's whole subtree, less what it excludes.
 	fn authorizes(&self, path: &Path) -> bool {
 		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
+	}
+
+	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
+	/// neither `excluded` nor `hidden` overlaps `self.prefix`.
+	fn authorizes_subtree(&self) -> bool {
+		!self
+			.excluded
+			.iter()
+			.any(|excluded| self.prefix.has_prefix(excluded) || excluded.has_prefix(&self.prefix))
+			&& !self
+				.hidden
+				.iter()
+				.any(|head| self.prefix.has_prefix(head) || head.has_prefix(&self.prefix))
 	}
 
 	/// Whether cursors see the entry and requests resolve through it.
@@ -6398,7 +6411,7 @@ enum DominatorKind {
 impl DominatorSummary {
 	fn of(entry: &RouteEntry) -> Option<Self> {
 		let node = entry.node?;
-		if !entry.live() || !entry.available || !entry.authorizes(&entry.prefix) {
+		if !entry.live() || !entry.available || !entry.authorizes_subtree() {
 			return None;
 		}
 		let priority = Reverse(entry.link_priority());

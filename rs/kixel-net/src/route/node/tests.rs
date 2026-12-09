@@ -1546,3 +1546,82 @@ fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
 	}
 	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
 }
+
+/// Singleton `Msg::Announce` messages to a scoped viewer charge 1 unit each (not 2), so
+/// replacing all 600 held identities in one batch stays within `2 * 600 + SLACK`.
+#[test]
+fn poll_overrun_does_not_double_charge_singleton_announces() {
+	let (node, _clock) = node();
+	let viewer = viewer(&node, 1);
+	let waiter = kio::Waiter::noop();
+
+	let old: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("old-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+	let new: Vec<Broadcast> = (0..600)
+		.map(|i| {
+			(
+				Path::new(&format!("s/{i}")).unwrap(),
+				format!("new-{i}").parse().unwrap(),
+			)
+		})
+		.collect();
+
+	node.own_batch(old.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+	while viewer.try_wire().is_some() {}
+
+	// One batch replaces all 600 identities (600 starts + 600 ends = 1,200 singleton
+	// `Msg::Announce` messages <= 2 * 600 + 1,024 = 2,224).
+	node.own_batch(
+		(new.iter().map(|b| (Filing::default(), b.clone(), live(0))))
+			.chain(old.iter().map(|b| (Filing::default(), b.clone(), Change::Ended))),
+	);
+	assert_eq!(
+		viewer.poll_overrun(&waiter),
+		Poll::Pending,
+		"1,200 singleton Announce messages must not double-charge past the 2,224 limit"
+	);
+}
+
+/// Moving A from unmarked to marked and B from marked to unmarked in one batch preserves
+/// arrival-before-departure across three floors: `me` adds B, `me_marked` adds A and
+/// removes B, then `me` removes A.
+#[test]
+fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
+	let (node, _clock) = node();
+	let peer = routing_peer(&node, 1, 2);
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	let a = cast("a");
+	let b = cast("b");
+	node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
+	let _ = claim_batches(&peer);
+
+	node.own_batch([(MARKED, a.clone(), live(0)), (Filing::default(), b.clone(), live(0))]);
+
+	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
+		.filter_map(|msg| match msg {
+			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(msgs.len(), 3);
+	assert_eq!(msgs[0].0, me);
+	assert_eq!(msgs[0].1.len(), 1);
+	assert!(msgs[0].1.iter().any(|(x, c)| *x == b && matches!(c, Change::Live(_))));
+
+	assert_eq!(msgs[1].0, me_marked);
+	assert_eq!(msgs[1].1.len(), 2);
+	assert!(msgs[1].1.iter().any(|(x, c)| *x == a && matches!(c, Change::Live(_))));
+	assert!(msgs[1].1.iter().any(|(x, c)| *x == b && *c == Change::Lost));
+
+	assert_eq!(msgs[2].0, me);
+	assert_eq!(msgs[2].1.len(), 1);
+	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
+}

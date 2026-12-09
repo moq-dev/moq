@@ -223,7 +223,11 @@ struct Outbox {
 impl Outbox {
 	fn weight(msg: &Msg) -> usize {
 		match msg {
-			Msg::Claims { changes, .. } | Msg::Announce { changes } => 1 + changes.len(),
+			// `Msg::Claims` sends a separate `ANNOUNCE_FLOOR` envelope plus its changes;
+			// `Msg::Announce` sends only its changes (at least 1 unit per message so
+			// singleton scoped announces are not charged twice).
+			Msg::Claims { changes, .. } => 1 + changes.len(),
+			Msg::Announce { changes } => changes.len().max(1),
 			_ => 1,
 		}
 	}
@@ -507,8 +511,16 @@ impl Node {
 	}
 
 	/// Apply a batch of the origin's own claim changes under one lock and one flush,
-	/// assigning at most one revision and `ANNOUNCE_FLOOR` per changed claimant.
+	/// assigning at most one revision and `ANNOUNCE_FLOOR` per changed claimant (or up
+	/// to three floors when a single batch moves or replaces claims in both directions
+	/// between `me` and `me_marked`, preserving arrival-before-departure).
 	pub fn own_batch(&self, changes: impl IntoIterator<Item = (Filing, Broadcast, Change)>) {
+		// Consume the caller's iterator before taking the node lock so a lazy iterator
+		// that calls back into `Node` cannot self-deadlock.
+		let changes: Vec<_> = changes.into_iter().collect();
+		if changes.is_empty() {
+			return;
+		}
 		let mut state = self.lock();
 		let now = state.clock.now();
 		state.router.clock(now);

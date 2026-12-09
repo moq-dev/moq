@@ -10170,8 +10170,8 @@ proptest::proptest! {
 		let make_entry = |id: u64, seed: [u8; 8]| -> RouteEntry {
 			let minted = seed[0].is_multiple_of(2);
 			let identity = match minted {
-				true => format!("~{:016x}", u64::from(seed[0] % 4) + 1).parse().unwrap(),
-				false => format!("real-{}", seed[0] % 3).parse().unwrap(),
+				true => crate::identity::decoded(&format!("minted-{}", seed[0] % 4), true).unwrap(),
+				false => crate::identity::decoded(&format!("real-{}", seed[0] % 3), false).unwrap(),
 			};
 			let link = match seed[1] % 3 {
 				0 => Link::Local,
@@ -10203,8 +10203,16 @@ proptest::proptest! {
 				epoch: 0,
 				prefix: prefix.clone(),
 				below: 0,
-				excluded: Arc::from([]),
-				hidden: Arc::from([]),
+				excluded: match seed[4] / 3 % 4 {
+					0 => Arc::from([Path::from_static("a/b/c/private")]),
+					1 => Arc::from([Path::from_static(".stats")]),
+					_ => Arc::from([]),
+				},
+				hidden: match seed[4] / 12 % 4 {
+					0 => Arc::from([Path::from_static("a/b")]),
+					1 => Arc::from([Path::from_static("other")]),
+					_ => Arc::from([]),
+				},
 				hops,
 				cost: Cost::new(u64::from(seed[5] % 4)),
 				auth: None,
@@ -10499,6 +10507,61 @@ async fn own_cursor_dominance_guards_and_offline_withdrawal() {
 			kind: RouteKind::Offline,
 			announce,
 		} if announce.prefix.as_str() == "anon-head"
+	));
+
+	// 6. A lite-07 route that excludes a descendant under its prefix (`room/private`)
+	//    must NOT suppress a legacy transit route at `room`, whereas an unrelated
+	//    exclusion (`.stats`, as on cluster relay links) still suppresses `live/cam`.
+	let _room_e = peer_handle
+		.announce(
+			"room",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("room").await;
+	let _room_l_excluded = peer_handle
+		.exclude("room/private")
+		.unwrap()
+		.announce(
+			"room",
+			RouteInfo::new()
+				.with_identity("real-room-partial".parse().unwrap(), 0)
+				.with_node(Some(node(40)))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.assert_next_wait();
+
+	let _cam_e = peer_handle
+		.announce(
+			"live/cam",
+			RouteInfo::new()
+				.with_identity(crate::identity::minted(), 0)
+				.with_hops(hops_of(&[10]))
+				.with_cost(1),
+		)
+		.unwrap();
+	own.expect_next_active("live/cam").await;
+	let _cam_l_stats = peer_handle
+		.exclude(".stats")
+		.unwrap()
+		.announce(
+			"live/cam",
+			RouteInfo::new()
+				.with_identity("real-cam".parse().unwrap(), 0)
+				.with_node(Some(node(41)))
+				.with_cost(1),
+		)
+		.unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "live/cam"
 	));
 }
 
