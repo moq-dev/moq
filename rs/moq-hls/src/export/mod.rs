@@ -83,6 +83,10 @@ pub use route::{Include, Resource, Route};
 /// permanently empty with nothing to recover it.
 const CATALOG_RETRY_MIN: Duration = Duration::from_millis(250);
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5);
+/// How long an MSF catalog may take to answer once hang was refused, before the subscription
+/// fails and is retried. A publisher answers both at once, so this only bounds one that leaves
+/// the MSF track unanswered.
+const MSF_ANSWER: Duration = Duration::from_secs(1);
 
 /// Export tuning shared across renditions.
 ///
@@ -184,10 +188,13 @@ pub(crate) enum InitialCatalog {
 pub(crate) enum Subscribing {
 	/// Hang has not answered yet; MSF's answer waits for it.
 	Both { hang: catalog::Subscribing<()>, msf: Msf },
-	/// Hang was refused with `refused`, which is the error if MSF is refused too.
+	/// Hang was refused with `refused`, which is the error if MSF is refused too, or has not
+	/// answered by `until`: the caller then retries, so a hang catalog that was refused for a
+	/// moment is asked again.
 	Msf {
 		refused: moq_mux::Error,
 		msf: catalog::Subscribing<()>,
+		until: kio::clock::Sleep,
 	},
 }
 
@@ -223,13 +230,21 @@ impl Subscribing {
 			match std::mem::replace(msf, Msf::Refused) {
 				Msf::Ready(consumer) => return Poll::Ready(Ok(*consumer)),
 				Msf::Refused => return Poll::Ready(Err(refused)),
-				Msf::Asking(msf) => *self = Self::Msf { refused, msf },
+				Msf::Asking(msf) => {
+					let until = kio::clock::sleep(MSF_ANSWER);
+					*self = Self::Msf { refused, msf, until }
+				}
 			}
 		}
-		let Self::Msf { refused, msf } = self else {
+		let Self::Msf { refused, msf, until } = self else {
 			unreachable!("hang was refused above");
 		};
-		Poll::Ready(ready!(msf.poll_ok(waiter)).map_err(|_| refused.clone()))
+		match msf.poll_ok(waiter) {
+			Poll::Ready(Ok(consumer)) => return Poll::Ready(Ok(consumer)),
+			Poll::Ready(Err(_)) => {}
+			Poll::Pending => ready!(waiter.poll_future(std::pin::Pin::new(until))),
+		}
+		Poll::Ready(Err(refused.clone()))
 	}
 }
 
@@ -2309,6 +2324,76 @@ mod tests {
 		let _msf = msf.accept(None);
 		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
 		assert!(answer.expect("the answer wakes the subscription").is_ok());
+	}
+
+	// An MSF catalog that never answers does not hold a refused hang subscription: it fails with
+	// hang's refusal, so the watcher retries hang.
+	#[tokio::test(start_paused = true)]
+	async fn an_unanswered_msf_catalog_gives_up_to_the_hang_refusal() {
+		let (mut subscribing, hang, _msf) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let started = kio::clock::now();
+		let answer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
+		assert!(answer.is_err());
+		assert_eq!(kio::clock::now().saturating_duration_since(started), MSF_ANSWER);
+	}
+
+	// An MSF refusal after hang's ends the subscription at once, without the wait for an answer.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_refusal_after_the_hang_refusal_is_immediate() {
+		let (mut subscribing, hang, msf) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		let started = kio::clock::now();
+		msf.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let answer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
+		assert!(answer.is_err());
+		assert_eq!(kio::clock::now(), started);
+	}
+
+	// A hang catalog refused for a moment is asked again while the MSF track stays unanswered,
+	// and its renditions are followed once it is there.
+	#[tokio::test(start_paused = true)]
+	async fn a_hang_catalog_refused_once_is_retried_past_a_silent_msf_track() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let mut requests = route.broadcast().requests();
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+
+		let hang = requests.requested_track().await.unwrap();
+		let _silent = requests.requested_track().await.unwrap();
+		assert_eq!(hang.name(), hang::Catalog::DEFAULT_NAME);
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+
+		// The retry asks for hang again; MSF is asked again too and still gets no answer.
+		let mut retried = requests.requested_track().await.unwrap();
+		let mut _still_silent = None;
+		if retried.name() != hang::Catalog::DEFAULT_NAME {
+			_still_silent = Some(retried);
+			retried = requests.requested_track().await.unwrap();
+		}
+		let mut snapshot = joined();
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
+		catalog.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
+
+		// The watcher read it: it asks for the rendition's media track.
+		let media = kio::clock::timeout(Duration::from_secs(5), requests.requested_track())
+			.await
+			.expect("the retried hang catalog is read")
+			.unwrap();
+		assert_eq!(media.name(), "video0");
+		assert!(broadcaster.rendition(Kind::Video, "video0").is_some());
 	}
 
 	// With neither catalog the subscription fails with hang's refusal, as it did before MSF was asked.

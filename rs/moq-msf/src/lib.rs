@@ -216,8 +216,9 @@ pub struct Track {
 
 	/// The longest any group of this track lasts (MSF `maxGroupDuration`).
 	///
-	/// Serialized as a JSON number of whole milliseconds.
-	#[serde_as(as = "Option<DurationMilliSeconds<u64, Flexible>>")]
+	/// Serialized as a JSON number of whole milliseconds, rounded up: a maximum must not fall
+	/// below the group it bounds.
+	#[serde_as(as = "Option<CeilMillis>")]
 	pub max_group_duration: Option<Duration>,
 
 	/// Jitter (non-standard extension; not in the MSF/CMSF drafts).
@@ -726,6 +727,22 @@ impl<'de> Deserialize<'de> for Role {
 	}
 }
 
+/// A duration as whole milliseconds, rounded up when written.
+struct CeilMillis;
+
+impl serde_with::SerializeAs<Duration> for CeilMillis {
+	fn serialize_as<S: serde::Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = duration.as_nanos().div_ceil(1_000_000);
+		serializer.serialize_u64(u64::try_from(millis).unwrap_or(u64::MAX))
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, Duration> for CeilMillis {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		DurationMilliSeconds::<u64, Flexible>::deserialize_as(deserializer)
+	}
+}
+
 #[cfg(test)]
 mod test {
 	// Both the string parser and serde's Value path enforce the resolved byte limit.
@@ -1134,6 +1151,17 @@ mod test {
 		let parsed = Catalog::<()>::from_str(json).unwrap();
 		assert_eq!(parsed.tracks[0].max_group_duration, Some(Duration::from_secs(2)));
 		assert!(parsed.to_json().unwrap().contains(r#""maxGroupDuration":2000"#));
+	}
+
+	// A maximum is written rounded up, so it never falls below the group it bounds or becomes zero.
+	#[test]
+	fn max_group_duration_rounds_up() {
+		let mut track = Track::new("video", Packaging::Loc);
+		for (micros, written) in [(2_000_400, 2001), (400, 1), (2_000_000, 2000)] {
+			track.max_group_duration = Some(Duration::from_micros(micros));
+			let json = serde_json::to_string(&track).unwrap();
+			assert!(json.contains(&format!(r#""maxGroupDuration":{written}"#)), "{json}");
+		}
 	}
 
 	#[test]
