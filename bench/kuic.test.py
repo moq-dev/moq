@@ -121,7 +121,8 @@ class Negotiated(unittest.TestCase):
             self.judge({HANDSHAKE: (1000, None), NEGOTIATED: (None, 1100)})
 
     def test_a_removed_negotiated_row_reads_removed(self):
-        row = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (1100, None)})["endpoint_handshake::plaintext_negotiated"]
+        rows = self.judge({HANDSHAKE: (1000, 1000), NEGOTIATED: (1100, None)})
+        row = rows["endpoint_handshake::plaintext_negotiated"]
         self.assertEqual(row.bound, "removed")
         self.assertIsNone(row.paired)
         self.assertFalse(row.miss)

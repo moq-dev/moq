@@ -16170,6 +16170,7 @@ rec {
             features = [
               "lab"
               "_quiesce"
+              "_multipath"
             ];
           }
           {
@@ -16226,6 +16227,7 @@ rec {
           "lab" = [ "kongest/lab" ];
         };
         resolvedDefaultFeatures = [
+          "_multipath"
           "_quiesce"
           "default"
           "fuzz"
