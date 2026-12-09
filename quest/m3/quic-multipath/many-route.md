@@ -12,14 +12,14 @@ path. A connection that did not negotiate multipath sends the same bytes as
 today and runs the one-path route with no multipath layout, within
 [the kuic performance rule](/rs/kuic/AGENTS.md) against this piece's
 merge-base, measured with `Conn<Many>` compiled into every counted bench
-binary. The path limit stays crate-private, set only by kuic's tests and,
+binary that runs connection code. The path limit stays crate-private, set only by kuic's tests and,
 through the `fuzz` feature, its benches; the one public addition is
 `ConfigError::Multipath`, which PR 9897 settled.
 
 ## Plan
 
 Decided 2026-12-09 (maintainer, through the coordinator session, on
-[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206)): ✅ the
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7544188757)): ✅ the
 multipath protocol lands as three pieces, one after another, each [L]: this
 one, then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
 then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
@@ -111,7 +111,10 @@ rind-rustls implements
   the setter for the path limit and a getter beside `kuic::fuzz`'s
   `is_handshaking`, with which `Pair` asserts that each negotiated row's
   connections reached `Conn<Many>`, as the reference does through the
-  public `max_paths`.
+  public `max_paths`. Both are `#[doc(hidden)]`, which cargo-semver-checks
+  leaves out of the public API: `fuzz` is a public feature, so deleting
+  them would otherwise be a break Nightly's `api-diff --deny` refuses
+  if a cut published them first.
 - The connection fuzz target negotiates a limit of one path, except its
   extensions variant: there the client keeps receive timestamps and no
   path limit, and the server sets both, so a multipath relay's `Conn<One>`
@@ -266,7 +269,7 @@ Verify:
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off and with it advertised by one end only (the same
   route), the `endpoint_tls/*` rows included. Confirm that each counted
-  bench binary holds `Conn<Many>`'s symbols, so fat LTO kept it. Report the
+  bench binary that runs connection code holds `Conn<Many>`'s symbols, so fat LTO kept it. Report the
   `*_negotiated` rows against their one-path rows at the head.
 - Its own tests: the route change at authenticated handshake completion,
   with the Finished reordered behind 1-RTT packets, a close queued while
@@ -293,9 +296,9 @@ Verify:
 The outside review covers `replace_inner`'s `unsafe`, promotion in the
 middle of a datagram, the receive timestamps handling, and the 1% count.
 
-Public API: additive, `ConfigError::Multipath` (as PR 9897 settled it),
-plus the path limit's setter and getter under the `fuzz` feature, which the
-last piece deletes. Wire: RFC 10069 negotiation and the frames path 0 needs,
+Public API: additive, `ConfigError::Multipath` (as PR 9897 settled it);
+the path limit's setter and getter under the `fuzz` feature are
+`#[doc(hidden)]`, and the last piece deletes them. Wire: RFC 10069 negotiation and the frames path 0 needs,
 reachable only from kuic's tests and benches, plus PATH_ACK_RECEIVE_TIMESTAMPS
 decoding on a negotiated connection; a connection that did not negotiate
 sends the same bytes.

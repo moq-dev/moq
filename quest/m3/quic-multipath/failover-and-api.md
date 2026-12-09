@@ -56,7 +56,8 @@ Lift from `540565525`:
   Waiting): `pub mod path` (`Id` with `index` and `Display`, `Status`,
   `Local`, `Open`, `State`, `Reason`, `Event`, `OpenError`, `StatusError`,
   `AbandonError`), `transport::Config::max_paths: Option<NonZeroU8>`,
-  `Transmit::local` as a public field, `Connection::{open_path,
+  `Transmit::local` as a public field (how that break lands waits; see
+  Waiting), `Connection::{open_path,
   set_path_status, abandon_path, path_state, paths, max_paths,
   poll_path_event, path_stats}` with `path_stats` per path beside
   `Stats::path`, which stays one aggregate over every path, and the five
@@ -142,7 +143,12 @@ The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the
 property test and fuzz target, and the negotiated budget.
 
-Public API: additive in kuic. Wire: a QUIC transport extension, negotiated
+Public API: additive in kuic, but for `Transmit::local`: `Transmit` is
+exhaustive with only public fields, and kuic 0.1.0 is on crates.io, so a
+new field is a semver break that Nightly's `api-diff --deny` refuses while
+`version.json`'s phase is additive (Waiting). `transport::Config`,
+`FrameStats`, and `ConfigError` are `#[non_exhaustive]`, so their additions
+are not. Wire: a QUIC transport extension, negotiated
 by transport parameter and absent unless both ends opt in; no moq-lite
 change.
 
@@ -158,6 +164,11 @@ change.
 - Maintainer: PR 9897 settled multipath's public kuic API through its reviews: `pub mod path` (`Id`, `Status`, `Local`, `Open`, `State`, `Reason`, `Event`, `OpenError`, `StatusError`, `AbandonError`), `transport::Config::max_paths: Option<NonZeroU8>`, `Transmit::local`, `Connection::{open_path, set_path_status, abandon_path, path_state, paths, max_paths, poll_path_event, path_stats}` (per-path stats beside the aggregate `Stats::path`), five `FrameStats` counters, `ConfigError::Multipath`, and four transport error codes with `From<TransportErrorCode> for VarInt` (the last two land earlier, with the many-path route and the path lifecycle), with a client opening a path once the handshake completes (decided 2026-12-01). Does that shape still stand as this piece publishes it?
   - Keep it as PR 9897 settled it (Recommended) - reviewed in that PR's rounds and by its outside review, and paths on Linux and the platform quests already plan against it
   - Review the shape again in this piece's PR before it turns public - a chance to rename or regroup while nothing outside kuic calls it, at the cost of a design round and possible churn in the quests that plan against it
+
+- Maintainer: PR 9897 settled the local handle as a public field, `Transmit::local`, but `Transmit` (`rs/kuic/src/lib.rs`) is exhaustive with only public fields, and kuic 0.1.0 is on crates.io, so adding any field is a semver break. While `version.json`'s phase is additive, Nightly's `api-diff --deny` refuses it, and AGENTS.md defers in-place changes to the breaking phase. The path lifecycle keeps the handle crate-private beside each `Transmit`, so only this piece meets it. How does it go public?
+  - Add `local` and `#[non_exhaustive]` to `Transmit` as one break, landing this piece in the cycle's breaking phase (Recommended) - the settled shape, and later fields stop being breaks; paths on Linux, which needs the handle, waits for that phase too
+  - Land the rest of this piece additively and the field alone in the breaking phase - multipath turns public sooner, but no driver can send on a second path until the field lands, so it buys little and costs a separate PR
+  - A non-breaking shape, such as a `Connection` method reporting the handle of the last `Transmit` - lands additively now, but splits one datagram's metadata across two calls, a shape the settled API rejected
 
 ## Required
 

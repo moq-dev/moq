@@ -133,7 +133,9 @@ and an outside review of both):
   default).
 - **Landing.** ✅ [the route seam](https://github.com/moq-dev/moq/pull/10049) first,
   as its own PR, then PR 9897 merges `main` and adds the many-path route
-  (rejected: everything in PR 9897; a new PR replacing it). With one route
+  (rejected: everything in PR 9897; a new PR replacing it; superseded by
+  the 2026-12-09 decision below, which rebuilds the rest in three new
+  PRs). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
   [the many-path route](/quest/m3/quic-multipath/many-route.md) verifies the
@@ -242,7 +244,7 @@ lines with the refactor (rejected: one XL piece; the receive fix plus one
 XL piece).
 
 Decided 2026-12-09 (maintainer, through the coordinator session, on
-[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206), from an
+[moq-dev/moq#11206](https://github.com/moq-dev/moq/pull/11206#issuecomment-7544188757), from an
 outside analysis of the XL protocol quest against `main` at `d713dad54`):
 
 - ✅ The protocol splits into three pieces that land one after another,
@@ -256,7 +258,8 @@ outside analysis of the XL protocol quest against `main` at `d713dad54`):
   from `main` on its own quest branch with its head `540565525` as the
   reference (rejected: reusing PR 9897 for the last piece, which inherits
   its XL review floor and a large merge). This supersedes the 2026-12-01
-  decision that PR 9897 stays the final PR.
+  decision that PR 9897 stays the final PR and the 2026-11-30 Landing
+  decision that PR 9897 adds the many-path route.
 - ✅ The many-path route adds a `#[cfg(feature = "fuzz")]` path limit
   setter that the benches use, so `just bench-kuic count` measures
   `Conn<Many>`'s real cost to `Conn<One>` from the first piece, since fat

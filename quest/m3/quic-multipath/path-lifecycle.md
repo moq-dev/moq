@@ -126,10 +126,14 @@ first-PTO failover, the backup policy, and the public path API, which are
   doc says so and points at `path_stats`.
 - A crate-private surface for the tests: `path::{Local, Open, State,
   Reason, OpenError, AbandonError}` without a status,
-  `Connection::{open_path, abandon_path, path_state, paths}`,
-  `Transmit::local` (`None` on the endpoint's four), and `tests/util.rs`'s
-  `ExtraPath`, `add_path`, `sent`, `inbound_from`, and
-  `endpoint_events_only`.
+  `Connection::{open_path, abandon_path, path_state, paths}`, and
+  `tests/util.rs`'s `ExtraPath`, `add_path`, `sent`, `inbound_from`, and
+  `endpoint_events_only`. The crate-private `transmit` returns the path's
+  local handle beside each `Transmit`, which the simulator routes by and
+  the public `poll_transmit` drops, so `Transmit` keeps its shape: it is
+  exhaustive with only public fields and kuic is on crates.io, so any new
+  field is a break Nightly's `api-diff --deny` refuses in the additive
+  phase (failover and the public API settles how it goes public).
 - The config accepts a path limit over one, and `just rs kuic-many` runs
   with `KUIC_TEST_MAX_PATHS=4`; a test that counts frames the extra
   connection IDs change opts out where it says why. Bench `*_negotiated`
@@ -186,8 +190,9 @@ Also from the reference's review, open to review:
   core must assume neither.
 - Bound what a peer can make this end hold by the local path limit:
   paths, path IDs given up, connection IDs per path, queued retirements,
-  and per-path recovery state scale with it and with nothing the peer
-  sends. A path ID returns only once the peer has heard this end's
+  per-path recovery state, and the freed paths waiting to be reported
+  (capped at the limit, dropping the oldest, as the reference does) scale
+  with it and with nothing the peer sends. A path ID returns only once the peer has heard this end's
   PATH_ABANDON, so a peer that ignores those cannot spend IDs faster than it
   hears them.
 
@@ -243,10 +248,7 @@ abandoned paths' ACKs and resends, and key updates across paths.
 
 Public API: additive, as PR 9897 settled: the four abandon codes on
 `TransportErrorCode` and `From<TransportErrorCode> for VarInt`, and
-`Stats::path`'s doc. `Transmit` gains a crate-private `local` field, so
-code outside kuic can no longer build a `Transmit` until failover and the
-public API makes it public (nothing in the workspace does; moq-tokio only
-reads one). Wire: RFC 10069's path frames on a negotiated connection, which
+`Stats::path`'s doc. `Transmit` is unchanged. Wire: RFC 10069's path frames on a negotiated connection, which
 only kuic's tests and benches can negotiate.
 
 ## Hosts
