@@ -174,6 +174,18 @@ first-PTO failover, the backup policy, and the public path API, which are
   `PathState` impl now copies the one-path route's; and `OnlyPath`'s
   `Default`, `Ord`, and `Display` where the many-path route's generic code
   needs them.
+- What holds on the many-path route only while path 0 is the only path,
+  which both bug-hunt reviews of
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208) named:
+  `path_named` and `received_path_abandon` (with its `debug_assert_eq!`)
+  take every path ID within the limit for an open path, where a frame naming
+  one this end has not opened is ignored (RFC 10069 section 4), not indexed
+  into the `PathMap`; `transmit_on`'s `finish_first` indexes the sending
+  path's Handshake space on the strength of the Handshake keys alone, which
+  a client that opens a second path before HANDSHAKE_DONE breaks (index
+  path 0, or `spaces.get`); and `is_probing_packet` counts NEW_CONNECTION_ID, and so
+  PATH_NEW_CONNECTION_ID, as a probing frame, which path validation on
+  another path should revisit.
 
 Until failover ranks paths, the many-path route keeps data on the current
 path while it is open and otherwise moves it to the lowest open path. A
