@@ -55,7 +55,7 @@ Concrete placement checks:
   `quic-multipath`, `transcribe`, `unbounded-groups`, `video-quality`, or
   `m1/audit-ci`, `m1/audit-invariants`) unless its claim has already merged or closed.
 - Move with `quest mv` and verify with `quest check` and `just check`. When
-  moving `quic-multipath/core.md` into `0.22.x`, promote its link in
+  moving `quic-multipath/failover-and-api.md` into `0.22.x`, promote its link in
   `/quest/0.24/quic-multipath-receive-ts.md` from `## Related` to `## Required`.
   Record any skipped epics/quests (and why) in the PR body so the closing sweep
   picks them up cleanly.

@@ -136,7 +136,7 @@ and an outside review of both):
   (rejected: everything in PR 9897; a new PR replacing it). With one route
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
-  [the protocol quest](/quest/m3/quic-multipath/core.md) verifies the
+  [the many-path route](/quest/m3/quic-multipath/many-route.md) verifies the
   instruction cost against its merge-base (hardware counters and relay timing
   run before release and in the planned nightly series, per the 2026-12-08
   decision below).
@@ -192,7 +192,7 @@ outside review proposed the split): the protocol lands as a stack of smaller
 PRs, so multipath arrives stable and secure even if it takes longer.
 
 - ✅ Seven prerequisite quests ahead of
-  [the protocol](/quest/m3/quic-multipath/core.md), each rebuilt fresh from
+  [the protocol](/quest/m3/quic-multipath/many-route.md), each rebuilt fresh from
   `main` with PR 9897's head `540565525` as the reference, not cherry-picked
   (rejected: splitting out only the crypto, frame, and endpoint pieces;
   keeping one PR). PR 9897 stays the final PR and keeps only the many-path
@@ -241,9 +241,33 @@ only because that quest rewrote `process_payload`; it shares about five
 lines with the refactor (rejected: one XL piece; the receive fix plus one
 XL piece).
 
+Decided 2026-12-09 (maintainer, through the coordinator session, from an
+outside analysis of the XL protocol quest against `main` at `d713dad54`):
+
+- ✅ The protocol splits into three pieces that land one after another,
+  each [L]: [the many-path route](/quest/m3/quic-multipath/many-route.md),
+  then [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
+  then [failover and the public API](/quest/m3/quic-multipath/failover-and-api.md)
+  (rejected: two pieces, the second about 4.1k lines; one XL piece of about
+  5.9k lines; four or five pieces, since opening and abandoning a path
+  share every invariant and splitting them forces throwaway stubs).
+- ✅ PR 9897 closes once this plan lands, and each piece is rebuilt fresh
+  from `main` on its own quest branch with its head `540565525` as the
+  reference (rejected: reusing PR 9897 for the last piece, which inherits
+  its XL review floor and a large merge). This supersedes the 2026-12-01
+  decision that PR 9897 stays the final PR.
+- ✅ The many-path route adds a `#[cfg(feature = "fuzz")]` path limit
+  setter that the benches use, so `just bench-kuic count` measures
+  `Conn<Many>`'s real cost to `Conn<One>` from the first piece, since fat
+  LTO would otherwise delete the unreachable `Conn<Many>`; the last piece
+  deletes it when `max_paths` turns public (rejected: first measuring the
+  real cost in the last piece).
+
 The remaining children, in merge order (their `Required` links say what
 waits for what):
-[the protocol](/quest/m3/quic-multipath/core.md),
+[the many-path route](/quest/m3/quic-multipath/many-route.md),
+[the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md),
+[failover and the public API](/quest/m3/quic-multipath/failover-and-api.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
 
