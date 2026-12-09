@@ -47,15 +47,22 @@ const MAX_WRITE: usize = 16 * 1024;
 /// Each side's connection receive window: four of the largest writes.
 const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
-/// Both sides' transport: a receive window a few writes fill, so leases that wait spend it and
-/// the stuck-window eviction runs.
-fn transport(extensions: bool) -> transport::Config {
+/// `side`'s transport: a receive window a few writes fill, so leases that wait spend it and the
+/// stuck-window eviction runs.
+///
+/// Without the extensions both ends negotiate multipath at a limit of one path, so the route
+/// change and the many-path route take the injected and reordered packets. With them the client
+/// asks for receive timestamps, which multipath refuses on a client, and sets no path limit,
+/// while the server sets both, as a multipath relay may: its one-path connections stay fuzzed
+/// with timestamps.
+fn transport(side: Side, extensions: bool) -> transport::Config {
 	let mut transport = transport::Config::default();
 	transport.limits.receive_window = NonZeroU64::new(RECEIVE_WINDOW.into());
 	if extensions {
 		transport.ack_frequency = Some(Default::default());
 		transport.receive_timestamps = std::num::NonZeroU32::new(16);
 	}
+	transport.max_paths = (!extensions || side.is_server()).then_some(std::num::NonZeroU8::MIN);
 	transport
 }
 
@@ -226,13 +233,16 @@ struct Peer {
 	forged_streams: HashSet<StreamId>,
 	/// Payloads of the datagrams a tampered packet this side's connection took carried.
 	forged_datagrams: HashSet<Bytes>,
+	/// Whether its connections negotiate multipath, so RFC 10069's frames decode once the
+	/// handshake completes
+	multipath: bool,
 }
 
 impl Peer {
 	fn new(side: Side, port: u16, extensions: bool) -> Self {
 		let server = side.is_server().then(|| {
 			let mut config = Plaintext::server();
-			config.transport = transport(extensions);
+			config.transport = transport(side, extensions);
 			config
 		});
 		// A fixed seed per side keeps connection IDs and packet number skips stable across
@@ -257,6 +267,7 @@ impl Peer {
 			datagrams_received: HashSet::new(),
 			forged_streams: HashSet::new(),
 			forged_datagrams: HashSet::new(),
+			multipath: !extensions,
 		}
 	}
 
@@ -297,7 +308,10 @@ impl Peer {
 			let Some(len) = packet.payload.len().checked_sub(TAG_LEN) else {
 				continue;
 			};
-			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len), false) else {
+			// With multipath, as the connection decodes once it moved routes: decoding stops at the
+			// first frame it refuses, so a STREAM or DATAGRAM behind an RFC 10069 frame would go
+			// untainted. Before the move the connection reads less, which only skips a check.
+			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len), self.multipath) else {
 				continue;
 			};
 			for frame in frames {
@@ -379,7 +393,7 @@ impl Pair {
 		};
 
 		let mut config = Plaintext::client();
-		config.transport = transport(extensions);
+		config.transport = transport(Side::Client, extensions);
 		let (ch, conn) = pair
 			.client
 			.endpoint

@@ -375,6 +375,78 @@ impl IndexMut<SpaceId> for [NumberSpace; 3] {
 	}
 }
 
+/// A many-path connection's path keeps its own 1-RTT space, and path 0 the handshake's too, boxed
+/// and freed once the handshake is confirmed
+pub(crate) struct Spaces {
+	data: NumberSpace,
+	/// Initial and Handshake, which only path 0 has, and only until both are discarded
+	handshake: Option<Box<[NumberSpace; 2]>>,
+}
+
+impl Spaces {
+	/// Path 0's, taken from a one-path connection's as it moves to the many-path route, with the
+	/// handshake's while their keys are still kept
+	pub(super) fn from_one(spaces: [NumberSpace; 3], handshake: bool) -> Self {
+		let [initial, handshake_space, data] = spaces;
+		Self {
+			data,
+			handshake: handshake.then(|| Box::new([initial, handshake_space])),
+		}
+	}
+}
+
+impl NumberSpaces for Spaces {
+	fn with_handshake(now: Instant) -> Self {
+		Self {
+			data: NumberSpace::new(now),
+			handshake: Some(Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
+		}
+	}
+
+	#[inline]
+	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+		match space {
+			SpaceId::Data => Some(&self.data),
+			_ => self.handshake.as_ref().map(|spaces| &spaces[space as usize]),
+		}
+	}
+
+	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
+		let [initial, handshake] = self.handshake.as_deref_mut()?;
+		Some((initial, handshake))
+	}
+
+	fn end_handshake(&mut self) {
+		self.handshake = None;
+	}
+
+	#[inline]
+	fn has(&self, space: SpaceId) -> bool {
+		space == SpaceId::Data || self.handshake.is_some()
+	}
+}
+
+impl Index<SpaceId> for Spaces {
+	type Output = NumberSpace;
+	#[inline]
+	fn index(&self, space: SpaceId) -> &NumberSpace {
+		match space {
+			SpaceId::Data => &self.data,
+			_ => &self.handshake.as_ref().expect("only path 0 runs the handshake")[space as usize],
+		}
+	}
+}
+
+impl IndexMut<SpaceId> for Spaces {
+	#[inline]
+	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
+		match space {
+			SpaceId::Data => &mut self.data,
+			_ => &mut self.handshake.as_mut().expect("only path 0 runs the handshake")[space as usize],
+		}
+	}
+}
+
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {

@@ -58,6 +58,8 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 	let mut ep = Endpoint::new(config, true).unwrap();
 	let mut dial = Plaintext::client();
 	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));
+	// Multipath refuses zero-length CIDs, whatever path limit the tests give every config
+	dial.transport.max_paths = None;
 	let (handle, mut conn) = ep
 		.connect(
 			Instant::ZERO,

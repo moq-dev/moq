@@ -868,6 +868,26 @@ pub(super) fn client_config() -> client::Config {
 	cfg
 }
 
+/// Keep `transport` on one path whatever path limit `just rs kuic-many` gives every test, for a
+/// test that multipath refuses (`ConfigError::Multipath`), which says why where it calls this
+pub(super) fn one_path(transport: &mut transport::Config) {
+	transport.max_paths = None;
+}
+
+/// A server config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	one_path(&mut config.transport);
+	config
+}
+
+/// A client config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	one_path(&mut config.transport);
+	config
+}
+
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	let transport = transport::Config {

@@ -60,6 +60,7 @@ pub use datagram::Datagrams;
 mod keep_alive;
 
 mod mtud;
+mod multipath;
 pub mod mux;
 
 mod packet_builder;
@@ -77,7 +78,7 @@ use qlog::QlogSink;
 mod rate;
 
 mod route;
-use route::{One, Paths, Route};
+use route::{Many, One, Paths, Route};
 
 mod forward;
 
@@ -163,8 +164,16 @@ pub struct Connection {
 }
 
 /// The connection compiled for its route
+///
+/// The one-path route sits inline, as the drivers hold [`Connection`] by value; the many-path
+/// route is boxed, as only a connection that negotiated multipath pays for it.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the one-path route stays inline (moq-dev/moq#10049): boxing it cost allocator time on seven counted rows"
+)]
 enum Inner {
 	One(Conn<One>),
+	Many(Box<Conn<Many>>),
 }
 
 /// A connection's state and logic, compiled once per [`Route`]
@@ -242,8 +251,6 @@ pub(crate) struct Conn<R: Route> {
 	/// Authenticated 1-RTT packets that arrived before the handshake completed, to be processed
 	/// once it has
 	early_1rtt: Vec<EarlyPacket>,
-	/// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
-	packet_number_filter: PacketNumberFilter,
 
 	//
 	// ACK frequency
@@ -310,6 +317,22 @@ impl<R: Route> Conn<R> {
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
 		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
+		// Drawn in this order, which the packets a connection sends depend on
+		// A small initial key phase size ensures peers that don't handle key updates correctly
+		// fail sooner rather than later. It's okay for both peers to do this, as the first one
+		// to perform an update will reset the other's key phase size in `update_keys`, and a
+		// simultaneous key update by both is just like a regular key update with a really fast
+		// response. Inspired by quic-go's similar behavior of performing the first key update
+		// at the 100th short-header packet.
+		let key_phase_size = rng.random_range(10..1000);
+		let spin_enabled = config.allow_spin && rng.random_ratio(7, 8);
+		#[cfg(test)]
+		let packet_number_filter = match config.deterministic_packet_numbers {
+			false => PacketNumberFilter::new(&mut rng),
+			true => PacketNumberFilter::disabled(),
+		};
+		#[cfg(not(test))]
+		let packet_number_filter = PacketNumberFilter::new(&mut rng);
 		let mut this = Self {
 			route: R::state(),
 			grease_quic_bit,
@@ -317,7 +340,12 @@ impl<R: Route> Conn<R> {
 			crypto,
 			handshake_cid: loc_cid,
 			rem_handshake_cid: rem_cid,
-			paths: R::Paths::new(Path::new(path, R::Spaces::with_handshake(now), R::PathState::new(now))),
+			paths: R::Paths::new(Path::new(
+				path,
+				R::Spaces::with_handshake(now),
+				packet_number_filter,
+				R::PathState::new(now),
+			)),
 			cids: R::Paths::new(Cids {
 				local: CidState::new(
 					local_cid_len,
@@ -332,20 +360,14 @@ impl<R: Route> Conn<R> {
 			state,
 			side: connection_side,
 			key_phase: false,
-			// A small initial key phase size ensures peers that don't handle key updates correctly
-			// fail sooner rather than later. It's okay for both peers to do this, as the first one
-			// to perform an update will reset the other's key phase size in `update_keys`, and a
-			// simultaneous key update by both is just like a regular key update with a really fast
-			// response. Inspired by quic-go's similar behavior of performing the first key update
-			// at the 100th short-header packet.
-			key_phase_size: rng.random_range(10..1000),
+			key_phase_size,
 			peer_params: TransportParameters::default(),
 			orig_rem_cid: rem_cid,
 			initial_dst_cid: init_cid,
 			retry_src_cid: None,
 			endpoint_events: VecDeque::new(),
 			draining_reported: false,
-			spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
+			spin_enabled,
 			spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
 			highest_space: SpaceId::Initial,
 			prev_crypto: None,
@@ -361,13 +383,6 @@ impl<R: Route> Conn<R> {
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
-			#[cfg(test)]
-			packet_number_filter: match config.deterministic_packet_numbers {
-				false => PacketNumberFilter::new(&mut rng),
-				true => PacketNumberFilter::disabled(),
-			},
-			#[cfg(not(test))]
-			packet_number_filter: PacketNumberFilter::new(&mut rng),
 
 			ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
 
@@ -655,7 +670,8 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 
-			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let p = &self.paths[path];
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 			let has_ack_eliciting_data = self.can_send_1rtt(
 				path,
 				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
@@ -766,7 +782,8 @@ impl<R: Route> Conn<R> {
 			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
-			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let p = &self.paths[path];
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 
 			// Is there data or a close message to send in this space?
@@ -1531,17 +1548,22 @@ impl<R: Route> Conn<R> {
 		self.paths[path].data.rtt.get() + self.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
 	}
 
-	pub fn handle_event(&mut self, event: ConnectionEvent) {
+	/// Handle an event from the endpoint, returning the rest of a datagram whose packet completed
+	/// the handshake having negotiated multipath, which the many-path route handles
+	pub(crate) fn handle_event(&mut self, event: ConnectionEvent) -> Option<Promote> {
 		use ConnectionEventInner::*;
 		match event.0 {
 			// The endpoint routes this connection only path 0's datagrams as events of their own
 			Datagram(datagram) => self.handle_datagram(R::ZERO, datagram),
-			Other(event) => self.handle_other(*event),
+			Other(event) => {
+				self.handle_other(*event);
+				None
+			}
 		}
 	}
 
 	/// Handle a datagram whose first packet named a connection ID of `path`
-	fn handle_datagram(&mut self, path: R::Path, datagram: DatagramConnectionEvent) {
+	fn handle_datagram(&mut self, path: R::Path, datagram: DatagramConnectionEvent) -> Option<Promote> {
 		let DatagramConnectionEvent {
 			now,
 			arrival,
@@ -1555,14 +1577,14 @@ impl<R: Route> Conn<R> {
 		// and its ACKs would fold the stop into the RTT and so into 3 * PTO.
 		if self.timers.is_expired(Timer::Idle, now) {
 			self.handle_timeout(now);
-			return;
+			return None;
 		}
 		// If this packet could initiate a migration and we're a client or a server that forbids
 		// migration, drop the datagram. This could be relaxed to heuristically permit
 		// NAT-rebinding-like migration.
 		if remote != self.paths[path].data.remote && !self.side.remote_may_migrate() {
 			trace!("discarding packet from unrecognized peer {}", remote);
-			return;
+			return None;
 		}
 
 		let was_anti_amplification_blocked = self.paths[path].data.anti_amplification_blocked(1);
@@ -1573,19 +1595,42 @@ impl<R: Route> Conn<R> {
 
 		// Coalesced packets share the datagram's arrival
 		self.arrival = arrival;
-		self.handle_decode(now, path, remote, ecn, first_decode);
+		let step = self.handle_decode(now, path, remote, ecn, first_decode);
 		// The path's current 4-tuple might have changed inside `handle_decode`, since the packet
 		// could have triggered a migration. Make sure the data received is accounted for the most
 		// recent one by reading it after `handle_decode`.
 		let data = &mut self.paths[path].data;
 		data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
 
-		if let Some(data) = remaining {
-			self.stats.udp_rx.bytes += data.len() as u64;
-			self.handle_coalesced(now, path, remote, ecn, data);
-		}
+		let rest = match step {
+			Step::Promote => Some(remaining),
+			Step::Next => remaining.and_then(|data| {
+				self.stats.udp_rx.bytes += data.len() as u64;
+				let rest = self.handle_coalesced(now, path, remote, ecn, data);
+				// What follows the packet that changed routes counts once the new route reads it
+				if let Some(Some(tail)) = &rest {
+					self.stats.udp_rx.bytes -= tail.len() as u64;
+				}
+				rest
+			}),
+		};
 		self.arrival = None;
+		if let Some(rest) = rest {
+			return Some(Promote {
+				now,
+				arrival,
+				remote,
+				ecn,
+				rest,
+				was_anti_amplification_blocked,
+			});
+		}
+		self.end_datagram(now, path, was_anti_amplification_blocked);
+		None
+	}
 
+	/// The accounting after a datagram's packets, received on `path`
+	fn end_datagram(&mut self, now: Instant, path: R::Path, was_anti_amplification_blocked: bool) {
 		let p = &mut self.paths[path];
 		self.qlog
 			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
@@ -2090,7 +2135,7 @@ impl<R: Route> Conn<R> {
 		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
 		let mut newly_acked = ArrayRangeSet::new();
 		for range in ack.iter() {
-			self.packet_number_filter.check_ack(space, range.clone())?;
+			self.paths[path].packet_number_filter.check_ack(space, range.clone())?;
 			for (pn, _) in self.paths[path].spaces[space].sent_packets.range(range) {
 				newly_acked.insert_one(pn);
 			}
@@ -3111,6 +3156,8 @@ impl<R: Route> Conn<R> {
 		self.set_loss_detection_timer(now, path)
 	}
 
+	/// Handle the packets coalesced after a datagram's first, returning what follows the one that
+	/// completed the handshake having negotiated multipath, which the many-path route handles
 	fn handle_coalesced(
 		&mut self,
 		now: Instant,
@@ -3118,7 +3165,7 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		data: BytesMut,
-	) {
+	) -> Option<Option<BytesMut>> {
 		self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
 		let mut remaining = Some(data);
 		while let Some(data) = remaining {
@@ -3129,14 +3176,22 @@ impl<R: Route> Conn<R> {
 			) {
 				Ok((partial_decode, rest)) => {
 					remaining = rest;
-					self.handle_decode(now, path, remote, ecn, partial_decode);
+					if let Step::Promote = self.handle_decode(now, path, remote, ecn, partial_decode) {
+						// What follows counts once the new route reads it
+						if let Some(tail) = &remaining {
+							let data = &mut self.paths[path].data;
+							data.total_recvd = data.total_recvd.saturating_sub(tail.len() as u64);
+						}
+						return Some(remaining);
+					}
 				}
 				Err(e) => {
 					trace!("malformed header: {}", e);
-					return;
+					return None;
 				}
 			}
 		}
+		None
 	}
 
 	fn handle_decode(
@@ -3146,7 +3201,7 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		partial_decode: PartialDecode,
-	) {
+	) -> Step {
 		// A server's Handshake or 1-RTT packet before its ServerHello means an Initial of its was
 		// lost
 		if self.side.is_client()
@@ -3157,10 +3212,9 @@ impl<R: Route> Conn<R> {
 		{
 			self.recover_crypto_early(now, path, Missing::Theirs);
 		}
-		if let Some(decoded) =
-			packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path))
-		{
-			self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset);
+		match packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path)) {
+			Some(decoded) => self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset),
+			None => Step::Next,
 		}
 	}
 
@@ -3172,7 +3226,7 @@ impl<R: Route> Conn<R> {
 		ecn: Option<EcnCodepoint>,
 		packet: Option<Packet>,
 		stateless_reset: bool,
-	) {
+	) -> Step {
 		self.stats.udp_rx.ios += 1;
 		if let Some(packet) = &packet {
 			trace!(
@@ -3186,9 +3240,10 @@ impl<R: Route> Conn<R> {
 
 		if self.is_handshaking() && remote != self.paths[path].data.remote {
 			debug!("discarding packet with unexpected remote during handshake");
-			return;
+			return Step::Next;
 		}
 
+		let handshaking = self.state.is_handshake();
 		let was_closed = self.state.is_closed();
 		let was_drained = self.state.is_drained();
 
@@ -3220,7 +3275,7 @@ impl<R: Route> Conn<R> {
 				if self.authentication_failures > integrity_limit {
 					Err(TransportError::AEAD_LIMIT_REACHED("integrity limit violated").into())
 				} else {
-					return;
+					return Step::Next;
 				}
 			}
 			Ok((packet, number)) => {
@@ -3233,7 +3288,7 @@ impl<R: Route> Conn<R> {
 				let is_duplicate = |n| self.paths[path].spaces[packet.header.space()].dedup.insert(n);
 				if number.is_some_and(is_duplicate) {
 					debug!("discarding possible duplicate packet");
-					return;
+					return Step::Next;
 				} else if self.state.is_handshake() && packet.header.is_short() {
 					// A server has 1-RTT keys before the handshake completes, but must not
 					// process 1-RTT packets until it does (RFC 9001 section 5.7). A client's
@@ -3258,7 +3313,7 @@ impl<R: Route> Conn<R> {
 					} else {
 						trace!("dropping short packet during handshake");
 					}
-					return;
+					return Step::Next;
 				} else {
 					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
 						&& let State::Handshake(hs) = &self.state
@@ -3269,7 +3324,7 @@ impl<R: Route> Conn<R> {
 						// packets can be spoofed, so we discard rather than killing the
 						// connection.
 						warn!("discarding Initial with invalid retry token");
-						return;
+						return Step::Next;
 					}
 
 					self.process_authenticated_packet(now, path, remote, ecn, number, packet)
@@ -3279,27 +3334,88 @@ impl<R: Route> Conn<R> {
 
 		self.finish_packet(now, path, remote, result, was_closed, was_drained);
 
-		if !self.state.is_handshake() {
-			// The handshake is over. Process the 1-RTT packets that arrived during it, in order.
-			for early in mem::take(&mut self.early_1rtt) {
-				if self.state.is_closed() {
-					break;
+		// The handshake completed on this packet, which is authenticated: the one place a
+		// connection becomes established
+		if handshaking && !self.state.is_handshake() {
+			if self.state.is_established() && self.negotiated_multipath() {
+				match R::many(self) {
+					// The rest waits for the many-path route, so this one never sees a multipath frame
+					None => return Step::Promote,
+					Some(conn) => conn.start_multipath(),
 				}
-				let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
-				trace!("processing short packet buffered during handshake");
-				let was_closed = self.state.is_closed();
-				let was_drained = self.state.is_drained();
-				let result = self.process_authenticated_packet(
-					now,
-					path,
-					early.remote,
-					early.ecn,
-					Some(early.number),
-					early.packet,
-				);
-				self.finish_packet(now, path, early.remote, result, was_closed, was_drained);
 			}
+			self.replay_early_1rtt(now);
 		}
+		Step::Next
+	}
+
+	/// Process the 1-RTT packets that arrived during the handshake, in order, now it is over
+	fn replay_early_1rtt(&mut self, now: Instant) {
+		for early in mem::take(&mut self.early_1rtt) {
+			if self.state.is_closed() {
+				break;
+			}
+			let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
+			trace!("processing short packet buffered during handshake");
+			let was_closed = self.state.is_closed();
+			let was_drained = self.state.is_drained();
+			// Only path 0 runs during the handshake
+			let result = self.process_authenticated_packet(
+				now,
+				R::ZERO,
+				early.remote,
+				early.ecn,
+				Some(early.number),
+				early.packet,
+			);
+			self.finish_packet(now, R::ZERO, early.remote, result, was_closed, was_drained);
+		}
+	}
+
+	/// Whether both ends set a path limit, so the connection runs the many-path route once the
+	/// handshake completes
+	fn negotiated_multipath(&self) -> bool {
+		self.config.max_paths.is_some() && self.peer_params.initial_max_path_id.is_some()
+	}
+
+	/// Whether RFC 10069's frames decode, which they do once the extension started
+	#[inline(always)]
+	fn multipath_frames(&self) -> bool {
+		R::many_ref(self).is_some_and(|conn| conn.route.multipath.is_some())
+	}
+
+	/// The path a frame names, which only decodes on the many-path route
+	fn path_named(&self, id: VarInt) -> Result<R::Path, TransportError> {
+		let conn = R::many_ref(self).ok_or(TransportError::PROTOCOL_VIOLATION("multipath frame without multipath"))?;
+		Ok(R::path(conn.frame_path(id)?).expect("the many-path route names every path"))
+	}
+
+	/// The connection a multipath frame arrived on, which only decodes on the many-path route
+	fn multipath_conn(conn: Option<&mut Conn<Many>>) -> Result<&mut Conn<Many>, TransportError> {
+		conn.ok_or(TransportError::PROTOCOL_VIOLATION("multipath frame without multipath"))
+	}
+
+	/// Handle what a datagram held past the packet that completed the handshake, now the
+	/// connection moved to this route, finishing as [`Self::handle_datagram`] would have
+	pub(crate) fn resume(&mut self, promote: Promote) {
+		let Promote {
+			now,
+			arrival,
+			remote,
+			ecn,
+			rest,
+			was_anti_amplification_blocked,
+		} = promote;
+		// Coalesced packets share the datagram's arrival, as the buffered ones handled with it do
+		self.arrival = arrival;
+		self.replay_early_1rtt(now);
+		if let Some(data) = rest {
+			self.stats.udp_rx.bytes += data.len() as u64;
+			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data);
+			debug_assert!(promoted.is_none(), "the handshake completes once");
+		}
+		self.arrival = None;
+		self.end_datagram(now, R::ZERO, was_anti_amplification_blocked);
 	}
 
 	/// Process a packet that has been decrypted and authenticated
@@ -3417,7 +3533,7 @@ impl<R: Route> Conn<R> {
 			}
 			State::Closed(closed) => {
 				let send_close = closed.send_close;
-				for result in frame::Iter::new(packet.payload.freeze(), false)? {
+				for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 					let frame = match result {
 						Ok(frame) => frame,
 						Err(err) => {
@@ -3642,7 +3758,9 @@ impl<R: Route> Conn<R> {
 		let read = self.spaces[space].crypto_stream.bytes_read();
 		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
-		for result in frame::Iter::new(packet.payload.freeze(), false)? {
+		// RFC 10069 section 4 refuses its frames outside 1-RTT packets: decoded, they fall to the
+		// catch-all below, rather than read as unknown types
+		for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 			let frame = result?;
 			let span = match frame {
 				Frame::Padding => continue,
@@ -3728,7 +3846,7 @@ impl<R: Route> Conn<R> {
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload, false)?;
+		let mut frames = frame::Iter::new(payload, self.multipath_frames())?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
 			let span = match frame {
@@ -3779,7 +3897,8 @@ impl<R: Route> Conn<R> {
 					{
 						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
 					}
-					self.on_ack_received(now, path, SpaceId::Data, ack)?;
+					// Path 0's, whichever path it came on (RFC 10069 section 2.3)
+					self.on_ack_received(now, R::ZERO, SpaceId::Data, ack)?;
 				}
 				Frame::Padding | Frame::Ping => {}
 				Frame::Close(reason) => {
@@ -3847,16 +3966,27 @@ impl<R: Route> Conn<R> {
 							.push((id, reliable_size));
 					}
 				}
-				Frame::RetireConnectionId(frame::RetireConnectionId { path: None, sequence }) => {
-					self.received_retire_cid(now, R::ZERO, sequence)?;
+				// RFC 10069's PATH_ forms name the path, which ours never do for path 0 but a peer's
+				// may; the RFC 9000 forms are path 0's (section 3.2)
+				Frame::RetireConnectionId(frame::RetireConnectionId { path, sequence }) => {
+					let retired = match path {
+						None => R::ZERO,
+						Some(id) => self.path_named(id)?,
+					};
+					self.received_retire_cid(now, retired, sequence)?;
 				}
-				Frame::NewConnectionId(frame @ NewConnectionId { path: None, .. }) => {
+				Frame::NewConnectionId(frame) => {
 					trace!(
+						path = ?frame.path,
 						sequence = frame.sequence,
 						id = %frame.id,
 						retire_prior_to = frame.retire_prior_to,
 					);
-					self.received_new_cid(R::ZERO, frame)?;
+					let issued = match frame.path {
+						None => R::ZERO,
+						Some(id) => self.path_named(id)?,
+					};
+					self.received_new_cid(issued, frame)?;
 				}
 				Frame::NewToken(NewToken { token }) => {
 					let ConnectionSide::Client {
@@ -3934,18 +4064,39 @@ impl<R: Route> Conn<R> {
 					self.streams.waits.confirmed();
 					trace!("handshake confirmed");
 				}
-				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
-				// matching it (see `Frame`).
-				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
-				Frame::PathAbandon(_)
-				| Frame::PathStatus(_)
-				| Frame::MaxPathId(_)
-				| Frame::PathsBlocked(_)
-				| Frame::PathCidsBlocked { .. }
-				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
-				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					return Err(multipath_frame(frame.ty()));
+				// `frame::Iter` decodes RFC 10069's frames only on a connection that negotiated
+				// multipath, which runs the many-path route by then. PATH_ACK needs dropping, so its
+				// arm moves it out (see `Frame`).
+				Frame::PathAck(ack) => {
+					// Its receive timestamps, like an ACK's, only to an end that asked for them. Their
+					// deltas are dropped until per-path timestamps land.
+					if ack.timestamps && self.config.receive_timestamps.is_none() {
+						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
+					}
+					let acked = self.path_named(ack.path)?;
+					self.on_ack_received(now, acked, SpaceId::Data, ack.into())?;
+				}
+				Frame::PathAbandon(frame) => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let abandoned = conn.frame_path(frame.path)?;
+					conn.received_path_abandon(abandoned)?;
+				}
+				Frame::PathStatus(frame) => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let path = conn.frame_path(frame.path)?;
+					conn.received_path_status(path, frame.sequence, frame.status);
+				}
+				Frame::MaxPathId(max) => Self::multipath_conn(R::many(self))?.received_max_path_id(max)?,
+				Frame::PathsBlocked(max) => {
+					// Informational: this end raises its limit as the path lifecycle frees paths,
+					// whatever the peer asks (RFC 10069 section 4.7)
+					Self::multipath_conn(R::many(self))?.frame_path(max)?;
+					debug!(%max, "peer is blocked opening paths");
+				}
+				Frame::PathCidsBlocked { path: blocked, next } => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let blocked = conn.frame_path(blocked)?;
+					conn.received_path_cids_blocked(blocked, next)?;
 				}
 			}
 		}
@@ -4684,6 +4835,16 @@ impl<R: Route> Conn<R> {
 		{
 			return Err(TransportError::TRANSPORT_PARAMETER_ERROR("CID authentication failure"));
 		}
+		// RFC 10069 section 2.1: paths need connection IDs to tell them apart. An end that keeps
+		// one path ignores the parameter, as it would any unknown one.
+		if self.config.max_paths.is_some()
+			&& params.initial_max_path_id.is_some()
+			&& params.initial_src_cid.is_none_or(|cid| cid.is_empty())
+		{
+			return Err(TransportError::PROTOCOL_VIOLATION(
+				"initial_max_path_id with an empty connection ID",
+			));
+		}
 
 		self.set_peer_params(params);
 
@@ -4850,8 +5011,8 @@ impl<R: Route> Conn<R> {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn largest_received(&self, space: SpaceId) -> u64 {
-		self.paths[R::data_path(self)].spaces[space].rx_packet
+	pub(crate) fn largest_received(&self, space: SpaceId) -> Option<u64> {
+		Some(self.paths[R::data_path(self)].spaces.get(space)?.rx_packet)
 	}
 
 	#[cfg(test)]
@@ -4930,7 +5091,9 @@ impl<R: Route> Conn<R> {
 			window: self.paths[path].data.congestion.window(),
 			in_flight: self.paths[path].data.in_flight.bytes,
 			probing: self.paths[path].keep_alive_probe
-				|| SpaceId::iter().any(|space| self.paths[path].spaces[space].loss_probes > 0),
+				|| SpaceId::iter()
+					.filter_map(|space| self.paths[path].spaces.get(space))
+					.any(|space| space.loss_probes > 0),
 			probes: self.paths[path].stats.sent_plpmtud_probes + self.paths[path].stats.sent_bandwidth_probes,
 		}
 	}
@@ -5397,6 +5560,29 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
 
+/// What a packet's handling leaves for the datagram it came in
+#[must_use]
+enum Step {
+	/// Its next packet, if any
+	Next,
+	/// This packet completed the handshake having negotiated multipath: the rest waits until the
+	/// connection moves to the many-path route
+	Promote,
+}
+
+/// The rest of a datagram whose packet completed the handshake having negotiated multipath,
+/// which [`Connection`] hands the connection once it moved to the many-path route
+#[must_use]
+pub(crate) struct Promote {
+	now: Instant,
+	arrival: Option<Instant>,
+	remote: SocketAddr,
+	ecn: Option<EcnCodepoint>,
+	/// The packets coalesced after that one
+	rest: Option<BytesMut>,
+	was_anti_amplification_blocked: bool,
+}
+
 /// An authenticated 1-RTT packet received before the handshake completed
 struct EarlyPacket {
 	remote: SocketAddr,
@@ -5447,17 +5633,6 @@ fn min_packet_space(space: SpaceId) -> usize {
 		SpaceId::Data => MIN_SHORT_PACKET_SPACE,
 		SpaceId::Initial | SpaceId::Handshake => MIN_PACKET_SPACE,
 	}
-}
-
-/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
-///
-/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
-#[cold]
-#[inline(never)]
-fn multipath_frame(ty: frame::FrameType) -> TransportError {
-	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-	err.frame = Some(ty);
-	err
 }
 
 /// Largest amount of space that could be occupied by a Handshake packet's header

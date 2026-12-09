@@ -191,7 +191,7 @@ fn version_negotiate_client() {
 	let _guard = subscribe();
 	let server_addr = "[::2]:7890".parse().unwrap();
 	// Configure client to use empty CIDs so we can easily hardcode a server version negotiation
-	// packet
+	// packet, which multipath refuses
 	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
 		|| Box::new(RandomConnectionIdGenerator::new(0));
 	let mut client = Endpoint::new(
@@ -206,7 +206,7 @@ fn version_negotiate_client() {
 		.connect(
 			Instant::now(),
 			Dial {
-				config: &client_config(),
+				config: &one_path_client_config(),
 				remote: server_addr,
 				server_name: "localhost",
 			},
@@ -1339,9 +1339,10 @@ fn an_initial_past_the_per_attempt_limit_is_dropped() {
 #[test]
 fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 	let _guard = subscribe();
+	// Multipath refuses zero-length CIDs
 	let server = Endpoint::new(
 		endpoint::Config {
-			server: Some(server_config()),
+			server: Some(one_path_server_config()),
 			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 			..Default::default()
 		},
@@ -1372,7 +1373,8 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let _guard = subscribe();
 	let limit = 64 << 10;
-	let mut server_config = server_config();
+	// Multipath refuses zero-length CIDs
+	let mut server_config = one_path_server_config();
 	server_config.incoming_buffer_size = limit;
 	let server = Endpoint::new(
 		endpoint::Config {
@@ -2755,14 +2757,15 @@ fn zero_length_cid() {
 	let _guard = subscribe();
 	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
 		|| Box::new(RandomConnectionIdGenerator::new(0));
+	// Multipath refuses zero-length CIDs
 	let mut pair = Pair::new(
 		endpoint::Config {
 			cid_generator: Some(Arc::new(cid_generator_factory)),
 			..endpoint::Config::default()
 		},
-		server_config(),
+		one_path_server_config(),
 	);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
 	// Ensure we can reconnect after a previous connection is cleaned up
 	info!("closing");
 	pair.client
@@ -2776,7 +2779,7 @@ fn zero_length_cid() {
 		.get_mut(&server_ch)
 		.unwrap()
 		.close(pair.time, VarInt(42), String::new());
-	pair.connect();
+	pair.connect_with(one_path_client_config());
 }
 
 #[test]
@@ -4272,7 +4275,8 @@ fn early_handshake_done_drops_initial_keys() {
 	pair.client.receive_only(now, server);
 	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
 
-	// An Initial PING the client still held keys for would be read
+	// An Initial PING the client still held keys for would be read. The many-path route drops the
+	// space with its keys, so it has none to read it into.
 	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
 	let ping = pair
 		.server_conn_mut(server_ch)
@@ -4339,9 +4343,14 @@ fn probe_through_outage(
 
 /// Connect `pair` over a 20 ms RTT, the client's last packet a PING whose ACK it has, so no
 /// packet the server sends after it acknowledges anything new
-fn settled_pair(mut pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn settled_pair(pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	settled_pair_with(pair, client_config())
+}
+
+/// [`settled_pair`], the client dialing with `config`
+fn settled_pair_with(mut pair: Pair, config: client::Config) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(config);
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));
 	pair.drive();
 	pair.client_conn_mut(client_ch).ping();
@@ -4586,15 +4595,19 @@ fn a_close_drops_a_pending_path_challenge() {
 #[test]
 fn an_unprotected_packet_does_not_bring_the_probe_forward() {
 	let _guard = subscribe();
-	// Without connection IDs, a forged packet reaches the connection by its address alone.
+	// Without connection IDs, a forged packet reaches the connection by its address alone, which
+	// multipath refuses.
 	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
-	let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(
-		endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
-			..endpoint::Config::default()
-		},
-		server_config(),
-	));
+	let (mut pair, client_ch, server_ch) = settled_pair_with(
+		Pair::new(
+			endpoint::Config {
+				cid_generator: Some(Arc::new(cids)),
+				..endpoint::Config::default()
+			},
+			one_path_server_config(),
+		),
+		one_path_client_config(),
+	);
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
@@ -4887,7 +4900,10 @@ fn server_acks_client_ack_only_handshake_packet() {
 	// The ACKs and PINGs the server sends for a client Handshake packet acknowledging all the
 	// client received and nothing else, as a client that does not re-send its Finished early sends
 	let client_acks = |pair: &mut Pair| {
-		let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Handshake);
+		let largest = pair
+			.client_conn_mut(client_ch)
+			.largest_received(SpaceId::Handshake)
+			.expect("the client still holds the handshake");
 		let mut ranges = crate::range_set::ArrayRangeSet::new();
 		ranges.insert(0..largest + 1);
 		let mut ack = Vec::new();

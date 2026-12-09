@@ -9,14 +9,69 @@ macro_rules! route {
 	($inner:expr, $c:ident => $body:expr) => {
 		match $inner {
 			Inner::One($c) => $body,
+			Inner::Many($c) => many(move || $body),
 		}
 	};
 }
 
+/// Run a forward's many-path arm, out of line and cold, so a one-path connection's forwards stay
+/// small and the many-path route's code stays off their pages
+#[cold]
+#[inline(never)]
+fn many<T>(f: impl FnOnce() -> T) -> T {
+	f()
+}
+
+/// Replace `inner` with what `f` makes of it, which moves it out and back in place
+///
+/// A panic in `f` aborts the process, as `inner` would be left moved out.
+fn replace_inner(inner: &mut Inner, f: impl FnOnce(Inner) -> Inner) {
+	struct Abort;
+	impl Drop for Abort {
+		fn drop(&mut self) {
+			std::process::abort();
+		}
+	}
+	let abort = Abort;
+	// SAFETY: `inner` is a valid, initialized `Inner` behind a unique reference. `ptr::read` takes
+	// a bitwise copy, leaving `*inner` logically moved out; nothing reads `*inner` again until
+	// `ptr::write` puts `f`'s result there, which overwrites without dropping the stale bits, so the
+	// value is dropped once, through `f`. If `f` unwinds instead, `abort` ends the process before
+	// any destructor could reach the moved-out `*inner` (the caller's `Connection`), which would
+	// otherwise drop it a second time.
+	unsafe {
+		let old = std::ptr::read(inner);
+		std::ptr::write(inner, f(old));
+	}
+	std::mem::forget(abort);
+}
+
 impl Connection {
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
+		#[cfg(test)]
+		if args.transport_config.many_route {
+			return Self {
+				inner: Inner::Many(Box::new(Conn::new(crypto, args))),
+			};
+		}
 		Self {
 			inner: Inner::One(Conn::new(crypto, args)),
+		}
+	}
+
+	/// Whether the connection runs the many-path route
+	#[cfg(test)]
+	pub(crate) fn is_many(&self) -> bool {
+		matches!(self.inner, Inner::Many(_))
+	}
+
+	/// The path limit this end negotiated multipath with, once it did, which runs the many-path
+	/// route
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
+		match &self.inner {
+			Inner::One(_) => None,
+			Inner::Many(c) => c.max_paths(),
 		}
 	}
 
@@ -163,7 +218,31 @@ impl Connection {
 	/// (including `EndpointEvent`s and outgoing datagrams) that should be extracted through the
 	/// relevant methods.
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
-		route!(&mut self.inner, c => c.handle_event(event))
+		match &mut self.inner {
+			Inner::One(c) => {
+				if let Some(promote) = c.handle_event(event) {
+					self.promote(promote);
+				}
+			}
+			Inner::Many(c) => many(move || {
+				let promoted = c.handle_event(event);
+				debug_assert!(promoted.is_none(), "a connection moves routes once");
+			}),
+		}
+	}
+
+	/// Move the connection to the many-path route, whose packet just completed the handshake, and
+	/// hand it the rest of that packet's datagram
+	#[cold]
+	#[inline(never)]
+	fn promote(&mut self, promote: Promote) {
+		replace_inner(&mut self.inner, |inner| match inner {
+			Inner::One(one) => Inner::Many(Box::new(one.into_many())),
+			many => many,
+		});
+		if let Inner::Many(many) = &mut self.inner {
+			many.resume(promote);
+		}
 	}
 
 	/// Process timer expirations
@@ -454,9 +533,10 @@ impl Connection {
 		route!(&self.inner, c => c.decode_packet(event))
 	}
 
-	/// The largest packet number received in `space`
+	/// The largest packet number received in `space`, or `None` once the path dropped the space,
+	/// as the many-path route does once the handshake is confirmed
 	#[cfg(test)]
-	pub(crate) fn largest_received(&self, space: SpaceId) -> u64 {
+	pub(crate) fn largest_received(&self, space: SpaceId) -> Option<u64> {
 		route!(&self.inner, c => c.largest_received(space))
 	}
 
@@ -598,10 +678,12 @@ impl Connection {
 		route!(&self.inner, c => c.bandwidth_probes_in_flight().collect())
 	}
 
-	/// The one-path connection inside, for a test that reaches into its state
+	/// The one-path connection inside, for a test that reaches into its state before the handshake
+	/// could move it
 	pub(super) fn one(&mut self) -> &mut Conn<One> {
 		match &mut self.inner {
 			Inner::One(c) => c,
+			Inner::Many(_) => panic!("the connection moved to the many-path route"),
 		}
 	}
 }

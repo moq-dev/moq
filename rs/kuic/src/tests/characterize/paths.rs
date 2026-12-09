@@ -464,7 +464,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu_discovery = false));
+	// Multipath refuses the client's zero-length CIDs
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu_discovery = false;
+		one_path(t);
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

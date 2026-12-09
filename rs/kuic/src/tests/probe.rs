@@ -297,10 +297,13 @@ fn run(scenario: &Scenario) -> Outcome {
 			bbr.delay_bound(true);
 			transport.congestion = Arc::new(bbr);
 			transport.receive_timestamps = NonZeroU32::new(32);
+			// Multipath refuses a client's receive timestamps until per-path ones land
+			one_path(&mut transport);
 		}
 		Congestion::Gcc => {
 			transport.congestion = Arc::new(gcc::Config::default());
 			transport.receive_timestamps = NonZeroU32::new(32);
+			one_path(&mut transport);
 		}
 	}
 	let mut config = client_config();

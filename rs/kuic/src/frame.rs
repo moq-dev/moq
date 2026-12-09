@@ -145,6 +145,9 @@ frame_types! {
 	MAX_PATH_ID = 0x3e7a,
 	PATHS_BLOCKED = 0x3e7b,
 	PATH_CIDS_BLOCKED = 0x3e7c,
+	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-5, which draft-04 keeps
+	PATH_ACK_RECEIVE_TIMESTAMPS = 0x03178309,
+	PATH_ACK_RECEIVE_TIMESTAMPS_ECN = 0x0317830a,
 	// DATAGRAM
 }
 
@@ -199,30 +202,10 @@ pub(crate) enum Frame {
 	ImmediateAck,
 	HandshakeDone,
 	PathAck(PathAck),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathAbandon(PathAbandon),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathStatus(PathStatus),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	MaxPathId(VarInt),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathsBlocked(VarInt),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathCidsBlocked {
 		path: VarInt,
 		next: VarInt,
@@ -541,10 +524,12 @@ impl Ack {
 	}
 }
 
-/// A PATH_ACK frame: an ACK of one path's packets, which never carries receive timestamps
+/// A PATH_ACK or PATH_ACK_RECEIVE_TIMESTAMPS frame: an ACK of one path's packets
 ///
 /// Its own type, rather than an [`Ack`] beside a path, which would either grow every [`Frame`]
-/// or cost a heap allocation per frame a peer packs into a packet.
+/// or cost a heap allocation per frame a peer packs into a packet. It keeps no receive timestamps:
+/// the decoder checks and skips them until per-path timestamps land
+/// (`quest/0.24/quic-multipath-receive-ts.md`).
 pub(crate) struct PathAck {
 	/// The path whose packets it acknowledges, as the peer sent it
 	pub(crate) path: VarInt,
@@ -552,20 +537,24 @@ pub(crate) struct PathAck {
 	pub(crate) delay: u64,
 	pub(crate) additional: Bytes,
 	pub(crate) ecn: Option<EcnCounts>,
+	/// Whether it was a PATH_ACK_RECEIVE_TIMESTAMPS, whose timestamps were dropped
+	pub(crate) timestamps: bool,
 }
 
 impl PathAck {
 	pub(crate) fn ty(&self) -> FrameType {
-		match self.ecn {
-			None => FrameType::PATH_ACK,
-			Some(_) => FrameType::PATH_ACK_ECN,
+		match (self.ecn.is_some(), self.timestamps) {
+			(false, false) => FrameType::PATH_ACK,
+			(true, false) => FrameType::PATH_ACK_ECN,
+			(false, true) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+			(true, true) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
 		}
 	}
 
 	/// Writes a PATH_ACK of `path`'s packets in `ranges`
 	#[allow(
 		dead_code,
-		reason = "only tests send PATH_ACK until /quest/m3/quic-multipath/core.md lands"
+		reason = "only tests send PATH_ACK until /quest/m3/quic-multipath/path-lifecycle.md lands"
 	)]
 	pub(crate) fn encode<W: BufMut>(
 		path: crate::path::Id,
@@ -604,6 +593,7 @@ impl fmt::Debug for PathAck {
 			.field("delay", &self.delay)
 			.field("ecn", &self.ecn)
 			.field("ranges", &debug_ranges(AckIter::new(self.largest, &self.additional)))
+			.field("timestamps", &self.timestamps)
 			.finish()
 	}
 }
@@ -974,7 +964,9 @@ impl Iter {
 			| FrameType::PATH_RETIRE_CONNECTION_ID
 			| FrameType::MAX_PATH_ID
 			| FrameType::PATHS_BLOCKED
-			| FrameType::PATH_CIDS_BLOCKED => self.multipath_frame(ty)?,
+			| FrameType::PATH_CIDS_BLOCKED
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => self.multipath_frame(ty)?,
 			_ => {
 				if let Some(s) = ty.stream() {
 					Frame::Stream(Stream {
@@ -1082,20 +1074,37 @@ impl Iter {
 		}
 		let path = self.bytes.get()?;
 		Ok(match ty {
-			FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => {
+			FrameType::PATH_ACK
+			| FrameType::PATH_ACK_ECN
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => {
+				// `ack` reads the ranges and ECN counts both forms share, so the ACK decoder every
+				// frame shares learns no more types
+				let (ranges, timestamps) = match ty {
+					FrameType::PATH_ACK => (FrameType::PATH_ACK, false),
+					FrameType::PATH_ACK_ECN => (FrameType::PATH_ACK_ECN, false),
+					FrameType::PATH_ACK_RECEIVE_TIMESTAMPS => (FrameType::PATH_ACK, true),
+					_ => (FrameType::PATH_ACK_ECN, true),
+				};
 				let Ack {
 					largest,
 					delay,
 					additional,
 					ecn,
 					..
-				} = self.ack(ty)?;
+				} = self.ack(ranges)?;
+				if timestamps {
+					// Checked as an ACK_RECEIVE_TIMESTAMPS's are, then dropped
+					let n = scan_receive_timestamps(&self.bytes, largest)?;
+					self.bytes.advance(n);
+				}
 				Frame::PathAck(PathAck {
 					path,
 					largest,
 					delay,
 					additional,
 					ecn,
+					timestamps,
 				})
 			}
 			FrameType::PATH_ABANDON => Frame::PathAbandon(PathAbandon {
@@ -1384,7 +1393,7 @@ impl RetireConnectionId {
 /// type and up to two varints
 #[allow(
 	dead_code,
-	reason = "only tests send these frames until /quest/m3/quic-multipath/core.md lands"
+	reason = "only tests send these frames until /quest/m3/quic-multipath/path-lifecycle.md lands"
 )]
 pub(crate) const PATH_FRAME_SIZE_BOUND: usize = 2 + 8 + 8;
 
@@ -1398,7 +1407,7 @@ pub(crate) struct PathAbandon {
 impl PathAbandon {
 	#[allow(
 		dead_code,
-		reason = "only tests send PATH_ABANDON until /quest/m3/quic-multipath/core.md lands"
+		reason = "only tests send PATH_ABANDON until /quest/m3/quic-multipath/path-lifecycle.md lands"
 	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(FrameType::PATH_ABANDON);
@@ -1425,7 +1434,7 @@ impl PathStatus {
 
 	#[allow(
 		dead_code,
-		reason = "only tests send PATH_STATUS frames until /quest/m3/quic-multipath/core.md lands"
+		reason = "only tests send PATH_STATUS frames until /quest/m3/quic-multipath/failover-and-api.md lands"
 	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(self.ty());
@@ -1437,7 +1446,7 @@ impl PathStatus {
 /// Writes a MAX_PATH_ID frame raising the largest path ID the peer may use to `max`
 #[allow(
 	dead_code,
-	reason = "only tests send MAX_PATH_ID until /quest/m3/quic-multipath/core.md lands"
+	reason = "only tests send MAX_PATH_ID until /quest/m3/quic-multipath/path-lifecycle.md lands"
 )]
 pub(crate) fn encode_max_path_id<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::MAX_PATH_ID);
@@ -1447,7 +1456,7 @@ pub(crate) fn encode_max_path_id<W: BufMut>(max: crate::path::Id, out: &mut W) {
 /// Writes a PATHS_BLOCKED frame, saying the peer's limit of `max` kept a path from opening
 #[allow(
 	dead_code,
-	reason = "only tests send PATHS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
+	reason = "only tests send PATHS_BLOCKED until /quest/m3/quic-multipath/path-lifecycle.md lands"
 )]
 pub(crate) fn encode_paths_blocked<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::PATHS_BLOCKED);
@@ -1457,7 +1466,7 @@ pub(crate) fn encode_paths_blocked<W: BufMut>(max: crate::path::Id, out: &mut W)
 /// Writes a PATH_CIDS_BLOCKED frame
 #[allow(
 	dead_code,
-	reason = "only tests send PATH_CIDS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
+	reason = "only tests send PATH_CIDS_BLOCKED until /quest/m3/quic-multipath/path-lifecycle.md lands"
 )]
 pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: crate::path::Id, next: VarInt, out: &mut W) {
 	out.write(FrameType::PATH_CIDS_BLOCKED);

@@ -8,8 +8,9 @@ use std::{
 
 use super::{
 	Conn,
-	paths::PathState,
-	spaces::{NumberSpace, NumberSpaces},
+	multipath::{ManyPath, ManyState},
+	paths::{PathMap, PathState},
+	spaces::{NumberSpace, NumberSpaces, Spaces},
 };
 use crate::path::Id as PathId;
 
@@ -37,6 +38,13 @@ pub(crate) trait Route: Sized + 'static {
 	/// The path `id` names, or `None` where this route cannot hold it: on the one-path route, any
 	/// but path 0
 	fn path(id: PathId) -> Option<Self::Path>;
+
+	/// The connection as the many-path route, which only that route is, so what this returns
+	/// guards code the one-path route compiles out
+	fn many(conn: &mut Conn<Self>) -> Option<&mut Conn<Many>>;
+
+	/// [`Self::many`] to read
+	fn many_ref(conn: &Conn<Self>) -> Option<&Conn<Many>>;
 
 	/// The path carrying data
 	fn data_path(conn: &Conn<Self>) -> Self::Path;
@@ -97,6 +105,16 @@ impl Route for One {
 	}
 
 	#[inline(always)]
+	fn many(_: &mut Conn<Self>) -> Option<&mut Conn<Many>> {
+		None
+	}
+
+	#[inline(always)]
+	fn many_ref(_: &Conn<Self>) -> Option<&Conn<Many>> {
+		None
+	}
+
+	#[inline(always)]
 	fn data_path(_: &Conn<Self>) -> OnlyPath {
 		OnlyPath
 	}
@@ -127,6 +145,64 @@ impl Route for One {
 pub(crate) struct OneState {
 	/// The local IP address its path's packets arrive at, when the socket reports it
 	pub(crate) local_ip: Option<IpAddr>,
+}
+
+/// A connection that negotiated multipath, which runs on path 0 until the path lifecycle opens
+/// others
+#[derive(Debug)]
+pub(crate) struct Many;
+
+impl Route for Many {
+	type Path = PathId;
+	type Paths<T> = PathMap<T>;
+	type Spaces = Spaces;
+	type PathState = ManyPath;
+	type State = ManyState;
+	const ZERO: PathId = PathId::ZERO;
+
+	#[inline(always)]
+	fn id(path: PathId) -> PathId {
+		path
+	}
+
+	#[inline(always)]
+	fn path(id: PathId) -> Option<PathId> {
+		Some(id)
+	}
+
+	#[inline(always)]
+	fn many(conn: &mut Conn<Self>) -> Option<&mut Conn<Many>> {
+		Some(conn)
+	}
+
+	#[inline(always)]
+	fn many_ref(conn: &Conn<Self>) -> Option<&Conn<Many>> {
+		Some(conn)
+	}
+
+	/// Path 0, the only one this route opens until the path lifecycle lands
+	#[inline(always)]
+	fn data_path(_: &Conn<Self>) -> PathId {
+		PathId::ZERO
+	}
+
+	#[inline(always)]
+	fn choose_data_path(_: &mut Conn<Self>) -> PathId {
+		PathId::ZERO
+	}
+
+	fn state() -> ManyState {
+		ManyState::default()
+	}
+
+	#[inline]
+	fn local(conn: &Conn<Self>, path: PathId) -> Option<IpAddr> {
+		conn.paths[path].route.local_ip
+	}
+
+	fn set_local_ip(conn: &mut Conn<Self>, path: PathId, ip: Option<IpAddr>) {
+		conn.paths[path].route.local_ip = ip;
+	}
 }
 
 /// The path of a [`One`] connection, a type with one value, so no other path can be named
@@ -185,6 +261,40 @@ impl<T> Paths<OnlyPath, T> for OnePath<T> {
 		T: 'a,
 	{
 		std::iter::once((OnlyPath, &mut self.0))
+	}
+}
+
+impl<T> Paths<PathId, T> for PathMap<T> {
+	#[inline]
+	fn new(value: T) -> Self {
+		PathMap::new(PathId::ZERO, value)
+	}
+
+	#[inline]
+	fn lowest(&self) -> PathId {
+		PathMap::lowest(self)
+	}
+
+	#[inline]
+	fn after(&self, path: PathId) -> Option<PathId> {
+		PathMap::after(self, path)
+	}
+
+	#[inline]
+	fn fold<B>(&self, init: B, f: impl FnMut(B, &T) -> B) -> B {
+		PathMap::fold(self, init, f)
+	}
+
+	#[inline]
+	fn for_each_mut(&mut self, f: impl FnMut(&mut T)) {
+		PathMap::for_each_mut(self, f)
+	}
+
+	fn iter_mut<'a>(&'a mut self) -> impl Iterator<Item = (PathId, &'a mut T)>
+	where
+		T: 'a,
+	{
+		PathMap::iter_mut(self)
 	}
 }
 
