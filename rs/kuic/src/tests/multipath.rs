@@ -988,6 +988,110 @@ fn unprotected_packet_with_ecn_on_the_many_path_route() {
 	unprotected_packet_with_ecn(ONE, ONE);
 }
 
+/// The bytes a server's `outbound` holds for `to`, which it drains
+fn sent_to(pair: &mut Pair, to: SocketAddr) -> u64 {
+	pair.server
+		.outbound
+		.drain(..)
+		.filter(|(transmit, _)| transmit.remote == to)
+		.map(|(_, datagram)| datagram.len() as u64)
+		.sum()
+}
+
+/// Drive the server alone through its timers for a while, as heard from `from`, returning what it
+/// sent `to`
+fn sent_through_timers(pair: &mut Pair, from: SocketAddr, to: SocketAddr) -> u64 {
+	let mut sent = 0;
+	for _ in 0..12 {
+		let Some(at) = pair.server.next_wakeup() else {
+			break;
+		};
+		pair.time = pair.time.max(at);
+		let now = pair.time;
+		pair.server.drive(now, from);
+		sent += sent_to(pair, to);
+	}
+	sent
+}
+
+/// While the handshake runs, copies of the client's Initial from another address carry the
+/// connection's ID but are dropped there, and raise nothing the server may send the client's
+/// address, which stays three times what it heard from there (RFC 9000 section 8.1)
+#[test]
+fn off_path_datagrams_raise_no_amplification_limit_while_handshaking() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client = pair.client.addr;
+	let elsewhere = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	pair.begin_connect(client_config());
+	pair.drive_client();
+	let (_, ecn, initial) = pair.server.inbound.front().cloned().unwrap();
+	let heard = initial.len() as u64;
+	// The server reads the Initial and sends what it may, none of which reaches the client
+	let now = pair.time;
+	pair.server.drive(now, client);
+	let mut sent = sent_to(&mut pair, client);
+	for _ in 0..3 {
+		pair.server.inbound.push_back((now, ecn, initial.clone()));
+	}
+	pair.server.drive(now, elsewhere);
+	sent += sent_to(&mut pair, client);
+	sent += sent_through_timers(&mut pair, client, client);
+	assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
+}
+
+/// A client that moved is heard once at its new address, and its old datagrams replayed from the
+/// old address raise nothing the server may send the new one before it validates it
+fn off_path_datagrams_after_migration(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	// A datagram of the client's to replay later
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	let (_, ecn, old) = pair.server.inbound.back().cloned().unwrap();
+	pair.drive();
+	// Data for the server to send once the client moves
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &[7; 64 * 1024][..]).unwrap();
+
+	let old_addr = pair.client.addr;
+	let new_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	pair.client.addr = new_addr;
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	let (_, _, moved) = pair.server.inbound.back().cloned().unwrap();
+	let heard = moved.len() as u64;
+	let now = pair.time;
+	pair.server.drive(now, new_addr);
+	let mut sent = sent_to(&mut pair, new_addr);
+	for _ in 0..4 {
+		pair.server.inbound.push_back((now, ecn, old.clone()));
+	}
+	pair.server.drive(now, old_addr);
+	sent += sent_to(&mut pair, new_addr);
+	sent += sent_through_timers(&mut pair, new_addr, new_addr);
+	assert_eq!(pair.server_conn_mut(server_ch).is_many(), paths.is_some());
+	assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
+}
+
+/// [`off_path_datagrams_after_migration`] on the one-path route
+#[test]
+fn off_path_datagrams_after_migration_on_one_path() {
+	let _guard = subscribe();
+	off_path_datagrams_after_migration(None);
+}
+
+/// [`off_path_datagrams_after_migration`] on the many-path route
+#[test]
+fn off_path_datagrams_after_migration_on_the_many_path_route() {
+	let _guard = subscribe();
+	off_path_datagrams_after_migration(ONE);
+}
+
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside
 /// the endpoint's first-packet path, which moves the connection there too. TLS cannot send that
 /// datagram, but a peer can, and `Plaintext`'s handshake does: the server's flight needs nothing

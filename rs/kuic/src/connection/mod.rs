@@ -1597,9 +1597,13 @@ impl<R: Route> Conn<R> {
 		let step = self.handle_decode(now, path, remote, ecn, first_decode);
 		// The path's current 4-tuple might have changed inside `handle_decode`, since the packet
 		// could have triggered a migration. Make sure the data received is accounted for the most
-		// recent one by reading it after `handle_decode`.
+		// recent one by reading it after `handle_decode`. A datagram from any other address, which
+		// was dropped or answered there, raises no path's anti-amplification limit (RFC 9000
+		// section 8.1).
 		let data = &mut self.paths[path].data;
-		data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
+		if data.remote == remote {
+			data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
+		}
 
 		let rest = match step {
 			Step::Promote => Some(remaining),
@@ -3030,7 +3034,12 @@ impl<R: Route> Conn<R> {
 		ecn: Option<EcnCodepoint>,
 		data: BytesMut,
 	) -> Option<Option<BytesMut>> {
-		self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
+		// The first packet of the datagram moved the path to `remote` if it migrated, so packets
+		// from another address were dropped or answered there, as `handle_datagram` counts them
+		let credited = remote == self.paths[path].data.remote;
+		if credited {
+			self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
+		}
 		let mut remaining = Some(data);
 		while let Some(data) = remaining {
 			match PartialDecode::new(
@@ -3042,7 +3051,7 @@ impl<R: Route> Conn<R> {
 					remaining = rest;
 					if let Step::Promote = self.handle_decode(now, path, remote, ecn, partial_decode) {
 						// What follows counts once the new route reads it
-						if let Some(tail) = &remaining {
+						if credited && let Some(tail) = &remaining {
 							let data = &mut self.paths[path].data;
 							data.total_recvd = data.total_recvd.saturating_sub(tail.len() as u64);
 						}
