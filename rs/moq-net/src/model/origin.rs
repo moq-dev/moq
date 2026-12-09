@@ -627,7 +627,11 @@ impl RouteInfo {
 /// follows; a request a peer forwards follows the one it names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Lane {
+	/// The closest way across every claimant of the broadcast, which a reader here follows.
 	pub primary: bool,
+	/// The way the route layer sends its claimant's route on by, so the only one of that
+	/// claimant's ways a neighbour's readers reach through this node: one per claimant.
+	pub exported: bool,
 	/// The lowest priority of a link on the way to the publisher, which ranks the route
 	/// where a session's priority does, or `None` for a route the route layer does not
 	/// serve.
@@ -647,6 +651,7 @@ impl Default for Lane {
 	fn default() -> Self {
 		Self {
 			primary: true,
+			exported: true,
 			priority: None,
 			above: 0,
 			lifecycle: 0,
@@ -1095,7 +1100,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	let Some(other_node) = other.node else {
 		return false;
 	};
-	if !other.live() || !other.available || !other.authorizes_subtree() {
+	// The route layer sends on only each claimant's exported way, so another way never
+	// reaches the readers a minted claim would.
+	if !other.lane.exported || !other.live() || !other.available || !other.authorizes_subtree() {
 		return false;
 	}
 	// Never let a broader claim suppress a narrower broadcast.
@@ -1104,7 +1111,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	}
 	// An unmarked peer route reaches upstream peers, so only a lite-07 route visible to
 	// upstream readers may suppress it (matching `Horizon::admits` with `upstream: true`).
-	if entry.link != Link::Upstream && (other.marked || other.link == Link::Upstream) {
+	// A scoped upstream is told only the closest claimant's claim (`Router::stands`), so
+	// only that claimant's way may.
+	if entry.link != Link::Upstream && (!other.lane.primary || other.marked || other.link == Link::Upstream) {
 		return false;
 	}
 
@@ -6160,7 +6169,7 @@ struct Entries {
 	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 upstream transit routes
 	/// (`node.is_none() && link == Link::Upstream`).
 	legacy_upstream: usize,
-	/// TEMPORARY MIGRATION (lite-06 -> lite-07): indexed live/available lite-07 dominators
+	/// TEMPORARY MIGRATION (lite-06 -> lite-07): indexed live/available exported lite-07 dominators
 	/// at this prefix, so dominance checks and wakeups never scan all routes at a prefix.
 	dominators: Option<Box<Dominators>>,
 }
@@ -6192,7 +6201,8 @@ enum DominatorKind {
 impl DominatorSummary {
 	fn of(entry: &RouteEntry) -> Option<Self> {
 		let node = entry.node?;
-		if !entry.live() || !entry.available || !entry.authorizes_subtree() {
+		// Only the claimant's exported way, the one the route layer sends on ([`dominated_by`]).
+		if !entry.lane.exported || !entry.live() || !entry.available || !entry.authorizes_subtree() {
 			return None;
 		}
 		let priority = Reverse(entry.link_priority());
@@ -6205,7 +6215,9 @@ impl DominatorSummary {
 			},
 		};
 		Some(Self {
-			upstream_visible: !entry.marked && entry.link != Link::Upstream,
+			// A scoped upstream is told only the closest claimant's claim (`Router::stands`),
+			// so only that way may suppress a peer-learned route.
+			upstream_visible: entry.lane.primary && !entry.marked && entry.link != Link::Upstream,
 			above: entry.lane.above,
 			kind,
 		})
@@ -6215,8 +6227,9 @@ impl DominatorSummary {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
 #[derive(Default)]
 struct Dominators {
-	/// `[0]` = marked or upstream lite-07 routes (dominate `Link::Upstream` legacy routes only);
-	/// `[1]` = unmarked non-upstream lite-07 routes (dominate both peer and upstream legacy routes).
+	/// `[1]` = the closest claimant's unmarked non-upstream exported way (dominates both peer
+	/// and upstream legacy routes); `[0]` = every other exported way, including a non-closest
+	/// claimant's unmarked one (dominates `Link::Upstream` legacy routes only).
 	buckets: [DominatorBucket; 2],
 	count: usize,
 }
@@ -19879,6 +19892,7 @@ mod tests {
 			}),
 			lane: Lane {
 				primary: seed[4].is_multiple_of(2),
+				exported: (seed[4] / 2).is_multiple_of(2),
 				priority: None,
 				above: seed[5] % 3,
 				lifecycle: u64::from(seed[5] / 3 % 2),
@@ -19974,8 +19988,9 @@ mod tests {
 		}
 
 		/// Indexed `Dominators` matches the full-scan `dominated_by` oracle across every
-		/// combination of link, marked, priority, cost, above, minted/real identity, and hop
-		/// chains, and `dominance_affected_by` never misses a dominance flip on insert/remove.
+		/// combination of link, marked, primary, exported, priority, cost, above, minted/real
+		/// identity, and hop chains, through inserts, in-place edits, and removals, and `dominance_affected_by`
+		/// never misses a dominance flip on insert/remove.
 		#[test]
 		fn indexed_dominators_match_full_scan(
 			ops in proptest::collection::vec(
@@ -20041,7 +20056,8 @@ mod tests {
 					marked: (seed[6] / 5).is_multiple_of(2),
 					node,
 					lane: Lane {
-						primary: true,
+						primary: !(seed[5] / 4).is_multiple_of(3),
+						exported: !(seed[5] / 12).is_multiple_of(3),
 						priority: None,
 						above: seed[7] % 4,
 						lifecycle: 0,
@@ -20066,10 +20082,16 @@ mod tests {
 					.collect();
 				let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
 				let removed;
-				let changed: Option<(&RouteEntry, bool)> = if !ids.is_empty() && op.is_multiple_of(3) {
+				let changed: Option<(&RouteEntry, bool)> = if !ids.is_empty() && op % 4 == 0 {
 					let target = ids[usize::from(op) % ids.len()];
 					removed = entries.remove(target);
 					removed.as_ref().map(|entry| (entry, false))
+				} else if !ids.is_empty() && op % 4 == 1 {
+					// An update rewrites a route in place, flipping its lane among the rest; every
+					// cursor at the prefix resyncs after one, so only the index is checked.
+					let target = ids[usize::from(op) % ids.len()];
+					entries.edit(target, |entry| *entry = make_entry(target, seed));
+					None
 				} else {
 					let id = next_id;
 					next_id += 1;
@@ -20379,6 +20401,172 @@ mod tests {
 				kind: RouteKind::Offline,
 				announce,
 			} if announce.prefix.as_str() == "live/cam"
+		));
+	}
+
+	/// Only a claimant's exported way dominates a lite-06 transit route: the route layer sends
+	/// that way alone on, so an unmarked standby behind a marked exported way never reaches the
+	/// upstream readers a minted claim would, and suppressing it would hide the path from them.
+	/// Moving the export to the unmarked way (a lane flip on update) then suppresses it.
+	#[kio::test]
+	async fn own_cursor_dominance_counts_only_the_exported_way() {
+		let producer = origin(99).produce();
+		let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+		let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
+		let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+		let legacy_id = Identity::minted();
+		let _legacy = legacy
+			.announce(
+				"room",
+				RouteInfo::new()
+					.with_identity(legacy_id.clone(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(5),
+			)
+			.unwrap();
+		own.expect_next_active("room").await;
+
+		// One claim from relay 2 over two ways: a cheaper marked exported way and a costlier
+		// unmarked standby.
+		let claim = Identity::random();
+		let way = |exported: bool, marked: bool, cost: u64| {
+			RouteInfo::new()
+				.with_identity(claim.clone(), 0)
+				.with_node(Some(node_id(2)))
+				.with_lane(Lane {
+					primary: exported,
+					exported,
+					..Lane::default()
+				})
+				.with_marked(marked)
+				.with_cost(cost)
+		};
+		let best = lite07.announce("room", way(true, true, 1)).unwrap();
+		let standby = lite07.announce("room", way(false, false, 3)).unwrap();
+		own.assert_next_wait();
+
+		// The route layer moves the claim to the unmarked way, which upstream readers now see.
+		best.update(way(false, true, 1)).unwrap();
+		standby.update(way(true, false, 3)).unwrap();
+		assert!(matches!(
+			own.expect_next().await,
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
+		));
+	}
+
+	/// Only the closest claimant's exported way dominates a peer-learned lite-06 transit route:
+	/// a scoped upstream is told only that claimant's claim (`Router::stands`), so another
+	/// claimant's unmarked way never reaches it, and suppressing the minted claim would hide
+	/// the path from it.
+	#[kio::test]
+	async fn own_cursor_dominance_counts_only_the_closest_claimant_for_peer_routes() {
+		let producer = origin(99).produce();
+		let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+		let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
+		let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+		let legacy_id = Identity::minted();
+		let _legacy = legacy
+			.announce(
+				"room",
+				RouteInfo::new()
+					.with_identity(legacy_id.clone(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(5),
+			)
+			.unwrap();
+		own.expect_next_active("room").await;
+
+		let claim = Identity::random();
+		let way = |relay: u64, primary: bool, exported: bool, marked: bool, cost: u64| {
+			RouteInfo::new()
+				.with_identity(claim.clone(), 0)
+				.with_node(Some(node_id(relay)))
+				.with_lane(Lane {
+					primary,
+					exported,
+					..Lane::default()
+				})
+				.with_marked(marked)
+				.with_cost(cost)
+		};
+		// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
+		// too, with an unmarked standby behind it.
+		let closest = lite07.announce("room", way(2, true, true, true, 1)).unwrap();
+		let best = lite07.announce("room", way(3, false, true, true, 2)).unwrap();
+		let _standby = lite07.announce("room", way(3, false, false, false, 3)).unwrap();
+		own.assert_next_wait();
+
+		// Relay 3's exported way loses its mark, but a scoped upstream still hears only relay
+		// 2's claim, so the minted claim stays.
+		best.update(way(3, false, true, false, 2)).unwrap();
+		own.assert_next_wait();
+
+		// Relay 2's way loses its mark, so the upstream hears the closest claim.
+		closest.update(way(2, true, true, false, 1)).unwrap();
+		assert!(matches!(
+			own.expect_next().await,
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
+		));
+	}
+
+	/// Every claimant's exported way dominates an upstream-learned lite-06 transit route: the
+	/// minted claim would only reach peers, which hear every claimant's exported way. That
+	/// claimant's unexported standby still never dominates.
+	#[kio::test]
+	async fn own_cursor_dominance_counts_every_claimants_exported_way_for_upstream_routes() {
+		let producer = origin(99).produce();
+		let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+		let legacy = producer
+			.clone()
+			.with_link(Link::Upstream)
+			.with_priority(Priority::new(-1));
+		let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+		let legacy_id = Identity::minted();
+		let _legacy = legacy
+			.announce(
+				"room",
+				RouteInfo::new()
+					.with_identity(legacy_id.clone(), 0)
+					.with_hops(hops(&[10]))
+					.with_cost(5),
+			)
+			.unwrap();
+		own.expect_next_active("room").await;
+
+		let claim = Identity::random();
+		let way = |exported: bool, marked: bool, cost: u64| {
+			RouteInfo::new()
+				.with_identity(claim.clone(), 0)
+				.with_node(Some(node_id(3)))
+				.with_lane(Lane {
+					primary: false,
+					exported,
+					..Lane::default()
+				})
+				.with_marked(marked)
+				.with_cost(cost)
+		};
+		// A non-closest claimant's unexported standby never dominates.
+		let _standby = lite07.announce("room", way(false, false, 3)).unwrap();
+		own.assert_next_wait();
+
+		// Its exported way does, marked or not.
+		let _best = lite07.announce("room", way(true, true, 2)).unwrap();
+		assert!(matches!(
+			own.expect_next().await,
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
 		));
 	}
 
