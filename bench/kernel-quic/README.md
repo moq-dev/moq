@@ -6,16 +6,25 @@ The kernel module only builds against the VM's kernel, so the whole matrix runs 
 Only the relative numbers mean anything: a veth inside a VM is not a NIC.
 
 ```bash
-nix develop --command just bench-kernel-quic            # every case
+nix develop --command just bench-kernel-quic            # every case, 3 times
 nix develop --command just bench-kernel-quic 'media-'   # a regex over case names
+KQ_REPS=5 nix develop --command just bench-kernel-quic  # more repetitions
 ```
 
-It needs KVM. Results land in `.tmp/kernel-quic/<time>/`: `summary.md`, `summary.json`, and each case's CSVs, logs, kernel QUIC SNMP counters, and VM-wide CPU time.
-Run it on a quiet host: the VM's four vCPUs compete with everything else on it, and the bulk numbers move with host load.
+It needs KVM, and user namespaces for virtiofsd, so run it outside any command sandbox.
+Results land in `.tmp/kernel-quic/<time>/`: `summary.md`, `summary.json`, the host's load average before and after, and each repetition's CSVs, logs, kernel QUIC SNMP counters, sender veth counters, and VM-wide CPU time under `results/<case>/<rep>/`.
+The matrix repeats whole (`KQ_REPS`, default 3), so host load drifting during a run spreads across every case, and the summary reports each metric's median with its range.
+The VM's four vCPUs compete with everything else on the host, and the bulk numbers move with host load.
+
+The VM pins `clocksource=kvm-clock`, and the matrix fails if the guest runs any other clock.
+Under host load the clocksource watchdog otherwise falls back to `acpi_pm`, whose every read traps to the host; that cost a quarter of both stacks' CPU and hit kernel QUIC, which stamps and paces every packet in the kernel, hardest.
 
 ## Matrix
 
 - **Bulk**: one stream of 64 KiB writes for 10 s over a clean veth, at MTU 1500 and 9000, with each stack's controllers (kernel: Reno, Cubic; kuic: Cubic, BBR3). lxin's `perf_test` runs alongside as a reference for kernel QUIC (4 KiB writes, its maximum).
+  kuic's MTU discovery probes up to the path's MTU, as kernel QUIC sends at the route's.
+  The summary's bytes per packet is the sender veth's average: kuic's are UDP GSO batches, which a veth passes whole, so kuic skips segmentation on this path while kernel QUIC, which has no GSO, pays per packet.
+- **Profiles**: the Cubic bulk case of each stack at each MTU once more, under `perf record -a -g` (the sampling costs throughput, so these runs stay out of the timed ones). `profile.txt` is self time by binary and symbol.
 - **Media**: 4 Mbit/s at 30 fps in 1 s groups for 30 s, through 20 ms each way and a bottleneck of 6 Mbit/s, then 2 Mbit/s from 10 s, then 6 Mbit/s again from 20 s, with a 750 kB queue (bufferbloat: it queues until it drops).
   Kernel QUIC runs FIFO, with and without resetting stale groups; kuic runs equal priorities, newest-first, and newest-first with resets, under Cubic and BBR3.
   Cubic on both isolates the scheduler from the congestion controller.

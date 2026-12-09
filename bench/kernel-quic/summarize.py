@@ -2,6 +2,7 @@
 
 import csv
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -24,6 +25,14 @@ def percentile(values: list[float], p: float) -> float | None:
 
 def cpu_seconds(meta: dict) -> float:
     return meta["cpu_busy_jiffies"] / meta["hz"]
+
+
+def packet_size(dir: Path) -> float:
+    """The sender veth's average transmitted packet, in bytes, over the case."""
+    before, after = (
+        json.loads((dir / f"snd-link-{when}.json").read_text())[0]["stats64"]["tx"] for when in ("before", "after")
+    )
+    return (after["bytes"] - before["bytes"]) / (after["packets"] - before["packets"])
 
 
 def bulk(meta: dict, client: list[dict], server: list[dict]) -> dict:
@@ -77,46 +86,80 @@ def fmt(v: float | None, spec: str) -> str:
     return "-" if v is None else format(v, spec)
 
 
+def spread(values: list[float | None], spec: str) -> str:
+    """The median across repetitions, with the range when there is more than one."""
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return "-"
+    median = statistics.median(values)
+    if len(values) == 1:
+        return format(median, spec)
+    return f"{format(median, spec)} ({format(values[0], spec)}–{format(values[-1], spec)})"
+
+
+def reference_gbps(name: str, log: str) -> float:
+    line = next((ln for ln in log.splitlines() if ln.startswith("Throughput:") and ln.split(":", 1)[1].strip()), None)
+    if line is None:
+        raise SystemExit(f"{name}: no throughput in its log")
+    value, unit = line.split(":", 1)[1].split()[:2]
+    scale = {"Gbits/sec": 1, "Mbits/sec": 1e-3, "Kbits/sec": 1e-6}
+    if unit not in scale:
+        raise SystemExit(f"{name}: unknown throughput unit {unit!r}")
+    return float(value) * scale[unit]
+
+
 def main() -> None:
     results = Path(sys.argv[1])
-    cases = {}
-    references = {}
-    for dir in sorted(p for p in results.iterdir() if p.is_dir()):
-        if dir.name.startswith("ref-"):
-            references[dir.name] = (dir / "client.log").read_text()
-            continue
-        meta = json.loads((dir / "meta.json").read_text())
-        client = read_csv(dir / "client.csv")
-        server = read_csv(dir / "server.csv")
-        kind = bulk if meta["name"].startswith("bulk-") else media
-        cases[meta["name"]] = {"meta": meta, **kind(meta, client, server)}
+    cases: dict[str, list[dict]] = {}
+    references: dict[str, list[float]] = {}
+    profiles: list[Path] = []
+    for case in sorted(p for p in results.iterdir() if p.is_dir()):
+        for rep in sorted(p for p in case.iterdir() if p.is_dir()):
+            if case.name.startswith("ref-"):
+                references.setdefault(case.name, []).append(reference_gbps(case.name, (rep / "client.log").read_text()))
+                continue
+            if case.name.startswith("profile-"):
+                profiles.append(rep / "profile.txt")
+            meta = json.loads((rep / "meta.json").read_text())
+            client = read_csv(rep / "client.csv")
+            server = read_csv(rep / "server.csv")
+            kind = media if meta["name"].startswith("media-") else bulk
+            run = {"meta": meta, "packet_bytes": packet_size(rep), **kind(meta, client, server)}
+            cases.setdefault(case.name, []).append(run)
 
+    reps = max((len(r) for r in cases.values()), default=0)
+    print(f"Each cell is the median of {reps} runs, with the range in parentheses.\n")
     print("## Bulk (one stream, 64 KiB writes, 10 s, clean veth)\n")
-    print("| case | Gbit/s | VM CPU-s | CPU-s per GB |")
+    print("| case | Gbit/s | CPU-s per GB | bytes per packet |")
     print("| --- | ---: | ---: | ---: |")
-    for name, c in cases.items():
+    for name, runs in cases.items():
         if name.startswith("bulk-"):
-            print(f"| {name} | {c['gbps']:.2f} | {c['cpu_seconds']:.1f} | {c['cpu_seconds_per_gb']:.2f} |")
-
-    for name, log in references.items():
-        line = next((ln for ln in log.splitlines() if ln.startswith("Throughput:")), None)
-        if line is None:
-            raise SystemExit(f"{name}: no throughput in its log")
-        print(f"| {name} (lxin perf_test, Reno) | {line.split(':', 1)[1].strip()} | - | - |")
+            gbps = spread([r["gbps"] for r in runs], ".2f")
+            cpu = spread([r["cpu_seconds_per_gb"] for r in runs], ".1f")
+            packet = spread([r["packet_bytes"] for r in runs], ".0f")
+            print(f"| {name} | {gbps} | {cpu} | {packet} |")
+    for name, runs in references.items():
+        print(f"| {name} (lxin perf_test, Reno, 4 KiB writes) | {spread(runs, '.2f')} | - | - |")
 
     print("\n## Media (4 Mbit/s, 30 fps, 1 s groups; bottleneck 6 → 2 → 6 Mbit/s, 40 ms RTT, deep queue)\n")
-    header = "| case | phase | delivered | ≤150 ms | ≤500 ms | ≤1 s | p50 ms | p95 ms | max ms |"
-    print(header)
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    for name, c in cases.items():
-        if name.startswith("bulk-"):
+    print("| case | phase | delivered | ≤150 ms | ≤500 ms | p50 ms | p95 ms |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    for name, runs in cases.items():
+        if not name.startswith("media-"):
             continue
-        for phase, s in [("all", c["all"]), *c["phases"].items()]:
+        for phase in ["all", *(p for p, _, _ in PHASES)]:
+            stats = [r["all"] if phase == "all" else r["phases"][phase] for r in runs]
             print(
-                f"| {name} | {phase} | {fmt(s['delivered'], '.1%')} | {fmt(s['on_time_150ms'], '.1%')}"
-                f" | {fmt(s['on_time_500ms'], '.1%')} | {fmt(s['on_time_1000ms'], '.1%')}"
-                f" | {fmt(s['p50_ms'], '.0f')} | {fmt(s['p95_ms'], '.0f')} | {fmt(s['max_ms'], '.0f')} |"
+                f"| {name} | {phase} | {spread([s['delivered'] for s in stats], '.0%')}"
+                f" | {spread([s['on_time_150ms'] for s in stats], '.0%')}"
+                f" | {spread([s['on_time_500ms'] for s in stats], '.0%')}"
+                f" | {spread([s['p50_ms'] for s in stats], '.0f')} | {spread([s['p95_ms'] for s in stats], '.0f')} |"
             )
+
+    if profiles:
+        print("\n## Profiles (perf, every CPU, self time by binary and symbol)\n")
+        for path in profiles:
+            print(f"- {path.relative_to(results)}")
 
     (results.parent / "summary.json").write_text(json.dumps(cases, indent=1))
 

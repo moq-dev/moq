@@ -112,6 +112,7 @@ let
       pkgs.gawk
       pkgs.gnugrep
       pkgs.getconf
+      kernelPackages.perf
     ];
     text = builtins.readFile ./matrix.sh;
   };
@@ -121,6 +122,9 @@ let
     nodes.machine = {
       boot.kernelPackages = kernelPackages;
       boot.extraModulePackages = [ module ];
+      # The clocksource watchdog times out on a busy host and falls back to acpi_pm, whose every
+      # read traps to the host: a quarter of both stacks' samples, since each stamps and paces packets.
+      boot.kernelParams = [ "clocksource=kvm-clock" ];
       boot.kernelModules = [
         "quic"
         "sch_netem"
@@ -141,8 +145,9 @@ let
       machine.succeed("test -d /sys/module/quic")
       machine.copy_from_host(os.environ["KQ_BIN"], "/root/kq/bin/quic-bench")
       only = os.environ.get("KQ_ONLY", ".")
+      reps = int(os.environ.get("KQ_REPS", "3"))
       try:
-          machine.succeed(f"KQ_ONLY='{only}' kq-matrix /root/kq >&2", timeout=3600)
+          machine.succeed(f"KQ_ONLY='{only}' KQ_REPS={reps} kq-matrix /root/kq >&2", timeout=1800 * reps)
       finally:
           machine.copy_from_machine("/root/kq/results", "")
     '';

@@ -346,6 +346,11 @@ mod bench {
 		config.limits.max_streams = NonZeroU64::new(1000);
 		config.limits.stream_receive_window = NonZeroU64::new(16 << 20);
 		config.limits.receive_window = NonZeroU64::new(64 << 20);
+		// Probe up to the path's MTU, as kernel QUIC sends at the route's, instead of stopping at
+		// Ethernet's 1452 bytes; an oversized probe fails locally and the search narrows.
+		let mut mtu = transport::mtu::Config::default();
+		mtu.upper_bound = 65527;
+		config.mtu = Some(mtu);
 		config.congestion = match cc {
 			Cc::Cubic => Arc::new(kongest::cubic::Config::default()),
 			Cc::Bbr3 => Arc::new(kongest::bbr3::Config::default()),
