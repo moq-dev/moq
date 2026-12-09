@@ -10157,8 +10157,9 @@ proptest::proptest! {
 	}
 
 	/// Indexed `Dominators` matches the full-scan `dominated_by` oracle across every
-	/// combination of link, marked, priority, cost, above, minted/real identity, and hop
-	/// chains, and `dominance_affected_by` never misses a dominance flip on insert/remove.
+	/// combination of link, marked, primary, priority, cost, above, minted/real identity, and
+	/// hop chains, through inserts, in-place edits, and removals, and `dominance_affected_by`
+	/// never misses a dominance flip on insert/remove.
 	#[test]
 	fn indexed_dominators_match_full_scan(
 		ops in proptest::collection::vec(
@@ -10224,7 +10225,7 @@ proptest::proptest! {
 				marked: (seed[6] / 5).is_multiple_of(2),
 				node,
 				lane: Lane {
-					primary: true,
+					primary: !(seed[5] / 4).is_multiple_of(3),
 					priority: None,
 					above: seed[7] % 4,
 					lifecycle: 0,
@@ -10249,10 +10250,16 @@ proptest::proptest! {
 				.collect();
 			let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
 			let removed;
-			let changed: Option<(&RouteEntry, bool)> = if !ids.is_empty() && op.is_multiple_of(3) {
+			let changed: Option<(&RouteEntry, bool)> = if !ids.is_empty() && op % 4 == 0 {
 				let target = ids[usize::from(op) % ids.len()];
 				removed = entries.remove(target);
 				removed.as_ref().map(|entry| (entry, false))
+			} else if !ids.is_empty() && op % 4 == 1 {
+				// An update rewrites a route in place, flipping its lane among the rest; every
+				// cursor at the prefix resyncs after one, so only the index is checked.
+				let target = ids[usize::from(op) % ids.len()];
+				entries.edit(target, |entry| *entry = make_entry(target, seed));
+				None
 			} else {
 				let id = next_id;
 				next_id += 1;
@@ -10562,6 +10569,58 @@ async fn own_cursor_dominance_guards_and_offline_withdrawal() {
 			kind: RouteKind::Offline,
 			announce,
 		} if announce.prefix.as_str() == "live/cam"
+	));
+}
+
+/// Only a claimant's primary way dominates a lite-06 transit route: the route layer exports
+/// that way alone, so an unmarked standby behind a marked primary never reaches the upstream
+/// readers a minted claim would, and suppressing it would hide the path from them. Promoting
+/// the standby (a lane flip on update) then suppresses it.
+#[kio::test]
+async fn own_cursor_dominance_counts_only_the_primary_way() {
+	let producer = origin(99).produce();
+	let mut own = producer.consume().with_node(NodeFilter::Own).routes();
+	let legacy = producer.clone().with_link(Link::Peer).with_priority(Priority::new(-1));
+	let lite07 = producer.clone().with_link(Link::Peer).with_priority(Priority::new(0));
+
+	let legacy_id = crate::identity::minted();
+	let _legacy = legacy
+		.announce(
+			"room",
+			RouteInfo::new()
+				.with_identity(legacy_id.clone(), 0)
+				.with_hops(hops(&[10]))
+				.with_cost(5),
+		)
+		.unwrap();
+	own.expect_next_active("room").await;
+
+	// One claim from relay 2 over two ways: a cheaper marked primary and a costlier unmarked standby.
+	let claim = Identity::random();
+	let way = |primary: bool, marked: bool, cost: u64| {
+		RouteInfo::new()
+			.with_identity(claim.clone(), 0)
+			.with_node(Some(node_id(2)))
+			.with_lane(Lane {
+				primary,
+				..Lane::default()
+			})
+			.with_marked(marked)
+			.with_cost(cost)
+	};
+	let primary = lite07.announce("room", way(true, true, 1)).unwrap();
+	let standby = lite07.announce("room", way(false, false, 3)).unwrap();
+	own.assert_next_wait();
+
+	// The route layer moves the claim to the unmarked way, which upstream readers now see.
+	primary.update(way(false, true, 1)).unwrap();
+	standby.update(way(true, false, 3)).unwrap();
+	assert!(matches!(
+		own.expect_next().await,
+		RouteEvent {
+			kind: RouteKind::Offline,
+			announce,
+		} if announce.prefix.as_str() == "room" && announce.route.identity == Some(legacy_id)
 	));
 }
 
