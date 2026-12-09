@@ -1100,9 +1100,12 @@ fn lite06_hops_before(hops: &Hops, claimant: u64) -> usize {
 }
 
 /// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
-/// a mesh: whether a live lite-07 route `other` at the same prefix strictly dominates
-/// a learned pre-lite-07 transit route `entry` (`Link::Peer` / `Link::Upstream`), so
-/// `OwnClaims` need not re-advertise `entry` as a redundant minted claim.
+/// a mesh: reference specification of whether a live lite-07 route `other` at the same
+/// prefix strictly dominates a learned pre-lite-07 transit route `entry`
+/// (`Link::Peer` / `Link::Upstream`), so `OwnClaims` need not re-advertise `entry` as a
+/// redundant minted claim. Production lookups use the indexed [`Dominators`] structure on
+/// [`Entries`]; tests verify the index matches this oracle on every entry.
+#[cfg(test)]
 fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	if entry.node.is_some() || entry.link == Link::Local {
 		return false;
@@ -1130,8 +1133,9 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 
 	if !other.identity.is_minted() {
 		// Real lite-07 claims never crossed lite-06 (any hops in `other.hops` come from
-		// scoped-grant federation), so they carry 0 lite-06 hops. A pre-lite-07 transit
-		// route crossed at least one legacy hop (even if anonymous-only).
+		// scoped-grant federation), so they carry 0 lite-06 hops. Because lite-06 carries no
+		// `Identity`, a real lite-07 claim at the same path intentionally suppresses remote
+		// lite-06 transit routes until it becomes unavailable.
 		return (other_priority, 0usize, other.cost) < (entry_priority, entry_hops.max(1), entry.cost);
 	}
 
@@ -1590,42 +1594,43 @@ impl OriginConsumerState {
 		Err(self.wake())
 	}
 
-	/// Take the pending update at `prefix` for delivery.
-	fn take_prefix(&mut self, prefix: Path) -> RouteEvent {
-		let (event, owed) = self.take_update(prefix);
+	/// Take the pending update at `prefix` for delivery, along with whether a `Restart`
+	/// replaced an identity that went offline (as opposed to ending explicitly).
+	fn take_prefix(&mut self, prefix: Path) -> (RouteEvent, bool) {
+		let (event, owed, lost) = self.take_update(prefix);
 		// A trailing announce left pending is still owed.
 		if owed && !self.pending.contains_key(&event.announce.prefix) {
 			self.owed -= 1;
 		}
-		event
+		(event, lost)
 	}
 
-	fn take_update(&mut self, prefix: Path) -> (RouteEvent, bool) {
+	fn take_update(&mut self, prefix: Path) -> (RouteEvent, bool, bool) {
 		let pending = self.remove(&prefix).unwrap();
 		let owed = pending.owed;
-		let (meta, kind) = match pending.update.unwrap() {
+		let (meta, kind, lost) = match pending.update.unwrap() {
 			PendingUpdate::Announce(meta) => {
 				// The consumer has seen this prefix before, so it is a metadata update.
 				let kind = match self.delivered.insert(prefix.clone(), Delivered::new(&meta)) {
 					None => RouteKind::Start,
 					Some(_) => RouteKind::Update,
 				};
-				(meta, kind)
+				(meta, kind, false)
 			}
-			PendingUpdate::Restart { new: meta, .. } => {
+			PendingUpdate::Restart { lost, new: meta, .. } => {
 				self.delivered.insert(prefix.clone(), Delivered::new(&meta));
-				(meta, RouteKind::Restart)
+				(meta, RouteKind::Restart, lost)
 			}
 			PendingUpdate::Unannounce(meta, gone) => {
 				self.delivered.remove(&prefix);
-				(meta, gone.kind())
+				(meta, gone.kind(), false)
 			}
 			PendingUpdate::UnannounceAnnounce { old, gone, new } => {
 				// Deliver the retraction now; leave the trailing announce pending so
 				// the next take returns it for the same prefix.
 				self.delivered.remove(&prefix);
 				self.insert(prefix.clone(), PendingUpdate::Announce(new), owed);
-				(old, gone.kind())
+				(old, gone.kind(), false)
 			}
 		};
 		let announce = Announce {
@@ -1651,7 +1656,7 @@ impl OriginConsumerState {
 				marked: false,
 			},
 		};
-		(RouteEvent { kind, announce }, owed)
+		(RouteEvent { kind, announce }, owed, lost)
 	}
 }
 
@@ -4261,7 +4266,7 @@ fn lock_own(own: &std::sync::Mutex<OwnClaims>) -> std::sync::MutexGuard<'_, OwnC
 
 impl OwnClaims {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		match self.drain(|cursor| cursor.poll_next(waiter)) {
+		match self.drain(|cursor| cursor.poll_next_with_lost(waiter)) {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
 		}
@@ -4275,14 +4280,14 @@ impl OwnClaims {
 		// `try_next` cannot tell a closed cursor from an idle one; the driver's poll sees it.
 		self.drain(|cursor| {
 			cursor
-				.try_next()
+				.try_next_with_lost()
 				.map_or(Poll::Pending, |event| Poll::Ready(Some(event)))
 		});
 	}
 
 	/// Read every cursor with `next` until none progresses, then feed what changed. False
 	/// once a cursor has closed.
-	fn drain(&mut self, mut next: impl FnMut(&mut Routes) -> Poll<Option<RouteEvent>>) -> bool {
+	fn drain(&mut self, mut next: impl FnMut(&mut Routes) -> Poll<Option<(RouteEvent, bool)>>) -> bool {
 		let mut changed = Vec::new();
 		let mut open = true;
 		// One change to the table reaches every cursor, so none is read without the others:
@@ -4294,21 +4299,21 @@ impl OwnClaims {
 			let mut progressed = false;
 			while open && let Poll::Ready(event) = next(&mut self.downstream) {
 				match event {
-					Some(event) => changed.push(serving(&mut self.unmarked, event)),
+					Some((event, _)) => changed.push(serving(&mut self.unmarked, event)),
 					None => open = false,
 				}
 				progressed = true;
 			}
 			while open && let Poll::Ready(event) = next(&mut self.here) {
 				match event {
-					Some(event) => changed.push(serving(&mut self.entered, event)),
+					Some((event, _)) => changed.push(serving(&mut self.entered, event)),
 					None => open = false,
 				}
 				progressed = true;
 			}
 			while open && let Poll::Ready(event) = next(&mut self.routes) {
 				match event {
-					Some(event) => changed.extend(self.apply(event)),
+					Some((event, lost)) => changed.extend(self.apply(event, lost)),
 					None => open = false,
 				}
 				progressed = true;
@@ -4323,7 +4328,7 @@ impl OwnClaims {
 
 	/// The best route at a prefix changed: the prefix whose claim is to be fed again, if
 	/// one is left there.
-	fn apply(&mut self, event: RouteEvent) -> Option<Path> {
+	fn apply(&mut self, event: RouteEvent, lost: bool) -> Option<Path> {
 		use crate::route::node::{Attr, Change, Claim};
 		let announce = match event {
 			RouteEvent {
@@ -4369,10 +4374,11 @@ impl OwnClaims {
 			.best
 			.insert(announce.prefix.clone(), (identity.clone(), claim, learned));
 		// Another identity took the prefix: the one it served before is gone.
-		// A minted identity may merely have been outranked or dominated rather than
-		// ended by its publisher, so withdraw it as Lost to avoid `withdrawn` holds.
+		// Preserve explicit ends (`Change::Ended`) when the old publisher withdrew, and
+		// send `Change::Lost` when the old identity went offline (including dominance
+		// suppression) so it never poisons `withdrawn` holds on failover.
 		if let Some((was, ..)) = was.filter(|(was, ..)| *was != identity) {
-			let change = match was.is_minted() {
+			let change = match lost {
 				true => Change::Lost,
 				false => Change::Ended,
 			};
@@ -6342,6 +6348,9 @@ struct Entries {
 	/// The live routes in the order a cursor presenting this prefix ranks them (see
 	/// [`Entries::ranking`]).
 	ranked: BTreeSet<Ranking>,
+	/// The live `node.is_none()` routes in [`Self::ranking`] order, so `NodeFilter::Own`
+	/// cursors never walk stacked lite-07 claims at the same prefix.
+	own_ranked: BTreeSet<Ranking>,
 	/// Every route by identity: the epochs and closest ways that rank a route are among
 	/// its identity's.
 	identities: HashMap<Identity, BTreeSet<u64>>,
@@ -6351,10 +6360,203 @@ struct Entries {
 	hops: HashMap<Hop, BTreeSet<u64>>,
 	/// How many routes a handler's job serves.
 	jobs: usize,
-	/// How many routes arrived from a pre-lite-07 peer or upstream (`node.is_none()` and
-	/// `link != Link::Local`). Lets `OriginState::sync_changed` skip `NodeFilter::Own`
-	/// dominance checks in O(1) on pure lite-07 prefixes.
-	legacy_transit: usize,
+	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 peer transit routes
+	/// (`node.is_none() && link != Link::Local && link != Link::Upstream`).
+	legacy_peer: usize,
+	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 upstream transit routes
+	/// (`node.is_none() && link == Link::Upstream`).
+	legacy_upstream: usize,
+	/// TEMPORARY MIGRATION (lite-06 -> lite-07): indexed live/available lite-07 dominators
+	/// at this prefix, so dominance checks and wakeups never scan all routes at a prefix.
+	dominators: Option<Box<Dominators>>,
+}
+
+/// TEMPORARY MIGRATION (lite-06 -> lite-07): summary of one eligible lite-07 dominator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DominatorSummary {
+	upstream_visible: bool,
+	above: u8,
+	kind: DominatorKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DominatorKind {
+	/// Real (non-minted) lite-07 claim (0 lite-06 hops): dominates any legacy transit
+	/// route with `entry_priority >= priority`. Because lite-06 carries no `Identity`,
+	/// a real lite-07 claim at the same path intentionally suppresses remote lite-06
+	/// transit routes until it becomes unavailable.
+	Real { priority: Reverse<Priority> },
+	/// Minted lite-07 claim: dominates matching-origin legacy transit routes on
+	/// `(Reverse(priority), lite06_hops, cost)` and anonymous-only ones on `(Reverse(priority), cost)`.
+	Minted {
+		first_hop: Option<u64>,
+		hop_rank: (Reverse<Priority>, usize, Cost),
+		anon_rank: (Reverse<Priority>, Cost),
+	},
+}
+
+impl DominatorSummary {
+	fn of(entry: &RouteEntry) -> Option<Self> {
+		let node = entry.node?;
+		if !entry.live() || !entry.available || !entry.authorizes(&entry.prefix) {
+			return None;
+		}
+		let priority = Reverse(entry.link_priority());
+		let kind = match entry.identity.is_minted() {
+			false => DominatorKind::Real { priority },
+			true => DominatorKind::Minted {
+				first_hop: first_identified_hop(&entry.hops),
+				hop_rank: (priority, lite06_hops_before(&entry.hops, node.relay), entry.cost),
+				anon_rank: (priority, entry.cost),
+			},
+		};
+		Some(Self {
+			upstream_visible: !entry.marked && entry.link != Link::Upstream,
+			above: entry.lane.above,
+			kind,
+		})
+	}
+}
+
+/// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
+#[derive(Default)]
+struct Dominators {
+	/// `[0]` = marked or upstream lite-07 routes (dominate `Link::Upstream` legacy routes only);
+	/// `[1]` = unmarked non-upstream lite-07 routes (dominate both peer and upstream legacy routes).
+	buckets: [DominatorBucket; 2],
+	count: usize,
+}
+
+type DominatorRanks<K> = BTreeMap<u8, BTreeMap<K, usize>>;
+type MintedHopRank = (Reverse<Priority>, usize, Cost);
+
+#[derive(Default)]
+struct DominatorBucket {
+	real: DominatorRanks<Reverse<Priority>>,
+	minted_by_hop: HashMap<u64, DominatorRanks<MintedHopRank>>,
+	minted_any: DominatorRanks<(Reverse<Priority>, Cost)>,
+}
+
+impl Dominators {
+	fn add_rank<K: Ord>(by_above: &mut BTreeMap<u8, BTreeMap<K, usize>>, above: u8, key: K) {
+		*by_above.entry(above).or_default().entry(key).or_default() += 1;
+	}
+
+	fn remove_rank<K: Ord>(by_above: &mut BTreeMap<u8, BTreeMap<K, usize>>, above: u8, key: &K) {
+		let Some(ranks) = by_above.get_mut(&above) else {
+			return;
+		};
+		if let Some(count) = ranks.get_mut(key) {
+			*count -= 1;
+			if *count == 0 {
+				ranks.remove(key);
+			}
+		}
+		if ranks.is_empty() {
+			by_above.remove(&above);
+		}
+	}
+
+	fn min_changed<K: Ord>(by_above: &BTreeMap<u8, BTreeMap<K, usize>>, above: u8, key: &K, added: bool) -> bool {
+		let best = by_above.get(&above).and_then(BTreeMap::first_key_value);
+		match added {
+			true => best.is_some_and(|(min, &count)| min == key && count == 1),
+			false => best.is_none_or(|(min, _)| min > key),
+		}
+	}
+
+	fn insert(&mut self, summary: DominatorSummary) {
+		let bucket = &mut self.buckets[usize::from(summary.upstream_visible)];
+		self.count += 1;
+		match summary.kind {
+			DominatorKind::Real { priority } => Self::add_rank(&mut bucket.real, summary.above, priority),
+			DominatorKind::Minted {
+				first_hop,
+				hop_rank,
+				anon_rank,
+			} => {
+				if let Some(first) = first_hop {
+					let by_above = bucket.minted_by_hop.entry(first).or_default();
+					Self::add_rank(by_above, summary.above, hop_rank);
+				}
+				Self::add_rank(&mut bucket.minted_any, summary.above, anon_rank);
+			}
+		}
+	}
+
+	fn remove(&mut self, summary: DominatorSummary) {
+		let bucket = &mut self.buckets[usize::from(summary.upstream_visible)];
+		self.count -= 1;
+		match summary.kind {
+			DominatorKind::Real { priority } => Self::remove_rank(&mut bucket.real, summary.above, &priority),
+			DominatorKind::Minted {
+				first_hop,
+				hop_rank,
+				anon_rank,
+			} => {
+				if let Some(first) = first_hop
+					&& let Some(by_above) = bucket.minted_by_hop.get_mut(&first)
+				{
+					Self::remove_rank(by_above, summary.above, &hop_rank);
+					if by_above.is_empty() {
+						bucket.minted_by_hop.remove(&first);
+					}
+				}
+				Self::remove_rank(&mut bucket.minted_any, summary.above, &anon_rank);
+			}
+		}
+	}
+
+	fn affected_by(&self, summary: DominatorSummary, added: bool) -> bool {
+		let bucket = &self.buckets[usize::from(summary.upstream_visible)];
+		match summary.kind {
+			DominatorKind::Real { priority } => Self::min_changed(&bucket.real, summary.above, &priority, added),
+			DominatorKind::Minted {
+				first_hop,
+				hop_rank,
+				anon_rank,
+			} => {
+				let hop_changed = first_hop.is_some_and(|first| match bucket.minted_by_hop.get(&first) {
+					Some(by_above) => Self::min_changed(by_above, summary.above, &hop_rank, added),
+					None => !added,
+				});
+				hop_changed || Self::min_changed(&bucket.minted_any, summary.above, &anon_rank, added)
+			}
+		}
+	}
+
+	fn dominates(&self, entry: &RouteEntry) -> bool {
+		let entry_priority = Reverse(entry.link_priority());
+		let entry_first = first_identified_hop(&entry.hops);
+		let entry_hops = entry.hops.iter().filter(|hop| hop.id() != 0).count();
+		let buckets = match entry.link == Link::Upstream {
+			true => &self.buckets[..],
+			false => &self.buckets[1..],
+		};
+		buckets.iter().any(|bucket| {
+			if bucket
+				.real
+				.range(..=entry.lane.above)
+				.any(|(_, ranks)| ranks.first_key_value().is_some_and(|(best, _)| *best <= entry_priority))
+			{
+				return true;
+			}
+			match entry_first {
+				Some(first) => bucket.minted_by_hop.get(&first).is_some_and(|by_above| {
+					by_above.range(..=entry.lane.above).any(|(_, ranks)| {
+						ranks
+							.first_key_value()
+							.is_some_and(|(best, _)| *best < (entry_priority, entry_hops, entry.cost))
+					})
+				}),
+				None => bucket.minted_any.range(..=entry.lane.above).any(|(_, ranks)| {
+					ranks
+						.first_key_value()
+						.is_some_and(|(best, _)| *best < (entry_priority, entry.cost))
+				}),
+			}
+		})
+	}
 }
 
 /// Where a live route ranks among those at its own prefix: the most specific claim (the
@@ -6375,6 +6577,9 @@ impl Entries {
 	fn index(&mut self, entry: &RouteEntry) {
 		if let Some(ranking) = Self::ranking(entry) {
 			self.ranked.insert(ranking);
+			if entry.node.is_none() {
+				self.own_ranked.insert(ranking);
+			}
 			if let Some(sender) = entry.hops.iter().last() {
 				self.senders.entry(*sender).or_default().insert(entry.id);
 			}
@@ -6387,7 +6592,16 @@ impl Entries {
 			self.hops.entry(*hop).or_default().insert(entry.id);
 		}
 		self.jobs += usize::from(entry.job.is_some());
-		self.legacy_transit += usize::from(entry.node.is_none() && entry.link != Link::Local);
+		if entry.node.is_none() && entry.link != Link::Local {
+			if entry.link == Link::Upstream {
+				self.legacy_upstream += 1;
+			} else {
+				self.legacy_peer += 1;
+			}
+		}
+		if let Some(summary) = DominatorSummary::of(entry) {
+			self.dominators.get_or_insert_default().insert(summary);
+		}
 	}
 
 	fn unindex(&mut self, entry: &RouteEntry) {
@@ -6401,6 +6615,9 @@ impl Entries {
 		}
 		if let Some(ranking) = Self::ranking(entry) {
 			self.ranked.remove(&ranking);
+			if entry.node.is_none() {
+				self.own_ranked.remove(&ranking);
+			}
 			if let Some(sender) = entry.hops.iter().last() {
 				take(&mut self.senders, sender, entry.id);
 			}
@@ -6410,12 +6627,45 @@ impl Entries {
 			take(&mut self.hops, hop, entry.id);
 		}
 		self.jobs -= usize::from(entry.job.is_some());
-		self.legacy_transit -= usize::from(entry.node.is_none() && entry.link != Link::Local);
+		if entry.node.is_none() && entry.link != Link::Local {
+			if entry.link == Link::Upstream {
+				self.legacy_upstream -= 1;
+			} else {
+				self.legacy_peer -= 1;
+			}
+		}
+		if let Some(summary) = DominatorSummary::of(entry)
+			&& let Some(dominators) = &mut self.dominators
+		{
+			dominators.remove(summary);
+			if dominators.count == 0 {
+				self.dominators = None;
+			}
+		}
 	}
 
 	/// Whether this prefix holds any pre-lite-07 peer/upstream transit route.
 	fn has_legacy_transit(&self) -> bool {
-		self.legacy_transit > 0
+		self.legacy_peer > 0 || self.legacy_upstream > 0
+	}
+
+	/// Whether adding (`added`) or removing (`!added`) `entry` could change whether any
+	/// pre-lite-07 transit route at this prefix is dominated.
+	fn dominance_affected_by(&self, entry: &RouteEntry, added: bool) -> bool {
+		let Some(summary) = DominatorSummary::of(entry) else {
+			return false;
+		};
+		let has_target = match summary.upstream_visible {
+			true => self.legacy_peer > 0 || self.legacy_upstream > 0,
+			false => self.legacy_upstream > 0,
+		};
+		if !has_target {
+			return false;
+		}
+		match &self.dominators {
+			Some(dominators) => dominators.affected_by(summary, added),
+			None => !added,
+		}
 	}
 
 	/// Whether a live lite-07 route at this prefix strictly dominates `entry`.
@@ -6423,7 +6673,9 @@ impl Entries {
 		if entry.node.is_some() || entry.link == Link::Local {
 			return false;
 		}
-		self.iter().any(|other| dominated_by(entry, other))
+		self.dominators
+			.as_ref()
+			.is_some_and(|dominators| dominators.dominates(entry))
 	}
 
 	fn is_empty(&self) -> bool {
@@ -6487,7 +6739,17 @@ impl Entries {
 	/// routes `visible` admits. Walks only the routes ranked above it, and scans each one's
 	/// identity once however many of its routes rank.
 	fn best(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		let mut ranked = (self.ranked.iter())
+		self.best_in(&self.ranked, visible)
+	}
+
+	/// [`Self::best`] restricted to `node.is_none()` routes (`NodeFilter::Own`), avoiding
+	/// any walk over stacked lite-07 claims at the same prefix.
+	fn best_own(&self, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		self.best_in(&self.own_ranked, visible)
+	}
+
+	fn best_in(&self, ranked: &BTreeSet<Ranking>, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		let mut ranked = (ranked.iter())
 			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
 			.filter(|entry| visible(entry));
 		// The first candidate usually wins, so check it in place, allocating nothing.
@@ -7449,19 +7711,24 @@ impl OriginState {
 	fn sync_changed(&mut self, prefix: &Path, gone: Gone, changed: Changed<'_>) {
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
-		let changed = match changed {
-			Changed::Any => None,
-			Changed::Added(id) => routes.entry(prefix, id),
-			Changed::Removed(entry) => Some(entry),
+		let (changed_entry, added) = match changed {
+			Changed::Any => (None, false),
+			Changed::Added(id) => (routes.entry(prefix, id), true),
+			Changed::Removed(entry) => (Some(entry), false),
 		};
+		let dominance_changed = changed_entry.is_some_and(|entry| {
+			entry.node.is_some()
+				&& routes
+					.node(prefix)
+					.is_some_and(|entries| entries.dominance_affected_by(entry, added))
+		});
 		for id in routes.cursors_touching(prefix) {
 			let Some(cursor) = self.cursors.get_mut(&id) else {
 				continue;
 			};
-			let dominance_changed = cursor.horizon.node == NodeFilter::Own
-				&& changed.is_some_and(|entry| entry.node.is_some())
-				&& routes.node(prefix).is_some_and(Entries::has_legacy_transit);
-			if !dominance_changed && changed.is_some_and(|changed| !cursor.visible(changed)) {
+			if !(dominance_changed && cursor.horizon.node == NodeFilter::Own)
+				&& changed_entry.is_some_and(|changed| !cursor.visible(changed))
+			{
 				continue;
 			}
 			if let Some(presented) = cursor.presented(prefix) {
@@ -7596,21 +7863,31 @@ impl OriginState {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true if own => (routes.node(&absolute)).and_then(|entries| {
-				entries.best(|entry| {
+			true if own && cursor.root.is_empty() => (routes.node(&absolute)).and_then(|entries| {
+				entries.best_own(|entry| {
 					cursor.visible(entry)
 						&& entry.authorizes(&absolute)
 						&& !(entries.has_legacy_transit() && entries.dominated(entry))
 				})
 			}),
+			true if own => cursor.best(
+				&cursor.root,
+				routes.covering(&cursor.root).filter(|entry| {
+					!routes
+						.node(&entry.prefix)
+						.is_some_and(|entries| entries.dominated(entry))
+				}),
+			),
 			true => cursor.best(&cursor.root, routes.covering(&cursor.root)),
-			false => (routes.node(&absolute)).and_then(|entries| {
-				entries.best(|entry| {
+			false if own => (routes.node(&absolute)).and_then(|entries| {
+				entries.best_own(|entry| {
 					cursor.visible(entry)
 						&& entry.authorizes(&absolute)
-						&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
+						&& !(entries.has_legacy_transit() && entries.dominated(entry))
 				})
 			}),
+			false => (routes.node(&absolute))
+				.and_then(|entries| entries.best(|entry| cursor.visible(entry) && entry.authorizes(&absolute))),
 		};
 
 		// When a previously advertised pre-lite-07 transit claim is retracted solely because
@@ -7619,7 +7896,7 @@ impl OriginState {
 		let dominated_current = own
 			&& cursor.current.get(presented).is_some_and(|last| {
 				best.is_none_or(|winner| winner.identity != last.identity)
-					&& routes.node(&absolute).is_some_and(|entries| {
+					&& routes.node(&last.prefix).is_some_and(|entries| {
 						entries.has_legacy_transit()
 							&& entries.of(&last.identity).any(|entry| {
 								cursor.visible(entry) && entry.authorizes(&absolute) && entries.dominated(entry)
@@ -9637,6 +9914,11 @@ impl Routes {
 	/// `async` feature, the consumer is also a `futures::Stream` of the same events.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<RouteEvent>> {
+		self.poll_next_with_lost(waiter).map(|opt| opt.map(|(event, _)| event))
+	}
+
+	/// [`Self::poll_next`], also reporting whether a `Restart` replaced an offline identity.
+	fn poll_next_with_lost(&mut self, waiter: &kio::Waiter) -> Poll<Option<(RouteEvent, bool)>> {
 		loop {
 			let now = self.timers.now();
 			let settling = self.settle(now);
@@ -9669,18 +9951,15 @@ impl Routes {
 			let Ok(prefix) = state.scan(&self.retracted, now, self.update_hold) else {
 				continue;
 			};
-			let event = state.take_prefix(prefix);
+			let (event, lost) = state.take_prefix(prefix);
 			drop(state);
 			self.quarantine(&event, now);
-			return Poll::Ready(Some(self.hand_out(event)));
+			return Poll::Ready(Some((self.hand_out(event), lost)));
 		}
 	}
 
-	/// Returns the next event without blocking.
-	///
-	/// Returns None if there is no event available; NOT because the cursor is closed.
-	/// Use [`Self::is_closed`] to check if the cursor is closed.
-	pub fn try_next(&mut self) -> Option<RouteEvent> {
+	/// [`Self::try_next`], also reporting whether a `Restart` replaced an offline identity.
+	fn try_next_with_lost(&mut self) -> Option<(RouteEvent, bool)> {
 		let now = self.timers.now();
 		let settling = self.settle(now);
 		// Read first, so a call with nothing due writes nothing; see `poll_next`.
@@ -9697,8 +9976,8 @@ impl Routes {
 					.map(|prefix| state.take_prefix(prefix))
 			}
 		};
-		let event = match scanned {
-			Ok(event) => event,
+		let (event, lost) = match scanned {
+			Ok(taken) => taken,
 			Err(wake) => {
 				// Arm the hold even though nothing polls it: the armed timer wakes the
 				// driver, so its clock reaches the deadline for a later call to see.
@@ -9707,7 +9986,15 @@ impl Routes {
 			}
 		};
 		self.quarantine(&event, now);
-		Some(self.hand_out(event))
+		Some((self.hand_out(event), lost))
+	}
+
+	/// Returns the next event without blocking.
+	///
+	/// Returns None if there is no event available; NOT because the cursor is closed.
+	/// Use [`Self::is_closed`] to check if the cursor is closed.
+	pub fn try_next(&mut self) -> Option<RouteEvent> {
+		self.try_next_with_lost().map(|(event, _)| event)
 	}
 
 	/// Returns true if the cursor is closed (no more updates will arrive).

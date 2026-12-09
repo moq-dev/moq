@@ -201,11 +201,40 @@ const SLACK: usize = 1024;
 #[derive(Default)]
 struct Outbox {
 	wire: VecDeque<Msg>,
+	/// Unread wire weight: 1 per message envelope plus the number of changes in batched
+	/// claim messages, so large `Msg::Claims` / `Msg::Announce` batches cannot bypass the
+	/// peer's overrun limit.
+	queued: usize,
 	serve: VecDeque<Output>,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
-	/// The most messages a reader that keeps up leaves unread.
+	/// The most wire units a reader that keeps up leaves unread.
 	limit: usize,
+}
+
+impl Outbox {
+	fn weight(msg: &Msg) -> usize {
+		match msg {
+			Msg::Claims { changes, .. } | Msg::Announce { changes } => 1 + changes.len(),
+			_ => 1,
+		}
+	}
+
+	fn push_wire(&mut self, msg: Msg) {
+		self.queued = self.queued.saturating_add(Self::weight(&msg));
+		self.wire.push_back(msg);
+	}
+
+	fn pop_wire(&mut self) -> Option<Msg> {
+		let msg = self.wire.pop_front()?;
+		self.queued = self.queued.saturating_sub(Self::weight(&msg));
+		Some(msg)
+	}
+
+	fn clear_wire(&mut self) {
+		self.wire.clear();
+		self.queued = 0;
+	}
 }
 
 /// Whether a session serves a claim it was handed.
@@ -456,6 +485,13 @@ impl Node {
 		let mut before: HashMap<Broadcast, Option<Filing>> = HashMap::new();
 		let mut after: BTreeMap<Broadcast, (Filing, Change)> = BTreeMap::new();
 		for (filing, broadcast, change) in changes {
+			// A lite-06 route whose hop chain already hits `MAX_HOPS` cannot be adopted
+			// by the router; treat that single claim as lost so it never rejects valid
+			// sibling claims in the same batch.
+			let change = match change {
+				Change::Live(claim) if claim.chain.len() >= super::MAX_HOPS => Change::Lost,
+				change => change,
+			};
 			before
 				.entry(broadcast.clone())
 				.or_insert_with(|| state.own.get(&broadcast).copied());
@@ -625,7 +661,7 @@ impl Stream {
 			false => Poll::Ready(()),
 		};
 		let mut outbox = ready!(self.queue.poll(waiter, ready));
-		Poll::Ready(outbox.wire.pop_front().expect("checked above"))
+		Poll::Ready(outbox.pop_wire().expect("checked above"))
 	}
 
 	/// The next message to send the peer already queued, without waiting.
@@ -635,7 +671,7 @@ impl Stream {
 		let empty = self.queue.read().wire.is_empty();
 		match empty {
 			true => None,
-			false => self.queue.lock().wire.pop_front(),
+			false => self.queue.lock().pop_wire(),
 		}
 	}
 
@@ -664,7 +700,7 @@ impl Stream {
 	/// while what it is sent changes faster, so the session cuts it off, as it does a
 	/// reader that stops.
 	pub fn poll_overrun(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let overrun = |outbox: &kio::Ref<'_, Outbox>| match outbox.wire.len() > outbox.limit {
+		let overrun = |outbox: &kio::Ref<'_, Outbox>| match outbox.queued > outbox.limit {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		};
@@ -763,7 +799,7 @@ impl Stream {
 		let _state = self.node.lock();
 		let mut outbox = self.queue.lock();
 		outbox.muted = true;
-		outbox.wire.clear();
+		outbox.clear_wire();
 	}
 
 	/// The peer finished its stream: it is leaving, so everything it gave goes, and it is
@@ -856,7 +892,7 @@ impl State {
 		if let Some(queue) = self.queues.get(&key) {
 			let mut outbox = queue.lock();
 			outbox.muted = true;
-			outbox.wire.clear();
+			outbox.clear_wire();
 			outbox.serve.clear();
 		}
 		for broadcast in self.serving.remove(&key).unwrap_or_default() {
@@ -908,7 +944,7 @@ impl State {
 			};
 			let mut outbox = queue.lock();
 			if !outbox.muted {
-				outbox.wire.push_back(msg);
+				outbox.push_wire(msg);
 				sent.insert(to);
 			}
 		}
