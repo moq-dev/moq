@@ -1123,14 +1123,18 @@ async fn a_track_released_while_announced_ends_every_reader() {
 /// relay that never showed the path gone stalls, so each gets every frame once, in order.
 #[kio::test]
 async fn a_route_back_within_its_debounce_strands_no_reader() {
+	let mut online = 0;
 	for latency in [5, 20, 40, 80] {
 		for gap in (300..1000).step_by(50) {
-			restored_case(Duration::from_millis(latency), Duration::from_millis(gap)).await;
+			online += usize::from(restored_case(Duration::from_millis(latency), Duration::from_millis(gap)).await);
 		}
 	}
+	// Most cases keep `C` online: those are the ones that check anything.
+	assert!(online >= 28, "only {online} cases stayed online");
 }
 
-async fn restored_case(latency: Duration, gap: Duration) {
+/// Whether `C` never showed the path gone, in which case its reader read every frame.
+async fn restored_case(latency: Duration, gap: Duration) -> bool {
 	let [p, r, c] = [1, 2, 3].map(crate::mesh_withdraw::produce_origin);
 	let p_r = peer_with_latency(lite07(), &p, &r, latency).await;
 	let mut options = MockConnectOptions::new(lite07());
@@ -1159,4 +1163,5 @@ async fn restored_case(latency: Duration, gap: Duration) {
 		assert!(live.seamless(), "latency {latency:?}, gap {gap:?}: {live:?}");
 	}
 	drop(broadcast);
+	!gone
 }

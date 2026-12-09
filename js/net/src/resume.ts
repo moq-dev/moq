@@ -281,7 +281,8 @@ class Route {
 	/**
 	 * Whether the table moved since the route last asked a source for a copy. A route's loss can
 	 * arrive after the table moved past it, on another stream than the route news, so a read that
-	 * strands then asks again at once rather than wait. Mirrors the Rust `Track::asked`.
+	 * strands then asks again at once rather than wait. The Rust front's `Track::asked`, which
+	 * counts every selection and every ask, plays the same part.
 	 */
 	#moved = false;
 	/**
@@ -3481,6 +3482,9 @@ class Recover implements GroupRecover {
 			}
 			// An unroutable copy waits for another route rather than asking its own again.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
+			// A read of the group's frames may be all that polls: strand the route here too, so a table
+			// that already moved asks it again, as the track's read would.
+			if (withdrawn && !route.concluded && route.source === current.source) route.strand(current.source, true);
 			if (!serving) {
 				// Nothing replaced a copy that closed the group, as when its track parks, so its
 				// close stands, unless its route failed: then it waits for a route as a failed
@@ -3707,6 +3711,8 @@ export class Front {
 	#info = new Map<string, { info: track.Info; source: number }>();
 	/** Bumped whenever the source changes, so an answer from a replaced one is dropped. */
 	#changed = new Signal(0);
+	/** Bumped each time the table moves while the same route still wins; see {@link moved}. */
+	#moves = new Signal(0);
 	/** Bumped whenever a reader subscribes a copy, which may judge a fetched group; see {@link FetchExpiry}. */
 	#copied = new Signal(0);
 	/** Aborted once the current source is replaced, retiring what was asked of it. */
@@ -3929,6 +3935,7 @@ export class Front {
 	 * `unstrand` and `refuse_stranded`.
 	 */
 	moved(): void {
+		this.#moves.update((n) => n + 1);
 		for (const route of this.#everyRoute()) {
 			route.moved();
 			this.#unstrand(route);
@@ -4437,6 +4444,13 @@ export class Front {
 		return until(Signal.race(this.#changed), signal);
 	}
 
+	// `source`'s route failed a request asked at move `asked`: wait for another source or move,
+	// unless one came since the ask, which is that news already.
+	#retry(source: Source, asked: number, signal?: AbortSignal): Promise<void> {
+		if (this.#source !== source || this.#moves.peek() !== asked) return Promise.resolve();
+		return until(Signal.race(this.#changed, this.#moves), signal);
+	}
+
 	async resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info> {
 		for (;;) {
 			const source = this.#source;
@@ -4447,6 +4461,7 @@ export class Front {
 			}
 			source.retain();
 			const retired = this.#retire.signal;
+			const asked = this.#moves.peek();
 			let info: track.Info;
 			try {
 				await this.#askServed(name, source, retired);
@@ -4457,7 +4472,7 @@ export class Front {
 				const error = err instanceof Error ? err : new Error(String(err));
 				// The route failed: ask the next one, unless none will come.
 				if (!routeFailed(error) || this.#concluded || hold?.aborted) throw error;
-				if (this.#source === source) await this.#next(hold);
+				await this.#retry(source, asked, hold);
 				continue;
 			} finally {
 				source.release();
@@ -4570,6 +4585,7 @@ export class Front {
 			source.retain();
 			// Abandoned once another route takes over, and asked of that one instead.
 			const retired = this.#retire.signal;
+			const asked = this.#moves.peek();
 			const signal = options?.signal ? AbortSignal.any([options.signal, retired]) : retired;
 			let refusal: Error | undefined;
 			try {
@@ -4620,7 +4636,7 @@ export class Front {
 				const error = err instanceof Error ? err : new Error(String(err));
 				// The route failed: ask the next one, unless none will come.
 				if (!routeFailed(error) || this.#concluded || options?.signal?.aborted) throw error;
-				if (this.#source === source) await this.#next(options?.signal);
+				await this.#retry(source, asked, options?.signal);
 			}
 		}
 	}

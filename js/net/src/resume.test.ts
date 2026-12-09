@@ -3660,10 +3660,7 @@ test("a copy that loses its route after the table moved asks it again at once", 
 	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
 	const second = copy(a);
 	second.write(1n);
-	await settle();
-	expect(sub.tryRecvGroup()).toBeUndefined();
-	await settle();
-	expect(drain(sub)).toEqual([1n]);
+	expect((await sub.recvGroup())?.start).toBe(1n);
 
 	// No move since the read asked again: the next loss waits for one.
 	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
@@ -3679,6 +3676,56 @@ test("a copy that loses its route after the table moved asks it again at once", 
 	expect(drain(sub)).toEqual([2n]);
 
 	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A reader reading a group's frames polls only the group, so the group read is what sees its copy
+// cut short: it still asks the route again once the table moved.
+test("a group cut short by a loss after the table moved continues on the route asked again", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	front.moved();
+	await settle();
+	const next = group.readFrame();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	copy(a).write(0n, 3);
+	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A track's properties asked outside any read follow the same rule: a loss after the table moved
+// since the ask is asked again at once.
+test("a properties request lost after the table moved asks the route again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const requested = wireOf(a).requested();
+	front.serve(a.consume());
+	const info = front.consumer.track("seq").info();
+	const first = await requested;
+	if (!first) throw new Error("expected on-demand track request");
+
+	front.moved();
+	const again = wireOf(a).requested();
+	first.reject(new StreamError(StreamCode.Unroutable));
+	const second = await again;
+	if (!second) throw new Error("expected the route asked again");
+	second.accept();
+	expect(await info).toBeDefined();
+
 	front.consumer.close();
 	a.close();
 });
