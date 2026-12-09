@@ -1780,9 +1780,10 @@ async fn narrowing_withdraws_while_an_update_token_is_pending() {
 		session.push(&update_with_tokens(version, &[TOKEN]));
 		let request = taken_token(&mut running, &mut requests).await;
 
-		let narrow = crate::auth::Grant {
-			subscribe: crate::Prefix::try_from("other").unwrap().into(),
-			..crate::auth::Grant::default()
+		let narrow = {
+			let mut grant = crate::auth::Grant::default();
+			grant.subscribe = crate::Prefix::try_from("other").unwrap().into();
+			grant
 		};
 		issued.update(narrow.clone());
 		assert!(futures::poll!(running.as_mut()).is_pending());
@@ -2161,10 +2162,12 @@ async fn track_status_largest_is_a_timestamp_id_without_properties() {
 /// resolves, and one whose grant narrows while it resolves is refused too.
 #[kio::test]
 async fn track_status_outside_the_grant_is_refused() {
-	let nothing = || crate::auth::Grant {
-		publish: Default::default(),
-		subscribe: Default::default(),
-		expires: None,
+	let nothing = || {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = Default::default();
+		grant.subscribe = Default::default();
+		grant.expires = None;
+		grant
 	};
 	let unauthorized = |version| {
 		request::to_code(
@@ -2314,10 +2317,12 @@ async fn track_status_narrowed_while_answering_is_reset() {
 			kio::clock::sim::yield_now().await;
 		}
 
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: Default::default(),
-			subscribe: Default::default(),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = Default::default();
+			grant.subscribe = Default::default();
+			grant.expires = None;
+			grant
 		});
 		let Ok(mut writable) = bi.write() else {
 			panic!("request stream gate closed");
@@ -6516,10 +6521,12 @@ async fn a_standalone_fetch_outside_the_grant_is_refused() {
 			version,
 		)
 	};
-	let nothing = crate::auth::Grant {
-		publish: Default::default(),
-		subscribe: Default::default(),
-		expires: None,
+	let nothing = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = Default::default();
+		grant.subscribe = Default::default();
+		grant.expires = None;
+		grant
 	};
 	let location = Location { group: 0, object: 0 };
 
@@ -6645,10 +6652,12 @@ async fn a_standalone_fetch_narrowed_while_responding_stops() {
 			"{version}: FETCH_OK never went out"
 		);
 
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: Default::default(),
-			subscribe: Default::default(),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = Default::default();
+			grant.subscribe = Default::default();
+			grant.expires = None;
+			grant
 		});
 		let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 			.await
@@ -6759,10 +6768,12 @@ async fn a_joining_fetch_narrowed_while_responding_stops() {
 			"{version}: FETCH_OK never went out"
 		);
 
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: Default::default(),
-			subscribe: Default::default(),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = Default::default();
+			grant.subscribe = Default::default();
+			grant.expires = None;
+			grant
 		});
 		let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 			.await
@@ -8050,10 +8061,12 @@ fn serve_on(version: Version, auth: crate::auth::Link, session: ScriptedSession)
 
 /// A grant to subscribe to everything, lapsing in `secs` (or never), on the publisher's clock.
 fn grant_all_expiring(secs: Option<u64>) -> crate::auth::Grant {
-	crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefixes::all(),
-		expires: secs.map(|s| kio::clock::wall().checked_add(Duration::from_secs(s)).unwrap()),
+	{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefixes::all();
+		grant.expires = secs.map(|s| kio::clock::wall().checked_add(Duration::from_secs(s)).unwrap());
+		grant
 	}
 }
 
@@ -8066,10 +8079,12 @@ fn auth_covering_other() -> (crate::auth::Link, crate::auth::Requests, crate::au
 	let cred = auth.present(bytes::Bytes::from_static(b"cred"), true).unwrap();
 	// The peer lets us publish everything, and we let it read only "other".
 	auth.grant(0, crate::auth::Grant::all());
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefix::try_from("other").unwrap().into(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from("other").unwrap().into();
+		grant.expires = None;
+		grant
 	});
 	assert!(
 		!auth.allows(crate::auth::Direction::Publish, "room"),
@@ -8682,15 +8697,19 @@ async fn still_serving(serving: &mut Serving) -> bool {
 /// does not admit a SUBSCRIBE, a read-only one does.
 #[kio::test]
 async fn a_subscribe_token_needs_a_subscribe_grant() {
-	let read_only = crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefixes::all(),
-		expires: None,
+	let read_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefixes::all();
+		grant.expires = None;
+		grant
 	};
-	let write_only = crate::auth::Grant {
-		publish: crate::Prefixes::all(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	let write_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::all();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	let nothing = Some(crate::auth::Grant::default());
 	let (_auth, _h, mut serving) = serve_token_subscribe(read_only, nothing.clone()).await;
@@ -8709,10 +8728,12 @@ async fn a_request_token_stands_in_for_the_local_limit() {
 		still_serving(&mut serving).await,
 		"a limit of nothing defers to the token"
 	);
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefix::try_from("other").unwrap().into(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from("other").unwrap().into();
+		grant.expires = None;
+		grant
 	});
 	assert!(
 		still_serving(&mut serving).await,
@@ -8770,10 +8791,12 @@ async fn a_covered_subscribe_goes_on_while_its_token_verifies() {
 /// subscription, and one granting more keeps it once the limit narrows away from it.
 #[kio::test]
 async fn a_covering_limit_still_verifies_the_token() {
-	let limit = |subtree: &str| crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefix::try_from(subtree).unwrap().into(),
-		expires: None,
+	let limit = |subtree: &str| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from(subtree).unwrap().into();
+		grant.expires = None;
+		grant
 	};
 	let (_auth, _h, mut serving) = serve_token_subscribe(crate::auth::Grant::default(), Some(limit("room"))).await;
 	assert!(
@@ -9013,14 +9036,13 @@ async fn a_request_token_cannot_exceed_the_peers_grant() {
 	let auth = crate::auth::Link::new(true);
 	let mut requests = auth.handle().requests();
 	let _cred = auth.present(bytes::Bytes::from_static(b"cred"), true).unwrap();
-	auth.grant(
-		0,
-		crate::auth::Grant {
-			publish: crate::Prefix::try_from("other").unwrap().into(),
-			subscribe: crate::Prefixes::new(),
-			expires: None,
-		},
-	);
+	auth.grant(0, {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from("other").unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
+	});
 	auth.handle().authorize(&crate::auth::Grant::default());
 	let h = serve_with_auth(VERSION, auth, Vec::new());
 	let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), VERSION)

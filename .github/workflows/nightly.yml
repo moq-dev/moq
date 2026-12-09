@@ -170,6 +170,18 @@ jobs:
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
             paired: true
+          - name: moq-net session benchmarks
+            recipe: gh nightly rust-session
+            artifact: bench-rust-session
+            artifact-path: target/bench/nightly/rust-session
+            benchmark: true
+            paired: true
+          - name: moq-net track benchmarks
+            recipe: gh nightly rust-track
+            artifact: bench-rust-track
+            artifact-path: target/bench/nightly/rust-track
+            benchmark: true
+            paired: true
           - name: Rust shared bench targets
             recipe: gh nightly rust-shared
             artifact: bench-rust-shared
@@ -300,8 +312,6 @@ jobs:
         env:
           NEXTEST_PROFILE: default
           BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}
-          # The previous Nightly's copy is the paired base's executables (see sh/gh/nightly.sh).
-          BENCH_BUILDS_ARTIFACT: ${{ matrix.paired && format('builds-{0}', matrix.artifact) || '' }}
           GH_TOKEN: ${{ matrix.paired && github.token || '' }}
 
       - name: Record benchmark outcome
@@ -316,16 +326,6 @@ jobs:
           path: ${{ matrix.artifact-path }}
           include-hidden-files: ${{ matrix.hidden-files || false }}
           retention-days: 45
-
-      # Only scheduled runs serve as a later run's base.
-      - name: Keep bench executables
-        if: ${{ matrix.paired && github.event_name == 'schedule' && !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: builds-${{ matrix.artifact }}
-          path: target/bench/builds
-          if-no-files-found: ignore
-          retention-days: 3
 
       # After the upload, so the benchmark site still records tonight's history and
       # publishes the comparison that failed this job before the alert links to it.
@@ -458,7 +458,8 @@ jobs:
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
-        # `rs audio-devices` plays moq-audio's device tests into a private null sink.
+        # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
+        # captures system and application audio from a private PipeWire.
         # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
@@ -469,7 +470,7 @@ jobs:
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
-        recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
+        recipe: ["rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.

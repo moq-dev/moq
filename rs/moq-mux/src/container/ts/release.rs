@@ -97,6 +97,8 @@ pub struct Release {
 	skipped: u64,
 	/// The object going out, a run at a time.
 	spread: Option<Going>,
+	/// The PID whose PCRs placed the run last returned.
+	pcr_pid: Option<u16>,
 	timer: Option<Pin<Box<Sleep>>>,
 	estimate_timer: Option<Pin<Box<Sleep>>>,
 	/// When a read last found nothing due: the output had caught up then ([`Self::shed`]).
@@ -130,6 +132,7 @@ struct Held {
 	frame: Frame,
 	/// It follows a loss, so the object before it on the wire is not its predecessor.
 	after_loss: bool,
+	pcr_pid: Option<u16>,
 	/// The clock it was timed on, counting every restart since the release began.
 	restart: u64,
 	/// What counts its payload once it has gone out.
@@ -140,6 +143,7 @@ struct Held {
 struct Going {
 	spread: Spread,
 	restart: u64,
+	pcr_pid: Option<u16>,
 	bill: moq_net::stats::Bill,
 }
 
@@ -333,6 +337,7 @@ impl Release {
 			lost: false,
 			skipped: 0,
 			spread: None,
+			pcr_pid: None,
 			timer: None,
 			estimate_timer: None,
 			caught_up: None,
@@ -375,6 +380,12 @@ impl Release {
 	/// How many times the source's clock was measured further off ours than the release follows.
 	pub fn out_of_tolerance(&self) -> u64 {
 		self.jitter.out_of_tolerance()
+	}
+
+	/// The PID whose PCRs placed the run last returned, as the catalog or the multiplex's PMT
+	/// named it when the run was read: a PMT read ahead that moves the clock does not change it.
+	pub fn pcr_pid(&self) -> Option<u16> {
+		self.pcr_pid
 	}
 
 	/// Snapshot how the release clock is keeping up with the source.
@@ -469,17 +480,23 @@ impl Release {
 				),
 			};
 			let Held {
-				frame, restart, bill, ..
+				frame,
+				restart,
+				bill,
+				pcr_pid,
+				..
 			} = ready.item;
 			self.spread = Some(Going {
 				spread: Spread::new(frame, start, next),
 				restart,
+				pcr_pid,
 				bill,
 			});
 		}
 		if let Some(going) = self.spread.as_mut() {
 			let run = std::task::ready!(going.spread.poll_take(&mut self.timer, waiter, true));
 			self.discontinuity = going.restart;
+			self.pcr_pid = going.pcr_pid;
 			if going.spread.done() {
 				self.spread = None;
 				self.timer = None;
@@ -627,6 +644,7 @@ impl Release {
 				restart,
 				after_loss,
 				provisional,
+				pcr_pid,
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
@@ -645,6 +663,7 @@ impl Release {
 					item: Held {
 						frame,
 						after_loss: after_loss || lost,
+						pcr_pid,
 						restart,
 						bill: track.source.bill(),
 					},

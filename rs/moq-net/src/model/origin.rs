@@ -474,7 +474,7 @@ impl<'a, V: Copy> Decode<'a, V> for Hops {
 }
 
 /// The highest route cost, shared by every wire version.
-const MAX_COST: u64 = (1 << 62) - 1;
+const MAX_COST: u64 = kixel_net::route::MAX_COST;
 
 /// The static cost of pulling content through a route; lower wins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1677,7 +1677,11 @@ impl RouteEntry {
 	/// The claim's own prefix: the entry's, less how far above it the claim was shown. Claims
 	/// of one prefix form one tier, whichever prefix each is filed at.
 	fn claimed(&self) -> &str {
-		let len = (self.prefix.head_len(self.specificity())).expect("a claim is no deeper than its entry");
+		let mut parts = self.prefix.parts();
+		let mut len = 0;
+		for i in 0..self.specificity() {
+			len += parts.next().expect("a claim is no deeper than its entry").len() + usize::from(i > 0);
+		}
 		&self.prefix.as_str()[..len]
 	}
 
@@ -1799,7 +1803,9 @@ pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path
 	(scope.iter())
 		// A prefix too long for a path holds nothing a request could name.
 		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-		.filter(|prefix| prefix.has_prefix(requested) && prefix.depth() <= Path::MAX_PARTS && publishes(prefix))
+		.filter(|prefix| {
+			prefix.has_prefix(requested) && crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix)
+		})
 		.map(|prefix| {
 			let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
 			(prefix, below)
@@ -2220,7 +2226,7 @@ impl Mount {
 	/// and the result fits the wire limits.
 	fn resolve(&self, path: &Path) -> Option<Path> {
 		let resolved = self.target.join(&path.strip_prefix(&self.at)?).ok()?;
-		(resolved.depth() <= Path::MAX_PARTS).then_some(resolved)
+		(crate::path::wire_depth(&resolved) <= Path::MAX_PARTS).then_some(resolved)
 	}
 
 	/// Where the origin-side absolute `path` shows on the handle, when it is at or
@@ -2233,7 +2239,7 @@ impl Mount {
 	/// wire limits, so a reader could ask for it. A route covering the target always does.
 	fn names(&self, path: &Path) -> bool {
 		path.strip_prefix(&self.target).is_none_or(|rest| {
-			self.at.depth() + rest.depth() <= Path::MAX_PARTS
+			crate::path::wire_depth(&self.at) + crate::path::wire_depth(&rest) <= Path::MAX_PARTS
 				&& self.at.len() + usize::from(!self.at.is_empty() && !rest.is_empty()) + rest.len() <= Path::MAX_BYTES
 		})
 	}
@@ -2599,6 +2605,10 @@ impl Producer {
 	/// A moq-lite-07 route ranks by the lowest priority of any link on its path, so
 	/// two relays never prefer each other's paths forever. A link promoted above the
 	/// links before it gains nothing there: demote the fallbacks instead.
+	///
+	/// While meshes mix versions, a [`Link::Peer`] or [`Link::Upstream`] session that
+	/// negotiates a version before moq-lite-07 ranks one step lower (a positive
+	/// priority counts as 0), so a pure moq-lite-07 path at the same priority wins.
 	pub fn with_priority(mut self, priority: Priority) -> Self {
 		self.priority = priority;
 		self
@@ -2742,7 +2752,7 @@ impl Producer {
 		// A decoded prefix and suffix are each within the wire limit, but their
 		// join might not be. Enforcing here bounds the table depth and guarantees the
 		// path can be re-encoded when forwarded.
-		if full.depth() > Path::MAX_PARTS {
+		if crate::path::wire_depth(&full) > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		// Resolve the ingress counters once, keyed by the absolute broadcast path.
@@ -3104,7 +3114,7 @@ impl Producer {
 	) -> Result<Producer, Error> {
 		let at = self.root.join(&path::convert(at)?)?;
 		let target = self.root.join(&path::convert(target)?)?;
-		if at.depth() > Path::MAX_PARTS || target.depth() > Path::MAX_PARTS {
+		if crate::path::wire_depth(&at) > Path::MAX_PARTS || crate::path::wire_depth(&target) > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		nameable(&at)?;
@@ -3198,7 +3208,7 @@ impl Announcing {
 	fn new(producer: &Producer, prefix: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
 		let requested = producer.root.join(&path::convert(prefix)?)?;
 		publish_path(&requested)?;
-		if requested.depth() > Path::MAX_PARTS {
+		if crate::path::wire_depth(&requested) > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		if !producer.scope.publishes(&requested) {
@@ -7364,7 +7374,7 @@ impl OriginState {
 	/// Start a [`Snapshot`] at the absolute `prefix` for the routes arriving on `link`.
 	fn snapshot(&mut self, shared: &SendCell<kio::Shared<OriginState>>, prefix: Path, link: Link) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
-		if prefix.depth() > Path::MAX_PARTS || self.closed {
+		if crate::path::wire_depth(&prefix) > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
 		}
 		let id = self.next_snapshot;
@@ -8864,7 +8874,7 @@ impl Consumer {
 		let root = self.root.join(&path)?;
 		nameable(&root)?;
 		// The join is bounded in bytes only, and the interest it registers must encode.
-		if root.depth() > Path::MAX_PARTS {
+		if crate::path::wire_depth(&root) > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		if !self.scope.permits(&root) {

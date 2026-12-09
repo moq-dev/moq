@@ -18,7 +18,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 
 The API is the most important thing to get right: a bad shape costs a breaking change in every language.
 
-- Design for the best long-term API rather than settling for an awkward additive shape: during `phase = "additive"`, introduce the target API additively and deprecate the superseded API when both can coexist under their intended names (removing it in `phase = "api"`), and defer in-place replacements to `phase = "api"` (or `phase = "wire"` when coupled to a wire change).
+- Design for the best long-term API rather than settling for an awkward additive shape: during `phase = "additive"`, introduce the target API additively and deprecate the superseded API when both can coexist under their intended names (removing it in `phase = "breaking"`), and defer in-place replacements to `phase = "breaking"`.
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
 - Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
 - Keep package boundaries modular; prefer a module in an existing package over a one-off package.

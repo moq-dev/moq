@@ -14,8 +14,9 @@ available path is alive. A connection that did not negotiate multipath
 sends the same bytes as today and runs the one-path route
 ([moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049)) with no multipath compiled
 in, within [the kuic performance rule](/rs/kuic/AGENTS.md) against this
-PR's merge-base: no counted row more than 1% over in instructions, and
-cycles, instruction-cache refills, and timings within noise.
+PR's merge-base: no counted row more than 1% over in instructions. Hardware
+counters, instruction-cache refills, and relay timings run before release and
+in the planned nightly series (not per PR).
 
 This is the sans-IO crate and its simulator only. Drivers, config, and
 built binaries are
@@ -119,11 +120,33 @@ What stays here, already built on the PR and reviewed there:
 - **A path ID cannot alias path 0**: `path::Id` values from the public API,
   the endpoint, and frames convert at the boundary, and on the one-path
   route anything but path 0 is the unknown-path error.
+- **No silent `receive_timestamps` mismatch** (decided 2026-12-08, maintainer,
+  `/quest-plan`): ✅ fail loud in `kuic::client::Config` validation when a
+  client configures both `max_paths > 0` and `receive_timestamps.is_some()`
+  (since ClientHello sends both parameters before knowing whether the server
+  accepts multipath), while allowing `kuic::server::Config` to set both so a
+  multipath-enabled relay keeps `receive_timestamps` on every single-path
+  `Conn<One>` connection. Because `rustls::quic::ServerConnection::new`
+  serializes server transport parameters before parsing ClientHello, a server
+  with both enabled still advertises `max_receive_timestamps_per_ack` on a
+  multipath handshake; to stay wire-compatible across rolling upgrades once
+  newer clients ship [PATH_ACK_RECEIVE_TIMESTAMPS](/quest/0.24/quic-multipath-receive-ts.md),
+  include receive-side decoding of `PATH_ACK_RECEIVE_TIMESTAMPS` frames on
+  `Conn<Many>` here (processing their per-path ACK ranges and discarding the
+  trailing timestamp deltas until the follow-up consumes them), and drop
+  `receive_timestamps::Log` on **both** sides (client and server) upon
+  promotion to `Conn<Many>` so neither side emits timestamps on `Conn<Many>`
+  until the follow-up adds per-path emission. Rejected: failing loud on server
+  endpoint configs, which breaks single-path `Conn<One>` receive timestamps on
+  multipath relays; silently allowing clients to combine both.
 
 **The second compiled copy is not free, and this PR is where it arrives.**
-The seam's PR cannot show this cost, so this one gates it, with
-[the kuic performance rule](/rs/kuic/AGENTS.md) in full
-([procedure](/quest/m3/kuic-perf/README.md)):
+The seam's PR cannot show this cost, so this one verifies it under
+[the kuic performance rule](/rs/kuic/AGENTS.md) (exact instruction counts per
+PR via `just bench-kuic count`; hardware counters and relay timing run before
+release and in the planned nightly series, or on demand via
+`just bench-kuic compare` as described in
+[kuic-perf](/quest/m3/kuic-perf/README.md)):
 
 - Each helper the send and receive paths call once gets a second caller
   and LLVM stops inlining it: the one-path route came out 0.5 to 0.8
@@ -134,7 +157,9 @@ The seam's PR cannot show this cost, so this one gates it, with
   the prototype's attributes moved `schedule` rows by -23% to +10% and
   `sent_packets` rows by 3% to 5%, and it ended with two function bodies
   duplicated to hide that.
-- Count the hardware as well as Callgrind. The prototype's 36 forced
+- Watch forced inlining and `.text` growth even when Callgrind counts drop
+  (hardware counters run before release and in the planned nightly series, or
+  on demand with `just bench-kuic compare`). The prototype's 36 forced
   helpers took 28% to 30% more instruction-cache refills per instruction on
   the receive and send rows, and grew the `receive` bench's `.text` by
   562 KB (15%).
@@ -148,17 +173,18 @@ The seam's PR cannot show this cost, so this one gates it, with
   rows over 1%, each in glibc's allocator: `endpoint_route` at 256
   connections 9.6%, and `connection_blocked` at churn 16 3.3%. Count the
   boxed `Many` against an inline one too, on both routes' rows.
-- Attribute a hardware row before tuning it, against an A/A copy of each
+- When running `just bench-kuic compare` (before release or on demand),
+  attribute a hardware row before tuning it, against an A/A copy of each
   side. On the seam, the send rows read 9% to 11% more cycles per
   instruction than the merge-base with 0.6% more instructions, yet a
   byte-identical copy of the head's binary read 9% fewer than the head
   itself, and the refills had moved into code the seam never touched
   (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
-  9% here, not the 1.5% planning first saw, which is why the rule in
-  `rs/kuic/AGENTS.md` takes the A/A from several copies of each side
+  9% here, not the 1.5% planning first saw, which is why `just bench-kuic compare`
+  takes the A/A from several copies of each side
   ([the finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
-- Run the relay over QUIC against the merge-base (`just bench-relay
-  <merge-base> quic`): its instruction footprint is many times a kuic
+- Before release (or on demand), run the relay over QUIC (`just bench-relay
+  <base> quic`): its instruction footprint is many times a kuic
   bench's, so it is where a larger hot path would cost cycles first.
 - The prototype is a reference for what was tried, not a base: local
   branch `proto/quic-ext/route` at `62f4baf0d` in the maintainer's
@@ -252,7 +278,7 @@ moq-lite change.
 
 ## Hosts
 
-- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+- linux - acceptance counts instructions under Valgrind
 
 ## Required
 
@@ -264,3 +290,4 @@ moq-lite change.
 - [Session keep-alive with a stale signal](https://github.com/moq-dev/moq/pull/9698) - its Stale signal becomes per path
 - [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; neither requires the other, so the second to land builds on the first
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - requires this quest, rewrites the send and receive loops for both routes, and counts any remaining inline attribute again
+- [Receive timestamps over multipath (PATH_ACK_RECEIVE_TIMESTAMPS)](/quest/0.24/quic-multipath-receive-ts.md) - lifts the fail-loud config guard once `PATH_ACK_RECEIVE_TIMESTAMPS` ships

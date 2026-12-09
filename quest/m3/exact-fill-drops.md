@@ -13,3 +13,7 @@ When a fill drops keys on its publisher's own track and the head later skips pas
   Pick the bound with the maintainer: these were the two options rejected for 0.22.
 - Keep the verdict independent of the cache. Records the cache can evict cannot decide it.
 - Extend `an_append_keeps_a_fill_drop_the_cache_forgot` and the publisher-accounting harnesses (Rust and JS) with two separate fill drops and a head skip past both.
+
+## Waiting
+
+- Maintainer (action): run a dedicated `/quest-plan` session to pick the fill-drop record bound (per-track cap with span fallback vs reserved track credit) before implementation starts (verify: chosen bound is recorded in Plan and this wait is deleted).

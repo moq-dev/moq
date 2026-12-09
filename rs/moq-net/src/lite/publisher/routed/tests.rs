@@ -69,10 +69,12 @@ fn prefixes(members: &[&str]) -> Prefixes {
 }
 
 fn grant(index: usize) -> crate::auth::Grant {
-	crate::auth::Grant {
-		publish: Prefixes::new(),
-		subscribe: prefixes(GRANTS[index]),
-		expires: None,
+	{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = Prefixes::new();
+		grant.subscribe = prefixes(GRANTS[index]);
+		grant.expires = None;
+		grant
 	}
 }
 
@@ -773,10 +775,12 @@ fn a_grant_change_shows_what_it_keeps_before_synced() {
 		.consume();
 	let auth = crate::auth::Link::new(false);
 	let authorize = |subscribe: &[&str]| {
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: Prefixes::new(),
-			subscribe: prefixes(subscribe),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = Prefixes::new();
+			grant.subscribe = prefixes(subscribe);
+			grant.expires = None;
+			grant
 		})
 	};
 	authorize(&["a/u/z/old", "a/drop"]);

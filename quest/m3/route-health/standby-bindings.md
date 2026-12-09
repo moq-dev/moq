@@ -5,8 +5,8 @@
 `moq-net`'s `origin::Config::standby` and the relay's `cluster.standby` ship on
 `main`, but libmoq and the bindings can't turn the standby on. Add the opt-in back
 to `moq_origin_config` (`rs/libmoq/src/api.rs`), the UniFFI `MoqOriginConfig`
-(`rs/moq-ffi/src/origin.rs`), Python's `OriginProducer` (`py/moq-rs/moq/origin.py`),
-and Swift's `OriginProducer` (`swift/Sources/Moq/Origin.swift`), with the docs and
+(`rs/moq-ffi/src/origin.rs`), and every language wrapper (Python, Swift, Go,
+Kotlin, Dart, and C++ per `AGENTS.md` Cross-Package Sync), with the docs and
 FFI tests [moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314) had.
 
 ## Plan
@@ -18,13 +18,17 @@ its layout, and the UniFFI record field breaks callers that construct it
 positionally, so this waits for the API phase. Re-apply #10314's diff to those
 files.
 
-Public API: `standby` on `moq_origin_config`, `MoqOriginConfig`, and the Python
-and Swift origin constructors. Wire: none.
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ cover Go, Kotlin,
+Dart, and C++ wrappers alongside Python and Swift when adding the field to
+`MoqOriginConfig` (per `AGENTS.md` Cross-Package Sync).
+
+Public API: `standby` on `moq_origin_config`, `MoqOriginConfig`, and every
+language wrapper's origin constructor/config. Wire: none.
 
 ## Waiting
 
-- Maintainer (action): open the API or wire phase before this lands. Check: `version.json`'s
-  `"phase"` is `"api"` or `"wire"`.
+- Maintainer (action): open the breaking phase before this lands. Check: `version.json`'s
+  `"phase"` is `"breaking"`.
 
 ## Related
 

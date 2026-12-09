@@ -26,7 +26,15 @@ Recommended:
   it for the routing lookup before building on it.
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
-  platform cannot honor stops startup.
+  platform cannot honor stops startup. When a client sets `max_paths > 0` with
+  a congestion controller whose `kongest::Factory::receive_timestamps` is
+  `Some(_)` (such as default `Kbr` after `/quest/0.22.x/quic-kbr-receive-ts.md`
+  lands), skip auto-enabling `receive_timestamps` on that client so default
+  `Kbr` + `max_paths > 0` does not trip `kuic::client::Config`'s fail-loud
+  guard until `/quest/0.24/quic-multipath-receive-ts.md` lands; relays keep
+  `receive_timestamps` enabled on their endpoint config so single-path
+  `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
+  connection.
 - The session handle follows the path lifecycle enum from the
   [protocol quest](/quest/m3/quic-multipath/core.md), and per-path stats
   join the session's stats beside the totals.
