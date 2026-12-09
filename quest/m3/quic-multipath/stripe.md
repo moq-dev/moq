@@ -47,13 +47,18 @@ What needs judgment, to settle by measurement rather than up front:
   2x byte overhead.
 - Acknowledgments go on the fastest live path, so one slow path does not
   delay the others' loss detection. Outbound data on an active slower upload
-  path already refreshes its NAT mapping, but because `core.md` resets a path's
-  idle/stale deadline only when a packet is received on that path, routing all
-  `PATH_ACK`s over the fastest path would starve the slower path's liveness and
-  mark it `Stale` (and PINGs on the slower path would not help if their ACKs
-  also returned on the fastest path). Count a `PATH_ACK` acknowledging packets
-  sent on path P, received on any path, as liveness (resetting stale/idle) for
-  path P; keep NAT keep-alive PINGs for `Backup` paths only.
+  path already refreshes its NAT mapping, but because
+  [the protocol](/quest/m3/quic-multipath/path-lifecycle.md) resets a path's
+  idle deadline only when a packet is received on that path, routing all
+  `PATH_ACK`s over the fastest path would starve the slower path's liveness
+  and abandon it on its idle timeout, though the acknowledgements keep it
+  answering (and PINGs on the slower path would not help if their ACKs
+  also returned on the fastest path). The session's `Stale` stays
+  connection-wide
+  ([failover](/quest/m3/quic-multipath/failover-and-api.md)). Count a
+  `PATH_ACK` acknowledging packets sent on path P, received on any path, as
+  liveness (resetting the idle deadline) for path P; keep NAT keep-alive
+  PINGs for `Backup` paths only.
 - Pacing and bandwidth probing (`bandwidth_probe.rs`) run per path.
 - The receiver's reassembly is bounded as today; reordering across paths
   must not grow what a peer can make it hold.
