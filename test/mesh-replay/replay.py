@@ -957,7 +957,7 @@ class Run:
 
     def settle(self, restored: float, routed: bool) -> tuple[float | None, float | None, list[dict], list[dict]]:
         """Wait, up to `settle`, until no route or announce counter moved for `quiet` and every
-        reader with a route is reading, and with `routed`, every reader has a route. Returns when
+        reader with a route or a follow online is reading, and with `routed`, every reader has a route. Returns when
         each happened, or None, and who was not."""
         deadline = restored + self.script.settle
         quiet_at = fed_at = None
@@ -1063,7 +1063,7 @@ class Run:
         return unfed, unrouted
 
     def check(self, report: dict, unfed: list[dict], unrouted: list[dict]) -> None:
-        """Record each reader with a route left unfed, and each broadcast shown with no source."""
+        """Record each reader with a route or a follow online left unfed, and each broadcast shown with no source."""
         publishing = {relay.name for relay in self.relays.values() if relay.publisher.alive}
         shown = []
         for relay in self.relays.values():
