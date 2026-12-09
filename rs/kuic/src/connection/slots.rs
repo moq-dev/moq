@@ -45,6 +45,9 @@ impl<T> Default for Slots<T> {
 
 impl<T> Slots<T> {
 	/// Insert `value` at `pn`, which must exceed every packet number inserted before.
+	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn insert(&mut self, pn: u64, value: T) {
 		debug_assert!(self.last().is_none_or(|last| pn > last), "insertions must increase");
 		if let Some(chunk) = self.chunks.back_mut()
@@ -110,6 +113,9 @@ impl<T> Slots<T> {
 	}
 
 	/// Present entries in `range`, in increasing packet-number order.
+	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn range(&self, range: impl RangeBounds<u64>) -> impl Iterator<Item = (u64, &T)> + '_ {
 		let low = match range.start_bound() {
 			Bound::Included(&pn) => pn,

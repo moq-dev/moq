@@ -95,6 +95,9 @@ impl QlogSink {
 		stream.emit_event(orig_rem_cid, EventData::QuicPacketLost(event), now);
 	}
 
+	// Forced inline for `send_write_counted[streams_1/bytes_16384]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn emit_packet_sent(
 		&self,
 		pn: u64,
@@ -120,6 +123,9 @@ impl QlogSink {
 		stream.emit_event(orig_rem_cid, EventData::QuicPacketSent(event), now);
 	}
 
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn emit_packet_received(&self, pn: u64, space: SpaceId, now: Instant, orig_rem_cid: ConnectionId) {
 		let Some(stream) = self.stream.as_ref() else {
 			return;

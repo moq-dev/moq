@@ -199,6 +199,9 @@ impl PathData {
 	}
 
 	/// Account for transmission of `packet` with number `pn` in `space`
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
 		self.in_flight.insert(&packet);
 		if self.first_packet.is_none() {
@@ -762,6 +765,9 @@ impl RttEstimator {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 	}
 
+	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
 		self.latest = rtt;
 		// min_rtt ignores ack delay.
@@ -836,6 +842,9 @@ impl PathResponses {
 	}
 
 	/// Take the oldest queued answer to a challenge from `remote`
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
 		let index = self.pending.iter().position(|x| x.remote == remote)?;
 		Some(self.pending.remove(index).token)

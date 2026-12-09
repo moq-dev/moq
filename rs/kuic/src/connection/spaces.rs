@@ -59,6 +59,9 @@ impl PacketSpace {
 	}
 
 	/// Whether `numbers` has something to send here: ACKs, or anything ack-eliciting
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
 		let pending = !self.pending.is_empty(streams);
@@ -895,6 +898,9 @@ impl PendingAcks {
 	/// Handle receipt of a new packet
 	///
 	/// Returns true if the max ack delay timer should be armed
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn packet_received(
 		&mut self,
 		now: Instant,
@@ -1076,6 +1082,9 @@ impl PacketNumberFilter {
 		n + 1
 	}
 
+	// Forced inline for `receive_lease_counted[read/streams_16/packets_16]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		let n = space.get_tx_number();
 		if n != self.next_skipped_packet_number {

@@ -130,6 +130,9 @@ impl AckFrequencyState {
 	/// carried an ACK_FREQUENCY frame, was acknowledged
 	///
 	/// The peer ignores a frame older than one it has seen, so every older request is void.
+	// Forced inline for `wire_ack[packets_256/ranges_128]`: `Conn<One>` inlined it as its only caller, and the
+	// many-path route's second call kept LLVM from it
+	#[inline(always)]
 	pub(super) fn on_acked(&mut self, path: PathId, pn: u64) {
 		// Absent when a newer frame was acknowledged first
 		let Some(i) = self
