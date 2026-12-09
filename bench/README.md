@@ -492,7 +492,8 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
    one end costing a connection that stays on the one-path route nothing;
-   `1` negotiates it on every row.
+   `1` negotiates it on every row, which `bench/kuic.py` refuses, since no
+   one-path row is then left to compare with.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each

@@ -124,6 +124,15 @@ def environment():
             raise Refused(f"{name} is set, so a build could reuse another tree's artifacts; unset it")
     if "CARGO_ENCODED_RUSTFLAGS" in os.environ:
         raise Refused("CARGO_ENCODED_RUSTFLAGS is set, which overrides the remapped RUSTFLAGS; set RUSTFLAGS instead")
+    # One end's limit (`server:1`, `client:1`) leaves every connection on the one-path route; a
+    # limit on both would negotiate the one-path rows too, which the base and each `*_negotiated`
+    # row's pair are then compared against.
+    paths = os.environ.get("KUIC_BENCH_MAX_PATHS", "")
+    if paths and not paths.startswith(("server:", "client:")):
+        raise Refused(
+            f"KUIC_BENCH_MAX_PATHS={paths} negotiates multipath on every row, so no one-path row is left to "
+            "compare with; set `server:` or `client:` before it to advertise from one end, or unset it"
+        )
     # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
     # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
     env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
@@ -216,12 +225,16 @@ class Row:
         return self.base is not None and self.head is not None and self.base != self.head
 
 
-def count(sides, scratch):
+def count(sides, scratch, env):
     report = scratch / "instructions.json"
+
+    # instructions.sh remaps Cargo's home into RUSTFLAGS itself, as CI's count does, so it gets the
+    # caller's own RUSTFLAGS back rather than the native builds' remapped ones.
+    env = dict(env, RUSTFLAGS=os.environ.get("RUSTFLAGS", ""))
 
     def attempt():
         command = [ROOT / "sh/rs/instructions.sh", "compare", sides.counted, "--package", PACKAGE, "--report", report]
-        run(command, stdout=sys.stderr)
+        run(command, stdout=sys.stderr, env=env)
 
     try:
         attempt()
@@ -887,7 +900,7 @@ def main(argv=None):
             # Its builds and counts would load the host under another session's hardware pass.
             lock()
         sides = resolve(args.base, scratch)
-        counted = count(sides, scratch)
+        counted = count(sides, scratch, env)
         missed = [r for r in counted if r.miss]
         sizes, hardware, relays, attribution = {}, None, [], []
         binaries = {}

@@ -144,6 +144,24 @@ class Negotiated(unittest.TestCase):
         )
 
 
+class Environment(unittest.TestCase):
+    def test_a_limit_on_both_ends_is_refused(self):
+        with mock.patch.dict(kuic.os.environ, {"KUIC_BENCH_MAX_PATHS": "1"}):
+            with self.assertRaisesRegex(kuic.Refused, "negotiates multipath on every row"):
+                kuic.environment()
+
+    def test_a_limit_on_one_end_or_none_counts(self):
+        for paths in ("server:1", "client:1", None):
+            with mock.patch.dict(kuic.os.environ, clear=False):
+                kuic.os.environ.pop("KUIC_BENCH_MAX_PATHS", None)
+                if paths:
+                    kuic.os.environ["KUIC_BENCH_MAX_PATHS"] = paths
+                for name in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+                    kuic.os.environ.pop(name, None)
+                kuic.os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                self.assertEqual(kuic.environment().get("KUIC_BENCH_MAX_PATHS"), paths)
+
+
 class Hardware(unittest.TestCase):
     def test_perf_counts(self):
         text = "# started\n\n100,,instructions:u,10,100.00,,\n150,,cycles:u,10,100.00,,\n"
