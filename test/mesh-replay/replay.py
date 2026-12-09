@@ -1018,16 +1018,18 @@ class Run:
         }
 
     def hungry(self, now: float, restored: float) -> tuple[list[dict], list[dict]]:
-        """Readers whose relay shows their live broadcast but who read nothing since `restored` or
-        for `stall`, and readers whose live broadcast their relay does not show."""
+        """Readers whose relay shows their live broadcast, or whose follow holds it online, but who
+        read nothing since `restored` or for `stall`, and readers whose live broadcast their relay
+        does not show."""
         live = {relay.name for relay in self.relays.values() if relay.proc.alive}
         publishing = {relay.name for relay in self.relays.values() if relay.publisher.alive}
         unfed, unrouted = [], []
         self.readers()
         for relay in self.relays.values():
-            shows = relay.announced() if relay.name in live else None
-            if shows is None:
+            if relay.name not in live:
                 continue
+            # None when the relay did not answer: its readers are then judged by their follows alone.
+            shows = relay.announced()
             # Every path the reader was told to follow, so one it never reported counts too, and
             # every live broadcast for the route, followed or not.
             for other in self.relays.values():
@@ -1036,11 +1038,15 @@ class Run:
                 followed = set(other.followed())
                 for path in other.paths():
                     state = relay.readout.paths.get(path) or Follow()
-                    if path not in shows:
+                    shown = shows is not None and path in shows
+                    if shows is not None and not shown:
                         unrouted.append({"reader": relay.name, "path": path})
-                    elif path not in followed:
+                    # A follow online was handed a broadcast to read, so it must read whatever its
+                    # relay shows: otherwise a stall the relay stopped showing, or a relay that stopped
+                    # answering, would hide from every later event until the reader recovered.
+                    if path not in followed or not (shown or state.online):
                         continue
-                    elif state.last is None or state.last < restored or now - state.last > self.script.stall:
+                    if state.last is None or state.last < restored or now - state.last > self.script.stall:
                         unfed.append(
                             {
                                 "reader": relay.name,
@@ -1375,7 +1381,8 @@ COLUMNS = (
 NOTE = (
     "Quiet is how long after the fault ended until the last route or announce message moved, once "
     "nothing more moved for the script's quiet window, and Fed until every reader whose relay shows "
-    "its live broadcast read a group sent after the fault; `-` never settled. Message counts are "
+    "its live broadcast, or whose follow holds it online, read a group sent after the fault; `-` "
+    "never settled. Message counts are "
     "summed over every relay's sent side. Route counts "
     "cover moq-lite-07 relays only (n/a when none). Readers hit counts reader paths that paused "
     "longer than 0.5s; bystanders are readers whose relay and broadcast source were both outside "
