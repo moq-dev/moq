@@ -216,10 +216,6 @@ change.
 
 - linux - acceptance counts instructions under Valgrind
 
-## Required
-
-- [kuic opens, validates, and abandons extra paths](/quest/m3/quic-multipath/path-lifecycle.md) - several paths with their own IDs, validation, and abandonment
-
 ## Related
 
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - requires this piece, rewrites the send and receive loops for both routes, and counts any remaining inline attribute again
