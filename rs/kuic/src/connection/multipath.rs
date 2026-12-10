@@ -1536,6 +1536,40 @@ impl<R: Route> Conn<R> {
 		};
 		self.spaces[SpaceId::Data].pending.new_cids.push(issued);
 	}
+
+	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_token(&mut self, remote: SocketAddr) {
+		self.spaces[SpaceId::Data].pending.new_tokens.push(remote);
+	}
+
+	/// Start a key update without waiting out the previous one's old keys, as a peer may
+	pub(crate) fn force_key_update_early(&mut self) {
+		self.prev_crypto = None;
+		self.force_key_update();
+	}
+
+	/// When path `id`'s keep-alive timer fires, if it is set
+	pub(crate) fn keep_alive_at(&self, id: PathId) -> Option<Instant> {
+		self.paths.get(R::path(id)?)?.timers.get(PathTimer::KeepAlive)
+	}
+
+	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
+	pub(crate) fn ack_thresholds(&self, id: PathId) -> Option<(u64, u64)> {
+		Some(self.paths.get(R::path(id)?)?.spaces[SpaceId::Data].pending_acks.thresholds())
+	}
+
+	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
+	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: PathId, payload: &[u8]) -> Vec<u8> {
+		let path = R::path(id).expect("a path the route names");
+		let dst = self.cids[path].remote.as_ref().expect("a connection ID of the peer's").active();
+		let mut buf = Vec::new();
+		let builder =
+			super::packet_builder::PacketBuilder::new(now, path, SpaceId::Data, dst, &mut buf, usize::MAX, 0, true, self)
+				.expect("connection can still send");
+		buf.extend_from_slice(payload);
+		builder.finish(self, now, &mut buf);
+		buf
+	}
 }
 
 #[cfg(test)]

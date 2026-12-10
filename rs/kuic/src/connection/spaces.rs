@@ -980,6 +980,12 @@ impl PendingAcks {
 		self.reordering_threshold = frame.reordering_threshold.into_inner();
 	}
 
+	/// The ACK-eliciting and reordering thresholds it acknowledges by
+	#[cfg(test)]
+	pub(super) fn thresholds(&self) -> (u64, u64) {
+		(self.ack_eliciting_threshold, self.reordering_threshold)
+	}
+
 	/// Take `other`'s ACK_FREQUENCY thresholds, which the peer set for every path
 	pub(super) fn follow(&mut self, other: &Self) {
 		self.ack_eliciting_threshold = other.ack_eliciting_threshold;

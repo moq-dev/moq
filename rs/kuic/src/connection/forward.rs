@@ -813,6 +813,121 @@ impl Connection {
 			Inner::Many(_) => panic!("the connection moved to the many-path route"),
 		}
 	}
+
+	/// How many of path `id`'s connection IDs of this end's the peer holds
+	pub(crate) fn local_cids(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.local_cids(id))
+	}
+
+	/// Whether path `id` holds a connection ID of the peer's
+	pub(crate) fn has_remote_cid(&self, id: crate::path::Id) -> bool {
+		route!(&self.inner, c => c.has_remote_cid(id))
+	}
+
+	/// The peer's connection ID path `id` sends to
+	pub(crate) fn remote_cid(&self, id: crate::path::Id) -> Option<ConnectionId> {
+		route!(&self.inner, c => c.remote_cid(id))
+	}
+
+	/// The stateless reset token path `id` expects from the peer
+	pub(crate) fn reset_token(&self, id: crate::path::Id) -> Option<ResetToken> {
+		route!(&self.inner, c => c.reset_token(id))
+	}
+
+	/// How many of path `id`'s packets in flight carry multipath frames
+	pub(crate) fn path_frames_in_flight(&self, id: crate::path::Id) -> usize {
+		route!(&self.inner, c => c.path_frames_in_flight(id))
+	}
+
+	/// Whether multipath frames wait to be sent
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		route!(&self.inner, c => c.path_frames_pending())
+	}
+
+	/// The largest path ID this end lets the peer use, once multipath started
+	pub(crate) fn local_max_path_id(&self) -> Option<crate::path::Id> {
+		route!(&self.inner, c => c.local_max_path_id())
+	}
+
+	/// How many path IDs are retired, and in how many ranges
+	pub(crate) fn retired_path_ids(&self) -> (u64, usize) {
+		route!(&self.inner, c => c.retired_path_ids())
+	}
+
+	/// How many path IDs await the peer's acknowledgement of this end's PATH_ABANDON
+	pub(crate) fn unanswered_abandons(&self) -> u64 {
+		route!(&self.inner, c => c.unanswered_abandons())
+	}
+
+	/// How many path IDs hold connection IDs, either end's
+	pub(crate) fn path_ids_with_cids(&self) -> usize {
+		route!(&self.inner, c => c.path_ids_with_cids())
+	}
+
+	/// How many retirements of the peer's connection IDs are queued
+	pub(crate) fn queued_retirements(&self) -> usize {
+		route!(&self.inner, c => c.queued_retirements())
+	}
+
+	/// The address path `id` sends to
+	pub(crate) fn path_remote(&self, id: crate::path::Id) -> Option<SocketAddr> {
+		route!(&self.inner, c => c.path_remote(id))
+	}
+
+	/// Path `id`'s packet threshold
+	pub(crate) fn reordering(&self, id: crate::path::Id) -> Option<u32> {
+		route!(&self.inner, c => c.reordering(id))
+	}
+
+	/// The current key phase
+	pub(crate) fn key_phase(&self) -> bool {
+		route!(&self.inner, c => c.key_phase())
+	}
+
+	/// Whether the previous key phase's keys are still kept
+	pub(crate) fn holds_prev_keys(&self) -> bool {
+		route!(&self.inner, c => c.holds_prev_keys())
+	}
+
+	/// The path carrying data
+	pub(crate) fn data_path_id(&self) -> crate::path::Id {
+		route!(&self.inner, c => c.data_path_id())
+	}
+
+	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.requeue_lost_new_cid(id))
+	}
+
+	/// Take back a NEW_TOKEN for `remote` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_token(&mut self, remote: SocketAddr) {
+		route!(&mut self.inner, c => c.requeue_lost_new_token(remote))
+	}
+
+	/// Start a key update without waiting out the previous one's old keys, as a peer may
+	pub(crate) fn force_key_update_early(&mut self) {
+		route!(&mut self.inner, c => c.force_key_update_early())
+	}
+
+	/// When path `id`'s keep-alive timer fires, if it is set
+	pub(crate) fn keep_alive_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.keep_alive_at(id))
+	}
+
+	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
+	pub(crate) fn ack_thresholds(&self, id: crate::path::Id) -> Option<(u64, u64)> {
+		route!(&self.inner, c => c.ack_thresholds(id))
+	}
+
+	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
+	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: crate::path::Id, payload: &[u8]) -> Vec<u8> {
+		route!(&mut self.inner, c => c.forge_packet_on(now, id, payload))
+	}
+
+	/// The peer's limit on the connection IDs this end issues it per path
+	pub(crate) fn peer_params_cids_limit(&self) -> u64 {
+		route!(&self.inner, c => c.peer_params.issue_cids_limit())
+	}
 }
 
 impl fmt::Debug for Connection {
