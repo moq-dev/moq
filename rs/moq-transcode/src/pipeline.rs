@@ -429,11 +429,21 @@ mod tests {
 		.await
 		.unwrap();
 
+		// Watching across the resizes, without subscribing to the output.
+		let mut watching = active.consume();
+		let mut published = std::collections::BTreeMap::new();
 		for (width, height) in [(480, 360), (640, 360), (480, 360), (640, 360)] {
 			let mut snapshot = Video::default();
 			snapshot.insert("video", video(width, height)).unwrap();
 			assert!(pipeline.follow(&snapshot).await.is_none(), "a resize keeps the stream");
+			while let Some(update) = watching.try_next() {
+				published.insert(update.rendition.name().to_string(), update.published);
+			}
 		}
+		// Every retired incarnation was reported retired, so the watcher's view is the live ladder.
+		let live: Vec<_> = published.iter().filter(|(_, published)| **published).map(|(name, _)| name.as_str()).collect();
+		assert_eq!(live, ["video/120p.5"]);
+		assert!(published.len() > 1, "the watcher saw retirements");
 
 		// A fresh name per incarnation, but only one probe per picture.
 		assert_eq!(pipeline.rungs()[0].rung.name, "video/120p.5");
