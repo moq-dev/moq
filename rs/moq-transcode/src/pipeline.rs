@@ -79,6 +79,14 @@ pub(crate) struct Pipeline {
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
 }
 
+/// A ladder that stops serving, the transcoder cancelled included, leaves no
+/// rendition reported as published.
+impl Drop for Pipeline {
+	fn drop(&mut self) {
+		self.retire_all();
+	}
+}
+
 impl Pipeline {
 	/// Resolve the ladder against the chosen source rendition, probing a catalog
 	/// entry per rung.
@@ -125,7 +133,7 @@ impl Pipeline {
 		tracing::info!(source = %ladder.name, rungs = rungs.len(), "transcoding");
 		// Publish the ladder before any rung can be asked for, so a cursor holds
 		// every handle and can bill a pipeline too short to show up as an edge.
-		ladder.active.declare(rungs.iter().map(|published| &published.rung));
+		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
 		Ok(ladder)
 	}
@@ -241,9 +249,16 @@ impl Pipeline {
 		})
 	}
 
-	/// Tell every rung served off this ladder that the source catalog has finished.
+	/// Tell every rung served off this ladder that the source catalog has finished,
+	/// and retire them all from the published ladder.
 	pub(crate) fn end(&self) {
 		self.ending.0.send_replace(true);
+		self.retire_all();
+	}
+
+	fn retire_all(&self) {
+		self.active
+			.publish([], self.rungs.iter().map(|published| published.rung.name.as_str()));
 	}
 
 	/// Resolve the ladder again against a new source catalog snapshot.
@@ -331,6 +346,7 @@ impl Pipeline {
 		// room for, and a height it kept at a picture it is no longer serving,
 		// whose replacement is a fresh name. Either way the track ends, so a
 		// subscriber reselects the way it would on any other rendition change.
+		let mut retired = Vec::new();
 		for published in &self.rungs {
 			if rungs.iter().any(|other| other.rung == published.rung) {
 				continue;
@@ -338,11 +354,12 @@ impl Pipeline {
 			if let Some(retired) = self.serving.remove(&published.rung.name) {
 				let _ = retired.send(true);
 			}
-			self.active.retire(&published.rung.name);
+			retired.push(published.rung.name.as_str());
 		}
 
 		tracing::info!(source = %self.name, rungs = rungs.len(), "source changed; ladder resolved again");
-		self.active.declare(rungs.iter().map(|published| &published.rung));
+		self.active
+			.publish(rungs.iter().map(|published| &published.rung), retired);
 		self.rungs = rungs;
 	}
 }
@@ -457,6 +474,52 @@ mod tests {
 		let mut cursor = active.consume();
 		assert_eq!(cursor.try_next().unwrap().rendition.name(), "video/120p.5");
 		assert!(cursor.try_next().is_none());
+	}
+
+	/// A ladder that stops serving, because the source ended or the transcoder was cancelled,
+	/// leaves no rendition published, so a caller pricing the ladder stops counting it.
+	#[tokio::test]
+	async fn an_ended_or_dropped_ladder_publishes_nothing() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let config = Config {
+			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
+			source: None,
+			..Default::default()
+		};
+		for end in [true, false] {
+			let active = active::Producer::default();
+			let pipeline = Pipeline::new(
+				source.consume(),
+				config.clone(),
+				active.clone(),
+				catalog::Decoders::new(config.decoder()),
+				"video".into(),
+				video(640, 360),
+				hang::container::TIMESCALE,
+			)
+			.await
+			.unwrap();
+			let mut cursor = active.consume();
+			let handle = cursor.try_next().unwrap().rendition;
+			assert!(handle.published());
+
+			match end {
+				true => pipeline.end(),
+				false => drop(pipeline),
+			}
+			assert!(!handle.published(), "end: {end}");
+			let update = cursor.try_next().unwrap();
+			assert_eq!(update.rendition.name(), handle.name());
+			assert!(!update.published);
+		}
 	}
 
 	/// A rung the encoder refuses, here one past openh264's largest picture, is left out rather

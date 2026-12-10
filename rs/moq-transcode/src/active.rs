@@ -27,7 +27,8 @@
 //! A rendition counts as encoding from its first encoded frame, not from the
 //! moment a consumer asked, for the same reason.
 //!
-//! A source that resizes retires rungs from the published ladder. Every cursor
+//! A source that resizes retires rungs from the published ladder, and a source
+//! that ends retires them all. Every cursor
 //! that reported one as published reports its retirement once, with
 //! [`Update::published`] false, so a caller pricing the ladder it currently
 //! serves never has to read the derivative catalog (which would be demand).
@@ -50,10 +51,14 @@ mod lateness;
 
 pub use lateness::Lateness;
 
-/// A rendition starting or stopping, delivered by [`Consumer`].
+/// A change to one rendition, delivered by [`Consumer`]: it started or stopped
+/// encoding, or the ladder retired it.
 ///
 /// Also delivered once per rendition when the ladder resolves, with `encoding`
 /// false, so a caller has every handle before any encoding can be missed.
+/// Either field may be unchanged from the rendition's previous update (a
+/// retirement keeps `encoding` as it was), so act on the difference from what
+/// you last saw for it rather than on each update as a start or a stop.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Update {
@@ -63,7 +68,8 @@ pub struct Update {
 	/// Whether it is encoding right now.
 	pub encoding: bool,
 
-	/// Whether it is in the published ladder right now, rather than retired by a source resize.
+	/// Whether it is in the published ladder right now, rather than retired by a
+	/// source resize or the source ending.
 	pub published: bool,
 }
 
@@ -101,7 +107,8 @@ impl Rendition {
 
 	/// Whether this rendition is in the published ladder right now.
 	///
-	/// False once a source resize retires it, until a later resize declares it again.
+	/// False for good once a source resize retires it or the source ends; a rung a
+	/// later resize brings back is a new rendition under a new name.
 	/// [`Update::published`] reports the same change as an edge.
 	pub fn published(&self) -> bool {
 		self.0.published.load(Ordering::Acquire)
@@ -235,22 +242,47 @@ impl Producer {
 		}
 	}
 
-	/// Publish the resolved ladder, so a cursor holds every handle before any
-	/// rung can encode.
+	/// Publish the resolved ladder, and retire the `retired` renditions it no
+	/// longer carries, in one change so a cursor never sees the ladder half moved.
 	///
-	/// Called again whenever the source resizes the ladder. A rung re-resolved
-	/// under a new picture is a new name and so a new handle; the retired one
-	/// keeps its own, since the bill for what it already encoded outlives it. A
-	/// retired name declared again is published again under the handle it kept.
-	pub(crate) fn declare<'a>(&self, rungs: impl IntoIterator<Item = &'a Resolved>) {
+	/// Called when the ladder first resolves, so a cursor holds every handle
+	/// before any rung can encode, and again whenever the source resizes it. A
+	/// rung re-resolved under a new picture is a new name and so a new handle;
+	/// the retired one keeps its own, since the bill for what it already encoded
+	/// outlives it.
+	///
+	/// Every cursor that reported a retired rendition published reports its
+	/// retirement once. One that never encoded a frame is then forgotten: a source
+	/// that keeps resizing mints a new name per resize, and every one of them
+	/// would otherwise stay here and in every cursor for good. One that did
+	/// encode stays, since its counters are owed. A pipeline of a pruned rendition
+	/// that encodes after all (a fetch that beat retirement) puts it back, under
+	/// the same handle.
+	pub(crate) fn publish<'a>(
+		&self,
+		rungs: impl IntoIterator<Item = &'a Resolved>,
+		retired: impl IntoIterator<Item = &'a str>,
+	) {
 		let Ok(mut state) = self.state.write() else { return };
+		for name in retired {
+			// Through `get_mut`, so the write wakes the cursors even when the entry stays.
+			let Some(entry) = state.ladder.get_mut(name) else {
+				continue;
+			};
+			entry.rendition.0.published.store(false, Ordering::Release);
+			if entry.refs > 0 || entry.rendition.frames() > 0 {
+				continue;
+			}
+			state.ladder.remove(name);
+			state.pruned += 1;
+		}
 		for rung in rungs {
-			state.entry(rung).rendition.0.published.store(true, Ordering::Release);
+			state.entry(rung);
 		}
 	}
 
 	/// The handle for a rung, the same one the cursors were handed when it was
-	/// declared. Hold it for every pipeline the rung builds, so their output is
+	/// published. Hold it for every pipeline the rung builds, so their output is
 	/// counted on the handle a caller bills even after the entry is pruned.
 	pub(crate) fn rendition(&self, rung: &Resolved) -> Rendition {
 		match self.state.write() {
@@ -258,26 +290,6 @@ impl Producer {
 			// Closed: an orphan meter, so the pipelines still count their own work.
 			Err(_) => Rendition::new(rung),
 		}
-	}
-
-	/// Take a rendition out of the published ladder, and forget it if it never
-	/// encoded a frame.
-	///
-	/// Every cursor that reported it published reports the retirement once, even
-	/// when it is forgotten. Forgetting matters because a source that keeps
-	/// resizing mints a new name per resize, and every one of them would stay
-	/// here and in every cursor for good. One that did encode stays, since its
-	/// counters are owed. A pipeline of a pruned rendition that encodes after all
-	/// (a fetch that beat retirement) puts it back, under the same handle.
-	pub(crate) fn retire(&self, name: &str) {
-		let Ok(mut state) = self.state.write() else { return };
-		let Some(entry) = state.ladder.get(name) else { return };
-		entry.rendition.0.published.store(false, Ordering::Release);
-		if entry.refs > 0 || entry.rendition.frames() > 0 {
-			return;
-		}
-		state.ladder.remove(name);
-		state.pruned += 1;
 	}
 
 	/// Attach a pipeline to a rendition until the returned guard drops.
@@ -383,13 +395,19 @@ impl Drop for Guard {
 ///
 /// ```no_run
 /// # async fn example(active: &mut moq_transcode::active::Consumer) {
+/// // What was last reported for each rendition: (encoding, published).
+/// let mut seen = std::collections::HashMap::new();
 /// while let Some(update) = active.next().await {
-///     match update.encoding {
-///         true => println!("{} started", update.rendition.name()),
-///         false => println!("{} idle after {} frames", update.rendition.name(), update.rendition.frames()),
+///     let name = update.rendition.name().to_string();
+///     let (encoding, published) = seen.insert(name.clone(), (update.encoding, update.published)).unwrap_or((false, true));
+///     if update.encoding != encoding {
+///         match update.encoding {
+///             true => println!("{name} started"),
+///             false => println!("{name} idle after {} frames", update.rendition.frames()),
+///         }
 ///     }
-///     if !update.published {
-///         println!("{} retired", update.rendition.name());
+///     if published && !update.published {
+///         println!("{name} retired");
 ///     }
 /// }
 /// # }

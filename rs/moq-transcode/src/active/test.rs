@@ -21,7 +21,7 @@ async fn reports_the_ladder_then_each_edge() {
 
 	// The ladder lands before anything encodes, so a caller holds the handle
 	// even if the first pipeline is too short to be an edge.
-	active.declare(std::slice::from_ref(&rung));
+	active.publish(std::slice::from_ref(&rung), []);
 	let update = cursor.next().await.unwrap();
 	assert_eq!(update.rendition.name(), "video/360p");
 	assert_eq!(update.rendition.size().height, 360);
@@ -44,7 +44,7 @@ async fn reports_the_ladder_then_each_edge() {
 async fn attaching_without_producing_is_not_encoding() {
 	let active = Producer::default();
 	let rung = resolved("video/360p", 360);
-	active.declare(std::slice::from_ref(&rung));
+	active.publish(std::slice::from_ref(&rung), []);
 
 	let mut cursor = active.consume();
 	let rendition = cursor.next().await.unwrap().rendition;
@@ -134,7 +134,7 @@ async fn a_fresh_cursor_reports_the_current_set() {
 async fn a_transient_pipeline_is_metered_without_an_edge() {
 	let active = Producer::default();
 	let rung = resolved("video/360p", 360);
-	active.declare(std::slice::from_ref(&rung));
+	active.publish(std::slice::from_ref(&rung), []);
 
 	let mut cursor = active.consume();
 	let rendition = cursor.next().await.unwrap().rendition;
@@ -199,7 +199,7 @@ async fn a_retired_rendition_that_never_encoded_is_pruned() {
 	let active = Producer::default();
 	let idle = resolved("video/360p", 360);
 	let busy = resolved("video/240p", 240);
-	active.declare([&idle, &busy]);
+	active.publish([&idle, &busy], []);
 
 	let mut cursor = active.consume();
 	assert!(cursor.try_next().unwrap().published);
@@ -210,8 +210,8 @@ async fn a_retired_rendition_that_never_encoded_is_pruned() {
 	drop(guard);
 	assert!(!cursor.next().await.unwrap().encoding);
 
-	active.retire(&idle.name);
-	active.retire(&busy.name);
+	active.publish([], [idle.name.as_str()]);
+	active.publish([], [busy.name.as_str()]);
 	// Each retirement is one edge, the pruned one included.
 	let mut retired = [cursor.try_next().unwrap(), cursor.try_next().unwrap()];
 	retired.sort_by(|a, b| a.rendition.name().cmp(b.rendition.name()));
@@ -235,14 +235,13 @@ async fn a_retired_rendition_that_never_encoded_is_pruned() {
 }
 
 /// A caller pricing the ladder it serves needs to see a rung that already
-/// encoded leave it, even though its handle stays for the bill, and come back
-/// if a later resize declares it again.
+/// encoded leave it, even though its handle stays for the bill.
 #[kio::test]
 async fn retiring_an_encoded_rendition_is_one_edge() {
 	let active = Producer::default();
 	let high = resolved("video/720p", 720);
 	let low = resolved("video/480p", 480);
-	active.declare([&high, &low]);
+	active.publish([&high, &low], []);
 	let mut cursor = active.consume();
 	assert_eq!(cursor.next().await.unwrap().rendition.name(), "video/480p");
 	let handle = cursor.next().await.unwrap().rendition;
@@ -253,7 +252,7 @@ async fn retiring_an_encoded_rendition_is_one_edge() {
 	assert!(cursor.next().await.unwrap().encoding);
 
 	// Retired while still encoding: the edge carries both.
-	active.retire(&high.name);
+	active.publish([], [high.name.as_str()]);
 	let update = cursor.next().await.unwrap();
 	assert_eq!(update.rendition.name(), "video/720p");
 	assert!(update.encoding);
@@ -266,14 +265,6 @@ async fn retiring_an_encoded_rendition_is_one_edge() {
 	assert!(!update.encoding);
 	assert!(!update.published);
 	assert_eq!(handle.frames(), 5, "the retired handle keeps its bill");
-
-	// The source grows back: the same name is published again, same handle.
-	active.declare([&high, &low]);
-	let update = cursor.next().await.unwrap();
-	assert_eq!(update.rendition.name(), "video/720p");
-	assert!(update.published);
-	assert!(handle.published());
-	assert!(cursor.try_next().is_none());
 }
 
 /// A cursor that never reported a rendition has no retirement to report when
@@ -283,25 +274,25 @@ async fn a_rendition_pruned_before_it_was_reported_is_silent() {
 	let active = Producer::default();
 	let rung = resolved("video/360p", 360);
 	let mut cursor = active.consume();
-	active.declare(std::slice::from_ref(&rung));
-	active.retire(&rung.name);
+	active.publish(std::slice::from_ref(&rung), []);
+	active.publish([], [rung.name.as_str()]);
 	assert!(cursor.try_next().is_none());
 	assert!(cursor.seen.names.is_empty());
 }
 
 /// A fetch that beat retirement can still encode after the entry is pruned.
-/// It counts on the handle the cursor was handed at declare, and reports its
+/// It counts on the handle the cursor was handed when published, and reports its
 /// start, so a caller billing that handle sees the work.
 #[tokio::test]
 async fn a_pruned_rendition_that_encodes_comes_back_under_its_handle() {
 	let active = Producer::default();
 	let rung = resolved("video/360p", 360);
-	active.declare(std::slice::from_ref(&rung));
+	active.publish(std::slice::from_ref(&rung), []);
 	let mut cursor = active.consume();
 	let reported = cursor.try_next().unwrap().rendition;
 
 	let rendition = active.rendition(&rung);
-	active.retire(&rung.name);
+	active.publish([], [rung.name.as_str()]);
 	let guard = active.attach(&rendition);
 	guard.produced(3, 300, None);
 
