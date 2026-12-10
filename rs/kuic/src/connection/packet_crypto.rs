@@ -3,8 +3,9 @@ use tracing::{debug, trace};
 use crate::Instant;
 use crate::connection::route::Route;
 use crate::connection::spaces::{NumberSpaces, PacketSpace};
-use crate::crypto::{KeyPair, PacketKey};
+use crate::crypto::{CryptoError, KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
+use crate::path::Id as PathId;
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
@@ -90,34 +91,30 @@ pub(super) fn decrypt_packet_body<R: Route>(
 	let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
 	let packet_key_phase = packet.header.key_phase();
 
-	let mut crypto_update = false;
 	let current = packet_key_phase == conn_key_phase || space != SpaceId::Data;
-	let crypto = if current {
-		&spaces[space].crypto.as_ref().unwrap().packet.remote
-	} else if let Some(prev) = prev_crypto.filter(|&crypto| match crypto.end_packet {
-		None => true,
-		Some((p, pn, _)) if p == path => number < pn,
-		// Packet numbers order packets within a path alone: another path's take the old keys
-		// below the first it carried in the current phase, or while it carried none, as they are
-		// kept (RFC 10069 section 2.5)
-		Some(_) => phase_start.is_none_or(|start| number < start),
-	}) {
-		&prev.crypto.remote
-	} else {
-		// We're in the Data space with a key phase mismatch and either there is no locally
-		// initiated key update or the locally initiated key update was acknowledged by a
-		// lower-numbered packet. The key phase mismatch must therefore represent a new
-		// remotely-initiated key update.
-		crypto_update = true;
-		&next_crypto.unwrap().remote
+	let failed = |_| {
+		trace!("decryption failed with packet number {}", number);
+		None
 	};
-
-	crypto
-		.decrypt(R::id(path), number, &packet.header_data, &mut packet.payload)
-		.map_err(|_| {
-			trace!("decryption failed with packet number {}", number);
-			None
-		})?;
+	let id = R::id(path);
+	let crypto_update = match current {
+		true => {
+			let crypto = &spaces[space].crypto.as_ref().unwrap().packet.remote;
+			crypto
+				.decrypt(id, number, &packet.header_data, &mut packet.payload)
+				.map_err(failed)?;
+			false
+		}
+		false => open_other_phase(
+			packet,
+			id,
+			number,
+			other_phase(prev_crypto, path, number, phase_start),
+			prev_crypto,
+			next_crypto,
+		)
+		.map_err(failed)?,
+	};
 
 	if !packet.reserved_bits_valid() {
 		return Err(Some(TransportError::PROTOCOL_VIOLATION("reserved bits set")));
@@ -146,6 +143,88 @@ pub(super) fn decrypt_packet_body<R: Route>(
 		outgoing_key_update_acked,
 		incoming_key_update: crypto_update,
 	}))
+}
+
+/// Which keys may open a 1-RTT packet whose key phase is not the current one
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OtherPhase {
+	/// The previous phase's: the packet is older than the update
+	Prev,
+	/// The next phase's: the packet starts the peer's next update
+	Next,
+	/// The previous phase's, or failing that the next phase's: the packet came on a path that
+	/// carried nothing in the current phase, so its number alone places it on neither side of an
+	/// update, and the peer may already have updated again (RFC 10069 section 2.5)
+	PrevThenNext,
+}
+
+/// Which keys may open a 1-RTT packet numbered `number` on `path` whose key phase is not the
+/// current one, given the previous phase's keys if kept, and where `path` began the current phase
+/// (`phase_start`) when another path ended the previous one
+#[inline]
+pub(super) fn other_phase<P: Copy + Eq>(
+	prev_crypto: Option<&PrevCrypto<P>>,
+	path: P,
+	number: u64,
+	phase_start: Option<u64>,
+) -> OtherPhase {
+	let Some(prev) = prev_crypto else {
+		// No locally initiated update is outstanding, so the mismatch is the peer's update
+		return OtherPhase::Next;
+	};
+	match prev.end_packet {
+		// This end updated and the peer has not answered yet, so the peer cannot have updated
+		None => OtherPhase::Prev,
+		// Packet numbers order packets within a path alone
+		Some((p, pn, _)) if p == path => match number < pn {
+			true => OtherPhase::Prev,
+			false => OtherPhase::Next,
+		},
+		Some(_) => match phase_start {
+			Some(start) if number >= start => OtherPhase::Next,
+			Some(_) => OtherPhase::Prev,
+			None => OtherPhase::PrevThenNext,
+		},
+	}
+}
+
+/// Open `packet` with the keys `phase` names, returning whether it took the next phase's keys,
+/// which makes it an incoming key update
+///
+/// Out of line: only a packet of the other key phase than the current one comes here.
+#[inline(never)]
+pub(super) fn open_other_phase<P>(
+	packet: &mut Packet,
+	id: PathId,
+	number: u64,
+	phase: OtherPhase,
+	prev_crypto: Option<&PrevCrypto<P>>,
+	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
+) -> Result<bool, CryptoError> {
+	let prev = || &prev_crypto.expect("previous keys kept").crypto.remote;
+	let next = || &next_crypto.expect("next keys derived once 1-RTT keys are").remote;
+	match phase {
+		OtherPhase::Prev => prev()
+			.decrypt(id, number, &packet.header_data, &mut packet.payload)
+			.map(|()| false),
+		OtherPhase::Next => next()
+			.decrypt(id, number, &packet.header_data, &mut packet.payload)
+			.map(|()| true),
+		OtherPhase::PrevThenNext => {
+			// A failed open leaves the payload unspecified, so the second keys get a copy
+			let sealed = packet.payload.clone();
+			if prev()
+				.decrypt(id, number, &packet.header_data, &mut packet.payload)
+				.is_ok()
+			{
+				return Ok(false);
+			}
+			packet.payload = sealed;
+			next()
+				.decrypt(id, number, &packet.header_data, &mut packet.payload)
+				.map(|()| true)
+		}
+	}
 }
 
 pub(super) struct DecryptPacketResult {

@@ -565,6 +565,12 @@ impl<T> PathMap<T> {
 		self.first.0
 	}
 
+	/// The lowest ID's value, which is the only one when one is held
+	#[inline]
+	pub(super) fn first(&self) -> &T {
+		&self.first.1
+	}
+
 	/// The lowest ID held above `id`, which need not be held itself
 	pub(super) fn after(&self, id: PathId) -> Option<PathId> {
 		self.ids().find(|&p| p > id)
@@ -803,15 +809,26 @@ impl PathResponses {
 	/// several before we transmit, so each one on the current path is queued. Off it, each answer
 	/// is padded to a full datagram toward an address not yet shown to receive, so only the newest
 	/// per address is kept and a burst of challenges cannot multiply what goes back.
-	pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, path: SocketAddr) {
+	///
+	/// `heard` is the size of the packet that carried the challenge, which an answer off the path
+	/// may be padded to three times of at most, as all that address is known to have sent
+	/// (RFC 9000 section 8.2.2).
+	pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, path: SocketAddr, heard: u64) {
 		/// Arbitrary permissive limit to prevent abuse
 		const MAX_PATH_RESPONSES: usize = 16;
-		let response = PathResponse { packet, token, remote };
+		let response = PathResponse {
+			packet,
+			token,
+			remote,
+			heard,
+		};
 		if remote != path
 			&& let Some(existing) = self.pending.iter_mut().find(|x| x.remote == remote)
 		{
+			existing.heard = existing.heard.saturating_add(heard);
 			if existing.packet <= packet {
-				*existing = response;
+				existing.packet = packet;
+				existing.token = token;
 			}
 			return;
 		}
@@ -825,11 +842,11 @@ impl PathResponses {
 	}
 
 	/// Take the newest queued answer to a challenge from the first address other than `remote`,
-	/// dropping that address's other answers
+	/// dropping that address's other answers, with the bytes the packets that carried them held
 	///
 	/// Challenges queued while that address was the current path were all kept, so a migration
 	/// before we transmit would otherwise send each as its own padded datagram.
-	pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
+	pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr, u64)> {
 		let off = self.pending.iter().find(|x| x.remote != remote)?.remote;
 		let newest = self
 			.pending
@@ -837,8 +854,13 @@ impl PathResponses {
 			.filter(|x| x.remote == off)
 			.max_by_key(|x| x.packet)?
 			.token;
+		let heard = self
+			.pending
+			.iter()
+			.filter(|x| x.remote == off)
+			.fold(0u64, |sum, x| sum.saturating_add(x.heard));
 		self.pending.retain(|x| x.remote != off);
-		Some((newest, off))
+		Some((newest, off, heard))
 	}
 
 	/// Take the oldest queued answer to a challenge from `remote`
@@ -859,6 +881,8 @@ struct PathResponse {
 	token: u64,
 	/// The address the corresponding PATH_CHALLENGE was received from
 	remote: SocketAddr,
+	/// The bytes of the packets that carried challenges from `remote`
+	heard: u64,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet
@@ -945,8 +969,8 @@ mod tests {
 	#[test]
 	fn answers_every_challenge_on_the_path() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, PATH, PATH);
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, PATH, PATH, 40);
 		assert_eq!(responses.pop_off_path(PATH), None);
 		assert_eq!(responses.pop_on_path(PATH), Some(0xa));
 		assert_eq!(responses.pop_on_path(PATH), Some(0xb));
@@ -957,11 +981,11 @@ mod tests {
 	#[test]
 	fn answers_the_newest_challenge_off_the_path() {
 		let mut responses = PathResponses::default();
-		responses.push(2, 0xb, OTHER, PATH);
-		responses.push(1, 0xa, OTHER, PATH);
-		responses.push(3, 0xc, OTHER, PATH);
+		responses.push(2, 0xb, OTHER, PATH, 40);
+		responses.push(1, 0xa, OTHER, PATH, 40);
+		responses.push(3, 0xc, OTHER, PATH, 40);
 		assert_eq!(responses.pop_on_path(PATH), None);
-		assert_eq!(responses.pop_off_path(PATH), Some((0xc, OTHER)));
+		assert_eq!(responses.pop_off_path(PATH), Some((0xc, OTHER, 120)));
 		assert!(responses.is_empty());
 	}
 
@@ -969,10 +993,10 @@ mod tests {
 	#[test]
 	fn answers_once_after_migrating() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, PATH, PATH);
-		responses.push(3, 0xc, OTHER, OTHER);
-		assert_eq!(responses.pop_off_path(OTHER), Some((0xb, PATH)));
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, PATH, PATH, 40);
+		responses.push(3, 0xc, OTHER, OTHER, 40);
+		assert_eq!(responses.pop_off_path(OTHER), Some((0xb, PATH, 80)));
 		assert_eq!(responses.pop_off_path(OTHER), None);
 		assert_eq!(responses.pop_on_path(OTHER), Some(0xc));
 		assert!(responses.is_empty());
@@ -982,12 +1006,12 @@ mod tests {
 	#[test]
 	fn drains_both_kinds_in_any_order() {
 		let mut responses = PathResponses::default();
-		responses.push(1, 0xa, PATH, PATH);
-		responses.push(2, 0xb, OTHER, PATH);
-		responses.push(3, 0xc, PATH, PATH);
+		responses.push(1, 0xa, PATH, PATH, 40);
+		responses.push(2, 0xb, OTHER, PATH, 40);
+		responses.push(3, 0xc, PATH, PATH, 40);
 		assert_eq!(responses.pop_on_path(PATH), Some(0xa));
 		assert_eq!(responses.pop_on_path(PATH), Some(0xc));
-		assert_eq!(responses.pop_off_path(PATH), Some((0xb, OTHER)));
+		assert_eq!(responses.pop_off_path(PATH), Some((0xb, OTHER, 40)));
 		assert!(responses.is_empty());
 	}
 
@@ -996,7 +1020,7 @@ mod tests {
 	fn bounds_the_queue() {
 		let mut responses = PathResponses::default();
 		for n in 0..100 {
-			responses.push(n, n, PATH, PATH);
+			responses.push(n, n, PATH, PATH, 40);
 		}
 		let mut answered = 0;
 		while responses.pop_on_path(PATH).is_some() {

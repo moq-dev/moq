@@ -249,7 +249,10 @@ impl<P: Copy> PacketBuilder<P> {
 				conn.permit_idle_reset = false;
 			}
 			conn.set_loss_detection_timer(now, path);
-			conn.bandwidth_probe.on_transmit(size);
+			// The probe paces only the data path, which alone resends data to probe
+			if R::id(path) == R::id(R::data_path(conn)) {
+				conn.bandwidth_probe.on_transmit(size);
+			}
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;
 				stats.sent_bandwidth_probes += 1;

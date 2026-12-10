@@ -433,6 +433,9 @@ impl Conn<Many> {
 	#[cfg(test)]
 	pub(crate) fn set_data_path(&mut self, id: PathId) {
 		assert!(self.paths.get(id).is_some_and(|p| p.is_open()), "{id} is not open");
+		if id != self.route.data_path {
+			self.bandwidth_probe.move_path();
+		}
 		self.route.data_path = id;
 		self.streams.waits.wake_transmit();
 	}
@@ -447,8 +450,9 @@ impl Conn<Many> {
 		}
 	}
 
-	/// Move data off the data path once it closed, to the lowest live path, or the lowest open one
-	/// while none is live, returning the path that carries it
+	/// Move data off the data path once it closed, to the lowest live path, or while none is, the
+	/// lowest open one that can send, holding a connection ID of the peer's, then any open one,
+	/// returning the path that carries it
 	///
 	/// Failover replaces this with a ranking of the paths that answer
 	/// (`quest/m3/quic-multipath/failover-and-api.md`).
@@ -457,17 +461,21 @@ impl Conn<Many> {
 		if self.paths.get(current).is_some_and(|p| p.is_open()) {
 			return current;
 		}
-		let paths = &self.paths;
+		let (paths, cids) = (&self.paths, &self.cids);
+		let sendable = |id: PathId| cids.get(id).is_some_and(|cids| cids.remote.is_some());
 		let chosen = paths
 			.ids()
 			.find(|&id| paths[id].state() == State::Live)
+			.or_else(|| paths.ids().find(|&id| paths[id].is_open() && sendable(id)))
 			.or_else(|| paths.ids().find(|&id| paths[id].is_open()))
 			.unwrap_or(current);
 		if chosen != current {
 			debug!(from = %current, to = %chosen, "moving data to another path");
 			self.route.data_path = chosen;
-			// The new path may carry smaller datagrams than were queued for the old one
+			// The new path may carry smaller datagrams than were queued for the old one, and
+			// numbers its packets apart from the old one, which the probe counted
 			self.datagrams().drop_oversized();
+			self.bandwidth_probe.move_path();
 		}
 		chosen
 	}
@@ -525,6 +533,10 @@ impl Conn<Many> {
 		{
 			return false;
 		}
+		// A failed open counted toward the integrity limit, which may have ended the connection
+		if self.state.is_closed() {
+			return false;
+		}
 		let mut data = self.new_path_data(now, remote);
 		// The client's address is unvalidated, so the amplification limit binds until it is
 		data.challenge = Some(Challenge::new(self.rng.random()));
@@ -538,10 +550,12 @@ impl Conn<Many> {
 	/// Whether `first` is a 1-RTT packet that decrypts as path `id`'s first, which this end holds
 	/// nothing for yet; it is decrypted again once the path opens
 	///
-	/// With the current keys, or the next ones when its key phase is the other: a path opened
-	/// after a key update starts in the new phase. Not through `decrypt_packet_body`, which a
-	/// second caller would take out of line from the many-path route's packet handling.
-	fn authenticates(&self, id: PathId, first: &PartialDecode) -> bool {
+	/// With the keys `decrypt_packet_body` would pick for a path that carried nothing yet in the
+	/// current phase (`packet_crypto::other_phase`), so a path opens exactly on a packet the path
+	/// then takes. Each failed open counts toward the integrity limit (RFC 9001 section 6.6), as
+	/// one on a held path does. Not through `decrypt_packet_body`, which a second caller would
+	/// take out of line from the many-path route's packet handling.
+	fn authenticates(&mut self, id: PathId, first: &PartialDecode) -> bool {
 		if first.has_long_header() {
 			return false;
 		}
@@ -553,15 +567,48 @@ impl Conn<Many> {
 		let Some(number) = packet.header.number() else {
 			return false;
 		};
-		let keys = match packet.header.key_phase() == self.key_phase {
-			true => self.spaces[SpaceId::Data].crypto.as_ref().map(|crypto| &crypto.packet),
-			false => self.next_crypto.as_ref(),
+		let number = number.expand(1);
+		let opened = match packet.header.key_phase() == self.key_phase {
+			true => self.spaces[SpaceId::Data].crypto.as_ref().is_some_and(|crypto| {
+				crypto
+					.packet
+					.remote
+					.decrypt(id, number, &packet.header_data, &mut packet.payload)
+					.is_ok()
+			}),
+			false => {
+				let phase = super::packet_crypto::other_phase(self.prev_crypto.as_ref(), id, number, None);
+				self.next_crypto.is_some()
+					&& super::packet_crypto::open_other_phase(
+						&mut packet,
+						id,
+						number,
+						phase,
+						self.prev_crypto.as_ref(),
+						self.next_crypto.as_ref(),
+					)
+					.is_ok()
+			}
 		};
-		keys.is_some_and(|keys| {
-			keys.remote
-				.decrypt(id, number.expand(1), &packet.header_data, &mut packet.payload)
-				.is_ok()
-		})
+		if !opened {
+			self.authentication_failed();
+		}
+		opened
+	}
+
+	/// A packet failed to open, which counts toward the integrity limit of the keys in use
+	/// (RFC 9001 section 6.6), past which the connection ends at once
+	#[cold]
+	#[inline(never)]
+	fn authentication_failed(&mut self) {
+		self.authentication_failures += 1;
+		let limit = self.spaces[self.highest_space]
+			.crypto
+			.as_ref()
+			.map_or(u64::MAX, |crypto| crypto.packet.local.integrity_limit());
+		if self.authentication_failures > limit {
+			self.kill(TransportError::AEAD_LIMIT_REACHED("integrity limit violated").into());
+		}
 	}
 
 	/// A fresh 4-tuple's state toward `remote`, as for a new path
@@ -611,11 +658,15 @@ impl Conn<Many> {
 				.push_back(EndpointEventInner::NeedIdentifiers(id, now, more));
 		}
 		self.register_reset_token(id);
-		// Each open path idles out on its own now, from when it was last heard
+		// Each open path idles out on its own now, from when it was last heard: one whose timer
+		// already runs, or ran out, keeps it
 		let mut next = Some(self.paths.lowest());
 		while let Some(path) = next {
 			next = self.paths.after(path);
-			self.restart_path_idle(self.paths[path].route.heard, path);
+			let p = &self.paths[path];
+			if p.route.lifecycle == (Lifecycle::Open { idle: Idle::Off }) {
+				self.restart_path_idle(p.route.heard, path);
+			}
 		}
 		self.arm_keep_alive(Some(id));
 		self.report(id);
@@ -628,10 +679,13 @@ impl Conn<Many> {
 	/// path no longer runs. It stays to acknowledge the peer's late packets until three probe
 	/// timeouts after the peer's PATH_ABANDON, then is freed (RFC 10069 section 3.4).
 	pub(super) fn abandon(&mut self, now: Instant, path: PathId, reason: Reason, code: TransportErrorCode) {
-		let drained = now.saturating_add(3 * self.max_pto(SpaceId::Data));
-		let Some(p) = self.paths.get_mut(path).filter(|p| p.is_open()) else {
+		if !self.paths.get(path).is_some_and(|p| p.is_open()) {
 			return;
-		};
+		}
+		// The peer's late packets on it have three of its own probe timeouts (RFC 10069 section
+		// 3.4)
+		let drained = now.saturating_add(3 * self.pto(path, SpaceId::Data));
+		let p = &mut self.paths[path];
 		debug!(%path, ?reason, "abandoning path");
 		p.data.challenge = None;
 		p.prev = None;
@@ -671,6 +725,9 @@ impl Conn<Many> {
 		if path == PathId::ZERO {
 			self.peer_params.stateless_reset_token = None;
 		}
+		self.endpoint_events.push_back(EndpointEventInner::ForgetResetToken(path));
+		// Its own CIDs rotate no more, and the retirement timer may have been armed for them
+		self.reset_cid_retirement();
 		self.report(path);
 		debug_assert!(!self.last_open(path), "the last open path was abandoned");
 		self.move_data_path();
@@ -739,6 +796,14 @@ impl Conn<Many> {
 		if !self.awaits_reply(path) {
 			self.raise_path_limit(now);
 		}
+		// A lone path has no other to give way to, so its own idle timer stops, leaving the
+		// connection's (`Self::reset_path_idle`)
+		let lone = self.paths.lowest();
+		if self.paths.len() == 1
+			&& let Lifecycle::Open { idle } = &mut self.paths[lone].route.lifecycle
+		{
+			*idle = Idle::Off;
+		}
 	}
 
 	/// Whether the peer has yet to acknowledge this end's PATH_ABANDON of `path`
@@ -755,6 +820,8 @@ impl Conn<Many> {
 		if let Some(mp) = &mut self.route.multipath {
 			mp.retire(path);
 		}
+		// The CID retirement timer may have been armed for this path's
+		self.reset_cid_retirement();
 	}
 
 	/// Let the peer use one more path ID, in place of one retired
@@ -958,7 +1025,10 @@ impl Conn<Many> {
 		path: PathId,
 		code: VarInt,
 	) -> Result<(), TransportError> {
-		let drained = now.saturating_add(3 * self.max_pto(SpaceId::Data));
+		let drained = match self.paths.get(path) {
+			Some(_) => now.saturating_add(3 * self.pto(path, SpaceId::Data)),
+			None => now,
+		};
 		match self.paths.get(path).map(|p| p.route.lifecycle) {
 			Some(Lifecycle::Open { .. }) => {
 				if self.last_open(path) {
@@ -1046,13 +1116,13 @@ impl Conn<Many> {
 		Ok(())
 	}
 
-	/// Drop the queued NEW_CONNECTION_ID frames of path IDs abandoned or spent since, and NEW_TOKEN
-	/// frames for addresses no open path has, which a lost packet can queue again: building a
-	/// packet for them alone would leave it nothing to carry
+	/// Drop the queued NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames of path IDs abandoned or
+	/// spent since, and NEW_TOKEN frames for addresses no open path has, which a lost packet can
+	/// queue again: building a packet for them alone would leave it nothing to carry
 	#[inline]
 	pub(super) fn drop_stale_frames(&mut self) {
 		let pending = &self.spaces[SpaceId::Data].pending;
-		if !(pending.new_cids.is_empty() && pending.new_tokens.is_empty()) {
+		if !(pending.new_cids.is_empty() && pending.new_tokens.is_empty() && pending.retire_cids.is_empty()) {
 			self.drop_stale_frames_now();
 		}
 	}
@@ -1065,6 +1135,11 @@ impl Conn<Many> {
 		pending
 			.new_cids
 			.retain(|cid| cids.get(cid.path).is_some() && paths.get(cid.path).is_none_or(Path::is_open));
+		// An abandoned path's CIDs from the peer were dropped with it, and a freed one's gone, so
+		// neither retires them
+		pending.retire_cids.retain(|&(path, _)| {
+			cids.get(path).is_some_and(|cids| cids.remote.is_some()) && paths.get(path).is_none_or(Path::is_open)
+		});
 		pending
 			.new_tokens
 			.retain(|&remote| paths.fold(false, |any, p| any || (p.is_open() && p.data.remote == remote)));
@@ -1083,10 +1158,9 @@ impl Conn<Many> {
 	///
 	/// Only one due, or what arrived since its last PATH_ACK: nothing trims an abandoned path's
 	/// ranges, so they would otherwise ride every packet until it is freed.
+	#[cold]
+	#[inline(never)]
 	pub(super) fn populate_abandoned_acks(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize) {
-		if self.paths.len() == 1 {
-			return;
-		}
 		for (id, abandoned) in self.paths.iter_mut() {
 			if abandoned.is_open() {
 				continue;
@@ -1147,6 +1221,8 @@ impl Conn<Many> {
 	/// What it carries is kept with the path until the packet is acknowledged or lost, apart from
 	/// the frames every route's packets keep. Failover and the public API counts them in
 	/// `FrameStats`, which is public.
+	#[cold]
+	#[inline(never)]
 	pub(super) fn populate_multipath(&mut self, path: PathId, pn: u64, buf: &mut Vec<u8>, max_size: usize) -> bool {
 		let Some(mp) = &self.route.multipath else {
 			return false;
@@ -1266,7 +1342,6 @@ impl Conn<Many> {
 		// does not send yet, so neither end emits receive timestamps on this route (see
 		// `quest/0.24/quic-multipath-receive-ts.md`)
 		self.receive_timestamps = None;
-		self.reset_path_idle(now, PathId::ZERO);
 		self.issue_path_cids(now);
 	}
 

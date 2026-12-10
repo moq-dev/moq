@@ -188,6 +188,19 @@ impl BandwidthProbe {
 		probing && self.resume.is_none_or(|resume| now >= resume)
 	}
 
+	/// Start over on a path that now carries data, keeping the target
+	///
+	/// What the probe kept counts packet numbers and estimates of the path it left, which number
+	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
+	pub(super) fn move_path(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
+		self.cursor = 0;
+		self.floor = 0;
+		self.pacing.tokens = self.pacing.capacity;
+	}
+
 	/// Count a packet of `size` bytes in flight against the target
 	pub(super) fn on_transmit(&mut self, size: u16) {
 		self.pacing.on_transmit(size);

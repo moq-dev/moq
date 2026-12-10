@@ -104,6 +104,9 @@ pub(crate) enum EndpointEventInner {
 	Drained,
 	/// The reset token and/or address eligible for generating resets on a path has been updated
 	ResetToken(PathId, SocketAddr, ResetToken),
+	/// The path was abandoned, so a stateless reset for it closes nothing: forget its reset token,
+	/// while its connection IDs stay routed until `RetirePath`
+	ForgetResetToken(PathId),
 	/// The connection needs connection identifiers for a path
 	NeedIdentifiers(PathId, Instant, u64),
 	/// Stop routing connection ID for this path and sequence number to the connection

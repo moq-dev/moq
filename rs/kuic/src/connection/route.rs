@@ -236,7 +236,11 @@ impl Route for Many {
 
 	#[inline]
 	fn local_handle(conn: &Conn<Self>, path: PathId) -> Option<Local> {
-		conn.paths.get(path)?.route.local
+		// A lone path is the one asked for, which needs no lookup by ID
+		match conn.paths.len() == 1 {
+			true => conn.paths.first().route.local,
+			false => conn.paths.get(path)?.route.local,
+		}
 	}
 
 	#[inline]
