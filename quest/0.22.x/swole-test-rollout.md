@@ -33,7 +33,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Cut just check Rust CPU: lint-targets, lane oversubscription, memo_key, and CI_STRICT](/quest/0.22.x/cut-just-check-rust-cpu.md) - immediate `moq`-side Rust CPU cuts before `swole test` lands ([#11163](https://github.com/moq-dev/moq/issues/11163))
 - [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.x/quest-task-cache.md) - companion polyglot task-caching rollout in `0.22.x`
 - [Adopt swole fast linker in moq](/quest/m4/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Dogfood vango on kixel-net and moq-net pure sync tests](/quest/parked/dogfood-vango-sync-tests.md) - long-term `vango test` successor

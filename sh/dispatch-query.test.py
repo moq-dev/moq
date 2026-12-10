@@ -505,48 +505,100 @@ class QueryTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
-            return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust
+            return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust_all
 
-        rust = {"rs lint-changed", "rs test-changed", "rs cross-lint-changed", "carla bridge-check"}
+        rust_local = {"rs lint-changed", "rs test-changed", "carla bridge-check"}
+        rust_all = rust_local | {"rs cross-lint-changed"}
         self.change("rs/dep/src/lib.rs")
-        # Each phase that passed is remembered, and a failure never is.
-        self.assertEqual(run(fail=True), rust)
+        # Local `just check` skips strict-only rs_cross; each phase that passed
+        # is remembered, and a failure never is.
+        self.assertEqual(run(fail=True), rust_local)
         self.assertEqual(run(), {"rs test-changed"})
         self.assertEqual(run(), set())
-        # Each run differs from the one before it in one way only. Committing
-        # changes no file, and a dispatcher control steers no phase.
+        # Committing changes no file, and dispatcher/gate/harness/nextest
+        # profile controls steer no check coverage.
         self.git("add", "-A")
         self.git("commit", "-qm", "work")
-        self.assertEqual(run(CHECK_JOBS="1"), set())
+        self.assertEqual(
+            run(
+                CHECK_JOBS="1",
+                NEXTEST_PROFILE="ci",
+                NEXTEST_NO_FAIL_FAST="1",
+                QUEST_GATE_OWNER_GROUP="99999",
+                CPU_PRESSURE_WATCH="/tmp/pressure",
+                ANTIGRAVITY_SOURCE_METADATA='{"stepIndex":1}',
+            ),
+            set(),
+        )
         # A file anywhere in the tree runs every phase again, even one that no
         # pattern selects rs by: moq-net's tests run test/interop's scripts,
         # which import js/. The second edit leaves the diff's paths as they
         # were, so only the file's content changed.
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust)
+        self.assertEqual(run(), rust_local)
         self.assertEqual(run(), set())
         self.change("js/net/src/index.ts")
-        self.assertEqual(run(), rust)
-        # So does any other variable, or a tool replaced in place.
-        self.assertEqual(run(zig="# upgraded\n"), {"rs cross-lint-changed"})
-        self.assertEqual(run(), {"rs cross-lint-changed"})
-        self.assertEqual(run(RUSTFLAGS="-Dwarnings"), rust)
+        self.assertEqual(run(), rust_local)
+        # Unrelated env vars still invalidate the memo.
+        self.assertEqual(run(RUSTFLAGS="-Dwarnings"), rust_local)
         self.assertEqual(run(RUSTFLAGS="-Dwarnings"), set())
-        self.assertEqual(run(RUSTFLAGS="-Dwarnings", UNFORESEEN="1"), rust)
+        self.assertEqual(run(RUSTFLAGS="-Dwarnings", UNFORESEEN="1"), rust_local)
         self.change("rs/dep/src/lib.rs")
-        self.assertEqual(run(), rust)
-        self.assertEqual(run(CHECK_RERUN="1"), rust)
-        # CI, the merge queue, and any check on Actions run every phase.
-        self.assertEqual(run("ci", CI_STRICT="1"), rust)
-        self.assertEqual(run(GITHUB_ACTIONS="true"), rust)
-        self.assertEqual(run(), set())
+        self.assertEqual(run(), rust_local)
+        self.assertEqual(run(CHECK_RERUN="1"), rust_local)
+        # CI_STRICT stays in the key, so `just ci` never reuses a non-strict
+        # `just check` pass and runs rs_cross too.
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
+        # Matching CI_STRICT reuses the strict pass even when NEXTEST_PROFILE
+        # (`default` vs `ci`) or action (`check` vs `ci`) differs, while other
+        # nextest profiles (such as `sweep`) stay distinct and a tool upgrade
+        # invalidates only the module using that tool.
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), set())
+        self.assertEqual(run("check", CI_STRICT="1", NEXTEST_PROFILE="default"), set())
+        self.assertEqual(run("check", CI_STRICT="1"), set())
+        self.assertEqual(run("check", CI_STRICT="1", NEXTEST_PROFILE="sweep"), rust_all)
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
+        self.assertEqual(run("ci", CI_STRICT="1", zig="# upgraded\n"), {"rs cross-lint-changed"})
+        self.assertEqual(run("ci", CI_STRICT="1"), {"rs cross-lint-changed"})
+        # GitHub Actions never skips a memo phase.
+        self.assertEqual(run("ci", CI_STRICT="1", GITHUB_ACTIONS="true"), rust_all)
+        self.assertEqual(run("ci", CI_STRICT="1"), set())
         # A failure forgets the pass, under CHECK_RERUN and `just ci` alike,
         # while CHECK_RERUN still records the phases that passed.
-        self.assertEqual(run(fail=True, CHECK_RERUN="1"), rust)
-        self.assertEqual(run(), {"rs test-changed"})
-        self.assertEqual(run(), set())
-        self.assertEqual(run("ci", fail=True, CI_STRICT="1"), rust)
-        self.assertEqual(run(), {"rs test-changed"})
+        self.assertEqual(run("ci", fail=True, CI_STRICT="1", CHECK_RERUN="1"), rust_all)
+        self.assertEqual(run("ci", CI_STRICT="1"), {"rs test-changed"})
+        self.assertEqual(run("ci", CI_STRICT="1"), set())
+        self.assertEqual(run("ci", fail=True, CI_STRICT="1", CHECK_RERUN="1"), rust_all)
+        self.assertEqual(run(), rust_local)
+
+    def test_strict_modules_skip_local_check_unless_named_or_strict(self):
+        self.stub_ci()
+        self.change("rs/dep/src/lib.rs")
+        env = dict(self.env)
+        env.pop("CI_STRICT")
+        # Local `just check` skips rs_cross.
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "origin/main"], cwd=self.repo, env=env, text=True, capture_output=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+        # Explicitly naming rs_cross in CHECK_MODULES runs it even without CI_STRICT.
+        (self.root / "calls").unlink()
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "check", "origin/main"],
+            cwd=self.repo,
+            env=dict(env, CHECK_MODULES="rs_cross"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+        # `--query` still reports rust=true for flake-only diffs (via rs_cross).
+        (self.repo / "rs/dep/src/lib.rs").unlink()
+        self.change("flake.lock")
+        self.expect(True, rust=True)
 
     @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "Linux VM checks only")
     def test_local_flake_namespace_refusal_is_reported_as_skipped(self):
@@ -722,7 +774,7 @@ esac
                 if jobs != "1":
                     # A buffered lane cut off by TERM prints what it waits on:
                     # its processes, then the output it had buffered.
-                    self.assertIn("ci: lane rs was still running", stderr)
+                    self.assertIn("ci: lane rust was still running", stderr)
                     self.assertRegex(stdout, rf"(?m)^ +{pid.read_text().strip()} [0-9:]+ sleep 600$")
                     self.assertIn("waiting for a lock", stdout)
 
@@ -794,13 +846,15 @@ esac
             next(i for i, call in enumerate(calls) if call.startswith("rs test-changed ")),
         )
 
-    def test_rust_lane_runs_only_the_lint_and_the_test_build(self):
-        self.change("rs/kio/src/clock/mod.rs")
-        calls = [call.split()[1] for call in self.run_ci() if call.startswith("rs ")]
-        # rs_cross is a lane of its own, so its call can land anywhere.
-        self.assertEqual(calls.count("cross-lint-changed"), 1)
-        calls.remove("cross-lint-changed")
-        self.assertEqual(calls, ["lint-changed", "test-changed"])
+    def test_rust_lane_serializes_rs_cross_and_carla_bridge(self):
+        self.change("rs/dep/src/inner.rs")
+        calls = [call for call in self.run_ci() if call.startswith(("rs ", "carla "))]
+        # rs, rs_cross, and carla_bridge share lane=rust, so they run in strict order.
+        kinds = [" ".join(call.split()[:2]) for call in calls]
+        self.assertEqual(
+            kinds,
+            ["rs lint-changed", "rs test-changed", "rs cross-lint-changed", "carla bridge-check"],
+        )
 
     def test_the_cross_lint_follows_its_flake_pinned_toolchain(self):
         for path, expected in (("flake.lock", True), ("flake.nix", True), ("js/net/src/index.ts", False)):
