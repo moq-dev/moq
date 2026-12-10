@@ -6,6 +6,10 @@
 //! The recorder delivers only when the picture changes, so the channel repeats
 //! the last one through a still screen, as ScreenCaptureKit's does on macOS.
 //!
+//! Pictures arrive upright, sized to the app's orientation when recording
+//! started, which the system holds while it records, so the stream reports no
+//! turn.
+//!
 //! The lifecycle is the recorder's, one per process. Starting asks the user
 //! through a system prompt; refusing ends the capture with
 //! [`Error::PermissionDenied`]. Pictures stop while the app is in the
@@ -24,16 +28,13 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use objc2_core_foundation::{CFNumber, CFString};
-use objc2_core_media::{CMGetAttachment, CMSampleBuffer};
+use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::NSError;
-use objc2_replay_kit::{
-	RPRecordingErrorCode, RPRecordingErrorDomain, RPSampleBufferType, RPScreenRecorder, RPVideoSampleOrientationKey,
-};
+use objc2_replay_kit::{RPRecordingErrorCode, RPRecordingErrorDomain, RPSampleBufferType, RPScreenRecorder};
 
 use super::pace::Pace;
 use super::surface::surface_frame;
-use super::{Config, FrameChannel, Rotation, Source, Stream};
+use super::{Config, FrameChannel, Source, Stream};
 use crate::Error;
 
 /// How long to wait for the user to answer the screen-recording prompt.
@@ -73,8 +74,7 @@ pub(super) async fn open(config: &Config, id: Option<&str>) -> Result<Stream, Er
 			.map(|rate| Duration::from_secs_f64(1.0 / rate.as_f64()))
 			.unwrap_or_default(),
 	);
-	let rotation = Arc::new(Rotation::default());
-	let started = start(chan.clone(), rotation.clone(), Pace::new(config.framerate));
+	let started = start(chan.clone(), Pace::new(config.framerate));
 	let started = match kio::clock::timeout(ACCESS_TIMEOUT, started).await {
 		Ok(Ok(result)) => result,
 		Ok(Err(_)) => Err(Error::SourceUnavailable(
@@ -101,19 +101,22 @@ pub(super) async fn open(config: &Config, id: Option<&str>) -> Result<Stream, Er
 	tracing::info!(width, height, "opened screen (ReplayKit)");
 
 	let label = Source::Display(super::DisplaySelection::default()).label();
-	let stream = Stream::new(chan, width, height, None, label, Some(first), Box::new(claim));
-	Ok(stream.with_rotation(rotation))
+	Ok(Stream::new(
+		chan,
+		width,
+		height,
+		None,
+		label,
+		Some(first),
+		Box::new(claim),
+	))
 }
 
 /// Ask the recorder to start capturing into `chan`, resolving to whether it did.
 ///
 /// On the main queue, where ReplayKit shows its prompt. The blocks are made
 /// there too, since a block is not `Send`.
-fn start(
-	chan: Arc<FrameChannel>,
-	rotation: Arc<Rotation>,
-	pace: Option<Mutex<Pace>>,
-) -> tokio::sync::oneshot::Receiver<Result<(), Error>> {
+fn start(chan: Arc<FrameChannel>, pace: Option<Mutex<Pace>>) -> tokio::sync::oneshot::Receiver<Result<(), Error>> {
 	let (tx, rx) = tokio::sync::oneshot::channel();
 	DispatchQueue::main().exec_async(move || {
 		let tx = Mutex::new(Some(tx));
@@ -144,11 +147,7 @@ fn start(
 					return;
 				}
 				// SAFETY: the buffer is valid for the duration of this call.
-				let sample = unsafe { sample.as_ref() };
-				if let Some(orientation) = orientation(sample) {
-					rotation.set_orientation(orientation);
-				}
-				if let Some(surface) = surface_frame(sample) {
+				if let Some(surface) = surface_frame(unsafe { sample.as_ref() }) {
 					chan.push(surface);
 				}
 			},
@@ -161,16 +160,6 @@ fn start(
 		}
 	});
 	rx
-}
-
-/// The `CGImagePropertyOrientation` ReplayKit attached to a picture, if any.
-fn orientation(sample: &CMSampleBuffer) -> Option<i32> {
-	// SAFETY: a framework-provided static string.
-	let key: &CFString = unsafe { RPVideoSampleOrientationKey }.as_ref();
-	// SAFETY: a sample buffer is an attachment bearer, and a null mode pointer
-	// is allowed.
-	let value = unsafe { CMGetAttachment(sample, key, std::ptr::null_mut()) }?;
-	value.downcast_ref::<CFNumber>()?.as_i32()
 }
 
 /// The error a recorder that refused to start reports.

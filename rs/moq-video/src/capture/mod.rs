@@ -34,11 +34,11 @@ type Keepalive = Box<dyn std::any::Any + Send>;
 #[cfg(apple)]
 type Keepalive = Box<dyn std::any::Any>;
 
-// Frame pacing for sources that deliver faster than asked.
-#[cfg(any(ios_capture, test))]
-mod pace;
 #[cfg(apple_capture)]
 mod avfoundation;
+/// Frame pacing for sources that deliver faster than asked.
+#[cfg(any(ios_capture, test))]
+mod pace;
 #[cfg(target_os = "macos")]
 mod screencapture;
 #[cfg(apple_capture)]
@@ -405,24 +405,6 @@ impl Rotation {
 		self.0.store(quarters, std::sync::atomic::Ordering::Relaxed);
 	}
 
-	/// Follow the `CGImagePropertyOrientation` a picture is stored in, the
-	/// EXIF orientation values. A mirrored or unknown value, which ReplayKit
-	/// never reports, is ignored.
-	#[cfg(any(ios_capture, test))]
-	pub(crate) fn set_orientation(&self, orientation: i32) {
-		match orientation {
-			// Up: stored as shown.
-			1 => self.set(0.0),
-			// Down: stored upside down.
-			3 => self.set(180.0),
-			// Right: stored turned a quarter counterclockwise, so shown a quarter clockwise.
-			6 => self.set(90.0),
-			// Left: stored turned a quarter clockwise.
-			8 => self.set(270.0),
-			_ => {}
-		}
-	}
-
 	/// The turn in degrees: 0, 90, 180, or 270.
 	pub(crate) fn degrees(&self) -> u16 {
 		u16::from(self.0.load(std::sync::atomic::Ordering::Relaxed)) * 90
@@ -463,8 +445,8 @@ impl Stream {
 	}
 
 	/// The clockwise turn in degrees (0, 90, 180, or 270) that shows the
-	/// pictures upright as of now, or `None` when the backend reports none, as
-	/// only iOS does. It changes as the device turns.
+	/// pictures upright as of now, changing as the device turns; `None` from
+	/// every backend but the iOS camera, which reports no turn.
 	pub(crate) fn rotation(&self) -> Option<u16> {
 		self.rotation.as_ref().map(|rotation| rotation.degrees())
 	}
@@ -942,20 +924,6 @@ mod tests {
 		}
 		rotation.set(f64::NAN);
 		assert_eq!(rotation.degrees(), 180, "a non-finite angle keeps the last turn");
-	}
-
-	#[test]
-	fn an_image_orientation_names_the_turn_that_shows_it_upright() {
-		let rotation = Rotation::default();
-		for (orientation, expected) in [(6, 90), (3, 180), (8, 270), (1, 0)] {
-			rotation.set_orientation(orientation);
-			assert_eq!(rotation.degrees(), expected, "{orientation}");
-		}
-		rotation.set_orientation(6);
-		for ignored in [0, 2, 4, 5, 7, 9] {
-			rotation.set_orientation(ignored);
-			assert_eq!(rotation.degrees(), 90, "{ignored}");
-		}
 	}
 
 	#[test]

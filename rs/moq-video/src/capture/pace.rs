@@ -13,7 +13,10 @@ pub(super) struct Pace {
 
 impl Pace {
 	/// A pace for `framerate`, or `None` to let every frame out.
-	#[cfg_attr(not(ios_capture), allow(dead_code, reason = "only ReplayKit paces; tests build the pace directly"))]
+	#[cfg_attr(
+		not(ios_capture),
+		allow(dead_code, reason = "only ReplayKit paces; tests build the pace directly")
+	)]
 	pub fn new(framerate: Option<crate::FrameRate>) -> Option<Mutex<Self>> {
 		framerate.map(|rate| {
 			Mutex::new(Self {

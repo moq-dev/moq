@@ -11,7 +11,9 @@
 //! What to check: the camera goes `Live` and frames climb; turning the phone
 //! moves the rotation between 0, 90, and 270; sending the app to the
 //! background stops the frames, and bringing it back resumes them with the
-//! status still `Live`. The screen asks first, then does the same.
+//! status still `Live`. The screen asks first, then follows the app's
+//! orientation when it started, upright, with no rotation, and pauses and
+//! resumes the same way.
 
 /// Start the probe on its own thread, once the app shows.
 #[cfg(target_os = "ios")]
@@ -55,7 +57,7 @@ mod probe {
 		if let Err(err) = publish(capture::Source::Camera(None), Duration::from_secs(60)).await {
 			println!("probe: camera failed: {err:#}");
 		}
-		println!("probe: this app's screen for 30s; allow the prompt, then turn the phone");
+		println!("probe: this app's screen for 30s; allow the prompt, then background the app and return");
 		publish(
 			capture::Source::Display(capture::DisplaySelection::default()),
 			Duration::from_secs(30),
