@@ -662,7 +662,12 @@ impl<R: Route> Conn<R> {
 				return Some((transmit, R::local_handle(self, path)));
 			}
 		}
+		// The data path's deadline stands until its transmit asks the pacer again, which a
+		// challenge or keep-alive probe sent first, or a missing connection ID, does not
 		self.timers.stop(Timer::Pacing);
+		if let Some(at) = data_pacing {
+			self.timers.set(Timer::Pacing, at);
+		}
 		let transmit = match self.sends_on(data) {
 			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
 			false => None,
@@ -753,14 +758,12 @@ impl<R: Route> Conn<R> {
 
 			let p = &self.paths[path];
 			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(
+			let room = Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
 				path,
-				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
-					path,
-					dst_cid.len(),
-					pn,
-				)),
-			);
+				dst_cid.len(),
+				pn,
+			));
+			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(path, room);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
 			let pending = &mut self.spaces[space].pending;
@@ -771,6 +774,14 @@ impl<R: Route> Conn<R> {
 				DATA,
 				&mut self.streams,
 			);
+			// A probe takes its frames from old packets, some maybe for paths gone since
+			if DATA
+				&& self.paths[path].spaces[space].loss_probes > 0
+				&& let Some(conn) = R::many(self)
+				&& conn.paths.len() > 1
+			{
+				conn.drop_stale_probe_frames(R::id(path), room);
+			}
 		}
 
 		// Check whether we need to send a close message
@@ -2293,6 +2304,9 @@ impl<R: Route> Conn<R> {
 		if ack.largest >= p.spaces[space].next_packet_number {
 			return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
 		}
+		// A late ACK of an abandoned path credits what it acknowledges, but the path has no loss
+		// to detect, as what it had in flight went again elsewhere, nor a controller to feed
+		let open = p.is_open();
 		// Receive times by packet number, in microseconds since the peer's basis, as we advertise
 		// no exponent
 		let mut received = Vec::new();
@@ -2324,7 +2338,7 @@ impl<R: Route> Conn<R> {
 		};
 
 		let p = &mut self.paths[path];
-		if p.spurious_loss(&ack, space, largest_before) {
+		if open && p.spurious_loss(&ack, space, largest_before) {
 			p.stats.spurious_congestion_events += 1;
 			p.data.congestion.on_spurious_loss();
 		}
@@ -2337,7 +2351,7 @@ impl<R: Route> Conn<R> {
 			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
 			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
 			// sent history before their ACKs return, while each new one pushes the PTO back.
-			if new_largest {
+			if new_largest && open {
 				self.detect_lost_packets(now, path, space, true);
 				self.set_loss_detection_timer(now, path);
 			}
@@ -2417,14 +2431,16 @@ impl<R: Route> Conn<R> {
 
 		// Must be called before crypto/pto_count are clobbered. The losses this ACK reveals reach
 		// the controller before the ACK itself, as RFC 9002's OnAckReceived orders them.
-		self.detect_lost_packets(now, path, space, true);
+		if open {
+			self.detect_lost_packets(now, path, space, true);
 
-		// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
-		let p = &mut self.paths[path];
-		let mut event = congestion::Ack::new(now, &acked, p.data.in_flight.bytes, p.data.rtt.get());
-		event.app_limited = p.app_limited;
-		p.data.delivery.on_ack(&event);
-		p.data.congestion.on_ack(event, &mut p.data.delivery);
+			// After the RTT update and loss detection, as RFC 9002's OnAckReceived orders it.
+			let p = &mut self.paths[path];
+			let mut event = congestion::Ack::new(now, &acked, p.data.in_flight.bytes, p.data.rtt.get());
+			event.app_limited = p.app_limited;
+			p.data.delivery.on_ack(&event);
+			p.data.congestion.on_ack(event, &mut p.data.delivery);
+		}
 		self.acked = acked;
 
 		if self.peer_completed_address_validation() {
@@ -2432,7 +2448,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Explicit congestion notification
-		if self.paths[path].data.sending_ecn {
+		if open && self.paths[path].data.sending_ecn {
 			if let Some(ecn) = ack.ecn {
 				// We only examine ECN counters from ACKs that we are certain we received in transmit
 				// order, allowing us to compute an increase in ECN counts to compare against the number
@@ -3580,8 +3596,8 @@ impl<R: Route> Conn<R> {
 		// Version Negotiation packet. One from another address, such as a probe of a new path,
 		// says nothing of the active one.
 		if number.is_some() && remote == self.paths[path].data.remote {
-			let closed = self.state.is_closed();
-			self.paths[path].on_heard(now, closed);
+			let silent = self.state.is_closed() || !self.paths[path].is_open();
+			self.paths[path].on_heard(now, silent);
 		}
 		result
 	}
@@ -3985,8 +4001,9 @@ impl<R: Route> Conn<R> {
 		let mut is_probing_packet = true;
 		let mut close = None;
 		let payload_len = payload.len();
-		// No larger than the datagram that carried it, all its address is known to have sent
-		let packet_len = (packet.header_data.len() + payload_len) as u64;
+		// No larger than the datagram that carried it, all its address is known to have sent:
+		// credited to the first PATH_CHALLENGE alone, so more of them in one packet earn no more
+		let mut packet_len = (packet.header_data.len() + payload_len) as u64;
 		let mut ack_eliciting = false;
 		let mut frames = frame::Iter::new(payload, self.multipath_frames())?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
@@ -4048,7 +4065,8 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::PathChallenge(token) => {
 					let p = &mut self.paths[path];
-					p.responses.push(number, token, remote, p.data.remote, packet_len);
+					p.responses
+						.push(number, token, remote, p.data.remote, mem::take(&mut packet_len));
 					if remote == self.paths[path].data.remote {
 						// PATH_CHALLENGE on active path, possible off-path packet forwarding
 						// attack. Send a non-probing packet on it to recover it.
@@ -4555,9 +4573,11 @@ impl<R: Route> Conn<R> {
 
 		self.datagrams().drop_oversized();
 		self.set_loss_detection_timer(now, path);
-		// The path's state reads from its 4-tuple, which went back to the one it left
+		// The path's state reads from its 4-tuple, which went back to the one it left: live
+		// again, which a path that idled out meanwhile waited for to give way
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
+			conn.abandon_expired(now);
 		}
 	}
 
@@ -4743,6 +4763,7 @@ impl<R: Route> Conn<R> {
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
 		// ACK, its receive timestamps leaving half the room to the frames that follow
+		let acks_start = buf.len();
 		if numbers.pending_acks.can_send() {
 			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
 			Self::try_populate_acks(
@@ -4760,14 +4781,18 @@ impl<R: Route> Conn<R> {
 		}
 
 		// The abandoned paths send nothing more, so the data path acknowledges for them (RFC 10069
-		// section 3.4.3)
+		// section 3.4.3): those due here, within half the room the frames that follow have left,
+		// and the rest only bundled behind those frames
 		if DATA
 			&& space_id == SpaceId::Data
 			&& let Some(conn) = R::many(self)
 			&& conn.paths.len() > 1
 		{
-			conn.populate_abandoned_acks(now, buf, max_size);
+			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
+			conn.populate_abandoned_acks(now, buf, max_size - reserve, true);
 		}
+		// What the acknowledgements took, which leaves the packet ACK-only if nothing else goes in
+		let acks_len = buf.len() - acks_start;
 
 		// A frame that rides along, such as the challenge an unvalidated path repeats, waits too
 		if !ack_eliciting {
@@ -4858,8 +4883,11 @@ impl<R: Route> Conn<R> {
 
 		// NEW_CONNECTION_ID, and PATH_NEW_CONNECTION_ID for the other paths
 		while let Some(&issued) = space.pending.new_cids.last() {
-			// A path ID spent since needs none
-			let Some(cids) = R::path(issued.path).and_then(|path| self.cids.get(path)) else {
+			// A path ID spent or abandoned since needs none
+			let Some(cids) = R::path(issued.path)
+				.filter(|&path| self.paths.get(path).is_none_or(Path::is_open))
+				.and_then(|path| self.cids.get(path))
+			else {
 				space.pending.new_cids.pop();
 				continue;
 			};
@@ -4888,6 +4916,14 @@ impl<R: Route> Conn<R> {
 
 		// RETIRE_CONNECTION_ID, and PATH_RETIRE_CONNECTION_ID for the other paths
 		while let Some(&(retired, sequence)) = space.pending.retire_cids.last() {
+			// An abandoned path's connection IDs of the peer's went with it, and a freed one's too
+			if !R::path(retired).is_some_and(|path| {
+				self.paths.get(path).is_none_or(Path::is_open)
+					&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())
+			}) {
+				space.pending.retire_cids.pop();
+				continue;
+			}
 			let frame = frame::RetireConnectionId {
 				path: (retired != PathId::ZERO).then(|| retired.into()),
 				sequence,
@@ -4988,7 +5024,7 @@ impl<R: Route> Conn<R> {
 		// but sending multiple ACKs for a single incoming packet is a waste of peer's resources,
 		// so we have next_bundled_ack_time to control when to send ACKs. It spaces out 1-RTT ACKs
 		// alone: the handshake spaces acknowledge every packet at once anyway.
-		let any_frames_sent = buf.len() > pre_payload_len;
+		let any_frames_sent = buf.len() - acks_len > pre_payload_len;
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 		let p = &mut self.paths[path];
 		if any_frames_sent
@@ -5008,6 +5044,14 @@ impl<R: Route> Conn<R> {
 				max_size,
 				0,
 			);
+		}
+		if DATA
+			&& any_frames_sent
+			&& space_id == SpaceId::Data
+			&& let Some(conn) = R::many(self)
+			&& conn.paths.len() > 1
+		{
+			conn.populate_abandoned_acks(now, buf, max_size, false);
 		}
 
 		self.ack_frequency_heard(ack_frequency_update);

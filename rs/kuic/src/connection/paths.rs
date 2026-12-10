@@ -433,13 +433,14 @@ impl<R: Route> Path<R> {
 	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_BACKOFF_EXPONENT` times
 	/// its base, so after an outage the backed-off timer can leave a path that is back idle for
 	/// seconds. A packet that acknowledged anything new has already reset the backoff, and one
-	/// that migrated the connection left a path with nothing in flight to probe for.
-	pub(super) fn on_heard(&mut self, now: Instant, closed: bool) {
+	/// that migrated the connection left a path with nothing in flight to probe for. A `silent`
+	/// path, of a closed connection or abandoned, sends no probe.
+	pub(super) fn on_heard(&mut self, now: Instant, silent: bool) {
 		self.heard_since_sent = true;
 		if mem::take(&mut self.probe_when_heard)
 			&& self.pto_count > 0
 			&& self.data.in_flight.ack_eliciting > 0
-			&& !closed
+			&& !silent
 		{
 			self.timers.set(PathTimer::LossDetection, now);
 		}

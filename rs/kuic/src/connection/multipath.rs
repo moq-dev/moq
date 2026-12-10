@@ -533,10 +533,6 @@ impl Conn<Many> {
 		{
 			return false;
 		}
-		// A failed open counted toward the integrity limit, which may have ended the connection
-		if self.state.is_closed() {
-			return false;
-		}
 		let mut data = self.new_path_data(now, remote);
 		// The client's address is unvalidated, so the amplification limit binds until it is
 		data.challenge = Some(Challenge::new(self.rng.random()));
@@ -695,6 +691,7 @@ impl Conn<Many> {
 		p.data.challenge = None;
 		p.prev = None;
 		p.keep_alive_probe = false;
+		p.probe_when_heard = false;
 		// It sends nothing more, so its congestion wait ends now
 		p.observe_congestion(now, true);
 		// Only its acknowledgements still run
@@ -1152,6 +1149,24 @@ impl Conn<Many> {
 			.retain(|&remote| paths.fold(false, |any, p| any || (p.is_open() && p.data.remote == remote)));
 	}
 
+	/// Drop the frames a loss probe on `path` took from its old packets for paths gone since, and
+	/// probe with a PING when that leaves it nothing to send in `room`
+	#[cold]
+	#[inline(never)]
+	pub(super) fn drop_stale_probe_frames(&mut self, path: PathId, room: usize) {
+		self.drop_stale_frames();
+		let numbers = &self.paths[path].spaces[SpaceId::Data];
+		if numbers.ping_pending
+			|| numbers.immediate_ack_pending
+			|| !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
+			|| self.can_send_1rtt::<true>(path, room)
+			|| self.route_frames_due().other
+		{
+			return;
+		}
+		self.paths[path].spaces[SpaceId::Data].ping_pending = true;
+	}
+
 	/// Whether an abandoned path's acknowledgements are due now, which the data path sends
 	pub(super) fn abandoned_acks_due(&self) -> bool {
 		self.paths.len() > 1
@@ -1161,20 +1176,24 @@ impl Conn<Many> {
 	}
 
 	/// Write the abandoned paths' PATH_ACKs into a data path's packet, as they send nothing more
-	/// (RFC 10069 section 3.4.3)
+	/// (RFC 10069 section 3.4.3), each only if it ends by `max_size`
 	///
-	/// Only one due, or what arrived since its last PATH_ACK: nothing trims an abandoned path's
-	/// ranges, so they would otherwise ride every packet until it is freed.
+	/// The `due` ones, or the rest with what arrived since their last PATH_ACK: nothing trims an
+	/// abandoned path's ranges, so they would otherwise ride every packet until it is freed.
 	#[cold]
 	#[inline(never)]
-	pub(super) fn populate_abandoned_acks(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize) {
+	pub(super) fn populate_abandoned_acks(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize, due: bool) {
 		for (id, abandoned) in self.paths.iter_mut() {
 			if abandoned.is_open() {
 				continue;
 			}
 			let numbers = &mut abandoned.spaces[SpaceId::Data];
 			let acks = &numbers.pending_acks;
-			if !acks.can_send_with_other_frames() || !(acks.can_send() || acks.heard_since_sent()) {
+			let wanted = match due {
+				true => acks.can_send(),
+				false => !acks.can_send() && acks.heard_since_sent(),
+			};
+			if !acks.can_send_with_other_frames() || !wanted {
 				continue;
 			}
 			let mut ack = super::SentFrames::default();
@@ -1681,6 +1700,38 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn force_key_update_early(&mut self) {
 		self.prev_crypto = None;
 		self.force_key_update();
+	}
+
+	/// Leave path `id` with `count` acknowledgement ranges far apart, as a peer skipping packet
+	/// numbers would: due now, or only heard since the last ACK
+	pub(crate) fn spread_acks(&mut self, id: PathId, count: u64, due: bool, now: Instant) {
+		let path = R::path(id).expect("a path the route names");
+		self.paths[path].spaces[SpaceId::Data]
+			.pending_acks
+			.spread(count, due, now);
+	}
+
+	/// The newest packet path `id` sent, and the STREAM bytes it carried
+	pub(crate) fn newest_sent(&self, id: PathId) -> Option<(u64, u64)> {
+		let sent = &self.paths.get(R::path(id)?)?.spaces[SpaceId::Data].sent_packets;
+		let pn = sent.last()?;
+		let bytes = sent
+			.get(pn)?
+			.stream_frames
+			.iter()
+			.map(|frame| frame.offsets.end - frame.offsets.start);
+		Some((pn, bytes.sum()))
+	}
+
+	/// When path `id`'s loss detection timer fires, if it is set
+	pub(crate) fn loss_detection_at(&self, id: PathId) -> Option<Instant> {
+		self.paths.get(R::path(id)?)?.timers.get(PathTimer::LossDetection)
+	}
+
+	/// Queue a keep-alive probe on path `id`, as its keep-alive timer does
+	pub(crate) fn queue_keep_alive_probe(&mut self, id: PathId) {
+		let path = R::path(id).expect("a path the route names");
+		self.paths[path].keep_alive_probe = true;
 	}
 
 	/// When path `id`'s keep-alive timer fires, if it is set
