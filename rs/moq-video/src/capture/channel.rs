@@ -212,7 +212,16 @@ impl FrameChannel {
 		if state.closed {
 			return;
 		}
-		state.replace(frame);
+		// A paced frame replaced before its slot was held back on purpose, not missed.
+		let early = match (self.spacing, &state.held) {
+			(Some(spacing), Some(held)) => Instant::now() < held.at.saturating_add(spacing),
+			_ => false,
+		};
+		if early {
+			state.frame = Some(frame);
+		} else {
+			state.replace(frame);
+		}
 		drop(state);
 		self.notify.notify_one();
 	}
@@ -609,6 +618,7 @@ mod tests {
 
 	/// A paced channel holds a change that comes early until its slot, where a
 	/// newer one replaces it, so a burst's last change goes out, then repeats.
+	/// Only a frame replaced after its slot came counts as skipped.
 	#[tokio::test(start_paused = true)]
 	async fn a_paced_channel_keeps_the_last_change_of_a_burst() {
 		let chan = FrameChannel::paced(std::time::Duration::from_millis(100));
@@ -629,8 +639,14 @@ mod tests {
 				.as_millis(),
 			100
 		);
-		assert_eq!(chan.skipped(), 1);
+		assert_eq!(chan.skipped(), 0, "a frame held for its slot was not missed");
 		assert_eq!(next(&chan).await, (3, 350));
+		// Past its slot, a frame the consumer has not reached is missed when replaced.
+		tokio::time::advance(std::time::Duration::from_millis(200)).await;
+		chan.push(frame(4));
+		chan.push(frame(5));
+		assert_eq!(chan.skipped(), 1);
+		assert_eq!(next(&chan).await.0, 5);
 	}
 
 	/// A paced channel that ends still hands over the frame waiting for its slot.

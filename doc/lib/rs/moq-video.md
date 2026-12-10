@@ -85,7 +85,9 @@ refuses anything else rather than opening the picker.
 
 On iOS, `capture::Source::Display` captures the app's own screen through
 ReplayKit after a system prompt, and cameras capture through AVFoundation. Both
-pause while the app is in the background and resume on return. As the phone
+pause while the app is in the background and resume on return. A call or lock
+that stops ReplayKit ends the screen capture with its error instead, and the
+app starts it again to resume. As the phone
 rotates, `encode::publish_capture` writes the turn that shows the camera
 upright to the catalog's `rotation` (iOS 17 and later). Capturing the whole
 device's screen needs a broadcast upload extension, which is not covered.

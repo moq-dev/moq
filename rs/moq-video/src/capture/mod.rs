@@ -122,7 +122,8 @@ pub enum Source {
 	///
 	/// On iOS the main display is this app's own screen, captured through
 	/// ReplayKit after the user agrees to a system prompt; no other id exists.
-	/// It pauses while the app is in the background and resumes on return.
+	/// It pauses while the app is in the background and resumes on return; a
+	/// call or lock that stops ReplayKit ends it with its error instead.
 	Display(DisplaySelection),
 
 	/// A single window, by the id [`windows`] reports. Supported on macOS,
