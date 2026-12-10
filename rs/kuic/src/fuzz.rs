@@ -447,6 +447,11 @@ pub fn seeds() -> Vec<Seed> {
 					target,
 					data: multipath,
 				});
+				// The run that opens and abandons extra paths
+				seeds.push(Seed {
+					target,
+					data: [connection::PATHS, &data].concat(),
+				});
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -594,7 +599,10 @@ mod tests {
 				target(&data);
 				// The plain run negotiates multipath since the many-path route landed, and the
 				// inputs found before then crashed the one-path route, so each replays on both
-				if *name == "connection" && !data.starts_with(connection::EXTENSIONS) {
+				if *name == "connection"
+					&& !data.starts_with(connection::EXTENSIONS)
+					&& !data.starts_with(connection::PATHS)
+				{
 					connection::connection_on_one_path(&data);
 				}
 			}

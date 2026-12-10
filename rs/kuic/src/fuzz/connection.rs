@@ -5,6 +5,8 @@
 //! queues the ops drop, duplicate, reorder, corrupt, and inject into; time only moves
 //! when an op says so. Both sides run [`Plaintext`] crypto, so the handshake is cheap and
 //! a corrupted or injected packet reaches the frame layer instead of failing to decrypt.
+//! The plain run negotiates multipath, and the paths' run opens and abandons extra paths, the
+//! client's each leaving from an address of its own.
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
@@ -17,8 +19,10 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
 
 mod extensions;
+mod paths;
 
 pub(super) use extensions::PREFIX as EXTENSIONS;
+pub(super) use paths::PREFIX as PATHS;
 
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
 use crate::{
@@ -47,12 +51,15 @@ const MAX_WRITE: usize = 16 * 1024;
 /// Each side's connection receive window: four of the largest writes.
 const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
+/// The paths each side keeps at once where it sets a path limit
+const MAX_PATHS: u8 = 3;
+
 /// Which run an input gets: from its prefix, and with the extensions from its mode byte
 #[derive(Clone, Copy)]
 struct Variant {
 	/// ACK frequency and receive timestamps on, and datagrams keep their ECN codepoint
 	extensions: bool,
-	/// Both ends set a path limit of one, so the connection moves to the many-path route
+	/// Both ends set a path limit, so the connection moves to the many-path route
 	multipath: bool,
 }
 
@@ -71,8 +78,9 @@ pub(super) const MULTIPATH_MODE: u8 = 0x80;
 /// `side`'s transport: a receive window a few writes fill, so leases that wait spend it and the
 /// stuck-window eviction runs.
 ///
-/// With multipath both ends set a limit of one path, so the route change and the many-path route
-/// take the injected and reordered packets. With the extensions the server asks for receive
+/// With multipath both ends set a limit of [`MAX_PATHS`], so the route change and the many-path
+/// route take the injected and reordered packets, and either end issues connection IDs for the
+/// paths the other may open. With the extensions the server asks for receive
 /// timestamps and sets a path limit, as a multipath relay may. Its client asks for receive
 /// timestamps and sets no limit, so the one-path connections stay fuzzed with timestamps, unless
 /// it negotiates multipath, which refuses receive timestamps on a client.
@@ -85,7 +93,7 @@ fn transport(side: Side, variant: Variant) -> transport::Config {
 			transport.receive_timestamps = std::num::NonZeroU32::new(16);
 		}
 	}
-	transport.max_paths = (variant.multipath || side.is_server()).then_some(std::num::NonZeroU8::MIN);
+	transport.max_paths = (variant.multipath || side.is_server()).then(|| std::num::NonZeroU8::new(MAX_PATHS).unwrap());
 	transport
 }
 
@@ -387,7 +395,8 @@ impl Wire {
 			if let Some(capture) = &mut self.capture {
 				capture.push(datagram.to_vec());
 			}
-			if to.addr == transmit.remote {
+			// The client takes what goes to its own address or to one its extra paths leave from
+			if to.addr == transmit.remote || (to.side.is_client() && paths::is_path_addr(transmit.remote)) {
 				to.inbound.push_back(Inbound {
 					data: BytesMut::from(datagram),
 					remote: from,
@@ -585,8 +594,10 @@ impl Pair {
 					conn.handle_event(event);
 				}
 			}
-			while let Some((transmit, _)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
+			while let Some((transmit, local)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
+				// A path the client opened leaves from an address of its own
+				let from = local.map_or(from, paths::path_addr);
 				wire.send(now, from, other, &buf[..transmit.size], transmit);
 				buf.clear();
 			}
@@ -1022,13 +1033,14 @@ pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
 /// [`connection`], negotiating multipath in the plain run when `plain_multipath`
 fn run(data: &[u8], plain_multipath: bool) -> bool {
 	let extended = data.strip_prefix(EXTENSIONS);
-	let mut u = Unstructured::new(extended.unwrap_or(data));
+	let paths = data.strip_prefix(PATHS);
+	let mut u = Unstructured::new(extended.or(paths).unwrap_or(data));
 	let mode = extended.and_then(|_| u.arbitrary::<u8>().ok());
 	let mut pair = Pair::with_variant(Variant {
 		extensions: extended.is_some(),
 		multipath: match mode {
 			Some(mode) => mode & MULTIPATH_MODE != 0,
-			None => extended.is_none() && plain_multipath,
+			None => paths.is_some() || (extended.is_none() && plain_multipath),
 		},
 	});
 	if let Some(mode) = mode
@@ -1045,6 +1057,10 @@ fn run(data: &[u8], plain_multipath: bool) -> bool {
 			if extensions::apply(&mut pair, &mut u).is_err() {
 				break;
 			}
+		} else if paths.is_some() && u.arbitrary::<bool>().unwrap_or_default() {
+			if paths::apply(&mut pair, &mut u).is_err() {
+				break;
+			}
 		} else {
 			let Ok(op) = Op::arbitrary(&mut u) else {
 				break;
@@ -1052,10 +1068,12 @@ fn run(data: &[u8], plain_multipath: bool) -> bool {
 			pair.apply(op);
 		}
 		pair.check_leases();
+		paths::check(&mut pair);
 	}
 
 	pair.drain();
 	pair.check_leases();
+	paths::check(&mut pair);
 	true
 }
 
