@@ -87,41 +87,19 @@ jobs:
           name: swift-ffi-package
           path: release-out/*
 
-  gate:
-    # The mirror tag pins the zip's checksum forever, and repackaging is not
-    # byte-reproducible, so once it exists a re-run must leave the release
-    # asset alone: skip attaching, verifying, and publishing.
-    name: Check Swift Package mirror
-    needs: [ffi]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    outputs:
-      exists: ${{ steps.mirror.outputs.exists }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/just
-
-      - name: Check mirror tag
-        id: mirror
-        env:
-          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
-        run: just gh release git-tag-exists moq-dev/moq-swift-ffi "$BUILD_VERSION"
-
   release:
     # Attach MoqFFI.xcframework.zip (and the staged Swift package tarball) to
     # the moq-ffi-v* GitHub release. The mirror's Package.swift binaryTarget URL
     # points at this asset, so it must exist before any consumer resolves the
     # SPM tag.
     name: Attach assets to GitHub release
-    needs: [ffi, package, gate]
-    if: needs.gate.outputs.exists == 'false'
+    needs: [ffi, package]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      mirrored: ${{ steps.mirror.outputs.exists }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,17 +111,30 @@ jobs:
 
       - uses: ./.github/actions/just
 
+      # The mirror tag pins the zip's checksum forever, and repackaging is not
+      # byte-reproducible, so once it exists a re-run must leave the asset
+      # alone. Checked here, not in an earlier job, so retrying this job alone
+      # rechecks too.
+      - name: Check mirror tag
+        id: mirror
+        env:
+          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+        run: just gh release git-tag-exists moq-dev/moq-swift-ffi "$BUILD_VERSION"
+
       - name: Find previous tag
+        if: steps.mirror.outputs.exists == 'false'
         id: prev_tag
         run: just gh release prev-tag moq-ffi
 
       - name: Download package
+        if: steps.mirror.outputs.exists == 'false'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: swift-ffi-package
           path: artifacts
 
       - name: Create or update release
+        if: steps.mirror.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -158,6 +149,7 @@ jobs:
     # where a URL+checksum is expected).
     name: Verify staged package resolves
     needs: [ffi, release]
+    if: needs.release.outputs.mirrored == 'false'
     runs-on: macos-latest
 
     steps:
@@ -181,7 +173,12 @@ jobs:
 
   publish:
     name: Publish to Swift Package mirror
-    needs: [ffi, verify]
+    needs: [ffi, release, verify]
+    # Runs (as a no-op) even when the mirror tag already exists, since the Swift
+    # wrapper release waits for this job to succeed (sh/gh/ffi.py `published`).
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped')
     runs-on: ubuntu-latest
     # The moq-bot key lives in the `bot` Environment, which only protected
     # refs can deploy to: `moq-ffi-v*` tags, and `main` for Nightly.
