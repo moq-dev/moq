@@ -117,7 +117,11 @@ fn settle(runner: &mut Runner) {
 	let Phase::Running { io, .. } = &stage.phase else {
 		panic!("the plugin stopped: {:?}", stage.link.status.lock().unwrap());
 	};
-	while stage.pending.iter().any(|chunk| chunk.seq.is_some() && chunk.wet.is_none()) {
+	while stage
+		.pending
+		.iter()
+		.any(|chunk| chunk.seq.is_some() && chunk.wet.is_none())
+	{
 		// A host that died ends its reader, which closes this channel.
 		let answer = io.responses.recv().expect("the host answers");
 		answer_block(&mut stage.pending, answer).unwrap();
