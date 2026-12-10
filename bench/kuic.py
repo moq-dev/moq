@@ -39,9 +39,10 @@ ROW_BOUND = 0.01
 # maintainer set 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208,
 # 2026-12-09), and 8% per packet at either limit (moq-dev/moq#11206).
 NEGOTIATED_BOUND = 0.08
-# The handshake at a limit of four, which issues a connection ID for each path ID either end may
-# open: the path lifecycle proposes this figure from its counts for the maintainer to set.
-NEGOTIATED_FOUR_HANDSHAKE_BOUND = 0.08
+# The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
+# for each path ID either end may open: proposed by the path lifecycle from its counts (+30.8%) for
+# the maintainer to set (moq-dev/moq#11240).
+NEGOTIATED_FOUR_HANDSHAKE_BOUND = 0.35
 NEGOTIATED = "_negotiated"
 NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each

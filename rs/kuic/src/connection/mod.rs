@@ -4211,7 +4211,7 @@ impl<R: Route> Conn<R> {
 				}
 				Frame::MaxPathId(max) => Self::multipath_conn(R::many(self))?.received_max_path_id(now, max)?,
 				Frame::PathsBlocked(max) => {
-					// Informational: this end raises its limit as the path lifecycle frees paths,
+					// Informational: this end raises its limit as it frees paths,
 					// whatever the peer asks (RFC 10069 section 4.7)
 					Self::multipath_conn(R::many(self))?.frame_path(max)?;
 					debug!(%max, "peer is blocked opening paths");
