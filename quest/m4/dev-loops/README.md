@@ -22,7 +22,7 @@ Children in this epic cover the `moq`-specific wins and the adoption of `kixel-a
 1. [Single cdylib FFI dev build and consolidated Rust integration test binaries](/quest/m4/dev-loops/ffi-and-test-linking.md)
 2. [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/m4/dev-loops/js-incremental.md)
 3. [Layered Nix devShells and workspace-hack diet](/quest/m4/dev-loops/nix-shells-and-hakari.md)
-4. [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole` and `kixel-ai/quest`)
+4. [Adopt swole fast linker in moq](/quest/m4/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`; `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.x/swole-test-rollout.md) and [quest-task-cache](/quest/0.22.x/quest-task-cache.md))
 
 Once all children merge, record a before/after table of warm incremental Rust (`moq-net`, `moq-wire`, `moq-ffi`), JS (`@moq/net`), and non-code `just check` wall and CPU times in the closing PR.
 
