@@ -3887,3 +3887,50 @@ test("a `*` is refused everywhere a path is named", async () => {
 		origin.close();
 	}
 });
+
+test("a minted lite-07 claim uses a logical front and recovers after unroutable on a table move", async () => {
+	const origin = new Producer();
+	const upstream = new BroadcastProducer();
+	const path = Path.from("room/live");
+	const minted = Mint.fresh();
+	const route = wireOf(origin).receive(path, {
+		...WireRoute.default,
+		identity: minted,
+		hops: [PEER],
+		claimed: true,
+		cost: 2n,
+	});
+	void (async () => {
+		for await (const request of route.requested()) {
+			request.serve(upstream.consume());
+		}
+	})();
+	const firstAsk = wireOf(upstream).requested();
+	const handle = origin.consume().request(path);
+	await yieldNow();
+	const broadcast = handle.active.peek();
+	if (!broadcast) throw new Error("expected broadcast");
+	const sub = broadcast.track("video").subscribe();
+	const first = await firstAsk;
+	if (!first) throw new Error("expected first track request");
+	const secondAsk = wireOf(upstream).requested();
+	first.reject(new StreamError(StreamCode.Unroutable));
+	await yieldNow();
+	expect(sub.closed.peek()).toBeUndefined();
+
+	// The route moves on the same minted claim (e.g. cost/availability update): the stranded track asks again.
+	wireOf(route).update({ ...wireOf(route).info, cost: 1n });
+	const second = await secondAsk;
+	if (!second) throw new Error("expected second track request after table move");
+	const track = second.accept();
+	const group = track.appendGroup(textFrame("0.0", Timestamp.unscaled(0n)));
+	group.finish();
+	const got = await sub.recvGroup();
+	expect(got?.start).toBe(0n);
+
+	sub.close();
+	handle.close();
+	route.close();
+	upstream.close();
+	origin.close();
+});

@@ -269,8 +269,10 @@ def load_script(path: Path, mesh: Mesh) -> Script:
         events.append(event)
     known = doc.get("known", [])
     for item in known:
-        if set(item) - {"check", "kind", "event", "quest"} or "check" not in item or "quest" not in item:
-            raise ValueError(f"{path}: a known entry has `check`, `quest`, and optionally `kind` and `event`")
+        if set(item) - {"check", "kind", "event", "build", "quest"} or "check" not in item or "quest" not in item:
+            raise ValueError(f"{path}: a known entry has `check`, `quest`, and optionally `kind`, `event`, and `build`")
+        if "build" in item and item["build"] not in {"old", "new"}:
+            raise ValueError(f"{path}: known `build` must be 'old' or 'new', got {item['build']!r}")
     return Script(
         start=start,
         quiet=seconds(doc.get("quiet", "3s"), "quiet"),
@@ -1047,19 +1049,21 @@ class Run:
                     if path not in followed or not (shown or state.online):
                         continue
                     if state.last is None or state.last < restored or now - state.last > self.script.stall:
-                        unfed.append(
-                            {
-                                "reader": relay.name,
-                                "path": path,
-                                "since_s": None if state.last is None else round(now - state.last, 1),
-                                # Stuck: the track of the broadcast it holds ended and the follow
-                                # never handed out another. Starved: it holds one whose groups stopped.
-                                "kind": "stuck" if state.ended is not None else "starved",
-                                "ended": state.ended,
-                                # Its last read as of this observation, which a strand begins from.
-                                "last": state.last,
-                            }
-                        )
+                        item = {
+                            "reader": relay.name,
+                            "path": path,
+                            "since_s": None if state.last is None else round(now - state.last, 1),
+                            # Stuck: the track of the broadcast it holds ended and the follow
+                            # never handed out another. Starved: it holds one whose groups stopped.
+                            "kind": "stuck" if state.ended is not None else "starved",
+                            "ended": state.ended,
+                            # Its last read as of this observation, which a strand begins from.
+                            "last": state.last,
+                        }
+                        build = getattr(relay, "build", None)
+                        if build is not None:
+                            item["build"] = build.name
+                        unfed.append(item)
         return unfed, unrouted
 
     def check(self, report: dict, unfed: list[dict], unrouted: list[dict]) -> None:
@@ -1095,11 +1099,16 @@ class Run:
         groups = {}
         for item in unfed:
             key = (item["reader"], item["path"])
-            began = strands.get(key) or {"name": report["name"], "kind": report["kind"], "last": item["last"]}
+            began = strands.get(key) or {
+                "name": report["name"],
+                "kind": report["kind"],
+                "last": item["last"],
+                "build": item.get("build"),
+            }
             strands[key] = began
-            groups.setdefault((began["name"], item["kind"]), (began, []))[1].append(item)
+            groups.setdefault((began["name"], item["kind"], began.get("build")), (began, []))[1].append(item)
         self.strands = strands
-        for (name, kind), (began, items) in groups.items():
+        for (name, kind, _build), (began, items) in groups.items():
             self.violation(report, "unfed", items, kind, None if name == report["name"] else began)
         if shown:
             self.violation(report, "shown", shown)
@@ -1113,6 +1122,9 @@ class Run:
         """Record a violation of `report`'s event, or one carried from the earlier event `began`,
         which names the event whose known entries it is matched against."""
         event = (began or report)["kind"]
+        build = (
+            began.get("build") if began else (items[0].get("build") if items and isinstance(items[0], dict) else None)
+        )
         # The start is the baseline before any fault, so no known flaw excuses it.
         known = next(
             (
@@ -1122,6 +1134,7 @@ class Run:
                 and k["check"] == check
                 and k.get("kind", kind) == kind
                 and k.get("event", event) == event
+                and ("build" not in k or k["build"] == build)
             ),
             None,
         )

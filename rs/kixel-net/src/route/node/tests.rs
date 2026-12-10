@@ -837,6 +837,95 @@ fn a_request_for_a_claim_shown_available_waits_for_a_copy_that_holds_it() {
 	);
 }
 
+/// Between a peer's `recv` bringing in a better route and its `flush` creating the new
+/// session's lane slot, a concurrent request for the already-shown claim must wait for the
+/// flush rather than fail `Unroutable`.
+#[test]
+fn a_request_waits_for_a_new_session_to_flush_into_lanes() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let far = id(9);
+	let route = |via: u64, cost| Msg::Route {
+		origin: far,
+		offer: Some(Offer {
+			path: [
+				Hop { node: far, session: 0 },
+				Hop {
+					node: id(via),
+					session: 1,
+				},
+			]
+			.into(),
+			draining: false,
+			priority: i8::MAX,
+			cost,
+			marked: false,
+		}),
+	};
+	let claims = Msg::Claims {
+		origin: far,
+		changes: vec![(room.clone(), live(0))],
+		floor: 1,
+	};
+	let viewer = viewer(&node, 5);
+	let slow = node.connect(1, port(Role::Routing(id(7)))).unwrap();
+	slow.recv(Msg::Edited).unwrap();
+	slow.recv(route(7, 5)).unwrap();
+	slow.recv(claims.clone()).unwrap();
+	slow.flush();
+	assert_eq!(confirm(&slow), 1);
+	assert_eq!(told(&viewer), [("room".to_string(), true)]);
+
+	// A cheaper peer's messages land in the router before its flush updates `lanes`.
+	let fast = node.connect(2, port(Role::Routing(id(8)))).unwrap();
+	fast.recv(Msg::Edited).unwrap();
+	fast.recv(route(8, 1)).unwrap();
+	fast.recv(claims).unwrap();
+	let (flag, waiter) = flag();
+	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
+	assert!(node.poll_forward(5, None, &room, &waiter).is_pending());
+
+	fast.flush();
+	assert!(flag.woken(), "flush updated lanes");
+	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
+	assert_eq!(confirm(&fast), 1);
+	assert_eq!(
+		node.poll_forward(5, Some(far), &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: far }))
+	);
+	assert_eq!(
+		node.poll_forward(5, None, &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: far }))
+	);
+}
+
+/// When an already-serving slot advances its epoch, `relane` moves it back to
+/// `Confirm::Waiting` so `poll_forward` waits for the session to confirm the new epoch.
+#[test]
+fn a_new_epoch_slot_waits_for_reconfirmation() {
+	let (node, _clock) = node();
+	let room = cast("room");
+	let publisher = publisher(&node, 1);
+	let _viewer = viewer(&node, 2);
+	let waiter = kio::Waiter::noop();
+
+	announce(&publisher, &room, live(0));
+	assert_eq!(confirm(&publisher), 1);
+	assert_eq!(
+		node.poll_forward(2, None, &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: node.me() }))
+	);
+
+	// Advancing the epoch on an already-serving slot waits until the session lands the new claim.
+	announce(&publisher, &room, live(1));
+	assert!(node.poll_forward(2, None, &room, &waiter).is_pending());
+	assert_eq!(confirm(&publisher), 1);
+	assert_eq!(
+		node.poll_forward(2, None, &room, &waiter),
+		Poll::Ready(Some(Via::Route { node: node.me() }))
+	);
+}
+
 /// A neighbour asks for a claim this node knows only from that neighbour's own copy,
 /// though it now routes to the claim's node another way: a link to it reopened, and its
 /// routes arrive before the claims behind them. The way back to the asker is none, so the

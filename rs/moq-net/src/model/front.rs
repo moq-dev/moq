@@ -829,8 +829,9 @@ impl Front {
 				}
 				Err(_) if closing => {}
 				// The route lost it: ask again once the table moves, as for an open track. A
-				// local or minted route's word is the verdict, as it is there, and a claim that
-				// lost the path has the last word unless a replacement is on its way.
+				// local or non-claim minted route's word is the verdict, as it is there, and
+				// a claim that lost the path has the last word unless a replacement is on its
+				// way.
 				Err(err) if err.unroutable() && strands && !concludes => self.strand(name, source, actions),
 				Err(_) => {
 					track.ended = Some(Ended::Concluded);
@@ -1131,10 +1132,12 @@ impl Front {
 	/// Whether an unroutable end from the serving source judges its route rather than the
 	/// track, so the track waits for the table to move. Only a received route can be stale:
 	/// a local publisher's word is the track's verdict, and no news about it is in flight. A
-	/// minted identity has no other route to wait for.
+	/// lite-07 claim (even carrying a minted identity bridged from lite-06) still moves its
+	/// table across route updates and debounces, whereas a non-claim minted route has no
+	/// other route or table update to wait for.
 	fn strands(&self) -> bool {
 		self.serving
-			.is_some_and(|(_, candidate)| candidate.carried && !candidate.local)
+			.is_some_and(|(_, candidate)| (candidate.carried || candidate.claim) && !candidate.local)
 	}
 
 	/// Whether the serving source is a claim whose identity lost the path: its refusal is

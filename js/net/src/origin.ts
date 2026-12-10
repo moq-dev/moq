@@ -2921,8 +2921,11 @@ export class Consumer implements Reader {
 				const previous = handle;
 				const concluded = logical;
 				source = front ? { front, identity: resolution?.identity } : undefined;
-				// A minted identity names an announcement over a wire that carries none, whose
-				// route may answer a re-request with another stream, so nothing re-sources it.
+				// A non-claim minted identity names an announcement over a wire that carries none,
+				// whose route may answer a re-request with another stream, so nothing re-sources
+				// it. A lite-07 claim carrying a minted identity still moves its table across route
+				// updates and debounces, so it still uses a logical front (without standbys or
+				// mid-serve resubscribe on non-unroutable failures).
 				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 				closeAlternates();
 				const alternates =
@@ -2931,8 +2934,15 @@ export class Consumer implements Reader {
 						: undefined;
 				closeAlternates = alternates?.close ?? (() => {});
 				alternatesEpoch = alternates?.epoch ?? (() => {});
-				logical = front && carried ? new Front(superseded, alternates?.alternates) : undefined;
-				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim, resolution?.source);
+				logical =
+					front && (carried || resolution?.claim) ? new Front(superseded, alternates?.alternates) : undefined;
+				logical?.serve(
+					front as broadcast.Consumer,
+					resolution?.local,
+					resolution?.claim,
+					resolution?.source,
+					carried,
+				);
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);

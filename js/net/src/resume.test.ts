@@ -3680,6 +3680,48 @@ test("a copy that loses its route after the table moved asks it again at once", 
 	a.close();
 });
 
+// Mirrors `a_minted_claim_strands_and_asks_again_on_unroutable` in rs/moq-net/src/model/front/tests.rs:
+// a lite-07 claim carrying a minted identity (bridged from lite-06) still strands on Unroutable and
+// asks again once the table moves, while non-unroutable errors after delivery still abort it.
+test("a minted claim strands on unroutable and asks again once the table moves", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// Unroutable after a table move asks again at once.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// Unroutable with no move since waits until the table moves.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	// A non-unroutable failure after delivery still ends a minted identity rather than resubscribing.
+	hooks.abortTrack(third.producer, new StreamError(StreamCode.Cancel));
+	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
+	expect(sub.closed.peek()).toBeInstanceOf(StreamError);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
 // A reader reading a group's frames polls only the group, so the group read is what sees its copy
 // cut short: it still asks the route again once the table moved.
 test("a group cut short by a loss after the table moved continues on the route asked again", async () => {

@@ -220,13 +220,16 @@ class Source {
 	readonly from: broadcast.Consumer;
 	/** The local broadcast rather than a received route: its word on a track is the verdict. */
 	readonly local: boolean;
+	/** Whether the identity was carried rather than minted: only a carried identity resubscribes after delivering on non-unroutable errors. */
+	readonly carried: boolean;
 	#consumer: broadcast.Consumer;
 	#holds = 0;
 	#claimLost?: () => boolean;
 
-	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean) {
+	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean, carried = true) {
 		this.from = from;
 		this.local = local;
+		this.carried = carried;
 		this.#claimLost = claimLost;
 		this.#consumer = from.clone();
 		this.wire = wireOf(this.#consumer);
@@ -2230,7 +2233,7 @@ class Reader implements ResumeSource {
 					route.refuse(ended);
 					return this.#fail(ended);
 				}
-				if (unroutable(ended)) return this.#fail(ended);
+				if (unroutable(ended) || !serving.source.carried) return this.#fail(ended);
 				route.resubscribe();
 			}
 		}
@@ -3902,9 +3905,10 @@ export class Front {
 
 	/**
 	 * Serve every track from `from` from now on, once each copy proves compatible. `claim` marks a
-	 * lite-07 peer's claim, whose refusal is final once its identity loses the path.
+	 * lite-07 peer's claim, whose refusal is final once its identity loses the path. `carried`
+	 * marks a non-minted identity that may resubscribe mid-serve on non-unroutable route failures.
 	 */
-	serve(from: broadcast.Consumer, local = false, claim = false, route?: object): void {
+	serve(from: broadcast.Consumer, local = false, claim = false, route?: object, carried = true): void {
 		if (this.#concluded) return;
 		const moved = this.#servingRoute !== route;
 		this.#servingRoute = route;
@@ -3912,7 +3916,7 @@ export class Front {
 			if (moved) this.#wakeWatches();
 			return;
 		}
-		const source = new Source(from, local, claim ? this.#superseded : undefined);
+		const source = new Source(from, local, claim ? this.#superseded : undefined, carried);
 		source.retain();
 		const previous = this.#source;
 		this.#source = source;
