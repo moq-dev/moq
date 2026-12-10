@@ -1571,8 +1571,52 @@ impl Conn<One> {
 	}
 }
 
+#[cfg(any(test, feature = "fuzz"))]
+use super::route::Paths;
 #[cfg(test)]
-use super::{route::Paths, spaces::NumberSpaces};
+use super::spaces::NumberSpaces;
+
+/// What the multipath tests and the fuzz target read and forge
+#[cfg(any(test, feature = "fuzz"))]
+impl<R: Route> Conn<R> {
+	/// Whether path `id` holds a connection ID of the peer's
+	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
+		R::path(id)
+			.and_then(|path| self.cids.get(path))
+			.is_some_and(|cids| cids.remote.is_some())
+	}
+
+	/// The address path `id` sends to
+	pub(crate) fn path_remote(&self, id: PathId) -> Option<SocketAddr> {
+		Some(self.paths.get(R::path(id)?)?.data.remote)
+	}
+
+	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
+	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: PathId, payload: &[u8]) -> Vec<u8> {
+		let path = R::path(id).expect("a path the route names");
+		let dst = self.cids[path]
+			.remote
+			.as_ref()
+			.expect("a connection ID of the peer's")
+			.active();
+		let mut buf = Vec::new();
+		let builder = super::packet_builder::PacketBuilder::new(
+			now,
+			path,
+			SpaceId::Data,
+			dst,
+			&mut buf,
+			usize::MAX,
+			0,
+			true,
+			self,
+		)
+		.expect("connection can still send");
+		buf.extend_from_slice(payload);
+		builder.finish(self, now, &mut buf);
+		buf
+	}
+}
 
 /// What the multipath tests read and nudge
 #[cfg(test)]
@@ -1580,13 +1624,6 @@ impl<R: Route> Conn<R> {
 	/// How many of path `id`'s connection IDs of this end's the peer holds
 	pub(crate) fn local_cids(&self, id: PathId) -> Option<u64> {
 		Some(self.cids.get(R::path(id)?)?.local.active())
-	}
-
-	/// Whether path `id` holds a connection ID of the peer's
-	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
-		R::path(id)
-			.and_then(|path| self.cids.get(path))
-			.is_some_and(|cids| cids.remote.is_some())
 	}
 
 	/// The peer's connection ID path `id` sends to
@@ -1648,11 +1685,6 @@ impl<R: Route> Conn<R> {
 	/// How many retirements of the peer's connection IDs are queued
 	pub(crate) fn queued_retirements(&self) -> usize {
 		self.spaces[SpaceId::Data].pending.retire_cids.len()
-	}
-
-	/// The address path `id` sends to
-	pub(crate) fn path_remote(&self, id: PathId) -> Option<SocketAddr> {
-		Some(self.paths.get(R::path(id)?)?.data.remote)
 	}
 
 	/// Path `id`'s packet threshold
@@ -1754,32 +1786,6 @@ impl<R: Route> Conn<R> {
 				.pending_acks
 				.thresholds(),
 		)
-	}
-
-	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
-	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: PathId, payload: &[u8]) -> Vec<u8> {
-		let path = R::path(id).expect("a path the route names");
-		let dst = self.cids[path]
-			.remote
-			.as_ref()
-			.expect("a connection ID of the peer's")
-			.active();
-		let mut buf = Vec::new();
-		let builder = super::packet_builder::PacketBuilder::new(
-			now,
-			path,
-			SpaceId::Data,
-			dst,
-			&mut buf,
-			usize::MAX,
-			0,
-			true,
-			self,
-		)
-		.expect("connection can still send");
-		buf.extend_from_slice(payload);
-		builder.finish(self, now, &mut buf);
-		buf
 	}
 }
 

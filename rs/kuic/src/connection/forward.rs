@@ -75,6 +75,24 @@ impl Connection {
 		}
 	}
 
+	/// Whether path `id` holds a connection ID of the peer's
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn has_remote_cid(&self, id: crate::path::Id) -> bool {
+		route!(&self.inner, c => c.has_remote_cid(id))
+	}
+
+	/// The address path `id` sends to
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn path_remote(&self, id: crate::path::Id) -> Option<SocketAddr> {
+		route!(&self.inner, c => c.path_remote(id))
+	}
+
+	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: crate::path::Id, payload: &[u8]) -> Vec<u8> {
+		route!(&mut self.inner, c => c.forge_packet_on(now, id, payload))
+	}
+
 	/// Open a path from `open.local` to `open.remote`, once the handshake completed having
 	/// negotiated multipath; see [`Conn::open_path`]
 	#[cfg(any(test, feature = "fuzz"))]
@@ -828,11 +846,6 @@ impl Connection {
 		route!(&self.inner, c => c.local_cids(id))
 	}
 
-	/// Whether path `id` holds a connection ID of the peer's
-	pub(crate) fn has_remote_cid(&self, id: crate::path::Id) -> bool {
-		route!(&self.inner, c => c.has_remote_cid(id))
-	}
-
 	/// The peer's connection ID path `id` sends to
 	pub(crate) fn remote_cid(&self, id: crate::path::Id) -> Option<ConnectionId> {
 		route!(&self.inner, c => c.remote_cid(id))
@@ -876,11 +889,6 @@ impl Connection {
 	/// How many retirements of the peer's connection IDs are queued
 	pub(crate) fn queued_retirements(&self) -> usize {
 		route!(&self.inner, c => c.queued_retirements())
-	}
-
-	/// The address path `id` sends to
-	pub(crate) fn path_remote(&self, id: crate::path::Id) -> Option<SocketAddr> {
-		route!(&self.inner, c => c.path_remote(id))
 	}
 
 	/// Path `id`'s packet threshold
@@ -951,11 +959,6 @@ impl Connection {
 	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
 	pub(crate) fn ack_thresholds(&self, id: crate::path::Id) -> Option<(u64, u64)> {
 		route!(&self.inner, c => c.ack_thresholds(id))
-	}
-
-	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
-	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: crate::path::Id, payload: &[u8]) -> Vec<u8> {
-		route!(&mut self.inner, c => c.forge_packet_on(now, id, payload))
 	}
 
 	/// The peer's limit on the connection IDs this end issues it per path
