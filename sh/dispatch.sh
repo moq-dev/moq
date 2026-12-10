@@ -442,8 +442,8 @@ step() {
         check:workers) run just js workers ;;
         check:dead_code) run just js dead-code ;;
         check:moq_sh) run just infra moq-sh test ;;
-        # The check keeps docs and the isolated default-media lint; the test
-        # phase enforces the other clippy checks in its existing build.
+        # Under CI_STRICT, check also runs rustdoc and the isolated Rust lints;
+        # the test phase enforces the remaining clippy checks in its existing build.
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
         check:carla_bridge) run just carla bridge-check ;;
@@ -605,8 +605,9 @@ snapshot() (
 # diff, which picks the crates a phase covers, its tools, and the environment.
 # Every exported variable counts except the shell's, systemd's, `quest gate`'s,
 # and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
-# and nextest profile/fail-fast switches (which change timeouts or output, never
-# test coverage). CI_STRICT stays in the key because Rust tests and isolated
+# NEXTEST_NO_FAIL_FAST, and the default/ci NEXTEST_PROFILE values (which only
+# change timeouts or output, never test coverage; other profiles such as sweep
+# stay distinct). CI_STRICT stays in the key because Rust tests and isolated
 # lints branch on it, so a local `just check` pass never satisfies `just ci`.
 # Ignored files are left out: what they hold, such as node_modules, follows from
 # tracked ones like bun.lock.
@@ -616,7 +617,7 @@ memo_key() (
     {
         echo "$phase $module $tree ${all:+all}"
         [[ -n "$all" ]] || cat "$changed"
-        grep -Ev '^declare -x (PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_PROFILE|NEXTEST_NO_FAIL_FAST)(=|$)' <<<"$inherited"
+        grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"
     } | git hash-object --stdin

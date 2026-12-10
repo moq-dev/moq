@@ -127,6 +127,30 @@ class TestLints(unittest.TestCase):
             result = subprocess.run(["just", "rs", "test"], cwd=root, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_nextest_wrapper_bounds_local_tokio_threads(self):
+        base = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull)
+        for key in ("GITHUB_ACTIONS", "TOKIO_WORKER_THREADS"):
+            base.pop(key, None)
+        probe = [
+            "bash",
+            "sh/rs/nextest.sh",
+            "python3",
+            "-c",
+            'import os; print(os.getenv("TOKIO_WORKER_THREADS"))',
+        ]
+        # Local runs default to 2 workers and respect caller overrides.
+        result = subprocess.run(probe, cwd=ROOT, env=base, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), "2")
+        result = subprocess.run(
+            probe, cwd=ROOT, env=dict(base, TOKIO_WORKER_THREADS="6"), text=True, capture_output=True, check=True
+        )
+        self.assertEqual(result.stdout.strip(), "6")
+        # GitHub Actions leaves TOKIO_WORKER_THREADS unset.
+        result = subprocess.run(
+            probe, cwd=ROOT, env=dict(base, GITHUB_ACTIONS="true"), text=True, capture_output=True, check=True
+        )
+        self.assertEqual(result.stdout.strip(), "None")
+
 
 if __name__ == "__main__":
     unittest.main()

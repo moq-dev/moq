@@ -550,10 +550,14 @@ class QueryTests(unittest.TestCase):
         # `just check` pass and runs rs_cross too.
         self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
         # Matching CI_STRICT reuses the strict pass even when NEXTEST_PROFILE
-        # or action (`check` vs `ci`) differs, while a tool upgrade invalidates
-        # only the module using that tool.
+        # (`default` vs `ci`) or action (`check` vs `ci`) differs, while other
+        # nextest profiles (such as `sweep`) stay distinct and a tool upgrade
+        # invalidates only the module using that tool.
         self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), set())
+        self.assertEqual(run("check", CI_STRICT="1", NEXTEST_PROFILE="default"), set())
         self.assertEqual(run("check", CI_STRICT="1"), set())
+        self.assertEqual(run("check", CI_STRICT="1", NEXTEST_PROFILE="sweep"), rust_all)
+        self.assertEqual(run("ci", CI_STRICT="1", NEXTEST_PROFILE="ci"), rust_all)
         self.assertEqual(run("ci", CI_STRICT="1", zig="# upgraded\n"), {"rs cross-lint-changed"})
         self.assertEqual(run("ci", CI_STRICT="1"), {"rs cross-lint-changed"})
         # GitHub Actions never skips a memo phase.

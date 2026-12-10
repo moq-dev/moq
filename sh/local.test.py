@@ -25,8 +25,6 @@ class LocalGate(unittest.TestCase):
             "LOCAL_SUPERVISED",
             "GITHUB_ACTIONS",
             "NEXTEST_TEST_THREADS",
-            "TOKIO_WORKER_THREADS",
-            "CARGO_BUILD_JOBS",
             "DEV_SHELL_QUEST",
             "ALLOW_HOST_TOOLCHAIN",
             "BASH_ENV",
@@ -42,43 +40,24 @@ class LocalGate(unittest.TestCase):
 
     def test_hosted_ci_bypasses_admission_and_worker_defaults(self):
         result = self.run_command(
-            "import os; "
-            'print(os.getenv("NEXTEST_TEST_THREADS"), os.getenv("TOKIO_WORKER_THREADS"), '
-            'os.getenv("CARGO_BUILD_JOBS")); exit(7)',
-            GITHUB_ACTIONS="true",
-            PATH="",
+            'import os; print(os.getenv("NEXTEST_TEST_THREADS")); exit(7)', GITHUB_ACTIONS="true", PATH=""
         )
         self.assertEqual(result.returncode, 7, result.stderr)
-        self.assertEqual(result.stdout.strip(), "None None None")
+        self.assertEqual(result.stdout.strip(), "None")
 
     def test_nested_admission_preserves_failures_and_worker_override(self):
         result = self.run_command(
-            "import os; "
-            'print(os.environ["NEXTEST_TEST_THREADS"], os.environ["TOKIO_WORKER_THREADS"], '
-            'os.environ["CARGO_BUILD_JOBS"]); exit(9)',
+            'import os; print(os.environ["NEXTEST_TEST_THREADS"]); exit(9)',
             LOCAL_SUPERVISED="1",
             NEXTEST_TEST_THREADS="2",
-            TOKIO_WORKER_THREADS="3",
-            CARGO_BUILD_JOBS="5",
             PATH="",
         )
         self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertEqual(result.stdout.strip(), "2 3 5")
-        result = self.run_command(
-            "import os; "
-            'print(os.environ["NEXTEST_TEST_THREADS"], os.environ["TOKIO_WORKER_THREADS"], '
-            'os.environ["CARGO_BUILD_JOBS"])',
-            LOCAL_SUPERVISED="1",
-            PATH="",
-        )
+        self.assertEqual(result.stdout.strip(), "2")
+        result = self.run_command('import os; print(os.environ["NEXTEST_TEST_THREADS"])', LOCAL_SUPERVISED="1", PATH="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        nextest, tokio, cargo_jobs = (int(value) for value in result.stdout.split())
-        self.assertLessEqual(nextest, 4)
-        self.assertGreater(nextest, 0)
-        self.assertLessEqual(tokio, 2)
-        self.assertGreater(tokio, 0)
-        self.assertLessEqual(cargo_jobs, 8)
-        self.assertGreater(cargo_jobs, 0)
+        self.assertLessEqual(int(result.stdout), 4)
+        self.assertGreater(int(result.stdout), 0)
 
     def test_admission_precedes_launch_and_nested_calls_skip_it(self):
         with tempfile.TemporaryDirectory() as directory:

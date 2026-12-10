@@ -132,6 +132,7 @@ check $BASE="":
 # failed module.
 
 # Run the landing worker's Linux gate over the branch diff against BASE.
+# Local runs skip unchanged Rust phases on matching CI_STRICT; CHECK_RERUN=1 forces a rerun.
 ci $BASE="":
     CI_STRICT=1 NEXTEST_PROFILE=ci sh/dispatch.sh ci "$BASE"
 
