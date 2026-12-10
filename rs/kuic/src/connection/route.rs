@@ -214,9 +214,11 @@ impl Route for Many {
 		conn.route.data_path
 	}
 
-	#[inline]
+	/// The current one, which moves only when it closes ([`Conn::move_data_path`]) until failover
+	/// ranks the paths (`quest/m3/quic-multipath/failover-and-api.md`)
+	#[inline(always)]
 	fn choose_data_path(conn: &mut Conn<Self>) -> PathId {
-		conn.choose_data_path()
+		conn.route.data_path
 	}
 
 	fn state() -> ManyState {

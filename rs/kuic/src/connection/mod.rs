@@ -608,11 +608,21 @@ impl<R: Route> Conn<R> {
 			conn.drop_stale_frames();
 		}
 		let data = R::choose_data_path(self);
+		// A lone path is open, as the last open path is never abandoned, and is path 0 until the
+		// handshake is confirmed, before which path 0 is never abandoned either
 		if self.paths.len() == 1 {
 			let transmit = self.transmit_on(now, data, true, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
 		self.transmit_paths(now, data, max_datagrams, buf)
+	}
+
+	/// Whether `path` may send: not once abandoned (RFC 10069 section 3.4), whose acknowledgements
+	/// ride the data path, nor, but for path 0, before the handshake is confirmed, so path 0 alone
+	/// carries the handshake's packets and only it has the handshake's packet number spaces to send
+	/// them in
+	fn sends_on(&self, path: R::Path) -> bool {
+		self.paths[path].is_open() && (path == R::ZERO || self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
 	/// [`Self::transmit`] on a connection holding several paths, out of line, so a connection on
@@ -635,7 +645,7 @@ impl<R: Route> Conn<R> {
 		let mut next = Some(self.paths.lowest());
 		while let Some(path) = next {
 			next = self.paths.after(path);
-			if path == data {
+			if path == data || !self.sends_on(path) {
 				continue;
 			}
 			self.timers.stop(Timer::Pacing);
@@ -650,7 +660,10 @@ impl<R: Route> Conn<R> {
 			}
 		}
 		self.timers.stop(Timer::Pacing);
-		let transmit = self.transmit_on(now, data, true, max_datagrams, buf);
+		let transmit = match self.sends_on(data) {
+			true => self.transmit_on(now, data, true, max_datagrams, buf),
+			false => None,
+		};
 		if let Some(at) = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min() {
 			self.timers.set(Timer::Pacing, at);
 		}
@@ -668,13 +681,7 @@ impl<R: Route> Conn<R> {
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
-		// An abandoned path sends nothing more (RFC 10069 section 3.4); its acknowledgements ride
-		// the data path. Nor does another path before the handshake is confirmed, so path 0 alone
-		// carries the handshake's packets, and only path 0 has the handshake's packet number
-		// spaces to send them in.
-		if !self.paths[path].is_open() || (path != R::ZERO && self.spaces[SpaceId::Handshake].crypto.is_some()) {
-			return None;
-		}
+		debug_assert!(self.sends_on(path), "{path} may not send");
 		let max_datagrams = match self.config.segmentation_offload {
 			false => 1,
 			true => max_datagrams,
@@ -892,7 +899,9 @@ impl<R: Route> Conn<R> {
 				|| numbers.ping_pending
 				|| numbers.immediate_ack_pending;
 			if space_id == SpaceId::Data {
-				ack_eliciting |= self.can_send_1rtt(path, data, frame_space_1rtt) || bandwidth_probe;
+				ack_eliciting |= self.can_send_1rtt(path, data, frame_space_1rtt)
+					|| bandwidth_probe
+					|| (data && self.path_frames_due());
 			}
 			// ACKs due now go out alone when a limit holds back the data they would ride with:
 			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
@@ -1611,11 +1620,19 @@ impl<R: Route> Conn<R> {
 		if space_id == SpaceId::Data {
 			can_send.other |= self.can_send_1rtt(path, data, frame_space_1rtt);
 			if data && let Some(conn) = R::many_ref(self) {
-				// The data path acknowledges for the abandoned paths, which send nothing more
+				// The many-path route's own frames ride the data path, which acknowledges for the
+				// abandoned paths too, as they send nothing more
+				can_send.other |= !conn.route.pending.is_empty();
 				can_send.acks |= conn.abandoned_acks_due();
 			}
 		}
 		can_send
+	}
+
+	/// Whether the many-path route's own frames wait for the data path
+	#[inline(always)]
+	fn path_frames_due(&self) -> bool {
+		R::many_ref(self).is_some_and(|conn| !conn.route.pending.is_empty())
 	}
 
 	/// The delay to wait after sending an ACK before bundling the next one.
@@ -5405,11 +5422,7 @@ impl<R: Route> Conn<R> {
 	/// See also `self.space(SpaceId::Data).can_send()`
 	fn can_send_1rtt(&self, path: R::Path, data: bool, max_size: usize) -> bool {
 		let p = &self.paths[path];
-		(data
-			&& (self.streams.can_send_frames(max_size)
-				|| self.streams.owes_streams_blocked()
-				// The many-path route's own frames ride the data path
-				|| R::many_ref(self).is_some_and(|conn| !conn.route.pending.is_empty())))
+		(data && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
 			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
 			|| p.prev
 				.as_deref()

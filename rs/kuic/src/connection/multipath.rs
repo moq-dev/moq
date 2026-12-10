@@ -5,7 +5,7 @@
 //! Its state ([`ManyState`], [`ManyPath`]) and logic exist on no other route, so a connection that
 //! did not negotiate pays nothing for it. Each path keeps its own packet numbers, loss recovery,
 //! congestion controller, MTU discovery, idle timeout, and connection IDs ([`Path`]). One path at
-//! a time carries the connection's data ([`Conn::choose_data_path`]); the others send only what is
+//! a time carries the connection's data ([`Conn::move_data_path`]); the others send only what is
 //! theirs: acknowledgements, probes, challenges, and responses.
 //!
 //! What a peer can make this end hold scales with the local path limit alone. The peer may use
@@ -425,12 +425,12 @@ impl Conn<Many> {
 		}
 	}
 
-	/// The path to carry data now: the current one while it stays open, else the lowest live one,
-	/// or the lowest open one while none is live
+	/// Move data off the data path once it closed, to the lowest live path, or the lowest open one
+	/// while none is live, returning the path that carries it
 	///
 	/// Failover replaces this with a ranking of the paths that answer
 	/// (`quest/m3/quic-multipath/failover-and-api.md`).
-	pub(super) fn choose_data_path(&mut self) -> PathId {
+	pub(super) fn move_data_path(&mut self) -> PathId {
 		let current = self.route.data_path;
 		if self.paths.get(current).is_some_and(|p| p.is_open()) {
 			return current;
@@ -589,7 +589,12 @@ impl Conn<Many> {
 				.push_back(EndpointEventInner::NeedIdentifiers(id, now, more));
 		}
 		self.register_reset_token(id);
-		self.reset_path_idle(now, id);
+		// Each open path idles out on its own now, from when it was last heard
+		let mut next = Some(self.paths.lowest());
+		while let Some(path) = next {
+			next = self.paths.after(path);
+			self.restart_path_idle(self.paths[path].route.heard, path);
+		}
 		self.arm_keep_alive(Some(id));
 		self.report(id);
 	}
@@ -644,7 +649,7 @@ impl Conn<Many> {
 		}
 		self.report(path);
 		debug_assert!(!self.last_open(path), "the last open path was abandoned");
-		self.choose_data_path();
+		self.move_data_path();
 	}
 
 	/// Whether every path but `path` is closed, so abandoning it would leave the connection none
@@ -856,8 +861,19 @@ impl Conn<Many> {
 		Ok(false)
 	}
 
-	/// Restart `path`'s own idle timer, after which it is abandoned
+	/// Restart `path`'s own idle timer, heard at `now`, after which it is abandoned
+	///
+	/// A lone path's runs not: it has no other path to give way to, and the connection's own idle
+	/// timer ends it at the same deadline. [`Self::insert_path`] starts every path's as a second
+	/// opens.
+	#[inline]
 	pub(super) fn reset_path_idle(&mut self, now: Instant, path: PathId) {
+		if self.paths.len() > 1 {
+			self.restart_path_idle(now, path);
+		}
+	}
+
+	fn restart_path_idle(&mut self, heard: Instant, path: PathId) {
 		let Some(timeout) = self.idle_timeout else {
 			return;
 		};
@@ -865,7 +881,7 @@ impl Conn<Many> {
 		if let Some(p) = self.paths.get_mut(path)
 			&& let Lifecycle::Open { idle } = &mut p.route.lifecycle
 		{
-			*idle = now.checked_add(cmp::max(timeout, 3 * pto)).map_or(Idle::Off, Idle::At);
+			*idle = heard.checked_add(cmp::max(timeout, 3 * pto)).map_or(Idle::Off, Idle::At);
 		}
 	}
 
