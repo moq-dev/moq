@@ -17,10 +17,10 @@
 //! [`Error::PermissionDenied`]. Pictures stop while the app is in the
 //! background, and so do the repeats, so an encoder the system suspends there
 //! is not fed; they resume on return, which the reader sees as a pause. A
-//! recorder that stops on its own for a reason that passes (a phone call, the
-//! system going dormant) pauses the same way until the app is active and the
-//! recorder available again, then ends the stream with the recoverable `None`,
-//! so a publish reopens it. Dropping the stream stops the recorder, and the
+//! recorder that stops on its own mid-capture (a phone call, the device
+//! locking, CarPlay) ends the stream with its error, as ScreenCaptureKit's
+//! does on macOS, so the app decides whether to share again, which can ask the
+//! user again. Dropping the stream stops the recorder, and the
 //! next open waits for that stop to finish before starting again; a stream
 //! dropped while the prompt is up stops the recorder once the prompt is
 //! answered.
@@ -29,24 +29,18 @@
 //! extension, a separate process this module does not cover.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSError, NSNotification, NSNotificationCenter};
-use objc2_replay_kit::{
-	RPRecordingErrorCode, RPRecordingErrorDomain, RPSampleBufferType, RPScreenRecorder, RPScreenRecorderDelegate,
-};
-use objc2_ui_kit::{
-	UIApplication, UIApplicationDidBecomeActiveNotification, UIApplicationDidEnterBackgroundNotification,
-	UIApplicationState, UIApplicationWillResignActiveNotification,
-};
+use objc2_replay_kit::{RPRecordingErrorCode, RPRecordingErrorDomain, RPSampleBufferType, RPScreenRecorder};
+use objc2_ui_kit::UIApplicationDidEnterBackgroundNotification;
 
 use super::surface::surface_frame;
 use super::{Config, FrameChannel, Source, Stream};
@@ -134,17 +128,15 @@ pub(super) async fn open(config: &Config, id: Option<&str>) -> Result<Stream, Er
 }
 
 /// Ask the recorder to start capturing into `chan`, resolving to the observer
-/// following the app's lifecycle for it and whether it started.
+/// following the app into the background for it and whether it started.
 ///
-/// On the main queue, where ReplayKit shows its prompt and UIKit reports the
-/// app's state. The blocks are made there too, since a block is not `Send`.
+/// On the main queue, where ReplayKit shows its prompt and UIKit posts the
+/// app's notifications. The blocks are made there too, since a block is not
+/// `Send`.
 fn start(chan: Arc<FrameChannel>) -> tokio::sync::oneshot::Receiver<(Lifecycle, Result<(), Error>)> {
 	let (tx, rx) = tokio::sync::oneshot::channel();
 	DispatchQueue::main().exec_async(move || {
-		let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-		let active = UIApplication::sharedApplication(mtm).applicationState() == UIApplicationState::Active;
-		let resume = Arc::new(Resume::new(chan.clone(), active));
-		let pending = Mutex::new(Some((tx, Lifecycle::observe(resume.clone()))));
+		let pending = Mutex::new(Some((tx, Lifecycle::observe(chan.clone()))));
 		let completed = RcBlock::new(move |error: *mut NSError| {
 			// SAFETY: ReplayKit passes a valid error or null.
 			let result = match unsafe { error.as_ref() } {
@@ -182,7 +174,9 @@ fn start(chan: Arc<FrameChannel>) -> tokio::sync::oneshot::Receiver<(Lifecycle, 
 			move |sample: NonNull<CMSampleBuffer>, kind: RPSampleBufferType, error: *mut NSError| {
 				// SAFETY: ReplayKit passes a valid error or null.
 				if let Some(error) = unsafe { error.as_ref() } {
-					stopped(&resume, error, recorder_available());
+					let error = start_error(error);
+					tracing::warn!(%error, "screen recorder stopped");
+					chan.fail(error);
 					return;
 				}
 				if kind != RPSampleBufferType::Video {
@@ -211,7 +205,7 @@ fn recorder_available() -> bool {
 	unsafe { RPScreenRecorder::sharedRecorder().isAvailable() }
 }
 
-/// The error a recorder that refused to start reports.
+/// The error a recorder that refused to start, or stopped mid-capture, reports.
 fn start_error(error: &NSError) -> Error {
 	let reason = error.localizedDescription().to_string();
 	match recording_code(error) {
@@ -223,40 +217,6 @@ fn start_error(error: &NSError) -> Error {
 	}
 }
 
-/// Settle a recorder that stopped mid-capture: when the cause passes on its
-/// own, pause until it can start again, then end the stream for a reopen; else
-/// end it with the error.
-fn stopped(resume: &Resume, error: &NSError, available: bool) {
-	match recording_code(error) {
-		Some(code) if transient(code) => {
-			tracing::warn!(
-				code = code.0,
-				"screen recorder stopped; reopening once it can start again"
-			);
-			resume.stopped(available);
-		}
-		_ => {
-			let error = start_error(error);
-			tracing::warn!(%error, "screen recorder failed");
-			resume.chan.fail(error);
-		}
-	}
-}
-
-/// Whether a recorder that stopped with `code` would start again once the
-/// cause passes: a call, the device sleeping, CarPlay, or the media server.
-fn transient(code: RPRecordingErrorCode) -> bool {
-	[
-		RPRecordingErrorCode::Interrupted,
-		RPRecordingErrorCode::SystemDormancy,
-		RPRecordingErrorCode::ActivePhoneCall,
-		RPRecordingErrorCode::CarPlay,
-		RPRecordingErrorCode::FailedApplicationConnectionInterrupted,
-		RPRecordingErrorCode::FailedMediaServicesFailure,
-	]
-	.contains(&code)
-}
-
 /// The ReplayKit code an error carries, or `None` from another domain.
 fn recording_code(error: &NSError) -> Option<RPRecordingErrorCode> {
 	// SAFETY: a framework-provided static string.
@@ -264,86 +224,26 @@ fn recording_code(error: &NSError) -> Option<RPRecordingErrorCode> {
 	(*error.domain() == *domain).then(|| RPRecordingErrorCode(error.code()))
 }
 
-/// What brings a paused capture back: the app active again and the recorder
-/// available. Its events come from the main queue and ReplayKit's own.
-struct Resume {
-	chan: Arc<FrameChannel>,
-	active: AtomicBool,
-	/// The recorder stopped for a passing cause and waits to reopen.
-	waiting: AtomicBool,
-}
-
-impl Resume {
-	fn new(chan: Arc<FrameChannel>, active: bool) -> Self {
-		Self {
-			chan,
-			active: AtomicBool::new(active),
-			waiting: AtomicBool::new(false),
-		}
-	}
-
-	/// The app went to the background, where its pictures stop: stop repeating
-	/// the last too, so nothing feeds an encoder the system suspends there.
-	fn backgrounded(&self) {
-		self.chan.forget();
-	}
-
-	fn set_active(&self, active: bool, available: bool) {
-		self.active.store(active, Ordering::SeqCst);
-		self.check(available);
-	}
-
-	/// The recorder stopped for a passing cause: pause until it can start again.
-	fn stopped(&self, available: bool) {
-		self.chan.forget();
-		self.waiting.store(true, Ordering::SeqCst);
-		self.check(available);
-	}
-
-	/// End the stream for a reopen once a stopped recorder can start again.
-	fn check(&self, available: bool) {
-		if available && self.active.load(Ordering::SeqCst) && self.waiting.swap(false, Ordering::SeqCst) {
-			self.chan.close();
-		}
-	}
-}
-
 define_class!(
 	#[unsafe(super(NSObject))]
 	#[name = "MoqVideoScreenLifecycle"]
-	#[ivars = Arc<Resume>]
+	#[ivars = Arc<FrameChannel>]
 	struct LifecycleObserver;
 
 	unsafe impl NSObjectProtocol for LifecycleObserver {}
 
-	unsafe impl RPScreenRecorderDelegate for LifecycleObserver {
-		#[unsafe(method(screenRecorderDidChangeAvailability:))]
-		fn did_change_availability(&self, recorder: &RPScreenRecorder) {
-			// SAFETY: ReplayKit passes the shared recorder.
-			self.ivars().check(unsafe { recorder.isAvailable() });
-		}
-	}
-
 	impl LifecycleObserver {
+		/// The app's pictures stop in the background: stop repeating the last
+		/// too, so nothing feeds an encoder the system suspends there.
 		#[unsafe(method(moqDidEnterBackground:))]
 		fn did_enter_background(&self, _notification: &NSNotification) {
-			self.ivars().backgrounded();
-		}
-
-		#[unsafe(method(moqWillResignActive:))]
-		fn will_resign_active(&self, _notification: &NSNotification) {
-			self.ivars().set_active(false, recorder_available());
-		}
-
-		#[unsafe(method(moqDidBecomeActive:))]
-		fn did_become_active(&self, _notification: &NSNotification) {
-			self.ivars().set_active(true, recorder_available());
+			self.ivars().forget();
 		}
 	}
 );
 
-/// One capture's observer of the app's lifecycle and the recorder's
-/// availability, registered on the main queue and unregistered there on drop.
+/// One capture's observer of the app going to the background, registered on
+/// the main queue and unregistered there on drop.
 struct Lifecycle(Retained<LifecycleObserver>);
 
 // SAFETY: the observer is registered and unregistered only on the main queue;
@@ -351,17 +251,16 @@ struct Lifecycle(Retained<LifecycleObserver>);
 unsafe impl Send for Lifecycle {}
 
 impl Lifecycle {
-	/// Follow the app and the recorder for `resume`. On the main queue.
-	fn observe(resume: Arc<Resume>) -> Self {
+	/// Follow the app for `chan`. On the main queue.
+	fn observe(chan: Arc<FrameChannel>) -> Self {
 		let observer: Retained<LifecycleObserver> = {
-			let this = LifecycleObserver::alloc().set_ivars(resume);
+			let this = LifecycleObserver::alloc().set_ivars(chan);
 			unsafe { msg_send![super(this), init] }
 		};
 		let center = NSNotificationCenter::defaultCenter();
 		let target: &AnyObject = &observer;
-		// SAFETY: `Drop` removes the observer before it is released, and every
-		// selector is defined on its class taking the notification. The recorder
-		// holds its delegate weakly, and `Drop` clears it.
+		// SAFETY: `Drop` removes the observer before it is released, and the
+		// selector is defined on its class taking the notification.
 		unsafe {
 			center.addObserver_selector_name_object(
 				target,
@@ -369,19 +268,6 @@ impl Lifecycle {
 				Some(UIApplicationDidEnterBackgroundNotification),
 				None,
 			);
-			center.addObserver_selector_name_object(
-				target,
-				sel!(moqWillResignActive:),
-				Some(UIApplicationWillResignActiveNotification),
-				None,
-			);
-			center.addObserver_selector_name_object(
-				target,
-				sel!(moqDidBecomeActive:),
-				Some(UIApplicationDidBecomeActiveNotification),
-				None,
-			);
-			RPScreenRecorder::sharedRecorder().setDelegate(Some(ProtocolObject::from_ref(&*observer)));
 		}
 		Self(observer)
 	}
@@ -393,15 +279,10 @@ impl Drop for Lifecycle {
 		// SAFETY: as `Lifecycle`'s.
 		unsafe impl Send for Teardown {}
 		let teardown = Teardown(self.0.clone());
-		// Queued ahead of the claim's stop, so the next capture's start, which
-		// waits for that stop, finds the delegate cleared.
 		DispatchQueue::main().exec_async(move || {
 			let Teardown(observer) = teardown;
 			// SAFETY: registered on this queue in `observe`.
-			unsafe {
-				NSNotificationCenter::defaultCenter().removeObserver(&observer);
-				RPScreenRecorder::sharedRecorder().setDelegate(None);
-			}
+			unsafe { NSNotificationCenter::defaultCenter().removeObserver(&observer) };
 		});
 	}
 }
@@ -493,8 +374,6 @@ fn finish(done: kio::Producer<bool>) {
 /// a reopen or an end; no device, prompt, or recorder involved.
 #[cfg(test)]
 mod tests {
-	use objc2::rc::Retained;
-
 	use super::*;
 
 	fn recording(code: RPRecordingErrorCode) -> Retained<NSError> {
@@ -526,53 +405,5 @@ mod tests {
 			unsafe { NSError::errorWithDomain_code_userInfo(&domain, RPRecordingErrorCode::UserDeclined.0, None) };
 		assert_eq!(recording_code(&error), None);
 		assert!(matches!(start_error(&error), Error::SourceUnavailable(_)));
-	}
-
-	/// A call or a dormant device stops the recorder for a while, so once the
-	/// app is active and the recorder available the stream ends cleanly and a
-	/// publish reopens it.
-	#[tokio::test]
-	async fn a_passing_stop_ends_the_stream_for_a_reopen() {
-		for code in [
-			RPRecordingErrorCode::ActivePhoneCall,
-			RPRecordingErrorCode::SystemDormancy,
-			RPRecordingErrorCode::Interrupted,
-		] {
-			let resume = Resume::new(FrameChannel::new(), true);
-			stopped(&resume, &recording(code), true);
-			assert!(matches!(resume.chan.recv().await, Ok(None)), "{code:?}");
-		}
-	}
-
-	/// A recorder stopped while the app is in the background or the recorder is
-	/// unavailable, as during the call that stopped it, reopens only once both
-	/// pass, since a start then would fail for good.
-	#[tokio::test]
-	async fn a_passing_stop_waits_for_the_app_and_the_recorder() {
-		let resume = Resume::new(FrameChannel::new(), false);
-		stopped(&resume, &recording(RPRecordingErrorCode::ActivePhoneCall), false);
-		assert!(futures::poll!(std::pin::pin!(resume.chan.recv())).is_pending());
-		resume.set_active(true, false);
-		assert!(futures::poll!(std::pin::pin!(resume.chan.recv())).is_pending());
-		resume.check(true);
-		assert!(matches!(resume.chan.recv().await, Ok(None)));
-	}
-
-	/// An app that merely turns active, with no stopped recorder, keeps its stream.
-	#[tokio::test]
-	async fn becoming_active_keeps_a_running_stream() {
-		let resume = Resume::new(FrameChannel::new(), false);
-		resume.set_active(true, true);
-		assert!(futures::poll!(std::pin::pin!(resume.chan.recv())).is_pending());
-	}
-
-	#[tokio::test]
-	async fn a_lasting_stop_ends_the_stream_with_its_error() {
-		let resume = Resume::new(FrameChannel::new(), true);
-		stopped(&resume, &recording(RPRecordingErrorCode::UserDeclined), true);
-		assert!(matches!(resume.chan.recv().await, Err(Error::PermissionDenied(_))));
-		let resume = Resume::new(FrameChannel::new(), true);
-		stopped(&resume, &recording(RPRecordingErrorCode::Entitlements), true);
-		assert!(matches!(resume.chan.recv().await, Err(Error::SourceUnavailable(_))));
 	}
 }

@@ -203,7 +203,7 @@ objc2-replay-kit = { version = "0.3.2", optional = true, default-features = fals
     "RPError",
     "RPScreenRecorder",
 ] }
-# The app's lifecycle, which ReplayKit's in-app capture pauses and resumes with.
+# The app's background notification, where ReplayKit's in-app capture pauses.
 objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
     "UIApplication",
