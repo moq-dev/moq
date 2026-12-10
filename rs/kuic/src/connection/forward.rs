@@ -936,6 +936,16 @@ impl Connection {
 		route!(&self.inner, c => c.newest_sent(id))
 	}
 
+	/// Whether path `id`'s acknowledgements are due
+	pub(crate) fn acks_due(&self, id: crate::path::Id) -> bool {
+		route!(&self.inner, c => c.acks_due(id))
+	}
+
+	/// When path `id`'s pacer releases what it held back, if it holds anything
+	pub(crate) fn pacing_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.pacing_at(id))
+	}
+
 	/// When path `id`'s loss detection timer fires, if it is set
 	pub(crate) fn loss_detection_at(&self, id: crate::path::Id) -> Option<Instant> {
 		route!(&self.inner, c => c.loss_detection_at(id))

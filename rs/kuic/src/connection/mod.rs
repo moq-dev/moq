@@ -629,9 +629,8 @@ impl<R: Route> Conn<R> {
 	/// one path pays nothing for it
 	///
 	/// The paths that carry no data send only their own frames, such as a challenge or a probe, so
-	/// they go first and the data path cannot starve them. Each wakes the connection when its own
-	/// pacer would, so the earliest of their pacing times stands; one that returns at once sets
-	/// none, so an earlier call's must not stand in for it.
+	/// they go first and the data path cannot starve them. Each keeps its own pacing deadline,
+	/// which [`Self::poll_timeout`] takes the earliest of.
 	#[cold]
 	#[inline(never)]
 	fn transmit_paths(
@@ -641,40 +640,21 @@ impl<R: Route> Conn<R> {
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 	) -> Option<(Transmit, Option<crate::path::Local>)> {
-		// The data path's own deadline, from its last transmit, which stands until it transmits
-		// again: a path that returns a transmit first leaves it unasked
-		let data_pacing = self.timers.get(Timer::Pacing);
-		let mut pacing = None;
+		// Each path's pacer keeps its own deadline, so the order they send in moves none
 		let mut next = Some(self.paths.lowest());
 		while let Some(path) = next {
 			next = self.paths.after(path);
 			if path == data || !self.sends_on(path) {
 				continue;
 			}
-			self.timers.stop(Timer::Pacing);
-			let transmit = self.transmit_on::<false>(now, path, max_datagrams, buf);
-			pacing = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min();
-			if let Some(transmit) = transmit {
-				self.timers.stop(Timer::Pacing);
-				if let Some(at) = [pacing, data_pacing].into_iter().flatten().min() {
-					self.timers.set(Timer::Pacing, at);
-				}
+			if let Some(transmit) = self.transmit_on::<false>(now, path, max_datagrams, buf) {
 				return Some((transmit, R::local_handle(self, path)));
 			}
-		}
-		// The data path's deadline stands until its transmit asks the pacer again, which a
-		// challenge or keep-alive probe sent first, or a missing connection ID, does not
-		self.timers.stop(Timer::Pacing);
-		if let Some(at) = data_pacing {
-			self.timers.set(Timer::Pacing, at);
 		}
 		let transmit = match self.sends_on(data) {
 			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
 			false => None,
 		};
-		if let Some(at) = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min() {
-			self.timers.set(Timer::Pacing, at);
-		}
 		Some((transmit?, R::local_handle(self, data)))
 	}
 
@@ -774,11 +754,11 @@ impl<R: Route> Conn<R> {
 				DATA,
 				&mut self.streams,
 			);
-			// A probe takes its frames from old packets, some maybe for paths gone since
+			// A probe takes its frames from old packets, some maybe for paths gone since, the last
+			// path left too, whose packets went out while others were held
 			if DATA
 				&& self.paths[path].spaces[space].loss_probes > 0
 				&& let Some(conn) = R::many(self)
-				&& conn.paths.len() > 1
 			{
 				conn.drop_stale_probe_frames(R::id(path), room);
 			}
@@ -861,7 +841,7 @@ impl<R: Route> Conn<R> {
 
 		// Whatever still holds a send back sets the pacing timer again, so one that has since
 		// cleared, as when the data it held was reset, wakes nobody
-		self.timers.stop(Timer::Pacing);
+		R::set_pacing(self, path, None);
 
 		// What the many-path route sends on the data path alone: its own frames, and the abandoned
 		// paths' acknowledgements. Asked once a packet rather than at every check, as only building
@@ -909,7 +889,7 @@ impl<R: Route> Conn<R> {
 					bandwidth_probe::Ready::Idle => false,
 					bandwidth_probe::Ready::Blocked(until) => {
 						if let Some(until) = until {
-							self.timers.set(Timer::Pacing, until);
+							R::set_pacing(self, path, Some(until));
 						}
 						send_blocked = true;
 						probe_filled = true;
@@ -1045,7 +1025,7 @@ impl<R: Route> Conn<R> {
 					else if ack_eliciting
 						&& let Some(delay) = self.paths[path].data.congestion.pace(now, bytes_to_send)
 					{
-						self.timers.set(Timer::Pacing, delay);
+						R::set_pacing(self, path, Some(delay));
 						send_blocked = true;
 						if !bandwidth_probe {
 							pacing_until = Some(delay);
@@ -1070,7 +1050,7 @@ impl<R: Route> Conn<R> {
 						.as_mut()
 						.and_then(|cap| cap.delay(now, segment_size as u64 + untracked_bytes))
 				{
-					self.timers.set(Timer::Pacing, delay);
+					R::set_pacing(self, path, Some(delay));
 					rate_blocked = true;
 					trace!("blocked by the send rate cap");
 					if !acks_alone {
@@ -1152,9 +1132,16 @@ impl<R: Route> Conn<R> {
 						if space_id == SpaceId::Data && !bandwidth_probe {
 							let frame_space_1rtt =
 								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
-							if self.space_can_send::<DATA>(path, space_id, frame_space_1rtt).is_empty()
-								&& route_due.is_empty()
-							{
+							let can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
+							// A segment of only acknowledgements too large for it would carry no
+							// frame, so they wait for a batch of their own
+							let fits = can_send.other
+								|| route_due.other || (can_send.acks
+								&& self.ack_fits(now, path, space_id, frame_space_1rtt))
+								|| (route_due.acks
+									&& R::many_ref(self)
+										.is_some_and(|conn| conn.abandoned_acks_fit(now, frame_space_1rtt)));
+							if !fits {
 								break;
 							}
 						}
@@ -1352,20 +1339,16 @@ impl<R: Route> Conn<R> {
 			if space_id == SpaceId::Data
 				&& !held && num_datagrams == 1
 				&& let p = &mut self.paths[path]
-				&& let Some((token, remote, heard)) = p.responses.pop_off_path(p.data.remote)
-			{
 				// Padded to the smallest maximum datagram size only as far as that address's
-				// anti-amplification limit lets (RFC 9000 section 8.2.2): three times what came from
-				// there, unless it is the 4-tuple the path left, which validated before
-				let validated = p
+				// anti-amplification limit lets (RFC 9000 section 8.2.2), unless it is the 4-tuple
+				// the path left, which validated before
+				&& let validated = p
 					.prev
 					.as_deref()
-					.is_some_and(|(_, prev)| prev.remote == remote && prev.validated);
-				let pad = match validated {
-					true => MIN_INITIAL_SIZE,
-					false => u16::try_from(heard.saturating_mul(3))
-						.map_or(MIN_INITIAL_SIZE, |limit| limit.min(MIN_INITIAL_SIZE)),
-				};
+					.filter(|(_, prev)| prev.validated)
+					.map(|(_, prev)| prev.remote)
+				&& let Some((token, remote, pad)) = p.responses.pop_off_path(p.data.remote, validated)
+			{
 				// `unwrap` guaranteed to succeed because `builder_storage` was populated just
 				// above.
 				let mut builder = builder_storage.take().unwrap();
@@ -1394,8 +1377,15 @@ impl<R: Route> Conn<R> {
 				});
 			}
 
+			let payload_start = buf.len();
 			let sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
+			// Padding alone is no packet worth a number: every 1-RTT packet carries a frame
+			debug_assert!(
+				space_id != SpaceId::Data || buf.len() > payload_start,
+				"1-RTT packet {} carried no frame: {can_send:?}",
+				builder.exact_number
+			);
 			// Only building a packet sends them, so they can only have gone
 			if DATA && space_id == SpaceId::Data && !route_due.is_empty() {
 				route_due = self.route_frames_due();
@@ -1576,7 +1566,7 @@ impl<R: Route> Conn<R> {
 			.pace(now, size)
 			.or_else(|| self.send_rate.as_mut().and_then(|cap| cap.delay(now, size)));
 		if let Some(delay) = delay {
-			self.timers.set(Timer::Pacing, delay);
+			R::set_pacing(self, path, Some(delay));
 			return false;
 		}
 		true
@@ -4586,7 +4576,13 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
-		mem::replace(&mut p.data, data)
+		let old = mem::replace(&mut p.data, data);
+		// What an address left unvalidated sent counted toward its own anti-amplification limit,
+		// so the answers still queued to it have no credit left to go off the path with
+		if !old.validated {
+			p.responses.forget(old.remote);
+		}
+		old
 	}
 
 	pub fn local_address_changed(&mut self) {
@@ -4831,8 +4827,11 @@ impl<R: Route> Conn<R> {
 			self.stats.frame_tx.path_response += 1;
 		}
 
-		// Everything that follows belongs to the connection, and goes on the data path alone
+		// Everything that follows belongs to the connection, and goes on the data path alone, but
+		// for the path's own ACK, which rides along when the path sends anyway
 		if !DATA {
+			let any_frames_sent = buf.len() - acks_len > pre_payload_len;
+			self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 			self.ack_frequency_heard(ack_frequency_update);
 			return sent;
 		}
@@ -5019,32 +5018,9 @@ impl<R: Route> Conn<R> {
 			self.stats.frame_tx.datagram += datagrams;
 		}
 
-		// Bundle ACK with other frames when there is room for them.
-		// We want to reuse encryption and underlying protocol overhead,
-		// but sending multiple ACKs for a single incoming packet is a waste of peer's resources,
-		// so we have next_bundled_ack_time to control when to send ACKs. It spaces out 1-RTT ACKs
-		// alone: the handshake spaces acknowledge every packet at once anyway.
+		// Bundle the ACK with the other frames when there is room for it
 		let any_frames_sent = buf.len() - acks_len > pre_payload_len;
-		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
-		let p = &mut self.paths[path];
-		if any_frames_sent
-			&& sent.largest_acked.is_none()
-			&& (space_id != SpaceId::Data || p.next_bundled_ack_time.is_some_and(|time| time <= now))
-			&& p.spaces[space_id].pending_acks.can_send_with_other_frames()
-		{
-			Self::try_populate_acks(
-				now,
-				Self::ack_path(path, space_id),
-				p.receiving_ecn,
-				timestamps,
-				&mut sent,
-				&mut p.spaces[space_id],
-				buf,
-				&mut self.stats.frame_tx,
-				max_size,
-				0,
-			);
-		}
+		self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 		if DATA
 			&& any_frames_sent
 			&& space_id == SpaceId::Data
@@ -5074,6 +5050,73 @@ impl<R: Route> Conn<R> {
 	#[inline(always)]
 	fn ack_path(path: R::Path, space: SpaceId) -> Option<PathId> {
 		(space == SpaceId::Data && path != R::ZERO).then(|| R::id(path))
+	}
+
+	/// Bundle `path`'s ACK with the other frames of its packet, when `any_frames_sent` and there
+	/// is room
+	///
+	/// This reuses the encryption and protocol overhead, but an ACK for each incoming packet would
+	/// waste the peer's resources, so `next_bundled_ack_time` spaces out 1-RTT ACKs sent this way:
+	/// the handshake spaces acknowledge every packet at once anyway.
+	#[inline(always)]
+	#[expect(clippy::too_many_arguments, reason = "the packet being built, passed through")]
+	fn bundle_ack(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		space_id: SpaceId,
+		any_frames_sent: bool,
+		sent: &mut SentFrames,
+		buf: &mut Vec<u8>,
+		max_size: usize,
+	) {
+		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
+		let p = &mut self.paths[path];
+		if any_frames_sent
+			&& sent.largest_acked.is_none()
+			&& (space_id != SpaceId::Data || p.next_bundled_ack_time.is_some_and(|time| time <= now))
+			&& p.spaces[space_id].pending_acks.can_send_with_other_frames()
+		{
+			Self::try_populate_acks(
+				now,
+				Self::ack_path(path, space_id),
+				p.receiving_ecn,
+				timestamps,
+				sent,
+				&mut p.spaces[space_id],
+				buf,
+				&mut self.stats.frame_tx,
+				max_size,
+				0,
+			);
+		}
+	}
+
+	/// Whether `path`'s own due acknowledgement in `space_id` fits `room` bytes of frames, without
+	/// the receive timestamps that fill whatever room is left
+	#[cold]
+	#[inline(never)]
+	fn ack_fits(&self, now: Instant, path: R::Path, space_id: SpaceId, room: usize) -> bool {
+		let p = &self.paths[path];
+		let numbers = &p.spaces[space_id];
+		let ranges = numbers.pending_acks.ranges();
+		let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
+		let delay = Self::ack_delay_field(now, numbers);
+		let mut frame = Vec::with_capacity(room.saturating_add(1));
+		match Self::ack_path(path, space_id) {
+			Some(id) => frame::PathAck::encode(id, delay, ranges, ecn, &mut frame),
+			None => frame::Ack::encode(delay, ranges, ecn, false, &mut frame),
+		}
+		frame.len() <= room
+	}
+
+	/// The ACK Delay field for `space`'s acknowledgements now, scaled by the exponent advertised
+	#[inline(always)]
+	fn ack_delay_field(now: Instant, space: &NumberSpace) -> u64 {
+		let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
+		// TODO: This should come from `transport::Config` if that gets configurable.
+		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
+		delay_micros >> ack_delay_exp.into_inner()
 	}
 
 	/// Tries to write pending ACKs into a buffer if there is enough space.
@@ -5106,10 +5149,7 @@ impl<R: Route> Conn<R> {
 		let ecn = if receiving_ecn { Some(&space.ecn_counters) } else { None };
 
 		let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
-
-		// TODO: This should come from `transport::Config` if that gets configurable.
-		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
-		let delay = delay_micros >> ack_delay_exp.into_inner();
+		let delay = Self::ack_delay_field(now, space);
 
 		trace!("ACK {:?}, Delay = {}us", space.pending_acks.ranges(), delay_micros);
 
@@ -5482,6 +5522,7 @@ impl<R: Route> Conn<R> {
 				.filter(|&t| t != PathTimer::KeepAlive)
 				.filter_map(|t| p.timers.get(t))
 				.chain(p.route.next_timeout().filter(|_| !p.is_open()))
+				.chain(p.route.pacing())
 				.chain(next)
 				.min()
 		});

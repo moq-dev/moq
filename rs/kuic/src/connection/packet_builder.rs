@@ -182,7 +182,11 @@ impl<P: Copy> PacketBuilder<P> {
 		// The datagram might already have a larger minimum size than the caller is requesting, if
 		// e.g. we're coalescing packets and have populated more than `min_size` bytes with packets
 		// already.
-		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
+		// A size below the tag asks for no padding at all, rather than wrapping around
+		self.min_size = Ord::max(
+			self.min_size,
+			self.datagram_start + usize::from(min_size).saturating_sub(self.tag_len),
+		);
 	}
 
 	pub(super) fn finish_and_track<R: Route<Path = P>>(

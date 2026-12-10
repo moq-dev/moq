@@ -11,8 +11,12 @@ use super::{
 	multipath::{ManyPath, ManyState},
 	paths::{PathMap, PathState},
 	spaces::{NumberSpace, NumberSpaces, Spaces},
+	timer::Timer,
 };
-use crate::path::{Id as PathId, Local};
+use crate::{
+	Instant,
+	path::{Id as PathId, Local},
+};
 
 /// What a connection is compiled for; each implementor is one compiled copy
 ///
@@ -72,6 +76,10 @@ pub(crate) trait Route: Sized + 'static {
 
 	/// The connection was lost: wake who waits on what only this route reports
 	fn lost(conn: &mut Conn<Self>);
+
+	/// Hold `path`'s sends until `at`, or release them with `None`: each path keeps its own
+	/// deadline, so one path's send never moves another's
+	fn set_pacing(conn: &mut Conn<Self>, path: Self::Path, at: Option<Instant>);
 }
 
 /// One value per path a route can hold, and what the connection asks of them
@@ -168,6 +176,15 @@ impl Route for One {
 
 	#[inline(always)]
 	fn lost(_: &mut Conn<Self>) {}
+
+	/// The one path's deadline is the connection's pacing timer
+	#[inline(always)]
+	fn set_pacing(conn: &mut Conn<Self>, _: OnlyPath, at: Option<Instant>) {
+		match at {
+			Some(at) => conn.timers.set(Timer::Pacing, at),
+			None => conn.timers.stop(Timer::Pacing),
+		}
+	}
 }
 
 /// What a one-path connection keeps beyond what every connection does
@@ -250,6 +267,13 @@ impl Route for Many {
 
 	fn lost(conn: &mut Conn<Self>) {
 		conn.route.path_waiters.wake();
+	}
+
+	#[inline]
+	fn set_pacing(conn: &mut Conn<Self>, path: PathId, at: Option<Instant>) {
+		if let Some(p) = conn.paths.get_mut(path) {
+			p.route.pacing = at;
+		}
 	}
 }
 

@@ -154,6 +154,8 @@ pub(crate) struct ManyPath {
 	/// The multipath frames its Data-space packets in flight carry, by packet number, which go
 	/// again if the packet is lost
 	pub(super) sent: BTreeMap<u64, PathFrames>,
+	/// When its pacer releases what it held back, its own so no other path's send moves it
+	pub(super) pacing: Option<Instant>,
 }
 
 impl PathState for ManyPath {
@@ -167,6 +169,7 @@ impl PathState for ManyPath {
 			unreported: false,
 			phase_start: None,
 			sent: BTreeMap::new(),
+			pacing: None,
 		}
 	}
 
@@ -195,17 +198,27 @@ impl PathState for ManyPath {
 
 	#[inline]
 	fn next_timeout(&self) -> Option<Instant> {
-		match self.lifecycle {
+		let lifecycle = match self.lifecycle {
 			Lifecycle::Open { idle: Idle::At(at) } => Some(at),
 			Lifecycle::Abandoned {
 				closing: Closing::Draining(at),
 				..
 			} => Some(at),
 			_ => None,
+		};
+		match (lifecycle, self.pacing) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
 		}
 	}
 
+	#[cfg(test)]
+	fn pacing(&self) -> Option<Instant> {
+		self.pacing
+	}
+
 	fn stop_timers(&mut self) {
+		self.pacing = None;
 		match &mut self.lifecycle {
 			Lifecycle::Open { idle } => *idle = Idle::Off,
 			Lifecycle::Abandoned { closing, .. } => *closing = Closing::Stopped,
@@ -335,8 +348,10 @@ impl Conn<Many> {
 		let Some(mp) = self.route.multipath.as_ref().filter(|_| self.state.is_established()) else {
 			return Err(path::Error::NotNegotiated);
 		};
-		// RFC 10069 section 2.2: no new path to the address the handshake reached
-		if self.peer_params.disable_active_migration && open.remote == mp.handshake_remote {
+		// RFC 10069 section 2.2: no new path to the address the handshake reached, which a
+		// dual-stack socket may report IPv4-mapped, so compared canonically as migration does
+		let canonical = |addr: SocketAddr| (addr.ip().to_canonical(), addr.port());
+		if self.peer_params.disable_active_migration && canonical(open.remote) == canonical(mp.handshake_remote) {
 			return Err(path::Error::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1): one held by no path, open or abandoned
@@ -692,6 +707,11 @@ impl Conn<Many> {
 		p.prev = None;
 		p.keep_alive_probe = false;
 		p.probe_when_heard = false;
+		// A capped probe it held kept the timer, which no other path may need
+		if !self.paths.fold(false, |held, p| held || p.keep_alive_probe) {
+			self.timers.stop(Timer::KeepAliveProbe);
+		}
+		let p = &mut self.paths[path];
 		// It sends nothing more, so its congestion wait ends now
 		p.observe_congestion(now, true);
 		// Only its acknowledgements still run
@@ -983,6 +1003,10 @@ impl Conn<Many> {
 		let Some(p) = self.paths.get_mut(path) else {
 			return;
 		};
+		if p.route.pacing.is_some_and(|at| at <= now) {
+			trace!(%path, "pacing timer expired");
+			p.route.pacing = None;
+		}
 		match &mut p.route.lifecycle {
 			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
 				*idle = Idle::Expired;
@@ -1196,24 +1220,104 @@ impl Conn<Many> {
 			if !acks.can_send_with_other_frames() || !wanted {
 				continue;
 			}
-			let mut ack = super::SentFrames::default();
-			Self::try_populate_acks(
+			if Self::write_path_ack(
 				now,
-				Some(id),
+				id,
 				abandoned.receiving_ecn,
-				None,
-				&mut ack,
 				numbers,
 				buf,
 				&mut self.stats.frame_tx,
 				max_size,
-				0,
-			);
-			if ack.largest_acked.is_some() {
+			) {
 				numbers.pending_acks.acks_sent();
 				abandoned.timers.stop(PathTimer::MaxAckDelay);
 			}
 		}
+	}
+
+	/// Whether some abandoned path's due PATH_ACK fits `room` bytes, its newest range at least, as
+	/// [`Self::populate_abandoned_acks`] would write it
+	#[cold]
+	#[inline(never)]
+	pub(super) fn abandoned_acks_fit(&self, now: Instant, room: usize) -> bool {
+		self.paths.ids().any(|id| {
+			let p = &self.paths[id];
+			let numbers = &p.spaces[SpaceId::Data];
+			let ranges = numbers.pending_acks.ranges();
+			if p.is_open() || !numbers.pending_acks.can_send() {
+				return false;
+			}
+			let Some(newest) = ranges.iter().next_back() else {
+				return false;
+			};
+			let mut one = crate::range_set::ArrayRangeSet::new();
+			one.insert(newest);
+			let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
+			let mut frame = Vec::with_capacity(room.saturating_add(1));
+			frame::PathAck::encode(id, Self::ack_delay_field(now, numbers), &one, ecn, &mut frame);
+			frame.len() <= room
+		})
+	}
+
+	/// Write abandoned path `id`'s PATH_ACK, leaving out its oldest ranges until it ends by
+	/// `max_size` (RFC 9000 section 13.2.4), unless its newest range alone does not
+	///
+	/// Its ranges, which a peer shapes, then never keep it from going out within its room.
+	fn write_path_ack(
+		now: Instant,
+		id: PathId,
+		receiving_ecn: bool,
+		numbers: &mut super::spaces::NumberSpace,
+		buf: &mut Vec<u8>,
+		stats: &mut super::FrameStats,
+		max_size: usize,
+	) -> bool {
+		let mut ack = super::SentFrames::default();
+		Self::try_populate_acks(
+			now,
+			Some(id),
+			receiving_ecn,
+			None,
+			&mut ack,
+			numbers,
+			buf,
+			stats,
+			max_size,
+			0,
+		);
+		if ack.largest_acked.is_some() {
+			return true;
+		}
+		let ranges = numbers.pending_acks.ranges();
+		let ecn = receiving_ecn.then_some(&numbers.ecn_counters);
+		let delay = Self::ack_delay_field(now, numbers);
+		let start = buf.len();
+		// The newest `keep` ranges, written, and whether they fit
+		let write = |keep: usize, buf: &mut Vec<u8>| {
+			let mut newest = crate::range_set::ArrayRangeSet::new();
+			for range in ranges.iter().rev().take(keep) {
+				newest.insert(range);
+			}
+			frame::PathAck::encode(id, delay, &newest, ecn, buf);
+			buf.len() <= max_size
+		};
+		// The most that fit, by bisection, as each range adds bytes
+		let (mut fits, mut over) = (0, ranges.len());
+		while over - fits > 1 {
+			let keep = (fits + over) / 2;
+			let fit = write(keep, buf);
+			buf.truncate(start);
+			match fit {
+				true => fits = keep,
+				false => over = keep,
+			}
+		}
+		if fits == 0 {
+			return false;
+		}
+		write(fits, buf);
+		stats.acks += 1;
+		true
 	}
 
 	/// Queue again the multipath frames `path`'s lost packets carried: those it keeps for packets
@@ -1450,7 +1554,7 @@ impl Conn<One> {
 			ping_interval,
 			stale,
 			heard,
-			timers,
+			mut timers,
 			authentication_failures,
 			early_1rtt,
 			ack_frequency,
@@ -1504,11 +1608,14 @@ impl Conn<One> {
 			congestion_wait,
 			keep_alive_probes_sent,
 			stats: path_stats,
+			// The connection's pacing timer was path 0's, which keeps its own deadline here
 			route: ManyPath {
 				local_ip,
+				pacing: timers.get(Timer::Pacing),
 				..ManyPath::new(heard)
 			},
 		};
+		timers.stop(Timer::Pacing);
 		// The keys' end packet came on path 0, the only one there was
 		let prev_crypto = prev_crypto.map(|prev| super::packet_crypto::PrevCrypto {
 			crypto: prev.crypto,
@@ -1753,6 +1860,25 @@ impl<R: Route> Conn<R> {
 			.iter()
 			.map(|frame| frame.offsets.end - frame.offsets.start);
 		Some((pn, bytes.sum()))
+	}
+
+	/// Whether path `id`'s acknowledgements are due, which an abandoned path's the data path sends
+	pub(crate) fn acks_due(&self, id: PathId) -> bool {
+		R::path(id)
+			.and_then(|path| self.paths.get(path))
+			.is_some_and(|p| p.spaces[SpaceId::Data].pending_acks.can_send())
+	}
+
+	/// When path `id`'s pacer releases what it held back, if it holds anything
+	pub(crate) fn pacing_at(&self, id: PathId) -> Option<Instant> {
+		let path = R::path(id)?;
+		match R::many_ref(self) {
+			Some(conn) => conn.paths.get(id)?.route.pacing,
+			None => self
+				.timers
+				.get(Timer::Pacing)
+				.filter(|_| self.paths.get(path).is_some()),
+		}
 	}
 
 	/// When path `id`'s loss detection timer fires, if it is set
