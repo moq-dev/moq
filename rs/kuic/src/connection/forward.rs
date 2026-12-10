@@ -616,7 +616,7 @@ impl Connection {
 		route!(&mut self.inner, c => c.local_address_changed())
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		route!(&mut self.inner, c => c.disable_peer_ack_frequency())
 	}

@@ -1220,15 +1220,22 @@ impl Conn<Many> {
 			if !acks.can_send_with_other_frames() || !wanted {
 				continue;
 			}
-			if Self::write_path_ack(
+			// Its oldest ranges left out until it fits
+			let mut ack = super::SentFrames::default();
+			Self::try_populate_acks(
 				now,
-				id,
+				Some(id),
 				abandoned.receiving_ecn,
+				None,
+				&mut ack,
 				numbers,
 				buf,
 				&mut self.stats.frame_tx,
 				max_size,
-			) {
+				0,
+				true,
+			);
+			if ack.largest_acked.is_some() {
 				numbers.pending_acks.acks_sent();
 				abandoned.timers.stop(PathTimer::MaxAckDelay);
 			}
@@ -1243,81 +1250,14 @@ impl Conn<Many> {
 		self.paths.ids().any(|id| {
 			let p = &self.paths[id];
 			let numbers = &p.spaces[SpaceId::Data];
-			let ranges = numbers.pending_acks.ranges();
 			if p.is_open() || !numbers.pending_acks.can_send() {
 				return false;
 			}
-			let Some(newest) = ranges.iter().next_back() else {
-				return false;
-			};
-			let mut one = crate::range_set::ArrayRangeSet::new();
-			one.insert(newest);
 			let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
+			let delay = Self::ack_delay_field(now, numbers);
 			let mut frame = Vec::with_capacity(room.saturating_add(1));
-			frame::PathAck::encode(id, Self::ack_delay_field(now, numbers), &one, ecn, &mut frame);
-			frame.len() <= room
+			Self::write_newest_acks(Some(id), delay, numbers.pending_acks.ranges(), ecn, &mut frame, room)
 		})
-	}
-
-	/// Write abandoned path `id`'s PATH_ACK, leaving out its oldest ranges until it ends by
-	/// `max_size` (RFC 9000 section 13.2.4), unless its newest range alone does not
-	///
-	/// Its ranges, which a peer shapes, then never keep it from going out within its room.
-	fn write_path_ack(
-		now: Instant,
-		id: PathId,
-		receiving_ecn: bool,
-		numbers: &mut super::spaces::NumberSpace,
-		buf: &mut Vec<u8>,
-		stats: &mut super::FrameStats,
-		max_size: usize,
-	) -> bool {
-		let mut ack = super::SentFrames::default();
-		Self::try_populate_acks(
-			now,
-			Some(id),
-			receiving_ecn,
-			None,
-			&mut ack,
-			numbers,
-			buf,
-			stats,
-			max_size,
-			0,
-		);
-		if ack.largest_acked.is_some() {
-			return true;
-		}
-		let ranges = numbers.pending_acks.ranges();
-		let ecn = receiving_ecn.then_some(&numbers.ecn_counters);
-		let delay = Self::ack_delay_field(now, numbers);
-		let start = buf.len();
-		// The newest `keep` ranges, written, and whether they fit
-		let write = |keep: usize, buf: &mut Vec<u8>| {
-			let mut newest = crate::range_set::ArrayRangeSet::new();
-			for range in ranges.iter().rev().take(keep) {
-				newest.insert(range);
-			}
-			frame::PathAck::encode(id, delay, &newest, ecn, buf);
-			buf.len() <= max_size
-		};
-		// The most that fit, by bisection, as each range adds bytes
-		let (mut fits, mut over) = (0, ranges.len());
-		while over - fits > 1 {
-			let keep = (fits + over) / 2;
-			let fit = write(keep, buf);
-			buf.truncate(start);
-			match fit {
-				true => fits = keep,
-				false => over = keep,
-			}
-		}
-		if fits == 0 {
-			return false;
-		}
-		write(fits, buf);
-		stats.acks += 1;
-		true
 	}
 
 	/// Queue again the multipath frames `path`'s lost packets carried: those it keeps for packets

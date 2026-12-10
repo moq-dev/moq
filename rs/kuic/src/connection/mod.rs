@@ -1270,6 +1270,7 @@ impl<R: Route> Conn<R> {
 						&mut self.stats.frame_tx,
 						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
 						0,
+						space_id == SpaceId::Data,
 					);
 				}
 
@@ -1378,7 +1379,16 @@ impl<R: Route> Conn<R> {
 			}
 
 			let payload_start = buf.len();
-			let sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
+			let mut sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
+			// What was planned may not fit the room left, as in a datagram coalescing it, or may
+			// have gone stale: a packet going in flight as ack-eliciting then carries a PING
+			if space_id == SpaceId::Data
+				&& builder.ack_eliciting
+				&& buf.len() == payload_start
+				&& buf.len() < builder.max_size
+			{
+				self.planned_frames_missing(&mut sent, buf);
+			}
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
 			// Padding alone is no packet worth a number: every 1-RTT packet carries a frame
 			debug_assert!(
@@ -4773,6 +4783,7 @@ impl<R: Route> Conn<R> {
 				&mut self.stats.frame_tx,
 				max_size,
 				reserve,
+				space_id == SpaceId::Data,
 			);
 		}
 
@@ -5088,26 +5099,77 @@ impl<R: Route> Conn<R> {
 				&mut self.stats.frame_tx,
 				max_size,
 				0,
+				space_id == SpaceId::Data,
 			);
 		}
 	}
 
-	/// Whether `path`'s own due acknowledgement in `space_id` fits `room` bytes of frames, without
-	/// the receive timestamps that fill whatever room is left
+	/// An ack-eliciting packet found none of the frames planned for it: give it a PING
+	#[cold]
+	#[inline(never)]
+	fn planned_frames_missing(&mut self, sent: &mut SentFrames, buf: &mut Vec<u8>) {
+		trace!("PING, as nothing planned fit");
+		buf.write(frame::FrameType::PING);
+		sent.non_retransmits = true;
+		self.stats.frame_tx.ping += 1;
+	}
+
+	/// Whether `path`'s own due acknowledgement in `space_id` fits `room` bytes of frames: its
+	/// newest range at least, which is what it leaves out its oldest to fit as
 	#[cold]
 	#[inline(never)]
 	fn ack_fits(&self, now: Instant, path: R::Path, space_id: SpaceId, room: usize) -> bool {
 		let p = &self.paths[path];
 		let numbers = &p.spaces[space_id];
-		let ranges = numbers.pending_acks.ranges();
 		let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
 		let delay = Self::ack_delay_field(now, numbers);
 		let mut frame = Vec::with_capacity(room.saturating_add(1));
-		match Self::ack_path(path, space_id) {
-			Some(id) => frame::PathAck::encode(id, delay, ranges, ecn, &mut frame),
-			None => frame::Ack::encode(delay, ranges, ecn, false, &mut frame),
+		Self::write_newest_acks(
+			Self::ack_path(path, space_id),
+			delay,
+			numbers.pending_acks.ranges(),
+			ecn,
+			&mut frame,
+			room,
+		)
+	}
+
+	/// Write an ACK, or a PATH_ACK of `path`, of the most of `ranges`, the newest, that end by
+	/// `max_size`, and whether even the newest one did
+	#[cold]
+	#[inline(never)]
+	fn write_newest_acks(
+		path: Option<PathId>,
+		delay: u64,
+		ranges: &crate::range_set::ArrayRangeSet,
+		ecn: Option<&frame::EcnCounts>,
+		buf: &mut Vec<u8>,
+		max_size: usize,
+	) -> bool {
+		let start = buf.len();
+		let write = |keep: usize, buf: &mut Vec<u8>| {
+			let mut newest = crate::range_set::ArrayRangeSet::new();
+			for range in ranges.iter().rev().take(keep) {
+				newest.insert(range);
+			}
+			match path {
+				Some(path) => frame::PathAck::encode(path, delay, &newest, ecn, buf),
+				None => frame::Ack::encode(delay, &newest, ecn, false, buf),
+			}
+			buf.len() <= max_size
+		};
+		// The most that fit, by bisection, as each range adds bytes
+		let (mut fits, mut over) = (0, ranges.len() + 1);
+		while over - fits > 1 {
+			let keep = (fits + over) / 2;
+			let fit = write(keep, buf);
+			buf.truncate(start);
+			match fit {
+				true => fits = keep,
+				false => over = keep,
+			}
 		}
-		frame.len() <= room
+		fits > 0 && write(fits, buf)
 	}
 
 	/// The ACK Delay field for `space`'s acknowledgements now, scaled by the exponent advertised
@@ -5127,7 +5189,8 @@ impl<R: Route> Conn<R> {
 	/// This method assumes ACKs are pending, and should only be called if
 	/// `!PendingAcks::ranges().is_empty()` returns `true`.
 	///
-	/// Receive timestamps leave `reserve` bytes free for the frames that follow.
+	/// Receive timestamps leave `reserve` bytes free for the frames that follow. A 1-RTT ACK, with
+	/// `trim`, leaves out its oldest ranges to fit rather than go missing.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "an associated function, so a caller can lend it disjoint fields of the connection"
@@ -5143,6 +5206,7 @@ impl<R: Route> Conn<R> {
 		stats: &mut FrameStats,
 		max_size: usize,
 		reserve: usize,
+		trim: bool,
 	) {
 		debug_assert!(!space.pending_acks.ranges().is_empty());
 
@@ -5172,8 +5236,17 @@ impl<R: Route> Conn<R> {
 			frame::Ack::encode(delay as _, ranges, ecn, false, buf);
 		}
 		if buf.len() > max_size {
-			// The ACK frame is too large. Remove it.
+			// Too many ranges for the room: the newest that fit go alone (RFC 9000 section 13.2.4),
+			// unless not even the newest does, so a peer's gaps never keep an ACK from its packet
 			buf.truncate(no_acks_len);
+			if !trim || !Self::write_newest_acks(path, delay, ranges, ecn, buf, max_size) {
+				return;
+			}
+			if let Some(log) = timestamps {
+				log.clear();
+			}
+			sent.largest_acked = space.pending_acks.ranges().max();
+			stats.acks += 1;
 			return;
 		}
 		if let Some(log) = timestamps {
@@ -5344,7 +5417,7 @@ impl<R: Route> Conn<R> {
 		self.peer_params.min_ack_delay.is_some()
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
 		self.peer_params.min_ack_delay = None;
 	}
@@ -6512,6 +6585,7 @@ mod tests {
 				&mut FrameStats::default(),
 				room,
 				reserve,
+				false,
 			);
 			assert_eq!(sent.largest_acked, Some(4), "room {room}, reserve {reserve}");
 			assert!(buf.len() <= room, "room {room}, reserve {reserve}");
