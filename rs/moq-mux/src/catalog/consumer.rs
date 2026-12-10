@@ -65,6 +65,7 @@ impl<E: CatalogExt> Consumer<E> {
 /// A catalog subscription awaiting its track: [`Consumer::new`] for a caller that polls.
 pub struct Subscribing<E: CatalogExt> {
 	pending: Pending<E>,
+	skip_unsupported_text: bool,
 }
 
 enum Pending<E: CatalogExt> {
@@ -84,8 +85,16 @@ impl<E: CatalogExt> Subscribing<E> {
 			Ok(track) => Self::track(track, format),
 			Err(err) => Self {
 				pending: Pending::Failed(err.into()),
+				skip_unsupported_text: false,
 			},
 		}
+	}
+
+	/// Leave out a text track of an MSF catalog whose packaging cannot be carried, with a
+	/// warning, where the default fails the catalog. For a reader that does nothing with text.
+	pub fn skip_unsupported_text(mut self) -> Self {
+		self.skip_unsupported_text = true;
+		self
 	}
 
 	/// Subscribe to `track`, the catalog track `format` names.
@@ -94,7 +103,10 @@ impl<E: CatalogExt> Subscribing<E> {
 			CatalogFormat::Hang => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
 			CatalogFormat::Msf => Pending::Msf(track.subscribe(None).into_inner()),
 		};
-		Self { pending }
+		Self {
+			pending,
+			skip_unsupported_text: false,
+		}
 	}
 
 	/// The catalog consumer, once the track subscription is confirmed.
@@ -106,7 +118,8 @@ impl<E: CatalogExt> Subscribing<E> {
 			Pending::Msf(subscribing) => {
 				let track = ready!(subscribing.poll_ok(waiter))?;
 				self.pending = Pending::Done;
-				let inner = State::Msf(super::msf::Consumer::new(track));
+				let inner =
+					State::Msf(super::msf::Consumer::new(track).skip_unsupported_text(self.skip_unsupported_text));
 				return Poll::Ready(Ok(Consumer { inner }));
 			}
 			Pending::Failed(err) => return Poll::Ready(Err(err.clone())),
@@ -143,34 +156,11 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 	type Ext = E;
 
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		self.poll_tracks(waiter, false)
-	}
-}
-
-impl<E: CatalogExt> Consumer<E> {
-	/// Read an audio/video snapshot, keeping catalog extensions and includes. MSF
-	/// tracks outside these roles need no container conversion. Selected renditions
-	/// still undergo the normal validation, including CMAF initialization data.
-	pub fn poll_audio_video(
-		&mut self,
-		waiter: &kio::Waiter,
-	) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		self.poll_tracks(waiter, true)
-	}
-
-	fn poll_tracks(
-		&mut self,
-		waiter: &kio::Waiter,
-		audio_video: bool,
-	) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		let mut next = match &mut self.inner {
+		let next = match &mut self.inner {
 			State::Hang(consumer) => consumer.poll_next(waiter),
-			State::Msf(consumer) => consumer.poll_next_tracks(waiter, audio_video),
+			State::Msf(consumer) => consumer.poll_next(waiter),
 			State::Closed(_) => return Poll::Ready(Ok(None)),
 		};
-		if audio_video && let Poll::Ready(Ok(Some(snapshot))) = &mut next {
-			snapshot.value.text.renditions.clear();
-		}
 		if matches!(&next, Poll::Ready(Ok(None))) {
 			// A follower still needs the format, but no ended subscription or decoder.
 			self.inner = State::Closed(self.format());

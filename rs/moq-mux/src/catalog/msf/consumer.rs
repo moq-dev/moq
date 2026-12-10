@@ -23,6 +23,7 @@ pub struct Consumer<E: CatalogExt = ()> {
 	group: Option<moq_net::group::Consumer>,
 	_ext: PhantomData<E>,
 	mpeg2ts: Vec<moq_msf::Track>,
+	skip_unsupported_text: bool,
 }
 
 impl<E: CatalogExt> Consumer<E> {
@@ -35,7 +36,16 @@ impl<E: CatalogExt> Consumer<E> {
 			group: None,
 			_ext: PhantomData,
 			mpeg2ts: Vec::new(),
+			skip_unsupported_text: false,
 		}
+	}
+
+	/// Leave out a text track whose packaging this reader cannot carry, with a warning, where
+	/// the default fails the catalog. For a reader that does nothing with text: one that passes
+	/// text on must not lose it silently.
+	pub fn skip_unsupported_text(mut self, skip: bool) -> Self {
+		self.skip_unsupported_text = skip;
+		self
 	}
 
 	pub(crate) fn mpeg2ts(&self) -> &[moq_msf::Track] {
@@ -47,14 +57,6 @@ impl<E: CatalogExt> Consumer<E> {
 	/// updates.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		self.poll_next_tracks(waiter, false)
-	}
-
-	pub(in crate::catalog) fn poll_next_tracks(
-		&mut self,
-		waiter: &kio::Waiter,
-		audio_video: bool,
-	) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
@@ -82,12 +84,7 @@ impl<E: CatalogExt> Consumer<E> {
 						.tracks
 						.into_iter()
 						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
-					let base = &self.track.broadcast().path;
-					let catalog = if audio_video {
-						from_msf_tracks(&msf, base, true)
-					} else {
-						from_msf(&msf, base)
-					}?;
+					let catalog = convert(&msf, &self.track.broadcast().path, self.skip_unsupported_text)?;
 					catalog.check_renditions()?;
 					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
 				}
@@ -136,14 +133,17 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// Fields with no representation in `hang::Catalog` (`generated_at`, `is_complete`, `is_live`,
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
 /// dropped.
+#[cfg(test)]
 pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net::Path) -> Result<Catalog<E>> {
-	from_msf_tracks(msf, base, false)
+	convert(msf, base, false)
 }
 
-fn from_msf_tracks<E: CatalogExt>(
+/// [`from_msf`], with a text track of unsupported packaging left out when `skip_unsupported_text`
+/// says so, instead of failing the catalog.
+fn convert<E: CatalogExt>(
 	msf: &moq_msf::Catalog<E>,
 	base: &moq_net::Path,
-	audio_video: bool,
+	skip_unsupported_text: bool,
 ) -> Result<Catalog<E>> {
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
@@ -158,9 +158,6 @@ fn from_msf_tracks<E: CatalogExt>(
 		catalog.audio.renditions.remove(&track.name);
 		catalog.text.renditions.remove(&track.name);
 		groups.remove(&track.name);
-		if audio_video && !matches!(track.role, Some(moq_msf::Role::Video | moq_msf::Role::Audio)) {
-			continue;
-		}
 		let broadcast = track
 			.namespace
 			.as_ref()
@@ -212,7 +209,9 @@ fn from_msf_tracks<E: CatalogExt>(
 				}
 			},
 			moq_msf::Role::Caption | moq_msf::Role::Subtitle => {
-				let mut config = text_config_from_msf(track, &mut init_cache)?;
+				let Some(mut config) = text_config_from_msf(track, &mut init_cache, skip_unsupported_text)? else {
+					continue;
+				};
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
@@ -222,7 +221,9 @@ fn from_msf_tracks<E: CatalogExt>(
 					Some("vtt" | "ttml" | "utf8" | "transcript" | "cea608")
 				) =>
 			{
-				let mut config = text_config_from_msf(track, &mut init_cache)?;
+				let Some(mut config) = text_config_from_msf(track, &mut init_cache, skip_unsupported_text)? else {
+					continue;
+				};
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
@@ -312,12 +313,28 @@ fn legacy_description(track: &moq_msf::Track, init_cache: &mut InitDataCache) ->
 	}
 }
 
-fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<TextConfig> {
-	// A gateway must not silently delete text that its output is expected to preserve.
-	let container = container_from_msf(track, init_cache)?.ok_or_else(|| Error::UnsupportedPackaging {
-		name: track.name.clone(),
-		packaging: track.packaging.to_string(),
-	})?;
+/// `Ok(None)` is a track left out: unsupported packaging, for a reader that asked to skip it.
+fn text_config_from_msf(
+	track: &moq_msf::Track,
+	init_cache: &mut InitDataCache,
+	skip_unsupported: bool,
+) -> Result<Option<TextConfig>> {
+	let Some(container) = container_from_msf(track, init_cache)? else {
+		// A gateway must not silently delete text that its output is expected to preserve.
+		if !skip_unsupported {
+			return Err(Error::UnsupportedPackaging {
+				name: track.name.clone(),
+				packaging: track.packaging.to_string(),
+			}
+			.into());
+		}
+		tracing::warn!(
+			track = %track.name,
+			packaging = %track.packaging,
+			"skipping MSF text track with unsupported packaging",
+		);
+		return Ok(None);
+	};
 	let codec = track
 		.codec
 		.as_deref()
@@ -332,7 +349,7 @@ fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) 
 	config.container = container;
 	config.jitter = track.jitter;
 	config.delay = track.delay;
-	Ok(config)
+	Ok(Some(config))
 }
 
 fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<Option<VideoConfig>> {
@@ -811,6 +828,50 @@ mod test {
 				assert!(matches!(error, crate::Error::Msf(Error::UnsupportedPackaging { .. })));
 			}
 		}
+	}
+
+	/// A reader that asked for it gets the media without the text track it cannot carry.
+	#[test]
+	fn unsupported_text_packaging_is_skipped_on_request_and_the_media_stays() {
+		for packaging in [
+			moq_msf::Packaging::MediaTimeline,
+			moq_msf::Packaging::EventTimeline,
+			moq_msf::Packaging::Unknown("future".into()),
+		] {
+			for role in [
+				moq_msf::Role::Caption,
+				moq_msf::Role::Subtitle,
+				moq_msf::Role::Unknown("commentary".into()),
+			] {
+				let mut track = moq_msf::Track::new("text", packaging.clone());
+				track.role = Some(role);
+				track.codec = Some("vtt".into());
+				let tracks = vec![
+					video_track("video0", moq_msf::Packaging::Legacy, None),
+					audio_track("audio0", moq_msf::Packaging::Loc),
+					track,
+				];
+				let msf = moq_msf::Catalog::<()>::new(tracks);
+				let catalog = convert(&msf, &moq_net::Path::empty(), true).unwrap();
+				assert!(catalog.text.renditions.is_empty());
+				assert!(catalog.video.renditions.contains_key("video0"));
+				assert!(catalog.audio.renditions.contains_key("audio0"));
+				// The default still refuses.
+				assert!(from_msf(&msf, &moq_net::Path::empty()).is_err());
+			}
+		}
+	}
+
+	/// Skipping is for packaging only: a text track that is broken otherwise still fails.
+	#[test]
+	fn a_text_track_without_a_codec_fails_even_when_skipping() {
+		let mut track = moq_msf::Track::new("text", moq_msf::Packaging::Legacy);
+		track.role = Some(moq_msf::Role::Subtitle);
+		let msf = moq_msf::Catalog::<()>::new(vec![track]);
+		assert!(matches!(
+			convert(&msf, &moq_net::Path::empty(), true),
+			Err(crate::Error::Msf(Error::MissingTextCodec(_)))
+		));
 	}
 
 	/// A track with a custom role is text when its codec names a text format, `cea608` included.
