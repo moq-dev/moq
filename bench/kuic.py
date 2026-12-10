@@ -33,13 +33,17 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = 0.01
-# A `*_negotiated` row counts a connection that negotiated multipath, on its own budget rather than
-# ROW_BOUND: it may cost at most this much more than the one-path row of its workload at the head,
-# the row named without `_negotiated`. The maintainer set 8% per packet and 8% per handshake at a
-# path limit of one (moq-dev/moq#11208, 2026-12-09); the path lifecycle proposes the figure for a
-# limit of four.
+# A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, and a
+# `*_negotiated4` row at four, on its own budget rather than ROW_BOUND: it may cost at most this much
+# more than the one-path row of its workload at the head, the row named without the suffix. The
+# maintainer set 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208,
+# 2026-12-09), and 8% per packet at either limit (moq-dev/moq#11206).
 NEGOTIATED_BOUND = 0.08
+# The handshake at a limit of four, which issues a connection ID for each path ID either end may
+# open: the path lifecycle proposes this figure from its counts for the maintainer to set.
+NEGOTIATED_FOUR_HANDSHAKE_BOUND = 0.08
 NEGOTIATED = "_negotiated"
+NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then held to ROW_BOUND.
@@ -282,11 +286,19 @@ def target(name):
 
 
 def one_path(name):
-    """The one-path row a `*_negotiated` row pairs with, or None for any other row:
-    `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
-    `receive.rs::receive_lease_counted_negotiated[read/...]` with `...::receive_lease_counted[read/...]`."""
-    paired = re.sub(f"{NEGOTIATED}(?=\\[|$)", "", name, count=1)
+    """The one-path row a `*_negotiated` or `*_negotiated4` row pairs with, or None for any other
+    row: `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
+    `receive.rs::receive_lease_counted_negotiated4[read/...]` with `...::receive_lease_counted[read/...]`."""
+    paired = NEGOTIATED_SUFFIX.sub("", name, count=1)
     return None if paired == name else paired
+
+
+def negotiated_bound(name):
+    """The budget a negotiated row is held to against its one-path row: the handshake's at a limit
+    of four paths, or the one every other negotiated row shares."""
+    four = NEGOTIATED_SUFFIX.search(name).group(1) == "4"
+    handshake = local(name).startswith("endpoint.rs::endpoint_handshake::")
+    return NEGOTIATED_FOUR_HANDSHAKE_BOUND if four and handshake else NEGOTIATED_BOUND
 
 
 def rows(report, touched):
@@ -320,7 +332,7 @@ def rows(report, touched):
         if row.paired is None or row.paired.head is None:
             raise Refused(f"{row_id(row.name)} has no one-path row {row_id(paired)} at the head to pair with")
         # Compared as a difference, so exactly the budget is inside it.
-        row.miss = row.head - row.paired.head > NEGOTIATED_BOUND * row.paired.head
+        row.miss = row.head - row.paired.head > negotiated_bound(row.name) * row.paired.head
     return result
 
 
@@ -827,7 +839,7 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             ratio = pct(change(r.paired.head, r.head))
             lines.append(
                 f"| {target(r.name)}: {row_id(r.name)} | {r.paired.head} | {r.head} | {ratio} | "
-                f"≤ {pct(NEGOTIATED_BOUND)} | {'**miss**' if r.miss else 'ok'} |"
+                f"≤ {pct(negotiated_bound(r.name))} | {'**miss**' if r.miss else 'ok'} |"
             )
     if sizes:
         lines += ["", "#### Code size (`.text`)", "", "| bench | base | head | change |", "|---|---:|---:|---:|"]
