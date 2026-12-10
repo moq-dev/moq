@@ -441,7 +441,11 @@ mod tests {
 			}
 		}
 		// Every retired incarnation was reported retired, so the watcher's view is the live ladder.
-		let live: Vec<_> = published.iter().filter(|(_, published)| **published).map(|(name, _)| name.as_str()).collect();
+		let live: Vec<_> = published
+			.iter()
+			.filter(|(_, published)| **published)
+			.map(|(name, _)| name.as_str())
+			.collect();
 		assert_eq!(live, ["video/120p.5"]);
 		assert!(published.len() > 1, "the watcher saw retirements");
 

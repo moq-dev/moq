@@ -215,10 +215,13 @@ async fn a_retired_rendition_that_never_encoded_is_pruned() {
 	// Each retirement is one edge, the pruned one included.
 	let mut retired = [cursor.try_next().unwrap(), cursor.try_next().unwrap()];
 	retired.sort_by(|a, b| a.rendition.name().cmp(b.rendition.name()));
-	assert_eq!(retired.map(|update| (update.rendition.name().to_string(), update.encoding, update.published)), [
-		("video/240p".to_string(), false, false),
-		("video/360p".to_string(), false, false),
-	]);
+	assert_eq!(
+		retired.map(|update| (update.rendition.name().to_string(), update.encoding, update.published)),
+		[
+			("video/240p".to_string(), false, false),
+			("video/360p".to_string(), false, false),
+		]
+	);
 	assert!(cursor.try_next().is_none());
 	assert_eq!(cursor.seen.names.keys().collect::<Vec<_>>(), [&busy.name]);
 

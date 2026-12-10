@@ -454,7 +454,12 @@ impl Consumer {
 /// ladder.
 fn next_update(state: &State, seen: &mut Seen) -> Option<Update> {
 	if seen.pruned != state.pruned {
-		while let Some(name) = seen.names.keys().find(|name| !state.ladder.contains_key(*name)).cloned() {
+		while let Some(name) = seen
+			.names
+			.keys()
+			.find(|name| !state.ladder.contains_key(*name))
+			.cloned()
+		{
 			let Some(pruned) = seen.names.remove(&name) else { break };
 			// Pruning needs no frames, so a pruned rendition was never reported encoding.
 			if pruned.published {
