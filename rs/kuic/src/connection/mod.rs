@@ -1340,6 +1340,7 @@ impl<R: Route> Conn<R> {
 			if space_id == SpaceId::Data
 				&& !held && num_datagrams == 1
 				&& let p = &mut self.paths[path]
+				&& !p.responses.is_empty()
 				// Padded to the smallest maximum datagram size only as far as that address's
 				// anti-amplification limit lets (RFC 9000 section 8.2.2), unless it is the 4-tuple
 				// the path left, which validated before
@@ -1382,9 +1383,9 @@ impl<R: Route> Conn<R> {
 			let mut sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
 			// What was planned may not fit the room left, as in a datagram coalescing it, or may
 			// have gone stale: a packet going in flight as ack-eliciting then carries a PING
-			if space_id == SpaceId::Data
+			if buf.len() == payload_start
+				&& space_id == SpaceId::Data
 				&& builder.ack_eliciting
-				&& buf.len() == payload_start
 				&& buf.len() < builder.max_size
 			{
 				self.planned_frames_missing(&mut sent, buf);
@@ -5215,7 +5216,8 @@ impl<R: Route> Conn<R> {
 		let ecn = if receiving_ecn { Some(&space.ecn_counters) } else { None };
 
 		let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
-		let delay = Self::ack_delay_field(now, space);
+		// TODO: This should come from `transport::Config` if that gets configurable.
+		let delay = delay_micros >> TransportParameters::default().ack_delay_exponent.into_inner();
 
 		trace!("ACK {:?}, Delay = {}us", space.pending_acks.ranges(), delay_micros);
 
