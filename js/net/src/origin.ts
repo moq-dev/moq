@@ -2909,11 +2909,12 @@ export class Consumer implements Reader {
 			// A follower takes only a front something announced; a blind answer is for plain handles.
 			const offered = announced && !resolution?.source ? undefined : resolution?.front;
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
+			const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
 				if (front) {
 					alternatesEpoch(resolution?.epoch);
-					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source);
+					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source, carried);
 				} else logical.park();
 				return handle;
 			}
@@ -2926,7 +2927,6 @@ export class Consumer implements Reader {
 				// it. A lite-07 claim carrying a minted identity still moves its table across route
 				// updates and debounces, so it still uses a logical front (without standbys or
 				// mid-serve resubscribe on non-unroutable failures).
-				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 				closeAlternates();
 				const alternates =
 					front && carried && this.#state.standby

@@ -3928,8 +3928,35 @@ test("a minted lite-07 claim uses a logical front and recovers after unroutable 
 	const got = await sub.recvGroup();
 	expect(got?.start).toBe(0n);
 
+	// Replacing the route with a cheaper one of the same minted identity keeps carried = false:
+	// a non-unroutable failure after delivery on the replacement ends the read rather than retrying.
+	const upstream2 = new BroadcastProducer();
+	const track2 = upstream2.createTrack("video");
+	if (!track2) throw new Error("expected track on replacement upstream");
+	const route2 = wireOf(origin).receive(path, {
+		...WireRoute.default,
+		identity: minted,
+		hops: [toHop(11n)],
+		claimed: true,
+		cost: 0n,
+	});
+	void (async () => {
+		for await (const request of route2.requested()) {
+			request.serve(upstream2.consume());
+		}
+	})();
+	await yieldNow();
+	await yieldNow();
+	const group2 = track2.appendGroup(textFrame("1.0", Timestamp.unscaled(1n)));
+	group2.finish();
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	hooks.abortTrack(track2, new StreamError(StreamCode.Cancel));
+	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
+
 	sub.close();
 	handle.close();
+	route2.close();
+	upstream2.close();
 	route.close();
 	upstream.close();
 	origin.close();

@@ -899,33 +899,6 @@ fn a_request_waits_for_a_new_session_to_flush_into_lanes() {
 	);
 }
 
-/// When an already-serving slot advances its epoch, `relane` moves it back to
-/// `Confirm::Waiting` so `poll_forward` waits for the session to confirm the new epoch.
-#[test]
-fn a_new_epoch_slot_waits_for_reconfirmation() {
-	let (node, _clock) = node();
-	let room = cast("room");
-	let publisher = publisher(&node, 1);
-	let _viewer = viewer(&node, 2);
-	let waiter = kio::Waiter::noop();
-
-	announce(&publisher, &room, live(0));
-	assert_eq!(confirm(&publisher), 1);
-	assert_eq!(
-		node.poll_forward(2, None, &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: node.me() }))
-	);
-
-	// Advancing the epoch on an already-serving slot waits until the session lands the new claim.
-	announce(&publisher, &room, live(1));
-	assert!(node.poll_forward(2, None, &room, &waiter).is_pending());
-	assert_eq!(confirm(&publisher), 1);
-	assert_eq!(
-		node.poll_forward(2, None, &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: node.me() }))
-	);
-}
-
 /// A neighbour asks for a claim this node knows only from that neighbour's own copy,
 /// though it now routes to the claim's node another way: a link to it reopened, and its
 /// routes arrive before the claims behind them. The way back to the asker is none, so the

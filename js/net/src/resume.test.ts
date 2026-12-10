@@ -3717,6 +3717,14 @@ test("a minted claim strands on unroutable and asks again once the table moves",
 	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
 	expect(sub.closed.peek()).toBeInstanceOf(StreamError);
 
+	// One-shot track.info() on a minted claim propagates non-unroutable failures at once.
+	const infoReq = wireOf(a).requested();
+	const info = front.consumer.track("other").info();
+	const asked = await infoReq;
+	if (!asked) throw new Error("expected track info request");
+	asked.reject(new StreamError(StreamCode.Cancel));
+	await expect(info).rejects.toBeInstanceOf(StreamError);
+
 	sub.close();
 	front.consumer.close();
 	a.close();

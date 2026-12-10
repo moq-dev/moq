@@ -4479,8 +4479,15 @@ export class Front {
 				// Another route took over before this one answered: ask it instead.
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || hold?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					this.#concluded ||
+					hold?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, hold);
 				continue;
 			} finally {
@@ -4643,8 +4650,15 @@ export class Front {
 					throw refusal;
 				}
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || options?.signal?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					this.#concluded ||
+					options?.signal?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, options?.signal);
 			}
 		}

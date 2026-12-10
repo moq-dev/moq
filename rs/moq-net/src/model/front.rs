@@ -47,12 +47,14 @@ use crate::{Error, clock::Instant, track};
 pub(super) struct Candidate {
 	pub route: u64,
 	pub local: bool,
-	/// Whether a track whose copy failed may be asked for again through the route:
-	/// a carried identity says the answer is the same stream. A minted one names the
-	/// announcement, and the route could answer with whatever stream now wins upstream.
+	/// Whether a track whose copy failed with a non-unroutable transient error may be
+	/// asked for again through the route: a carried identity says the answer is the same
+	/// stream. A minted one names the announcement, so only a lite-07 claim (`claim`)
+	/// strands and asks again on `Unroutable`.
 	pub carried: bool,
 	/// Whether the route is a lite-07 claim, which the route layer keeps in the table
-	/// through its debounce once its session closes; see [`Front::waiting`].
+	/// through its debounce once its session closes (see [`Front::waiting`]) and updates
+	/// in place on route moves, so an `Unroutable` answer strands even when minted.
 	pub claim: bool,
 }
 

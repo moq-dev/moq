@@ -1106,12 +1106,6 @@ impl State {
 					Some(slot) => {
 						slot.stay = Stay::Wanted;
 						if slot.served != served {
-							// A new epoch must be re-confirmed by its session before `forward`
-							// routes requests through it. A refused slot keeps `Confirm::Refused`
-							// so repeated refusals on route updates still count once.
-							if slot.confirm == Confirm::Serving && slot.served.attr.epoch != served.attr.epoch {
-								slot.confirm = Confirm::Waiting;
-							}
 							slot.served = served;
 							outputs.push((session, slot.output(origin, broadcast)));
 						}
@@ -1256,8 +1250,9 @@ impl State {
 				Confirm::Waiting => None,
 			},
 			// A peer's `recv` already moved the router onto `session`, while its `flush` has
-			// yet to open the slot in `lanes`: wait for that flush (and its confirm) rather
-			// than answer unroutable for a claim this node already shows live and available.
+			// yet to open the slot in `lanes`: wait for that flush (which `poll_receive` and
+			// `Stream::drop` always run) rather than answer unroutable for a claim this node
+			// already shows live and available.
 			None if self.redrawn.contains(&claim) || self.rerouted.contains_key(&origin) => None,
 			None => Some(None),
 		}

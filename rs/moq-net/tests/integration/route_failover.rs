@@ -1202,6 +1202,13 @@ async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
 	broadcast.announce().unwrap();
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
+	let resolved = c.consume().request("live", None).await.unwrap();
+	assert!(
+		resolved.info().identity.as_ref().is_some_and(moq_net::Identity::is_minted),
+		"bridged lite-06 broadcast must reach C as a minted identity"
+	);
+	drop(resolved);
+
 	let mut at_c = Watch::new(&c, "live", start);
 	let mut rx = reader(&c, "live", start).await;
 	feed.run(5).await;
