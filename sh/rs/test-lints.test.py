@@ -145,9 +145,14 @@ class TestLints(unittest.TestCase):
             probe, cwd=ROOT, env=dict(base, TOKIO_WORKER_THREADS="6"), text=True, capture_output=True, check=True
         )
         self.assertEqual(result.stdout.strip(), "6")
-        # GitHub Actions leaves TOKIO_WORKER_THREADS unset.
+        # GitHub Actions leaves TOKIO_WORKER_THREADS unset (self-hosted avoids sudo prlimit on Linux).
         result = subprocess.run(
-            probe, cwd=ROOT, env=dict(base, GITHUB_ACTIONS="true"), text=True, capture_output=True, check=True
+            probe,
+            cwd=ROOT,
+            env=dict(base, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="self-hosted"),
+            text=True,
+            capture_output=True,
+            check=True,
         )
         self.assertEqual(result.stdout.strip(), "None")
 
