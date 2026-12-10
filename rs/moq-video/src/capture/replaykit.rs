@@ -5,7 +5,8 @@
 //! [`Surface::PixelBuffer`](crate::frame::Surface::PixelBuffer) with no copy.
 //! The recorder delivers only when the picture changes, so the channel repeats
 //! the last one through a still screen, as ScreenCaptureKit's does on macOS. A
-//! requested frame rate is ignored, as the iOS camera's is.
+//! requested frame rate paces the changes in the channel, which keeps the
+//! newest of those arriving early, since the recorder has no rate to set.
 //!
 //! Pictures arrive upright, sized to the app's orientation when recording
 //! started, which the system holds while it records, so the stream reports no
@@ -81,19 +82,19 @@ pub(super) async fn open(config: &Config, id: Option<&str>) -> Result<Stream, Er
 			"no display with id {id}; iOS captures this app's own screen, the default display"
 		)));
 	}
-	if config.framerate.is_some() {
-		tracing::warn!("framerate is ignored for screen capture on iOS; ReplayKit delivers each change");
-	}
-	let claim = Claim::take().await?;
-
-	// SAFETY: the shared recorder is valid for the life of the process.
-	if !unsafe { RPScreenRecorder::sharedRecorder().isAvailable() } {
+	// Before taking the recorder, since a claim dropped before its start was
+	// issued would wait for that start's answer.
+	if !recorder_available() {
 		return Err(Error::SourceUnavailable(
 			"screen recording is unavailable, such as during AirPlay or a screen mirror".to_string(),
 		));
 	}
+	let claim = Claim::take().await?;
 
-	let chan = FrameChannel::repeating(Duration::ZERO);
+	let chan = match config.framerate {
+		Some(rate) => FrameChannel::paced(Duration::from_secs_f64(1.0 / rate.as_f64())),
+		None => FrameChannel::repeating(Duration::ZERO),
+	};
 	let started = start(chan.clone());
 	let (lifecycle, started) = match kio::clock::timeout(ACCESS_TIMEOUT, started).await {
 		Ok(Ok((lifecycle, result))) => (Some(lifecycle), result),

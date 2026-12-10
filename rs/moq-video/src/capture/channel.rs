@@ -42,6 +42,10 @@ pub(super) struct FrameChannel {
 	/// How long [`recv`](Self::recv) waits for a new frame before repeating the
 	/// last one, or `None` for a source that delivers on its own cadence.
 	repeat: Option<Duration>,
+	/// The least time between frames [`recv`](Self::recv) returns, holding a new
+	/// one until its slot while newer ones replace it, or `None` to return each
+	/// as it comes.
+	spacing: Option<Duration>,
 }
 
 /// The last frame [`recv`](FrameChannel::recv) returned, kept to repeat.
@@ -90,7 +94,7 @@ struct Native {
 
 impl FrameChannel {
 	pub(super) fn new() -> Arc<Self> {
-		Self::build(None)
+		Self::build(None, None)
 	}
 
 	/// A channel for a source that delivers only when its picture changes:
@@ -104,10 +108,20 @@ impl FrameChannel {
 		test
 	))]
 	pub(super) fn repeating(interval: Duration) -> Arc<Self> {
-		Self::build(Some(interval.max(REPEAT)))
+		Self::build(Some(interval.max(REPEAT)), None)
 	}
 
-	fn build(repeat: Option<Duration>) -> Arc<Self> {
+	/// A [repeating](Self::repeating) channel that also returns at most one
+	/// frame per `interval`, for a source that delivers each change as it comes
+	/// and has no rate of its own to set. A change arriving early waits for its
+	/// slot, and a newer one replaces it there, so the last change of a burst
+	/// still goes out.
+	#[cfg(any(ios_capture, test))]
+	pub(super) fn paced(interval: Duration) -> Arc<Self> {
+		Self::build(Some(interval.max(REPEAT)), Some(interval))
+	}
+
+	fn build(repeat: Option<Duration>, spacing: Option<Duration>) -> Arc<Self> {
 		Arc::new(Self {
 			state: Mutex::new(State {
 				frame: None,
@@ -121,6 +135,7 @@ impl FrameChannel {
 			notify: Notify::new(),
 			epoch: Instant::now(),
 			repeat,
+			spacing,
 		})
 	}
 
@@ -277,13 +292,23 @@ impl FrameChannel {
 				if let Some(error) = state.error.take() {
 					return Err(error);
 				}
-				if let Some(frame) = state.frame.take() {
+				// A paced frame waits for its slot, unless the source ended.
+				let slot = match (self.spacing, &state.held) {
+					(Some(spacing), Some(held)) if state.frame.is_some() && !state.closed => {
+						Some(held.at.saturating_add(spacing)).filter(|slot| Instant::now() < *slot)
+					}
+					_ => None,
+				};
+				if slot.is_none()
+					&& let Some(frame) = state.frame.take()
+				{
 					return Ok(Some(self.hold(&mut state, frame)?));
 				}
 				if state.closed {
 					return Ok(None);
 				}
 				match (self.repeat, &mut state.held) {
+					_ if slot.is_some() => slot,
 					(
 						Some(repeat),
 						Some(Held {
@@ -580,6 +605,44 @@ mod tests {
 		}
 		// The last change was at 297 ms, so its repeat waits until 547 ms.
 		assert_eq!(next(&chan).await, (9, 547));
+	}
+
+	/// A paced channel holds a change that comes early until its slot, where a
+	/// newer one replaces it, so a burst's last change goes out, then repeats.
+	#[tokio::test(start_paused = true)]
+	async fn a_paced_channel_keeps_the_last_change_of_a_burst() {
+		let chan = FrameChannel::paced(std::time::Duration::from_millis(100));
+		chan.push(frame(1));
+		assert_eq!(next(&chan).await, (1, 0));
+		tokio::time::advance(std::time::Duration::from_millis(10)).await;
+		chan.push(frame(2));
+		tokio::time::advance(std::time::Duration::from_millis(30)).await;
+		chan.push(frame(3));
+		assert!(
+			quiet(&chan, std::time::Duration::from_millis(50)).await,
+			"returned before its slot"
+		);
+		assert_eq!(next(&chan).await, (3, 40));
+		assert_eq!(
+			kio::clock::Instant::now()
+				.saturating_duration_since(chan.epoch)
+				.as_millis(),
+			100
+		);
+		assert_eq!(chan.skipped(), 1);
+		assert_eq!(next(&chan).await, (3, 350));
+	}
+
+	/// A paced channel that ends still hands over the frame waiting for its slot.
+	#[tokio::test(start_paused = true)]
+	async fn a_paced_channel_hands_over_its_waiting_frame_on_close() {
+		let chan = FrameChannel::paced(std::time::Duration::from_millis(100));
+		chan.push(frame(1));
+		next(&chan).await;
+		chan.push(frame(2));
+		chan.close();
+		assert_eq!(next(&chan).await.0, 2);
+		assert!(chan.recv().await.unwrap().is_none());
 	}
 
 	#[tokio::test(start_paused = true)]
