@@ -24,15 +24,15 @@ Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md).
 
 Scope:
-- All 28 subdirectories under `quest/m3/` **except** `quest/m3/release/` (owned
+- All 29 subdirectories under `quest/m3/` **except** `quest/m3/release/` (owned
   by [release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)):
   `agent`, `agent-instructions`, `c`, `cache-routing`, `ci`, `embedder-slots`,
   `formal-invariants`, `idle-conn-memory`, `interop-green`, `kixel-net`,
   `kuic-cc-sim`, `kuic-perf`, `landing-counts`, `layers`, `obs-moq-video`,
-  `one-port`, `probe`, `qos`, `quic-multipath`, `route-health`, `stats`,
+  `one-port`, `probe`, `proxy`, `qos`, `quic-multipath`, `route-health`, `stats`,
   `transcribe`, `ts-verify`, `unbounded-groups`, `vendor-sync`,
-  `video-frame-drops`, `video-quality`, `webrtc` (`m1` and `m3/proxy` are
-  already retired).
+  `video-frame-drops`, `video-quality`, `webrtc` (`m1` is already retired;
+  `proxy` stays parked/waiting on `kixel.ai` until its `## Waiting` clears).
 
 Concrete placement checks:
 - Read each epic's `README.md` and children before choosing its target

@@ -597,7 +597,7 @@ Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
 - `Features (rs features)`: Features finishes inside its job limit ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
 - `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
-- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): Cache warms once per batch.
+- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [ci-cache-debounce](/quest/0.22.0/ci-cache-debounce.md).
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
 

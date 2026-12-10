@@ -6,7 +6,7 @@ iOS apps using the Swift binding can publish the whole device's screen through a
 
 ## Plan
 
-Imported 2026-12-07 from [moq-dev/moq#11102](https://github.com/moq-dev/moq/issues/11102) (deferred from [moq-dev/moq#10978](https://github.com/moq-dev/moq/pull/10978), where the maintainer explicitly rejected dropping whole-device iOS screen capture). Placed in `0.22.x-later` alongside sibling [Android screen capture via MediaProjection](/quest/0.24/android-screen-capture.md).
+Imported 2026-12-07 from [moq-dev/moq#11102](https://github.com/moq-dev/moq/issues/11102) (deferred from [moq-dev/moq#10978](https://github.com/moq-dev/moq/pull/10978), where the maintainer explicitly rejected dropping whole-device iOS screen capture). Tracked in `0.24` alongside sibling [Android screen capture via MediaProjection](/quest/0.24/android-screen-capture.md) and [mobile-sdk](/quest/0.24/mobile-sdk/README.md).
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [#11102](https://github.com/moq-dev/moq/issues/11102)):
 - ✅ Publish directly inside `RPBroadcastSampleHandler` via `moq-ffi` + VideoToolbox + QUIC with a Swift-to-Rust zero-copy opaque `CVPixelBuffer` shim (rejected: forwarding frames over an App Group IPC ring buffer to the host app).

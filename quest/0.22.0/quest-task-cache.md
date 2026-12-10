@@ -8,7 +8,7 @@ Non-goals: replacing Rust `cargo nextest` / `swole test` execution or retiring R
 
 ## Plan
 
-Promoted out of legacy [adopt-swole-runner](/quest/0.22.0/dev-loops/adopt-swole-runner.md) into `0.22.x` so polyglot task caching is prioritized ahead of `m4` triage.
+Promoted out of [adopt-swole-runner](/quest/0.22.0/dev-loops/adopt-swole-runner.md) so polyglot task caching runs ahead of `m4` triage.
 
 Note: [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md) recorded a 2026-11-26 maintainer decision to wait for smaller pilot repositories to prove `quest.toml` before migrating `moq`'s `sh/dispatch.sh` and workflows; the `Maintainer:` wait below settles whether to lift that hold now.
 
@@ -26,7 +26,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- Maintainer: lift [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md)'s 2026-11-26 hold ("leave migrating `moq`'s workflows and `sh/dispatch.sh` to `quest.toml` until smaller pilot repos prove the contract first") and start migrating `moq`'s non-Rust checks to `quest.toml` in `0.22.x` now?
+- Maintainer: lift [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md)'s 2026-11-26 hold ("leave migrating `moq`'s workflows and `sh/dispatch.sh` to `quest.toml` until smaller pilot repos prove the contract first") and start migrating `moq`'s non-Rust checks to `quest.toml` now?
   - Start `moq` `quest.toml` migration now (Recommended) - `quest test` local caching already ships in the pinned `quest`, and `moq` has the largest polyglot check overhead across the fleet
   - Keep waiting for smaller pilot repos (`rind`, `kixel.ai`) to prove `quest.toml` first - defers `moq` migration until pilot repos confirm the contract in production
 - kixel-ai/quest: ship cross-host task-result sharing ([kixel-ai/quest's `quest/m0/ci/task-cache-remote.md`](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/task-cache-remote.md)) for merge-queue cross-host reuse (local per-host task caching already ships in the pinned `quest`, so `quest.toml` authoring and local adoption can start once the maintainer wait above clears); check that quest and bump the `quest` input in `flake.lock`

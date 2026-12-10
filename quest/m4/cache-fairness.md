@@ -43,7 +43,7 @@ share, before building.
 
 Open, for the design: what keys a tenant, such as the grant root, which
 exists today. Pick the same key as
-broadcast fairness's tenant keying.
+[broadcast fairness's tenant keying](https://github.com/moq-dev/moq/issues/11267).
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge

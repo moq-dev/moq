@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Clean up kixel-net extraction regressions, verify paths, and leaked helpers](/quest/0.22.x/kixel-net-extraction-cleanups.md) - sibling `kixel-net` work
+- [Clean up kixel-net extraction regressions, verify paths, and leaked helpers](/quest/0.22.0/kixel-net-extraction-cleanups.md) - sibling `kixel-net` work

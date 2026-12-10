@@ -19,8 +19,7 @@ order, digits before letters), so finished version directories retire with
   `quest land` currently files merge-queue `flaky/` disables into the first
   milestone in `comparePaths` order (`0`, via
   [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)); move
-  non-release-blocking `flaky/` quests out into `test-flakes-N` in the active
-  fixes and velocity milestone (`0.22.0`). Maintainers file red release-gating suite
+  non-release-blocking `flaky/` quests out of `0` per the flake rule below. Maintainers file red release-gating suite
   blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
   Before queueing any cut, backport, or `release-plz` patch into `release`,
   confirm that `main`'s `quest/0/` holds no quest (see

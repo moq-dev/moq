@@ -7,7 +7,7 @@
 ## Plan
 
 Decided 2026-12-06 (maintainer, `/quest-plan` in [moq-dev/moq#10845](https://github.com/moq-dev/moq/pull/10845)):
-- ✅ Ship native unicast forwarding in `kixel-net`, `@kixel/net`, and `moq-relay` in `0.23` so downstream consumers (`kixel.ai` tunnels, command streams, and future VPNs) stop tunneling TCP/UDP over MoQ tracks and avoid MoQ's live-media paused-credit evictions (rejected: deferring unicast forwarding to `m4`). This decision supersedes both `quest/m3/README.md`'s 2026-11-14 placement of mesh libraries downstream and the `draft-lcurley-moq-socket` rationale in proxy: unicast lives in `rs/kixel-net` (outside MoQ) and starts in this workspace until `kixel-net` is extracted to its own repository.
+- ✅ Ship native unicast forwarding in `kixel-net`, `@kixel/net`, and `moq-relay` in `0.23` so downstream consumers (`kixel.ai` tunnels, command streams, and future VPNs) stop tunneling TCP/UDP over MoQ tracks and avoid MoQ's live-media paused-credit evictions (rejected: deferring unicast forwarding to `m4`). This decision supersedes both `quest/m3/README.md`'s 2026-11-14 placement of mesh libraries downstream and the `draft-lcurley-moq-socket` rationale in [proxy](/quest/m3/proxy/README.md): unicast lives in `rs/kixel-net` (outside MoQ) and starts in this workspace until `kixel-net` is extracted to its own repository.
 - ✅ Keep `stream` and `datagram` as the `kixel-net` wire and API primitive names, reserving `kixel-tcp` and `kixel-udp` for higher-level TCP/UDP proxy layers, because routed streams also carry command stdin/stdout and RPCs and routed datagrams also carry raw IP VPN packets (rejected: naming the wire primitives `kixel-tcp` and `kixel-udp`).
 - ✅ Wire work targets `0.23` in `m3` (gated on `version.json` `phase = "wire"` after the `0.22.0` post-cut re-split).
 
@@ -23,3 +23,7 @@ Public API: `kixel-net` and `@kixel/net` `stream`/`datagram` dial and accept API
 ## Required
 
 - [kixel-00-wip link protocol](/quest/m3/kixel-net/wire.md) - provides the `kixel-00-wip` link, unified auth grants, and service dispatch
+
+## Related
+
+- [Delete the proxied streams epic](/quest/m3/proxy/README.md) - earlier MoQ-layer `PROXY` design whose `moq-socket` rationale this supersedes in `kixel-net`
