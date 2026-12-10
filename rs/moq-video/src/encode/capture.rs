@@ -882,8 +882,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 ) -> Result<(), Error> {
 	let clock = &catalog.clock();
 	let capture = &options.capture;
-	// The turn last written to the catalog, which only a source that reports one sets.
-	let mut rotation: Option<u16> = None;
+	let mut turn = Turn::new(catalog.clone());
 	let on_demand = options.on_demand;
 	// Off demand the captured rendition encodes unwatched, so a late viewer finds the recent past.
 	let retained = (!on_demand).then(|| producers.len() - 1);
@@ -1051,11 +1050,8 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 							latest = Some((seq, std::sync::Arc::new(frame)));
 							// A phone that turned shows its pictures upright once the catalog says
 							// so, written before the frame that first shows the turn is encoded.
-							if let Some(degrees) = camera.rotation()
-								&& rotation != Some(degrees)
-							{
-								publish_rotation(catalog, degrees);
-								rotation = Some(degrees);
+							if let Some(degrees) = camera.rotation() {
+								turn.set(degrees);
 							}
 						}
 					},
@@ -1095,19 +1091,56 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	}
 }
 
-/// Write a capture's clockwise turn to the catalog, as the video's shared
-/// [`rotation`](hang::catalog::Video::rotation), leaving it out when upright.
+/// A capture's clockwise turn in the catalog, as the video's shared
+/// [`rotation`](hang::catalog::Video::rotation), left out when upright. Only a
+/// source that reports a turn writes one. Once the capture ends, the catalog
+/// gets back the rotation it had before, unless something else changed it
+/// since, so a later source on the same catalog does not inherit the turn.
 ///
 /// Best effort: the catalog may be gone while the track runs on, as it is once
 /// the broadcast closes, and the pictures still encode.
-fn publish_rotation<E: CatalogExt>(catalog: &mut moq_mux::catalog::Producer<E>, degrees: u16) {
-	let written = catalog.modify(None).and_then(|mut guard| {
-		guard.video.rotation = (degrees != 0).then_some(f64::from(degrees));
+struct Turn<E: CatalogExt> {
+	catalog: moq_mux::catalog::Producer<E>,
+	/// The rotation before the first write, and the last one written.
+	written: Option<(Option<f64>, Option<f64>)>,
+}
+
+impl<E: CatalogExt> Turn<E> {
+	fn new(catalog: moq_mux::catalog::Producer<E>) -> Self {
+		Self { catalog, written: None }
+	}
+
+	/// Write `degrees`, if it is not already the turn written.
+	fn set(&mut self, degrees: u16) {
+		let rotation = (degrees != 0).then_some(f64::from(degrees));
+		if self.written.is_some_and(|(_, last)| last == rotation) {
+			return;
+		}
+		let before = self.catalog.snapshot().video.rotation;
+		match self.write(rotation) {
+			Ok(()) => {
+				tracing::debug!(degrees, "capture rotation");
+				self.written = Some((self.written.map_or(before, |(before, _)| before), rotation));
+			}
+			Err(err) => tracing::warn!(error = %err, degrees, "capture rotation not written to the catalog"),
+		}
+	}
+
+	fn write(&mut self, rotation: Option<f64>) -> Result<(), moq_mux::Error> {
+		let mut guard = self.catalog.modify(None)?;
+		guard.video.rotation = rotation;
 		guard.commit()
-	});
-	match written {
-		Ok(()) => tracing::debug!(degrees, "capture rotation"),
-		Err(err) => tracing::warn!(error = %err, degrees, "capture rotation not written to the catalog"),
+	}
+}
+
+impl<E: CatalogExt> Drop for Turn<E> {
+	fn drop(&mut self) {
+		if let Some((before, last)) = self.written
+			&& self.catalog.snapshot().video.rotation == last
+			&& let Err(err) = self.write(before)
+		{
+			tracing::debug!(error = %err, "capture rotation not restored");
+		}
 	}
 }
 
@@ -1796,6 +1829,48 @@ mod tests {
 					fixture.finish().await;
 				})
 				.await
+		}
+
+		/// Turn a camera to 90 over a catalog rotated 270, let the application write `edited`
+		/// over it if any, end the capture, and return the rotation left behind.
+		async fn rotation_after_capture(edited: Option<f64>) -> Option<f64> {
+			let mut fixture = Fixture::start(Duration::from_secs(1), kio::clock::wall()).await;
+			let mut set = fixture.catalog.modify(None).unwrap();
+			set.video.rotation = Some(270.0);
+			set.commit().unwrap();
+
+			let mut track = fixture.subscribe().await;
+			let camera = fixture.camera_turning();
+			camera.turn(90.0);
+			camera.push_at(surface(), Instant::now());
+			read(&mut track).await;
+			assert_eq!(fixture.catalog.snapshot().video.rotation, Some(90.0));
+			if let Some(edited) = edited {
+				let mut set = fixture.catalog.modify(None).unwrap();
+				set.video.rotation = Some(edited);
+				set.commit().unwrap();
+			}
+			let (catalog, _) = fixture.finish().await;
+			catalog.snapshot().video.rotation
+		}
+
+		/// A turn a capture wrote leaves with it, so a screen share published next on the same
+		/// catalog does not play sideways.
+		#[tokio::test]
+		async fn an_ended_capture_restores_the_rotation_it_replaced() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(None))
+				.await;
+			assert_eq!(left, Some(270.0));
+		}
+
+		/// A rotation the application wrote after the capture's stays when the capture ends.
+		#[tokio::test]
+		async fn an_ended_capture_keeps_a_later_rotation() {
+			let left = tokio::task::LocalSet::new()
+				.run_until(rotation_after_capture(Some(180.0)))
+				.await;
+			assert_eq!(left, Some(180.0));
 		}
 
 		/// A camera that reports no turn, as every one off iOS does, leaves the catalog's rotation

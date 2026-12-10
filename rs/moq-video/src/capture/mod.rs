@@ -36,9 +36,6 @@ type Keepalive = Box<dyn std::any::Any>;
 
 #[cfg(apple_capture)]
 mod avfoundation;
-/// Frame pacing for sources that deliver faster than asked.
-#[cfg(any(ios_capture, test))]
-mod pace;
 #[cfg(target_os = "macos")]
 mod screencapture;
 #[cfg(apple_capture)]

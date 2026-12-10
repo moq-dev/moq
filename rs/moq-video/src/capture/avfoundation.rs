@@ -190,7 +190,7 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 
 	let configuration = SessionConfiguration::new(&session);
 	#[cfg(target_os = "ios")]
-	if let Some(preset) = preset(&session, config) {
+	if let Some(preset) = preset(&device, &session, config) {
 		unsafe { session.setSessionPreset(preset) };
 	}
 	unsafe {
@@ -209,6 +209,9 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 	let (rotation, upright) = {
 		let rotation = Arc::new(Rotation::default());
 		let upright = Upright::follow(&device, rotation.clone());
+		if upright.is_some() {
+			unrotated(&output);
+		}
 		(upright.is_some().then_some(rotation), upright)
 	};
 	#[cfg(target_os = "macos")]
@@ -262,10 +265,14 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 
 /// The session preset nearest the size `config` asks for, the only way iOS
 /// scales a camera's output: the smallest 16:9 preset at least as tall, or the
-/// largest the session takes. `None` keeps the default preset, the camera's
-/// own high-quality mode.
+/// largest the camera and session both take. `None` keeps the default preset,
+/// the camera's own high-quality mode.
 #[cfg(target_os = "ios")]
-fn preset(session: &AVCaptureSession, config: &Config) -> Option<&'static objc2_av_foundation::AVCaptureSessionPreset> {
+fn preset(
+	device: &AVCaptureDevice,
+	session: &AVCaptureSession,
+	config: &Config,
+) -> Option<&'static objc2_av_foundation::AVCaptureSessionPreset> {
 	use objc2_av_foundation::{
 		AVCaptureSessionPreset1280x720, AVCaptureSessionPreset1920x1080, AVCaptureSessionPreset3840x2160,
 		AVCaptureSessionPresetiFrame960x540,
@@ -282,7 +289,10 @@ fn preset(session: &AVCaptureSession, config: &Config) -> Option<&'static objc2_
 	};
 	let usable: Vec<_> = presets
 		.into_iter()
-		.filter(|(_, preset)| unsafe { session.canSetSessionPreset(preset) })
+		// The session alone takes any preset before the camera joins it.
+		.filter(|(_, preset)| unsafe {
+			device.supportsAVCaptureSessionPreset(preset) && session.canSetSessionPreset(preset)
+		})
 		.collect();
 	preset_for(height, &usable)
 }
@@ -308,6 +318,21 @@ fn preset_for<T: Copy>(height: u32, presets: &[(u32, T)]) -> Option<T> {
 		.find(|(tall, _)| *tall >= height)
 		.or(presets.last())
 		.map(|(_, preset)| *preset)
+}
+
+/// Deliver the camera's pictures unturned, as the sensor sees them, which the
+/// rotation coordinator measures its angle from, rather than at whatever turn
+/// the output's connection starts with. iOS 17+, as the coordinator is.
+#[cfg(target_os = "ios")]
+fn unrotated(output: &AVCaptureVideoDataOutput) {
+	let Some(media) = (unsafe { AVMediaTypeVideo }) else {
+		return;
+	};
+	if let Some(connection) = unsafe { output.connectionWithMediaType(media) }
+		&& unsafe { connection.isVideoRotationAngleSupported(0.0) }
+	{
+		unsafe { connection.setVideoRotationAngle(0.0) };
+	}
 }
 
 /// Follows which way the device is held, through the camera's rotation

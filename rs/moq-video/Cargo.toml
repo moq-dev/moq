@@ -46,6 +46,7 @@ capture = [
     "dep:objc2-av-foundation",
     "dep:objc2-foundation",
     "dep:objc2-replay-kit",
+    "dep:objc2-ui-kit",
 ]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
 # behind a feature because these NDK entry points require API 26, so a consumer
@@ -201,6 +202,12 @@ objc2-replay-kit = { version = "0.3.2", optional = true, default-features = fals
     "RPBroadcastExtension",
     "RPError",
     "RPScreenRecorder",
+] }
+# The app's lifecycle, which ReplayKit's in-app capture pauses and resumes with.
+objc2-ui-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "UIApplication",
+    "UIResponder",
 ] }
 
 [target.'cfg(target_os="linux")'.dependencies]
