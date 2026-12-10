@@ -2297,7 +2297,9 @@ mod tests {
 		let json = r#"{"version":"draft-02","tracks":[
 			{"name":"video0","packaging":"legacy","isLive":true,"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
 			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
-			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle","eventType":"urn:msf:captions:webvtt","lang":"nl","depends":["video0"]}
+			{"name":"video0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["video0"]},
+			{"name":"audio0.timeline","packaging":"mediatimeline","isLive":true,"role":"mediatimeline","mimeType":"application/json","depends":["audio0"]},
+			{"name":"subtitles.op47","packaging":"eventtimeline","isLive":true,"role":"subtitle","eventType":"urn:msf:captions:webvtt","mimeType":"application/json","lang":"nl","depends":["video0"]}
 		]}"#;
 		let _catalog = catalog
 			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
@@ -2322,6 +2324,7 @@ mod tests {
 		assert!(master.contains("video/video0/media.m3u8"), "{master}");
 		assert!(master.contains("audio/audio0/media.m3u8"), "{master}");
 		assert!(!master.contains("subtitles.op47"));
+		assert!(!master.contains(".timeline"));
 	}
 
 	// A broadcast with both catalogs is read from hang, whatever its MSF catalog says.
