@@ -60,8 +60,11 @@ enum Recorder {
 	Idle,
 	/// A stream asked it to start and awaits the answer, such as at the prompt.
 	Starting,
-	/// A stream holds it, started or refused.
+	/// A stream holds it, started.
 	Capturing,
+	/// A stream holds it, but its start was refused, so nothing of ours is
+	/// recording and a drop stops nothing, such as the host app's own recording.
+	Refused,
 	/// Its stream was dropped while the start was still pending, such as at the
 	/// prompt: the start's answer stops it, then turns the flag true.
 	Abandoned(kio::Producer<bool>, kio::Consumer<bool>),
@@ -166,6 +169,9 @@ fn start(chan: Arc<FrameChannel>) -> tokio::sync::oneshot::Receiver<(Lifecycle, 
 					}
 				}
 				_ => {
+					if result.is_err() {
+						*recorder = Recorder::Refused;
+					}
 					drop(recorder);
 					let _ = tx.send((lifecycle, result));
 				}
@@ -413,7 +419,7 @@ impl Claim {
 						*recorder = Recorder::Starting;
 						return Ok(Self);
 					}
-					Recorder::Starting | Recorder::Capturing => {
+					Recorder::Starting | Recorder::Capturing | Recorder::Refused => {
 						return Err(Error::SourceUnavailable(
 							"this app's screen is already being captured".to_string(),
 						));
@@ -441,6 +447,7 @@ impl Drop for Claim {
 				let stopping = done.consume();
 				*recorder = Recorder::Abandoned(done, stopping);
 			}
+			Recorder::Refused => *recorder = Recorder::Idle,
 			_ => {
 				*recorder = Recorder::Stopping(done.consume());
 				drop(recorder);
