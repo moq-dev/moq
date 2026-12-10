@@ -1475,6 +1475,72 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 	}
 }
 
+/// A lite-07 claim carrying a minted identity (bridged from lite-06) still moves its table
+/// across route updates and debounces, so an unroutable answer strands the track and asks
+/// again once the table moves (or at once if the table already moved since the ask), rather
+/// than aborting the track permanently while the claim stays online.
+#[test]
+fn a_minted_claim_strands_and_asks_again_on_unroutable() {
+	let minted_claim = |route| Candidate {
+		route,
+		local: false,
+		carried: false,
+		claim: true,
+	};
+	let same = |superseded| Event::Selected {
+		best: Some(minted_claim(1)),
+		serving_closing: false,
+		superseded,
+	};
+	let refused = || Event::TrackInfo {
+		track: name("video"),
+		source: 100,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable)),
+		retry: None,
+	};
+	let query = [Action::Query {
+		track: name("video"),
+		source: 100,
+	}];
+
+	// Fresh subscribe refused before any move waits, then asks again once the table moves.
+	let mut front = querying(minted_claim(1), 100);
+	assert_actions(front.step(refused()), &[]);
+	assert_actions(front.step(same(false)), &query);
+
+	// Fresh subscribe refused after the table already moved asks again at once.
+	let mut front = querying(minted_claim(1), 100);
+	assert_actions(front.step(same(false)), &[]);
+	assert_actions(front.step(refused()), &query);
+	assert_actions(front.step(refused()), &[]);
+
+	// A copy that delivered and lost its route to Unroutable asks again once the table moves.
+	let mut front = serving(minted_claim(1), 100);
+	assert_actions(front.step(same(false)), &[]);
+	let lost = Event::TrackEnded {
+		track: name("video"),
+		source: 100,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable)),
+		delivered: true,
+	};
+	assert_actions(front.step(lost), &query);
+	assert_actions(front.step(refused()), &[]);
+
+	// Another identity winning the path still ends a refused minted claim.
+	let mut front = querying(minted_claim(1), 100);
+	assert_actions(front.step(refused()), &[]);
+	assert_actions(
+		front.step(same(true)),
+		&[Action::Abort {
+			track: name("video"),
+			err: Error::Stream(crate::StreamError::Unroutable),
+			retry: None,
+		}],
+	);
+}
+
 /// A relay sends the news of a route change and the reset that change caused on different
 /// streams, so the table can move before the loss arrives. A loss after the table moved since
 /// the track asked already has its news, and waiting for another move would wait for good: the

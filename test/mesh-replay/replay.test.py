@@ -343,6 +343,64 @@ class KnownTest(unittest.TestCase):
         self.assertNotIn("began", fresh)
         self.assertNotIn("known", fresh)
 
+    def test_known_build_excuses_only_readers_on_that_relay_build(self):
+        follow_old = replay.Follow(last=5.0)
+        follow_new = replay.Follow(last=5.0)
+        run = SimpleNamespace(
+            script=SimpleNamespace(
+                known=[{"check": "unfed", "kind": "stuck", "event": "roll", "build": "old", "quest": "/q.md"}]
+            ),
+            relays={
+                "old_r": SimpleNamespace(
+                    name="old_r",
+                    build=SimpleNamespace(name="old"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_old}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+                "new_r": SimpleNamespace(
+                    name="new_r",
+                    build=SimpleNamespace(name="new"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_new}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+            },
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        report = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            report,
+            [
+                {"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "old"},
+                {"reader": "new_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"},
+            ],
+            [],
+        )
+        by_reader = {v["items"][0]["reader"]: v for v in report["violations"]}
+        self.assertEqual(by_reader["old_r"]["known"], "/q.md")
+        self.assertNotIn("known", by_reader["new_r"])
+
+        # Carrying the same strand into another event with the same report name keeps its original build.
+        repeat = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            repeat,
+            [{"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"}],
+            [],
+        )
+        self.assertEqual(repeat["violations"][0]["known"], "/q.md")
+
+    def test_known_build_rejected_for_non_unfed_check(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = mesh_file('start = "old"\n[[known]]\ncheck = "shown"\nbuild = "old"\nquest = "/q.md"\n')
+        with self.assertRaisesRegex(ValueError, "unfed"):
+            replay.load_script(script, mesh)
+
 
 class HungryTest(unittest.TestCase):
     """Who `hungry` counts unfed: a's reader follows b's one broadcast, and a publishes none."""

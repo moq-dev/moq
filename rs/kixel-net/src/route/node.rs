@@ -1236,18 +1236,25 @@ impl State {
 		}
 		// The lane of the filing the router followed, not a deeper one of the same claimant
 		// that may be unavailable.
-		let slot = self.router.filed(origin, broadcast, from).and_then(|from| {
-			let claim = claim(from);
-			let slot = self.lanes.get(&claim)?.get(&(origin, session))?;
-			Some((admits(&claim), slot))
-		});
-		match slot {
-			Some((true, slot)) => match slot.confirm {
+		let Some(filing) = self.router.filed(origin, broadcast, from) else {
+			return Some(None);
+		};
+		let claim = claim(filing);
+		if !admits(&claim) {
+			return Some(None);
+		}
+		match self.lanes.get(&claim).and_then(|slots| slots.get(&(origin, session))) {
+			Some(slot) => match slot.confirm {
 				Confirm::Serving if slot.served.available => Some(Some(Via::Route { node: origin })),
 				Confirm::Serving | Confirm::Refused => Some(None),
 				Confirm::Waiting => None,
 			},
-			Some((false, _)) | None => Some(None),
+			// A peer's `recv` already moved the router onto `session`, while its `flush` has
+			// yet to open the slot in `lanes`: wait for that flush (which `poll_receive` and
+			// `Stream::drop` always run) rather than answer unroutable for a claim this node
+			// already shows live and available.
+			None if self.redrawn.contains(&claim) || self.rerouted.contains_key(&origin) => None,
+			None => Some(None),
 		}
 	}
 }
