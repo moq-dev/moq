@@ -853,7 +853,7 @@ impl Connection {
 		route!(&self.inner, c => c.local_max_path_id())
 	}
 
-	/// How many path IDs are retired, and in how many ranges
+	/// How many path IDs are retired, and how many this end keeps as not yet spent
 	pub(crate) fn retired_path_ids(&self) -> (u64, usize) {
 		route!(&self.inner, c => c.retired_path_ids())
 	}

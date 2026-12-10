@@ -1549,8 +1549,8 @@ fn churn_stays_within_the_path_limit() {
 			assert!(!conn.is_closed(), "round {round}: {:?}", conn.error());
 			assert!(conn.paths().len() <= PATHS, "round {round}: {:?}", conn.paths());
 			assert!(conn.path_ids_with_cids() <= PATHS, "round {round}");
-			let (_, ranges) = conn.retired_path_ids();
-			assert!(ranges <= PATHS + 1, "round {round}: {ranges} ranges");
+			let (_, unspent) = conn.retired_path_ids();
+			assert!(unspent <= PATHS, "round {round}: {unspent} unspent path IDs");
 			assert!(conn.unanswered_abandons() <= PATHS as u64, "round {round}");
 			assert!(conn.queued_retirements() <= 50 * PATHS, "round {round}");
 		}

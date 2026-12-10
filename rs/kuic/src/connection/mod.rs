@@ -1627,10 +1627,9 @@ impl<R: Route> Conn<R> {
 			// No keys available for this space
 			return SendableFrames::empty();
 		}
-		// Nor, on a path but 0, any handshake run in it
-		let Some(numbers) = self.paths[path].spaces.get(space_id) else {
-			return SendableFrames::empty();
-		};
+		// The path has the space: only path 0 sends while the handshake's keys are kept
+		// (`Self::sends_on`)
+		let numbers = &self.paths[path].spaces[space_id];
 		let mut can_send = match DATA {
 			true => self.spaces[space_id].can_send(numbers, &self.streams),
 			false => SendableFrames {
@@ -1651,7 +1650,7 @@ impl<R: Route> Conn<R> {
 		match R::many_ref(self) {
 			Some(conn) => SendableFrames {
 				acks: conn.abandoned_acks_due(),
-				other: !conn.route.pending.is_empty(),
+				other: conn.route.pending.due(),
 			},
 			None => SendableFrames::empty(),
 		}
