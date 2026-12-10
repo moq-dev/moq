@@ -414,8 +414,7 @@ fn path_cid_frames_act_as_their_rfc9000_forms() {
 fn max_path_id_below_the_initial_limit_is_refused() {
 	let _guard = subscribe();
 	let (mut pair, config) = pair(ONE, ONE);
-	// `set_server_config` skips the check that refuses a limit over one, so the server advertises
-	// path ID 2 as its initial limit
+	// The server advertises path ID 2 as its initial limit
 	let mut server_config = server_config();
 	with_paths(&mut server_config.transport, NonZeroU8::new(3));
 	pair.server.endpoint.set_server_config(Some(server_config));

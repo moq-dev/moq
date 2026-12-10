@@ -320,8 +320,10 @@ fn open_path_once_connected() {
 	assert!(peek(|waiter| client.poll_handshake_confirmed(waiter)).is_pending());
 	let open = path::Open::new(SECOND, server_addr);
 	assert_eq!(client.open_path(now, open), Ok(PathId(1)));
-	// Nothing goes out on it while the handshake is unconfirmed
-	pair.drive_client();
+	// Nothing goes out on it while the handshake is unconfirmed, as the client's outbound shows
+	// before the pair routes it
+	let now = pair.time;
+	pair.client.drive_outgoing(now);
 	assert!(pair.client.outbound_on.is_empty());
 	pair.drive();
 	let server_ch = *pair.server.connections.keys().next().unwrap();
@@ -528,16 +530,21 @@ fn in_flight_of_an_abandoned_path_arrives_over_another() {
 	let id = open_second(&mut pair, client_ch, server_ch);
 	pair.client_conn_mut(client_ch).set_data_path(id);
 	let start = pair.time;
+	let cut = start.saturating_add(Duration::from_millis(300));
 	let mut abandoned = false;
 	transfer(&mut pair, client_ch, server_ch, 300_000, |pair| {
-		// Midway, path 1 goes down and the client abandons it
-		if !abandoned && pair.time >= start.saturating_add(Duration::from_millis(300)) {
-			abandoned = true;
+		// Midway, path 1 goes down, so what the client sends on it from then on is lost, and a
+		// little later, before its own loss detection could resend it, the client abandons it
+		if pair.time >= cut && pair.extra[0].to_server.loss == 0.0 {
 			pair.extra[0].to_server.loss = 1.0;
 			pair.extra[0].to_client.loss = 1.0;
+		}
+		if !abandoned && pair.time >= cut.saturating_add(Duration::from_millis(30)) {
+			abandoned = true;
 			let now = pair.time;
 			let client = pair.client_conn_mut(client_ch);
 			assert!(client.path_stats(id).unwrap().sent_packets > 50, "data rode path 1");
+			assert_eq!(client.path_stats(id).unwrap().lost_packets, 0, "abandoned before any loss");
 			client.abandon_path(now, id).unwrap();
 			assert_eq!(client.data_path_id(), PathId::ZERO);
 		}
@@ -1427,6 +1434,51 @@ fn path_zero_abandoned_before_confirmation_is_refused() {
 	pair.drive();
 }
 
+/// A path the client opens before the handshake is confirmed sends nothing until it is, even once
+/// it holds a connection ID of the server's: only path 0 has the handshake's packet number spaces
+/// to send in, and only it carries the handshake's packets (RFC 9000 section 9)
+#[test]
+fn nothing_goes_out_on_another_path_before_confirmation() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.add_path(SECOND);
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let now = pair.time;
+	pair.client.receive_only(now, server_addr);
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	// A connection ID for path 1 reaches the client ahead of the HANDSHAKE_DONE
+	let packet = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Data, &new_cid(1, 0));
+	pair.client.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.client.receive_only(now, server_addr);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(peek(|waiter| client.poll_handshake_confirmed(waiter)).is_pending());
+	assert!(client.has_remote_cid(PathId(1)));
+	let open = path::Open::new(SECOND, server_addr);
+	assert_eq!(client.open_path(now, open), Ok(PathId(1)));
+	// What the client sent on path 1, before the pair routes it
+	let now = pair.time;
+	pair.client.drive_outgoing(now);
+	assert!(pair.client.outbound_on.is_empty(), "sent on path 1 before confirmation");
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).close(now, VarInt(42), String::new());
+	// What the client sent on path 1, before the pair routes it
+	let now = pair.time;
+	pair.client.drive_outgoing(now);
+	assert!(pair.client.outbound_on.is_empty(), "sent on path 1 before confirmation");
+	// The close goes on path 0, with the Finished ahead of it
+	pair.drive();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt(42)
+	);
+}
+
 /// A client that closes with a path open but not yet sending, before the handshake is confirmed,
 /// sends its close on path 0 with the Finished ahead of it, and nothing on the other path
 #[test]
@@ -1445,7 +1497,9 @@ fn close_before_confirmation_with_another_path_open() {
 	let open = path::Open::new(SECOND, server_addr);
 	assert_eq!(client.open_path(now, open), Ok(PathId(1)));
 	client.close(now, VarInt(42), String::new());
-	pair.drive_client();
+	// What the client sent on path 1, before the pair routes it
+	let now = pair.time;
+	pair.client.drive_outgoing(now);
 	assert!(pair.client.outbound_on.is_empty(), "nothing on the other path");
 	pair.drive();
 	let server_ch = *pair.server.connections.keys().next().unwrap();
