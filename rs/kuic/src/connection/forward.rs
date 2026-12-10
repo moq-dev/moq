@@ -804,6 +804,11 @@ impl Connection {
 		route!(&self.inner, c => c.app_limited())
 	}
 
+	/// The bytes the bandwidth probe may send now, its credit earned up to `now` as it would be
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		route!(&mut self.inner, c => c.bandwidth_probe_credit(now))
+	}
+
 	/// When each probe packet still in flight was sent, and the streams it resends data of
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> Vec<(Instant, crate::StreamId)> {
 		route!(&self.inner, c => c.bandwidth_probes_in_flight().collect())
@@ -916,6 +921,11 @@ impl Connection {
 	/// When path `id`'s keep-alive timer fires, if it is set
 	pub(crate) fn keep_alive_at(&self, id: crate::path::Id) -> Option<Instant> {
 		route!(&self.inner, c => c.keep_alive_at(id))
+	}
+
+	/// When open path `id`'s own idle timer runs out, if it runs
+	pub(crate) fn path_idle_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.path_idle_at(id))
 	}
 
 	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by

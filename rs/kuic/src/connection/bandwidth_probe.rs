@@ -317,6 +317,15 @@ impl<R: Route> Conn<R> {
 		self.paths[R::data_path(self)].app_limited
 	}
 
+	/// The bytes the probe may send now, its credit earned up to `now` as it would be
+	#[cfg(test)]
+	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
+		let mtu = self.paths[R::data_path(self)].data.current_mtu();
+		let probe = &mut self.bandwidth_probe;
+		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.tokens
+	}
+
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
 		self.paths[R::data_path(self)].spaces[SpaceId::Data]

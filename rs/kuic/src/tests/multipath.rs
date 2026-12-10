@@ -1092,6 +1092,48 @@ fn off_path_datagrams_after_migration_on_the_many_path_route() {
 	off_path_datagrams_after_migration(ONE);
 }
 
+/// Small authenticated packets carrying only a PATH_CHALLENGE, from an address the client never
+/// showed it receives at, draw answers there of no more than three times what came from it, however
+/// many arrive (RFC 9000 section 8.2.2)
+fn off_path_challenges(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let client = pair.client.addr;
+	let elsewhere = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
+	let (mut heard, mut sent) = (0, 0);
+	for token in 0..8 {
+		let mut challenge = vec![0x1a];
+		challenge.extend_from_slice(&[token; 8]);
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &challenge);
+		heard += packet.len() as u64;
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.server.drive(now, elsewhere);
+		sent += sent_to(&mut pair, elsewhere);
+		sent += sent_through_timers(&mut pair, client, elsewhere);
+	}
+	assert_eq!(pair.server_conn_mut(server_ch).is_many(), paths.is_some());
+	assert!(sent > 0, "answered none");
+	assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
+}
+
+/// [`off_path_challenges`] on the one-path route
+#[test]
+fn off_path_challenges_on_one_path() {
+	let _guard = subscribe();
+	off_path_challenges(None);
+}
+
+/// [`off_path_challenges`] on the many-path route
+#[test]
+fn off_path_challenges_on_the_many_path_route() {
+	let _guard = subscribe();
+	off_path_challenges(ONE);
+}
+
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside
 /// the endpoint's first-packet path, which moves the connection there too. TLS cannot send that
 /// datagram, but a peer can, and `Plaintext`'s handshake does: the server's flight needs nothing

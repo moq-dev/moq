@@ -1681,6 +1681,14 @@ impl<R: Route> Conn<R> {
 		self.paths.get(R::path(id)?)?.timers.get(PathTimer::KeepAlive)
 	}
 
+	/// When open path `id`'s own idle timer runs out, if it runs
+	pub(crate) fn path_idle_at(&self, id: PathId) -> Option<Instant> {
+		match R::many_ref(self)?.paths.get(id)?.route.lifecycle {
+			Lifecycle::Open { idle: Idle::At(at) } => Some(at),
+			_ => None,
+		}
+	}
+
 	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
 	pub(crate) fn ack_thresholds(&self, id: PathId) -> Option<(u64, u64)> {
 		Some(
