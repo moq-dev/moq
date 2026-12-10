@@ -23,7 +23,6 @@ use crate::{
 	TransportErrorCode, VarInt, Version,
 	cid_queue::CidQueue,
 	coding::BufMutExt,
-	connection::spaces::LostPacket,
 	crypto::{self, KeyPair, Keys, PacketKey},
 	frame::{self, Close, FrameStruct, NewConnectionId, NewToken},
 	packet::{
@@ -31,7 +30,6 @@ use crate::{
 		PartialDecode, SpaceId,
 	},
 	path::Id as PathId,
-	range_set::ArrayRangeSet,
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
@@ -60,6 +58,7 @@ pub use datagram::Datagrams;
 mod keep_alive;
 
 mod mtud;
+mod multipath;
 pub mod mux;
 
 mod packet_builder;
@@ -77,7 +76,7 @@ use qlog::QlogSink;
 mod rate;
 
 mod route;
-use route::{One, Paths, Route};
+use route::{Many, One, Paths, Route};
 
 mod forward;
 
@@ -163,8 +162,16 @@ pub struct Connection {
 }
 
 /// The connection compiled for its route
+///
+/// The one-path route sits inline, as the drivers hold [`Connection`] by value; the many-path
+/// route is boxed, as only a connection that negotiated multipath pays for it.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the one-path route stays inline (moq-dev/moq#10049): boxing it cost allocator time on seven counted rows"
+)]
 enum Inner {
 	One(Conn<One>),
+	Many(Box<Conn<Many>>),
 }
 
 /// A connection's state and logic, compiled once per [`Route`]
@@ -242,8 +249,6 @@ pub(crate) struct Conn<R: Route> {
 	/// Authenticated 1-RTT packets that arrived before the handshake completed, to be processed
 	/// once it has
 	early_1rtt: Vec<EarlyPacket>,
-	/// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
-	packet_number_filter: PacketNumberFilter,
 
 	//
 	// ACK frequency
@@ -310,6 +315,22 @@ impl<R: Route> Conn<R> {
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
 		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
+		// Drawn in this order, which the packets a connection sends depend on
+		// A small initial key phase size ensures peers that don't handle key updates correctly
+		// fail sooner rather than later. It's okay for both peers to do this, as the first one
+		// to perform an update will reset the other's key phase size in `update_keys`, and a
+		// simultaneous key update by both is just like a regular key update with a really fast
+		// response. Inspired by quic-go's similar behavior of performing the first key update
+		// at the 100th short-header packet.
+		let key_phase_size = rng.random_range(10..1000);
+		let spin_enabled = config.allow_spin && rng.random_ratio(7, 8);
+		#[cfg(test)]
+		let packet_number_filter = match config.deterministic_packet_numbers {
+			false => PacketNumberFilter::new(&mut rng),
+			true => PacketNumberFilter::disabled(),
+		};
+		#[cfg(not(test))]
+		let packet_number_filter = PacketNumberFilter::new(&mut rng);
 		let mut this = Self {
 			route: R::state(),
 			grease_quic_bit,
@@ -317,7 +338,12 @@ impl<R: Route> Conn<R> {
 			crypto,
 			handshake_cid: loc_cid,
 			rem_handshake_cid: rem_cid,
-			paths: R::Paths::new(Path::new(path, R::Spaces::with_handshake(now), R::PathState::new(now))),
+			paths: R::Paths::new(Path::new(
+				path,
+				R::Spaces::with_handshake(now),
+				packet_number_filter,
+				R::PathState::new(now),
+			)),
 			cids: R::Paths::new(Cids {
 				local: CidState::new(
 					local_cid_len,
@@ -332,20 +358,14 @@ impl<R: Route> Conn<R> {
 			state,
 			side: connection_side,
 			key_phase: false,
-			// A small initial key phase size ensures peers that don't handle key updates correctly
-			// fail sooner rather than later. It's okay for both peers to do this, as the first one
-			// to perform an update will reset the other's key phase size in `update_keys`, and a
-			// simultaneous key update by both is just like a regular key update with a really fast
-			// response. Inspired by quic-go's similar behavior of performing the first key update
-			// at the 100th short-header packet.
-			key_phase_size: rng.random_range(10..1000),
+			key_phase_size,
 			peer_params: TransportParameters::default(),
 			orig_rem_cid: rem_cid,
 			initial_dst_cid: init_cid,
 			retry_src_cid: None,
 			endpoint_events: VecDeque::new(),
 			draining_reported: false,
-			spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
+			spin_enabled,
 			spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
 			highest_space: SpaceId::Initial,
 			prev_crypto: None,
@@ -361,13 +381,6 @@ impl<R: Route> Conn<R> {
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
-			#[cfg(test)]
-			packet_number_filter: match config.deterministic_packet_numbers {
-				false => PacketNumberFilter::new(&mut rng),
-				true => PacketNumberFilter::disabled(),
-			},
-			#[cfg(not(test))]
-			packet_number_filter: PacketNumberFilter::new(&mut rng),
 
 			ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
 
@@ -655,7 +668,8 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 
-			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let p = &self.paths[path];
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 			let has_ack_eliciting_data = self.can_send_1rtt(
 				path,
 				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
@@ -766,7 +780,8 @@ impl<R: Route> Conn<R> {
 			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
-			let pn = self.packet_number_filter.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let p = &self.paths[path];
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 
 			// Is there data or a close message to send in this space?
@@ -1531,17 +1546,22 @@ impl<R: Route> Conn<R> {
 		self.paths[path].data.rtt.get() + self.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
 	}
 
-	pub fn handle_event(&mut self, event: ConnectionEvent) {
+	/// Handle an event from the endpoint, returning the rest of a datagram whose packet completed
+	/// the handshake having negotiated multipath, which the many-path route handles
+	pub(crate) fn handle_event(&mut self, event: ConnectionEvent) -> Option<Promote> {
 		use ConnectionEventInner::*;
 		match event.0 {
 			// The endpoint routes this connection only path 0's datagrams as events of their own
 			Datagram(datagram) => self.handle_datagram(R::ZERO, datagram),
-			Other(event) => self.handle_other(*event),
+			Other(event) => {
+				self.handle_other(*event);
+				None
+			}
 		}
 	}
 
 	/// Handle a datagram whose first packet named a connection ID of `path`
-	fn handle_datagram(&mut self, path: R::Path, datagram: DatagramConnectionEvent) {
+	fn handle_datagram(&mut self, path: R::Path, datagram: DatagramConnectionEvent) -> Option<Promote> {
 		let DatagramConnectionEvent {
 			now,
 			arrival,
@@ -1555,37 +1575,59 @@ impl<R: Route> Conn<R> {
 		// and its ACKs would fold the stop into the RTT and so into 3 * PTO.
 		if self.timers.is_expired(Timer::Idle, now) {
 			self.handle_timeout(now);
-			return;
+			return None;
 		}
 		// If this packet could initiate a migration and we're a client or a server that forbids
 		// migration, drop the datagram. This could be relaxed to heuristically permit
 		// NAT-rebinding-like migration.
 		if remote != self.paths[path].data.remote && !self.side.remote_may_migrate() {
 			trace!("discarding packet from unrecognized peer {}", remote);
-			return;
+			return None;
 		}
 
 		let was_anti_amplification_blocked = self.paths[path].data.anti_amplification_blocked(1);
 
+		// The whole datagram counts here once, whichever route reads the packets it coalesces
 		self.stats.udp_rx.datagrams += 1;
-		self.stats.udp_rx.bytes += first_decode.len() as u64;
+		self.stats.udp_rx.bytes += (first_decode.len() + remaining.as_ref().map_or(0, |rest| rest.len())) as u64;
 		let data_len = first_decode.len();
 
 		// Coalesced packets share the datagram's arrival
 		self.arrival = arrival;
-		self.handle_decode(now, path, remote, ecn, first_decode);
+		let step = self.handle_decode(now, path, remote, ecn, first_decode);
 		// The path's current 4-tuple might have changed inside `handle_decode`, since the packet
 		// could have triggered a migration. Make sure the data received is accounted for the most
-		// recent one by reading it after `handle_decode`.
+		// recent one by reading it after `handle_decode`. A datagram from any other address, which
+		// was dropped or answered there, raises no path's anti-amplification limit (RFC 9000
+		// section 8.1). A validated path has no limit, and never will again, so it counts without
+		// asking where the datagram came from.
 		let data = &mut self.paths[path].data;
-		data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
-
-		if let Some(data) = remaining {
-			self.stats.udp_rx.bytes += data.len() as u64;
-			self.handle_coalesced(now, path, remote, ecn, data);
+		let credited = data.validated || data.remote == remote;
+		if credited {
+			data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
 		}
-		self.arrival = None;
 
+		let rest = match step {
+			Step::Promote => Some(remaining),
+			Step::Next => remaining.and_then(|data| self.handle_coalesced(now, path, remote, ecn, data, credited)),
+		};
+		self.arrival = None;
+		if let Some(rest) = rest {
+			return Some(Promote {
+				now,
+				arrival,
+				remote,
+				ecn,
+				rest,
+				was_anti_amplification_blocked,
+			});
+		}
+		self.end_datagram(now, path, was_anti_amplification_blocked);
+		None
+	}
+
+	/// The accounting after a datagram's packets, received on `path`
+	fn end_datagram(&mut self, now: Instant, path: R::Path, was_anti_amplification_blocked: bool) {
 		let p = &mut self.paths[path];
 		self.qlog
 			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
@@ -2087,14 +2129,9 @@ impl<R: Route> Conn<R> {
 			p.data.congestion.on_spurious_loss();
 		}
 
-		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-		let mut newly_acked = ArrayRangeSet::new();
-		for range in ack.iter() {
-			self.packet_number_filter.check_ack(space, range.clone())?;
-			for (pn, _) in self.paths[path].spaces[space].sent_packets.range(range) {
-				newly_acked.insert_one(pn);
-			}
-		}
+		let p = &self.paths[path];
+		let mut newly_acked = crate::range_set::ArrayRangeSet::new();
+		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
 			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
@@ -2302,16 +2339,13 @@ impl<R: Route> Conn<R> {
 			"PTO fired"
 		);
 
-		let count = match self.paths[path].data.in_flight.ack_eliciting {
-			// A PTO when we're not expecting any ACKs must be due to handshake anti-amplification
-			// deadlock preventions
-			0 => {
-				debug_assert!(!self.peer_completed_address_validation());
-				1
-			}
-			// Conventional loss probe
-			_ => 2,
-		};
+		// A PTO with nothing in flight before the peer completed address validation guards
+		// against the handshake anti-amplification deadlock; any other is a conventional loss probe
+		let count =
+			match self.paths[path].data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
+				true => 1,
+				false => 2,
+			};
 		let numbers = &mut self.paths[path].spaces[space];
 		numbers.loss_probes = numbers.loss_probes.saturating_add(count);
 		if space != SpaceId::Data {
@@ -2394,166 +2428,31 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn detect_lost_packets(&mut self, now: Instant, path: R::Path, pn_space: SpaceId, due_to_ack: bool) {
-		let mut lost_packets = Vec::<u64>::new();
-		let mut lost_mtu_probes = [None; 2];
-		// The previous path's probe too, which stays that path's
-		let in_flight_mtu_probes = [
-			self.paths[path].data.mtud.in_flight_mtu_probe(pn_space),
-			self.paths[path]
-				.prev
-				.as_deref()
-				.and_then(|(_, prev)| prev.mtud.in_flight_mtu_probe(pn_space)),
-		];
-		let rtt = self.paths[path].data.rtt.conservative();
-		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
-
-		let largest_acked_packet = self.paths[path].spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = u64::from(self.paths[path].data.reordering);
-		let mut size_of_lost_packets = 0u64;
-
-		// InPersistentCongestion: Determine if all packets in the time period before the newest
-		// lost packet, including the edges, are marked lost. PTO computation must always
-		// include max ACK delay, i.e. operate as if in Data space (see RFC9001 §7.6.1).
+		// PTO computation must always include max ACK delay, i.e. operate as if in Data space (see
+		// RFC9001 §7.6.1).
 		let congestion_period = self
 			.pto(path, SpaceId::Data)
 			.saturating_mul(self.config.persistent_congestion_threshold);
-		let mut persistent_congestion_start: Option<Instant> = None;
-		let mut prev_packet = None;
-		let mut in_persistent_congestion = false;
-
 		let p = &mut self.paths[path];
-		let space = &mut p.spaces[pn_space];
-		space.loss_time = None;
-
-		for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
-			if prev_packet != Some(packet.wrapping_sub(1)) {
-				// An intervening packet was acknowledged
-				persistent_congestion_start = None;
-			}
-
-			// Packets sent before now - loss_delay are deemed lost.
-			// However, we avoid this subtraction as it can panic and there's no
-			// saturating equivalent of this substraction operation with a Duration.
-			let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-			if packet_too_old || largest_acked_packet >= packet + packet_threshold {
-				if let Some(i) = in_flight_mtu_probes.iter().position(|&probe| probe == Some(packet)) {
-					// Lost MTU probes are not included in `lost_packets`, because they should not
-					// trigger a congestion control response
-					lost_mtu_probes[i] = Some(packet);
-				} else {
-					lost_packets.push(packet);
-					size_of_lost_packets += info.size as u64;
-					if info.ack_eliciting && due_to_ack {
-						match persistent_congestion_start {
-							// Two ACK-eliciting packets lost more than congestion_period apart, with no
-							// ACKed packets in between
-							Some(start) if info.time_sent.saturating_duration_since(start) > congestion_period => {
-								in_persistent_congestion = true;
-							}
-							// Persistent congestion must start after the first RTT sample
-							None if p
-								.data
-								.first_packet_after_rtt_sample
-								.is_some_and(|x| x < (pn_space, packet)) =>
-							{
-								persistent_congestion_start = Some(info.time_sent);
-							}
-							_ => {}
-						}
-					}
-				}
-			} else {
-				let next_loss_time = info.time_sent.saturating_add(loss_delay);
-				space.loss_time = Some(space.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
-				persistent_congestion_start = None;
-			}
-
-			prev_packet = Some(packet);
-		}
-
-		p.drain_lost(now, pn_space);
-
-		// OnPacketsLost
-		if !lost_packets.is_empty() {
-			let mut lost = Vec::new();
-			self.paths[path].stats.lost_packets += lost_packets.len() as u64;
-			self.paths[path].stats.lost_bytes += size_of_lost_packets;
-			trace!("packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
-
-			for &packet in &lost_packets {
-				let info = self.paths[path].spaces[pn_space].sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
-				// A packet from another path carries another controller's state. While the path
-				// validates, its controller hears no loss, as it hears no ACK (see
-				// `on_packet_acked`): losses alone read as a path that delivers nothing.
-				let generation = self.paths[path].data.generation();
-				let state = info
-					.congestion
-					.filter(|_| self.paths[path].data.challenge.is_none() && info.path_generation == generation);
-				if let Some(state) = state {
-					lost.push(congestion::Lost::new(info.time_sent, info.size, state));
-				}
-				self.qlog
-					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.orig_rem_cid);
-
-				self.paths[path].remove_in_flight(&info);
-				// A probe's duplicates leave the loss of their data to the originals
-				if !info.bandwidth_probe {
-					for frame in info.stream_frames {
-						self.streams.retransmit(frame);
-					}
-				}
-				if pn_space == SpaceId::Data {
-					self.ack_frequency.on_lost(R::id(path), packet);
-				}
-				self.spaces[pn_space].pending |= info.retransmits;
-				// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
-				self.paths[path]
-					.sent_data(info.path_generation)
-					.mtud
-					.on_non_probe_lost(pn_space, packet, info.size);
-
-				self.paths[path].spaces[pn_space].lost_packets.insert(
-					packet,
-					LostPacket {
-						time_sent: info.time_sent,
-						ecn_path: info.ecn.then_some(info.path_generation),
-						congestion_path: state.is_some().then_some(generation),
-					},
-				);
-			}
-
-			let p = &mut self.paths[path];
-			if p.data.mtud.black_hole_detected(now) {
-				p.stats.black_holes_detected += 1;
-				p.data.congestion.on_mtu_update(p.data.mtud.current_mtu());
-				self.datagrams().drop_oversized();
-			}
-			// The previous path's losses close their burst there, and judge only its own MTU
-			let p = &mut self.paths[path];
-			if let Some((_, prev)) = p.prev.as_deref_mut()
-				&& prev.mtud.black_hole_detected(now)
-			{
-				p.stats.black_holes_detected += 1;
-				prev.congestion.on_mtu_update(prev.mtud.current_mtu());
-			}
-
-			// Don't apply congestion penalty for lost ack-only packets
-			if !lost.is_empty() {
-				p.stats.congestion_events += 1;
-				let mut event = congestion::Loss::new(now, &lost, p.data.in_flight.bytes);
-				event.persistent = in_persistent_congestion;
-				p.data.delivery.on_loss(&event);
-				p.data.congestion.on_loss(event, &p.data.delivery);
-			}
-		}
-
-		// Handle a lost MTU probe
-		for packet in lost_mtu_probes.into_iter().flatten() {
-			let p = &mut self.paths[path];
-			let info = p.spaces[SpaceId::Data].sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
-			p.remove_in_flight(&info);
-			p.sent_data(info.path_generation).mtud.on_probe_lost();
-			self.paths[path].stats.lost_plpmtud_probes += 1;
+		let black_hole = detect_lost_packets(LossContext {
+			now,
+			space_id: pn_space,
+			due_to_ack,
+			congestion_period,
+			time_threshold: self.config.time_threshold,
+			path: R::id(path),
+			space: &mut p.spaces[pn_space],
+			data: &mut p.data,
+			prev: p.prev.as_deref_mut().map(|(_, prev)| prev),
+			stats: &mut p.stats,
+			pending: &mut self.spaces[pn_space].pending,
+			streams: &mut self.streams,
+			ack_frequency: &mut self.ack_frequency,
+			qlog: &self.qlog,
+			orig_rem_cid: self.orig_rem_cid,
+		});
+		if black_hole {
+			self.datagrams().drop_oversized();
 		}
 	}
 
@@ -2569,17 +2468,21 @@ impl<R: Route> Conn<R> {
 		let backoff = 2u32.pow(self.paths[path].pto_count.min(MAX_BACKOFF_EXPONENT));
 		let mut duration = self.paths[path].data.rtt.pto_base() * backoff;
 
-		if self.paths[path].data.in_flight.ack_eliciting == 0 {
-			debug_assert!(!self.peer_completed_address_validation());
+		let spaces = &self.paths[path].spaces;
+		// A client with nothing in flight arms a PTO while the server may be held by its
+		// anti-amplification limit (RFC 9002 section 6.2.2.1), which ends once the server
+		// validated its address. The path still holds the handshake's spaces until then.
+		if self.paths[path].data.in_flight.ack_eliciting == 0 && !self.peer_completed_address_validation() {
 			let space = match self.highest_space {
 				SpaceId::Handshake => SpaceId::Handshake,
 				_ => SpaceId::Initial,
 			};
-			return Some((now.saturating_add(duration), space));
+			if spaces.has(space) {
+				return Some((now.saturating_add(duration), space));
+			}
 		}
 
 		let mut result = None;
-		let spaces = &self.paths[path].spaces;
 		for space in SpaceId::iter().filter(|&space| spaces.has(space)) {
 			if !spaces[space].has_in_flight() {
 				continue;
@@ -2728,6 +2631,11 @@ impl<R: Route> Conn<R> {
 			self.reset_idle_timeout(now, space_id);
 			self.permit_idle_reset = true;
 		}
+		let Some(packet) = packet else {
+			return;
+		};
+		// ECN counts are kept per packet number space (RFC 9000 section 13.4.1), which a Retry or
+		// Version Negotiation packet has none of, and, unprotected, could come from anyone
 		self.paths[path].receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
 			let space = &mut self.paths[path].spaces[space_id];
@@ -2737,10 +2645,6 @@ impl<R: Route> Conn<R> {
 				space.pending_acks.set_immediate_ack_required();
 			}
 		}
-
-		let Some(packet) = packet else {
-			return;
-		};
 		if self.side.is_server() && self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
 			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
 			self.discard_space(now, SpaceId::Initial);
@@ -2935,7 +2839,7 @@ impl<R: Route> Conn<R> {
 		packet_number: u64,
 		packet: InitialPacket,
 		remaining: Option<BytesMut>,
-	) -> Result<(), Error> {
+	) -> Result<Option<Promote>, Error> {
 		let span = trace_span!("first recv");
 		let _guard = span.enter();
 		debug_assert!(self.side.is_server());
@@ -2965,15 +2869,27 @@ impl<R: Route> Conn<R> {
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
 		self.finish_packet(now, path, remote, Ok(()), false, false);
-		if let Some(data) = remaining {
-			self.handle_coalesced(now, path, remote, ecn, data);
+		// A packet coalesced behind may complete the handshake, as a peer's Finished can, which
+		// moves the connection with the rest of the datagram. The path took this datagram's
+		// address, so all of it counts.
+		if let Some(data) = remaining
+			&& let Some(rest) = self.handle_coalesced(now, path, remote, ecn, data, true)
+		{
+			return Ok(Some(Promote {
+				now,
+				arrival: None,
+				remote,
+				ecn,
+				rest,
+				was_anti_amplification_blocked: false,
+			}));
 		}
 
 		let p = &mut self.paths[path];
 		self.qlog
 			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
 
-		Ok(())
+		Ok(None)
 	}
 
 	fn read_crypto(
@@ -3111,6 +3027,12 @@ impl<R: Route> Conn<R> {
 		self.set_loss_detection_timer(now, path)
 	}
 
+	/// Handle the packets coalesced after a datagram's first, returning what follows the one that
+	/// completed the handshake having negotiated multipath, which the many-path route handles
+	///
+	/// `credited` is whether the datagram's bytes count toward the path's anti-amplification
+	/// limit: whether it came from the path's address, after any migration its first packet made,
+	/// while the path still has a limit.
 	fn handle_coalesced(
 		&mut self,
 		now: Instant,
@@ -3118,8 +3040,11 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		data: BytesMut,
-	) {
-		self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
+		credited: bool,
+	) -> Option<Option<BytesMut>> {
+		if credited {
+			self.paths[path].data.total_recvd = self.paths[path].data.total_recvd.saturating_add(data.len() as u64);
+		}
 		let mut remaining = Some(data);
 		while let Some(data) = remaining {
 			match PartialDecode::new(
@@ -3129,14 +3054,22 @@ impl<R: Route> Conn<R> {
 			) {
 				Ok((partial_decode, rest)) => {
 					remaining = rest;
-					self.handle_decode(now, path, remote, ecn, partial_decode);
+					if let Step::Promote = self.handle_decode(now, path, remote, ecn, partial_decode) {
+						// What follows counts once the new route reads it
+						if credited && let Some(tail) = &remaining {
+							let data = &mut self.paths[path].data;
+							data.total_recvd = data.total_recvd.saturating_sub(tail.len() as u64);
+						}
+						return Some(remaining);
+					}
 				}
 				Err(e) => {
 					trace!("malformed header: {}", e);
-					return;
+					return None;
 				}
 			}
 		}
+		None
 	}
 
 	fn handle_decode(
@@ -3146,7 +3079,7 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		partial_decode: PartialDecode,
-	) {
+	) -> Step {
 		// A server's Handshake or 1-RTT packet before its ServerHello means an Initial of its was
 		// lost
 		if self.side.is_client()
@@ -3157,10 +3090,9 @@ impl<R: Route> Conn<R> {
 		{
 			self.recover_crypto_early(now, path, Missing::Theirs);
 		}
-		if let Some(decoded) =
-			packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path))
-		{
-			self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset);
+		match packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path)) {
+			Some(decoded) => self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset),
+			None => Step::Next,
 		}
 	}
 
@@ -3172,7 +3104,7 @@ impl<R: Route> Conn<R> {
 		ecn: Option<EcnCodepoint>,
 		packet: Option<Packet>,
 		stateless_reset: bool,
-	) {
+	) -> Step {
 		self.stats.udp_rx.ios += 1;
 		if let Some(packet) = &packet {
 			trace!(
@@ -3186,9 +3118,10 @@ impl<R: Route> Conn<R> {
 
 		if self.is_handshaking() && remote != self.paths[path].data.remote {
 			debug!("discarding packet with unexpected remote during handshake");
-			return;
+			return Step::Next;
 		}
 
+		let handshaking = self.state.is_handshake();
 		let was_closed = self.state.is_closed();
 		let was_drained = self.state.is_drained();
 
@@ -3220,7 +3153,7 @@ impl<R: Route> Conn<R> {
 				if self.authentication_failures > integrity_limit {
 					Err(TransportError::AEAD_LIMIT_REACHED("integrity limit violated").into())
 				} else {
-					return;
+					return Step::Next;
 				}
 			}
 			Ok((packet, number)) => {
@@ -3233,7 +3166,7 @@ impl<R: Route> Conn<R> {
 				let is_duplicate = |n| self.paths[path].spaces[packet.header.space()].dedup.insert(n);
 				if number.is_some_and(is_duplicate) {
 					debug!("discarding possible duplicate packet");
-					return;
+					return Step::Next;
 				} else if self.state.is_handshake() && packet.header.is_short() {
 					// A server has 1-RTT keys before the handshake completes, but must not
 					// process 1-RTT packets until it does (RFC 9001 section 5.7). A client's
@@ -3258,7 +3191,7 @@ impl<R: Route> Conn<R> {
 					} else {
 						trace!("dropping short packet during handshake");
 					}
-					return;
+					return Step::Next;
 				} else {
 					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
 						&& let State::Handshake(hs) = &self.state
@@ -3269,7 +3202,7 @@ impl<R: Route> Conn<R> {
 						// packets can be spoofed, so we discard rather than killing the
 						// connection.
 						warn!("discarding Initial with invalid retry token");
-						return;
+						return Step::Next;
 					}
 
 					self.process_authenticated_packet(now, path, remote, ecn, number, packet)
@@ -3279,27 +3212,89 @@ impl<R: Route> Conn<R> {
 
 		self.finish_packet(now, path, remote, result, was_closed, was_drained);
 
-		if !self.state.is_handshake() {
-			// The handshake is over. Process the 1-RTT packets that arrived during it, in order.
-			for early in mem::take(&mut self.early_1rtt) {
-				if self.state.is_closed() {
-					break;
+		// The handshake completed on this packet, which is authenticated: the one place a
+		// connection becomes established
+		if handshaking && !self.state.is_handshake() {
+			if self.state.is_established() && self.negotiated_multipath() {
+				match R::many(self) {
+					// The rest waits for the many-path route, so this one never sees a multipath frame
+					None => return Step::Promote,
+					Some(conn) => conn.start_multipath(),
 				}
-				let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
-				trace!("processing short packet buffered during handshake");
-				let was_closed = self.state.is_closed();
-				let was_drained = self.state.is_drained();
-				let result = self.process_authenticated_packet(
-					now,
-					path,
-					early.remote,
-					early.ecn,
-					Some(early.number),
-					early.packet,
-				);
-				self.finish_packet(now, path, early.remote, result, was_closed, was_drained);
 			}
+			self.replay_early_1rtt(now);
 		}
+		Step::Next
+	}
+
+	/// Process the 1-RTT packets that arrived during the handshake, in order, now it is over
+	fn replay_early_1rtt(&mut self, now: Instant) {
+		for early in mem::take(&mut self.early_1rtt) {
+			if self.state.is_closed() {
+				break;
+			}
+			let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
+			trace!("processing short packet buffered during handshake");
+			let was_closed = self.state.is_closed();
+			let was_drained = self.state.is_drained();
+			// Only path 0 runs during the handshake
+			let result = self.process_authenticated_packet(
+				now,
+				R::ZERO,
+				early.remote,
+				early.ecn,
+				Some(early.number),
+				early.packet,
+			);
+			self.finish_packet(now, R::ZERO, early.remote, result, was_closed, was_drained);
+		}
+	}
+
+	/// Whether both ends set a path limit, so the connection runs the many-path route once the
+	/// handshake completes
+	fn negotiated_multipath(&self) -> bool {
+		self.config.max_paths.is_some() && self.peer_params.initial_max_path_id.is_some()
+	}
+
+	/// Whether RFC 10069's frames decode, which they do once the extension started
+	#[inline(always)]
+	fn multipath_frames(&self) -> bool {
+		R::many_ref(self).is_some_and(|conn| conn.route.multipath.is_some())
+	}
+
+	/// The path a frame names, which only decodes on the many-path route
+	fn path_named(&self, id: VarInt) -> Result<R::Path, TransportError> {
+		let conn = R::many_ref(self).ok_or(TransportError::PROTOCOL_VIOLATION("multipath frame without multipath"))?;
+		Ok(R::path(conn.frame_path(id)?).expect("the many-path route names every path"))
+	}
+
+	/// The connection a multipath frame arrived on, which only decodes on the many-path route
+	fn multipath_conn(conn: Option<&mut Conn<Many>>) -> Result<&mut Conn<Many>, TransportError> {
+		conn.ok_or(TransportError::PROTOCOL_VIOLATION("multipath frame without multipath"))
+	}
+
+	/// Handle what a datagram held past the packet that completed the handshake, now the
+	/// connection moved to this route, finishing as [`Self::handle_datagram`] would have
+	pub(crate) fn resume(&mut self, promote: Promote) {
+		let Promote {
+			now,
+			arrival,
+			remote,
+			ecn,
+			rest,
+			was_anti_amplification_blocked,
+		} = promote;
+		// Coalesced packets share the datagram's arrival, as the buffered ones handled with it do
+		self.arrival = arrival;
+		self.replay_early_1rtt(now);
+		if let Some(data) = rest {
+			// The packet that completed the handshake came from path 0's address, as the
+			// handshake accepts no other
+			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data, true);
+			debug_assert!(promoted.is_none(), "the handshake completes once");
+		}
+		self.arrival = None;
+		self.end_datagram(now, R::ZERO, was_anti_amplification_blocked);
 	}
 
 	/// Process a packet that has been decrypted and authenticated
@@ -3417,7 +3412,7 @@ impl<R: Route> Conn<R> {
 			}
 			State::Closed(closed) => {
 				let send_close = closed.send_close;
-				for result in frame::Iter::new(packet.payload.freeze(), false)? {
+				for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 					let frame = match result {
 						Ok(frame) => frame,
 						Err(err) => {
@@ -3642,7 +3637,9 @@ impl<R: Route> Conn<R> {
 		let read = self.spaces[space].crypto_stream.bytes_read();
 		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
-		for result in frame::Iter::new(packet.payload.freeze(), false)? {
+		// RFC 10069 section 4 refuses its frames outside 1-RTT packets: decoded, they fall to the
+		// catch-all below, rather than read as unknown types
+		for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 			let frame = result?;
 			let span = match frame {
 				Frame::Padding => continue,
@@ -3728,7 +3725,7 @@ impl<R: Route> Conn<R> {
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload, false)?;
+		let mut frames = frame::Iter::new(payload, self.multipath_frames())?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
 			let span = match frame {
@@ -3779,7 +3776,8 @@ impl<R: Route> Conn<R> {
 					{
 						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
 					}
-					self.on_ack_received(now, path, SpaceId::Data, ack)?;
+					// Path 0's, whichever path it came on (RFC 10069 section 2.3)
+					self.on_ack_received(now, R::ZERO, SpaceId::Data, ack)?;
 				}
 				Frame::Padding | Frame::Ping => {}
 				Frame::Close(reason) => {
@@ -3847,16 +3845,27 @@ impl<R: Route> Conn<R> {
 							.push((id, reliable_size));
 					}
 				}
-				Frame::RetireConnectionId(frame::RetireConnectionId { path: None, sequence }) => {
-					self.received_retire_cid(now, R::ZERO, sequence)?;
+				// RFC 10069's PATH_ forms name the path, which ours never do for path 0 but a peer's
+				// may; the RFC 9000 forms are path 0's (section 3.2)
+				Frame::RetireConnectionId(frame::RetireConnectionId { path, sequence }) => {
+					let retired = match path {
+						None => R::ZERO,
+						Some(id) => self.path_named(id)?,
+					};
+					self.received_retire_cid(now, retired, sequence)?;
 				}
-				Frame::NewConnectionId(frame @ NewConnectionId { path: None, .. }) => {
+				Frame::NewConnectionId(frame) => {
 					trace!(
+						path = ?frame.path,
 						sequence = frame.sequence,
 						id = %frame.id,
 						retire_prior_to = frame.retire_prior_to,
 					);
-					self.received_new_cid(R::ZERO, frame)?;
+					let issued = match frame.path {
+						None => R::ZERO,
+						Some(id) => self.path_named(id)?,
+					};
+					self.received_new_cid(issued, frame)?;
 				}
 				Frame::NewToken(NewToken { token }) => {
 					let ConnectionSide::Client {
@@ -3874,23 +3883,20 @@ impl<R: Route> Conn<R> {
 					token_store.insert(server_name, token);
 				}
 				Frame::Datagram(datagram) => {
+					// Refused before the rate cap is asked, which would otherwise drop it as if
+					// lost once spent (RFC 9221 section 3)
+					let Some(window) = self.config.datagram.receive_buffer else {
+						return Err(TransportError::PROTOCOL_VIOLATION("unexpected DATAGRAM frame"));
+					};
 					// The transport parameter limits the encoded frame size, not its heap usage.
-					if self
-						.config
-						.datagram
-						.receive_buffer
-						.is_some_and(|window| frame_size > window.min(u16::MAX.into()))
-					{
+					if frame_size > window.min(u16::MAX.into()) {
 						return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
 					}
 					if !self.streams.admit_datagram(datagram.data.len()) {
 						debug!("dropping datagram past the receive rate cap");
 						continue;
 					}
-					if self
-						.datagrams
-						.received(datagram, &self.config.datagram.receive_buffer)?
-					{
+					if self.datagrams.received(&datagram.data, window) {
 						self.streams.waits.wake_datagram();
 					}
 				}
@@ -3934,18 +3940,45 @@ impl<R: Route> Conn<R> {
 					self.streams.waits.confirmed();
 					trace!("handshake confirmed");
 				}
-				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
-				// matching it (see `Frame`).
-				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
-				Frame::PathAbandon(_)
-				| Frame::PathStatus(_)
-				| Frame::MaxPathId(_)
-				| Frame::PathsBlocked(_)
-				| Frame::PathCidsBlocked { .. }
-				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
-				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					return Err(multipath_frame(frame.ty()));
+				// `frame::Iter` decodes RFC 10069's frames only on a connection that negotiated
+				// multipath, which runs the many-path route by then. PATH_ACK needs dropping, so its
+				// arm moves it out (see `Frame`).
+				Frame::PathAck(ack) => {
+					// Its receive timestamps, like an ACK's, only to an end that asked for them, and
+					// no more than it asked for. Their deltas are dropped until per-path timestamps
+					// land.
+					if let Some(count) = ack.timestamps {
+						let Some(max) = self.config.receive_timestamps else {
+							return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
+						};
+						if count > max.get() {
+							return Err(TransportError::PROTOCOL_VIOLATION("too many receive timestamps"));
+						}
+					}
+					let acked = self.path_named(ack.path)?;
+					self.on_ack_received(now, acked, SpaceId::Data, ack.into())?;
+				}
+				Frame::PathAbandon(frame) => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let abandoned = conn.frame_path(frame.path)?;
+					conn.received_path_abandon(abandoned)?;
+				}
+				Frame::PathStatus(frame) => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let path = conn.frame_path(frame.path)?;
+					conn.received_path_status(path, frame.sequence, frame.status);
+				}
+				Frame::MaxPathId(max) => Self::multipath_conn(R::many(self))?.received_max_path_id(max)?,
+				Frame::PathsBlocked(max) => {
+					// Informational: this end raises its limit as the path lifecycle frees paths,
+					// whatever the peer asks (RFC 10069 section 4.7)
+					Self::multipath_conn(R::many(self))?.frame_path(max)?;
+					debug!(%max, "peer is blocked opening paths");
+				}
+				Frame::PathCidsBlocked { path: blocked, next } => {
+					let conn = Self::multipath_conn(R::many(self))?;
+					let blocked = conn.frame_path(blocked)?;
+					conn.received_path_cids_blocked(blocked, next)?;
 				}
 			}
 		}
@@ -4154,6 +4187,10 @@ impl<R: Route> Conn<R> {
 		self.paths[path]
 			.timers
 			.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
+		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
+		// datagram that moved here, it stops until a send there arms it again.
+		self.set_loss_detection_timer(now, path);
 	}
 
 	/// Return to the path the peer left, abandoning the unvalidated ones it moved to
@@ -4684,6 +4721,16 @@ impl<R: Route> Conn<R> {
 		{
 			return Err(TransportError::TRANSPORT_PARAMETER_ERROR("CID authentication failure"));
 		}
+		// RFC 10069 section 2.1: paths need connection IDs to tell them apart. An end that keeps
+		// one path ignores the parameter, as it would any unknown one.
+		if self.config.max_paths.is_some()
+			&& params.initial_max_path_id.is_some()
+			&& params.initial_src_cid.is_none_or(|cid| cid.is_empty())
+		{
+			return Err(TransportError::PROTOCOL_VIOLATION(
+				"initial_max_path_id with an empty connection ID",
+			));
+		}
 
 		self.set_peer_params(params);
 
@@ -4850,8 +4897,8 @@ impl<R: Route> Conn<R> {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn largest_received(&self, space: SpaceId) -> u64 {
-		self.paths[R::data_path(self)].spaces[space].rx_packet
+	pub(crate) fn largest_received(&self, space: SpaceId) -> Option<u64> {
+		Some(self.paths[R::data_path(self)].spaces.get(space)?.rx_packet)
 	}
 
 	#[cfg(test)]
@@ -4930,7 +4977,9 @@ impl<R: Route> Conn<R> {
 			window: self.paths[path].data.congestion.window(),
 			in_flight: self.paths[path].data.in_flight.bytes,
 			probing: self.paths[path].keep_alive_probe
-				|| SpaceId::iter().any(|space| self.paths[path].spaces[space].loss_probes > 0),
+				|| SpaceId::iter()
+					.filter_map(|space| self.paths[path].spaces.get(space))
+					.any(|space| space.loss_probes > 0),
 			probes: self.paths[path].stats.sent_plpmtud_probes + self.paths[path].stats.sent_bandwidth_probes,
 		}
 	}
@@ -5387,6 +5436,240 @@ enum Missing {
 	Theirs,
 }
 
+/// What loss detection reads and changes, borrowed apart from a connection on either route
+///
+/// Both routes call one [`detect_lost_packets`] with it, so that body stays in one place out of
+/// line: inlined into each route, every helper it calls on the sent and lost history would have a
+/// second caller, which LLVM moves out of line for the one-path route too. What a route keeps per
+/// lost packet beyond this joins it here.
+struct LossContext<'a> {
+	now: Instant,
+	/// The encryption level whose packets are judged
+	space_id: SpaceId,
+	/// Whether an ACK prompted detection, which only then judges persistent congestion
+	due_to_ack: bool,
+	/// How far apart two lost ack-eliciting packets show persistent congestion
+	congestion_period: Duration,
+	/// How many RTTs after it was sent a packet below the largest acknowledged counts as lost
+	time_threshold: f32,
+	/// The path the packets were sent on, as the ACK frequency state knows it
+	path: PathId,
+	space: &'a mut NumberSpace,
+	/// The path's current 4-tuple
+	data: &'a mut PathData,
+	/// The 4-tuple before it, while what it sent may still be in flight
+	prev: Option<&'a mut PathData>,
+	stats: &'a mut PathStats,
+	/// What the connection sends again at this encryption level
+	pending: &'a mut spaces::Retransmits,
+	streams: &'a mut StreamsState,
+	ack_frequency: &'a mut AckFrequencyState,
+	qlog: &'a QlogSink,
+	orig_rem_cid: ConnectionId,
+}
+
+/// Declare lost the packets of `cx.space` that RFC 9002 section 6.1 counts as lost, arming the
+/// time threshold for the rest, and answer each loss
+///
+/// Returns whether the current 4-tuple's MTU discovery found a black hole, after which the
+/// datagrams queued over its new MTU are to be dropped.
+#[inline(never)]
+fn detect_lost_packets(cx: LossContext<'_>) -> bool {
+	let LossContext {
+		now,
+		space_id: pn_space,
+		due_to_ack,
+		congestion_period,
+		time_threshold,
+		path,
+		space,
+		data,
+		mut prev,
+		stats,
+		pending,
+		streams,
+		ack_frequency,
+		qlog,
+		orig_rem_cid,
+	} = cx;
+	let mut lost_packets = Vec::<u64>::new();
+	let mut lost_mtu_probes = [None; 2];
+	// The previous path's probe too, which stays that path's
+	let in_flight_mtu_probes = [
+		data.mtud.in_flight_mtu_probe(pn_space),
+		prev.as_deref().and_then(|prev| prev.mtud.in_flight_mtu_probe(pn_space)),
+	];
+	let rtt = data.rtt.conservative();
+	let loss_delay = cmp::max(rtt.mul_f32(time_threshold), TIMER_GRANULARITY);
+
+	let largest_acked_packet = space.largest_acked_packet.unwrap();
+	let packet_threshold = u64::from(data.reordering);
+	let mut size_of_lost_packets = 0u64;
+
+	// InPersistentCongestion: Determine if all packets in the time period before the newest
+	// lost packet, including the edges, are marked lost.
+	let mut persistent_congestion_start: Option<Instant> = None;
+	let mut prev_packet = None;
+	let mut in_persistent_congestion = false;
+	space.loss_time = None;
+
+	for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+		if prev_packet != Some(packet.wrapping_sub(1)) {
+			// An intervening packet was acknowledged
+			persistent_congestion_start = None;
+		}
+
+		// Packets sent before now - loss_delay are deemed lost.
+		// However, we avoid this subtraction as it can panic and there's no
+		// saturating equivalent of this substraction operation with a Duration.
+		let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
+		if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+			if let Some(i) = in_flight_mtu_probes.iter().position(|&probe| probe == Some(packet)) {
+				// Lost MTU probes are not included in `lost_packets`, because they should not
+				// trigger a congestion control response
+				lost_mtu_probes[i] = Some(packet);
+			} else {
+				lost_packets.push(packet);
+				size_of_lost_packets += info.size as u64;
+				if info.ack_eliciting && due_to_ack {
+					match persistent_congestion_start {
+						// Two ACK-eliciting packets lost more than congestion_period apart, with no
+						// ACKed packets in between
+						Some(start) if info.time_sent.saturating_duration_since(start) > congestion_period => {
+							in_persistent_congestion = true;
+						}
+						// Persistent congestion must start after the first RTT sample
+						None if data
+							.first_packet_after_rtt_sample
+							.is_some_and(|x| x < (pn_space, packet)) =>
+						{
+							persistent_congestion_start = Some(info.time_sent);
+						}
+						_ => {}
+					}
+				}
+			}
+		} else {
+			let next_loss_time = info.time_sent.saturating_add(loss_delay);
+			space.loss_time = Some(space.loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)));
+			persistent_congestion_start = None;
+		}
+
+		prev_packet = Some(packet);
+	}
+
+	// Forget the losses we reasonably think will never arrive late, by `msquic`'s criterion: two
+	// probe timeouts after the packet was sent. Packets are sent, and so declared lost, in
+	// send-time order.
+	let two_pto = 2 * data.rtt.pto_base();
+	while let Some((_, info)) = space.lost_packets.first()
+		&& now.saturating_duration_since(info.time_sent) > two_pto
+	{
+		space.lost_packets.pop_first();
+	}
+
+	// The 4-tuple a packet was sent on: the previous one if it went there, otherwise the current
+	// one
+	fn sent_on<'a>(data: &'a mut PathData, prev: Option<&'a mut PathData>, generation: u64) -> &'a mut PathData {
+		match prev {
+			Some(prev) if prev.generation() == generation => prev,
+			_ => data,
+		}
+	}
+
+	let mut black_hole = false;
+	// OnPacketsLost
+	if !lost_packets.is_empty() {
+		let mut lost = Vec::new();
+		stats.lost_packets += lost_packets.len() as u64;
+		stats.lost_bytes += size_of_lost_packets;
+		trace!("packets lost: {:?}, bytes lost: {}", lost_packets, size_of_lost_packets);
+
+		// A packet from another path carries another controller's state. While the path
+		// validates, its controller hears no loss, as it hears no ACK (see `on_packet_acked`):
+		// losses alone read as a path that delivers nothing.
+		let generation = data.generation();
+		let controller = data.challenge.is_none();
+		for &packet in &lost_packets {
+			let info = space.sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
+			let state = info
+				.congestion
+				.filter(|_| controller && info.path_generation == generation);
+			if let Some(state) = state {
+				lost.push(congestion::Lost::new(info.time_sent, info.size, state));
+			}
+			qlog.emit_packet_lost(packet, &info, loss_delay, pn_space, now, orig_rem_cid);
+
+			// Visit the 4-tuples from newest to oldest to find the one `packet` was sent on
+			if !data.remove_in_flight(&info)
+				&& let Some(prev) = prev.as_deref_mut()
+			{
+				prev.remove_in_flight(&info);
+			}
+			// A probe's duplicates leave the loss of their data to the originals
+			if !info.bandwidth_probe {
+				for frame in info.stream_frames {
+					streams.retransmit(frame);
+				}
+			}
+			if pn_space == SpaceId::Data {
+				ack_frequency.on_lost(path, packet);
+			}
+			*pending |= info.retransmits;
+			// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
+			sent_on(data, prev.as_deref_mut(), info.path_generation)
+				.mtud
+				.on_non_probe_lost(pn_space, packet, info.size);
+
+			space.lost_packets.insert(
+				packet,
+				spaces::LostPacket {
+					time_sent: info.time_sent,
+					ecn_path: info.ecn.then_some(info.path_generation),
+					congestion_path: state.is_some().then_some(generation),
+				},
+			);
+		}
+
+		if data.mtud.black_hole_detected(now) {
+			stats.black_holes_detected += 1;
+			data.congestion.on_mtu_update(data.mtud.current_mtu());
+			black_hole = true;
+		}
+		// The previous path's losses close their burst there, and judge only its own MTU
+		if let Some(prev) = prev.as_deref_mut()
+			&& prev.mtud.black_hole_detected(now)
+		{
+			stats.black_holes_detected += 1;
+			prev.congestion.on_mtu_update(prev.mtud.current_mtu());
+		}
+
+		// Don't apply congestion penalty for lost ack-only packets
+		if !lost.is_empty() {
+			stats.congestion_events += 1;
+			let mut event = congestion::Loss::new(now, &lost, data.in_flight.bytes);
+			event.persistent = in_persistent_congestion;
+			data.delivery.on_loss(&event);
+			data.congestion.on_loss(event, &data.delivery);
+		}
+	}
+
+	// Handle a lost MTU probe, which only the Data space carries
+	for packet in lost_mtu_probes.into_iter().flatten() {
+		let info = space.sent_packets.remove(packet).unwrap(); // safe: lost_mtu_probes is omitted from lost_packets, and therefore must not have been removed yet
+		if !data.remove_in_flight(&info)
+			&& let Some(prev) = prev.as_deref_mut()
+		{
+			prev.remove_in_flight(&info);
+		}
+		sent_on(data, prev.as_deref_mut(), info.path_generation)
+			.mtud
+			.on_probe_lost();
+		stats.lost_plpmtud_probes += 1;
+	}
+	black_hole
+}
+
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 	Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
@@ -5396,6 +5679,29 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
+
+/// What a packet's handling leaves for the datagram it came in
+#[must_use]
+enum Step {
+	/// Its next packet, if any
+	Next,
+	/// This packet completed the handshake having negotiated multipath: the rest waits until the
+	/// connection moves to the many-path route
+	Promote,
+}
+
+/// The rest of a datagram whose packet completed the handshake having negotiated multipath,
+/// which [`Connection`] hands the connection once it moved to the many-path route
+#[must_use]
+pub(crate) struct Promote {
+	now: Instant,
+	arrival: Option<Instant>,
+	remote: SocketAddr,
+	ecn: Option<EcnCodepoint>,
+	/// The packets coalesced after that one
+	rest: Option<BytesMut>,
+	was_anti_amplification_blocked: bool,
+}
 
 /// An authenticated 1-RTT packet received before the handshake completed
 struct EarlyPacket {
@@ -5447,17 +5753,6 @@ fn min_packet_space(space: SpaceId) -> usize {
 		SpaceId::Data => MIN_SHORT_PACKET_SPACE,
 		SpaceId::Initial | SpaceId::Handshake => MIN_PACKET_SPACE,
 	}
-}
-
-/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
-///
-/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
-#[cold]
-#[inline(never)]
-fn multipath_frame(ty: frame::FrameType) -> TransportError {
-	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-	err.frame = Some(ty);
-	err
 }
 
 /// Largest amount of space that could be occupied by a Handshake packet's header

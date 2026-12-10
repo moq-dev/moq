@@ -83,10 +83,11 @@ impl<P: Copy> PacketBuilder<P> {
 			}
 		}
 
-		let numbers = &mut conn.paths[path].spaces[space_id];
+		let p = &mut conn.paths[path];
+		let numbers = &mut p.spaces[space_id];
 		let next = numbers.next_packet_number;
 		let exact_number = match space_id {
-			SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, numbers),
+			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.rng, numbers),
 			_ => numbers.get_tx_number(),
 		};
 		// A skipped packet number counts toward the key phase as one sent does

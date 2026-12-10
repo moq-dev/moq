@@ -482,7 +482,18 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
-   nothing judges them.
+   nothing judges them. A `*_negotiated` row counts a connection that
+   negotiated multipath (at a limit of one path, on the many-path route) and is
+   held to no merge-base bound: it is paired with the one-path row of its
+   workload at the head, the row named without `_negotiated`, and may cost
+   at most 8% more than that row (the maintainer's budget, per packet and per
+   handshake at a limit of one path). A negotiated row without that one-path
+   row is refused.
+   `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
+   server (or client) a path limit, so a count shows multipath advertised by
+   one end costing a connection that stays on the one-path route nothing;
+   `1` negotiates it on every row, which `bench/kuic.py` refuses, since no
+   one-path row is then left to compare with.
 2. **Code size** (`compare`): each side's benches build natively from a
    worktree of its own into `target/kuic-perf-base` or `target/kuic-perf-head`
    (under `CARGO_TARGET_DIR` if set), symbols kept, and the table compares each
@@ -500,7 +511,10 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    goes first. swole's harness runs no single row outside swole
    ([kixel-ai/swole#276](https://github.com/kixel-ai/swole/issues/276)), so each
    run calls every row of its target once after its setup, and its count
-   compares only as a ratio between copies. That yields user-space cycles
+   compares only as a ratio between copies. Across the change that added the
+   `*_negotiated` rows ([moq-dev/moq#11208](https://github.com/moq-dev/moq/pull/11208)),
+   such as a pre-release pass against a release without it, only the head
+   runs them, so those ratios compare a different mix of rows there. That yields user-space cycles
    and AMD's instruction-cache refills (`ic_cache_fill_l2` plus
    `ic_cache_fill_sys`) per instruction, with branch misses,
    `stalled-cycles-frontend`, and `iTLB-load-misses` reported but not judged.

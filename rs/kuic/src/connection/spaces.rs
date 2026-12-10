@@ -114,7 +114,7 @@ pub(crate) struct NumberSpace {
 	/// Transmitted but not acked
 	pub(super) sent_packets: SentPackets,
 	/// Packets that were deemed lost
-	// Older packets are regularly removed in `Path::drain_lost`.
+	// Older packets are regularly removed in `detect_lost_packets`.
 	pub(super) lost_packets: Slots<LostPacket>,
 	/// Number of explicit congestion notification codepoints seen on incoming packets
 	pub(super) ecn_counters: frame::EcnCounts,
@@ -141,7 +141,33 @@ pub(crate) struct NumberSpace {
 	pub(super) immediate_ack_pending: bool,
 }
 
+// The ACK's walk over the sent history lives in one body out of line, which both routes call:
+// inlined into each route's caller, the history's range walk would get a second caller too, and
+// LLVM would move it out of line for the one-path route, which inlined it as its only caller.
+// Loss detection does the same in `connection::detect_lost_packets`.
 impl NumberSpace {
+	/// Add the packets `ack` newly acknowledges in this space, `space`, to `newly_acked`, refusing
+	/// one `filter` skipped
+	///
+	/// Filled in place rather than returned, which would copy the whole set out per ACK.
+	#[inline(never)]
+	pub(super) fn newly_acked(
+		&self,
+		filter: &PacketNumberFilter,
+		space: SpaceId,
+		ack: &frame::Ack,
+		newly_acked: &mut ArrayRangeSet,
+	) -> Result<(), TransportError> {
+		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+		for range in ack.iter() {
+			filter.check_ack(space, range.clone())?;
+			for (pn, _) in self.sent_packets.range(range) {
+				newly_acked.insert_one(pn);
+			}
+		}
+		Ok(())
+	}
+
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
 			dedup: Dedup::new(),
@@ -372,6 +398,78 @@ impl Index<SpaceId> for [NumberSpace; 3] {
 impl IndexMut<SpaceId> for [NumberSpace; 3] {
 	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
 		&mut self.as_mut_slice()[space as usize]
+	}
+}
+
+/// A many-path connection's path keeps its own 1-RTT space, and path 0 the handshake's too, boxed
+/// and freed once the handshake is confirmed
+pub(crate) struct Spaces {
+	data: NumberSpace,
+	/// Initial and Handshake, which only path 0 has, and only until both are discarded
+	handshake: Option<Box<[NumberSpace; 2]>>,
+}
+
+impl Spaces {
+	/// Path 0's, taken from a one-path connection's as it moves to the many-path route, with the
+	/// handshake's while their keys are still kept
+	pub(super) fn from_one(spaces: [NumberSpace; 3], handshake: bool) -> Self {
+		let [initial, handshake_space, data] = spaces;
+		Self {
+			data,
+			handshake: handshake.then(|| Box::new([initial, handshake_space])),
+		}
+	}
+}
+
+impl NumberSpaces for Spaces {
+	fn with_handshake(now: Instant) -> Self {
+		Self {
+			data: NumberSpace::new(now),
+			handshake: Some(Box::new([NumberSpace::new(now), NumberSpace::new(now)])),
+		}
+	}
+
+	#[inline]
+	fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+		match space {
+			SpaceId::Data => Some(&self.data),
+			_ => self.handshake.as_ref().map(|spaces| &spaces[space as usize]),
+		}
+	}
+
+	fn handshake_mut(&mut self) -> Option<(&mut NumberSpace, &mut NumberSpace)> {
+		let [initial, handshake] = self.handshake.as_deref_mut()?;
+		Some((initial, handshake))
+	}
+
+	fn end_handshake(&mut self) {
+		self.handshake = None;
+	}
+
+	#[inline]
+	fn has(&self, space: SpaceId) -> bool {
+		space == SpaceId::Data || self.handshake.is_some()
+	}
+}
+
+impl Index<SpaceId> for Spaces {
+	type Output = NumberSpace;
+	#[inline]
+	fn index(&self, space: SpaceId) -> &NumberSpace {
+		match space {
+			SpaceId::Data => &self.data,
+			_ => &self.handshake.as_ref().expect("only path 0 runs the handshake")[space as usize],
+		}
+	}
+}
+
+impl IndexMut<SpaceId> for Spaces {
+	#[inline]
+	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
+		match space {
+			SpaceId::Data => &mut self.data,
+			_ => &mut self.handshake.as_mut().expect("only path 0 runs the handshake")[space as usize],
+		}
 	}
 }
 
@@ -823,6 +921,9 @@ impl PendingAcks {
 	/// Handle receipt of a new packet
 	///
 	/// Returns true if the max ack delay timer should be armed
+	// Forced inline for `wire_decode[frames_1/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(super) fn packet_received(
 		&mut self,
 		now: Instant,
@@ -859,6 +960,9 @@ impl PendingAcks {
 		false
 	}
 
+	// Forced inline for `wire_decode[frames_1/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	fn is_out_of_order(&self, packet_number: u64, prev_largest_ack_eliciting: u64, dedup: &Dedup) -> bool {
 		match self.reordering_threshold {
 			0 => false,
@@ -1004,6 +1108,9 @@ impl PacketNumberFilter {
 		n + 1
 	}
 
+	// Forced inline for `receive_lease_counted[read/streams_1/packets_2]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		let n = space.get_tx_number();
 		if n != self.next_skipped_packet_number {

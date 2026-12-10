@@ -118,7 +118,6 @@ pub(crate) trait ClientConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 
@@ -148,7 +147,6 @@ pub(crate) trait ServerConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 

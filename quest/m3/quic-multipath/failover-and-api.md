@@ -25,7 +25,7 @@ sending on several paths at once is
 
 The last of the three pieces the multipath protocol split into on
 2026-12-09 (maintainer; see
-[the many-path route](/quest/m3/quic-multipath/many-route.md)), rebuilt
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)), rebuilt
 fresh from `main` with
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
 `540565525` as the reference. It finishes what
@@ -69,9 +69,22 @@ Lift from `540565525`:
   `ConfigError::Multipath` (the many-path route) and the four abandon codes
   with `From<TransportErrorCode> for VarInt` (the path lifecycle). Path IDs
   from the API convert at the boundary, so none aliases path 0. Delete the
-  many-path route's `#[cfg(feature = "fuzz")]` setter and getter, so the
-  benches use the public field and `Connection::max_paths`, and every
+  many-path route's `fuzz::set_max_paths` and `fuzz::max_paths`, so the
+  benches use the public field and `Connection::max_paths`, with the private
+  `_multipath` feature that gates them (its entry in `rs/kuic/Cargo.toml`,
+  kuic's own dev-dependency features, `rs/Cargo.nix`, and the `max_paths`
+  doc and `rs/justfile` comment that name it), and every
   `#[allow(dead_code)]` left in `frame.rs`.
+- Before `max_paths` turns public, cache the TLS provider's `multipath()`
+  answer per provider rather than per config: a server asks it once per
+  endpoint, but a client asks it once per `client::Config`, so one that
+  builds a config per dial pays the probe (about 248K instructions) on
+  every dial. `endpoint_tls::handshake` reads +6.23% (server advertising
+  a limit) and +6.15% (client) for that probe on the many-path route,
+  which the maintainer accepted there on 2026-12-09 on the condition that
+  this piece caches it
+  ([moq-dev/moq#11208](https://github.com/moq-dev/moq/pull/11208); rejected:
+  caching it in the many-path route).
 - `rs/kuic/README.md`: roles and failover in the Multipath section, the
   in-process noq-proto check and what it covers, and a Carried changes
   entry for the first-PTO resend.
@@ -143,9 +156,11 @@ handshake before the many-path route's fixes); hold the `*_negotiated` rows,
 which `bench/kuic.py` compares with their paired one-path rows at the head
 rather than the merge-base (the many-path route), to the budget the
 maintainer set from
-[the many-path route](/quest/m3/quic-multipath/many-route.md)'s and the
-path lifecycle's counts (measure first, decided 2026-12-09), and keep the
-rows in the counted suites so the series holds it. The maintainer's 2026-12-01
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)'s and the
+path lifecycle's counts (measure first, decided 2026-12-09): 8% per packet and 8% per
+handshake at a limit of one path (rejected: 6% per packet and per
+handshake), and the path lifecycle's figure at four. Keep the rows in the
+counted suites so the series holds it. The maintainer's 2026-12-01
 decision calls this a first pass that later optimization drives down; this
 piece's PR files that pass as the quest guide's Follow-ups say (the
 reference drafted it as `quest/m4/quic-multipath-cost.md`).

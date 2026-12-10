@@ -6,10 +6,13 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, SentPacket},
+	spaces::{NumberSpace, PacketNumberFilter, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
-use crate::{ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame, packet::SpaceId, transport};
+use crate::{
+	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame, packet::SpaceId, path::Id as PathId,
+	transport,
+};
 
 use qlog::events::{ExData, quic::RecoveryMetricsUpdated};
 
@@ -254,6 +257,8 @@ pub(super) struct Path<R: Route> {
 	pub(super) prev: Option<Box<(ConnectionId, PathData)>>,
 	/// Its packet number spaces; only path 0 uses the Initial and Handshake ones
 	pub(super) spaces: R::Spaces,
+	/// Which of its 1-RTT packet numbers to skip
+	pub(super) packet_number_filter: PacketNumberFilter,
 	pub(super) timers: PathTimerTable,
 	/// Responses to PATH_CHALLENGE frames received on it
 	pub(super) responses: PathResponses,
@@ -336,11 +341,17 @@ impl PathState for () {
 }
 
 impl<R: Route> Path<R> {
-	pub(super) fn new(data: PathData, spaces: R::Spaces, route: R::PathState) -> Self {
+	pub(super) fn new(
+		data: PathData,
+		spaces: R::Spaces,
+		packet_number_filter: PacketNumberFilter,
+		route: R::PathState,
+	) -> Self {
 		Self {
 			data,
 			prev: None,
 			spaces,
+			packet_number_filter,
 			timers: PathTimerTable::default(),
 			responses: PathResponses::default(),
 			pto_count: 0,
@@ -403,57 +414,11 @@ impl<R: Route> Path<R> {
 	/// path's congestion response; `largest_before` is the largest packet acknowledged before
 	/// `ack`, so how far past a late packet the peer's ACKs had reached
 	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, largest_before: Option<u64>) -> bool {
-		let generation = self.data.generation();
 		let space = &mut self.spaces[space];
-
 		if space.lost_packets.is_empty() {
 			return false;
 		}
-
-		let mut answered = false;
-		for range in ack.iter() {
-			let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
-
-			for pn in spurious_losses {
-				// A late packet still carried its mark into the peer's counts
-				let lost = space.lost_packets.remove(pn).expect("listed above");
-				if lost.ecn_path.is_some_and(|path| path != generation) {
-					space.on_prior_path_acked(ack.ecn);
-				}
-				if lost.congestion_path == Some(generation) {
-					answered = true;
-					// The path delivered it this far behind a later packet, so a gap that deep is
-					// reordering there, not loss. The time threshold still bounds detection.
-					let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
-					let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
-					self.data.reordering = cmp::max(self.data.reordering, overtaken);
-				}
-			}
-		}
-
-		// Once this ACK covers every loss this path's controller answered, its response was
-		// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
-		// of one would undo an unrelated cut.
-		answered
-			&& !space
-				.lost_packets
-				.range(..)
-				.any(|(_, lost)| lost.congestion_path == Some(generation))
-	}
-
-	/// Forget the losses in `space` we reasonably think will never arrive late
-	///
-	/// The criterion is copied from `msquic`: two probe timeouts after the packet was sent.
-	pub(super) fn drain_lost(&mut self, now: Instant, space: SpaceId) {
-		let two_pto = 2 * self.data.rtt.pto_base();
-
-		// Packets are sent, and so declared lost, in send-time order.
-		let lost_packets = &mut self.spaces[space].lost_packets;
-		while let Some((_, info)) = lost_packets.first()
-			&& now.saturating_duration_since(info.time_sent) > two_pto
-		{
-			lost_packets.pop_first();
-		}
+		spurious_loss(&mut self.data, space, ack, largest_before)
 	}
 
 	/// Heard from the peer at its current address: a probe timeout that waited for that fires now
@@ -509,6 +474,169 @@ impl<R: Route> Path<R> {
 		}
 		self.route.stop_timers();
 	}
+}
+
+/// [`Path::spurious_loss`] once `space` holds losses, on the 4-tuple `data` the path runs on
+///
+/// Out of line and route-independent, so both routes call one body and the lost history's range
+/// walk inlines once, as it did while the one-path route was its only caller.
+#[inline(never)]
+fn spurious_loss(data: &mut PathData, space: &mut NumberSpace, ack: &frame::Ack, largest_before: Option<u64>) -> bool {
+	let generation = data.generation();
+	let mut answered = false;
+	for range in ack.iter() {
+		let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
+
+		for pn in spurious_losses {
+			// A late packet still carried its mark into the peer's counts
+			let lost = space.lost_packets.remove(pn).expect("listed above");
+			if lost.ecn_path.is_some_and(|path| path != generation) {
+				space.on_prior_path_acked(ack.ecn);
+			}
+			if lost.congestion_path == Some(generation) {
+				answered = true;
+				// The path delivered it this far behind a later packet, so a gap that deep is
+				// reordering there, not loss. The time threshold still bounds detection.
+				let overtaken = largest_before.map_or(0, |largest| largest.saturating_sub(pn) + 1);
+				let overtaken = overtaken.min(u64::from(MAX_REORDERING)) as u32;
+				data.reordering = cmp::max(data.reordering, overtaken);
+			}
+		}
+	}
+
+	// Once this ACK covers every loss this path's controller answered, its response was
+	// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
+	// of one would undo an unrelated cut.
+	answered
+		&& !space
+			.lost_packets
+			.range(..)
+			.any(|(_, lost)| lost.congestion_path == Some(generation))
+}
+
+/// One value per path of a many-path connection, in path ID order
+///
+/// The many-path route's map; the one-path route holds its one value in a
+/// [`OnePath`](super::route::OnePath). It holds no more entries than the local path limit, so a
+/// scan beats hashing. The lowest ID's entry sits inline: on one path it is the only one, and the
+/// send and receive paths look a path up dozens of times per packet, so finding it costs one
+/// comparison and no indirection. A connection keeps an open path, and that path's connection
+/// IDs, for as long as it lives, so neither of its maps ever empties.
+#[derive(Debug)]
+pub(crate) struct PathMap<T> {
+	first: (PathId, T),
+	/// The entries after the first, in ID order
+	rest: Vec<(PathId, T)>,
+}
+
+impl<T> PathMap<T> {
+	pub(super) fn new(id: PathId, value: T) -> Self {
+		Self {
+			first: (id, value),
+			rest: Vec::new(),
+		}
+	}
+
+	#[inline]
+	pub(super) fn get(&self, id: PathId) -> Option<&T> {
+		match &self.first {
+			(first, x) if *first == id => Some(x),
+			_ => self.rest.iter().find(|(p, _)| *p == id).map(|(_, x)| x),
+		}
+	}
+
+	#[inline]
+	pub(super) fn get_mut(&mut self, id: PathId) -> Option<&mut T> {
+		match &mut self.first {
+			(first, x) if *first == id => Some(x),
+			_ => self.rest.iter_mut().find(|(p, _)| *p == id).map(|(_, x)| x),
+		}
+	}
+
+	/// The lowest ID held
+	pub(super) fn lowest(&self) -> PathId {
+		self.first.0
+	}
+
+	/// The lowest ID held above `id`, which need not be held itself
+	pub(super) fn after(&self, id: PathId) -> Option<PathId> {
+		self.ids().find(|&p| p > id)
+	}
+
+	/// Insert `value` for `id`, which must be absent
+	#[cfg(test)]
+	pub(super) fn insert(&mut self, id: PathId, value: T) -> &mut T {
+		debug_assert!(self.get(id).is_none(), "{id:?} inserted twice");
+		if id < self.first.0 {
+			let old = mem::replace(&mut self.first, (id, value));
+			self.rest.insert(0, old);
+			return &mut self.first.1;
+		}
+		let at = self.rest.partition_point(|(p, _)| *p < id);
+		self.rest.insert(at, (id, value));
+		&mut self.rest[at].1
+	}
+
+	/// Remove `id`'s entry, unless it is the last, which the map keeps
+	#[cfg(test)]
+	pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
+		if self.first.0 != id {
+			let at = self.rest.iter().position(|(p, _)| *p == id)?;
+			return Some(self.rest.remove(at).1);
+		}
+		debug_assert!(!self.rest.is_empty(), "removing {id:?}, the last entry");
+		if self.rest.is_empty() {
+			return None;
+		}
+		let next = self.rest.remove(0);
+		Some(mem::replace(&mut self.first, next).1)
+	}
+
+	fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
+		std::iter::once(self.first.0).chain(self.rest.iter().map(|(p, _)| *p))
+	}
+
+	pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (PathId, &mut T)> {
+		std::iter::once(&mut self.first)
+			.chain(&mut self.rest)
+			.map(|(p, value)| (*p, value))
+	}
+
+	/// Fold every value, the inline one first, without the chained iterator, which a connection on
+	/// one path would pay for on every packet
+	#[inline]
+	pub(super) fn fold<B>(&self, init: B, mut f: impl FnMut(B, &T) -> B) -> B {
+		let first = f(init, &self.first.1);
+		self.rest.iter().fold(first, |acc, (_, x)| f(acc, x))
+	}
+
+	/// [`Self::fold`]'s counterpart that changes each value
+	#[inline]
+	pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+		f(&mut self.first.1);
+		self.rest.iter_mut().for_each(|(_, x)| f(x));
+	}
+}
+
+impl<T> std::ops::Index<PathId> for PathMap<T> {
+	type Output = T;
+	#[inline]
+	fn index(&self, id: PathId) -> &T {
+		self.get(id).unwrap_or_else(|| missing(id))
+	}
+}
+
+impl<T> std::ops::IndexMut<PathId> for PathMap<T> {
+	#[inline]
+	fn index_mut(&mut self, id: PathId) -> &mut T {
+		self.get_mut(id).unwrap_or_else(|| missing(id))
+	}
+}
+
+#[cold]
+#[inline(never)]
+fn missing(id: PathId) -> ! {
+	panic!("no {id:?}")
 }
 
 /// Congestion metrics as described in [`recovery_metrics_updated`].
@@ -626,6 +754,9 @@ impl RttEstimator {
 		self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 	}
 
+	// Forced inline for `receive_evict_churn::streams[16]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(super) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
 		self.latest = rtt;
 		// min_rtt ignores ack delay.
@@ -761,6 +892,42 @@ mod tests {
 
 	const PATH: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443);
 	const OTHER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
+
+	/// The map stays in ID order whichever entry comes and goes, the inline first one included,
+	/// and `after` steps through it from any ID, held or not.
+	#[test]
+	fn path_map_keeps_id_order() {
+		let mut map = PathMap::new(PathId(3), 13);
+		for id in [1, 5, 0, 4] {
+			*map.insert(PathId(id), id) += 10;
+		}
+		let ids = |map: &PathMap<u32>| map.ids().map(|id| id.0).collect::<Vec<_>>();
+		assert_eq!(ids(&map), [0, 1, 3, 4, 5]);
+		assert_eq!(
+			map.fold(Vec::new(), |mut v, &x| {
+				v.push(x);
+				v
+			}),
+			[10, 11, 13, 14, 15]
+		);
+		assert_eq!(map.after(PathId(1)), Some(PathId(3)));
+		assert_eq!(map.after(PathId(2)), Some(PathId(3)));
+		assert_eq!(map.after(PathId(5)), None);
+
+		assert_eq!(map.remove(PathId(0)), Some(10));
+		assert_eq!(map.remove(PathId(4)), Some(14));
+		assert_eq!(map.remove(PathId(2)), None);
+		assert_eq!(ids(&map), [1, 3, 5]);
+		assert_eq!(map[PathId(1)], 11);
+		assert_eq!(map.get(PathId(0)), None);
+		assert_eq!(map.lowest(), PathId(1));
+
+		assert_eq!(map.remove(PathId(1)), Some(11));
+		assert_eq!(map.remove(PathId(5)), Some(15));
+		assert_eq!(ids(&map), [3]);
+		map.insert(PathId(7), 7);
+		assert_eq!(ids(&map), [3, 7]);
+	}
 
 	/// Two challenges on the current path before we transmit, as ngtcp2 sends when validating a
 	/// rebound client, are both answered, oldest first.

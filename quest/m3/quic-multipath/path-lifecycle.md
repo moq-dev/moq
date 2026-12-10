@@ -23,7 +23,7 @@ targets, and a connection that did not negotiate multipath stays within
 
 The second of the three pieces the multipath protocol split into on
 2026-12-09 (maintainer; see
-[the many-path route](/quest/m3/quic-multipath/many-route.md)), rebuilt
+[the many-path route](https://github.com/moq-dev/moq/pull/11208)), rebuilt
 fresh from `main` with
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
 `540565525` as the reference. Opening and abandoning a path stay together
@@ -163,6 +163,35 @@ first-PTO failover, the backup policy, and the public path API, which are
   entries for what abandoning a path does to loss recovery and for
   `max_pto`, so a quinn sync knows which upstream fixes need adapting by
   hand.
+- What [the many-path route](https://github.com/moq-dev/moq/pull/11208)
+  left for this piece, since path 0 alone never runs it: `PathFrames` and
+  `PathState::take_sent`, which carry the multipath frames a packet held
+  back to the queue when it is lost; `NumberSpaces::{get_mut, iter}`;
+  `Multipath`'s retired path IDs with `unretired` and its
+  `unretired_skips_retired_ranges` test; `PathMap::{insert, remove}` out of
+  `#[cfg(test)]`; `ManyState`'s data path, pending frames, remote statuses,
+  and reset tokens, and `ManyPath`'s lifecycle and `heard`, where its
+  `PathState` impl now copies the one-path route's; and `OnlyPath`'s
+  `Default`, `Ord`, and `Display` where the many-path route's generic code
+  needs them.
+- What holds on the many-path route only while path 0 is the only path,
+  which the bug-hunt reviews of
+  [the many-path route](https://github.com/moq-dev/moq/pull/11208) named:
+  - `path_named` and `received_path_abandon` (with its `debug_assert_eq!`)
+    take every path ID within the limit for an open path and index the
+    `PathMap` with it. A frame naming a path this end can no longer
+    process, such as an abandoned one, is ignored (RFC 10069 section 4),
+    while PATH_NEW_CONNECTION_ID and PATH_RETIRE_CONNECTION_ID for a path
+    ID within the limit that is not open yet keep or retire that ID's
+    connection IDs, which opening it needs (the connection ID per unopened
+    path below).
+  - `transmit_on`'s `finish_first`, and `space_can_send` on every
+    transmit, index the sending path's Handshake space on the strength of
+    the Handshake keys alone, which a client that opens a second path
+    before HANDSHAKE_DONE breaks (index path 0, or `spaces.get`).
+  - `is_probing_packet` counts NEW_CONNECTION_ID, and so
+    PATH_NEW_CONNECTION_ID, as a probing frame, which path validation on
+    another path should revisit.
 
 Until failover ranks paths, the many-path route keeps data on the current
 path while it is open and otherwise moves it to the lowest open path. A
@@ -231,10 +260,13 @@ Verify:
   `just test interop --all`, which shows the unnegotiated wire unchanged.
 - `just bench-kuic count`: no counted row more than 1% over the merge-base
   with multipath off, and the `*_negotiated` rows at limits of one and four
-  within the budget the maintainer set on the many-path route's PR, which
-  `bench/kuic.py` checks against each row's paired one-path row at the
-  head instead of the merge-base bound (the many-path route). This PR is the first to count a limit of four, so
-  it proposes that handshake figure from its counts for the maintainer to
+  within the budget the maintainer set on the many-path route's PR (8% per
+  packet and 8% per handshake at a limit of one path, decided 2026-12-09;
+  rejected: 6% per packet and per handshake), which `bench/kuic.py` checks
+  against each row's paired one-path row at the head instead of the
+  merge-base bound (the many-path route). This PR is the first to count a
+  limit of four, so it proposes that handshake figure from its counts for
+  the maintainer to
   set, as the many-path route's PR does the rest (measure first, decided
   2026-12-09), and writes it into `rs/kuic/README.md`.
 - Its own tests, on the seeded sim with mocked time and bufferbloat-shaped
@@ -281,7 +313,3 @@ only kuic's tests and benches can negotiate.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind
-
-## Required
-
-- [kuic moves a negotiated connection onto the many-path route](/quest/m3/quic-multipath/many-route.md) - `Conn<Many>`, promotion, and path 0 on the many-path route
