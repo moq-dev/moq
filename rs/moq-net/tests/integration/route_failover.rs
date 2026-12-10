@@ -1204,7 +1204,11 @@ async fn restored_bridged_case(latency: Duration, gap: Duration) -> bool {
 
 	let resolved = c.consume().request("live", None).await.unwrap();
 	assert!(
-		resolved.info().identity.as_ref().is_some_and(moq_net::Identity::is_minted),
+		resolved
+			.info()
+			.identity
+			.as_ref()
+			.is_some_and(moq_net::Identity::is_minted),
 		"bridged lite-06 broadcast must reach C as a minted identity"
 	);
 	drop(resolved);
