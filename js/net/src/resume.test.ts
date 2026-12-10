@@ -3741,6 +3741,64 @@ test("a minted claim strands on unroutable and asks again once the table moves",
 	a.close();
 });
 
+// A copy failing for good after it delivered ends the track for every reader of it, not only the
+// track cursor: a group still read and a completion wait settle with the failure too. That is any
+// loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
+// identity's loss resubscribes instead.
+for (const [kind, local, carried, code] of [
+	["minted claim", false, false, StreamCode.Cancel],
+	["local broadcast", true, true, StreamCode.Unroutable],
+	["carried claim", false, true, StreamCode.Cancel],
+] as const) {
+	for (const groupFirst of [true, false]) {
+		test(`a ${kind}'s copy failing after delivery (${groupFirst ? "group" : "track"} first) ${carried && !local ? "resubscribes" : "ends every read"}`, async () => {
+			const front = new Front();
+			const a = new BroadcastProducer();
+			const first = copy(a);
+			front.serve(a.consume(), local, !local, {}, carried);
+			const sub = front.consumer.track("seq").subscribe();
+			const open = first.write(0n, 1, false);
+			const group = await sub.recvGroup();
+			if (!group) throw new Error("expected group 0");
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+			const next = group.readFrame();
+			const finished = sub.finished();
+			// Handled before they settle; each is asserted below.
+			for (const read of [next, finished]) read.catch(() => {});
+			const failure = new StreamError(code);
+			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
+			for (const step of groupFirst ? fail : fail.reverse()) {
+				step();
+				await settle();
+			}
+
+			if (carried && !local) {
+				// The track waits for the route asked again, which the cursor's read asks.
+				expect(await isPending(finished)).toBe(true);
+				expect(sub.closed.peek()).toBeUndefined();
+				const again = copy(a);
+				const recv = sub.recvGroup();
+				again.write(1n);
+				again.producer.finish();
+				expect((await recv)?.start).toBe(1n);
+				expect(await finished).toBeDefined();
+			} else {
+				expect(await isPending(next)).toBe(false);
+				expect(await isPending(finished)).toBe(false);
+				await expect(next).rejects.toBeInstanceOf(Error);
+				await expect(finished).rejects.toBe(failure);
+				await expect(sub.recvGroup()).rejects.toBe(failure);
+				expect(sub.closed.peek()).toBe(failure);
+			}
+
+			sub.close();
+			front.consumer.close();
+			a.close();
+		});
+	}
+}
+
 // A reader reading a group's frames polls only the group, so the group read is what sees its copy
 // cut short: it still asks the route again once the table moved.
 test("a group cut short by a loss after the table moved continues on the route asked again", async () => {

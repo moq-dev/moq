@@ -2233,7 +2233,7 @@ class Reader implements ResumeSource {
 					route.refuse(ended);
 					return this.#fail(ended);
 				}
-				if (unroutable(ended) || !serving.source.carried) return this.#fail(ended);
+				if (this.lost(serving, ended)) return this.#fail(ended);
 				route.resubscribe();
 			}
 		}
@@ -2272,6 +2272,19 @@ class Reader implements ResumeSource {
 			else this.route.refuse(failed);
 		}
 		return true;
+	}
+
+	/**
+	 * Whether `copy` failing with `failed` after it delivered ends the track while its route still
+	 * serves it and is not going away: an unroutable loss no read strands on, or any loss under a
+	 * minted identity, whose route could answer a new request with another stream. The cursor, a
+	 * group's recovery, and a completion wait all judge by it. Mirrors the Rust front's abort.
+	 */
+	lost(copy: Copy, failed: Error): boolean {
+		const route = this.route;
+		if (!copy.delivered || route.source !== copy.source || !routeFailed(failed) || closing(failed)) return false;
+		if (unroutable(failed)) return route.concluded || !strands(failed, copy.source);
+		return !copy.source.carried;
 	}
 
 	#fail(error: Error): Recv & { kind: "error" } {
@@ -3008,7 +3021,7 @@ class Reader implements ResumeSource {
 				if (this.#revert(serving, failed)) continue;
 				if (!routeFailed(failed)) throw failed;
 				if (this.route.refusal) throw this.route.refusal;
-				if (this.route.concluded) throw failed;
+				if (this.route.concluded || this.lost(serving, failed)) throw failed;
 			}
 			if (!serving && this.route.concluded) throw dropped();
 			const closed = this.#shell.closed.peek();
@@ -3470,6 +3483,9 @@ class Recover implements GroupRecover {
 			if (!current) throw new Error("group closed");
 			// The front refused the route that would continue it: nothing will.
 			if (settled && route.refusal) throw route.refusal;
+			// The copy's route failed it for good, which ends the track: nothing continues the group.
+			const lost = current.sub.closed.peek();
+			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
 			const generation = route.generation;
 			const serving = route.source ? reader.copy(generation) : undefined;
 			const waits: Getter<unknown>[] = [route.changed];
