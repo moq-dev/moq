@@ -526,4 +526,3 @@ fn random_schedules() {
 		assert!(count.load(Ordering::Relaxed) > 0, "no schedule {what}");
 	}
 }
-

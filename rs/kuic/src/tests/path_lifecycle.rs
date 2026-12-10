@@ -1607,7 +1607,10 @@ fn path_opened_as_its_rotated_cid_retires_stays_within_the_limit() {
 		assert_eq!(transport_error(conn), None);
 	}
 	let held = pair.client_conn_mut(client_ch).local_cids(id).unwrap();
-	assert!(held <= limit, "{held} connection IDs over the server's limit of {limit}");
+	assert!(
+		held <= limit,
+		"{held} connection IDs over the server's limit of {limit}"
+	);
 }
 
 /// A PATH_RETIRE_CONNECTION_ID lost after its path was abandoned is not sent again: the path's
