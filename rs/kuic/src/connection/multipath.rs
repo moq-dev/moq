@@ -1233,7 +1233,7 @@ impl Conn<Many> {
 				&mut self.stats.frame_tx,
 				max_size,
 				0,
-				true,
+				due,
 			);
 			if ack.largest_acked.is_some() {
 				numbers.pending_acks.acks_sent();

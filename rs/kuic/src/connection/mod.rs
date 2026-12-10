@@ -1270,7 +1270,7 @@ impl<R: Route> Conn<R> {
 						&mut self.stats.frame_tx,
 						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
 						0,
-						space_id == SpaceId::Data,
+						false,
 					);
 				}
 
@@ -4783,7 +4783,8 @@ impl<R: Route> Conn<R> {
 				&mut self.stats.frame_tx,
 				max_size,
 				reserve,
-				space_id == SpaceId::Data,
+				// A packet of ACKs alone has nothing else to carry
+				space_id == SpaceId::Data && !ack_eliciting,
 			);
 		}
 
@@ -5099,7 +5100,7 @@ impl<R: Route> Conn<R> {
 				&mut self.stats.frame_tx,
 				max_size,
 				0,
-				space_id == SpaceId::Data,
+				false,
 			);
 		}
 	}
@@ -5189,8 +5190,9 @@ impl<R: Route> Conn<R> {
 	/// This method assumes ACKs are pending, and should only be called if
 	/// `!PendingAcks::ranges().is_empty()` returns `true`.
 	///
-	/// Receive timestamps leave `reserve` bytes free for the frames that follow. A 1-RTT ACK, with
-	/// `trim`, leaves out its oldest ranges to fit rather than go missing.
+	/// Receive timestamps leave `reserve` bytes free for the frames that follow. With `trim`, as for
+	/// a packet of ACKs alone or an abandoned path's due PATH_ACK, it leaves out its oldest ranges
+	/// to fit rather than go missing.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "an associated function, so a caller can lend it disjoint fields of the connection"
