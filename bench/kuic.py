@@ -40,8 +40,8 @@ ROW_BOUND = 0.01
 # 2026-12-09), and 8% per packet at either limit (moq-dev/moq#11206).
 NEGOTIATED_BOUND = 0.08
 # The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
-# for each path ID either end may open: proposed by the path lifecycle from its counts (+30.8%) for
-# the maintainer to set (moq-dev/moq#11240).
+# for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
+# the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
 NEGOTIATED_FOUR_HANDSHAKE_BOUND = 0.35
 NEGOTIATED = "_negotiated"
 NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?=\\[|$)")

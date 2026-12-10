@@ -490,8 +490,8 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    than that row (the maintainer's budget, per packet at either limit and per
    handshake at a limit of one path), or 35% for the handshake at a limit of
    four, which issues a connection ID and its stateless reset token for each
-   path ID either end may open (proposed on
-   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240)). A
+   path ID either end may open (set on
+   [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
    negotiated row without that one-path row is refused.
    `KUIC_BENCH_MAX_PATHS=server:1` (or `client:1`) gives every other row's
    server (or client) a path limit, so a count shows multipath advertised by
