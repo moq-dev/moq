@@ -1,0 +1,329 @@
+#![cfg(feature = "async")]
+
+//! A relay's cache trusts the publisher's max age: a group it holds is served without asking
+//! upstream while the max age says it is fresh. One it cannot judge, held with neither a
+//! successor, a timed end, nor a live feed that would bring either, expires by its arrival
+//! at the relay into a miss, which asks upstream and gets the publisher's current verdict. A
+//! relay fed live judges by the feed instead and asks nothing. Both for `fetch_group` and for
+//! a bounded subscription.
+
+use std::time::Duration;
+
+use moq_net::frame::Frame;
+use moq_net::track::{Order, Subscription};
+use moq_net::{Timescale, Timestamp, Version, origin, stats, track};
+
+use crate::WithMax as _;
+use crate::support;
+use crate::support::EveryRange as _;
+use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, spawn};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The relay reads under test.
+#[derive(Clone, Copy, Debug)]
+enum Read {
+	Fetch,
+	Range,
+}
+
+/// The wires a relay learns the publisher's max age over and reads bounded ranges and fetches
+/// on: moq-transport egress never sends a max age (see `track::Info::max_age`), and older
+/// moq-lite wires have neither ranges nor FETCH.
+fn versions() -> impl Iterator<Item = Version> {
+	const OLDER: &[&str] = &[
+		"moq-lite-01",
+		"moq-lite-02",
+		"moq-lite-03",
+		"moq-lite-04",
+		"moq-lite-05",
+		"moq-lite-06",
+	];
+	support::every_version()
+		.into_iter()
+		.filter(|version| version.is_lite() && !OLDER.contains(&version.as_str()))
+}
+
+fn origin(hop: u64) -> origin::Producer {
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (origin, driver) = origin::Producer::new(config);
+	spawn(driver);
+	origin
+}
+
+/// A publisher and two relays fed by it: a warm one whose asks upstream are counted, and a
+/// cold one, which holds nothing and so answers as the publisher does.
+struct Fixture {
+	track: track::Producer,
+	warm: moq_net::broadcast::Consumer,
+	cold: moq_net::broadcast::Consumer,
+	registry: stats::Registry,
+	_held: (origin::Route, [origin::Producer; 3], [MockPair; 2]),
+}
+
+impl Fixture {
+	async fn new(version: Version, max_age: Duration) -> Self {
+		let publisher = origin(1);
+		let warm = origin(2);
+		let cold = origin(3);
+		let registry = stats::Registry::new(Default::default());
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.client_subscribe = Some(warm.clone());
+		options.server_stats = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		let counted = connect_mock(options).await;
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.client_subscribe = Some(cold.clone());
+		let uncounted = connect_mock(options).await;
+
+		let route = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+		let info = track::Info::default()
+			.with_timescale(Timescale::MILLI)
+			.with_max_age(max_age);
+		let track = route.broadcast().create_track("video", info).unwrap();
+		route.announce().unwrap();
+		Self {
+			track,
+			warm: remote(&warm).await,
+			cold: remote(&cold).await,
+			registry,
+			_held: (route, [publisher, warm, cold], [counted, uncounted]),
+		}
+	}
+
+	/// Write group `key`, finished with no timed end: nothing but a successor judges its age.
+	fn write(&self, key: u64) {
+		self.append(key).finish().unwrap();
+	}
+
+	/// Write group `key`, finished whole at the next key: its GROUP_END span lets a relay
+	/// resolve a bounded read's time start to it, and ages it without a successor.
+	fn write_whole(&self, key: u64) {
+		self.append(key).finish_at(key + 1).unwrap();
+	}
+
+	fn append(&self, key: u64) -> moq_net::group::Producer {
+		self.track
+			.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+			.unwrap()
+	}
+
+	/// How often the warm relay asked the publisher for a group: the fetches it sent, and the
+	/// groups the publisher sent it. A bounded read whose time start the relay cannot place
+	/// subscribes upstream to resolve it (see `Subscription::exact_bounded`), and that alone
+	/// asks for no group the relay holds.
+	async fn asks(&self) -> u64 {
+		// A delivered group counts once its stream settles.
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		self.registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.filter(|(_, role, _)| *role == stats::Role::Publisher)
+			.map(|(_, _, traffic)| traffic.fetches + traffic.groups)
+			.sum()
+	}
+}
+
+async fn remote(relay: &origin::Producer) -> moq_net::broadcast::Consumer {
+	kio::clock::timeout(TIMEOUT, relay.consume().follow("live", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.unwrap()
+}
+
+/// What `read` of group `key` gets from `relay`: the groups it reads, or its error.
+async fn read(read: Read, relay: &moq_net::broadcast::Consumer, key: u64) -> Result<Vec<u64>, String> {
+	match read {
+		Read::Fetch => kio::clock::timeout(TIMEOUT, relay.track("video").unwrap().fetch_group(key, None))
+			.await
+			.expect("fetch timed out")
+			.map(|group| vec![group.start])
+			.map_err(|err| format!("{err:?}")),
+		Read::Range => range(relay, key..key + 1).await,
+	}
+}
+
+/// The groups a bounded read of `keys` from `relay` gets, or its error.
+async fn range(relay: &moq_net::broadcast::Consumer, keys: std::ops::Range<u64>) -> Result<Vec<u64>, String> {
+	let range = Subscription::default()
+		.with_ranges([support::keys(keys)])
+		.with_max(None)
+		.ordered(Order::Ascending);
+	let mut sub = kio::clock::timeout(TIMEOUT, relay.track("video").unwrap().subscribe(range))
+		.await
+		.expect("subscribe timed out")
+		.map_err(|err| format!("{err:?}"))?;
+	let mut groups = Vec::new();
+	loop {
+		match kio::clock::timeout(TIMEOUT, sub.recv_group())
+			.await
+			.expect("the read neither ended nor got a group")
+		{
+			Ok(Some(group)) => groups.push(group.start),
+			Ok(None) => return Ok(groups),
+			Err(err) => return Err(format!("{err:?}")),
+		}
+	}
+}
+
+/// Run `case` for `read` on each of its versions in its own simulation, naming the failures.
+async fn each(read: Read, case: impl AsyncFn(Read, Version) + Copy + Send + 'static) {
+	let mut failures: Vec<Version> = Vec::new();
+	for version in versions() {
+		if kio::clock::sim::spawn(async move { case(read, version).await })
+			.await
+			.is_err()
+		{
+			failures.push(version);
+		}
+	}
+	assert!(failures.is_empty(), "{read:?} failed on {failures:?}");
+}
+
+/// While the max age says a held group is fresh, the relay serves it without asking upstream,
+/// however often it is read, though the publisher already holds its successor: a hit never
+/// extends its life past the max age. Once that passes, the relay answers as the publisher now
+/// does, which a cold relay shows.
+///
+/// A fetch of a group with no timed end expires it by its arrival at the relay, which then asks
+/// upstream again. A bounded read's time start resolves at the relay only inside a held group's
+/// GROUP_END span, which also proves the group old once the max age passes its end, so the
+/// relay refuses it without asking.
+async fn fresh(read_: Read, version: Version) {
+	let fixture = Fixture::new(version, Duration::from_secs(10)).await;
+	for key in 0..2 {
+		match read_ {
+			Read::Fetch => fixture.write(key),
+			Read::Range => fixture.write_whole(key),
+		}
+	}
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		Ok(vec![0]),
+		"{version}: first read"
+	);
+	let asked = fixture.asks().await;
+	assert!(asked > 0, "{version}: the first read asks upstream");
+
+	for _ in 0..3 {
+		kio::clock::sleep(Duration::from_secs(3)).await;
+		assert_eq!(
+			read(read_, &fixture.warm, 0).await,
+			Ok(vec![0]),
+			"{version}: a fresh hit"
+		);
+	}
+	assert_eq!(fixture.asks().await, asked, "{version}: a fresh hit asks nothing");
+
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	let cold = read(read_, &fixture.cold, 0).await;
+	assert_ne!(cold, Ok(vec![0]), "{version}: the publisher no longer serves it");
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		cold,
+		"{version}: the cache changed the answer"
+	);
+	let asks_again = matches!(read_, Read::Fetch);
+	assert_eq!(
+		fixture.asks().await > asked,
+		asks_again,
+		"{version}: asks again past the max age"
+	);
+}
+
+#[kio::test]
+async fn a_fresh_fetch_is_served_from_cache_until_its_max_age() {
+	each(Read::Fetch, fresh).await;
+}
+
+#[kio::test]
+async fn a_fresh_range_is_served_from_cache_until_its_max_age() {
+	each(Read::Range, fresh).await;
+}
+
+/// Under a max age of zero, a held group the relay cannot judge is past it at once: each read
+/// asks upstream, so once the publisher moved on, the relay answers as a cold one does.
+async fn expired(read_: Read, version: Version) {
+	let fixture = Fixture::new(version, Duration::ZERO).await;
+	fixture.write(0);
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		Ok(vec![0]),
+		"{version}: first read"
+	);
+	let asked = fixture.asks().await;
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		Ok(vec![0]),
+		"{version}: asked again"
+	);
+	assert!(
+		fixture.asks().await > asked,
+		"{version}: a zero max age asks every time"
+	);
+
+	fixture.write(1);
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let cold = read(read_, &fixture.cold, 0).await;
+	assert_ne!(cold, Ok(vec![0]), "{version}: the publisher no longer serves it");
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		cold,
+		"{version}: the cache changed the answer"
+	);
+}
+
+#[kio::test]
+async fn an_expired_fetch_asks_upstream() {
+	each(Read::Fetch, expired).await;
+}
+
+#[kio::test]
+async fn an_expired_range_asks_upstream() {
+	each(Read::Range, expired).await;
+}
+
+/// A relay fed live learns of each successor from its feed, so it serves the current group from
+/// cache under a max age of zero without asking upstream, however long it has held it.
+async fn live(read_: Read, version: Version) {
+	let fixture = Fixture::new(version, Duration::ZERO).await;
+	fixture.write(0);
+	let mut live = kio::clock::timeout(
+		TIMEOUT,
+		fixture.warm.track("video").unwrap().subscribe(Subscription::default()),
+	)
+	.await
+	.expect("subscribe timed out")
+	.expect("subscribe");
+	let group = kio::clock::timeout(TIMEOUT, live.recv_group())
+		.await
+		.expect("read timed out")
+		.expect("recv_group")
+		.expect("a group");
+	assert_eq!(group.start, 0, "{version}");
+	let asked = fixture.asks().await;
+
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert_eq!(
+		read(read_, &fixture.warm, 0).await,
+		Ok(vec![0]),
+		"{version}: the current group"
+	);
+	assert_eq!(fixture.asks().await, asked, "{version}: a live feed asks nothing");
+}
+
+#[kio::test]
+async fn a_live_relay_fetches_the_current_group_without_asking() {
+	each(Read::Fetch, live).await;
+}
+
+#[kio::test]
+async fn a_live_relay_reads_a_range_of_the_current_group_without_asking() {
+	each(Read::Range, live).await;
+}

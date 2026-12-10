@@ -98,6 +98,8 @@ test:
     slot; run python3 bench/profile.test.py & pids+=($!)
     slot; run python3 bench/fanout.test.py & pids+=($!)
     slot; run python3 bench/lock.test.py & pids+=($!)
+    slot; run python3 bench/targets.test.py & pids+=($!)
+    slot; run python3 bench/kuic.test.py & pids+=($!)
     slot; run python3 bench/local.test.py & pids+=($!)
     slot; run python3 sh/gh/gst-formula.test.py & pids+=($!)
     slot; run python3 sh/changed.test.py & pids+=($!)
@@ -134,10 +136,6 @@ test:
     slot; run sh/go/publish-wrapper.test.sh & pids+=($!)
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
-
-# Tooling integration tests, run nightly outside the merge gate.
-test-integration:
-    bash sh/local.sh python3 bench/build.slow.test.py
 
 # Have Maven Central's Portal validate a Maven repository with a rust2 checkout's ffi/release/central.sh, then drop it unpublished.
 [positional-arguments]
@@ -195,11 +193,6 @@ gst-formula *args:
 # Run related Nightly benchmarks in one build environment, reporting every failure.
 nightly group:
     sh/gh/nightly.sh {{ quote(group) }}
-
-# Measure selected Criterion targets through the existing benchmark lifecycle.
-[positional-arguments]
-criterion *args:
-    bench/run.sh --criterion "$@"
 
 # Convert, validate, and stage nightly benchmark history.
 [positional-arguments]

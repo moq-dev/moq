@@ -60,6 +60,8 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
 }
 
 impl Pair {
@@ -106,6 +108,7 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
 		};
 		pair.server.bind();
 		pair.client.bind();
@@ -185,6 +188,9 @@ impl Pair {
 			if let Some(socket) = &self.client.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
 			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			if let Err(violation) = self.rules.sent(self.time, self.client.addr, packet.remote, &buffer) {
 				panic!("{violation}");
 			}
@@ -215,6 +221,9 @@ impl Pair {
 			}
 			if let Some(socket) = &self.server.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
+			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
 			}
 			if let Err(violation) = self.rules.sent(self.time, self.server.addr, packet.remote, &buffer) {
 				panic!("{violation}");
@@ -866,6 +875,26 @@ pub(super) fn client_config() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	cfg.transport = transport::Config::default();
 	cfg
+}
+
+/// Keep `transport` on one path whatever path limit `just rs kuic-many` gives every test, for a
+/// test that multipath refuses (`ConfigError::Multipath`), which says why where it calls this
+pub(super) fn one_path(transport: &mut transport::Config) {
+	transport.max_paths = None;
+}
+
+/// A server config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	one_path(&mut config.transport);
+	config
+}
+
+/// A client config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	one_path(&mut config.transport);
+	config
 }
 
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {

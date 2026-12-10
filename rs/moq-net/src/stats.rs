@@ -74,6 +74,15 @@
 //!   Every plain reader of a group shares one inflated copy, so each byte counts
 //!   once, on the side of the reader whose read inflated it. Kept separate from
 //!   `bytes`, which counts payload as stored or sent.
+//! * `drift` / `timestamp_regressions` / `stalls` (ingress only): how a live timed
+//!   track's publisher keeps time, sampled as the node receives its frames, so it
+//!   needs nothing from the publisher. `drift` is a byte-weighted [`Histogram`] of how
+//!   late each complete frame arrived against the track's best pace over the last
+//!   [`DRIFT_WINDOW`]; `timestamp_regressions` counts frames below the newest
+//!   timestamp of the group before theirs; `stalls` counts gaps longer than [`STALL`]
+//!   between complete frames of one publisher's broadcast, on any of its tracks. History
+//!   (a fill's groups, or a group older than one whose frames already arrived) and untimed
+//!   tracks are left out.
 //! * `requests` ([`Presence`]): cumulative request/response admissions under the
 //!   label and tier at admission. [`Handle::request`] meters their traffic
 //!   without starting or ending a connected session.
@@ -190,14 +199,18 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, Timestamp, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
+mod timeliness;
 pub use outcomes::{Failure, Failures, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
+use timeliness::{Arrivals, HistogramCounters};
+pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
+pub(crate) use timeliness::{Ingest, Timing};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
 ///
@@ -239,6 +252,10 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// Ingress only: live frames' bytes by how late they arrived against their track's clock.
+	drift: HistogramCounters,
+	timestamp_regressions: AtomicU64,
+	stalls: AtomicU64,
 	// The announce guards held now and when the count last rose from zero, under one
 	// lock so a guard opening as the last one closes never splits them. Guards bump
 	// `announces_started`/`announces_ended` while holding it, so a readout under it
@@ -301,6 +318,9 @@ impl Counters {
 		let datagrams = self.datagrams.load(Ordering::Relaxed);
 		let inflated = self.inflated.load(Ordering::Relaxed);
 		let stale = self.stale.snapshot();
+		let drift = self.drift.snapshot();
+		let timestamp_regressions = self.timestamp_regressions.load(Ordering::Relaxed);
+		let stalls = self.stalls.load(Ordering::Relaxed);
 		Traffic {
 			announces_started,
 			announces_ended,
@@ -316,6 +336,9 @@ impl Counters {
 			datagrams,
 			inflated,
 			stale,
+			drift,
+			timestamp_regressions,
+			stalls,
 		}
 	}
 
@@ -606,6 +629,26 @@ pub struct Traffic {
 	/// counters: skipped content is never handed over. A steady rate here means
 	/// subscribers are consistently behind the live edge.
 	pub stale: Content,
+	/// Ingress only: the bytes of each complete frame of a live timed track, by how late
+	/// it arrived against the track's best pace over the last [`DRIFT_WINDOW`] (its
+	/// arrival minus its timestamp, less the lowest such offset in the window). A
+	/// publisher sending each frame as it is due stays in the lowest bucket; a large frame
+	/// on a constant-rate link reads late by the time it takes to arrive.
+	#[serde(skip_serializing_if = "Histogram::is_empty")]
+	pub drift: Histogram,
+	/// Ingress only: frames of a live timed track whose timestamp falls below the newest
+	/// of the group before theirs, a timeline gone backwards. Within a group, the model
+	/// already refuses a frame below its predecessor.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub timestamp_regressions: u64,
+	/// Ingress only: gaps longer than [`STALL`] between two complete frames of one
+	/// publisher's broadcast, on any of its live timed tracks: a publisher that stopped
+	/// sending. A gap spanning any of its tracks' upstream feeds stopping, as when a viewer
+	/// pauses a track or a relay's viewers leave, is none. Only a frame of a track sending
+	/// at least twice a second ends a gap, so a broadcast of sparse tracks alone, such as
+	/// captions or telemetry, counts none.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub stalls: u64,
 }
 
 impl Traffic {
@@ -625,6 +668,9 @@ impl Traffic {
 		self.datagrams = self.datagrams.saturating_add(other.datagrams);
 		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
+		self.drift.add(&other.drift);
+		self.timestamp_regressions = self.timestamp_regressions.saturating_add(other.timestamp_regressions);
+		self.stalls = self.stalls.saturating_add(other.stalls);
 	}
 
 	/// Distinct sessions currently subscribed (viewers on the egress side).
@@ -1613,6 +1659,7 @@ impl Handle {
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
+			audience: None,
 		}
 	}
 }
@@ -1674,8 +1721,7 @@ impl WireInner {
 		if last.closed {
 			return false;
 		};
-		// Refresh under `last`: a source's setters are plain stores, so two samplers refreshing
-		// unlocked could leave an older reading over a newer one and count the gap twice.
+		// Refresh under `last`, so the reading compared against it is this sampler's own.
 		self.counters.refresh();
 		let read = WIRE.map(|read| read(&self.counters));
 		if let Some(presence) = &current.presence {
@@ -1748,6 +1794,10 @@ pub struct Session {
 	/// holding a context would repeat that recursive Send proof; [`SendCell`]
 	/// checks it once here.
 	inner: Option<SendCell<Arc<SessionInner>>>,
+	/// The connection whose subscriptions the egress handles count for, which its bandwidth
+	/// allocator tells apart from other readers (see [`crate::track::Audience`]). Rides along here because this context
+	/// already reaches every handle a session reads through, counted or not.
+	audience: Option<crate::track::Audience>,
 }
 
 /// Which peak a [`Session::hold`] raises.
@@ -1824,6 +1874,13 @@ struct Viewer {
 }
 
 impl Session {
+	/// This context with the subscriptions read through it counted in `audience`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
+		self.audience = audience;
+		self
+	}
+
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn control(&self, class: Message, bytes: usize, received: bool) {
 		let Some(inner) = &self.inner else { return };
@@ -2001,13 +2058,20 @@ impl Session {
 
 	fn scope(&self, path: impl Into<Path>, side: Side) -> Scope {
 		let Some(inner) = &self.inner else {
-			return Scope::default();
+			// Uncounted, but still the session's: its audience rides along.
+			return Scope {
+				session: self.clone(),
+				..Scope::default()
+			};
 		};
 		let path = path.into();
 		let resolved = inner.resolve(&path);
 		Scope {
 			session: self.clone(),
-			resolved: Some(Box::new(Mutex::new(resolved))),
+			tagged: Some(Box::new(Tagged {
+				resolved: Mutex::new(resolved),
+				arrivals: matches!(side, Side::Subscriber).then(Arrivals::default),
+			})),
 			side,
 			path,
 			billed: false,
@@ -2125,6 +2189,59 @@ impl Clone for Meter {
 impl Meter {
 	fn counters(&self) -> Option<&Counters> {
 		self.counters.as_ref().map(|c| self.side.counters(c))
+	}
+
+	/// A frame of group `group` opened at `timestamp` on a live track's `timing`: count it
+	/// in `timestamp_regressions` if it falls below the newest timestamp of the group
+	/// before it. Called before the group checks the frame, so a frame it refuses for
+	/// going backwards still counts. A `timing` is only ever an ingress scope's, so this
+	/// meter is the ingress one.
+	pub(crate) fn opened(&self, timing: &Timing, group: u64, timestamp: Timestamp) {
+		if timestamp.scale().is_none() {
+			return;
+		}
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		let Some(timeliness) = timing.lock() else {
+			return;
+		};
+		if timeliness.regressed(group, timestamp.value()) {
+			counters.timestamp_regressions.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// The group accepted the frame [opened](Self::opened) at `timestamp`: it raises the
+	/// newest timestamp the group after it is compared with.
+	pub(crate) fn accepted(&self, timing: &Timing, group: u64, timestamp: Timestamp) {
+		if timestamp.scale().is_none() || self.counters().is_none() {
+			return;
+		}
+		if let Some(mut timeliness) = timing.lock() {
+			timeliness.accepted(group, timestamp.value());
+		}
+	}
+
+	/// A frame of group `group`, of `bytes` at `timestamp`, completed at `now` on a live
+	/// track's `timing`: record its drift, and a stall if the broadcast's previous frame on
+	/// any track completed more than [`STALL`] before. History records neither.
+	pub(crate) fn completed(&self, timing: &Timing, group: u64, timestamp: Timestamp, bytes: u64, now: Instant) {
+		if timestamp.scale().is_none() {
+			return;
+		}
+		let Ok(media) = timestamp.as_micros() else {
+			return;
+		};
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		let Some((drift, stalled)) = timing.completed(group, media, now) else {
+			return;
+		};
+		counters.drift.record(drift, bytes);
+		if stalled {
+			counters.stalls.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
@@ -2409,16 +2526,24 @@ impl Bill {
 pub(crate) struct Scope {
 	/// The owning context: its tier, and the egress viewer refcount map.
 	session: Session,
-	/// The counters for `(path, tier)`, re-resolved when the session changes tier.
 	/// Per clone, so tracks sharing a broadcast never contend on the per-group path;
 	/// boxed to keep every track handle small. `None` for the no-op context.
-	resolved: Option<Box<Mutex<Resolved>>>,
+	tagged: Option<Box<Tagged>>,
 	side: Side,
 	/// Absolute broadcast path, used to key the viewer refcount and as the
 	/// `announced_bytes` length.
 	path: Path,
 	/// Whether a [`Bill`] counts the payload instead, so the meters handed out count none.
 	billed: bool,
+}
+
+/// A tagged [`Scope`]'s state.
+struct Tagged {
+	/// The counters for `(path, tier)`, re-resolved when the session changes tier.
+	resolved: Mutex<Resolved>,
+	/// On an ingress scope, when the broadcast last completed a live frame, shared by
+	/// every clone so all its tracks count one publisher's stalls.
+	arrivals: Option<Arrivals>,
 }
 
 /// A [`Scope`]'s counters and the session tier generation they belong to.
@@ -2433,10 +2558,12 @@ impl Clone for Scope {
 	fn clone(&self) -> Self {
 		Self {
 			session: self.session.clone(),
-			resolved: self
-				.resolved
-				.as_ref()
-				.map(|r| Box::new(Mutex::new(r.lock().unwrap_or_else(PoisonError::into_inner).clone()))),
+			tagged: self.tagged.as_ref().map(|tagged| {
+				Box::new(Tagged {
+					resolved: Mutex::new(tagged.resolved.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+					arrivals: tagged.arrivals.clone(),
+				})
+			}),
 			side: self.side,
 			path: self.path.clone(),
 			billed: self.billed,
@@ -2449,7 +2576,22 @@ impl Scope {
 	/// scope's [`Meter`] counts nothing, but a tagged one's may count nothing either, when
 	/// the registry is disabled or excludes its path, so [`Meter::is_tracked`] decides.
 	pub(crate) fn is_tagged(&self) -> bool {
-		self.session.inner.is_some() && self.resolved.is_some()
+		self.session.inner.is_some() && self.tagged.is_some()
+	}
+
+	/// A fresh timeline for one of this broadcast's ingress tracks, held until the track
+	/// stops ingesting; empty unless the scope is a tagged ingress one.
+	pub(crate) fn ingest(&self) -> Ingest {
+		self.tagged
+			.as_ref()
+			.and_then(|tagged| tagged.arrivals.clone())
+			.map(|arrivals| Ingest::new(Timing::new(arrivals)))
+			.unwrap_or_default()
+	}
+
+	/// The connection the subscriptions made through this scope count for, if a session's.
+	pub(crate) fn audience(&self) -> Option<crate::track::Audience> {
+		self.session.audience
 	}
 
 	/// The counters for the session's current tier. Skips the registry unless the
@@ -2457,7 +2599,12 @@ impl Scope {
 	fn counters(&self) -> Option<Arc<TierCounters>> {
 		let inner = self.session.inner.as_ref()?;
 		let generation = inner.generation.load(Ordering::Acquire);
-		let mut resolved = self.resolved.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut resolved = self
+			.tagged
+			.as_ref()?
+			.resolved
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
 		if resolved.generation != generation {
 			*resolved = inner.resolve(&self.path);
 		}
@@ -2600,6 +2747,16 @@ impl Drop for Announce {
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
+	}
+}
+
+impl kixel_net::route::Stats for Session {
+	fn refuse_looped(&self, count: u64) {
+		self.refuse_routes(RouteRefusal::Looped, count);
+	}
+
+	fn route_changed(&self, rewritten: u64) {
+		Session::route_changed(self, rewritten);
 	}
 }
 

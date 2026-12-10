@@ -45,14 +45,29 @@ default:
 dev:
     just demo
 
-# Benchmark the current tree, or compare it with a commit: `just bench origin/main`.
-# TRANSPORTS picks what chat and fanout dial. Example: `just bench origin/main ws`.
-bench $BASE="" $TRANSPORTS="quic ws wss tcp tls":
+# Time the Cargo bench targets with swole, alone or paired with a commit: every target
+# without Cargo arguments, or those they select, such as
+# `just bench origin/main -- -p moq-net --features fuzz --bench varint`.
+[positional-arguments]
+bench *args:
+    bench/swole.sh "$@"
+
+# Compare congestion control across QUIC stacks on a deterministic bufferbloat simulator and
+# rewrite the scorecard in bench/cc-sim/README.md. On demand only: nothing in CI runs it.
+bench-cc:
+    cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml -- --readme bench/cc-sim/README.md
+
+# Run the relay workloads, or compare them with a commit in paired rounds.
+# TRANSPORTS picks what chat and fanout dial. Example: `just bench-relay origin/main ws`.
+bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh "$BASE"
 
-# Run only the relay workloads, with the same paired rounds as `bench`.
-bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
-    BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh --relay "$BASE"
+# Measure a kuic change's instruction counts against its merge-base (`just bench-kuic count`,
+# as rs/kuic/AGENTS.md asks), or run the code-size and hardware pass (`just bench-kuic compare
+# --hardware --base <rev>` for nightly/pre-release runs; see bench/README.md's kuic section).
+[positional-arguments]
+bench-kuic *args:
+    python3 bench/kuic.py "$@"
 
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
@@ -138,12 +153,12 @@ ci-select $BASE="":
 # Check every supported source file; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
-    bun biome check --error-on-warnings {{ args }} .
+    sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
 biome-fix:
     uv run --no-project python sh/js/install.py update
-    bun biome check --error-on-warnings --write .
+    sh/js/biome.sh --write
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":

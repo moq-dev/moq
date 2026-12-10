@@ -19,7 +19,8 @@ name: Nightly
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
 # `audio-quality` is here because of what it measures. It plays twenty-eight rows of
-# audio in real time, a minute each, which no merge gate should carry, and every
+# audio in real time, a minute each, and four more of audio beside a video ladder
+# through a bloated link, which no merge gate should carry, and every
 # number it grades is a timing one that moves with whatever else the runner is
 # doing. A per-PR arm would fail on unrelated load often enough to be ignored;
 # nightly it competes with nothing, and a regression surfaces a day late against
@@ -169,6 +170,18 @@ jobs:
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
             paired: true
+          - name: moq-net session benchmarks
+            recipe: gh nightly rust-session
+            artifact: bench-rust-session
+            artifact-path: target/bench/nightly/rust-session
+            benchmark: true
+            paired: true
+          - name: moq-net track benchmarks
+            recipe: gh nightly rust-track
+            artifact: bench-rust-track
+            artifact-path: target/bench/nightly/rust-track
+            benchmark: true
+            paired: true
           - name: Rust shared bench targets
             recipe: gh nightly rust-shared
             artifact: bench-rust-shared
@@ -185,6 +198,12 @@ jobs:
             recipe: gh nightly rust-extra
             artifact: bench-rust-extra
             artifact-path: target/bench/nightly/rust-extra
+            benchmark: true
+            paired: true
+          - name: Rust standalone benchmarks
+            recipe: gh nightly rust-standalone
+            artifact: bench-rust-standalone
+            artifact-path: target/bench/nightly/rust-standalone
             benchmark: true
             paired: true
           - name: io_uring benchmarks
@@ -293,8 +312,6 @@ jobs:
         env:
           NEXTEST_PROFILE: default
           BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}
-          # The previous Nightly's copy is the paired base's executables (see sh/gh/nightly.sh).
-          BENCH_BUILDS_ARTIFACT: ${{ matrix.paired && format('builds-{0}', matrix.artifact) || '' }}
           GH_TOKEN: ${{ matrix.paired && github.token || '' }}
 
       - name: Record benchmark outcome
@@ -309,16 +326,6 @@ jobs:
           path: ${{ matrix.artifact-path }}
           include-hidden-files: ${{ matrix.hidden-files || false }}
           retention-days: 45
-
-      # Only scheduled runs serve as a later run's base.
-      - name: Keep bench executables
-        if: ${{ matrix.paired && github.event_name == 'schedule' && !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: builds-${{ matrix.artifact }}
-          path: target/bench/builds
-          if-no-files-found: ignore
-          retention-days: 3
 
       # After the upload, so the benchmark site still records tonight's history and
       # publishes the comparison that failed this job before the alert links to it.
@@ -451,19 +458,19 @@ jobs:
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
-        # `rs audio-devices` plays moq-audio's device tests into a private null sink.
+        # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
+        # captures system and application audio from a private PipeWire.
         # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
         # `rs v4l2` streams moq-video V4L2 capture from the kernel's vivid
-        # virtual camera and reloads it under a camera watch, module loads no
-        # pull request job should make.
+        # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
-        recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
+        recipe: ["rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.
@@ -691,7 +698,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    # Twenty-eight rows at a minute each, plus the relay, CLI, and shaper built from source.
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # shaper built from source.
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -745,12 +753,21 @@ jobs:
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_KEEP: 1
-      # The native player's rows, graded but not enforced: an intermittent device
-      # stall voids about one AAC row in seven, which would fail most nights until
-      # it is fixed. Kept beside the browser run so its ceilings can be re-measured.
+      # The native player's rows, graded but not enforced until native congestion's
+      # A/V lag p95 and native Opus step's return to the clock hold their ceilings
+      # every night (budgets.json's note). Kept so its ceilings can be re-measured.
       - name: Native audio quality
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test audio-quality --runtimes native
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # Audio beside a video ladder through a bloated downlink, reporting only: these
+      # nights are what its budgets get measured from.
+      - name: A/V under bufferbloat
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --av --duration 85 --capture
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
@@ -1047,7 +1064,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:

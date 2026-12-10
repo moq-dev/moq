@@ -95,6 +95,23 @@ class ArchLintTest(unittest.TestCase):
         errors = self.run_arch({"rs/hang/Cargo.toml": package("hang"), "rs/kio/Cargo.toml": kio})
         self.assertEqual(errors, ["error: kio: must remain MoQ-agnostic; cannot depend on `hang`"])
 
+    def test_rejects_kixel_net_moq_dependency(self):
+        kixel = package("kixel-net", '[dependencies]\nmoq-net = { path = "../moq-net" }\n')
+        errors = self.run_arch({"rs/kixel-net/Cargo.toml": kixel})
+        self.assertEqual(errors, ["error: kixel-net: must remain MoQ-agnostic; cannot depend on `moq-net`"])
+
+    def test_rejects_kixel_net_tokio_dependency(self):
+        kixel = package("kixel-net", '[dependencies]\ntokio = { path = "../tokio" }\n')
+        errors = self.run_arch({"rs/tokio/Cargo.toml": package("tokio"), "rs/kixel-net/Cargo.toml": kixel})
+        self.assertEqual(errors, ["error: kixel-net: library must not depend on `tokio`; use kio"])
+
+    def test_rejects_kixel_net_tokio_call(self):
+        source = "// tokio::spawn in a comment is fine\npub fn bad() { tokio::spawn(); }\n"
+        errors = self.run_arch({"rs/kixel-net/Cargo.toml": package("kixel-net"), "rs/kixel-net/src/lib.rs": source})
+        self.assertEqual(
+            errors, ["error: rs/kixel-net/src/lib.rs:2: kixel-net library/unit tests must not call `tokio::`; use kio"]
+        )
+
     def test_relay_allowlist(self):
         hang = {"rs/hang/Cargo.toml": package("hang")}
         relay = BASE["rs/moq-relay/Cargo.toml"] + 'hang = { path = "../hang" }\n'
@@ -161,6 +178,49 @@ class ArchLintTest(unittest.TestCase):
                 "but rs/kio/Cargo.toml with {'version': None, 'features': [], 'default-features': True}"
             ],
         )
+
+    def test_workspace_inheritance(self):
+        inherit = {
+            "Cargo.toml": BASE["Cargo.toml"]
+            + '[workspace.dependencies]\nkio = { path = "rs/kio" }\nkio-macros = { path = "rs/kio/macros" }\n',
+            "rs/kio/Cargo.toml": package("kio", "[dependencies]\nkio-macros = { workspace = true }\n"),
+            "rs/moq-net/Cargo.toml": package("moq-net", "[dependencies]\nkio = { workspace = true }\n"),
+            "rs/moq-relay/Cargo.toml": BASE["rs/moq-relay/Cargo.toml"].replace(
+                'kio = { path = "../kio" }', "kio = { workspace = true }"
+            ),
+        }
+        relay = inherit["rs/moq-relay/Cargo.toml"]
+        self.assertEqual(self.run_arch(inherit), [])
+
+        # A member that pins the dependency itself fails.
+        errors = self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": BASE["rs/moq-relay/Cargo.toml"]})
+        self.assertEqual(
+            errors, ["error: rs/moq-relay/Cargo.toml: [dependencies] `kio` must use `{ workspace = true }`"]
+        )
+
+        # Path-only dev-dependencies are exempt; a versioned one is not.
+        dev = relay + '[dev-dependencies]\nkio-macros = { path = "../kio/macros" }\n'
+        self.assertEqual(self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev}), [])
+        dev = dev.replace('{ path = "../kio/macros" }', '{ version = "0.0.0", path = "../kio/macros" }')
+        errors = self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev})
+        self.assertEqual(
+            errors, ["error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must use `{ workspace = true }`"]
+        )
+
+        # Target-specific tables are checked too.
+        hang = package("hang", "[target.'cfg(unix)'.dependencies]\nkio-macros = { path = \"../kio/macros\" }\n")
+        errors = self.run_arch(inherit | {"rs/hang/Cargo.toml": hang})
+        self.assertEqual(
+            errors,
+            [
+                "error: rs/hang/Cargo.toml: [target.'cfg(unix)'.dependencies] `kio-macros` "
+                "must use `{ workspace = true }`"
+            ],
+        )
+
+        # Turning off default features the root entry keeps is exempt, since inheritance cannot express it.
+        hang = package("hang", '[dependencies]\nkio-macros = { path = "../kio/macros", default-features = false }\n')
+        self.assertEqual(self.run_arch(inherit | {"rs/hang/Cargo.toml": hang}), [])
 
 
 if __name__ == "__main__":

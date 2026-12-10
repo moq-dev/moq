@@ -31,7 +31,7 @@ use objc2_replay_kit::{
 	RPRecordingErrorCode, RPRecordingErrorDomain, RPSampleBufferType, RPScreenRecorder, RPVideoSampleOrientationKey,
 };
 
-use super::apple::Pace;
+use super::pace::Pace;
 use super::surface::surface_frame;
 use super::{Config, FrameChannel, Rotation, Source, Stream};
 use crate::Error;

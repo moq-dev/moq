@@ -41,7 +41,7 @@ mod probe {
 
 	pub async fn run() -> anyhow::Result<()> {
 		for camera in capture::cameras().await? {
-			println!("probe: camera {} {:?} ({:?})", camera.id, camera.name, camera.kind);
+			println!("probe: camera {} {:?}", camera.id, camera.name);
 		}
 		println!("probe: the camera for 60s; turn the phone, then background the app and return");
 		// The simulator has no camera, so carry on to the screen either way.
@@ -69,7 +69,7 @@ mod probe {
 			result = driver.run() => result?,
 			result = read(&catalog, &consumer, frames.clone()) => result?,
 			() = report(&publication, &catalog, &frames) => {}
-			() = tokio::time::sleep(span) => {}
+			() = kio::clock::sleep(span) => {}
 		}
 		Ok(())
 	}
@@ -84,7 +84,7 @@ mod probe {
 			if let Some((name, rendition)) = catalog.snapshot().video.renditions.into_iter().next() {
 				break (name, rendition);
 			}
-			tokio::time::sleep(Duration::from_millis(100)).await;
+			kio::clock::sleep(Duration::from_millis(100)).await;
 		};
 		let container = moq_mux::catalog::hang::Wire::try_from(&rendition)?;
 		let track = consumer
@@ -102,7 +102,7 @@ mod probe {
 
 	/// Print the status, frames, size, and rotation once a second.
 	async fn report(publication: &encode::Publication, catalog: &moq_mux::catalog::Producer, frames: &AtomicU64) {
-		let mut tick = tokio::time::interval(Duration::from_secs(1));
+		let mut tick = kio::clock::interval(Duration::from_secs(1));
 		loop {
 			tick.tick().await;
 			let snapshot = catalog.snapshot();

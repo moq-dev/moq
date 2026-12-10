@@ -1,5 +1,5 @@
 use anyhow::Context;
-use moq_mux::container::{flv, fmp4, ts};
+use moq_mux::container::{flv, fmp4, mp4, ts};
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -8,6 +8,8 @@ pub enum PublishFormat {
 	H264,
 	/// Fragmented MP4 (CMAF), republished whole as CMAF when `cmaf`.
 	Fmp4 { cmaf: bool },
+	/// Regular MP4, with its `moov` before or after its media.
+	Mp4,
 	/// MPEG-TS (transport stream), limited to one `program` of a multiplex when given.
 	Ts { program: Option<u16> },
 	/// MPEG-TS published whole, paced on `pcr_pid` when given rather than the PMT's clock.
@@ -71,23 +73,24 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the id `moq devices` reports on macOS,
-	/// Windows, or X11. Bare `--display` captures the main display, or on
-	/// Wayland opens the system portal picker (requires the `pipewire`
-	/// feature). Wayland lists no displays, but opens an XWayland one by
-	/// `x11:<monitor>`, as `xrandr --listmonitors` names it.
+	/// Capture a whole display, by the id `moq devices` reports. Bare
+	/// `--display` captures the main display, or on Wayland opens the system
+	/// portal picker (requires the `pipewire` feature), which a source picked
+	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
+	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
 	/// Capture a single window, by the id `moq devices` reports on macOS,
 	/// Windows, or X11. Bare `--window` opens the Linux system portal picker
-	/// (requires the `pipewire` feature); no window id is needed.
+	/// (requires the `pipewire` feature); no window id is needed. A window
+	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
+	/// is deleted.
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
-	/// Capture every window of an application, by the app id `moq devices`
-	/// reports (a bundle id, or the executable's path for an unbundled app).
-	/// Windows opened later are included. macOS only.
+	/// Capture every window of an application, by the bundle id `moq devices`
+	/// reports. Windows opened later are included. macOS only.
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 
@@ -139,16 +142,20 @@ pub struct CaptureArgs {
 	pub microphone: Option<Option<String>>,
 
 	/// Capture the system (desktop) audio instead of a microphone: everything the
-	/// machine is playing, minus this process. macOS and Windows; macOS needs the
-	/// Screen Recording permission. It is encoded as music.
+	/// machine is playing. macOS and Windows leave out this process, and macOS
+	/// needs the Screen Recording permission. Linux records the default output's
+	/// monitor and needs the `pipewire` feature. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub system_audio: bool,
 
 	/// Capture one application's audio instead of a microphone, by the id
-	/// `moq devices` reports (an executable's path, or a packaged app's id),
-	/// including the processes it started. Exactly one instance must be running.
-	/// When it exits, capture reopens like any device, so an app restarted within
-	/// the retry window is picked back up. Windows only. It is encoded as music.
+	/// `moq devices` reports (an executable's path, or a packaged app's or
+	/// Flatpak's id), including the processes it started. Windows needs exactly
+	/// one copy running; Linux mixes every running copy and ends when the last
+	/// exits (all Wine programs share one id there). When it exits, capture
+	/// reopens like any device, so an app restarted within the retry window is
+	/// picked back up. Windows, and Linux with the `pipewire` feature. It is
+	/// encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
 
@@ -193,6 +200,7 @@ enum PublishDecoder {
 		import: Box<moq_mux::codec::h264::Import>,
 	},
 	Fmp4(Box<fmp4::Import>),
+	Mp4(Box<mp4::Import>),
 	/// `import ts`: one program, owning its route and catalog, republished on each change of
 	/// source.
 	Ts(Box<ts::Republish>),
@@ -209,7 +217,7 @@ impl PublishDecoder {
 	/// accumulating buffer.
 	///
 	/// A TS import whose source changed returns the change before reading on; see
-	/// [`ts::Republish::decode`].
+	/// [`ts::Republish::decode_at`].
 	fn decode_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<Option<ts::Republished>> {
 		match self {
 			Self::H264 { split, import } => {
@@ -217,8 +225,9 @@ impl PublishDecoder {
 				import.decode(frames)?;
 			}
 			Self::Fmp4(d) => d.decode(chunk)?,
-			Self::Ts(d) => return d.decode(chunk).map_err(suggest_program),
-			Self::TsPrograms(d) => d.decode(chunk)?,
+			Self::Mp4(d) => d.decode(chunk)?,
+			Self::Ts(d) => return d.decode_at(chunk, None).map_err(suggest_program),
+			Self::TsPrograms(d) => d.decode_at(chunk, None)?,
 			Self::TsPassthrough(d) => d.decode(chunk)?,
 			Self::Flv(d) => d.decode(chunk)?,
 		}
@@ -231,7 +240,7 @@ impl PublishDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::H264 { .. } | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264 { .. } | Self::Fmp4(_) | Self::Mp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
@@ -246,6 +255,7 @@ impl PublishDecoder {
 				FinishedDecoder::H264(Box::new(import.finish()?))
 			}
 			Self::Fmp4(d) => FinishedDecoder::Fmp4(Box::new(d.finish()?)),
+			Self::Mp4(d) => FinishedDecoder::Mp4(Box::new(d.finish()?)),
 			Self::Ts(d) => FinishedDecoder::Ts(Box::new(d.finish()?)),
 			Self::TsPrograms(d) => FinishedDecoder::TsPrograms(Box::new(d.finish()?)),
 			Self::TsPassthrough(d) => FinishedDecoder::TsPassthrough(Box::new(d.finish()?)),
@@ -259,6 +269,7 @@ impl PublishDecoder {
 enum FinishedDecoder {
 	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
+	Mp4(Box<mp4::Finished>),
 	Ts(Box<ts::republish::Finished>),
 	TsPrograms(Box<ts::programs::Finished>),
 	TsPassthrough(Box<ts::passthrough::Finished>),
@@ -280,7 +291,7 @@ impl FinishedDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::H264(_) | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264(_) | Self::Fmp4(_) | Self::Mp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
@@ -288,7 +299,12 @@ impl FinishedDecoder {
 	fn failed(&self) -> &[String] {
 		match self {
 			Self::Fmp4(d) => d.failed(),
-			Self::H264(_) | Self::Ts(_) | Self::TsPrograms(_) | Self::TsPassthrough(_) | Self::Flv(_) => &[],
+			Self::Mp4(_)
+			| Self::H264(_)
+			| Self::Ts(_)
+			| Self::TsPrograms(_)
+			| Self::TsPassthrough(_)
+			| Self::Flv(_) => &[],
 		}
 	}
 }
@@ -325,6 +341,12 @@ impl PublishCatalog {
 	}
 }
 
+/// The system portal's stored grant, which only a Linux `pipewire` build has.
+#[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
+type Grant = crate::portal::Grant;
+#[cfg(all(feature = "capture", not(all(target_os = "linux", feature = "pipewire"))))]
+type Grant = std::convert::Infallible;
+
 #[cfg_attr(
 	feature = "capture",
 	expect(
@@ -347,6 +369,8 @@ enum Source {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		video: Option<moq_video::encode::Capture>,
+		/// Stores the system portal's grant for the next run, when video comes from its picker.
+		grant: Option<Grant>,
 		audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 		/// Withholds the catalog until [`Publish::run`] starts the encoders, so the `stats` and
 		/// `echo` sections set before then ride the first catalog rather than an empty one.
@@ -450,6 +474,7 @@ impl Publish {
 				let fmp4 = fmp4::Import::new(broadcast.clone(), catalog.reserve()).with_cmaf(*cmaf);
 				PublishDecoder::Fmp4(Box::new(fmp4))
 			}
+			PublishFormat::Mp4 => PublishDecoder::Mp4(Box::new(mp4::Import::new(broadcast.clone(), catalog.reserve()))),
 			PublishFormat::Ts { .. } | PublishFormat::TsPassthrough { .. } => unreachable!("handled above"),
 			// FLV's 32-bit milliseconds wrap after 49 days, which its importer does not follow,
 			// so it takes no era.
@@ -569,6 +594,18 @@ impl Publish {
 		} else {
 			Some(args.video_capture(bandwidth.clone())?)
 		};
+		// A portal source restores the grant an earlier run stored, and stores the next.
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		let (video, grant) = match (args.portal(), video) {
+			(Some(kind), Some(mut video)) => {
+				let grant = crate::portal::Grant::new(kind);
+				video.capture.source = moq_video::capture::Source::Portal(grant.selection());
+				(Some(video), Some(grant))
+			}
+			(_, video) => (video, None),
+		};
+		#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+		let grant = None;
 		let audio = (args.audio != Mode::Off).then(|| args.audio_capture(bandwidth));
 		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to capture");
 
@@ -578,6 +615,7 @@ impl Publish {
 				gate: catalog.reserve(),
 				catalog,
 				video,
+				grant,
 				audio,
 			},
 			broadcast: Some(broadcast),
@@ -689,9 +727,10 @@ impl Publish {
 				broadcast,
 				catalog,
 				video,
+				grant,
 				audio,
 				gate,
-			} => crate::boxed(|| capture(broadcast, catalog, video, audio, gate, self.report)).await,
+			} => crate::boxed(|| capture(broadcast, catalog, (video, grant), audio, gate, self.report)).await,
 		}
 	}
 }
@@ -702,7 +741,7 @@ impl Publish {
 async fn capture(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	video: Option<moq_video::encode::Capture>,
+	(video, grant): (Option<moq_video::encode::Capture>, Option<Grant>),
 	audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 	gate: moq_mux::catalog::Reserved,
 	mut report: Option<crate::report::Stats>,
@@ -724,7 +763,15 @@ async fn capture(
 			match video {
 				Some(options) => {
 					let (_publication, driver) = moq_video::encode::publish_capture(broadcast, catalog, options)?;
-					crate::boxed(|| driver.run()).await.map_err(anyhow::Error::from)
+					let run = crate::boxed(|| driver.run());
+					let result = match grant {
+						#[cfg(all(target_os = "linux", feature = "pipewire"))]
+						Some(grant) => grant.keep(run).await,
+						#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+						Some(never) => match never {},
+						None => run.await,
+					};
+					result.map_err(anyhow::Error::from)
 				}
 				None => Ok(()),
 			}
@@ -1208,37 +1255,42 @@ impl CaptureArgs {
 	fn video_source(&self) -> anyhow::Result<moq_video::capture::Source> {
 		use moq_video::capture::Source;
 
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		if let Some(kind) = self.portal() {
+			return Ok(Source::Portal(moq_video::capture::portal::Selection::new(kind)));
+		}
+
 		Ok(if let Some(id) = &self.window {
 			match id {
 				Some(id) => Source::Window(id.clone()),
-				None => {
-					#[cfg(all(target_os = "linux", feature = "pipewire"))]
-					{
-						use moq_video::capture::portal::{Kind, Selection};
-						Source::Portal(Selection::new(Kind::Window))
-					}
-					#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-					anyhow::bail!(
-						"bare --window requires Linux with the pipewire feature; use --window <ID> from `moq devices`"
-					);
-				}
+				None => anyhow::bail!(
+					"bare --window requires Linux with the pipewire feature; use --window <ID> from `moq devices`"
+				),
 			}
 		} else if let Some(id) = &self.app {
 			Source::App(id.clone())
 		} else if let Some(id) = &self.display {
 			match id {
 				Some(id) => Source::Display(moq_video::capture::DisplaySelection::new(id.clone())),
-				// Wayland has no main display to name, so the system picker chooses the screen.
-				#[cfg(all(target_os = "linux", feature = "pipewire"))]
-				None if std::env::var_os("WAYLAND_DISPLAY").is_some() => {
-					use moq_video::capture::portal::{Kind, Selection};
-					Source::Portal(Selection::new(Kind::Screen))
-				}
 				None => Source::Display(moq_video::capture::DisplaySelection::default()),
 			}
 		} else {
 			Source::Camera(self.camera.clone().flatten())
 		})
+	}
+
+	/// The kind of source the system portal picks for these flags: bare
+	/// `--window`, or bare `--display` on Wayland, which has no main display to
+	/// name.
+	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	fn portal(&self) -> Option<moq_video::capture::portal::Kind> {
+		use moq_video::capture::portal::Kind;
+
+		match (&self.window, &self.display) {
+			(Some(None), _) => Some(Kind::Window),
+			(None, Some(None)) if std::env::var_os("WAYLAND_DISPLAY").is_some() => Some(Kind::Screen),
+			_ => None,
+		}
 	}
 
 	fn video_config(&self) -> anyhow::Result<moq_video::capture::Config> {
@@ -1667,7 +1719,7 @@ pub(crate) mod tests {
 
 		// Add the real video/audio (moves `broadcast` into the importer).
 		let mut import = Import::new(broadcast.broadcast().clone(), reserved);
-		import.decode(&BytesMut::from(BBB)).unwrap();
+		import.decode_at(&BytesMut::from(BBB), None).unwrap();
 		let _finished = import.finish().unwrap();
 
 		// `catalog`, the producers, and `import` stay alive: the exporter subscribes to
@@ -1781,7 +1833,7 @@ pub(crate) mod tests {
 		let config = moq_mux::catalog::Config::default().with_catalog(Catalog::<tscat::Ext>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
-		import.decode(&BytesMut::from(&output[..])).unwrap();
+		import.decode_at(&BytesMut::from(&output[..]), None).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 
@@ -2112,9 +2164,10 @@ pub(crate) mod tests {
 
 	/// Test media deadlines without spending a budget on host scheduling and socket I/O.
 	#[tokio::test(start_paused = true)]
-	async fn ts_passthrough_paces_both_catalogs_and_ages_history_through_a_relay() {
+	async fn ts_passthrough_paces_both_catalogs_and_keeps_history_across_a_jump_through_a_relay() {
 		// Two continuous captures put a catalog window after the first group. The third
-		// starts with a flagged jump, still within the recorder's Max Age.
+		// starts with a flagged jump of twenty seconds, which the import splices rather than
+		// carries, so the groups before it stay within a late reader's Max Age.
 		let lead = [KYRION, &shift_pcr(KYRION, 4, false)].concat();
 		let second = shift_pcr(KYRION, 24, true);
 		let version = "moq-lite-07".parse().unwrap();
@@ -2195,8 +2248,8 @@ pub(crate) mod tests {
 				"{format:?}: a late read keeps every group from the jump on"
 			);
 			assert!(
-				late[0].0 >= whole[jump - 2].0,
-				"{format:?}: the jump ages out the earlier groups"
+				late.iter().any(|(start, _)| *start == whole[jump - 1].0),
+				"{format:?}: the jump ages out none of the groups before it"
 			);
 		}
 	}
@@ -2567,11 +2620,13 @@ pub(crate) mod tests {
 		// Longer than the two seconds a live TS catalog waits on to measure its mux rate.
 		const TS: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 		const FMP4: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4");
+		const MP4: &[u8] = include_bytes!("../../moq-mux/src/container/mp4/test_data/bframes.mp4");
 		for (format, input) in [
 			(PublishFormat::Ts { program: None }, TS),
 			(PublishFormat::TsPassthrough { pcr_pid: None }, TS),
 			(PublishFormat::Fmp4 { cmaf: false }, FMP4),
 			(PublishFormat::Fmp4 { cmaf: true }, FMP4),
+			(PublishFormat::Mp4, MP4),
 		] {
 			let origin = moq_tokio::origin::spawn();
 			let consumer = origin.consume();

@@ -886,7 +886,7 @@ esac
             ("Cargo.lock", True),
             ("rs/moq-net/src/lib.rs", True),
             ("rs/moq-net/src/session.rs", False),
-            ("nix/Cargo.nix", True),
+            ("rs/Cargo.nix", True),
             ("flake.lock", True),
         ):
             with self.subTest(path=path):

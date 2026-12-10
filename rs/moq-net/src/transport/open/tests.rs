@@ -152,9 +152,10 @@ fn dropping_the_head_wakes_the_next() {
 fn a_waiting_open_resets_the_lowest_stream() {
 	use super::super::{Error as _, memory, poll::RecvStream as _, poll::SendStream as _, poll::Session as _};
 
-	let (a, b) = memory::pair(memory::Config {
-		max_concurrent_uni_streams: Some(2),
-		..Default::default()
+	let (a, b) = memory::pair({
+		let mut config = memory::Config::default();
+		config.max_concurrent_uni_streams = Some(2);
+		config
 	});
 	let session = boxed::Session::new(a);
 	let waiter = kio::Waiter::noop();
@@ -212,9 +213,10 @@ fn a_waiting_open_resets_the_lowest_stream() {
 fn credit_taken_by_another_open_is_owed_again() {
 	use super::super::{memory, poll::RecvStream as _, poll::Session as _};
 
-	let (a, b) = memory::pair(memory::Config {
-		max_concurrent_uni_streams: Some(1),
-		..Default::default()
+	let (a, b) = memory::pair({
+		let mut config = memory::Config::default();
+		config.max_concurrent_uni_streams = Some(1);
+		config
 	});
 	let session = boxed::Session::new(a);
 	let waiter = kio::Waiter::noop();

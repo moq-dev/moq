@@ -3,9 +3,8 @@
 ## Goal
 
 `moq import` of fMP4 and TS sources sets `lang` (fMP4 audio and text, TS
-audio; TS caption descriptors are handled by
-[caption import](/quest/m3/transcribe/caption-import.md) using the same
-mapping) to a BCP-47
+audio; the languages of TS caption descriptors are left to
+[CEA-708](/quest/m4/caption-708.md)) to a BCP-47
 tag that browsers' `navigator.languages` can match: the ISO 639-1 code where
 one exists (`en`, not `eng`), else the three-letter code. `und` and absent
 codes leave `lang` unset.
@@ -36,3 +35,7 @@ Decided 2026-11-05 (maintainer):
 Public API: none. Wire: fMP4 text `lang` changes from `eng` to `en` and
 from `und` to unset; fMP4 audio and TS audio `lang` become set where they
 were unset.
+
+## Related
+
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves `psi.rs` to `kodecs-mpegts`; TS descriptor reading adapts to whichever copy is active

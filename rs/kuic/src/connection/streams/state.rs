@@ -706,6 +706,9 @@ impl StreamsState {
 	///
 	/// Called wherever the connection is driven with a `now`: after it handles what it received
 	/// or a timeout, before it transmits, and once it closes, which ends both.
+	// Forced inline for `wire_decode[frames_16/packets_64]`: a per-packet leaf the one-path
+	// route inlined as its only caller, which the many-path route's second call moves out of line
+	#[inline(always)]
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
 		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
 		// spent window

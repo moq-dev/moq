@@ -3641,6 +3641,292 @@ test("a read stranded on a route asks it again once the table moves", async () =
 	close();
 });
 
+// Mirrors `a_loss_after_the_table_moved_asks_again_at_once` in rs/moq-net/src/model/front/tests.rs:
+// the route's news can overtake its loss, so a table that moved since the copy was asked is the news
+// the read would wait for, and it asks again at once; a loss with no move since still waits.
+test("a copy that loses its route after the table moved asks it again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// The relay's route news lands before the reset it sent with it.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// No move since the read asked again: the next loss waits for one.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// Mirrors `a_minted_claim_strands_and_asks_again_on_unroutable` in rs/moq-net/src/model/front/tests.rs:
+// a lite-07 claim carrying a minted identity (bridged from lite-06) still strands on Unroutable and
+// asks again once the table moves, while non-unroutable errors after delivery still abort it.
+test("a minted claim strands on unroutable and asks again once the table moves", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	first.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+
+	// Unroutable after a table move asks again at once.
+	front.moved();
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// Unroutable with no move since waits until the table moves.
+	hooks.abortTrack(second.producer, new StreamError(StreamCode.Unroutable));
+	const third = copy(a);
+	third.write(2n);
+	await settle();
+	expect(sub.tryRecvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeUndefined();
+	front.moved();
+	await settle();
+	expect(drain(sub)).toEqual([2n]);
+
+	// A non-unroutable failure after delivery still ends a minted identity rather than resubscribing.
+	hooks.abortTrack(third.producer, new StreamError(StreamCode.Cancel));
+	await expect(sub.recvGroup()).rejects.toBeInstanceOf(StreamError);
+	expect(sub.closed.peek()).toBeInstanceOf(StreamError);
+
+	// One-shot track.info() on a minted claim propagates non-unroutable failures at once.
+	const infoReq = wireOf(a).requested();
+	const info = front.consumer.track("other").info();
+	const asked = await infoReq;
+	if (!asked) throw new Error("expected track info request");
+	asked.reject(new StreamError(StreamCode.Cancel));
+	await expect(info).rejects.toBeInstanceOf(StreamError);
+
+	// One-shot track.info() also propagates Unroutable at once when the claim lost the path.
+	const lostFront = new Front(() => true);
+	lostFront.serve(a.consume(), false, true, {}, false);
+	const lostReq = wireOf(a).requested();
+	const lostInfo = lostFront.consumer.track("lost").info();
+	const lostAsked = await lostReq;
+	if (!lostAsked) throw new Error("expected lost track info request");
+	lostAsked.reject(new StreamError(StreamCode.Unroutable));
+	await expect(lostInfo).rejects.toBeInstanceOf(StreamError);
+	lostFront.consumer.close();
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A copy failing for good after it delivered ends the track for every reader of it, not only the
+// track cursor: a group still read and a completion wait settle with the failure too. That is any
+// loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
+// identity's loss resubscribes instead.
+for (const [kind, local, carried, code] of [
+	["minted claim", false, false, StreamCode.Cancel],
+	["local broadcast", true, true, StreamCode.Unroutable],
+	["carried claim", false, true, StreamCode.Cancel],
+] as const) {
+	for (const groupFirst of [true, false]) {
+		test(`a ${kind}'s copy failing after delivery (${groupFirst ? "group" : "track"} first) ${carried && !local ? "resubscribes" : "ends every read"}`, async () => {
+			const front = new Front();
+			const a = new BroadcastProducer();
+			const first = copy(a);
+			front.serve(a.consume(), local, !local, {}, carried);
+			const sub = front.consumer.track("seq").subscribe();
+			const open = first.write(0n, 1, false);
+			const group = await sub.recvGroup();
+			if (!group) throw new Error("expected group 0");
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+			const next = group.readFrame();
+			const finished = sub.finished();
+			// Handled before they settle; each is asserted below.
+			for (const read of [next, finished]) read.catch(() => {});
+			const failure = new StreamError(code);
+			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
+			for (const step of groupFirst ? fail : fail.reverse()) {
+				step();
+				await settle();
+			}
+
+			if (carried && !local) {
+				// The track waits for the route asked again, which the cursor's read asks.
+				expect(await isPending(finished)).toBe(true);
+				expect(sub.closed.peek()).toBeUndefined();
+				const again = copy(a);
+				const recv = sub.recvGroup();
+				again.write(1n);
+				again.producer.finish();
+				expect((await recv)?.start).toBe(1n);
+				expect(await finished).toBeDefined();
+			} else {
+				expect(await isPending(next)).toBe(false);
+				expect(await isPending(finished)).toBe(false);
+				await expect(next).rejects.toBeInstanceOf(Error);
+				await expect(finished).rejects.toBe(failure);
+				await expect(sub.recvGroup()).rejects.toBe(failure);
+				expect(sub.closed.peek()).toBe(failure);
+			}
+
+			sub.close();
+			front.consumer.close();
+			a.close();
+		});
+	}
+}
+
+// A copy a group's read moved onto delivered through that read alone: its later loss under a minted
+// claim's identity still ends the track, with no read of the track's own asking for a group.
+test("a minted claim's copy that delivered only to a moved group read ends the track once lost", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	const open = first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The route loses it after the table moved, so the group's read asks it again.
+	front.moved();
+	await settle();
+	const moved = group.readFrame();
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	const reopened = second.write(0n, 2, false);
+	expect(dec.decode((await moved)?.payload)).toBe("0.1");
+
+	const next = group.readFrame();
+	const finished = sub.finished();
+	for (const read of [next, finished]) read.catch(() => {});
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(reopened, failure);
+	hooks.abortTrack(second.producer, failure);
+	await settle();
+	expect(await isPending(next)).toBe(false);
+	expect(await isPending(finished)).toBe(false);
+	await expect(finished).rejects.toBe(failure);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A group still read continues from a replaced copy holding it whole, even once the minted claim's
+// copy it came from fails for good: the group's name fixes its content.
+test("a group a minted claim's lost copy left open continues from a replaced copy holding it", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const older = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
+	older.write(0n, 1, false);
+	const leased = await sub.recvGroup();
+	if (leased?.start !== 0n) throw new Error("expected group 0");
+	const newer = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	const open = newer.write(1n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 1n) throw new Error("expected group 1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
+	older.write(1n, 3);
+	await settle();
+
+	const next = group.readFrame();
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(open, failure);
+	hooks.abortTrack(newer.producer, failure);
+	expect(dec.decode((await next)?.payload)).toBe("1.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
+// A reader reading a group's frames polls only the group, so the group read is what sees its copy
+// cut short: it still asks the route again once the table moved.
+test("a group cut short by a loss after the table moved continues on the route asked again", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	const open = first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	front.moved();
+	await settle();
+	const next = group.readFrame();
+	// The group's reset lands before the subscription's.
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	copy(a).write(0n, 3);
+	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A track's properties asked outside any read follow the same rule: a loss after the table moved
+// since the ask is asked again at once.
+test("a properties request lost after the table moved asks the route again at once", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const requested = wireOf(a).requested();
+	front.serve(a.consume());
+	const info = front.consumer.track("seq").info();
+	const first = await requested;
+	if (!first) throw new Error("expected on-demand track request");
+
+	front.moved();
+	const again = wireOf(a).requested();
+	first.reject(new StreamError(StreamCode.Unroutable));
+	const second = await again;
+	if (!second) throw new Error("expected the route asked again");
+	second.accept();
+	expect(await info).toBeDefined();
+
+	front.consumer.close();
+	a.close();
+});
+
 // Mirrors `a_pending_takeover_leaves_a_stranded_track_waiting` in rs/moq-net/src/model/front/tests.rs:
 // the table moving toward a cheaper route that has yet to answer is no news for the stranded one.
 for (const answers of [true, false]) {

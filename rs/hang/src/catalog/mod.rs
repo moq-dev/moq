@@ -12,6 +12,8 @@ mod consumer;
 mod container;
 mod echo;
 mod ext;
+#[cfg(test)]
+mod fields;
 mod hex;
 mod include;
 mod json;

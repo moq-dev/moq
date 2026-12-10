@@ -83,11 +83,24 @@ re-enqueues. Enable it only once the ruleset has the merge queue: on a base with
 runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
-gets the regenerated `nix/Cargo.nix` commit
+gets the regenerated `rs/Cargo.nix` commit
 ([moq-dev/moq#8684](https://github.com/moq-dev/moq/pull/8684)) and passes
 the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins
 and requests landing through the main merge queue.
+The first release-plz PR after this cut
+([#10861](https://github.com/moq-dev/moq/pull/10861)) was triggered by `kio` and
+`kio-macros`, whose published sources were identical (a path-only dev-dependency
+changed), and cascaded a patch bump to every crate that depends on them, so it was
+closed; [#10892](https://github.com/moq-dev/moq/issues/10892) tracks making
+release-plz skip a crate until its published contents change.
+
+Status (2026-12-06): the `0.22.0` cut is published, and `phase` is `additive`.
+The re-split below moved to
+[resplit-milestones](/quest/0.22.0/resplit-milestones/README.md)
+([moq-dev/moq#10907](https://github.com/moq-dev/moq/pull/10907)), whose
+[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
+quest retires this file.
 
 This cut carries stats epochs, so it drops
 [#4810](https://github.com/moq-dev/moq/pull/4810)'s release-only wall-clock
@@ -188,6 +201,13 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
   public API work): the readiness checks, with the API diff refusing any break.
   Changed JS packages and binding wrappers take patch bumps on `main` first;
   release-plz proposes the Rust patches.
+  Decided 2026-12-07 (maintainer, [moq-dev/moq#11073](https://github.com/moq-dev/moq/issues/11073)):
+  ✅ run a `release-plz` dry run on the next additive cut first; if it proposes
+  a minor bump because of reverted `!` commits (`#10828`, `#10316`, `#10840`),
+  keep those crates on patch versions and drop the reverted changelog entries
+  in the cut PR, and document this step in `RELEASE.md` (rejected: changing
+  `release-plz`'s config to skip reverted breaking commits before the cut,
+  since that puts more work on the critical path).
 - **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
   re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
   [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
@@ -330,7 +350,7 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
   [the finished format](/quest/m3/e2ee-format.md). `release` still holds
   `rs/moq-e2ee` at 0.0.25 and publishes it; once the cut merges `main` into
   `release`, its copy is `publish = false` at 0.0.26. Check that
-  release-plz proposes nothing for `moq-e2ee`.
+  release-plz proposes nothing for `moq-e2ee`. Superseded by [moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184), which publishes the finished format: the cut publishes `moq-e2ee` 0.0.27.
 - ✅ The hand-written C API publishes as `libmoq` 0.22, its final line,
   reversing 2026-10-25, so the
   cut gate's "hand-written `moq-c`" below reads `libmoq`, and the two
@@ -455,6 +475,17 @@ Stubs for this cut's top-level release notes, from the [migration audit](https:/
 - Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job ([#10521](https://github.com/moq-dev/moq/issues/10521)).
 - Retired packages: the GPU and capture crates moved to moq-dev/kodecs (`rs/moq-video/MIGRATE.md`'s Retired packages), and moq-pattern, moq-flate, moq-binary, Rust moq-room, and MoQ Boy (`rs/moq-net/MIGRATE.md` and `js/net/MIGRATE.md`).
 
+Decided 2026-12-06 (maintainer, answering the cut's asks):
+
+- ✅ `@moq/qmux` publishes at 0.4.0 and the Rust `qmux` at 0.8.0, with the root `Cargo.toml`'s workspace `qmux` requirement raised to match (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
+- ✅ The agent edits the `release` ruleset (24392632) itself, right before the cut PR queues, so `release` keeps `Check` and `Release gate` until then: require `Merge queue / CI` (GitHub Actions) in their place, and add a merge queue rule (merge method `merge`, one entry at a time, 240-minute check timeout).
+- ✅ The agent opens and lands the kixel-ai/dotfiles PR enabling the `moq-release` queue watcher once the `release` merge queue exists.
+- ✅ The agent lands the release-to-main merge with `--admin` as a merge commit, as part of "just release it" (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
+- npm trusted publishing stays with the maintainer: `bws` holds no npm token and npm needs an interactive login. Done 2026-12-06 about 17:52Z: `@moq/obs` 0.0.0 published as a placeholder, the stale publishers of `@moq/clock` and `@moq/libav` revoked, and fresh ones (`release-js.yml`, moq-dev/moq, environment `npm`, publish and stage publish) created for all three, so `release-js.yml` must publish before about 2026-12-08 17:00Z.
+- ✅ Cut anyway with Nightly and Interop red on the candidate ([moq-dev/moq#10807](https://github.com/moq-dev/moq/pull/10807)'s Validation names each job): every red job also failed on `main`'s scheduled runs the same day and is tracked or being fixed.
+- ✅ The cut PR queues without a quest review record (decided for [moq-dev/moq#10807](https://github.com/moq-dev/moq/pull/10807); [moq-dev/moq#10834](https://github.com/moq-dev/moq/pull/10834) replaced it and is the cut that landed): `quest review --accept` accepts only findings of a round that ran, and none ran on the cut's diff, which is `main`'s reviewed tree; the `release` queue runs `just gate` and `just api-diff` (rejected: a full review round of the ~6,000-file diff).
+
 ## Closes
 
 - [#10476](https://github.com/moq-dev/moq/issues/10476)
+- [#11073](https://github.com/moq-dev/moq/issues/11073)

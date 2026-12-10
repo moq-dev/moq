@@ -12,7 +12,7 @@ decoder downstream sees the captions it expects. On-demand HLS and DASH export
 (`moq-hls`) keeps passthrough in-band SEI untouched, declares those passthrough
 channels per output video rendition in HLS playlists and DASH manifests, and
 serves text-native captions as WebVTT sidecars through
-[export](/quest/m3/transcribe/export.md) instead of re-injecting stateful SEI
+[export](/quest/0.23/text-export.md) instead of re-injecting stateful SEI
 into stateless segments.
 
 ## Plan
@@ -22,11 +22,11 @@ text format, CEA-608/708 included where the container carries it (rejected:
 WebVTT for transcripts only; narrowed 2026-12-02 below so passthrough SEI is
 preserved and on-demand `moq-hls` uses passthrough declarations plus WebVTT
 sidecars). The text-native tracks themselves are
-[export](/quest/m3/transcribe/export.md)'s.
+[export](/quest/0.23/text-export.md)'s.
 
 Decided 2026-12-02 (maintainer, `/quest-plan`):
 
-- ✅ Because [caption import](/quest/m3/transcribe/caption-import.md) leaves
+- ✅ Because [caption import](/rs/moq-mux/src/container/captions.rs) leaves
   A/53 caption SEI untouched in imported video, passthrough exports keep their
   original in-band captions without re-injection, and SEI insertion runs only
   for caption channels or services missing from the exported video bitstream
@@ -34,17 +34,17 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
 - ✅ Scope SEI re-injection to push container exporters (`ts`, `flv`, `fmp4`,
   and `mkv` for raw caption tracks) and keep on-demand `moq-hls` stateless:
   `moq-hls` declares passthrough in-band SEI channels in HLS/DASH manifests and
-  uses [export](/quest/m3/transcribe/export.md)'s WebVTT sidecar subtitles for
+  uses [export](/quest/0.23/text-export.md)'s WebVTT sidecar subtitles for
   authored and transcribed text-native tracks across all variants (rejected:
   injecting stateful 608 SEI inside stateless on-demand `moq-hls` segments).
-  Explicit scope boundary: because [export](/quest/m3/transcribe/export.md)
+  Explicit scope boundary: because [export](/quest/0.23/text-export.md)
   stays text-native and `moq-hls` does not inject SEI, imported raw
   `cea608`/`cea708` captions are carried in `moq-hls` only on passthrough
   H.264/H.265 variants (non-passthrough transcoded, AV1, or VP9 variants carry
   only WebVTT sidecars until a future 608-to-WebVTT sidecar decoder is added).
 - ✅ Read raw channel/service identity from the typed `TextConfig.channel`
   field (`"CC1"` to `"CC4"`, `"SERVICE1"` to `"SERVICE63"`) added by
-  [caption import](/quest/m3/transcribe/caption-import.md), keeping `label`
+  [caption import](/drafts/draft-lcurley-moq-hang.md), keeping `label`
   strictly for display.
 - ✅ Match passthrough H.264/H.265 video renditions to catalog `cea608` tracks
   by `video.broadcast == text.broadcast` (rejected: adding a source video track
@@ -123,7 +123,7 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
 ### Cue encoding, pacing, and push container call sites
 
 Recommendation: for text-native formats (`vtt`, `ttml`, `utf8`, `transcript`),
-encode from the cues [export](/quest/m3/transcribe/export.md) converts each
+encode from the cues [export](/quest/0.23/text-export.md) converts each
 format to, writing roll-up for a transcript and for `utf8`, whose text arrives
 as it is spoken, and pop-on for cue formats; assign unoccupied 608 fields and
 708 services per the rules above, carrying the language in MPEG-TS's caption
@@ -135,7 +135,7 @@ For text-native cues, insert an SEI NAL into the access unit at the captions'
 presentation time, or, when a cue arrives after that frame went out, into the
 next frame written, as live broadcast captions lag the speech; no cue is
 dropped for arriving late. A transcript's final lands a pause after its speech
-([crate](/quest/m3/transcribe/crate.md)), so a container sink's existing
+([crate](/rs/moq-transcribe/README.md)), so a container sink's existing
 release delay (`--delay`) is the caption budget: a cue inside it lands on
 time, and an export that wants every caption aligned raises it past the
 transcript's lag. A cue that missed its frame starts from the next one,
@@ -151,7 +151,7 @@ was written.
 
 This quest adds the SEI NAL writer (with emulation-prevention escaping) in
 `rs/moq-mux/src/codec/annexb.rs` and the A/53 `GA94` `cc_data` packer in the
-codec layer (since [caption import](/quest/m3/transcribe/caption-import.md) is
+codec layer (since [caption import](/rs/moq-mux/src/codec/cea608.rs) is
 read-only), and invokes it before framing each H.264/H.265 access unit in the
 push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 `rs/moq-mux/src/container/ts/export.rs`,
@@ -160,14 +160,14 @@ push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 same per-channel/per-service insertion rule for raw `cea608`/`cea708` tracks
 missing from that channel in the video (even when the video already carries
 other in-band channels), while text-native renditions stay on Matroska's own
-`S_TEXT` tracks via [export](/quest/m3/transcribe/export.md).
+`S_TEXT` tracks via [export](/quest/0.23/text-export.md).
 
 ### On-demand HLS and DASH manifest declarations (`moq-hls` and `moq-transcode`)
 
 `moq-hls` does not inject SEI into on-demand segments (`fmp4::Muxer::fragment`):
 passthrough H.264/H.265 renditions keep their original in-band SEI intact, and
 authored/transcribed text-native captions are served as WebVTT sidecars through
-[export](/quest/m3/transcribe/export.md).
+[export](/quest/0.23/text-export.md).
 
 - **Forward source text tracks in `moq-transcode`:** update
   `rs/moq-transcode/src/catalog.rs` to forward source `text` rendition
@@ -210,5 +210,4 @@ Public API: none beyond the exporters' output. Wire: none.
 
 ## Required
 
-- [Extract CEA-608 captions as text tracks](/quest/m3/transcribe/caption-import.md) - defines `format: "cea608"`, `TextConfig.channel`, and the read-only A/53 parser
-- [Export text renditions as WebVTT and SRT](/quest/m3/transcribe/export.md) - the cue conversion each text-native format goes through
+- [Re-land WebVTT and SubRip text export](/quest/0.23/text-export.md) - the cue conversion each text-native format goes through
