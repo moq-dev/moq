@@ -112,6 +112,8 @@ pub(crate) struct Rung {
 	/// rung then ends rather than waiting on demand, and its fetches drain as on retirement,
 	/// while a serving one carries on until its source track ends.
 	pub ending: Retire,
+	/// The encoder this rung keeps open between demand sessions.
+	pub warm: Warm,
 }
 
 impl Rung {
@@ -151,16 +153,42 @@ impl Rung {
 		Result<moq_video::encode::Sink, Error>,
 		Option<tokio::sync::OwnedSemaphorePermit>,
 	) {
-		let framerate = self.info.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
-		let mut config = self.transcode.encoder(self.info.size, framerate);
-		config.bitrate = Some(self.info.bitrate);
-		config.color = Some(color);
-		// Every source group boundary is a cut; the join is only a backstop
-		// against pathologically long source groups.
-		config.join = std::time::Duration::from_secs(8);
+		let config = encoder_config(&self.transcode, &self.info, color);
 		let (sink, session) =
 			crate::config::opening(session, async move { moq_video::encode::Sink::open(&config).await }).await;
 		(sink.map_err(Error::from), session)
+	}
+}
+
+/// An idle encoder kept open for a rung between demand sessions, with the color it encodes.
+pub(crate) type Warm = Arc<std::sync::Mutex<Option<(moq_video::encode::Sink, moq_video::Color)>>>;
+
+/// The encoder configuration for a rung's rendition in `color`.
+pub(crate) fn encoder_config(
+	transcode: &crate::Config,
+	info: &Resolved,
+	color: moq_video::Color,
+) -> moq_video::encode::Config {
+	let framerate = info.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
+	let mut config = transcode.encoder(info.size, framerate);
+	config.bitrate = Some(info.bitrate);
+	config.color = Some(color);
+	// Every source group boundary is a cut; the join is only a backstop
+	// against pathologically long source groups.
+	config.join = std::time::Duration::from_secs(8);
+	config
+}
+
+/// Open an encoder for `info` in `color` and park it in `warm`, unless one is there already.
+pub(crate) async fn prewarm(transcode: crate::Config, info: Resolved, color: moq_video::Color, warm: Warm) {
+	match moq_video::encode::Sink::open(&encoder_config(&transcode, &info, color)).await {
+		Ok(sink) => {
+			let mut slot = warm.lock().unwrap_or_else(|err| err.into_inner());
+			if slot.is_none() {
+				*slot = Some((sink, color));
+			}
+		}
+		Err(err) => tracing::warn!(rung = %info.name, %err, "could not open a warm encoder"),
 	}
 }
 
@@ -413,6 +441,11 @@ async fn live(
 		// and the encoder session until someone asks again.
 		let mut listener = rung.feed.listen();
 		let mut encoder = Encoder::new(session);
+		let parks = rung.transcode.warm();
+		if parks {
+			encoder.open = rung.warm.lock().unwrap_or_else(|err| err.into_inner()).take();
+			tracing::debug!(rung = %rung.info.name, warm = encoder.open.is_some(), "demand session");
+		}
 
 		// The output group currently being written, if the feed is mid-group.
 		let mut current: Option<Writing> = None;
@@ -595,8 +628,10 @@ async fn live(
 				}
 			}
 		}
-		// listener and encoder drop here, releasing the shared decode session
-		// (when this was the last rung) and the encoder.
+		drop(listener);
+		if parks && let Some(open) = encoder.park().await {
+			*rung.warm.lock().unwrap_or_else(|err| err.into_inner()) = Some(open);
+		}
 	}
 }
 
@@ -1383,6 +1418,14 @@ impl Encoder {
 		}
 	}
 
+	/// Empty the open encoder and hand it over, discarding what it still held.
+	async fn park(&mut self) -> Option<(moq_video::encode::Sink, moq_video::Color)> {
+		let (mut sink, color) = self.open.take()?;
+		sink.flush().await.ok()?;
+		while sink.receive().ok()?.is_some() {}
+		Some((sink, color))
+	}
+
 	/// Ready the frames the encoder still holds.
 	async fn flush(&mut self) -> Result<(), Error> {
 		if let Some((mut sink, color)) = self.open.take() {
@@ -1503,6 +1546,7 @@ mod tests {
 		};
 		let active = crate::active::Producer::default();
 		let rung = Rung {
+			warm: Warm::default(),
 			rendition: active.rendition(&info),
 			info,
 			source: "video".into(),

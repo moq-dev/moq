@@ -24,12 +24,14 @@ pub(crate) mod backend;
 mod conformance;
 mod consumer;
 mod decoder;
+mod pool;
 mod sink;
 mod vui;
 
 pub use backend::{Codec, NAMES};
 pub use consumer::{Consumer, Delay, Options, Read, Start};
 pub use decoder::{Backend, Config, Decoder};
+pub use pool::{Pool, PoolConfig};
 pub use sink::Sink;
 
 #[cfg(test)]

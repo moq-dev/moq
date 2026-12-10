@@ -94,6 +94,10 @@ pub struct Config {
 	/// which a driver whose format enumeration is wrong can defeat. Name the
 	/// encoder's device so a frame passes to it without a copy.
 	pub device: crate::Device,
+	/// Idle hardware decoders to reuse instead of creating one, and to keep this decoder
+	/// for once it closes. `None` (the default) creates and destroys a decoder per stream.
+	/// Only NVDEC pools; other backends ignore it.
+	pub pool: Option<super::Pool>,
 }
 
 impl Config {

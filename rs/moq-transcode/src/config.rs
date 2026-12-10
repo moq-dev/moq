@@ -63,6 +63,10 @@ pub struct Decoder {
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
 	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
 	pub device: moq_video::Device,
+	/// Idle hardware decoders shared by every transcoder whose config holds a clone: each
+	/// transcoder adds one when it starts, and its decoder goes back when nobody watches.
+	/// `None` (the default) creates a decoder whenever a rung gains demand.
+	pub pool: Option<moq_video::decode::Pool>,
 }
 
 /// Which implementation encodes the rungs, and on what hardware.
@@ -75,6 +79,11 @@ pub struct Encoder {
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
 	pub device: moq_video::Device,
+	/// Keep each rung's encoder open while the rung has no demand, opened when the
+	/// transcoder starts, so a viewer never waits for one. Each costs an idle hardware
+	/// session. Ignored when [`Config::sessions`] sets a budget, which counts open
+	/// sessions. `false` (the default) opens an encoder whenever a rung gains demand.
+	pub warm: bool,
 }
 
 impl Config {
@@ -85,7 +94,13 @@ impl Config {
 		decoder.backend = self.decoder.backend.clone();
 		decoder.output = self.output;
 		decoder.device = self.decoder.device.clone();
+		decoder.pool = self.decoder.pool.clone();
 		decoder
+	}
+
+	/// Whether rungs keep their encoder open between demand sessions.
+	pub(crate) fn warm(&self) -> bool {
+		self.encoder.warm && !self.sessions.is_set()
 	}
 
 	/// A rung encoder at `size` and `framerate`: the configured implementation and device,

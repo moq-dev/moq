@@ -33,8 +33,9 @@ use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaContext, CudaStream};
 use kodecs_nvenc::cuvid;
 use kodecs_nvenc::sys::cuviddec::{
-	CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUvideodecoder, cudaVideoChromaFormat,
-	cudaVideoCodec, cudaVideoCreateFlags, cudaVideoDeinterlaceMode, cudaVideoSurfaceFormat,
+	CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+	CUvideodecoder, cudaVideoChromaFormat, cudaVideoCodec, cudaVideoCreateFlags, cudaVideoDeinterlaceMode,
+	cudaVideoSurfaceFormat,
 };
 use kodecs_nvenc::sys::nvcuvid::{
 	CUVIDEOFORMAT, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser,
@@ -50,6 +51,173 @@ pub(crate) const NAME: &str = "nvdec";
 
 fn codec_err(msg: String) -> Error {
 	Error::codec(anyhow::anyhow!(msg))
+}
+
+/// Decode surfaces a pooled decoder is created with, enough for any H.264 or H.265 DPB, so a
+/// reused decoder never needs more than it holds.
+const POOL_SURFACES: c_int = 20;
+
+/// A cuvid decoder with no stream, kept in a [`Pool`](crate::decode::Pool) for the next one.
+pub(crate) struct Idle {
+	api: &'static cuvid::Api,
+	ctx: Arc<CudaContext>,
+	handle: CUvideodecoder,
+	codec: cudaVideoCodec,
+	/// The largest coded picture it was created for.
+	max: crate::Size,
+}
+
+// SAFETY: a cuvid decoder belongs to its CUDA context, not to a thread; every call on it
+// binds that context first.
+unsafe impl Send for Idle {}
+
+impl Idle {
+	/// Whether it can decode `codec` at `coded` on device `ordinal` once reconfigured.
+	fn fits(&self, codec: cudaVideoCodec, ordinal: usize, coded: (u32, u32)) -> bool {
+		self.codec == codec && self.ctx.ordinal() == ordinal && coded.0 <= self.max.width && coded.1 <= self.max.height
+	}
+
+	/// The decoder handle, now owned by the caller.
+	fn into_handle(self) -> CUvideodecoder {
+		let idle = std::mem::ManuallyDrop::new(self);
+		// SAFETY: `idle` is never used or dropped again, so the context reference is read out once.
+		drop(unsafe { ptr::read(&idle.ctx) });
+		idle.handle
+	}
+}
+
+impl Drop for Idle {
+	fn drop(&mut self) {
+		// Drop may run on any thread; destroying needs the context current.
+		if self.ctx.bind_to_thread().is_ok() {
+			// SAFETY: the handle is valid, its context is alive and current, and no frame is
+			// mapped (every map is paired with an unmap before decode returns).
+			unsafe { (self.api.destroy_decoder)(self.handle) };
+		}
+	}
+}
+
+type Reconfigure = unsafe extern "C" fn(CUvideodecoder, *mut CUVIDRECONFIGUREDECODERINFO) -> cuvid::Status;
+
+/// `cuvidReconfigureDecoder`, which the cuvid table does not load.
+fn reconfigure_fn() -> Option<Reconfigure> {
+	static FN: std::sync::OnceLock<Option<Reconfigure>> = std::sync::OnceLock::new();
+	*FN.get_or_init(|| {
+		// SAFETY: the library handle is leaked so the pointer stays valid, and the signature
+		// is the one cuviddec.h declares.
+		unsafe {
+			let library = ["libnvcuvid.so.1", "libnvcuvid.so"]
+				.iter()
+				.find_map(|name| libloading::Library::new(*name).ok())?;
+			let library: &'static libloading::Library = Box::leak(Box::new(library));
+			library
+				.get::<Reconfigure>(b"cuvidReconfigureDecoder\0")
+				.ok()
+				.map(|symbol| *symbol)
+		}
+	})
+}
+
+/// One idle decoder for `codec` on `device` with room for pictures up to `max`, or `None`
+/// when NVDEC does not pool that codec or this host has no NVIDIA driver.
+pub(crate) fn prewarm(codec: Codec, device: &crate::Device, max: crate::Size) -> Result<Option<Idle>, Error> {
+	let cuda_codec = match codec {
+		Codec::H264 => cudaVideoCodec::cudaVideoCodec_H264,
+		Codec::H265 => cudaVideoCodec::cudaVideoCodec_HEVC,
+		_ => return Ok(None),
+	};
+	if !driver_libs_present() || reconfigure_fn().is_none() {
+		return Ok(None);
+	}
+	let api = cuvid::Api::get().map_err(|e| codec_err(format!("NVDEC unavailable: {e}")))?;
+	let ordinal = cuda::ordinal(device)?.unwrap_or(0);
+	let ctx = CudaContext::new(ordinal).map_err(|e| codec_err(format!("CUDA init: {e:?}")))?;
+	ctx.bind_to_thread()
+		.map_err(|e| codec_err(format!("CUDA bind: {e:?}")))?;
+	let coded = (max.width, max.height);
+	check_caps(api, cuda_codec, ordinal, Coded::Exact(coded.0, coded.1))?;
+	let display_area = (0, 0, coded.0 as i32, coded.1 as i32);
+	let mut info = create_info(cuda_codec, coded, coded, display_area, coded, POOL_SURFACES);
+	let mut handle: CUvideodecoder = ptr::null_mut();
+	// SAFETY: info is fully initialized and the CUDA context is current.
+	let result = unsafe { (api.create_decoder)(&mut handle, &mut info) };
+	check("cuvidCreateDecoder", result)?;
+	Ok(Some(Idle {
+		api,
+		ctx,
+		handle,
+		codec: cuda_codec,
+		max,
+	}))
+}
+
+/// The create parameters for a decoder of `coded` size, with room for pictures up to `max`,
+/// cropped to `display_area` and scaled to `target`.
+fn create_info(
+	codec: cudaVideoCodec,
+	coded: (u32, u32),
+	max: (u32, u32),
+	display_area: (i32, i32, i32, i32),
+	target: (u32, u32),
+	surfaces: c_int,
+) -> CUVIDDECODECREATEINFO {
+	let mut info = CUVIDDECODECREATEINFO {
+		ulWidth: coded.0 as c_ulong,
+		ulHeight: coded.1 as c_ulong,
+		ulNumDecodeSurfaces: surfaces as c_ulong,
+		CodecType: codec,
+		ChromaFormat: cudaVideoChromaFormat::cudaVideoChromaFormat_420,
+		ulCreationFlags: cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID as c_ulong,
+		bitDepthMinus8: 0,
+		ulMaxWidth: max.0 as c_ulong,
+		ulMaxHeight: max.1 as c_ulong,
+		OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
+		DeinterlaceMode: cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+		ulTargetWidth: target.0 as c_ulong,
+		ulTargetHeight: target.1 as c_ulong,
+		ulNumOutputSurfaces: 2,
+		..Default::default()
+	};
+	info.display_area.left = display_area.0 as i16;
+	info.display_area.top = display_area.1 as i16;
+	info.display_area.right = display_area.2 as i16;
+	info.display_area.bottom = display_area.3 as i16;
+	info.target_rect.right = target.0 as i16;
+	info.target_rect.bottom = target.1 as i16;
+	info
+}
+
+/// Reconfigure `idle` to a stream of `coded` size cropped to `display_area` and scaled to
+/// `target`, handing it back as a live handle. `None` destroys it: the driver refused.
+fn reconfigure(
+	idle: Idle,
+	coded: (u32, u32),
+	display_area: (i32, i32, i32, i32),
+	target: (u32, u32),
+) -> Option<CUvideodecoder> {
+	let reconfigure = reconfigure_fn()?;
+	let mut info = CUVIDRECONFIGUREDECODERINFO {
+		ulWidth: coded.0,
+		ulHeight: coded.1,
+		ulTargetWidth: target.0,
+		ulTargetHeight: target.1,
+		ulNumDecodeSurfaces: POOL_SURFACES as c_uint,
+		..Default::default()
+	};
+	info.display_area.left = display_area.0 as i16;
+	info.display_area.top = display_area.1 as i16;
+	info.display_area.right = display_area.2 as i16;
+	info.display_area.bottom = display_area.3 as i16;
+	info.target_rect.right = target.0 as i16;
+	info.target_rect.bottom = target.1 as i16;
+	// SAFETY: the handle is a valid idle decoder created with room for `coded`, and its
+	// context is current on this thread (the caller's state shares it).
+	let result = unsafe { reconfigure(idle.handle, &mut info) };
+	if let Err(err) = check("cuvidReconfigureDecoder", result) {
+		tracing::warn!(decoder = NAME, %err, "could not reconfigure a pooled decoder");
+		return None;
+	}
+	Some(idle.into_handle())
 }
 
 /// Succeed on `CUDA_SUCCESS`, else name the failed NVDEC `call` and its status.
@@ -85,6 +253,8 @@ struct State {
 	stream: Arc<CudaStream>,
 	/// Requested output size; `None` decodes at the stream's display size.
 	resize: Option<crate::Size>,
+	/// Where decoders come from and go back to, when the config names a pool.
+	pool: Option<crate::decode::Pool>,
 	decoder: Option<Decoder>,
 	/// Pictures the display callback queued, in presentation order. Drained
 	/// (mapped and copied out) after each parse call.
@@ -114,16 +284,25 @@ struct Decoder {
 	surfaces: c_int,
 	/// The buffers pictures are copied out into, recycled as their frames drop.
 	frames: cuda::Frames,
+	codec: cudaVideoCodec,
+	/// The largest coded picture it was created for.
+	max: crate::Size,
+	/// The pool it goes back to when it closes, if it was created at the pool's size.
+	pool: Option<crate::decode::Pool>,
 }
 
 impl Drop for Decoder {
 	fn drop(&mut self) {
-		// Drop may run on any thread; destroying needs the context current.
-		if self.ctx.bind_to_thread().is_ok() {
-			// SAFETY: the handle is valid, its context is alive and current, and
-			// no frame is mapped (every map is paired with an unmap before decode
-			// returns).
-			unsafe { (self.api.destroy_decoder)(self.handle) };
+		let idle = Idle {
+			api: self.api,
+			ctx: self.ctx.clone(),
+			handle: self.handle,
+			codec: self.codec,
+			max: self.max,
+		};
+		// An idle decoder the pool has no room for is destroyed as it drops.
+		if let Some(pool) = &self.pool {
+			drop(pool.give(idle));
 		}
 	}
 }
@@ -164,7 +343,7 @@ impl Nvdec {
 			Some(size) => Coded::AtLeast(size.width, size.height),
 			None => Coded::Unknown,
 		};
-		check_caps(api, cuda_codec, coded)?;
+		check_caps(api, cuda_codec, ordinal, coded)?;
 
 		let stream = ctx.new_stream().map_err(|e| codec_err(format!("CUDA stream: {e:?}")))?;
 		let mut state = Box::new(State {
@@ -172,6 +351,7 @@ impl Nvdec {
 			stream,
 			ctx,
 			resize: config.scale_hint,
+			pool: config.pool.clone(),
 			decoder: None,
 			ready: Vec::new(),
 			error: None,
@@ -383,45 +563,50 @@ impl State {
 		// size, and the driver serializes the query across every process on the
 		// GPU at several milliseconds each, while every flush brings a new
 		// parser that repeats the sequence header.
+		let ordinal = self.ctx.ordinal();
 		check_caps(
 			self.api,
 			format.codec,
+			ordinal,
 			Coded::Exact(format.coded_width, format.coded_height),
 		)?;
 
-		let mut info = CUVIDDECODECREATEINFO {
-			ulWidth: format.coded_width as c_ulong,
-			ulHeight: format.coded_height as c_ulong,
-			ulNumDecodeSurfaces: surfaces as c_ulong,
-			CodecType: format.codec,
-			ChromaFormat: format.chroma_format,
-			ulCreationFlags: cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID as c_ulong,
-			bitDepthMinus8: 0,
-			// We recreate on geometry changes instead of reconfiguring, so no
-			// headroom beyond the current coded size is needed.
-			ulMaxWidth: format.coded_width as c_ulong,
-			ulMaxHeight: format.coded_height as c_ulong,
-			OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
-			// moq sources are progressive; Weave passes frames through untouched.
-			DeinterlaceMode: cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
-			ulTargetWidth: width as c_ulong,
-			ulTargetHeight: height as c_ulong,
-			// Each output surface is copied out and unmapped before the next map,
-			// so 2 is plenty (1 in flight + 1 being post-processed).
-			ulNumOutputSurfaces: 2,
-			..Default::default()
+		// A pooled decoder is created with room for the pool's largest picture and enough
+		// surfaces for any stream, so whichever stream takes it next only reconfigures it.
+		let pool = self.pool.as_ref().filter(|pool| {
+			let max = pool.config().max_picture;
+			coded.0 <= max.width && coded.1 <= max.height && surfaces <= POOL_SURFACES
+		});
+		let (max, surfaces) = match pool {
+			Some(pool) => (pool.config().max_picture, POOL_SURFACES),
+			None => (crate::Size::new(coded.0, coded.1), surfaces),
 		};
-		info.display_area.left = format.display_area.left as i16;
-		info.display_area.top = format.display_area.top as i16;
-		info.display_area.right = format.display_area.right as i16;
-		info.display_area.bottom = format.display_area.bottom as i16;
-		info.target_rect.right = width as i16;
-		info.target_rect.bottom = height as i16;
-
-		let mut handle: CUvideodecoder = ptr::null_mut();
-		// SAFETY: info is fully initialized and the CUDA context is current.
-		let result = unsafe { (self.api.create_decoder)(&mut handle, &mut info) };
-		check("cuvidCreateDecoder", result)?;
+		let reused = pool
+			.and_then(|pool| pool.take(|idle| idle.fits(format.codec, ordinal, coded)))
+			.and_then(|idle| {
+				let max = idle.max;
+				Some((reconfigure(idle, coded, display_area, (width, height))?, max))
+			});
+		let pooled = pool.cloned();
+		let reused_one = reused.is_some();
+		let (handle, max) = match reused {
+			Some(reused) => reused,
+			None => {
+				let mut info = create_info(
+					format.codec,
+					coded,
+					(max.width, max.height),
+					display_area,
+					(width, height),
+					surfaces,
+				);
+				let mut handle: CUvideodecoder = ptr::null_mut();
+				// SAFETY: info is fully initialized and the CUDA context is current.
+				let result = unsafe { (self.api.create_decoder)(&mut handle, &mut info) };
+				check("cuvidCreateDecoder", result)?;
+				(handle, max)
+			}
+		};
 
 		tracing::debug!(
 			decoder = NAME,
@@ -429,7 +614,8 @@ impl State {
 			coded_height = format.coded_height,
 			width,
 			height,
-			"created cuvid decoder"
+			reused = reused_one,
+			"cuvid decoder ready"
 		);
 		self.decoder = Some(Decoder {
 			api: self.api,
@@ -441,6 +627,9 @@ impl State {
 			height,
 			surfaces,
 			frames: cuda::Frames::new(&self.ctx),
+			codec: format.codec,
+			max,
+			pool: pooled,
 		});
 		Ok(surfaces)
 	}
@@ -520,17 +709,35 @@ enum Coded {
 /// format this backend handles, at the `coded` size as far as it is known.
 ///
 /// A no is [`Error::UnsupportedCodec`]: the device answered, and no retry here
-/// changes its answer. The CUDA context must be current.
-fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, coded: Coded) -> Result<(), Error> {
-	let mut caps = CUVIDDECODECAPS {
-		eCodecType: codec,
-		eChromaFormat: cudaVideoChromaFormat::cudaVideoChromaFormat_420,
-		nBitDepthMinus8: 0,
-		..Default::default()
+/// changes its answer. The CUDA context of device `ordinal` must be current.
+///
+/// The driver serializes the query across every process on the GPU at several
+/// milliseconds each, and a device's answer never changes, so each device is asked
+/// once per codec.
+fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, ordinal: usize, coded: Coded) -> Result<(), Error> {
+	static CAPS: std::sync::Mutex<Vec<(usize, CUVIDDECODECAPS)>> = std::sync::Mutex::new(Vec::new());
+	let cached = CAPS
+		.lock()
+		.unwrap_or_else(|err| err.into_inner())
+		.iter()
+		.find(|(device, caps)| *device == ordinal && caps.eCodecType == codec)
+		.map(|(_, caps)| *caps);
+	let caps = match cached {
+		Some(caps) => caps,
+		None => {
+			let mut caps = CUVIDDECODECAPS {
+				eCodecType: codec,
+				eChromaFormat: cudaVideoChromaFormat::cudaVideoChromaFormat_420,
+				nBitDepthMinus8: 0,
+				..Default::default()
+			};
+			// SAFETY: caps is fully initialized and the caller made the context current.
+			let result = unsafe { (api.get_decoder_caps)(&mut caps) };
+			check("cuvidGetDecoderCaps", result)?;
+			CAPS.lock().unwrap_or_else(|err| err.into_inner()).push((ordinal, caps));
+			caps
+		}
 	};
-	// SAFETY: caps is fully initialized and the caller made the context current.
-	let result = unsafe { (api.get_decoder_caps)(&mut caps) };
-	check("cuvidGetDecoderCaps", result)?;
 	if caps.bIsSupported == 0 {
 		return Err(Error::UnsupportedCodec(format!("this GPU cannot decode {codec:?}")));
 	}
@@ -794,9 +1001,73 @@ mod tests {
 		}
 		assert_eq!(
 			CAPS_QUERIES.load(std::sync::atomic::Ordering::Relaxed),
-			1,
-			"only the decoder the first group created asked for caps"
+			0,
+			"the open asked for caps, and nothing after it asked again"
 		);
+	}
+
+	/// A stream given a pool takes its idle decoder instead of creating one, decodes as a
+	/// fresh decoder would, and gives the decoder back when it closes, for the next stream.
+	#[test]
+	fn a_pooled_decoder_serves_one_stream_after_another() {
+		if !hw_available() {
+			return;
+		}
+		let (w, h) = (320u32, 240u32);
+		let pool = crate::decode::Pool::new(crate::decode::PoolConfig::new(2));
+		assert!(
+			pool.prewarm(Codec::H264, &crate::Device::Auto).unwrap(),
+			"prewarm created a decoder"
+		);
+		assert_eq!(pool.idle(), 1);
+		let config = DecodeConfig {
+			pool: Some(pool.clone()),
+			..decode_config(None)
+		};
+		let expected = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
+
+		for stream in 0..3 {
+			let encoder = Encoder::new(&EncodeConfig {
+				backend: EncodeBackend::Software,
+				..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+			})
+			.unwrap();
+			let decoder = Nvdec::open(&Codec::H264.into(), &config).expect("NVDEC H.264 decoder");
+			let decoded = round_trip(encoder, decoder, w, h);
+			assert_eq!(decoded.len(), 10, "stream {stream}");
+			for (timestamp, i420) in &decoded {
+				assert_eq!((i420.width, i420.height), (w, h), "stream {stream} at {timestamp}");
+				assert!(mae(i420.y(), expected.y()) < 8, "stream {stream}: Y plane corrupt");
+				assert!(mae(i420.u(), expected.u()) < 8, "stream {stream}: U plane corrupt");
+			}
+			assert_eq!(pool.idle(), 1, "stream {stream} gave the one decoder back");
+		}
+	}
+
+	/// A stream larger than the pool's pictures creates a decoder of its own and leaves the
+	/// pool as it was, also when it closes.
+	#[test]
+	fn a_stream_past_the_pool_picture_bypasses_the_pool() {
+		if !hw_available() {
+			return;
+		}
+		let (w, h) = (320u32, 240u32);
+		let pool = crate::decode::Pool::new(crate::decode::PoolConfig {
+			max_idle: 2,
+			max_picture: crate::Size::new(160, 128),
+		});
+		let config = DecodeConfig {
+			pool: Some(pool.clone()),
+			..decode_config(None)
+		};
+		let encoder = Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Software,
+			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+		})
+		.unwrap();
+		let decoder = Nvdec::open(&Codec::H264.into(), &config).expect("NVDEC H.264 decoder");
+		assert_eq!(round_trip(encoder, decoder, w, h).len(), 10);
+		assert_eq!(pool.idle(), 0, "a decoder sized to one stream never joins the pool");
 	}
 
 	/// H.264 through the real hardware: openh264 encodes a gradient (Annex-B,
