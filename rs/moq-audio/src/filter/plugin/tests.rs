@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::{Chain, Filter, Runner, Status};
-use super::{Host, Phase, Plugin, PluginStage, Standard, answer_block};
+use super::{Host, Phase, Plugin, PluginStage, Standard};
 use crate::Layout;
 use crate::encode::Input;
 use moq_net::clock::Instant;
@@ -90,16 +90,16 @@ fn block(start: usize) -> Vec<f32> {
 		.collect()
 }
 
-/// Feed `count` blocks, and return what came out.
+/// Feed the blocks numbered `blocks`, and return what came out.
 ///
 /// With `answered`, the host answers each block before the next arrives, as a
 /// host keeping up with its source does. Without, the blocks arrive faster
 /// than any host answers. A chain that waited on a hung host would never get
 /// through these.
-fn feed(runner: &mut Runner, count: usize, answered: bool) -> (Vec<f32>, Vec<f32>) {
+fn feed(runner: &mut Runner, blocks: std::ops::Range<usize>, answered: bool) -> (Vec<f32>, Vec<f32>) {
 	let mut input = Vec::new();
 	let mut output = Vec::new();
-	for index in 0..count {
+	for index in blocks {
 		let block = block(index * BLOCK * CHANNELS);
 		output.extend_from_slice(runner.process(&block, Instant::now()).data);
 		input.extend(block);
@@ -110,21 +110,22 @@ fn feed(runner: &mut Runner, count: usize, answered: bool) -> (Vec<f32>, Vec<f32
 	(input, output)
 }
 
-/// Wait until the host has answered every block the plugin sent it.
+/// Wait until the host has answered every block the plugin sent it, taking
+/// each answer as the stage's own intake does.
 fn settle(runner: &mut Runner) {
 	let stage: &mut dyn std::any::Any = &mut *runner.stages[0];
 	let stage = stage.downcast_mut::<PluginStage>().expect("a plugin stage");
-	let Phase::Running { io, .. } = &stage.phase else {
-		panic!("the plugin stopped: {:?}", stage.link.status.lock().unwrap());
-	};
 	while stage
 		.pending
 		.iter()
 		.any(|chunk| chunk.seq.is_some() && chunk.wet.is_none())
 	{
+		let Phase::Running { io, .. } = &stage.phase else {
+			panic!("the plugin stopped: {:?}", stage.link.status.lock().unwrap());
+		};
 		// A host that died ends its reader, which closes this channel.
 		let answer = io.responses.recv().expect("the host answers");
-		answer_block(&mut stage.pending, answer).unwrap();
+		stage.answer(answer);
 	}
 }
 
@@ -159,7 +160,7 @@ async fn halves(standard: Standard, id: &str) {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 100, true);
+	let (input, output) = feed(&mut runner, 0..100, true);
 	let filtered = classify(&input, &output, 960);
 	assert!(filtered.iter().all(|hit| *hit), "{filtered:?}");
 	assert_eq!(chain.status(), vec![Status::Running]);
@@ -188,7 +189,7 @@ async fn a_plugin_delay_is_followed() {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 100, true);
+	let (input, output) = feed(&mut runner, 0..100, true);
 	// `DELAY` in `examples/test_plugins/clap.rs`. The first shifted block skips that much.
 	let delay = 240;
 	let filtered = classify_from(&input, &output, 960, BLOCK - delay);
@@ -228,7 +229,7 @@ async fn a_hung_plugin_is_bypassed_and_reported() {
 		status(&mut chain, |status| *status != Status::Loading).await,
 		Status::Running
 	);
-	let (input, output) = feed(&mut runner, 20, false);
+	let (input, output) = feed(&mut runner, 0..20, false);
 	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
 	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
 	assert!(
@@ -248,13 +249,13 @@ async fn a_crashed_plugin_is_bypassed_and_reported() {
 	);
 	// The plugin crashes on the first block. No block falls due before it is
 	// reported, so the report is the crash's, however slowly the host dies.
-	let (mut input, mut output) = feed(&mut runner, 1, false);
+	let (mut input, mut output) = feed(&mut runner, 0..1, false);
 	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
 	assert!(
 		matches!(&failed, Status::Failed(message) if message.contains("exited")),
 		"{failed:?}"
 	);
-	let (more, out) = feed(&mut runner, 20, false);
+	let (more, out) = feed(&mut runner, 1..21, false);
 	input.extend(more);
 	output.extend(out);
 	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
