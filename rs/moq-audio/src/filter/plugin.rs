@@ -107,7 +107,7 @@ impl Plugin {
 		});
 		let link = Arc::new(Link {
 			reporter: Mutex::new(reporter),
-			child: Mutex::new(None),
+			process: Mutex::new(Process::Gone),
 			status: Mutex::new(Status::Loading),
 			latency: AtomicU32::new(0),
 			retired: AtomicBool::new(false),
@@ -145,7 +145,7 @@ impl Plugin {
 			.map_err(|error| Error::Plugin(format!("starting {}: {error}", self.host.program.display())))?;
 		let stdin = child.stdin.take().expect("piped");
 		let stdout = child.stdout.take().expect("piped");
-		*link.child.lock().expect("not poisoned") = Some(child);
+		*link.process.lock().expect("not poisoned") = Process::Live(child);
 
 		let open = Request::Open {
 			standard,
@@ -157,16 +157,24 @@ impl Plugin {
 		};
 		let (requests, queued) = std::sync::mpsc::sync_channel(QUEUE);
 		let (answered, responses) = std::sync::mpsc::sync_channel(QUEUE);
+		let reader = link.clone();
+		let spawned = std::thread::Builder::new()
+			.name("moq-audio-plugin-reader".into())
+			.spawn(move || reader.read(stdout, answered));
+		if let Err(error) = spawned {
+			// No reader will reap the host, so do it here and leave the failure to report at once.
+			if let Process::Live(mut child) = std::mem::replace(&mut *link.process.lock().expect("not poisoned"), Process::Gone) {
+				let _ = child.kill();
+				let _ = child.wait();
+			}
+			return Err(Error::Plugin(format!("starting the plugin reader: {error}")));
+		}
+		// From here the reader reaps the host and reports how it ended.
 		let writer = link.clone();
 		std::thread::Builder::new()
 			.name("moq-audio-plugin-writer".into())
 			.spawn(move || writer.write(stdin, open, queued))
 			.map_err(|error| Error::Plugin(format!("starting the plugin writer: {error}")))?;
-		let reader = link.clone();
-		std::thread::Builder::new()
-			.name("moq-audio-plugin-reader".into())
-			.spawn(move || reader.read(stdout, answered))
-			.map_err(|error| Error::Plugin(format!("starting the plugin reader: {error}")))?;
 		Ok(Io { requests, responses })
 	}
 }
@@ -219,14 +227,24 @@ fn frames(time: Duration, sample_rate: u32) -> usize {
 /// What the stage and its host threads share.
 struct Link {
 	reporter: Mutex<Reporter>,
-	/// The host process, until it has been reaped.
-	child: Mutex<Option<Child>>,
+	process: Mutex<Process>,
 	/// The plugin's latest status, which the chain reads back on a rebuild.
 	status: Mutex<Status>,
 	/// The plugin's own delay in frames, set before it reports running.
 	latency: AtomicU32,
 	/// The stage is gone, so nothing more is reported.
 	retired: AtomicBool,
+}
+
+/// The host process, from the stage's side.
+enum Process {
+	/// Never started, or taken by the reader to reap.
+	Gone,
+	Live(Child),
+	/// Killed by the stage, which reports `cause` once the reader reaps it,
+	/// unless the host had already ended on its own: a crashing host can miss
+	/// blocks before it is gone, as while the system writes its core dump.
+	Killed { child: Child, cause: Error },
 }
 
 impl Link {
@@ -248,14 +266,25 @@ impl Link {
 		reporter.set(status);
 	}
 
-	/// Stop the host for good and report why.
-	fn fail(&self, error: Error) {
-		self.report(Status::Failed(error.to_string()));
-		self.kill();
+	/// Stop the host for good, and report `cause` once it is gone.
+	fn fail(&self, cause: Error) {
+		// Held while reporting, so a reader taking the host reports after this or not at all.
+		let mut process = self.process.lock().expect("not poisoned");
+		match std::mem::replace(&mut *process, Process::Gone) {
+			Process::Live(mut child) => {
+				// Already exited is fine: the reader reaps it and reports that instead.
+				let _ = child.kill();
+				*process = Process::Killed { child, cause };
+			}
+			// The first cause stands.
+			killed @ Process::Killed { .. } => *process = killed,
+			// No host to wait for, or its reader already reported how it ended.
+			Process::Gone => self.report(Status::Failed(cause.to_string())),
+		}
 	}
 
 	fn kill(&self) {
-		if let Some(child) = self.child.lock().expect("not poisoned").as_mut() {
+		if let Process::Live(child) | Process::Killed { child, .. } = &mut *self.process.lock().expect("not poisoned") {
 			// Already exited is fine: the reader reaps it.
 			let _ = child.kill();
 		}
@@ -289,25 +318,51 @@ impl Link {
 					self.report(Status::Running);
 				}
 				Ok(Some(Response::Processed { seq, samples })) => {
-					// A full queue means the stage stopped draining, which only a dropped stage does.
-					if answered.send((seq, samples)).is_err() {
-						break None;
-					}
+					// A stopped stage takes no more answers. Reading on still
+					// learns how the host ended, which its kill makes soon.
+					let _ = answered.send((seq, samples));
 				}
-				Ok(Some(Response::Failed { message })) => break Some(Error::Plugin(message)),
-				Ok(None) => break Some(Error::Plugin("the plugin host exited".into())),
-				Err(error) => break Some(Error::Plugin(format!("reading from the plugin host: {error}"))),
+				Ok(Some(Response::Failed { message })) => break Error::Plugin(message),
+				Ok(None) => break Error::Plugin("the plugin host exited".into()),
+				Err(error) => break Error::Plugin(format!("reading from the plugin host: {error}")),
 			}
 		};
-		if let Some(error) = failure {
-			self.fail(error);
+		let (mut child, cause) = {
+			let mut process = self.process.lock().expect("not poisoned");
+			match std::mem::replace(&mut *process, Process::Gone) {
+				Process::Live(child) => {
+					// The host ended on its own, which is the news. Reported under
+					// the lock, so a failure the stage finds now does not land first.
+					self.report(Status::Failed(failure.to_string()));
+					(child, None)
+				}
+				Process::Killed { child, cause } => (child, Some(cause)),
+				Process::Gone => unreachable!("only the reader takes a started host"),
+			}
+		};
+		let _ = child.kill();
+		// Reaps the process so it does not linger as a zombie.
+		let status = child.wait();
+		if let Some(cause) = cause {
+			let error = if killed(&status) { cause } else { failure };
+			self.report(Status::Failed(error.to_string()));
 		}
-		let child = self.child.lock().expect("not poisoned").take();
-		if let Some(mut child) = child {
-			let _ = child.kill();
-			// Reaps the process so it does not linger as a zombie.
-			let _ = child.wait();
-		}
+	}
+}
+
+/// Whether the stage's kill ended the host, rather than the host itself.
+fn killed(status: &std::io::Result<std::process::ExitStatus>) -> bool {
+	let Ok(status) = status else { return true };
+	#[cfg(unix)]
+	{
+		use std::os::unix::process::ExitStatusExt;
+		const SIGKILL: i32 = 9;
+		status.signal() == Some(SIGKILL)
+	}
+	// `Child::kill` terminates the process with exit code 1.
+	#[cfg(not(unix))]
+	{
+		status.code() == Some(1)
 	}
 }
 
@@ -425,28 +480,11 @@ impl PluginStage {
 	fn collect(&mut self) {
 		let Phase::Running { io, .. } = &self.phase else { return };
 		// A closed pipe means the host is gone, which its reader reports.
-		let mut wrong = None;
-		for (seq, samples) in io.responses.try_iter() {
-			let Some(chunk) = self.pending.iter_mut().find(|chunk| chunk.seq == Some(seq)) else {
-				// Too late: that block already went out unfiltered.
-				continue;
-			};
-			if samples.len() != chunk.dry.len() {
-				wrong = Some(format!(
-					"the plugin answered {} samples for a block of {}",
-					samples.len(),
-					chunk.dry.len()
-				));
-				break;
-			}
-			if samples.iter().any(|sample| !sample.is_finite()) {
-				// One NaN would poison every filter and encoder after this one.
-				wrong = Some("the plugin produced samples that are not finite numbers".to_string());
-				break;
-			}
-			chunk.wet = Some(samples);
-		}
-		if let Some(error) = wrong {
+		let wrong = io
+			.responses
+			.try_iter()
+			.try_for_each(|answer| answer_block(&mut self.pending, answer));
+		if let Err(error) = wrong {
 			self.fail(error);
 		}
 	}
@@ -496,6 +534,27 @@ impl PluginStage {
 			self.fail(error);
 		}
 	}
+}
+
+/// Put the host's answer into the block it answers, unless that block already went out.
+fn answer_block(pending: &mut VecDeque<Chunk>, (seq, samples): Answer) -> Result<(), String> {
+	let Some(chunk) = pending.iter_mut().find(|chunk| chunk.seq == Some(seq)) else {
+		// Too late: that block already went out unfiltered.
+		return Ok(());
+	};
+	if samples.len() != chunk.dry.len() {
+		return Err(format!(
+			"the plugin answered {} samples for a block of {}",
+			samples.len(),
+			chunk.dry.len()
+		));
+	}
+	if samples.iter().any(|sample| !sample.is_finite()) {
+		// One NaN would poison every filter and encoder after this one.
+		return Err("the plugin produced samples that are not finite numbers".to_string());
+	}
+	chunk.wet = Some(samples);
+	Ok(())
 }
 
 impl Stage for PluginStage {
