@@ -18,18 +18,40 @@ enum Op {
 	OpenPath { local: u8 },
 	/// Abandon the path whose ID `path` wraps to, among those `who` still holds
 	AbandonPath { who: Who, path: u8 },
-	/// `who` sends a 1-RTT packet of `frames`, as a correct peer never would, on the path whose ID
-	/// `on` wraps to among those it holds a connection ID of the other's for
-	Forge { who: Who, on: u8, frames: Vec<Forged> },
+	/// `who` sends up to four copies of a 1-RTT packet of `frames`, as a correct peer never would,
+	/// on the path whose ID `on` wraps to among those it holds a connection ID of the other's for:
+	/// from the address the other knows that path by, or for the client with `moved`, a fresh one,
+	/// as a rebinding or a spoofer would, a burst of them as a migration
+	Forge {
+		who: Who,
+		on: u8,
+		frames: Vec<Forged>,
+		moved: Option<u8>,
+		copies: u8,
+	},
+	/// `who` forges up to 64 PINGs on the path `on` wraps to, the other getting every second one,
+	/// which leaves it as many acknowledgement ranges, gaps a peer shapes
+	Gaps { who: Who, on: u8, count: u8 },
+	/// `who` hears its peer as not supporting ACK_FREQUENCY from now on, so its probes PING
+	NoAckFrequency { who: Who },
 }
 
 /// The most forged frames one packet carries, so a packet stays small
 const MAX_FORGED: usize = 16;
 
 /// An RFC 10069 frame naming a path ID that wraps to one of the first eight, past the limit of
-/// three and a few beyond: open, abandoned, freed, never opened, or never allowed
+/// three and a few beyond: open, abandoned, freed, never opened, or never allowed; or path
+/// validation's frames, several challenges to a packet
 #[derive(Arbitrary, Debug)]
 enum Forged {
+	/// Up to four PATH_CHALLENGEs in a row
+	Challenges {
+		token: u8,
+		count: u8,
+	},
+	Response {
+		token: u8,
+	},
 	/// PATH_ACK of the `len` packets below `largest` and `largest` itself
 	Ack {
 		path: u8,
@@ -70,6 +92,16 @@ impl Forged {
 	fn encode(&self, buf: &mut Vec<u8>) {
 		let id = |path: u8| path::Id(u32::from(path % 8));
 		match *self {
+			Self::Challenges { token, count } => {
+				for i in 0..count % 4 + 1 {
+					buf.push(0x1a);
+					buf.extend_from_slice(&[token, i, 0, 0, 0, 0, 0, 0]);
+				}
+			}
+			Self::Response { token } => {
+				buf.push(0x1b);
+				buf.extend_from_slice(&[token; 8]);
+			}
 			Self::Ack { path, largest, len } => {
 				let largest = u64::from(largest);
 				let mut ranges = ArrayRangeSet::new();
@@ -140,25 +172,70 @@ pub(super) fn apply(pair: &mut Pair, input: &mut Unstructured<'_>) -> arbitrary:
 				let _ = conn.abandon_path(now, id);
 			}
 		}
-		Op::Forge { who, on, frames } => forge(pair, who, on, &frames),
+		Op::Forge {
+			who,
+			on,
+			frames,
+			moved,
+			copies,
+		} => {
+			let mut payload = Vec::new();
+			for frame in frames.iter().take(MAX_FORGED) {
+				frame.encode(&mut payload);
+			}
+			forge_packets(pair, who, on, &payload, moved, usize::from(copies % 4) + 1, |_| true);
+		}
+		Op::Gaps { who, on, count } => {
+			forge_packets(pair, who, on, &[0x01], None, usize::from(count % 64) + 1, |i| {
+				i % 2 == 0
+			});
+		}
+		Op::NoAckFrequency { who } => {
+			if let Some(conn) = pair.peer(who).conn() {
+				conn.disable_peer_ack_frequency();
+			}
+		}
 	}
 	pair.poll(Side::Client);
 	pair.poll(Side::Server);
 	Ok(())
 }
 
+/// The client address a forged packet that `moved` comes from, apart from every address the
+/// client's own paths leave from
+fn moved_addr(moved: u8) -> SocketAddr {
+	SocketAddr::new(Ipv6Addr::LOCALHOST.into(), FIRST_PORT + 64 + u16::from(moved % 8))
+}
+
 /// Queue toward the other side a 1-RTT packet of `frames` that `who` forges on a path it holds,
 /// from the address the other knows that path by
+#[cfg(test)]
 fn forge(pair: &mut Pair, who: Who, on: u8, frames: &[Forged]) {
-	let now = pair.now;
 	let mut payload = Vec::new();
 	for frame in frames.iter().take(MAX_FORGED) {
 		frame.encode(&mut payload);
 	}
+	forge_packets(pair, who, on, &payload, None, 1, |_| true);
+}
+
+/// Forge `copies` 1-RTT packets of `payload` that `who` sends on the path `on` wraps to among
+/// those it holds a connection ID of the other's for, and queue toward the other side those
+/// `delivered` picks by index: from the address the other knows that path by, or for the client
+/// with `moved`, a fresh one
+fn forge_packets(
+	pair: &mut Pair,
+	who: Who,
+	on: u8,
+	payload: &[u8],
+	moved: Option<u8>,
+	copies: usize,
+	delivered: impl Fn(usize) -> bool,
+) {
 	// A packet of no frames is refused as a whole, which reaches none of them
 	if payload.is_empty() {
 		return;
 	}
+	let now = pair.now;
 	let Some(conn) = pair.peer(who).conn().filter(|conn| !conn.is_closed()) else {
 		return;
 	};
@@ -166,20 +243,26 @@ fn forge(pair: &mut Pair, who: Who, on: u8, frames: &[Forged]) {
 	let Some(&id) = paths.get(usize::from(on) % paths.len().max(1)) else {
 		return;
 	};
-	let packet = conn.forge_packet_on(now, id, &payload);
+	// Each takes the sender's next packet number, delivered or not
+	let packets: Vec<Vec<u8>> = (0..copies).map(|_| conn.forge_packet_on(now, id, payload)).collect();
 	let (to, remote) = match who {
 		Who::Client => {
-			let remote = pair.server.conn().and_then(|conn| conn.path_remote(id));
-			(Who::Server, remote.unwrap_or(pair.client.addr))
+			let known = pair.server.conn().and_then(|conn| conn.path_remote(id));
+			let remote = moved.map(moved_addr).or(known).unwrap_or(pair.client.addr);
+			(Who::Server, remote)
 		}
 		Who::Server => (Who::Client, pair.server.addr),
 	};
-	pair.peer(to).inbound.push_back(Inbound {
-		data: BytesMut::from(&packet[..]),
-		remote,
-		ecn: None,
-		tampered: Some(0),
-	});
+	for (i, packet) in packets.into_iter().enumerate() {
+		if delivered(i) {
+			pair.peer(to).inbound.push_back(Inbound {
+				data: BytesMut::from(&packet[..]),
+				remote,
+				ecn: None,
+				tampered: Some(0),
+			});
+		}
+	}
 }
 
 /// Check what a peer can make either side hold stays within the path limit, and that every

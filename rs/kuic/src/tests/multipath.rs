@@ -1200,6 +1200,62 @@ fn off_path_challenge_without_credit_on_the_many_path_route() {
 	off_path_challenge_without_credit(ONE, false);
 }
 
+/// An ACK too large for a datagram the anti-amplification limit shrank leaves out its oldest
+/// ranges rather than going missing, so no datagram goes out as padding alone
+fn ack_within_a_small_budget(paths: Option<NonZeroU8>) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let send = |pair: &mut Pair, from: SocketAddr, arrives: bool| {
+		pair.time = pair.time.saturating_add(Duration::from_micros(200));
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &[0x01]);
+		if arrives {
+			pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+			pair.server.drive(now, from);
+			pair.server.outbound.clear();
+		}
+	};
+	// Sixty ACK ranges the client never lets the server drop
+	for _ in 0..60 {
+		send(&mut pair, first, true);
+		send(&mut pair, first, false);
+	}
+	// The client moves; each PING from there earns the server three times its size to answer in
+	send(&mut pair, moved, true);
+	for _ in 0..4 {
+		send(&mut pair, moved, false);
+		let stats = pair.server_conn_mut(server_ch).stats();
+		let (datagrams, acks) = (stats.udp_tx.datagrams, stats.frame_tx.acks);
+		send(&mut pair, moved, true);
+		let stats = pair.server_conn_mut(server_ch).stats();
+		assert!(
+			stats.frame_tx.acks - acks >= stats.udp_tx.datagrams - datagrams,
+			"{} datagrams, {} ACKs",
+			stats.udp_tx.datagrams - datagrams,
+			stats.frame_tx.acks - acks
+		);
+	}
+}
+
+/// [`ack_within_a_small_budget`] on the one-path route
+#[test]
+fn ack_within_a_small_budget_on_one_path() {
+	let _guard = subscribe();
+	ack_within_a_small_budget(None);
+}
+
+/// [`ack_within_a_small_budget`] on the many-path route
+#[test]
+fn ack_within_a_small_budget_on_the_many_path_route() {
+	let _guard = subscribe();
+	ack_within_a_small_budget(ONE);
+}
+
 /// [`off_path_challenges`] on the one-path route
 #[test]
 fn off_path_challenges_on_one_path() {

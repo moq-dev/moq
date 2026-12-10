@@ -1,8 +1,10 @@
 //! Random schedules of opening, abandoning, and moving data between paths from either end, key
-//! updates, connection ID rotation, link cuts longer than the idle timeout, and bandwidth probing,
-//! over reordering, bufferbloated links, checking what must hold on any: every stream arrives once
-//! and in order, the connection never deadlocks and stays open while a path is heard, and neither
-//! end holds more paths, path IDs, or connection IDs than its limit allows
+//! updates, connection ID rotation, link cuts longer than the idle timeout, bandwidth probing,
+//! bursts of path challenges, acknowledgement ranges a peer shapes, and addresses that rebind,
+//! between ends that support ACK_FREQUENCY or not, over reordering, bufferbloated links, checking
+//! what must hold on any: every stream arrives once and in order, the connection never deadlocks
+//! and stays open while a path is heard, and neither end holds more paths, path IDs, or connection
+//! IDs than its limit allows; debug builds also check every 1-RTT packet carries a frame
 //!
 //! Path statuses join once failover ranks the paths
 //! (`quest/m3/quic-multipath/failover-and-api.md`).
@@ -44,6 +46,14 @@ enum Op {
 	Cut { link: usize, millis: u64 },
 	/// The server, when set, or the client probes for bandwidth up to `target` bytes a second
 	Probe { server: bool, target: u64 },
+	/// The server, when set, or the client sends `count` PATH_CHALLENGEs in one packet on its path
+	/// with this ID
+	Challenges { server: bool, path: u32, count: u8 },
+	/// The server, when set, or the client sends `count` PINGs on its path with this ID, every
+	/// second one lost, which leaves the other that many acknowledgement ranges
+	Gaps { server: bool, path: u32, count: usize },
+	/// Link `link`, the pair's own at 0, moves the client to a new address, as a NAT rebinding
+	Rebind { link: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +67,9 @@ struct Schedule {
 	idle: u64,
 	/// How long each connection ID either end issues lives, in milliseconds, if they rotate
 	cid_lifetime: Option<u64>,
+	/// Whether each end hears the other support ACK_FREQUENCY, so its probes ask an IMMEDIATE_ACK
+	/// rather than PING
+	ack_frequency: bool,
 	/// Each op and the millisecond it happens at, in order
 	ops: Vec<(u64, Op)>,
 	/// Each stream's sender, the client when set, and its length
@@ -75,6 +88,13 @@ fn op() -> impl Strategy<Value = Op> {
 		1 => (0..=LINKS, 100u64..8_000).prop_map(|(link, millis)| Op::Cut { link, millis }),
 		1 => (any::<bool>(), prop_oneof![Just(0u64), 100_000u64..2_000_000])
 			.prop_map(|(server, target)| Op::Probe { server, target }),
+		1 => (any::<bool>(), 0..4u32, 1u8..5).prop_map(|(server, path, count)| Op::Challenges {
+			server,
+			path,
+			count
+		}),
+		1 => (any::<bool>(), 0..4u32, 2usize..80).prop_map(|(server, path, count)| Op::Gaps { server, path, count }),
+		1 => (0..=LINKS).prop_map(|link| Op::Rebind { link }),
 	]
 }
 
@@ -85,21 +105,25 @@ fn schedule() -> impl Strategy<Value = Schedule> {
 		prop_oneof![Just(0.0), 0.0..0.05],
 		1_500u64..4_000,
 		prop_oneof![Just(None), (300u64..3_000).prop_map(Some)],
+		any::<bool>(),
 		prop::collection::vec((0..SPAN, op()), 0..32),
 		prop::collection::vec((any::<bool>(), 1usize..200_000), 1..5),
 	)
-		.prop_map(|(seed, latency, reorder, idle, cid_lifetime, mut ops, streams)| {
-			ops.sort_by_key(|&(at, _)| at);
-			Schedule {
-				seed,
-				latency,
-				reorder,
-				idle,
-				cid_lifetime,
-				ops,
-				streams,
-			}
-		})
+		.prop_map(
+			|(seed, latency, reorder, idle, cid_lifetime, ack_frequency, mut ops, streams)| {
+				ops.sort_by_key(|&(at, _)| at);
+				Schedule {
+					seed,
+					latency,
+					reorder,
+					idle,
+					cid_lifetime,
+					ack_frequency,
+					ops,
+					streams,
+				}
+			},
+		)
 }
 
 /// The byte at `offset` of stream `index`, so a misplaced or duplicated byte shows
@@ -129,6 +153,9 @@ static CUT: AtomicUsize = AtomicUsize::new(0);
 static IDLED: AtomicUsize = AtomicUsize::new(0);
 static ROTATED: AtomicUsize = AtomicUsize::new(0);
 static PROBED: AtomicUsize = AtomicUsize::new(0);
+static CHALLENGED: AtomicUsize = AtomicUsize::new(0);
+static GAPPED: AtomicUsize = AtomicUsize::new(0);
+static REBOUND: AtomicUsize = AtomicUsize::new(0);
 
 /// What a schedule tracks about the network beside the connections
 struct World {
@@ -227,6 +254,10 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 	let (main, latency) = link(schedule.latency[0], schedule.reorder);
 	pair.latency = latency;
 	let (client_ch, server_ch) = connect(&mut pair, config);
+	if !schedule.ack_frequency {
+		pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+		pair.server_conn_mut(server_ch).disable_peer_ack_frequency();
+	}
 	pair.to_server = main.clone();
 	pair.to_client = main;
 	for i in 0..LINKS {
@@ -492,7 +523,85 @@ fn apply(pair: &mut Pair, world: &mut World, op: &Op) {
 			conn.set_probe_target(target);
 			PROBED.fetch_add(usize::from(target > 0), Ordering::Relaxed);
 		}
+		Op::Challenges { server, path, count } => {
+			let frames: Vec<u8> = (0..count).flat_map(|i| [0x1a, i, 1, 2, 3, 4, 5, 6, 7]).collect();
+			if forge(pair, world, server, PathId(path), &frames, 1, |_| true) {
+				CHALLENGED.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+		Op::Gaps { server, path, count } => {
+			if forge(pair, world, server, PathId(path), &[0x01], count, |i| i % 2 == 0) {
+				GAPPED.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+		Op::Rebind { link } => {
+			// Not while it is cut, nor the last link heard on, which validating a new address on a
+			// cut link would leave the connection without
+			if world.cut[link] || !world.heard_without(pair, |_, on| on == link) {
+				return;
+			}
+			let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+			match link {
+				0 => pair.client.addr = moved,
+				_ => pair.extra[link - 1].addr = moved,
+			}
+			REBOUND.fetch_add(1, Ordering::Relaxed);
+		}
 	}
+}
+
+/// Forge `copies` 1-RTT packets of `payload` that the server, when set, or the client sends on its
+/// open path `id`, as a peer may shape them, and hand the other those `delivered` picks, over the
+/// path's link unless it is cut; whether the sender held the path to forge on
+fn forge(
+	pair: &mut Pair,
+	world: &World,
+	server: bool,
+	id: PathId,
+	payload: &[u8],
+	copies: usize,
+	delivered: impl Fn(usize) -> bool,
+) -> bool {
+	let now = pair.time;
+	let Some(&link) = world.links.get(&id) else {
+		return false;
+	};
+	let conn = match server {
+		true => pair.server_conn_mut(world.server_ch),
+		false => pair.client_conn_mut(world.client_ch),
+	};
+	if conn.is_closed()
+		|| !matches!(conn.path_state(id), Some(State::Live | State::Validating))
+		|| !conn.has_remote_cid(id)
+	{
+		return false;
+	}
+	let packets: Vec<Vec<u8>> = (0..copies).map(|_| conn.forge_packet_on(now, id, payload)).collect();
+	if world.cut[link] {
+		return true;
+	}
+	let (client, latency) = match link {
+		0 => (pair.client.addr, pair.latency),
+		_ => (pair.extra[link - 1].addr, pair.extra[link - 1].latency),
+	};
+	let at = now.saturating_add(latency);
+	let server_addr = pair.server.addr;
+	for (i, packet) in packets.iter().enumerate() {
+		if !delivered(i) {
+			continue;
+		}
+		match server {
+			true => {
+				pair.rules.received(at, server_addr, client, packet);
+				pair.client.receive_from(at, None, packet, server_addr);
+			}
+			false => {
+				pair.rules.received(at, client, server_addr, packet);
+				pair.server.receive_from(at, None, packet, client);
+			}
+		}
+	}
+	true
 }
 
 /// `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the schedules, as in `tests::sim`
@@ -522,6 +631,9 @@ fn random_schedules() {
 		(&IDLED, "idled a path out"),
 		(&ROTATED, "rotated connection IDs"),
 		(&PROBED, "probed for bandwidth"),
+		(&CHALLENGED, "sent a burst of challenges"),
+		(&GAPPED, "left gaps in the acknowledgements"),
+		(&REBOUND, "rebound an address"),
 	] {
 		assert!(count.load(Ordering::Relaxed) > 0, "no schedule {what}");
 	}
