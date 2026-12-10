@@ -423,34 +423,32 @@ impl PluginStage {
 
 	/// Take every answer that has come back.
 	fn collect(&mut self) {
+		let Phase::Running { io, .. } = &self.phase else { return };
 		// A closed pipe means the host is gone, which its reader reports.
-		while let Phase::Running { io, .. } = &self.phase
-			&& let Ok(answer) = io.responses.try_recv()
-		{
-			self.answer(answer);
-		}
-	}
-
-	/// Put the host's answer into the block it answers, unless that block already went out.
-	fn answer(&mut self, (seq, samples): Answer) {
-		let Some(chunk) = self.pending.iter_mut().find(|chunk| chunk.seq == Some(seq)) else {
-			// Too late: that block already went out unfiltered.
-			return;
-		};
-		let wrong = if samples.len() != chunk.dry.len() {
-			format!(
-				"the plugin answered {} samples for a block of {}",
-				samples.len(),
-				chunk.dry.len()
-			)
-		} else if samples.iter().any(|sample| !sample.is_finite()) {
-			// One NaN would poison every filter and encoder after this one.
-			"the plugin produced samples that are not finite numbers".to_string()
-		} else {
+		let mut wrong = None;
+		for (seq, samples) in io.responses.try_iter() {
+			let Some(chunk) = self.pending.iter_mut().find(|chunk| chunk.seq == Some(seq)) else {
+				// Too late: that block already went out unfiltered.
+				continue;
+			};
+			if samples.len() != chunk.dry.len() {
+				wrong = Some(format!(
+					"the plugin answered {} samples for a block of {}",
+					samples.len(),
+					chunk.dry.len()
+				));
+				break;
+			}
+			if samples.iter().any(|sample| !sample.is_finite()) {
+				// One NaN would poison every filter and encoder after this one.
+				wrong = Some("the plugin produced samples that are not finite numbers".to_string());
+				break;
+			}
 			chunk.wet = Some(samples);
-			return;
-		};
-		self.fail(wrong);
+		}
+		if let Some(error) = wrong {
+			self.fail(error);
+		}
 	}
 
 	/// Follow the plugin's own delay from the next block on: hold back that much

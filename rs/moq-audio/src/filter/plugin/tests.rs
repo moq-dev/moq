@@ -6,10 +6,11 @@
 //! wait sees the deadline pass at once.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
 use super::super::{Chain, Filter, Runner, Status};
-use super::{Host, Phase, Plugin, PluginStage, Standard};
+use super::{Answer, Host, Phase, Plugin, PluginStage, QUEUE, Standard};
 use crate::Layout;
 use crate::encode::Input;
 use moq_net::clock::Instant;
@@ -97,35 +98,51 @@ fn block(start: usize) -> Vec<f32> {
 /// than any host answers. A chain that waited on a hung host would never get
 /// through these.
 fn feed(runner: &mut Runner, blocks: std::ops::Range<usize>, answered: bool) -> (Vec<f32>, Vec<f32>) {
+	let pace = answered.then(|| Pace::new(runner));
 	let mut input = Vec::new();
 	let mut output = Vec::new();
 	for index in blocks {
 		let block = block(index * BLOCK * CHANNELS);
 		output.extend_from_slice(runner.process(&block, Instant::now()).data);
 		input.extend(block);
-		if answered {
-			settle(runner);
+		if let Some(pace) = &pace {
+			pace.answer(runner);
 		}
 	}
 	(input, output)
 }
 
-/// Wait until the host has answered every block the plugin sent it, taking
-/// each answer as the stage's own intake does.
-fn settle(runner: &mut Runner) {
+/// The plugin stage running a chain's first filter.
+fn stage(runner: &mut Runner) -> &mut PluginStage {
 	let stage: &mut dyn std::any::Any = &mut *runner.stages[0];
-	let stage = stage.downcast_mut::<PluginStage>().expect("a plugin stage");
-	while stage
-		.pending
-		.iter()
-		.any(|chunk| chunk.seq.is_some() && chunk.wet.is_none())
-	{
-		let Phase::Running { io, .. } = &stage.phase else {
-			panic!("the plugin stopped: {:?}", stage.link.status.lock().unwrap());
+	stage.downcast_mut::<PluginStage>().expect("a plugin stage")
+}
+
+/// Stands between the host's answers and the stage, so each answer reaches
+/// the stage before the next block, which then takes it as it always does.
+struct Pace {
+	host: Receiver<Answer>,
+	stage: SyncSender<Answer>,
+}
+
+impl Pace {
+	fn new(runner: &mut Runner) -> Self {
+		let (Phase::Loading { io, .. } | Phase::Running { io, .. }) = &mut stage(runner).phase else {
+			panic!("the plugin has no host");
 		};
+		let (stage, responses) = std::sync::mpsc::sync_channel(QUEUE);
+		let host = std::mem::replace(&mut io.responses, responses);
+		Self { host, stage }
+	}
+
+	/// Wait for the host's answer to the block the stage just sent, if it sent one.
+	fn answer(&self, runner: &mut Runner) {
+		if stage(runner).pending.back().and_then(|chunk| chunk.seq).is_none() {
+			return;
+		}
 		// A host that died ends its reader, which closes this channel.
-		let answer = io.responses.recv().expect("the host answers");
-		stage.answer(answer);
+		let answer = self.host.recv().expect("the host answers");
+		self.stage.send(answer).unwrap();
 	}
 }
 
