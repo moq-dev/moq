@@ -43,6 +43,9 @@ pub(super) struct CidState {
 	prev_retire_seq: u64,
 	/// Sequence number to set in retire_prior_to field in NEW_CONNECTION_ID frame
 	retire_seq: u64,
+	/// Connection IDs asked of the endpoint and not issued yet, which take room under the peer's
+	/// limit as issued ones do, so a retirement heard meanwhile asks for no more than is left
+	requested: u64,
 	/// cid length used to decode short packet
 	cid_len: usize,
 	//// cid lifetime
@@ -67,6 +70,7 @@ impl CidState {
 			active_seq,
 			prev_retire_seq: 0,
 			retire_seq: 0,
+			requested: 0,
 			cid_len,
 			cid_lifetime,
 		};
@@ -184,8 +188,20 @@ impl CidState {
 		self.active_seq.iter().any(|seq| range.contains(seq))
 	}
 
-	/// Update cid state when `NewIdentifiers` event is received
-	pub(crate) fn new_cids(&mut self, ids: &[IssuedCid], now: Instant) {
+	/// Note `n` more connection IDs asked of the endpoint
+	pub(crate) fn request(&mut self, n: u64) {
+		self.requested = self.requested.saturating_add(n);
+	}
+
+	/// How many more connection IDs the peer's `limit` leaves room for, counting those asked for
+	pub(crate) fn room(&self, limit: u64) -> u64 {
+		limit.saturating_sub((self.active_seq.len() as u64).saturating_add(self.requested))
+	}
+
+	/// Update cid state when `NewIdentifiers` event is received, answering `asked` of those
+	/// requested
+	pub(crate) fn new_cids(&mut self, asked: u64, ids: &[IssuedCid], now: Instant) {
+		self.requested = self.requested.saturating_sub(asked);
 		// `ids` could be `None` once active_connection_id_limit is set to 1 by peer
 		let Some(last_cid) = ids.last() else {
 			return;
@@ -201,7 +217,7 @@ impl CidState {
 
 	/// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
 	///
-	/// Returns whether a new CID can be issued, or an error if the frame was illegal.
+	/// Returns whether a new CID can be issued in its place, or an error if the frame was illegal.
 	pub(crate) fn on_cid_retirement(&mut self, sequence: u64, limit: u64) -> Result<bool, TransportError> {
 		if self.cid_len == 0 {
 			return Err(TransportError::PROTOCOL_VIOLATION(
@@ -216,14 +232,14 @@ impl CidState {
 				"RETIRE_CONNECTION_ID for unissued sequence number",
 			));
 		}
-		self.active_seq.remove(&sequence);
+		let retired = self.active_seq.remove(&sequence);
 		self.forget_retired(sequence);
 		// Consider a scenario where peer A has active remote cid 0,1,2.
 		// Peer B first send a NEW_CONNECTION_ID with cid 3 and retire_prior_to set to 1.
 		// Peer A processes this NEW_CONNECTION_ID frame; update remote cid to 1,2,3
 		// and meanwhile send a RETIRE_CONNECTION_ID to retire cid 0 to peer B.
 		// If peer B doesn't check the cid limit here and send a new cid again, peer A will then face CONNECTION_ID_LIMIT_ERROR
-		Ok(limit > self.active_seq.len() as u64)
+		Ok(retired && self.room(limit) > 0)
 	}
 
 	/// How many connection IDs it issued, which is the sequence number of the next
@@ -304,7 +320,7 @@ mod tests {
 			id: ConnectionId::new(&[sequence as u8]),
 			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
 		};
-		state.new_cids(&[cid(2)], start.saturating_add(Duration::from_secs(5)));
+		state.new_cids(1, &[cid(2)], start.saturating_add(Duration::from_secs(5)));
 
 		assert_eq!(state.next_timeout(), Some(start.saturating_add(lifetime)));
 		assert!(state.on_cid_timeout());
@@ -338,6 +354,7 @@ mod tests {
 		for sequence in 2..100 {
 			let now = start.saturating_add(Duration::from_secs(sequence));
 			state.new_cids(
+				1,
 				&[IssuedCid {
 					path: crate::path::Id::ZERO,
 					sequence,
@@ -377,6 +394,7 @@ mod tests {
 		assert_eq!(state.on_cid_retirement(2, LIMIT), Err(unissued.clone()));
 
 		state.new_cids(
+			1,
 			&[IssuedCid {
 				path: crate::path::Id::ZERO,
 				sequence: 1,

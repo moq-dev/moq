@@ -77,7 +77,7 @@ fn identifiers(event: Option<ConnectionEvent>, path: PathId) -> Vec<crate::share
 	let Some(ConnectionEvent(ConnectionEventInner::Other(event))) = event else {
 		panic!("expected identifiers, got {event:?}");
 	};
-	let OtherEvent::NewIdentifiers(issued_for, ids, _) = *event else {
+	let OtherEvent::NewIdentifiers(issued_for, ids, ..) = *event else {
 		panic!("expected identifiers");
 	};
 	assert_eq!(issued_for, path);

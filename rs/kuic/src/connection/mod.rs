@@ -1804,7 +1804,7 @@ impl<R: Route> Conn<R> {
 	#[inline(never)]
 	fn handle_other(&mut self, event: OtherEvent) {
 		match event {
-			OtherEvent::NewIdentifiers(path, ids, now) => {
+			OtherEvent::NewIdentifiers(path, ids, now, asked) => {
 				// This connection asks only for those of paths its route holds. The path ID may be
 				// spent or abandoned since it asked, when it needs none: the endpoint routes them
 				// until it hears the path is retired.
@@ -1819,7 +1819,7 @@ impl<R: Route> Conn<R> {
 				else {
 					return;
 				};
-				cids.local.new_cids(&ids, now);
+				cids.local.new_cids(asked, &ids, now);
 				ids.into_iter().rev().for_each(|frame| {
 					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
 				});
@@ -1904,6 +1904,7 @@ impl<R: Route> Conn<R> {
 						}
 						let num_new_cid = cids.on_cid_timeout().into();
 						if !self.state.is_closed() {
+							cids.request(num_new_cid);
 							trace!(
 								"push a new cid to peer RETIRE_PRIOR_TO field {}",
 								cids.retire_prior_to()
@@ -4435,6 +4436,9 @@ impl<R: Route> Conn<R> {
 			};
 		};
 		let allow_more_cids = cids.local.on_cid_retirement(sequence, limit)? && replace;
+		if allow_more_cids {
+			cids.local.request(1);
+		}
 		self.endpoint_events.push_back(EndpointEventInner::RetireConnectionId(
 			R::id(path),
 			now,
@@ -4641,6 +4645,7 @@ impl<R: Route> Conn<R> {
 			// We also sent a CID in the transport parameters
 			n -= 1;
 		}
+		self.cids[R::ZERO].local.request(n);
 		self.endpoint_events
 			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
@@ -4861,7 +4866,9 @@ impl<R: Route> Conn<R> {
 			let frame = NewConnectionId {
 				path: (issued.path != PathId::ZERO).then(|| issued.path.into()),
 				sequence: issued.sequence,
-				retire_prior_to: cids.local.retire_prior_to(),
+				// A resend of one lost while its CIDs expired asks no more than its own sequence,
+				// as RFC 9000 section 19.15 requires, and the peer retires it on receipt
+				retire_prior_to: cids.local.retire_prior_to().min(issued.sequence),
 				id: issued.id,
 				reset_token: issued.reset_token,
 			};
@@ -5468,6 +5475,7 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
 		let n = self.cids[R::ZERO].local.assign_retire_seq(v);
+		self.cids[R::ZERO].local.request(n);
 		self.endpoint_events
 			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 		// Moving Retire Prior To can leave no expiry due, which `Timer::PushNewCid` must follow

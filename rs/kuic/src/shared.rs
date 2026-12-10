@@ -25,10 +25,10 @@ pub(crate) enum ConnectionEventInner {
 
 /// The events an endpoint sends a connection besides its datagrams on path 0
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "boxed whole in `ConnectionEventInner::Other`")]
 pub(crate) enum OtherEvent {
-	/// New connection identifiers have been issued for the Connection, all for one path
-	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
+	/// New connection identifiers have been issued for the Connection, all for one path, answering
+	/// a request for this many
+	NewIdentifiers(PathId, Vec<IssuedCid>, Instant, u64),
 	/// A datagram whose first packet named a connection ID issued for a path other than 0
 	PathDatagram(PathDatagram),
 }

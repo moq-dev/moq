@@ -644,7 +644,8 @@ impl Conn<Many> {
 	/// Add path `id`, still validating, which gives up after three probe timeouts
 	///
 	/// Its ID had one connection ID of this end's while unopened, which [`Self::issue_path_cids`]
-	/// asked for; it gets the rest the peer allows now (RFC 10069 section 3.2.1).
+	/// asked for, or two while a rotation replaces it; it gets the rest the peer allows now (RFC
+	/// 10069 section 3.2.1).
 	fn insert_path(&mut self, now: Instant, id: PathId, mut path: Path<Many>) {
 		// The peer's ACK_FREQUENCY governs every path, which all follow it alike
 		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
@@ -652,8 +653,12 @@ impl Conn<Many> {
 		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
-		let more = self.peer_params.issue_cids_limit().saturating_sub(1);
-		if more > 0 {
+		let limit = self.peer_params.issue_cids_limit();
+		if let Some(cids) = self.cids.get_mut(id)
+			&& let more = cids.local.room(limit)
+			&& more > 0
+		{
+			cids.local.request(more);
 			self.endpoint_events
 				.push_back(EndpointEventInner::NeedIdentifiers(id, now, more));
 		}
@@ -878,6 +883,7 @@ impl Conn<Many> {
 					},
 				);
 			}
+			self.cids[id].local.request(1);
 			self.endpoint_events
 				.push_back(EndpointEventInner::NeedIdentifiers(id, now, 1));
 		}

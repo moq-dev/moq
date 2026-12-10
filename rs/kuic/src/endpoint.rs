@@ -554,7 +554,7 @@ impl Endpoint {
 			});
 		}
 		ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::NewIdentifiers(
-			path, ids, now,
+			path, ids, now, num,
 		))))
 	}
 
