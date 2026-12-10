@@ -29,7 +29,8 @@ Public API: none. Wire: none.
 ## Related
 
 - [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - parent dev-loop optimization epic ([#10647](https://github.com/moq-dev/moq/issues/10647))
-- [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) - future `swole test` adoption
+- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.x/quest-task-cache.md) - polyglot `quest.toml` task caching
+- [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.x/swole-test-rollout.md) - content-addressed Rust ELF test caching over `mbx-cache`
 
 ## Closes
 
