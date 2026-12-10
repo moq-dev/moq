@@ -24,9 +24,16 @@ pub extern "C" fn moq_video_ios_capture_probe() {
 			.expect("a runtime");
 		// Capture holds `!Send` AVFoundation objects, so it runs on a local set.
 		let local = tokio::task::LocalSet::new();
+		// Exits the app once done, which ends `run.sh`'s console session.
 		match local.block_on(&runtime, probe::run()) {
-			Ok(()) => println!("probe: done"),
-			Err(err) => println!("probe: failed: {err:#}"),
+			Ok(()) => {
+				println!("probe: done");
+				std::process::exit(0);
+			}
+			Err(err) => {
+				println!("probe: failed: {err:#}");
+				std::process::exit(1);
+			}
 		}
 	});
 }
