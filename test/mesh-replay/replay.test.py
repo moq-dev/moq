@@ -385,6 +385,22 @@ class KnownTest(unittest.TestCase):
         self.assertEqual(by_reader["old_r"]["known"], "/q.md")
         self.assertNotIn("known", by_reader["new_r"])
 
+        # Carrying the same strand into another event with the same report name keeps its original build.
+        repeat = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            repeat,
+            [{"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"}],
+            [],
+        )
+        self.assertEqual(repeat["violations"][0]["known"], "/q.md")
+
+    def test_known_build_rejected_for_non_unfed_check(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = mesh_file('start = "old"\n[[known]]\ncheck = "shown"\nbuild = "old"\nquest = "/q.md"\n')
+        with self.assertRaisesRegex(ValueError, "unfed"):
+            replay.load_script(script, mesh)
+
 
 class HungryTest(unittest.TestCase):
     """Who `hungry` counts unfed: a's reader follows b's one broadcast, and a publishes none."""

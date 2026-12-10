@@ -4480,10 +4480,12 @@ export class Front {
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
 				const error = err instanceof Error ? err : new Error(String(err));
 				// The route failed: ask the next one, unless none will come. A minted source
-				// retries only on Unroutable or a closing route rather than parking on Cancel.
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
 				if (
 					!routeFailed(error) ||
 					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
 					this.#concluded ||
 					hold?.aborted
 				)
@@ -4651,10 +4653,12 @@ export class Front {
 				}
 				const error = err instanceof Error ? err : new Error(String(err));
 				// The route failed: ask the next one, unless none will come. A minted source
-				// retries only on Unroutable or a closing route rather than parking on Cancel.
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
 				if (
 					!routeFailed(error) ||
 					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
 					this.#concluded ||
 					options?.signal?.aborted
 				)

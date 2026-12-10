@@ -271,8 +271,11 @@ def load_script(path: Path, mesh: Mesh) -> Script:
     for item in known:
         if set(item) - {"check", "kind", "event", "build", "quest"} or "check" not in item or "quest" not in item:
             raise ValueError(f"{path}: a known entry has `check`, `quest`, and optionally `kind`, `event`, and `build`")
-        if "build" in item and item["build"] not in {"old", "new"}:
-            raise ValueError(f"{path}: known `build` must be 'old' or 'new', got {item['build']!r}")
+        if "build" in item:
+            if item["build"] not in {"old", "new"}:
+                raise ValueError(f"{path}: known `build` must be 'old' or 'new', got {item['build']!r}")
+            if item["check"] != "unfed":
+                raise ValueError(f"{path}: known `build` applies only to `unfed` checks, got {item['check']!r}")
     return Script(
         start=start,
         quiet=seconds(doc.get("quiet", "3s"), "quiet"),
@@ -1108,8 +1111,8 @@ class Run:
             strands[key] = began
             groups.setdefault((began["name"], item["kind"], began.get("build")), (began, []))[1].append(item)
         self.strands = strands
-        for (name, kind, _build), (began, items) in groups.items():
-            self.violation(report, "unfed", items, kind, None if name == report["name"] else began)
+        for (name, kind, build), (began, items) in groups.items():
+            self.violation(report, "unfed", items, kind, None if name == report["name"] else began, build)
         if shown:
             self.violation(report, "shown", shown)
         died = [proc.name for proc in self.procs() if proc.died]
@@ -1117,14 +1120,23 @@ class Run:
             self.violation(report, "died", died)
 
     def violation(
-        self, report: dict, check: str, items: list, kind: str | None = None, began: dict | None = None
+        self,
+        report: dict,
+        check: str,
+        items: list,
+        kind: str | None = None,
+        began: dict | None = None,
+        build: str | None = None,
     ) -> None:
         """Record a violation of `report`'s event, or one carried from the earlier event `began`,
         which names the event whose known entries it is matched against."""
         event = (began or report)["kind"]
-        build = (
-            began.get("build") if began else (items[0].get("build") if items and isinstance(items[0], dict) else None)
-        )
+        if build is None:
+            build = (
+                began.get("build")
+                if began
+                else (items[0].get("build") if items and isinstance(items[0], dict) else None)
+            )
         # The start is the baseline before any fault, so no known flaw excuses it.
         known = next(
             (

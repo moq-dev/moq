@@ -3725,6 +3725,17 @@ test("a minted claim strands on unroutable and asks again once the table moves",
 	asked.reject(new StreamError(StreamCode.Cancel));
 	await expect(info).rejects.toBeInstanceOf(StreamError);
 
+	// One-shot track.info() also propagates Unroutable at once when the claim lost the path.
+	const lostFront = new Front(() => true);
+	lostFront.serve(a.consume(), false, true, {}, false);
+	const lostReq = wireOf(a).requested();
+	const lostInfo = lostFront.consumer.track("lost").info();
+	const lostAsked = await lostReq;
+	if (!lostAsked) throw new Error("expected lost track info request");
+	lostAsked.reject(new StreamError(StreamCode.Unroutable));
+	await expect(lostInfo).rejects.toBeInstanceOf(StreamError);
+	lostFront.consumer.close();
+
 	sub.close();
 	front.consumer.close();
 	a.close();
