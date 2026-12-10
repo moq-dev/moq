@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/m4/prune-tests/moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests
+- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - model/property tests allow deleting narrow overlapping per-bug tests

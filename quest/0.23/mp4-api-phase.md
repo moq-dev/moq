@@ -51,7 +51,3 @@ as a break, which is why the binding additions wait too.
 Public API: breaking in moq-mux (`Error::Cmaf`, `fmp4::{Error, Result}`);
 additive in libmoq, moq-ffi, and the Go wrapper, though `just api-diff`
 reports the C and UniFFI additions as breaks. Wire: none.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#9598](https://github.com/moq-dev/moq/pull/9598) lands `container::isobmff` and `mp4::Import`; check with `gh pr view 9598 --repo moq-dev/moq --json state`

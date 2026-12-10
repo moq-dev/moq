@@ -38,5 +38,5 @@ Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `
 
 ## Related
 
-- [Prune and consolidate rs/moq-net unit and integration tests](/quest/m4/prune-tests/moq-net.md) - complementary test-suite reduction
-- [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - sibling dev-loop optimization epic
+- [Prune and consolidate rs/moq-net unit and integration tests](/quest/0.22.0/prune-tests/moq-net.md) - complementary test-suite reduction
+- [Local dev-loop and build speed](/quest/0.22.0/dev-loops/README.md) - sibling dev-loop optimization epic

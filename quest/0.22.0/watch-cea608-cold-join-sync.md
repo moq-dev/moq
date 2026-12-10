@@ -20,10 +20,6 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10642](https://github.com/moq-dev/moq/pull/10642) (`captions608-b`) merges to `main`. Check with `gh pr view 10642 -R moq-dev/moq --json state` (`MERGED`).
-
 ## Closes
 
 - [#11107](https://github.com/moq-dev/moq/issues/11107)

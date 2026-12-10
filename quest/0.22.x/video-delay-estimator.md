@@ -25,10 +25,6 @@ Implementation guidance:
 
 Public API: additive `Options::estimate` field on `#[non_exhaustive]` `moq_video::decode::Options` and `Consumer::delay(&self) -> Duration`. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#11030](https://github.com/moq-dev/moq/pull/11030) (`quest/m3/audio-playout-library.md`) merges to `main` so `doc/concept/audio-jitter.md` and `moq-audio` playout layout do not collide. Check with `gh pr view 11030 -R moq-dev/moq --json state` (`MERGED`).
-
 ## Closes
 
 - [#11072](https://github.com/moq-dev/moq/issues/11072)
