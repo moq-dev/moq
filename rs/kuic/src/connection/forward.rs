@@ -78,7 +78,11 @@ impl Connection {
 	/// Open a path from `open.local` to `open.remote`, once the handshake completed having
 	/// negotiated multipath; see [`Conn::open_path`]
 	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn open_path(&mut self, now: Instant, open: crate::path::Open) -> Result<crate::path::Id, crate::path::Error> {
+	pub(crate) fn open_path(
+		&mut self,
+		now: Instant,
+		open: crate::path::Open,
+	) -> Result<crate::path::Id, crate::path::Error> {
 		match &mut self.inner {
 			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
 			Inner::One(_) => Err(crate::path::Error::NotNegotiated),

@@ -670,7 +670,10 @@ impl TestEndpoint {
 			.filter(|(ch, _)| self.connections.contains_key(ch))
 			.map(|(_, &timeout)| timeout)
 			.min();
-		let next_inbound = min_opt(self.inbound.front().map(|x| x.0), self.inbound_from.front().map(|x| x.0));
+		let next_inbound = min_opt(
+			self.inbound.front().map(|x| x.0),
+			self.inbound_from.front().map(|x| x.0),
+		);
 		min_opt(next_timeout, next_inbound)
 	}
 

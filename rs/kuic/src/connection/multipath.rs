@@ -37,8 +37,7 @@ use super::{
 	spaces::{PacketNumberFilter, PathFrames, Spaces},
 };
 use crate::{
-	Duration, Instant, TransportError, TransportErrorCode, VarInt,
-	frame,
+	Duration, Instant, TransportError, TransportErrorCode, VarInt, frame,
 	packet::{PartialDecode, SpaceId},
 	path::{self, Id as PathId, Local, Reason, State, Status},
 	range_set::ArrayRangeSet,
@@ -319,7 +318,10 @@ impl Conn<Many> {
 			return Err(path::Error::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1): one held by no path, open or abandoned
-		let Some(id) = mp.unretired(1, mp.common_max()).find(|&id| self.paths.get(id).is_none()) else {
+		let Some(id) = mp
+			.unretired(1, mp.common_max())
+			.find(|&id| self.paths.get(id).is_none())
+		else {
 			if mp.remote_max <= mp.local_max {
 				self.route.pending.paths_blocked = true;
 				self.streams.waits.wake_transmit();
@@ -521,8 +523,8 @@ impl Conn<Many> {
 		if first.has_long_header() {
 			return false;
 		}
-		let Some(mut packet) =
-			super::packet_crypto::unprotect_header(first.duplicate(), &self.spaces, None).and_then(|result| result.packet)
+		let Some(mut packet) = super::packet_crypto::unprotect_header(first.duplicate(), &self.spaces, None)
+			.and_then(|result| result.packet)
 		else {
 			return false;
 		};
@@ -912,7 +914,12 @@ impl Conn<Many> {
 	/// Fails, closing the connection, when it abandons the last open path (RFC 10069 section 3.4),
 	/// which then still carries the CONNECTION_CLOSE, or path 0 before the handshake is confirmed,
 	/// which only path 0 could finish.
-	pub(super) fn received_path_abandon(&mut self, now: Instant, path: PathId, code: VarInt) -> Result<(), TransportError> {
+	pub(super) fn received_path_abandon(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		code: VarInt,
+	) -> Result<(), TransportError> {
 		let drained = now.saturating_add(3 * self.max_pto(SpaceId::Data));
 		match self.paths.get(path).map(|p| p.route.lifecycle) {
 			Some(Lifecycle::Open { .. }) => {
@@ -945,7 +952,9 @@ impl Conn<Many> {
 			// 3.4). Its credit returns once the peer acknowledges the reply.
 			None if !self.is_retired(path) => {
 				debug!(%path, "peer abandoned an unused path");
-				self.route.pending.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
+				self.route
+					.pending
+					.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
 				self.retire_path_id(path);
 				if let Some(mp) = &mut self.route.multipath {
 					mp.unanswered.insert_one(u64::from(path.0));
@@ -1475,7 +1484,10 @@ impl<R: Route> Conn<R> {
 		R::many_ref(self)
 			.and_then(|conn| conn.route.multipath.as_ref())
 			.map_or((0, 0), |mp| {
-				(mp.retired.iter().map(|range| range.end - range.start).sum(), mp.retired.len())
+				(
+					mp.retired.iter().map(|range| range.end - range.start).sum(),
+					mp.retired.len(),
+				)
 			})
 	}
 
@@ -1555,17 +1567,34 @@ impl<R: Route> Conn<R> {
 
 	/// The ACK-eliciting and reordering thresholds path `id` acknowledges by
 	pub(crate) fn ack_thresholds(&self, id: PathId) -> Option<(u64, u64)> {
-		Some(self.paths.get(R::path(id)?)?.spaces[SpaceId::Data].pending_acks.thresholds())
+		Some(
+			self.paths.get(R::path(id)?)?.spaces[SpaceId::Data]
+				.pending_acks
+				.thresholds(),
+		)
 	}
 
 	/// A 1-RTT packet carrying `payload` on path `id`, to the peer's connection ID it sends to
 	pub(crate) fn forge_packet_on(&mut self, now: Instant, id: PathId, payload: &[u8]) -> Vec<u8> {
 		let path = R::path(id).expect("a path the route names");
-		let dst = self.cids[path].remote.as_ref().expect("a connection ID of the peer's").active();
+		let dst = self.cids[path]
+			.remote
+			.as_ref()
+			.expect("a connection ID of the peer's")
+			.active();
 		let mut buf = Vec::new();
-		let builder =
-			super::packet_builder::PacketBuilder::new(now, path, SpaceId::Data, dst, &mut buf, usize::MAX, 0, true, self)
-				.expect("connection can still send");
+		let builder = super::packet_builder::PacketBuilder::new(
+			now,
+			path,
+			SpaceId::Data,
+			dst,
+			&mut buf,
+			usize::MAX,
+			0,
+			true,
+			self,
+		)
+		.expect("connection can still send");
 		buf.extend_from_slice(payload);
 		builder.finish(self, now, &mut buf);
 		buf

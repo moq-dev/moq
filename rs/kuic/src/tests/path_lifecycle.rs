@@ -224,10 +224,7 @@ fn second_path_opens_and_validates() {
 	let now = pair.time;
 	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
 	assert_eq!(id, PathId(1));
-	assert_eq!(
-		pair.client_conn_mut(client_ch).path_state(id),
-		Some(State::Validating)
-	);
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Validating));
 	transfer(&mut pair, client_ch, server_ch, 200_000, |_| {});
 	pair.drive();
 	for (sends, conn) in both(&mut pair).into_iter().enumerate().map(|(i, conn)| (i == 0, conn)) {
@@ -544,7 +541,11 @@ fn in_flight_of_an_abandoned_path_arrives_over_another() {
 			let now = pair.time;
 			let client = pair.client_conn_mut(client_ch);
 			assert!(client.path_stats(id).unwrap().sent_packets > 50, "data rode path 1");
-			assert_eq!(client.path_stats(id).unwrap().lost_packets, 0, "abandoned before any loss");
+			assert_eq!(
+				client.path_stats(id).unwrap().lost_packets,
+				0,
+				"abandoned before any loss"
+			);
 			client.abandon_path(now, id).unwrap();
 			assert_eq!(client.data_path_id(), PathId::ZERO);
 		}
@@ -629,7 +630,11 @@ fn unused_path_ids_return_once_the_reply_is_heard() {
 
 	// Giving up path 2 before the reply about path 1 is heard spends past the limit
 	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
-	client_sends(&mut pair, client_ch, &[abandon(1, VarInt(0)), abandon(2, VarInt(0))].concat());
+	client_sends(
+		&mut pair,
+		client_ch,
+		&[abandon(1, VarInt(0)), abandon(2, VarInt(0))].concat(),
+	);
 	assert_eq!(
 		transport_error(pair.server_conn_mut(server_ch)),
 		Some(TransportErrorCode::PROTOCOL_VIOLATION)
@@ -730,7 +735,11 @@ fn peer_abandoning_the_last_path_closes() {
 
 	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
 	open_second(&mut pair, client_ch, server_ch);
-	client_sends(&mut pair, client_ch, &[abandon(1, VarInt(0)), abandon(0, VarInt(0))].concat());
+	client_sends(
+		&mut pair,
+		client_ch,
+		&[abandon(1, VarInt(0)), abandon(0, VarInt(0))].concat(),
+	);
 	assert_eq!(
 		transport_error(pair.server_conn_mut(server_ch)),
 		Some(TransportErrorCode::NO_VIABLE_PATH)
@@ -968,7 +977,11 @@ fn path_cid_frames_past_what_was_issued_are_refused() {
 		assert_eq!(transport_error(pair.server_conn_mut(server_ch)), *expected, "case {i}");
 		if expected.is_none() {
 			// A retired one is replaced, one for one, while its path is unopened
-			assert_eq!(pair.server_conn_mut(server_ch).local_cids(PathId(1)), Some(1), "case {i}");
+			assert_eq!(
+				pair.server_conn_mut(server_ch).local_cids(PathId(1)),
+				Some(1),
+				"case {i}"
+			);
 		}
 	}
 }
@@ -1278,7 +1291,9 @@ fn abandons_of_every_kind_of_path_id() {
 	client_sends(&mut pair, client_ch, &abandon(1, VarInt(7)));
 	assert_eq!(
 		pair.server_conn_mut(server_ch).path_state(id),
-		Some(State::Abandoned(Reason::Remote(TransportErrorCode::from_varint(VarInt(7)))))
+		Some(State::Abandoned(Reason::Remote(TransportErrorCode::from_varint(
+			VarInt(7)
+		))))
 	);
 	client_sends(&mut pair, client_ch, &abandon(1, VarInt(7)));
 	assert_eq!(transport_error(pair.server_conn_mut(server_ch)), None);
@@ -1324,7 +1339,11 @@ fn cid_frames_for_an_unopened_path_id() {
 	assert_eq!(transport_error(server), None);
 	assert!(server.has_remote_cid(PathId(3)));
 	assert_eq!(server.path_state(PathId(3)), None);
-	assert_eq!(server.path_remote(PathId(3)), None, "no address, so no reset token registered");
+	assert_eq!(
+		server.path_remote(PathId(3)),
+		None,
+		"no address, so no reset token registered"
+	);
 
 	let mut retire = Vec::new();
 	RetireConnectionId {
@@ -1360,7 +1379,9 @@ fn path_new_connection_id_is_not_probing() {
 	}
 	.encode(&mut plain);
 	let now = pair.time;
-	let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, PathId::ZERO, &plain);
+	let packet = pair
+		.client_conn_mut(client_ch)
+		.forge_packet_on(now, PathId::ZERO, &plain);
 	pair.server.receive_from(now, None, &packet, elsewhere);
 	pair.drive_server();
 	let client_addr = pair.client.addr;
@@ -1401,7 +1422,11 @@ fn path_ack_receive_timestamps_of_another_path() {
 		PathAck::encode_receive_timestamps(id, 0, &ranges, None, [(0, 1000)].into_iter(), &mut frame);
 		client_sends(&mut pair, client_ch, &frame);
 		let expected = (limit == 0).then_some(TransportErrorCode::PROTOCOL_VIOLATION);
-		assert_eq!(transport_error(pair.server_conn_mut(server_ch)), expected, "limit {limit}");
+		assert_eq!(
+			transport_error(pair.server_conn_mut(server_ch)),
+			expected,
+			"limit {limit}"
+		);
 	}
 }
 

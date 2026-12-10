@@ -1586,7 +1586,13 @@ impl<R: Route> Conn<R> {
 	/// Indicate what types of frames are ready to send for the given space
 	///
 	/// A path that carries no `data` has only its own frames to send.
-	fn space_can_send(&mut self, path: R::Path, data: bool, space_id: SpaceId, frame_space_1rtt: usize) -> SendableFrames {
+	fn space_can_send(
+		&mut self,
+		path: R::Path,
+		data: bool,
+		space_id: SpaceId,
+		frame_space_1rtt: usize,
+	) -> SendableFrames {
 		// No keys available for this space, or, on a path but 0, no handshake run in it
 		let Some(numbers) = self.paths[path]
 			.spaces
@@ -1745,7 +1751,10 @@ impl<R: Route> Conn<R> {
 					debug_assert!(false, "identifiers for {path:?}, which this connection never asked for");
 					return;
 				};
-				let Some(cids) = self.cids.get_mut(path).filter(|_| self.paths.get(path).is_none_or(Path::is_open))
+				let Some(cids) = self
+					.cids
+					.get_mut(path)
+					.filter(|_| self.paths.get(path).is_none_or(Path::is_open))
 				else {
 					return;
 				};
@@ -2455,10 +2464,8 @@ impl<R: Route> Conn<R> {
 			.as_ref()
 			.expect("update not acknowledged yet")
 			.2;
-		self.timers.set(
-			Timer::KeyDiscard,
-			start.saturating_add(self.max_pto(space) * 3),
-		);
+		self.timers
+			.set(Timer::KeyDiscard, start.saturating_add(self.max_pto(space) * 3));
 	}
 
 	fn on_loss_detection_timeout(&mut self, now: Instant, path: R::Path) {
@@ -2840,8 +2847,7 @@ impl<R: Route> Conn<R> {
 			_ => self.idle_timeout,
 		};
 		// A deadline too far out to represent never fires.
-		let deadline =
-			timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
+		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
 		match deadline {
 			Some(deadline) => self.timers.set(Timer::Idle, deadline),
 			None => self.timers.stop(Timer::Idle),
@@ -4812,7 +4818,10 @@ impl<R: Route> Conn<R> {
 				panic!("NEW_TOKEN frames should not be enqueued by clients");
 			};
 
-			if !self.paths.fold(false, |any, p| any || (p.is_open() && p.data.remote == remote_addr)) {
+			if !self
+				.paths
+				.fold(false, |any, p| any || (p.is_open() && p.data.remote == remote_addr))
+			{
 				// NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
 				// useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
 				// frames upon an path change. Instead, when the new path becomes validated,
@@ -5010,10 +5019,8 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn set_close_timer(&mut self, now: Instant) {
-		self.timers.set(
-			Timer::Close,
-			now.saturating_add(3 * self.max_pto(self.highest_space)),
-		);
+		self.timers
+			.set(Timer::Close, now.saturating_add(3 * self.max_pto(self.highest_space)));
 	}
 
 	/// Handle transport parameters received from the peer
@@ -5107,7 +5114,11 @@ impl<R: Route> Conn<R> {
 			&& let Some(conn) = R::many(self)
 		{
 			let p = &mut conn.paths[R::id(path)];
-			p.route.phase_start = Some(p.route.phase_start.map_or(result.number, |start| start.min(result.number)));
+			p.route.phase_start = Some(
+				p.route
+					.phase_start
+					.map_or(result.number, |start| start.min(result.number)),
+			);
 		}
 
 		if result.outgoing_key_update_acked
