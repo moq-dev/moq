@@ -611,7 +611,7 @@ impl<R: Route> Conn<R> {
 		// A lone path is open, as the last open path is never abandoned, and is path 0 until the
 		// handshake is confirmed, before which path 0 is never abandoned either
 		if self.paths.len() == 1 {
-			let transmit = self.transmit_on(now, data, true, max_datagrams, buf)?;
+			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
 		self.transmit_paths(now, data, max_datagrams, buf)
@@ -649,7 +649,7 @@ impl<R: Route> Conn<R> {
 				continue;
 			}
 			self.timers.stop(Timer::Pacing);
-			let transmit = self.transmit_on(now, path, false, max_datagrams, buf);
+			let transmit = self.transmit_on::<false>(now, path, max_datagrams, buf);
 			pacing = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min();
 			if let Some(transmit) = transmit {
 				self.timers.stop(Timer::Pacing);
@@ -661,7 +661,7 @@ impl<R: Route> Conn<R> {
 		}
 		self.timers.stop(Timer::Pacing);
 		let transmit = match self.sends_on(data) {
-			true => self.transmit_on(now, data, true, max_datagrams, buf),
+			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
 			false => None,
 		};
 		if let Some(at) = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min() {
@@ -673,11 +673,10 @@ impl<R: Route> Conn<R> {
 	/// The packets to transmit now on `path`, which carries the connection's data,
 	/// retransmissions, and closes only when `data` is set: otherwise just its own
 	/// acknowledgements, probes, challenges, and responses
-	fn transmit_on(
+	fn transmit_on<const DATA: bool>(
 		&mut self,
 		now: Instant,
 		path: R::Path,
-		data: bool,
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
@@ -717,13 +716,22 @@ impl<R: Route> Conn<R> {
 		let min_mtu = Ord::min(self.config.min_mtu, self.paths[path].data.current_mtu());
 
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
-		// previous path still owes stays unsent.
-		if !self.state.is_closed()
+		// previous path still owes stays unsent. Each is asked for here, inline, before its sender
+		// is called, which a route compiling several copies of this function keeps out of line.
+		let p = &self.paths[path];
+		let challenge_due = p
+			.prev
+			.as_deref()
+			.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending));
+		let keep_alive_probe_due = p.keep_alive_probe;
+		if challenge_due
+			&& !self.state.is_closed()
 			&& let Some(challenge) = self.send_path_challenge(now, path, buf)
 		{
 			return Some(challenge);
 		}
-		if !self.state.is_closed()
+		if keep_alive_probe_due
+			&& !self.state.is_closed()
 			&& let Some(probe) = self.send_keep_alive_probe(now, path, buf)
 		{
 			return Some(probe);
@@ -736,15 +744,14 @@ impl<R: Route> Conn<R> {
 		for space in SpaceId::iter().filter(|&space| has_handshake || space == SpaceId::Data) {
 			if space != SpaceId::Data {
 				let pending = &mut self.spaces[space].pending;
-				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.streams);
+				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, DATA, &mut self.streams);
 				continue;
 			}
 
 			let p = &self.paths[path];
 			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
-			let has_ack_eliciting_data = self.can_send_1rtt(
+			let has_ack_eliciting_data = self.can_send_1rtt::<DATA>(
 				path,
-				data,
 				Ord::min(segment_size, usize::from(min_mtu)).saturating_sub(self.predict_1rtt_overhead(
 					path,
 					dst_cid.len(),
@@ -758,7 +765,7 @@ impl<R: Route> Conn<R> {
 				pending,
 				request_immediate_ack,
 				has_ack_eliciting_data,
-				data,
+				DATA,
 				&mut self.streams,
 			);
 		}
@@ -772,7 +779,7 @@ impl<R: Route> Conn<R> {
 			State::Draining { send_close } | State::Closed(state::Closed { send_close, .. }) => {
 				// `send_close` is only reset once the associated packet had been
 				// encoded successfully. The close goes on the data path alone.
-				if !send_close || !data {
+				if !send_close || !DATA {
 					self.paths[path].app_limited = true;
 					return None;
 				}
@@ -798,7 +805,7 @@ impl<R: Route> Conn<R> {
 
 		// Check whether we need to send an ACK_FREQUENCY frame
 		// A lost frame already queued its retransmission, which this must not clear
-		if data && let Some(config) = &self.config.ack_frequency {
+		if DATA && let Some(config) = &self.config.ack_frequency {
 			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
 				self.paths[path].data.rtt.get(),
 				config,
@@ -842,6 +849,14 @@ impl<R: Route> Conn<R> {
 		// cleared, as when the data it held was reset, wakes nobody
 		self.timers.stop(Timer::Pacing);
 
+		// What the many-path route sends on the data path alone: its own frames, and the abandoned
+		// paths' acknowledgements. Asked once a packet rather than at every check, as only building
+		// a packet sends them.
+		let mut route_due = match DATA {
+			true => self.route_frames_due(),
+			false => SendableFrames::empty(),
+		};
+
 		// Iterate over all spaces and find data to send
 		let mut space_idx = 0;
 		let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
@@ -860,7 +875,11 @@ impl<R: Route> Conn<R> {
 			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 
 			// Is there data or a close message to send in this space?
-			let can_send = self.space_can_send(path, data, space_id, frame_space_1rtt);
+			let mut can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
+			if space_id == SpaceId::Data {
+				can_send.acks |= route_due.acks;
+				can_send.other |= route_due.other;
+			}
 			// The packet still being built isn't in flight yet; assume it gets padded to fill
 			// the segment
 			let untracked_bytes = if let Some(builder) = &builder_storage {
@@ -871,7 +890,7 @@ impl<R: Route> Conn<R> {
 			// With nothing else to send, resend in-flight data while the controller probes
 			let bandwidth_probe =
 				space_id == SpaceId::Data
-					&& data && can_send.is_empty()
+					&& DATA && can_send.is_empty()
 					&& !close && match self.bandwidth_probe_ready(now, path, untracked_bytes, segment_size as u64) {
 					bandwidth_probe::Ready::Idle => false,
 					bandwidth_probe::Ready::Blocked(until) => {
@@ -895,13 +914,11 @@ impl<R: Route> Conn<R> {
 			}
 
 			let numbers = &self.paths[path].spaces[space_id];
-			let mut ack_eliciting = (data && !self.spaces[space_id].pending.is_empty(&self.streams))
+			let mut ack_eliciting = (DATA && !self.spaces[space_id].pending.is_empty(&self.streams))
 				|| numbers.ping_pending
 				|| numbers.immediate_ack_pending;
 			if space_id == SpaceId::Data {
-				ack_eliciting |= self.can_send_1rtt(path, data, frame_space_1rtt)
-					|| bandwidth_probe
-					|| (data && self.path_frames_due());
+				ack_eliciting |= self.can_send_1rtt::<DATA>(path, frame_space_1rtt) || bandwidth_probe || route_due.other;
 			}
 			// ACKs due now go out alone when a limit holds back the data they would ride with:
 			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls
@@ -1120,7 +1137,9 @@ impl<R: Route> Conn<R> {
 						if space_id == SpaceId::Data && !bandwidth_probe {
 							let frame_space_1rtt =
 								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
-							if self.space_can_send(path, data, space_id, frame_space_1rtt).is_empty() {
+							if self.space_can_send::<DATA>(path, space_id, frame_space_1rtt).is_empty()
+								&& route_due.is_empty()
+							{
 								break;
 							}
 						}
@@ -1348,8 +1367,11 @@ impl<R: Route> Conn<R> {
 				});
 			}
 
-			let sent = self.populate_packet(now, data, space_id, buf, builder, bandwidth_probe);
+			let sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
+			if DATA && space_id == SpaceId::Data {
+				route_due = self.route_frames_due();
+			}
 
 			// ACK-only packets should only be sent when explicitly allowed. If we write them due to
 			// any other reason, there is a bug which leads to one component announcing write
@@ -1594,23 +1616,22 @@ impl<R: Route> Conn<R> {
 
 	/// Indicate what types of frames are ready to send for the given space
 	///
-	/// A path that carries no `data` has only its own frames to send.
-	fn space_can_send(
+	/// A path that carries no data (`DATA` unset) has only its own frames to send.
+	fn space_can_send<const DATA: bool>(
 		&mut self,
 		path: R::Path,
-		data: bool,
 		space_id: SpaceId,
 		frame_space_1rtt: usize,
 	) -> SendableFrames {
-		// No keys available for this space, or, on a path but 0, no handshake run in it
-		let Some(numbers) = self.paths[path]
-			.spaces
-			.get(space_id)
-			.filter(|_| self.spaces[space_id].crypto.is_some())
-		else {
+		if self.spaces[space_id].crypto.is_none() {
+			// No keys available for this space
+			return SendableFrames::empty();
+		}
+		// Nor, on a path but 0, any handshake run in it
+		let Some(numbers) = self.paths[path].spaces.get(space_id) else {
 			return SendableFrames::empty();
 		};
-		let mut can_send = match data {
+		let mut can_send = match DATA {
 			true => self.spaces[space_id].can_send(numbers, &self.streams),
 			false => SendableFrames {
 				acks: numbers.pending_acks.can_send(),
@@ -1618,21 +1639,22 @@ impl<R: Route> Conn<R> {
 			},
 		};
 		if space_id == SpaceId::Data {
-			can_send.other |= self.can_send_1rtt(path, data, frame_space_1rtt);
-			if data && let Some(conn) = R::many_ref(self) {
-				// The many-path route's own frames ride the data path, which acknowledges for the
-				// abandoned paths too, as they send nothing more
-				can_send.other |= !conn.route.pending.is_empty();
-				can_send.acks |= conn.abandoned_acks_due();
-			}
+			can_send.other |= self.can_send_1rtt::<DATA>(path, frame_space_1rtt);
 		}
 		can_send
 	}
 
-	/// Whether the many-path route's own frames wait for the data path
+	/// What the many-path route has for the data path alone: its own frames, and the abandoned
+	/// paths' acknowledgements, as they send nothing more
 	#[inline(always)]
-	fn path_frames_due(&self) -> bool {
-		R::many_ref(self).is_some_and(|conn| !conn.route.pending.is_empty())
+	fn route_frames_due(&self) -> SendableFrames {
+		match R::many_ref(self) {
+			Some(conn) => SendableFrames {
+				acks: conn.abandoned_acks_due(),
+				other: !conn.route.pending.is_empty(),
+			},
+			None => SendableFrames::empty(),
+		}
 	}
 
 	/// The delay to wait after sending an ACK before bundling the next one.
@@ -1688,7 +1710,7 @@ impl<R: Route> Conn<R> {
 		// One the endpoint routed before it heard that the path was freed, path 0 included, is
 		// dropped
 		if self.paths.get(path).is_none() {
-			trace!(%path, "discarding packet on a path no longer held");
+			Self::freed_path_datagram(path);
 			return None;
 		}
 		// If this packet could initiate a migration and we're a client or a server that forbids
@@ -1738,6 +1760,12 @@ impl<R: Route> Conn<R> {
 		}
 		self.end_datagram(now, path, was_anti_amplification_blocked);
 		None
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn freed_path_datagram(path: R::Path) {
+		trace!(%path, "discarding packet on a path no longer held");
 	}
 
 	/// The accounting after a datagram's packets, received on `path`
@@ -3960,11 +3988,9 @@ impl<R: Route> Conn<R> {
 
 			let _guard = span.as_ref().map(|x| x.enter());
 			ack_eliciting |= frame.is_ack_eliciting();
-			// Check whether this could be a probing packet. RFC 9000 section 9.1 counts
-			// NEW_CONNECTION_ID, not RFC 10069's PATH_NEW_CONNECTION_ID, which names a path of its own.
-			match &frame {
-				Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) => {}
-				Frame::NewConnectionId(frame) if frame.path.is_none() => {}
+			// Check whether this could be a probing packet
+			match frame {
+				Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) | Frame::NewConnectionId(_) => {}
 				_ => {
 					is_probing_packet = false;
 				}
@@ -4072,9 +4098,14 @@ impl<R: Route> Conn<R> {
 						id = %frame.id,
 						retire_prior_to = frame.retire_prior_to,
 					);
+					// RFC 9000 section 9.1 counts NEW_CONNECTION_ID as probing, not RFC 10069's
+					// PATH_NEW_CONNECTION_ID, which names a path of its own
 					let issued = match frame.path {
 						None => R::ZERO,
-						Some(id) => self.path_named(id)?,
+						Some(id) => {
+							is_probing_packet = false;
+							self.path_named(id)?
+						}
 					};
 					self.received_new_cid(now, issued, frame)?;
 				}
@@ -4579,11 +4610,10 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Write the frames due into the packet `builder` builds, the connection's own only when its
-	/// path carries `data`
-	fn populate_packet(
+	/// path carries data (`DATA`)
+	fn populate_packet<const DATA: bool>(
 		&mut self,
 		now: Instant,
-		data: bool,
 		space_id: SpaceId,
 		buf: &mut Vec<u8>,
 		builder: &PacketBuilder<R::Path>,
@@ -4605,7 +4635,7 @@ impl<R: Route> Conn<R> {
 		let ack_eliciting = builder.ack_eliciting;
 
 		// HANDSHAKE_DONE
-		if data && ack_eliciting && mem::replace(&mut space.pending.handshake_done, false) {
+		if DATA && ack_eliciting && mem::replace(&mut space.pending.handshake_done, false) {
 			buf.write(frame::FrameType::HANDSHAKE_DONE);
 			sent.retransmits.get_or_create().handshake_done = true;
 			// This is just a u8 counter and the frame is typically just sent once
@@ -4639,7 +4669,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
-		if data && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
+		if DATA && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
 			let sequence_number = self.ack_frequency.next_sequence_number();
 
 			// Safe to unwrap because this is always provided when ACK frequency is enabled
@@ -4690,7 +4720,7 @@ impl<R: Route> Conn<R> {
 
 		// The abandoned paths send nothing more, so the data path acknowledges for them (RFC 10069
 		// section 3.4.3)
-		if data
+		if DATA
 			&& space_id == SpaceId::Data
 			&& let Some(conn) = R::many(self)
 		{
@@ -4735,7 +4765,7 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Everything that follows belongs to the connection, and goes on the data path alone
-		if !data {
+		if !DATA {
 			self.ack_frequency_heard(ack_frequency_update);
 			return sent;
 		}
@@ -5420,9 +5450,9 @@ impl<R: Route> Conn<R> {
 	/// Whether we have 1-RTT data to send
 	///
 	/// See also `self.space(SpaceId::Data).can_send()`
-	fn can_send_1rtt(&self, path: R::Path, data: bool, max_size: usize) -> bool {
+	fn can_send_1rtt<const DATA: bool>(&self, path: R::Path, max_size: usize) -> bool {
 		let p = &self.paths[path];
-		(data && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
+		(DATA && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
 			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
 			|| p.prev
 				.as_deref()
