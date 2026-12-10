@@ -211,9 +211,7 @@ impl Subscribing {
 			hang: catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang),
 			// Nothing here serves text, so a text track this reader cannot carry is left out
 			// instead of failing the catalog, and the video and audio with it.
-			msf: Msf::Asking(
-				catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Msf).skip_unsupported_text(),
-			),
+			msf: Msf::Asking(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Msf).skip_unsupported_text()),
 		}
 	}
 
