@@ -12,4 +12,4 @@ Profile `just test interop --all` (the slowest single local agent command at ~12
 
 ## Related
 
-- [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - owns [#10647](https://github.com/moq-dev/moq/issues/10647) alongside `quest.toml` caching in [adopt-swole-runner](/quest/m4/dev-loops/adopt-swole-runner.md)
+- [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - owns [#10647](https://github.com/moq-dev/moq/issues/10647) alongside `quest.toml` caching in [quest-task-cache](/quest/0.22.x/quest-task-cache.md)
