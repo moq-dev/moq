@@ -3799,6 +3799,81 @@ for (const [kind, local, carried, code] of [
 	}
 }
 
+// A copy a group's read moved onto delivered through that read alone: its later loss under a minted
+// claim's identity still ends the track, with no read of the track's own asking for a group.
+test("a minted claim's copy that delivered only to a moved group read ends the track once lost", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	const open = first.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The route loses it after the table moved, so the group's read asks it again.
+	front.moved();
+	await settle();
+	const moved = group.readFrame();
+	hooks.abortGroup(open, new StreamError(StreamCode.Unroutable));
+	await settle();
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.Unroutable));
+	const second = copy(a);
+	const reopened = second.write(0n, 2, false);
+	expect(dec.decode((await moved)?.payload)).toBe("0.1");
+
+	const next = group.readFrame();
+	const finished = sub.finished();
+	for (const read of [next, finished]) read.catch(() => {});
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(reopened, failure);
+	hooks.abortTrack(second.producer, failure);
+	await settle();
+	expect(await isPending(next)).toBe(false);
+	expect(await isPending(finished)).toBe(false);
+	await expect(finished).rejects.toBe(failure);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
+
+// A group still read continues from a replaced copy holding it whole, even once the minted claim's
+// copy it came from fails for good: the group's name fixes its content.
+test("a group a minted claim's lost copy left open continues from a replaced copy holding it", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const older = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe();
+	// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
+	older.write(0n, 1, false);
+	const leased = await sub.recvGroup();
+	if (leased?.start !== 0n) throw new Error("expected group 0");
+	const newer = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	const open = newer.write(1n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 1n) throw new Error("expected group 1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
+	older.write(1n, 3);
+	await settle();
+
+	const next = group.readFrame();
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortGroup(open, failure);
+	hooks.abortTrack(newer.producer, failure);
+	expect(dec.decode((await next)?.payload)).toBe("1.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
 // A reader reading a group's frames polls only the group, so the group read is what sees its copy
 // cut short: it still asks the route again once the table moved.
 test("a group cut short by a loss after the table moved continues on the route asked again", async () => {

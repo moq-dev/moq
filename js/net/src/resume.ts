@@ -2282,7 +2282,8 @@ class Reader implements ResumeSource {
 	 */
 	lost(copy: Copy, failed: Error): boolean {
 		const route = this.route;
-		if (!copy.delivered || route.source !== copy.source || !routeFailed(failed) || closing(failed)) return false;
+		if (!copy.delivered || route.source !== copy.source || copy.generation !== route.generation) return false;
+		if (!routeFailed(failed) || closing(failed)) return false;
 		if (unroutable(failed)) return route.concluded || !strands(failed, copy.source);
 		return !copy.source.carried;
 	}
@@ -3483,9 +3484,6 @@ class Recover implements GroupRecover {
 			if (!current) throw new Error("group closed");
 			// The front refused the route that would continue it: nothing will.
 			if (settled && route.refusal) throw route.refusal;
-			// The copy's route failed it for good, which ends the track: nothing continues the group.
-			const lost = current.sub.closed.peek();
-			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
 			const generation = route.generation;
 			const serving = route.source ? reader.copy(generation) : undefined;
 			const waits: Getter<unknown>[] = [route.changed];
@@ -3499,6 +3497,9 @@ class Recover implements GroupRecover {
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
+			// The copy's route failed it for good, which ends the track: no route continues the group.
+			const lost = current.sub.closed.peek();
+			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
 			// An unroutable copy waits for another route rather than asking its own again.
 			const withdrawn = failed !== undefined && generation === this.#generation && unroutable(failed);
 			// A read of the group's frames may be all that polls: once the serving subscription fails
@@ -3597,6 +3598,9 @@ class Recover implements GroupRecover {
 				// reads it, just like a group handed out from that copy directly. Leased first, so
 				// letting go of the copies it leaves never drops it.
 				copy.lease++;
+				// A group its subscription holds is its route delivering, which a later failure of it
+				// judges as one mid-serve.
+				if (!fetched) copy.delivered = true;
 				this.#release();
 				this.#copy = copy;
 				this.#generation = generation;
