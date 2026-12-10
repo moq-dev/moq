@@ -2731,9 +2731,10 @@ export class Consumer implements Reader {
 			// A follower takes only a front something announced; a blind answer is for plain handles.
 			const offered = announced && !resolution?.source ? undefined : resolution?.front;
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
+			const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
-				if (front) logical.serve(front, resolution?.local, resolution?.claim);
+				if (front) logical.serve(front, resolution?.local, resolution?.claim, carried);
 				else logical.park();
 				return handle;
 			}
@@ -2741,11 +2742,13 @@ export class Consumer implements Reader {
 				const previous = handle;
 				const concluded = logical;
 				source = front ? { front, identity: resolution?.identity } : undefined;
-				// A minted identity names an announcement over a wire that carries none, whose
-				// route may answer a re-request with another stream, so nothing re-sources it.
-				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
-				logical = front && carried ? new Front(superseded) : undefined;
-				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim);
+				// A non-claim minted identity names an announcement over a wire that carries none,
+				// whose route may answer a re-request with another stream, so nothing re-sources
+				// it. A lite-07 claim carrying a minted identity still moves its table across route
+				// updates and debounces, so it still uses a logical front (without mid-serve
+				// resubscribe on non-unroutable failures).
+				logical = front && (carried || resolution?.claim) ? new Front(superseded) : undefined;
+				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim, carried);
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);

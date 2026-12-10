@@ -217,13 +217,16 @@ class Source {
 	readonly from: broadcast.Consumer;
 	/** The local broadcast rather than a received route: its word on a track is the verdict. */
 	readonly local: boolean;
+	/** Whether the identity was carried rather than minted: only a carried identity resubscribes after delivering on non-unroutable errors. */
+	readonly carried: boolean;
 	#consumer: broadcast.Consumer;
 	#holds = 0;
 	#claimLost?: () => boolean;
 
-	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean) {
+	constructor(from: broadcast.Consumer, local = false, claimLost?: () => boolean, carried = true) {
 		this.from = from;
 		this.local = local;
+		this.carried = carried;
 		this.#claimLost = claimLost;
 		this.#consumer = from.clone();
 		this.wire = wireOf(this.#consumer);
@@ -2196,7 +2199,7 @@ class Reader implements ResumeSource {
 					route.refuse(ended);
 					return this.#fail(ended);
 				}
-				if (unroutable(ended)) return this.#fail(ended);
+				if (unroutable(ended) || !serving.source.carried) return this.#fail(ended);
 				route.resubscribe();
 			}
 		}
@@ -3807,11 +3810,12 @@ export class Front {
 
 	/**
 	 * Serve every track from `from` from now on, once each copy proves compatible. `claim` marks a
-	 * lite-07 peer's claim, whose refusal is final once its identity loses the path.
+	 * lite-07 peer's claim, whose refusal is final once its identity loses the path. `carried`
+	 * marks a non-minted identity that may resubscribe mid-serve on non-unroutable route failures.
 	 */
-	serve(from: broadcast.Consumer, local = false, claim = false): void {
+	serve(from: broadcast.Consumer, local = false, claim = false, carried = true): void {
 		if (this.#concluded || this.#source?.from === from) return;
-		const source = new Source(from, local, claim ? this.#superseded : undefined);
+		const source = new Source(from, local, claim ? this.#superseded : undefined, carried);
 		source.retain();
 		const previous = this.#source;
 		this.#source = source;
@@ -4071,8 +4075,17 @@ export class Front {
 				// Another route took over before this one answered: ask it instead.
 				if (retired.aborted && !hold?.aborted && !this.#concluded) continue;
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || hold?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
+					this.#concluded ||
+					hold?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, hold);
 				continue;
 			} finally {
@@ -4235,8 +4248,17 @@ export class Front {
 					throw refusal;
 				}
 				const error = err instanceof Error ? err : new Error(String(err));
-				// The route failed: ask the next one, unless none will come.
-				if (!routeFailed(error) || this.#concluded || options?.signal?.aborted) throw error;
+				// The route failed: ask the next one, unless none will come. A minted source
+				// retries only on Unroutable or a closing route rather than parking on Cancel,
+				// and a claim whose identity lost the path propagates Unroutable at once.
+				if (
+					!routeFailed(error) ||
+					(!source.carried && !unroutable(error) && !closing(error)) ||
+					(unroutable(error) && source.claimLost()) ||
+					this.#concluded ||
+					options?.signal?.aborted
+				)
+					throw error;
 				await this.#retry(source, asked, options?.signal);
 			}
 		}
