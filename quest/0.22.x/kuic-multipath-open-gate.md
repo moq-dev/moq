@@ -6,7 +6,7 @@ In `kuic`, one shared send-readiness gate (`Conn::sends_on`, extended with peer 
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, on [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7316735826)) and confirmed 2026-12-10 (`/quest-import` of [moq-dev/moq#11243](https://github.com/moq-dev/moq/issues/11243)): ✅ keep `open_path` callable once the handshake completes with no new public API, and refine the timer gate here as a follow-up to [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md) (placed in `0.22.x`, matching [moq-dev/moq#11248](https://github.com/moq-dev/moq/pull/11248)).
+Decided 2026-12-01 (maintainer, on [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7316735826)) and confirmed 2026-12-10 (`/quest-import` of [moq-dev/moq#11243](https://github.com/moq-dev/moq/issues/11243)): ✅ keep `open_path` callable once the handshake completes with no new public API, and refine the timer gate here as a follow-up to [the path lifecycle](/quest/m3/quic-multipath/path-lifecycle.md) (placed in `0.22.x` matching [moq-dev/moq#11248](https://github.com/moq-dev/moq/pull/11248); PR `#11240` is actively landing `path-lifecycle.md` in the `0.22.x` additive phase, as its quest states it lands in either phase).
 
 Guidance:
 
