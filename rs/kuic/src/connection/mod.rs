@@ -918,7 +918,8 @@ impl<R: Route> Conn<R> {
 				|| numbers.ping_pending
 				|| numbers.immediate_ack_pending;
 			if space_id == SpaceId::Data {
-				ack_eliciting |= self.can_send_1rtt::<DATA>(path, frame_space_1rtt) || bandwidth_probe || route_due.other;
+				ack_eliciting |=
+					self.can_send_1rtt::<DATA>(path, frame_space_1rtt) || bandwidth_probe || route_due.other;
 			}
 			// ACKs due now go out alone when a limit holds back the data they would ride with:
 			// an ACK-only packet is not congestion controlled (RFC 9002 §7), and holding it stalls

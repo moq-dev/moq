@@ -778,8 +778,7 @@ impl Conn<Many> {
 			mp.unanswered.retain(|&unanswered| unanswered != path);
 			mp.unanswered.len() != before
 		});
-		if heard && self.paths.get(path).is_none()
-		{
+		if heard && self.paths.get(path).is_none() {
 			self.raise_path_limit(now);
 		}
 	}
@@ -902,7 +901,9 @@ impl Conn<Many> {
 		if let Some(p) = self.paths.get_mut(path)
 			&& let Lifecycle::Open { idle } = &mut p.route.lifecycle
 		{
-			*idle = heard.checked_add(cmp::max(timeout, 3 * pto)).map_or(Idle::Off, Idle::At);
+			*idle = heard
+				.checked_add(cmp::max(timeout, 3 * pto))
+				.map_or(Idle::Off, Idle::At);
 		}
 	}
 
