@@ -2,7 +2,7 @@
 
 ## Goal
 
-`release-checks.yml` ([release checks](/quest/m3/ci/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/m3/ci/nightly-batch.md).
+`release-checks.yml` ([release checks](/quest/m3/ci/release-checks.md)) finishes in about 20 minutes of wall time on a candidate, down from the 142 minutes Nightly takes today. This is a target, not a hard gate. The checks run on our self-hosted `public` runner class rather than GitHub-hosted runners, except the macOS legs, which stay hosted. They hit the shared `mbx` remote compile cache, Quest's task-result cache, and the Nix binary cache, and shard every suite longer than the target. Every other suite the release checks leave out runs in a `batch` or `weekly` tier of [nightly batch](/quest/m3/ci/nightly-batch.md) (except `cache.yml`, which stays on `push: [main]` per [ci-cache-debounce](/quest/0.22.0/ci-cache-debounce.md)).
 
 ## Plan
 
