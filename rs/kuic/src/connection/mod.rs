@@ -1352,7 +1352,8 @@ impl<R: Route> Conn<R> {
 					.is_some_and(|(_, prev)| prev.remote == remote && prev.validated);
 				let pad = match validated {
 					true => MIN_INITIAL_SIZE,
-					false => u16::try_from(heard.saturating_mul(3)).map_or(MIN_INITIAL_SIZE, |limit| limit.min(MIN_INITIAL_SIZE)),
+					false => u16::try_from(heard.saturating_mul(3))
+						.map_or(MIN_INITIAL_SIZE, |limit| limit.min(MIN_INITIAL_SIZE)),
 				};
 				// `unwrap` guaranteed to succeed because `builder_storage` was populated just
 				// above.

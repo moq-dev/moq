@@ -186,10 +186,7 @@ impl Endpoint {
 				}
 			}
 			ForgetResetToken(path) => {
-				if let Some((remote, token)) = self
-					.held_path_meta(ch, path)
-					.and_then(|meta| meta.reset_token.take())
-				{
+				if let Some((remote, token)) = self.held_path_meta(ch, path).and_then(|meta| meta.reset_token.take()) {
 					self.index.connection_reset_tokens.remove(remote, token, (ch, path));
 				}
 			}

@@ -725,7 +725,8 @@ impl Conn<Many> {
 		if path == PathId::ZERO {
 			self.peer_params.stateless_reset_token = None;
 		}
-		self.endpoint_events.push_back(EndpointEventInner::ForgetResetToken(path));
+		self.endpoint_events
+			.push_back(EndpointEventInner::ForgetResetToken(path));
 		// Its own CIDs rotate no more, and the retirement timer may have been armed for them
 		self.reset_cid_retirement();
 		self.report(path);
