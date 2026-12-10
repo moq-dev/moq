@@ -9,8 +9,8 @@
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
-# A local check skips a `memo` module's phase that last passed in this worktree
-# on the same inputs; CHECK_RERUN=1 runs it anyway. CI never skips one.
+# A local run skips a `memo` module's phase that last passed in this worktree
+# on the same inputs; CHECK_RERUN=1 runs it anyway. GitHub Actions never skips one.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
@@ -80,13 +80,15 @@ fi
 #   alone           Its lane runs with no other lane beside it, so it waits for
 #                   the rest.
 #   fix             `just fix` runs it too; check and ci run every module.
-#   memo            A local check skips a phase of it that passed before in this
-#                   worktree when no file in the working tree, nor the diff, its
-#                   tools, or the environment, changed since (see memo_key). It
-#                   is for modules that cost minutes even on a rerun: Rust's
-#                   tests, and its builds once mbx evicts an idle worktree's
-#                   target directory.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() memo=()
+#   strict          Runs only under CI_STRICT (just ci / merge queue), unless
+#                   named explicitly in CHECK_MODULES; still selected by --query.
+#   memo            A local check or ci skips a phase of it that passed before
+#                   in this worktree when no file in the working tree, nor the
+#                   diff, its tools, or the environment, changed since (see
+#                   memo_key). It is for modules that cost minutes even on a
+#                   rerun: Rust's tests, and its builds once mbx evicts an idle
+#                   worktree's target directory.
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=()
 checks=()
 fixes=()
 module() {
@@ -102,6 +104,7 @@ module() {
             lane=*) lane[$name]=${option#lane=} ;;
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
+            strict) strict[$name]=1 ;;
             memo) memo[$name]=1 ;;
             *)
                 echo "error: module $name has an unknown option '$option'" >&2
@@ -132,14 +135,15 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
 module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
-    tools='cargo jq cc' compiles='check fix' fix memo
+    tools='cargo jq cc' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
-# fails here rather than in the nightly native lanes. A local check narrows it
-# to the selected crates that name a platform; `just ci` lints them all. The flake pins its
-# toolchain and the zig that compiles its build scripts' C, so a change there
-# lints the whole workspace (see sh/rs/select.sh).
+# fails in `just ci` and the merge queue rather than in the nightly native
+# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
+# lane=rust after rs so concurrent Cargo builds do not oversubscribe cores. The
+# flake pins its toolchain and the zig that compiles its build scripts' C, so a
+# change there lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
-    tools='cargo jq nix zig' compiles=check memo
+    tools='cargo jq nix zig' compiles=check lane=rust strict memo
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
@@ -203,7 +207,7 @@ module carla '^demo/carla/(sim/|justfile$)' \
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
 # API changes compile it while other rs/ changes skip it.
 module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|rs/)' \
-    tools='cargo jq' compiles='check fix' fix memo
+    tools='cargo jq' compiles='check fix' lane=rust fix memo
 # Reads the bridge's manifest and the root workspace's, so it needs cargo and
 # runs only after setup. Dev-dependencies of the crates it reaches never build
 # into it, so they are left out.
@@ -324,6 +328,9 @@ selected=()
 missing=()
 for module in "${modules[@]}"; do
     if [[ -v "skip[$module]" ]] || { ((${#only[@]})) && [[ ! -v "only[$module]" ]]; }; then
+        continue
+    fi
+    if [[ -v "strict[$module]" && -z "${CI_STRICT:-}" && -z "$query" && ! -v "only[$module]" ]]; then
         continue
     fi
     pattern=${scope[$module]}
@@ -596,18 +603,20 @@ snapshot() (
 # more than selects it (moq-net's unit tests run test/interop's scripts, which
 # import js/), and no list of those reads stays complete. Beside the tree: the
 # diff, which picks the crates a phase covers, its tools, and the environment.
-# Every exported variable counts but the shell's and systemd's per-run
-# bookkeeping (`quest gate` runs a command as a systemd unit) and the
-# dispatcher's own CHECK_* controls, so an unforeseen one that steers a build or
-# a test can only cost a rerun. Ignored files are left out: what they hold, such
-# as node_modules, follows from tracked ones like bun.lock.
+# Every exported variable counts except the shell's, systemd's, `quest gate`'s,
+# and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
+# and nextest profile/fail-fast switches (which change timeouts or output, never
+# test coverage). CI_STRICT stays in the key because Rust tests and isolated
+# lints branch on it, so a local `just check` pass never satisfies `just ci`.
+# Ignored files are left out: what they hold, such as node_modules, follows from
+# tracked ones like bun.lock.
 memo_key() (
     set -e
     phase=$1 module=$2 tree=$3
     {
         echo "$phase $module $tree ${all:+all}"
         [[ -n "$all" ]] || cat "$changed"
-        grep -Ev '^declare -x (PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*)(=|$)' <<<"$inherited"
+        grep -Ev '^declare -x (PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_PROFILE|NEXTEST_NO_FAIL_FAST)(=|$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"
     } | git hash-object --stdin
@@ -774,11 +783,13 @@ cancel() {
 logs=$(mktemp -d)
 
 # The memo lives in this worktree's git directory, so it goes with the worktree.
-# CI and `just ci` (CI_STRICT) always run every phase.
+# GitHub Actions (CI and the merge queue) always runs every phase.
 # Each memo phase's key is taken here, before any phase runs, where errexit
-# stops the run if one cannot be computed. Only a local check reads or writes
-# a pass, and CHECK_RERUN=1 only writes one; any local run, `just ci` included,
-# forgets the pass of a phase that fails, so a flaky failure is never skipped.
+# stops the run if one cannot be computed. Local `just check` and `just ci` both
+# read and write passes (with CI_STRICT in the key, so a non-strict check never
+# satisfies `just ci`, while identical `just ci` or `CI_STRICT=1 just check` ->
+# `just ci` runs hit), CHECK_RERUN=1 only writes one, and any local failure
+# forgets the pass of that phase so a flaky failure is never skipped.
 memo_dir=
 tree=
 declare -A keys=()
@@ -786,7 +797,7 @@ if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
     for module in "${selected[@]}"; do
         [[ -v "memo[$module]" ]] || continue
         memo_dir=$(git rev-parse --path-format=absolute --git-path moq-check)
-        [[ "$action" == check && -z "${CI_STRICT:-}" ]] || break
+        [[ "$verb" == check ]] || break
         [[ -n "$tree" ]] || tree=$(snapshot)
         phases_of "$module"
         for phase in "${phases[@]}"; do

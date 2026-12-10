@@ -8,7 +8,7 @@ Non-goals: replacing Rust `cargo nextest` / `swole test` execution or retiring R
 
 ## Plan
 
-Promoted out of legacy [adopt-swole-runner](/quest/m4/dev-loops/adopt-swole-runner.md) into `0.22.x` alongside [cut-just-check-rust-cpu](/quest/0.22.x/cut-just-check-rust-cpu.md) so polyglot task caching is prioritized ahead of `m4` triage.
+Promoted out of legacy [adopt-swole-runner](/quest/m4/dev-loops/adopt-swole-runner.md) into `0.22.x` so polyglot task caching is prioritized ahead of `m4` triage.
 
 Note: [retire-infra-nix](/quest/m3/ci/retire-infra-nix.md) recorded a 2026-11-26 maintainer decision to wait for smaller pilot repositories to prove `quest.toml` before migrating `moq`'s `sh/dispatch.sh` and workflows; the `Maintainer:` wait below settles whether to lift that hold now.
 
@@ -33,7 +33,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Cut just check Rust CPU: lint-targets, lane oversubscription, memo_key, and CI_STRICT](/quest/0.22.x/cut-just-check-rust-cpu.md) - cuts local and merge-queue Rust check CPU ([#11163](https://github.com/moq-dev/moq/issues/11163))
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.x/swole-test-rollout.md) - companion Rust ELF test-caching rollout over `mbx-cache`
 - [Adopt swole fast linker in moq](/quest/m4/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Local dev-loop and build speed](/quest/m4/dev-loops/README.md) - parent dev-loop optimization epic ([#10647](https://github.com/moq-dev/moq/issues/10647))
