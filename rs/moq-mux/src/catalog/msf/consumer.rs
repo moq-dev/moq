@@ -47,6 +47,14 @@ impl<E: CatalogExt> Consumer<E> {
 	/// updates.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		self.poll_next_tracks(waiter, false)
+	}
+
+	pub(in crate::catalog) fn poll_next_tracks(
+		&mut self,
+		waiter: &kio::Waiter,
+		audio_video: bool,
+	) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
@@ -74,7 +82,12 @@ impl<E: CatalogExt> Consumer<E> {
 						.tracks
 						.into_iter()
 						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
-					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
+					let base = &self.track.broadcast().path;
+					let catalog = if audio_video {
+						from_msf_tracks(&msf, base, true)
+					} else {
+						from_msf(&msf, base)
+					}?;
 					catalog.check_renditions()?;
 					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
 				}
@@ -124,6 +137,14 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
 /// dropped.
 pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net::Path) -> Result<Catalog<E>> {
+	from_msf_tracks(msf, base, false)
+}
+
+fn from_msf_tracks<E: CatalogExt>(
+	msf: &moq_msf::Catalog<E>,
+	base: &moq_net::Path,
+	audio_video: bool,
+) -> Result<Catalog<E>> {
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
 	let mut init_cache = InitDataCache::new();
@@ -137,6 +158,9 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 		catalog.audio.renditions.remove(&track.name);
 		catalog.text.renditions.remove(&track.name);
 		groups.remove(&track.name);
+		if audio_video && !matches!(track.role, Some(moq_msf::Role::Video | moq_msf::Role::Audio)) {
+			continue;
+		}
 		let broadcast = track
 			.namespace
 			.as_ref()

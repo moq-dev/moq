@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use moq_mux::catalog::{self, Stream};
+use moq_mux::catalog;
 use rand::RngExt;
 
 /// `pts` in nanoseconds. Every timestamp the export places is scaled: a group whose first frame
@@ -712,7 +712,7 @@ impl WatchCatalog {
 		let Watch::Reading { consumer, latest } = &mut self.state else {
 			unreachable!("reading the catalog");
 		};
-		if let Poll::Ready(next) = consumer.poll_next(waiter) {
+		if let Poll::Ready(next) = consumer.poll_audio_video(waiter) {
 			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
@@ -2247,6 +2247,48 @@ mod tests {
 			.rendition(Kind::Video, "video0")
 			.expect("video discovered from the MSF catalog");
 		assert_eq!(rendition.interval(), Duration::from_secs(2));
+	}
+
+	// HLS exports audio and video from catalogs that also carry independent text timelines.
+	#[tokio::test(start_paused = true)]
+	async fn an_msf_subtitle_timeline_preserves_the_audio_video_playlist() {
+		let origin = produce_origin();
+		let source = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		settle().await;
+		let broadcast = source.broadcast();
+		let catalog = broadcast
+			.create_track("catalog", hang::Catalog::default_track_info())
+			.unwrap();
+		let video = broadcast.create_track("video0", timed()).unwrap();
+		let audio = broadcast.create_track("audio0", timed()).unwrap();
+		let json = r#"{"version":"draft-02","tracks":[
+			{"name":"video0","packaging":"legacy","isLive":true,"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000},
+			{"name":"audio0","packaging":"legacy","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","maxGroupDuration":2000},
+			{"name":"captions","packaging":"eventtimeline","isLive":true,"role":"subtitle","eventType":"urn:msf:captions:webvtt","lang":"nl","depends":["video0"]}
+		]}"#;
+		let _catalog = catalog
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		for i in 0..4 {
+			keyframe_group(&video, i).finish().unwrap();
+			create_with(
+				&audio,
+				hang::container::Frame {
+					timestamp: moq_net::Timestamp::from_millis(i * 2000).unwrap(),
+					payload: bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+				},
+			)
+			.finish()
+			.unwrap();
+		}
+		let exporter = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		kio::clock::timeout(Duration::from_secs(5), exporter.ready())
+			.await
+			.expect("playable catalog");
+		let master = exporter.master_playlist(None);
+		assert!(master.contains("video/video0/media.m3u8"), "{master}");
+		assert!(master.contains("audio/audio0/media.m3u8"), "{master}");
+		assert!(!master.contains("captions"));
 	}
 
 	// A broadcast with both catalogs is read from hang, whatever its MSF catalog says.

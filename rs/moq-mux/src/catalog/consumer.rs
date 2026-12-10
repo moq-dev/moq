@@ -143,11 +143,34 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 	type Ext = E;
 
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		let next = match &mut self.inner {
+		self.poll_tracks(waiter, false)
+	}
+}
+
+impl<E: CatalogExt> Consumer<E> {
+	/// Read an audio/video snapshot, keeping catalog extensions and includes. MSF
+	/// tracks outside these roles need no container conversion. Selected renditions
+	/// still undergo the normal validation, including CMAF initialization data.
+	pub fn poll_audio_video(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		self.poll_tracks(waiter, true)
+	}
+
+	fn poll_tracks(
+		&mut self,
+		waiter: &kio::Waiter,
+		audio_video: bool,
+	) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		let mut next = match &mut self.inner {
 			State::Hang(consumer) => consumer.poll_next(waiter),
-			State::Msf(consumer) => consumer.poll_next(waiter),
+			State::Msf(consumer) => consumer.poll_next_tracks(waiter, audio_video),
 			State::Closed(_) => return Poll::Ready(Ok(None)),
 		};
+		if audio_video && let Poll::Ready(Ok(Some(snapshot))) = &mut next {
+			snapshot.value.text.renditions.clear();
+		}
 		if matches!(&next, Poll::Ready(Ok(None))) {
 			// A follower still needs the format, but no ended subscription or decoder.
 			self.inner = State::Closed(self.format());
