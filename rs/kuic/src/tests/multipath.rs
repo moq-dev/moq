@@ -1125,6 +1125,81 @@ fn off_path_challenges(paths: Option<NonZeroU8>, per_packet: u8) {
 	assert!(sent > 0, "answered none");
 }
 
+/// A second PATH_CHALLENGE in one packet, left unanswered when the reply had room for one, from
+/// an address the path then leaves before validating it, goes unanswered rather than off the
+/// path with no credit, whether the path returns to the address it left or moves on, and the
+/// server never sends an unvalidated address more than three times what came from it
+fn off_path_challenge_without_credit(paths: Option<NonZeroU8>, back: bool) {
+	let (mut pair, config) = pair(paths, paths);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.drive();
+	let first = pair.client.addr;
+	let second = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let third = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let mut heard = std::collections::HashMap::<SocketAddr, u64>::new();
+	let mut sent = std::collections::HashMap::<SocketAddr, u64>::new();
+	let mut send = |pair: &mut Pair, frames: &[u8], from: SocketAddr, arrives: bool| {
+		pair.time = pair.time.saturating_add(Duration::from_micros(200));
+		let now = pair.time;
+		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, frames);
+		if !arrives {
+			return;
+		}
+		*heard.entry(from).or_default() += packet.len() as u64;
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.server.drive(now, from);
+		for (transmit, datagram) in pair.server.outbound.drain(..) {
+			*sent.entry(transmit.remote).or_default() += datagram.len() as u64;
+		}
+		// At every point, for each address never validated
+		for addr in [second, third] {
+			let (sent, heard) = (
+				sent.get(&addr).copied().unwrap_or(0),
+				heard.get(&addr).copied().unwrap_or(0),
+			);
+			assert!(sent <= 3 * heard, "sent {sent} to {addr} for {heard} heard");
+		}
+	};
+	// Forty ACK ranges the client never lets the server drop
+	for _ in 0..40 {
+		send(&mut pair, &[0x01], first, true);
+		send(&mut pair, &[0x01], first, false);
+	}
+	// The client moves, then challenges twice in one packet, and the reply has room for one
+	send(&mut pair, &[0x01], second, true);
+	send(&mut pair, &[0x01], second, false);
+	let challenges = [
+		0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0,
+	];
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx.path_response;
+	send(&mut pair, &challenges, second, true);
+	let answered = pair.server_conn_mut(server_ch).stats().frame_tx.path_response - before;
+	assert_eq!(answered, 1, "the reply had room for both");
+	// Back to the address it left, or on to another: the second challenge goes unanswered
+	let to = if back { first } else { third };
+	send(&mut pair, &[0x01], to, false);
+	send(&mut pair, &[0x01], to, true);
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.is_closed());
+	assert_eq!(server.stats().frame_tx.path_response - before, 1);
+}
+
+/// [`off_path_challenge_without_credit`] on the one-path route
+#[test]
+fn off_path_challenge_without_credit_on_one_path() {
+	let _guard = subscribe();
+	off_path_challenge_without_credit(None, true);
+	off_path_challenge_without_credit(None, false);
+}
+
+/// [`off_path_challenge_without_credit`] on the many-path route
+#[test]
+fn off_path_challenge_without_credit_on_the_many_path_route() {
+	let _guard = subscribe();
+	off_path_challenge_without_credit(ONE, true);
+	off_path_challenge_without_credit(ONE, false);
+}
+
 /// [`off_path_challenges`] on the one-path route
 #[test]
 fn off_path_challenges_on_one_path() {

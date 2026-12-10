@@ -2754,3 +2754,238 @@ fn idle_path_gives_way_once_the_other_falls_back() {
 		Some(State::Live)
 	);
 }
+
+/// A path that carries no data sending at its own pacing deadline leaves the data path's, which
+/// comes later, standing: each path keeps its own
+#[test]
+fn another_paths_paced_send_keeps_the_data_paths_pacing() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	// Path 0 slow to pace, path 1 quick
+	pair.latency = Duration::from_millis(100);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	pair.extra[0].latency = Duration::from_millis(5);
+	let id = open_second(&mut pair, client_ch, server_ch);
+	let start = pair.time;
+	// Write on `path` as the data path until its pacer holds the rest back
+	let paced = |pair: &mut Pair, path: PathId| {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.client_conn_mut(client_ch).set_data_path(path);
+		let now = pair.time;
+		for _ in 0..200 {
+			let _ = pair.client_send(client_ch, s).write(&mut &[0xab; 1200][..]);
+			let mut buf = Vec::new();
+			if pair.client_conn_mut(client_ch).transmit(now, 1, &mut buf).is_none() {
+				return pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+			}
+		}
+		panic!("never paced");
+	};
+	// Path 1's pacer holds its answer to a challenge until its own deadline
+	let other = paced(&mut pair, id);
+	let challenge = pair
+		.server_conn_mut(server_ch)
+		.forge_packet_on(start, id, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+	let at = pair.client.inbound.partition_point(|&(arrival, ..)| arrival <= start);
+	pair.client
+		.inbound
+		.insert(at, (start, None, challenge.as_slice().into()));
+	let server_addr = pair.server.addr;
+	pair.client.receive_only(start, server_addr);
+	// Path 0, the data path now, paced too, its deadline later
+	paced(&mut pair, PathId::ZERO);
+	assert!(
+		other < start.saturating_add(Duration::from_millis(1)),
+		"path 1 paced {:?}",
+		other - start
+	);
+	// Path 1's deadline comes, and it answers
+	let client = pair.client_conn_mut(client_ch);
+	client.handle_timeout(other);
+	let mut buf = Vec::new();
+	let (_, local) = client.transmit(other, 1, &mut buf).expect("the answer");
+	assert_eq!(local, Some(SECOND));
+	// The data path's pacer still wakes the connection, well before any other timer
+	let next = client.poll_timeout().unwrap();
+	assert!(
+		next < start.saturating_add(Duration::from_millis(20)),
+		"woken {:?} after the start",
+		next - start
+	);
+}
+
+/// Deliver `frames` to the client in a 1-RTT packet of the server's on its data path, now, and
+/// let the client take it alone
+fn server_sends(pair: &mut Pair, server_ch: ConnectionHandle, frames: &[u8]) {
+	let now = pair.time;
+	let packet = pair.server_conn_mut(server_ch).forge_packet(now, SpaceId::Data, frames);
+	let at = pair.client.inbound.partition_point(|&(arrival, ..)| arrival <= now);
+	pair.client.inbound.insert(at, (now, None, packet.as_slice().into()));
+	let server_addr = pair.server.addr;
+	pair.client.receive_only(now, server_addr);
+}
+
+/// A loss probe on the one path left takes an old packet's PATH_NEW_CONNECTION_ID of a path ID
+/// gone since, and sends a PING rather than nothing: an ID never opened and spent by the peer's
+/// PATH_ABANDON, the same after `quiet` non-eliciting packets that make the probe acknowledge
+/// them too, or a path opened and freed
+fn last_path_probe(freed: bool, quiet: usize) {
+	let (mut pair, config) = pair(Some(2), Some(2));
+	// Path 0 slow, so path 1 drains and is freed before path 0's probe timeout
+	pair.latency = Duration::from_millis(150);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	pair.extra[0].latency = Duration::from_millis(5);
+	let id = match freed {
+		true => open_second(&mut pair, client_ch, server_ch),
+		false => PathId(1),
+	};
+	// A peer without ACK_FREQUENCY, whose probes have no IMMEDIATE_ACK to carry
+	pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+	// What the client sends from now on is lost, a PATH_NEW_CONNECTION_ID for path 1 first
+	pair.to_server.loss = 1.0;
+	pair.extra[0].to_server.loss = 1.0;
+	pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+	pair.drive_client();
+	if freed {
+		let now = pair.time;
+		pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+		pair.drive_client();
+	}
+	server_sends(&mut pair, server_ch, &abandon(1, VarInt::from_u32(0)));
+	for _ in 0..quiet {
+		server_sends(&mut pair, server_ch, &[0x00; 4]);
+	}
+	pair.to_client.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	// What the client still sends at once, its answering PATH_ABANDON among it, goes before path
+	// 0's probe timeout, hundreds of milliseconds on
+	let settled = pair.time.saturating_add(Duration::from_millis(50));
+	pair.drive_client();
+	while let Some(at) = pair.client.next_wakeup().filter(|&at| at < settled) {
+		pair.time = at.max(pair.time);
+		pair.drive_client();
+	}
+	let sent = |pair: &mut Pair| {
+		let stats = pair.client_conn_mut(client_ch).stats();
+		(
+			stats.udp_tx.datagrams,
+			stats.frame_tx.ping + stats.frame_tx.immediate_ack,
+			stats.frame_tx.new_connection_id,
+		)
+	};
+	let (datagrams, pings, cids) = sent(&mut pair);
+	let deadline = pair.time.saturating_add(Duration::from_secs(5));
+	// Until path 1 is gone at the client, before path 0's first probe
+	while pair.client_conn_mut(client_ch).paths() != [PathId::ZERO] {
+		assert!(pair.time < deadline, "path 1 never went");
+		pair.time = pair.client.next_wakeup().unwrap().max(pair.time);
+		pair.drive_client();
+	}
+	assert_eq!(sent(&mut pair).0, datagrams, "probed before path 1 went");
+	// Path 0's probe
+	while sent(&mut pair).0 == datagrams {
+		assert!(pair.time < deadline, "never probed");
+		pair.time = pair.client.next_wakeup().unwrap().max(pair.time);
+		pair.drive_client();
+	}
+	let (datagrams_after, pings_after, cids_after) = sent(&mut pair);
+	assert_eq!(cids_after, cids, "sent path 1's connection ID again");
+	assert!(
+		pings_after - pings >= datagrams_after - datagrams,
+		"{} probes, {} with a PING",
+		datagrams_after - datagrams,
+		pings_after - pings
+	);
+}
+
+/// [`last_path_probe`] for each way the path ID goes
+#[test]
+fn probe_on_the_last_path_sends_no_frames_of_a_gone_path() {
+	let _guard = subscribe();
+	last_path_probe(false, 0);
+	last_path_probe(false, 12);
+	last_path_probe(true, 0);
+}
+
+/// An abandoned path's due PATH_ACK goes out beside the data however many ranges the peer left
+/// it, its oldest left out to fit, and a GSO batch whose ACKs do not all fit its first segment
+/// sends no second one they would leave empty
+#[test]
+fn due_path_ack_fits_beside_the_data() {
+	let _guard = subscribe();
+	for gso in [false, true] {
+		let (mut pair, mut config) = pair(Some(4), Some(4));
+		// The smallest datagram, which a 64-range PATH_ACK fills half of
+		config.transport.mtu_discovery = false;
+		pair.latency = Duration::from_millis(20);
+		let (client_ch, server_ch) = pair.connect_with(config);
+		pair.add_path(SECOND);
+		let mut ids = vec![open_second(&mut pair, client_ch, server_ch)];
+		if gso {
+			pair.add_path(Local(2));
+			let open = to_server(&pair, Local(2));
+			let now = pair.time;
+			let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+			step_until(&mut pair, Duration::from_secs(2), |pair| {
+				both(pair).iter().all(|conn| conn.path_state(id) == Some(State::Live))
+			});
+			ids.push(id);
+		}
+		let now = pair.time;
+		let client = pair.client_conn_mut(client_ch);
+		// One PATH_ACK of 64 ranges, or two of 27 and 40, about 250 and 370 bytes
+		let ranges: &[u64] = if gso { &[27, 40] } else { &[64] };
+		for (&id, &count) in ids.iter().zip(ranges) {
+			client.abandon_path(now, id).unwrap();
+			client.spread_acks(id, count, true, now);
+		}
+		// Path 0's own ACK ahead of them, which leaves the 64-range one more than half the room
+		if !gso {
+			client.spread_acks(PathId::ZERO, 10, true, now);
+		}
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		let len = if gso { 100 } else { 20_000 };
+		pair.client_send(client_ch, s).write(&mut &vec![0xab; len][..]).unwrap();
+		// One transmit, the first data packet, or one GSO batch
+		let mut buf = Vec::new();
+		let client = pair.client_conn_mut(client_ch);
+		let datagrams = if gso { 10 } else { 1 };
+		let _ = client.transmit(now, datagrams, &mut buf).expect("the data");
+		let (_, bytes) = client.newest_sent(PathId::ZERO).unwrap();
+		assert!(gso || bytes > 0, "the packet carried no data");
+		for &id in &ids {
+			assert!(!client.acks_due(id), "{id}'s PATH_ACK still waits, GSO: {gso}");
+		}
+	}
+}
+
+/// A path that carries no data bundles its own ACK when it sends anyway, as the data path does
+#[test]
+fn path_without_data_bundles_its_ack() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	pair.drive();
+	let now = pair.time;
+	let before = pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+	let challenge = pair
+		.server_conn_mut(server_ch)
+		.forge_packet_on(now, id, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+	let at = pair.client.inbound.partition_point(|&(arrival, ..)| arrival <= now);
+	pair.client.inbound.insert(at, (now, None, challenge.as_slice().into()));
+	let server_addr = pair.server.addr;
+	pair.client.receive_only(now, server_addr);
+	let mut buf = Vec::new();
+	let client = pair.client_conn_mut(client_ch);
+	let (_, local) = client.transmit(now, 1, &mut buf).expect("the answer");
+	assert_eq!(local, Some(SECOND));
+	assert!(client.stats().frame_tx.acks > before, "answered without its ACK");
+}
