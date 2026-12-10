@@ -8,7 +8,7 @@ Non-goals: changing reconnect runtime behavior.
 
 ## Plan
 
-Imported 2026-12-06 from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (breaking public API half, placed in `0.23.0` for `phase = "api"`).
+Imported 2026-12-06 from [moq-dev/moq#10895](https://github.com/moq-dev/moq/issues/10895) (breaking public API half, placed in `0.23` for `phase = "breaking"`).
 
 Decided 2026-12-06 (maintainer, `/quest-import` of [#10895](https://github.com/moq-dev/moq/issues/10895)): ✅ split the internal connection-layer cleanups into [net-connection-cleanups](/quest/m3/net-connection-cleanups.md) and propagate the breaking `Mode` enum with full API parity across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi` + all bindings (Python, Go, Swift, Kotlin, Dart, C, C++), and `moq-cli` (rejected: Rust and CLI only leaving `libmoq`/`moq-ffi` with `once: bool`).
 
@@ -20,7 +20,7 @@ Steps:
 - Update `verify-reconnect` (or its `kla` replacement), `moq_tokio::Client`, `libmoq`, `moq-ffi` + every binding wrapper (Python, Go `go/wrapper` `ClientConfig`, Swift, Kotlin, Dart, C, C++), and `moq-cli` (`moq fetch` / `moq publish` reject reconnect-only flags instead of silently ignoring them).
 - Update `MIGRATE.md` entries (including Go's migration guide) and run `just test interop --all`.
 
-Public API: breaking across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi`, all 7 bindings, and `moq-cli` (lands in `phase = "api"`). Wire: none.
+Public API: breaking across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi`, all 7 bindings, and `moq-cli` (lands in `phase = "breaking"`). Wire: none.
 
 ## Closes
 

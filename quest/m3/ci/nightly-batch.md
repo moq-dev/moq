@@ -32,7 +32,7 @@ Agent: m3, in the ci epic, since batches are signal and block no release.
 - Every member of [moq's release checks](/quest/m3/ci/release-checks.md), which lists them.
 - Signal only: Interop (68), quic-interop (53 to 65), and ietf-conformance (30), never a release gate.
 - Signal only: Smoke's nix and local lanes (27). Its registry and upstream-Docker lanes test what is published, so they also run after every release publish and weekly, not only when `main` changes. Its Cloudflare interoperability job builds Cloudflare's client from Git HEAD, which changes without `main` moving, so it runs weekly too.
-- Signal only: Cache ([Cache warms once per batch](/quest/m3/ci/cache-per-batch.md)), the Android emulator (3), and runner-vm (4), scoped to `nix/runner/`.
+- Signal only: Cache (Cache warms once per batch), the Android emulator (3), and runner-vm (4), scoped to `nix/runner/`.
 - Signal only: Shipping sizes (14), a day-over-day report. Its collector reads every artifact family from the same run and refuses a missing one, so a batch that selects it also selects every release dry run it measures.
 - Signal only: the OSS scanner build (10), in a batch when its inputs change and weekly too, since a rule change upstream or a new native dependency breaks it without a local diff (`oss-scanner.yml`'s header).
 
@@ -66,6 +66,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - what gates releases instead, and the members the `batch` tier runs
-- [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md) - a `batch` suite
 - [Nightly batches count each range](/quest/m3/landing-counts/batch-count.md) - the Instructions suite
 - [Scheduled CI passes on main](/quest/m3/ci/nightly/README.md) - the signal these batches produce

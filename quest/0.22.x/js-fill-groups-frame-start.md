@@ -20,7 +20,7 @@ Public API: additive (`FillGroups.frameStart(key: bigint): number` in `@moq/net`
 ## Waiting
 
 - Maintainer: Should `@moq/net` `FillGroups.accept(key, info?)` start a flight fill's group at `frameStart(key)` now, as Rust's `FillGroups::accept` does? Today it starts at frame 0, and existing fill handlers (such as the archive handler) replay a group from frame 0, so offsetting `accept` would label a handler's frame 0 as the rejoin frame (for example frame 2) and deliver the wrong payload during the additive phase.
-  - Add `frameStart(key)` and an opt-in offset accept now, defer the default change (Recommended) - additive and safe for existing handlers; `accept` mirrors Rust's default in `phase = "api"`
+  - Add `frameStart(key)` and an opt-in offset accept now, defer the default change (Recommended) - additive and safe for existing handlers; `accept` mirrors Rust's default in `phase = "breaking"`
   - Change `accept` to start at `frameStart(key)` now - mirrors Rust immediately but silently corrupts existing handlers that replay from frame 0
   - Add only `frameStart(key)` now and keep `acceptFlight` internal - smallest change; flight handlers keep using the internal hook
 

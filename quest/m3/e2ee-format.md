@@ -14,5 +14,4 @@ format itself, profile `moq-e2ee-01`, landed in
 
 ## Related
 
-- [End-to-end encrypted MoQ](/quest/m5/e2ee/README.md) - the questline that builds publishers and players on this format
 - [crates.io trusts the Rust release workflow](/quest/m3/crates-trusted-publisher.md) - the other crates' trusted publishers

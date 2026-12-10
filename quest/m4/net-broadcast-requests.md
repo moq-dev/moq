@@ -10,7 +10,7 @@ front from one broadcast, on demand, the way Rust does.
 ## Plan
 
 Split 2026-11-03 (maintainer) from
-[JS undeclared track names](/quest/m5/e2ee/js-undeclared-names.md), which
+JS undeclared track names, which
 keeps the `@moq/e2ee` half and now requires this. Kixel's T3 host needs
 only the plaintext half: without it, one environment broadcast would need a
 track per thread created up front, so T3 claims a broadcast per entity

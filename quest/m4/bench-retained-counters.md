@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt swole fast linker in moq](/quest/m4/dev-loops/adopt-swole-runner.md) - the other swole bump moq waits on
+- [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - the other swole bump moq waits on
