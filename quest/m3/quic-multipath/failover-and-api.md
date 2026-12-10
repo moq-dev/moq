@@ -199,6 +199,27 @@ guide's Follow-ups say, to start after that driver lands (the reference
 drafted `quest/m3/quic-multipath/interop.md`, and the maintainer left the
 choice of picoquic as its peer open on 2026-11-29).
 
+Left to this piece by the path lifecycle's round-2 bug hunt
+(https://github.com/moq-dev/moq/pull/11240), each a case its ranking and
+failover handle:
+
+- Crossing abandons close an honest connection with `NO_VIABLE_PATH`.
+  `on_path_idle` counts a validated but silent path as live, so in a total
+  outage each end keeps the path it heard last; when those differ and the
+  links heal just before the idle timeout, each receives PATH_ABANDON for
+  its last path and closes. Two applications abandoning different paths
+  at once do the same. Failover keeps the last path heard open until
+  another is heard, or ranks the path the peer still uses first.
+- `open_path` returns `Limit` when every slot is held by dead or draining
+  paths: one dead open path and abandoned paths waiting on a PATH_ABANDON
+  that cannot get through leave a client unable to open a path on a
+  healthy network. A double failure; consider a path ID held spare for
+  failover.
+- Handshake CRYPTO goes out only on the data path, so ranking a path but 0
+  first before the handshake is confirmed stalls it (only the test-only
+  `set_data_path` can today): ranking keeps path 0 the data path until
+  confirmation.
+
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the
 property test and fuzz target, and the negotiated budget.
