@@ -12,7 +12,7 @@ use super::{
 	paths::{PathMap, PathState},
 	spaces::{NumberSpace, NumberSpaces, Spaces},
 };
-use crate::path::Id as PathId;
+use crate::path::{Id as PathId, Local};
 
 /// What a connection is compiled for; each implementor is one compiled copy
 ///
@@ -20,7 +20,7 @@ use crate::path::Id as PathId;
 /// README says which extensions earn one.
 pub(crate) trait Route: Sized + 'static {
 	/// How a path is named inside this route
-	type Path: Copy + Eq + fmt::Debug;
+	type Path: Copy + Eq + Ord + Default + fmt::Debug + fmt::Display;
 	/// One value per path the route can hold
 	type Paths<T>: Paths<Self::Path, T>;
 	/// How a path keeps its packet number spaces
@@ -61,12 +61,29 @@ pub(crate) trait Route: Sized + 'static {
 
 	/// Note the local IP address `path`'s packets arrive at
 	fn set_local_ip(conn: &mut Conn<Self>, path: Self::Path, ip: Option<IpAddr>);
+
+	/// The local end `path` leaves from, which the driver maps to a socket and an interface, or
+	/// `None` for the socket's default: always, but for a path this end opened
+	fn local_handle(conn: &Conn<Self>, path: Self::Path) -> Option<Local>;
+
+	/// The first packet number `path` received in the current key phase, while the previous
+	/// phase's keys are kept; packet numbers order packets within one path alone
+	fn phase_start(conn: &Conn<Self>, path: Self::Path) -> Option<u64>;
+
+	/// The connection was lost: wake who waits on what only this route reports
+	fn lost(conn: &mut Conn<Self>);
 }
 
 /// One value per path a route can hold, and what the connection asks of them
 pub(crate) trait Paths<P, T>: Index<P, Output = T> + IndexMut<P> {
 	/// Path 0's value alone, as a connection starts
 	fn new(value: T) -> Self;
+	/// `path`'s value, unless it holds none
+	fn get(&self, path: P) -> Option<&T>;
+	/// [`Self::get`] to change
+	fn get_mut(&mut self, path: P) -> Option<&mut T>;
+	/// How many paths it holds
+	fn len(&self) -> usize;
 	/// The lowest path held, which is the only one without multipath
 	fn lowest(&self) -> P;
 	/// The lowest path held above `path`, which need not be held itself, so a caller can visit
@@ -138,6 +155,19 @@ impl Route for One {
 	fn set_local_ip(conn: &mut Conn<Self>, _: OnlyPath, ip: Option<IpAddr>) {
 		conn.route.local_ip = ip;
 	}
+
+	#[inline(always)]
+	fn local_handle(_: &Conn<Self>, _: OnlyPath) -> Option<Local> {
+		None
+	}
+
+	#[inline(always)]
+	fn phase_start(_: &Conn<Self>, _: OnlyPath) -> Option<u64> {
+		None
+	}
+
+	#[inline(always)]
+	fn lost(_: &mut Conn<Self>) {}
 }
 
 /// What a one-path connection keeps beyond what every connection does
@@ -147,8 +177,7 @@ pub(crate) struct OneState {
 	pub(crate) local_ip: Option<IpAddr>,
 }
 
-/// A connection that negotiated multipath, which runs on path 0 until the path lifecycle opens
-/// others
+/// A connection that negotiated multipath, which may run several paths
 #[derive(Debug)]
 pub(crate) struct Many;
 
@@ -180,15 +209,14 @@ impl Route for Many {
 		Some(conn)
 	}
 
-	/// Path 0, the only one this route opens until the path lifecycle lands
 	#[inline(always)]
-	fn data_path(_: &Conn<Self>) -> PathId {
-		PathId::ZERO
+	fn data_path(conn: &Conn<Self>) -> PathId {
+		conn.route.data_path
 	}
 
-	#[inline(always)]
-	fn choose_data_path(_: &mut Conn<Self>) -> PathId {
-		PathId::ZERO
+	#[inline]
+	fn choose_data_path(conn: &mut Conn<Self>) -> PathId {
+		conn.choose_data_path()
 	}
 
 	fn state() -> ManyState {
@@ -203,11 +231,31 @@ impl Route for Many {
 	fn set_local_ip(conn: &mut Conn<Self>, path: PathId, ip: Option<IpAddr>) {
 		conn.paths[path].route.local_ip = ip;
 	}
+
+	#[inline]
+	fn local_handle(conn: &Conn<Self>, path: PathId) -> Option<Local> {
+		conn.paths.get(path)?.route.local
+	}
+
+	#[inline]
+	fn phase_start(conn: &Conn<Self>, path: PathId) -> Option<u64> {
+		conn.paths.get(path)?.route.phase_start
+	}
+
+	fn lost(conn: &mut Conn<Self>) {
+		conn.route.path_waiters.wake();
+	}
 }
 
 /// The path of a [`One`] connection, a type with one value, so no other path can be named
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct OnlyPath;
+
+impl fmt::Display for OnlyPath {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Display::fmt(&PathId::ZERO, f)
+	}
+}
 
 /// The value a [`One`] connection keeps for its path
 #[derive(Debug)]
@@ -233,6 +281,21 @@ impl<T> Paths<OnlyPath, T> for OnePath<T> {
 	#[inline(always)]
 	fn new(value: T) -> Self {
 		Self(value)
+	}
+
+	#[inline(always)]
+	fn get(&self, _: OnlyPath) -> Option<&T> {
+		Some(&self.0)
+	}
+
+	#[inline(always)]
+	fn get_mut(&mut self, _: OnlyPath) -> Option<&mut T> {
+		Some(&mut self.0)
+	}
+
+	#[inline(always)]
+	fn len(&self) -> usize {
+		1
 	}
 
 	#[inline(always)]
@@ -268,6 +331,21 @@ impl<T> Paths<PathId, T> for PathMap<T> {
 	#[inline]
 	fn new(value: T) -> Self {
 		PathMap::new(PathId::ZERO, value)
+	}
+
+	#[inline]
+	fn get(&self, path: PathId) -> Option<&T> {
+		PathMap::get(self, path)
+	}
+
+	#[inline]
+	fn get_mut(&mut self, path: PathId) -> Option<&mut T> {
+		PathMap::get_mut(self, path)
+	}
+
+	#[inline]
+	fn len(&self) -> usize {
+		PathMap::len(self)
 	}
 
 	#[inline]

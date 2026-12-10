@@ -6,7 +6,7 @@ use super::{
 	CongestionLimit, PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
-	spaces::{NumberSpace, PacketNumberFilter, SentPacket},
+	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket},
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
@@ -306,6 +306,8 @@ pub(crate) trait PathState: std::fmt::Debug {
 	fn on_heard(&mut self, now: Instant);
 	/// When the peer was last heard on the path, given when it was on any, `connection`
 	fn heard(&self, connection: Instant) -> Instant;
+	/// Take the multipath frames its 1-RTT packet `pn` carried, once acknowledged or lost
+	fn take_sent(&mut self, pn: u64) -> Option<PathFrames>;
 	/// The earliest of the route's own timers for the path
 	fn next_timeout(&self) -> Option<Instant>;
 	/// Stop the route's own timers for the path
@@ -329,6 +331,11 @@ impl PathState for () {
 	#[inline(always)]
 	fn heard(&self, connection: Instant) -> Instant {
 		connection
+	}
+
+	#[inline(always)]
+	fn take_sent(&mut self, _: u64) -> Option<PathFrames> {
+		None
 	}
 
 	#[inline(always)]
@@ -564,7 +571,6 @@ impl<T> PathMap<T> {
 	}
 
 	/// Insert `value` for `id`, which must be absent
-	#[cfg(test)]
 	pub(super) fn insert(&mut self, id: PathId, value: T) -> &mut T {
 		debug_assert!(self.get(id).is_none(), "{id:?} inserted twice");
 		if id < self.first.0 {
@@ -578,7 +584,6 @@ impl<T> PathMap<T> {
 	}
 
 	/// Remove `id`'s entry, unless it is the last, which the map keeps
-	#[cfg(test)]
 	pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
 		if self.first.0 != id {
 			let at = self.rest.iter().position(|(p, _)| *p == id)?;
@@ -592,7 +597,13 @@ impl<T> PathMap<T> {
 		Some(mem::replace(&mut self.first, next).1)
 	}
 
-	fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
+	/// How many entries it holds
+	pub(super) fn len(&self) -> usize {
+		1 + self.rest.len()
+	}
+
+	/// Every ID held, in order
+	pub(super) fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
 		std::iter::once(self.first.0).chain(self.rest.iter().map(|(p, _)| *p))
 	}
 

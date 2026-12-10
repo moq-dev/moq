@@ -46,10 +46,6 @@ pub(crate) struct DatagramConnectionEvent {
 
 /// A datagram for a path other than 0, which only a connection that negotiated multipath has
 #[derive(Debug)]
-#[allow(
-	dead_code,
-	reason = "a one-path connection drops it unread; the many-path route reads it"
-)]
 pub(crate) struct PathDatagram {
 	pub(crate) path: PathId,
 	/// The local IP address the datagram arrived at, if the socket reports it: a path the peer
@@ -118,10 +114,6 @@ pub(crate) enum EndpointEventInner {
 	/// Path IDs are never reused, so the connection names this path in no later event: the
 	/// endpoint would record a path anew for a later `NeedIdentifiers` or `ResetToken`. Path 0's
 	/// handshake routes, its Initial ID and a zero-length ID's addresses, stay until the drain.
-	#[allow(
-		dead_code,
-		reason = "only the many-path route retires a path; the tests drive it until then"
-	)]
 	RetirePath(PathId),
 }
 

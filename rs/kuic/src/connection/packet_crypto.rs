@@ -62,6 +62,13 @@ pub(super) struct UnprotectHeaderResult {
 }
 
 /// Decrypts a packet's body in-place, a packet that arrived on `path`, numbered in `numbers`
+///
+/// `phase_start` is the first packet number `path` received in the current key phase while the
+/// previous phase's keys are kept, when it is not the path that ended that phase.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "private plumbing; a single-use argument struct would only rename the parameters"
+)]
 pub(super) fn decrypt_packet_body<R: Route>(
 	packet: &mut Packet,
 	path: R::Path,
@@ -70,6 +77,7 @@ pub(super) fn decrypt_packet_body<R: Route>(
 	conn_key_phase: bool,
 	prev_crypto: Option<&PrevCrypto<R::Path>>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
+	phase_start: Option<u64>,
 ) -> Result<Option<DecryptPacketResult>, Option<TransportError>> {
 	if !packet.header.is_protected() {
 		// Unprotected packets also don't have packet numbers
@@ -83,15 +91,16 @@ pub(super) fn decrypt_packet_body<R: Route>(
 	let packet_key_phase = packet.header.key_phase();
 
 	let mut crypto_update = false;
-	let crypto = if packet_key_phase == conn_key_phase || space != SpaceId::Data {
+	let current = packet_key_phase == conn_key_phase || space != SpaceId::Data;
+	let crypto = if current {
 		&spaces[space].crypto.as_ref().unwrap().packet.remote
 	} else if let Some(prev) = prev_crypto.filter(|&crypto| match crypto.end_packet {
 		None => true,
 		Some((p, pn, _)) if p == path => number < pn,
-		// Unreachable while the one-path route names a single path. Packet numbers order packets
-		// within a path alone, so the protocol places another path's by where that path began
-		// the current phase (RFC 10069 section 2.5).
-		Some(_) => false,
+		// Packet numbers order packets within a path alone: another path's take the old keys
+		// below the first it carried in the current phase, or while it carried none, as they are
+		// kept (RFC 10069 section 2.5)
+		Some(_) => phase_start.is_none_or(|start| number < start),
 	}) {
 		&prev.crypto.remote
 	} else {
@@ -123,14 +132,17 @@ pub(super) fn decrypt_packet_body<R: Route>(
 	}
 
 	if crypto_update {
-		// Validate incoming key update
-		if number <= rx_packet || prev_crypto.is_some_and(|x| x.update_unacked) {
+		// Validate incoming key update. A path that has received nothing yet, as one the peer just
+		// opened, may well take its first packet in the new key phase.
+		let received = numbers.dedup.any();
+		if (received && number <= rx_packet) || prev_crypto.is_some_and(|x| x.update_unacked) {
 			return Err(Some(TransportError::KEY_UPDATE_ERROR("")));
 		}
 	}
 
 	Ok(Some(DecryptPacketResult {
 		number,
+		current: current && space == SpaceId::Data,
 		outgoing_key_update_acked,
 		incoming_key_update: crypto_update,
 	}))
@@ -139,6 +151,8 @@ pub(super) fn decrypt_packet_body<R: Route>(
 pub(super) struct DecryptPacketResult {
 	/// The packet number
 	pub(super) number: u64,
+	/// Whether it is a 1-RTT packet in the current key phase
+	pub(super) current: bool,
 	/// Whether a locally initiated key update has been acknowledged by the peer
 	pub(super) outgoing_key_update_acked: bool,
 	/// Whether the peer has initiated a key update
@@ -153,9 +167,10 @@ pub(super) struct PrevCrypto<P> {
 	/// The incoming packet that ends the interval for which these keys are applicable, by its
 	/// path and number, and the time of its receipt.
 	///
-	/// Incoming packets on that path should be decrypted using these keys iff this is `None` or
-	/// their packet number is lower. `None` indicates that we have not yet received a packet using
-	/// newer keys, which implies that the update was locally initiated.
+	/// Incoming packets should be decrypted using these keys iff this is `None` or their packet
+	/// number is lower, or, on another path, lower than the first that path carried in the newer
+	/// keys. `None` indicates that we have not yet received a packet using newer keys, which
+	/// implies that the update was locally initiated.
 	pub(super) end_packet: Option<(P, u64, Instant)>,
 	/// Whether the following key phase is from a remotely initiated update that we haven't acked
 	pub(super) update_unacked: bool,

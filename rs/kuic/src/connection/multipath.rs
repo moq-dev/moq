@@ -1,103 +1,794 @@
-//! Multipath ([RFC 10069]): the many-path route, [`Many`], which a connection takes once both ends
-//! negotiated the extension and the handshake completed
+//! Multipath ([RFC 10069]): opening, validating, and abandoning a connection's paths, on the
+//! many-path route, [`Many`], which a connection takes once both ends negotiated the extension and
+//! the handshake completed
 //!
-//! Its state ([`ManyState`], [`ManyPath`]) exists on no other route, so a connection that did not
-//! negotiate pays nothing for it. Until the path lifecycle lands, a connection on this route
-//! allows one path, path 0, which it keeps for the handshake's whole 4-tuple, as the one-path route
-//! does: RFC 10069 section 2.1 makes a limit of one path a complete single-path mode, in which a
-//! frame naming any other path is a protocol violation.
+//! Its state ([`ManyState`], [`ManyPath`]) and logic exist on no other route, so a connection that
+//! did not negotiate pays nothing for it. Each path keeps its own packet numbers, loss recovery,
+//! congestion controller, MTU discovery, idle timeout, and connection IDs ([`Path`]). One path at
+//! a time carries the connection's data ([`Conn::choose_data_path`]); the others send only what is
+//! theirs: acknowledgements, probes, challenges, and responses.
+//!
+//! What a peer can make this end hold scales with the local path limit alone. The peer may use
+//! only the path IDs this end allows, and this end allows one more only as it frees a path and
+//! hears the peer acknowledge its PATH_ABANDON, so paths, the path IDs given up, their connection
+//! IDs, queued retirements, and per-path recovery state stay within the limit, whatever the peer
+//! sends.
 //!
 //! [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
 
-use std::net::IpAddr;
+use std::{
+	cmp,
+	collections::{BTreeMap, VecDeque},
+	mem,
+	net::{IpAddr, SocketAddr},
+	num::NonZeroU8,
+	task::Poll,
+};
 
+use kio::WaiterList;
+use rand::RngExt;
 use tracing::{debug, trace};
 
 use super::{
-	Conn, Path,
+	Challenge, Close, Conn, Error, Path, PathData, PathStats, PathTimer, Timer, bandwidth_probe,
+	cid_state::{CidState, Cids},
 	paths::{PathMap, PathState},
-	route::{Many, One, OnePath, OneState},
-	spaces::Spaces,
+	route::{Many, One, OnePath, OneState, Route},
+	spaces::{PacketNumberFilter, PathFrames, Spaces},
 };
 use crate::{
-	Instant, TransportError, VarInt,
-	packet::SpaceId,
-	path::{Id as PathId, Status},
+	Duration, Instant, TransportError, TransportErrorCode, VarInt,
+	frame,
+	packet::{PartialDecode, SpaceId},
+	path::{self, Id as PathId, Local, Reason, State, Status},
+	range_set::ArrayRangeSet,
+	shared::{DatagramConnectionEvent, EndpointEventInner},
 };
 
 /// What a connection on the many-path route keeps beyond what every connection does
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ManyState {
+	/// The path carrying data: the current one while it stays open
+	pub(super) data_path: PathId,
 	/// The extension, from authenticated handshake completion on: a connection moves to this route
 	/// only then, and one built on it runs without until then
 	pub(super) multipath: Option<Multipath>,
+	/// The multipath frames due, all in 1-RTT packets on the data path
+	pub(super) pending: PathFrames,
+	/// Who waits for a path event, which [`Conn::report`], freeing a path, and losing the
+	/// connection wake
+	pub(super) path_waiters: WaiterList,
+}
+
+impl Default for ManyState {
+	fn default() -> Self {
+		Self {
+			data_path: PathId::ZERO,
+			multipath: None,
+			pending: PathFrames::default(),
+			path_waiters: WaiterList::new(),
+		}
+	}
+}
+
+/// The stage of a path's life, which RFC 10069 section 3 leaves to each end, with the timer that
+/// stage runs
+///
+/// Whether an open path's address validated is its 4-tuple's, which migration on either route
+/// keeps in [`PathData`], so [`Path::state`] reads it there rather than keeping a second copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lifecycle {
+	/// It may carry packets, once its address validates
+	Open { idle: Idle },
+	/// One end sent PATH_ABANDON, so nothing more is sent on it; it stays only to acknowledge the
+	/// peer's late packets, and is freed three probe timeouts after the peer's PATH_ABANDON arrived
+	/// (RFC 10069 section 3.4)
+	Abandoned { reason: Reason, closing: Closing },
+}
+
+/// An open path's idle timer, after which it is abandoned
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Idle {
+	/// Not running: no idle timeout was negotiated, the extension has not started, or the
+	/// connection closed
+	Off,
+	/// Abandon it then, unless the peer is heard on it first
+	At(Instant),
+	/// It ran out while no other path was live to take over, so it is abandoned once one is
+	Expired,
+}
+
+/// How far an abandoned path is from being freed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Closing {
+	/// This end's PATH_ABANDON went out and the peer's has not arrived, so the peer may still send
+	/// on it: its connection IDs stay routed, so a late packet draws no stateless reset, and it
+	/// keeps its path ID, so the path limit bounds what such paths hold
+	Waiting,
+	/// The peer's PATH_ABANDON arrived, so the path is freed then, once the peer's packets still
+	/// in flight had three probe timeouts to arrive
+	Draining(Instant),
+	/// Never: the connection closed
+	Stopped,
 }
 
 /// What a path of a many-path connection keeps beyond what every path does
 #[derive(Debug)]
 pub(crate) struct ManyPath {
-	/// The local IP address its packets arrive at, when the socket reports it, which its own leave
-	/// from
+	/// Where it stands; see [`Lifecycle`]
+	pub(super) lifecycle: Lifecycle,
+	/// The local end it leaves from, or `None` for the socket's default
+	pub(super) local: Option<Local>,
+	/// The local IP address its packets arrive at, when the socket reports it, which its own
+	/// leave from
 	pub(super) local_ip: Option<IpAddr>,
+	/// When the latest authenticated packet arrived on it
+	pub(super) heard: Instant,
+	/// Whether its state changed since [`Conn::poll_path_event`] last reported it
+	pub(super) unreported: bool,
+	/// The first packet number it received in the current key phase, while the previous phase's
+	/// keys are kept
+	pub(super) phase_start: Option<u64>,
+	/// The multipath frames its Data-space packets in flight carry, by packet number, which go
+	/// again if the packet is lost
+	pub(super) sent: BTreeMap<u64, PathFrames>,
 }
 
-/// Path 0 is the only path until the path lifecycle lands, open while the connection lives and
-/// heard whenever the connection is, as on the one-path route
 impl PathState for ManyPath {
 	#[inline]
-	fn new(_: Instant) -> Self {
-		Self { local_ip: None }
+	fn new(now: Instant) -> Self {
+		Self {
+			lifecycle: Lifecycle::Open { idle: Idle::Off },
+			local: None,
+			local_ip: None,
+			heard: now,
+			unreported: false,
+			phase_start: None,
+			sent: BTreeMap::new(),
+		}
 	}
 
 	#[inline]
 	fn is_open(&self) -> bool {
-		true
+		matches!(self.lifecycle, Lifecycle::Open { .. })
 	}
 
 	#[inline]
-	fn on_heard(&mut self, _: Instant) {}
+	fn on_heard(&mut self, now: Instant) {
+		self.heard = self.heard.max(now);
+	}
 
 	#[inline]
-	fn heard(&self, connection: Instant) -> Instant {
-		connection
+	fn heard(&self, _: Instant) -> Instant {
+		self.heard
+	}
+
+	#[inline]
+	fn take_sent(&mut self, pn: u64) -> Option<PathFrames> {
+		match self.sent.is_empty() {
+			true => None,
+			false => self.sent.remove(&pn),
+		}
 	}
 
 	#[inline]
 	fn next_timeout(&self) -> Option<Instant> {
-		None
+		match self.lifecycle {
+			Lifecycle::Open { idle: Idle::At(at) } => Some(at),
+			Lifecycle::Abandoned {
+				closing: Closing::Draining(at),
+				..
+			} => Some(at),
+			_ => None,
+		}
 	}
 
-	#[inline]
-	fn stop_timers(&mut self) {}
+	fn stop_timers(&mut self) {
+		match &mut self.lifecycle {
+			Lifecycle::Open { idle } => *idle = Idle::Off,
+			Lifecycle::Abandoned { closing, .. } => *closing = Closing::Stopped,
+		}
+	}
+}
+
+impl Path<Many> {
+	/// Where it stands, as [`Conn::path_state`] reports it
+	pub(super) fn state(&self) -> State {
+		match self.route.lifecycle {
+			Lifecycle::Abandoned { reason, .. } => State::Abandoned(reason),
+			Lifecycle::Open { .. } if self.data.validated && self.data.challenge.is_none() => State::Live,
+			Lifecycle::Open { .. } => State::Validating,
+		}
+	}
 }
 
 /// The multipath extension, once both ends negotiated it
 #[derive(Debug)]
 pub(crate) struct Multipath {
-	/// The largest path ID this end lets the peer use
+	/// The most paths this end keeps at once
+	paths: NonZeroU8,
+	/// The largest path ID this end lets the peer use, raised as paths are freed
 	local_max: PathId,
-	/// The largest path ID the peer lets this end use, raised by its MAX_PATH_ID
+	/// The largest path ID the peer lets this end use
 	remote_max: PathId,
+	/// The path IDs no path may take again: freed, or given up before use. The IDs at or below
+	/// `local_max` not in it number no more than `paths`, which bounds its ranges too.
+	retired: ArrayRangeSet,
+	/// The path IDs this end sent PATH_ABANDON for that the peer has not acknowledged, which this
+	/// end sends until it does: an ID's credit returns only then, and once its path is freed, so a
+	/// peer that ignores the replies cannot spend IDs faster than it hears them. No more than
+	/// `paths` of them, as their IDs are not credited back.
+	unanswered: ArrayRangeSet,
+	/// The largest path ID connection IDs were issued for, so that issuing resumes above it
+	cids_through: PathId,
+	/// Paths freed before [`Conn::poll_path_event`] reported them abandoned, oldest first, at most
+	/// `paths` of them
+	freed: VecDeque<(PathId, Reason)>,
+	/// The counters of the paths freed, which [`Conn::stats`] still sums
+	pub(super) freed_stats: PathStats,
+	/// The address the handshake reached, which a server's `disable_active_migration` keeps new
+	/// paths from
+	#[cfg_attr(
+		not(any(test, feature = "fuzz")),
+		allow(dead_code, reason = "crate-private until the public path API lands")
+	)]
+	handshake_remote: SocketAddr,
+	/// How long each connection ID this end issues lives
+	cid_lifetime: Option<Duration>,
 }
 
-impl Conn<Many> {
-	/// Start the extension, which both ends negotiated, as the handshake completes
-	///
-	/// A connection moves to this route at that point, as does one built on it, so either sends the
-	/// same from here on.
-	pub(super) fn start_multipath(&mut self) {
-		let (Some(paths), Some(remote_max)) = (self.config.max_paths, self.peer_params.initial_max_path_id) else {
-			return;
-		};
-		self.route.multipath = Some(Multipath {
+impl Multipath {
+	fn new(paths: NonZeroU8, remote_max: PathId, handshake_remote: SocketAddr, cid_lifetime: Option<Duration>) -> Self {
+		Self {
+			paths,
 			// A path is one more than the largest ID, starting from 0
 			local_max: PathId(u32::from(paths.get()) - 1),
 			remote_max,
-		});
-		// RFC 10069's ACKs carry their timestamps in PATH_ACK_RECEIVE_TIMESTAMPS, which this end
-		// does not send yet, so neither end emits receive timestamps on this route (see
-		// `quest/0.24/quic-multipath-receive-ts.md`)
-		self.receive_timestamps = None;
+			retired: ArrayRangeSet::new(),
+			unanswered: ArrayRangeSet::new(),
+			cids_through: PathId::ZERO,
+			freed: VecDeque::new(),
+			freed_stats: PathStats::default(),
+			handshake_remote,
+			cid_lifetime,
+		}
+	}
+
+	fn is_retired(&self, id: PathId) -> bool {
+		self.retired.contains(u64::from(id.0))
+	}
+
+	/// The largest path ID both ends allow
+	fn common_max(&self) -> PathId {
+		self.local_max.min(self.remote_max)
+	}
+
+	/// The path IDs from `from` through `through` that are not retired, in order
+	///
+	/// Each retired range is skipped at once, so walking them costs what the unretired IDs and
+	/// the ranges number, both bounded by the path limit, not the IDs ever spent, which a peer
+	/// abandoning unused path IDs could run up.
+	fn unretired(&self, from: u32, through: PathId) -> impl Iterator<Item = PathId> + '_ {
+		let end = u64::from(through.0) + 1;
+		let mut next = u64::from(from);
+		let mut retired = self.retired.iter().peekable();
+		std::iter::from_fn(move || {
+			while next < end {
+				match retired.peek().cloned() {
+					Some(range) if range.end <= next => _ = retired.next(),
+					Some(range) if range.start <= next => next = range.end,
+					_ => {
+						next += 1;
+						return Some(PathId((next - 1) as u32));
+					}
+				}
+			}
+			None
+		})
+	}
+}
+
+/// What only a test, the simulator, or the fuzz target asks a connection until the public path
+/// API lands (`quest/m3/quic-multipath/failover-and-api.md`)
+#[cfg_attr(
+	not(any(test, feature = "fuzz")),
+	allow(dead_code, reason = "crate-private until the public path API lands")
+)]
+impl Conn<Many> {
+	/// Open a path from `open.local` to `open.remote`, which carries data once failover ranks it
+	///
+	/// Only a client opens paths, once the handshake completed having negotiated multipath. The
+	/// path takes the lowest path ID both ends allow and neither used; it waits, sending nothing,
+	/// until the peer issues a connection ID for it and the handshake is confirmed.
+	/// [`Self::poll_path_event`] reports it live once its address validates, or abandoned if that
+	/// fails.
+	pub(crate) fn open_path(&mut self, now: Instant, open: path::Open) -> Result<PathId, path::Error> {
+		if self.state.is_closed() {
+			return Err(path::Error::ConnectionLost);
+		}
+		if self.side.is_server() {
+			return Err(path::Error::NotClient);
+		}
+		// Once the handshake completed (RFC 10069 section 3); the path sends nothing until it is
+		// also confirmed, so path 0 alone carries the handshake's packets
+		let Some(mp) = self.route.multipath.as_ref().filter(|_| self.state.is_established()) else {
+			return Err(path::Error::NotNegotiated);
+		};
+		// RFC 10069 section 2.2: no new path to the address the handshake reached
+		if self.peer_params.disable_active_migration && open.remote == mp.handshake_remote {
+			return Err(path::Error::Forbidden);
+		}
+		// The lowest unused path ID (section 3.2.1): one held by no path, open or abandoned
+		let Some(id) = mp.unretired(1, mp.common_max()).find(|&id| self.paths.get(id).is_none()) else {
+			if mp.remote_max <= mp.local_max {
+				self.route.pending.paths_blocked = true;
+				self.streams.waits.wake_transmit();
+			}
+			return Err(path::Error::Limit);
+		};
+
+		let mut data = self.new_path_data(now, open.remote);
+		// A client's address needs no validating, so no amplification limit binds it; the
+		// challenge validates the server's (section 3.1)
+		data.validated = true;
+		data.challenge = Some(Challenge::new(self.rng.random()));
+		let mut path = self.new_path(now, data);
+		path.route.local = Some(open.local);
+		self.insert_path(now, id, path);
+		if self.cids.get(id).is_none_or(|cids| cids.remote.is_none()) {
+			trace!(%id, "path waits for the peer's connection ID");
+			self.route.pending.cids_blocked(id);
+		}
+		debug!(%id, remote = %open.remote, "opening path");
+		self.streams.waits.wake_transmit();
+		Ok(id)
+	}
+
+	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
+	///
+	/// Errors on a path already abandoned or freed, when no other path is live to carry the
+	/// connection, which [`Self::close`] ends instead, or once the connection is closed.
+	pub(crate) fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), path::Error> {
+		if self.state.is_closed() {
+			return Err(path::Error::ConnectionLost);
+		}
+		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
+			return Err(path::Error::Unknown);
+		}
+		if self.last_live(id) {
+			return Err(path::Error::Last);
+		}
+		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
+		self.streams.waits.wake_transmit();
+		Ok(())
+	}
+
+	/// Where path `id` stands, or `None` once it is freed
+	pub(crate) fn path_state(&self, id: PathId) -> Option<State> {
+		Some(self.paths.get(id)?.state())
+	}
+
+	/// Every path this end still holds, in ID order
+	pub(crate) fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+		self.paths.ids()
+	}
+
+	/// [`Conn::poll_path_event`] on the many-path route: a path's latest state, once it changed
+	///
+	/// A path the peer opens is reported validating, then live; every path is reported once
+	/// abandoned. Changes that come between two polls coalesce into the latest, so a path may skip
+	/// a state. Fails with why the connection was lost once every change before it is reported.
+	fn next_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
+		if let Some((id, reason)) = self.route.multipath.as_mut().and_then(|mp| mp.freed.pop_front()) {
+			return Poll::Ready(Ok(path::Event {
+				id,
+				state: State::Abandoned(reason),
+			}));
+		}
+		let unreported = self.paths.iter_mut().find(|(_, p)| p.route.unreported);
+		if let Some((id, p)) = unreported {
+			p.route.unreported = false;
+			return Poll::Ready(Ok(path::Event { id, state: p.state() }));
+		}
+		if let Some(err) = self.error() {
+			return Poll::Ready(Err(err.clone()));
+		}
+		waiter.register(&mut self.route.path_waiters);
+		Poll::Pending
+	}
+
+	/// Path `id`'s own counters, with its own RTT, window, and MTU, or `None` once it is freed
+	pub(crate) fn path_stats(&self, id: PathId) -> Option<PathStats> {
+		let p = self.paths.get(id)?;
+		let mut stats = p.stats;
+		stats.set_gauges(&p.data);
+		Some(stats)
+	}
+
+	/// Carry data on path `id` while it stays open, as failover's ranking will choose it
+	#[cfg(test)]
+	pub(crate) fn set_data_path(&mut self, id: PathId) {
+		assert!(self.paths.get(id).is_some_and(|p| p.is_open()), "{id} is not open");
+		self.route.data_path = id;
+		self.streams.waits.wake_transmit();
+	}
+}
+
+impl Conn<Many> {
+	/// Note that `path` changed state, for [`Self::poll_path_event`]
+	pub(super) fn report(&mut self, path: PathId) {
+		if let Some(p) = self.paths.get_mut(path) {
+			p.route.unreported = true;
+			self.route.path_waiters.wake();
+		}
+	}
+
+	/// The path to carry data now: the current one while it stays open, else the lowest live one,
+	/// or the lowest open one while none is live
+	///
+	/// Failover replaces this with a ranking of the paths that answer
+	/// (`quest/m3/quic-multipath/failover-and-api.md`).
+	pub(super) fn choose_data_path(&mut self) -> PathId {
+		let current = self.route.data_path;
+		if self.paths.get(current).is_some_and(|p| p.is_open()) {
+			return current;
+		}
+		let paths = &self.paths;
+		let chosen = paths
+			.ids()
+			.find(|&id| paths[id].state() == State::Live)
+			.or_else(|| paths.ids().find(|&id| paths[id].is_open()))
+			.unwrap_or(current);
+		if chosen != current {
+			debug!(from = %current, to = %chosen, "moving data to another path");
+			self.route.data_path = chosen;
+			// The new path may carry smaller datagrams than were queued for the old one
+			self.datagrams().drop_oversized();
+		}
+		chosen
+	}
+
+	/// Handle a datagram whose first packet named a connection ID of `path`, other than path 0,
+	/// received at `local_ip`, opening the path if the peer may
+	pub(super) fn handle_path_datagram(
+		&mut self,
+		path: PathId,
+		local_ip: Option<IpAddr>,
+		datagram: DatagramConnectionEvent,
+	) {
+		let DatagramConnectionEvent {
+			now,
+			remote,
+			ref first_decode,
+			..
+		} = datagram;
+		if self.paths.get(path).is_none()
+			&& !self.timers.is_expired(Timer::Idle, now)
+			&& !self.accept_path(now, path, first_decode, remote, local_ip)
+		{
+			trace!(%path, "discarding packet on a path not open");
+			return;
+		}
+		let promoted = self.handle_datagram(path, datagram);
+		debug_assert!(promoted.is_none(), "the handshake runs on path 0");
+	}
+
+	/// Open the path `first`, the first packet of a datagram from `remote`, arrived on, if the
+	/// peer may open it: a server's path the client starts with a 1-RTT packet to one of its
+	/// connection IDs that decrypts (RFC 10069 section 3.1)
+	///
+	/// Nothing is kept for a packet that does not, which anyone who saw the connection ID can
+	/// send from any address.
+	pub(super) fn accept_path(
+		&mut self,
+		now: Instant,
+		id: PathId,
+		first: &PartialDecode,
+		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
+	) -> bool {
+		let Some(mp) = &self.route.multipath else {
+			return false;
+		};
+		// Only once established: a client opens a path only then, and sends on it only once the
+		// handshake is confirmed
+		if !self.side.is_server()
+			|| !self.state.is_established()
+			|| id > mp.local_max
+			|| mp.is_retired(id)
+			|| self.cids.get(id).is_none()
+			|| !self.authenticates(id, first)
+		{
+			return false;
+		}
+		let mut data = self.new_path_data(now, remote);
+		// The client's address is unvalidated, so the amplification limit binds until it is
+		data.challenge = Some(Challenge::new(self.rng.random()));
+		let mut path = self.new_path(now, data);
+		path.route.local_ip = local_ip;
+		self.insert_path(now, id, path);
+		debug!(%id, %remote, "peer opened path");
+		true
+	}
+
+	/// Whether `first` is a 1-RTT packet that decrypts as path `id`'s first, which this end holds
+	/// nothing for yet; it is decrypted again once the path opens
+	///
+	/// With the current keys, or the next ones when its key phase is the other: a path opened
+	/// after a key update starts in the new phase. Not through `decrypt_packet_body`, which a
+	/// second caller would take out of line from the many-path route's packet handling.
+	fn authenticates(&self, id: PathId, first: &PartialDecode) -> bool {
+		if first.has_long_header() {
+			return false;
+		}
+		let Some(mut packet) =
+			super::packet_crypto::unprotect_header(first.duplicate(), &self.spaces, None).and_then(|result| result.packet)
+		else {
+			return false;
+		};
+		let Some(number) = packet.header.number() else {
+			return false;
+		};
+		let keys = match packet.header.key_phase() == self.key_phase {
+			true => self.spaces[SpaceId::Data].crypto.as_ref().map(|crypto| &crypto.packet),
+			false => self.next_crypto.as_ref(),
+		};
+		keys.is_some_and(|keys| {
+			keys.remote
+				.decrypt(id, number.expand(1), &packet.header_data, &mut packet.payload)
+				.is_ok()
+		})
+	}
+
+	/// A fresh 4-tuple's state toward `remote`, as for a new path
+	fn new_path_data(&mut self, now: Instant, remote: SocketAddr) -> PathData {
+		self.path_counter = self.path_counter.wrapping_add(1);
+		let peer_max_udp_payload_size =
+			u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+		let mut data = PathData::new(
+			remote,
+			self.allow_mtud,
+			Some(peer_max_udp_payload_size),
+			self.path_counter,
+			now,
+			self.rng.random(),
+			&self.config,
+		);
+		bandwidth_probe::report_target(&mut *data.congestion, self.bandwidth_probe.target());
+		data
+	}
+
+	/// A new path on `data`, which has only the 1-RTT space
+	fn new_path(&mut self, now: Instant, data: PathData) -> Path<Many> {
+		#[cfg(test)]
+		let packet_number_filter = match self.config.deterministic_packet_numbers {
+			true => PacketNumberFilter::disabled(),
+			false => PacketNumberFilter::new(&mut self.rng),
+		};
+		#[cfg(not(test))]
+		let packet_number_filter = PacketNumberFilter::new(&mut self.rng);
+		Path::new(data, Spaces::new(now), packet_number_filter, ManyPath::new(now))
+	}
+
+	/// Add path `id`, still validating, which gives up after three probe timeouts
+	///
+	/// Its ID had one connection ID of this end's while unopened, which [`Self::issue_path_cids`]
+	/// asked for; it gets the rest the peer allows now (RFC 10069 section 3.2.1).
+	fn insert_path(&mut self, now: Instant, id: PathId, mut path: Path<Many>) {
+		// The peer's ACK_FREQUENCY governs every path, which all follow it alike
+		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
+		path.spaces[SpaceId::Data].pending_acks.follow(acks);
+		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
+		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		self.paths.insert(id, path);
+		let more = self.peer_params.issue_cids_limit().saturating_sub(1);
+		if more > 0 {
+			self.endpoint_events
+				.push_back(EndpointEventInner::NeedIdentifiers(id, now, more));
+		}
+		self.register_reset_token(id);
+		self.reset_path_idle(now, id);
+		self.arm_keep_alive(Some(id));
+		self.report(id);
+	}
+
+	/// Abandon `path` for `reason`, sending PATH_ABANDON with `code` on the data path
+	///
+	/// Nothing more goes out on it: its connection IDs from the peer are dropped at once, and
+	/// what it had in flight goes out again on the others, rather than wait on loss detection the
+	/// path no longer runs. It stays to acknowledge the peer's late packets until three probe
+	/// timeouts after the peer's PATH_ABANDON, then is freed (RFC 10069 section 3.4).
+	pub(super) fn abandon(&mut self, now: Instant, path: PathId, reason: Reason, code: TransportErrorCode) {
+		let drained = now.saturating_add(3 * self.max_pto(SpaceId::Data));
+		let Some(p) = self.paths.get_mut(path).filter(|p| p.is_open()) else {
+			return;
+		};
+		debug!(%path, ?reason, "abandoning path");
+		p.data.challenge = None;
+		p.prev = None;
+		p.keep_alive_probe = false;
+		// It sends nothing more, so its congestion wait ends now
+		p.observe_congestion(now, true);
+		// Only its acknowledgements still run
+		let max_ack_delay = p.timers.get(PathTimer::MaxAckDelay);
+		p.stop_timers();
+		if let Some(at) = max_ack_delay {
+			p.timers.set(PathTimer::MaxAckDelay, at);
+		}
+		// The peer's PATH_ABANDON, when it came first, starts the wait for its late packets now
+		p.route.lifecycle = Lifecycle::Abandoned {
+			reason,
+			closing: match reason {
+				Reason::Remote(_) => Closing::Draining(drained),
+				_ => Closing::Waiting,
+			},
+		};
+		let pending = &mut self.spaces[SpaceId::Data].pending;
+		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+		pending.forget_path(path);
+		self.resend_path_frames(path);
+		self.route.pending.forget_path(path);
+		self.route.pending.abandon(path, VarInt::from(code));
+		if let Some(mp) = &mut self.route.multipath {
+			mp.unanswered.insert_one(u64::from(path.0));
+		}
+		// Its reset token goes with the peer's connection IDs, so a reset the peer sends for it
+		// closes nothing (RFC 10069 section 3.4.2)
+		if let Some(cids) = self.cids.get_mut(path) {
+			cids.remote = None;
+		}
+		if path == PathId::ZERO {
+			self.peer_params.stateless_reset_token = None;
+		}
+		self.report(path);
+		debug_assert!(!self.last_open(path), "the last open path was abandoned");
+		self.choose_data_path();
+	}
+
+	/// Whether every path but `path` is closed, so abandoning it would leave the connection none
+	pub(super) fn last_open(&self, path: PathId) -> bool {
+		!self.paths.ids().any(|id| id != path && self.paths[id].is_open())
+	}
+
+	/// Whether no path but `path` is live to carry the connection
+	fn last_live(&self, path: PathId) -> bool {
+		!self
+			.paths
+			.ids()
+			.any(|id| id != path && self.paths[id].state() == State::Live)
+	}
+
+	/// Abandon `path`, which heard nothing for its idle timeout, unless no other path is live to
+	/// take over: then it waits for one to be, while the connection's own idle timer decides
+	fn on_path_idle(&mut self, now: Instant, path: PathId) {
+		if !self.last_live(path) {
+			self.abandon(now, path, Reason::TimedOut, TransportErrorCode::PATH_UNSTABLE_OR_POOR);
+		}
+	}
+
+	/// Abandon the paths whose idle timeout ran out while no other path was live, now one is
+	pub(super) fn abandon_expired(&mut self, now: Instant) {
+		let expired = self
+			.paths
+			.iter_mut()
+			.filter(|(_, p)| p.route.lifecycle == Lifecycle::Open { idle: Idle::Expired })
+			.map(|(id, _)| id)
+			.collect::<tinyvec::TinyVec<[PathId; 4]>>();
+		for path in expired {
+			self.on_path_idle(now, path);
+		}
+	}
+
+	/// Free the abandoned `path`, whose late packets have had their time since the peer's
+	/// PATH_ABANDON arrived
+	///
+	/// Whatever it still had in flight is lost (RFC 10069 section 3.4.3); its frames went to the
+	/// other paths when it was abandoned. Its path ID's credit returns once the peer has also
+	/// acknowledged this end's PATH_ABANDON.
+	fn discard_path(&mut self, now: Instant, path: PathId) {
+		let Some(p) = self.paths.remove(path) else {
+			return;
+		};
+		trace!(%path, "freeing path");
+		let Lifecycle::Abandoned { reason, .. } = p.route.lifecycle else {
+			unreachable!("only an abandoned path is freed");
+		};
+		self.ack_frequency.forget_path(path);
+		if let Some(mp) = &mut self.route.multipath {
+			mp.freed_stats.add_counters(&p.stats);
+			if p.route.unreported {
+				if mp.freed.len() >= usize::from(mp.paths.get()) {
+					mp.freed.pop_front();
+				}
+				mp.freed.push_back((path, reason));
+				self.route.path_waiters.wake();
+			}
+		}
+		self.retire_path_id(path);
+		if !self.awaits_reply(path) {
+			self.raise_path_limit(now);
+		}
+	}
+
+	/// Whether the peer has yet to acknowledge this end's PATH_ABANDON of `path`
+	fn awaits_reply(&self, path: PathId) -> bool {
+		self.route
+			.multipath
+			.as_ref()
+			.is_some_and(|mp| mp.unanswered.contains(u64::from(path.0)))
+	}
+
+	/// Spend path ID `path` for good, with its connection IDs
+	fn retire_path_id(&mut self, path: PathId) {
+		self.cids.remove(path);
+		self.spaces[SpaceId::Data].pending.forget_path(path);
+		self.route.pending.forget_path(path);
+		self.endpoint_events.push_back(EndpointEventInner::RetirePath(path));
+		if let Some(mp) = &mut self.route.multipath {
+			mp.retired.insert_one(u64::from(path.0));
+		}
+	}
+
+	/// Let the peer use one more path ID, in place of one retired
+	fn raise_path_limit(&mut self, now: Instant) {
+		let Some(mp) = &mut self.route.multipath else {
+			return;
+		};
+		if let Some(max) = mp.local_max.next() {
+			mp.local_max = max;
+			self.route.pending.max_path_id = true;
+		}
+		self.issue_path_cids(now);
+	}
+
+	/// The peer acknowledged this end's PATH_ABANDON of `path`: its ID's credit returns now, once
+	/// the path is freed
+	pub(super) fn path_abandon_heard(&mut self, now: Instant, path: PathId) {
+		let id = u64::from(path.0);
+		if self
+			.route
+			.multipath
+			.as_mut()
+			.is_some_and(|mp| mp.unanswered.remove(id..id + 1))
+			&& self.paths.get(path).is_none()
+		{
+			self.raise_path_limit(now);
+		}
+	}
+
+	/// Issue a connection ID for every path ID both ends allow that has none yet, so the peer may
+	/// open them (RFC 10069 section 3.2.1)
+	///
+	/// One each, which is all the RFC asks of an unused path ID: [`Self::insert_path`] tops a path
+	/// up to the peer's limit once it opens.
+	pub(super) fn issue_path_cids(&mut self, now: Instant) {
+		let Some(mp) = &self.route.multipath else {
+			return;
+		};
+		// Each ID once, above the last handled: one whose entry the peer's own connection IDs
+		// created first still needs this end's
+		let max = mp.common_max();
+		let ids: tinyvec::TinyVec<[PathId; 4]> = match mp.cids_through.next() {
+			Some(PathId(from)) => mp.unretired(from, max).collect(),
+			None => tinyvec::TinyVec::new(),
+		};
+		let (cid_len, lifetime) = (self.cid_len(), mp.cid_lifetime);
+		for id in ids {
+			if self.cids.get(id).is_none() {
+				self.cids.insert(
+					id,
+					Cids {
+						local: CidState::new(cid_len, lifetime, now, 0),
+						remote: None,
+					},
+				);
+			}
+			self.endpoint_events
+				.push_back(EndpointEventInner::NeedIdentifiers(id, now, 1));
+		}
+		if let Some(mp) = &mut self.route.multipath {
+			mp.cids_through = mp.cids_through.max(max);
+		}
 	}
 
 	/// The path a frame names, which must not exceed the path ID this end allows (RFC 10069
@@ -112,21 +803,168 @@ impl Conn<Many> {
 		}
 	}
 
-	/// Handle the peer's PATH_ABANDON of `path`, the only path this end allows, which leaves the
-	/// connection none (RFC 10069 section 3.4)
-	pub(super) fn received_path_abandon(&mut self, path: PathId) -> Result<(), TransportError> {
-		debug_assert_eq!(path, PathId::ZERO, "the path limit is one");
-		Err(TransportError::NO_VIABLE_PATH("peer abandoned the last path"))
+	/// Whether path ID `id` was spent for good
+	pub(super) fn is_retired(&self, id: PathId) -> bool {
+		self.route.multipath.as_ref().is_some_and(|mp| mp.is_retired(id))
+	}
+
+	/// The connection IDs of path ID `id`, which the peer may issue its own for before this end
+	/// issued any or the path opened, created for it unless it was spent for good
+	///
+	/// No more of them than the path limit allows IDs, as [`Self::frame_path`] has bounded `id`.
+	pub(super) fn cids_for(&mut self, now: Instant, id: PathId) -> Option<&mut Cids> {
+		if self.cids.get(id).is_none() {
+			let mp = self.route.multipath.as_ref().filter(|mp| !mp.is_retired(id))?;
+			let local = CidState::new(self.cid_len(), mp.cid_lifetime, now, 0);
+			self.cids.insert(id, Cids { local, remote: None });
+		}
+		self.cids.get_mut(id)
+	}
+
+	/// Take the peer's connection ID `frame` issues for path ID `id`, which [`Self::frame_path`]
+	/// bounded, returning whether a queue of them the path already holds takes it
+	///
+	/// A path ID's first starts its queue here, which may come before either end opens its path.
+	/// An abandoned path, or a spent path ID, takes no more (RFC 10069 section 4).
+	pub(super) fn received_path_cid(
+		&mut self,
+		now: Instant,
+		id: PathId,
+		frame: &frame::NewConnectionId,
+	) -> Result<bool, TransportError> {
+		if self.paths.get(id).is_some_and(|p| !p.is_open()) {
+			return Ok(false);
+		}
+		let Some(cids) = self.cids_for(now, id) else {
+			return Ok(false);
+		};
+		if cids.remote.is_some() {
+			return Ok(true);
+		}
+		if frame.retire_prior_to > frame.sequence {
+			return Err(TransportError::PROTOCOL_VIOLATION(
+				"NEW_CONNECTION_ID retiring unissued CIDs",
+			));
+		}
+		cids.remote = Some(crate::cid_queue::CidQueue::new_path(frame));
+		// A path that waited for it may send now, and need not ask for one any more
+		self.route.pending.cids_unblocked(id);
+		self.set_reset_token(id, frame.reset_token);
+		self.streams.waits.wake_transmit();
+		Ok(false)
+	}
+
+	/// Restart `path`'s own idle timer, after which it is abandoned
+	pub(super) fn reset_path_idle(&mut self, now: Instant, path: PathId) {
+		let Some(timeout) = self.idle_timeout else {
+			return;
+		};
+		let pto = self.pto(path, SpaceId::Data);
+		if let Some(p) = self.paths.get_mut(path)
+			&& let Lifecycle::Open { idle } = &mut p.route.lifecycle
+		{
+			*idle = now.checked_add(cmp::max(timeout, 3 * pto)).map_or(Idle::Off, Idle::At);
+		}
+	}
+
+	/// Process `path`'s expired timer that only this route has
+	pub(super) fn handle_route_timeout(&mut self, now: Instant, path: PathId) {
+		let Some(p) = self.paths.get_mut(path) else {
+			return;
+		};
+		match &mut p.route.lifecycle {
+			Lifecycle::Open { idle } if matches!(*idle, Idle::At(at) if at <= now) => {
+				*idle = Idle::Expired;
+				trace!(%path, "path idle");
+				self.on_path_idle(now, path);
+			}
+			Lifecycle::Abandoned {
+				closing: Closing::Draining(at),
+				..
+			} if *at <= now => {
+				trace!(%path, "path drained");
+				self.discard_path(now, path);
+			}
+			_ => {}
+		}
+	}
+
+	/// `path`, which is not path 0, failed to validate
+	pub(super) fn path_validation_failed(&mut self, now: Instant, path: PathId) {
+		if self.last_open(path) {
+			// A path of its own that never validated is of no use, and with no other path left,
+			// neither is the connection (RFC 10069 section 3.1)
+			let err = TransportError::NO_VIABLE_PATH("no path validated");
+			self.lose(err.clone().into());
+			self.close_inner(now, Close::Connection(err.into()));
+		} else {
+			self.abandon(
+				now,
+				path,
+				Reason::ValidationFailed,
+				TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+			);
+		}
+	}
+
+	/// Handle the peer's PATH_ABANDON of `path` with `code`
+	///
+	/// Fails, closing the connection, when it abandons the last open path (RFC 10069 section 3.4),
+	/// which then still carries the CONNECTION_CLOSE, or path 0 before the handshake is confirmed,
+	/// which only path 0 could finish.
+	pub(super) fn received_path_abandon(&mut self, now: Instant, path: PathId, code: VarInt) -> Result<(), TransportError> {
+		let drained = now.saturating_add(3 * self.max_pto(SpaceId::Data));
+		match self.paths.get(path).map(|p| p.route.lifecycle) {
+			Some(Lifecycle::Open { .. }) => {
+				if self.last_open(path) {
+					return Err(TransportError::NO_VIABLE_PATH("peer abandoned the last path"));
+				}
+				if path == PathId::ZERO && self.spaces[SpaceId::Handshake].crypto.is_some() {
+					return Err(TransportError::PROTOCOL_VIOLATION(
+						"path 0 abandoned before the handshake is confirmed",
+					));
+				}
+				// Answered with a PATH_ABANDON of our own (RFC 10069 section 3.4)
+				let reason = Reason::Remote(TransportErrorCode::from_varint(code));
+				self.abandon(now, path, reason, TransportErrorCode::NO_ERROR);
+			}
+			// The peer's packets still in flight have three probe timeouts from now
+			Some(Lifecycle::Abandoned {
+				closing: Closing::Waiting,
+				..
+			}) => {
+				if let Some(Lifecycle::Abandoned { closing, .. }) =
+					self.paths.get_mut(path).map(|p| &mut p.route.lifecycle)
+				{
+					*closing = Closing::Draining(drained);
+				}
+			}
+			// Already draining, or the connection closed
+			Some(Lifecycle::Abandoned { .. }) => {}
+			// The peer gave up a path ID before either end used it, which spends it (section
+			// 3.4). Its credit returns once the peer acknowledges the reply.
+			None if !self.is_retired(path) => {
+				debug!(%path, "peer abandoned an unused path");
+				self.route.pending.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
+				self.retire_path_id(path);
+				if let Some(mp) = &mut self.route.multipath {
+					mp.unanswered.insert_one(u64::from(path.0));
+				}
+			}
+			// Late, for a path already freed (section 4)
+			None => {}
+		}
+		Ok(())
 	}
 
 	/// Handle the peer's PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP for `path`, which only
-	/// matters once there is another path to prefer
+	/// matters once failover ranks the paths
 	pub(super) fn received_path_status(&mut self, path: PathId, sequence: VarInt, status: Status) {
-		trace!(?path, %sequence, ?status, "peer set path status");
+		trace!(%path, %sequence, ?status, "peer set path status");
 	}
 
 	/// Handle the peer's MAX_PATH_ID
-	pub(super) fn received_max_path_id(&mut self, max: VarInt) -> Result<(), TransportError> {
+	pub(super) fn received_max_path_id(&mut self, now: Instant, max: VarInt) -> Result<(), TransportError> {
 		let initial = self.peer_params.initial_max_path_id;
 		// RFC 10069 section 4.6
 		let Some(max) = PathId::from_varint(max).filter(|&max| initial.is_some_and(|initial| max >= initial)) else {
@@ -135,35 +973,288 @@ impl Conn<Many> {
 		let Some(mp) = &mut self.route.multipath else {
 			return Err(TransportError::PROTOCOL_VIOLATION("multipath frame without multipath"));
 		};
-		// A lower one arrived late, after the one that raised it further. This end opens no other
-		// path yet, so it issues no connection IDs for the new path IDs.
-		mp.remote_max = mp.remote_max.max(max);
+		// A lower one arrived late, after the one that raised it further
+		if max > mp.remote_max {
+			mp.remote_max = max;
+			self.issue_path_cids(now);
+		}
 		Ok(())
 	}
 
 	/// Handle the peer's PATH_CIDS_BLOCKED for `path`, which asks for nothing (RFC 10069
 	/// section 4.7)
 	pub(super) fn received_path_cids_blocked(&mut self, path: PathId, next: VarInt) -> Result<(), TransportError> {
-		// The next sequence number this end issues is one it may say it waits for, but not past it
-		if next.into_inner() > self.cids[path].local.issued() {
+		// A path ID this end issued none for yet may ask only for the first; a freed one's are gone
+		let issued = match self.cids.get(path) {
+			Some(cids) => cids.local.issued(),
+			None if self.is_retired(path) => return Ok(()),
+			None => 0,
+		};
+		if next.into_inner() > issued {
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"PATH_CIDS_BLOCKED past the CIDs issued",
 			));
 		}
-		debug!(?path, %next, "peer is blocked on connection IDs");
+		debug!(%path, %next, "peer is blocked on connection IDs");
 		Ok(())
 	}
 
-	/// This end's path limit, once the extension started
-	#[cfg(any(test, all(feature = "fuzz", feature = "_multipath")))]
-	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
-		self.route.multipath.as_ref().and(self.config.max_paths)
+	/// Drop the queued NEW_CONNECTION_ID frames of path IDs abandoned or spent since, and NEW_TOKEN
+	/// frames for addresses no open path has, which a lost packet can queue again: building a
+	/// packet for them alone would leave it nothing to carry
+	#[inline]
+	pub(super) fn drop_stale_frames(&mut self) {
+		let pending = &self.spaces[SpaceId::Data].pending;
+		if !(pending.new_cids.is_empty() && pending.new_tokens.is_empty()) {
+			self.drop_stale_frames_now();
+		}
 	}
 
-	/// The largest path ID the peer lets this end use, once the extension started
-	#[cfg(test)]
-	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
-		Some(self.route.multipath.as_ref()?.remote_max)
+	#[cold]
+	#[inline(never)]
+	fn drop_stale_frames_now(&mut self) {
+		let (paths, cids) = (&self.paths, &self.cids);
+		let pending = &mut self.spaces[SpaceId::Data].pending;
+		pending
+			.new_cids
+			.retain(|cid| cids.get(cid.path).is_some() && paths.get(cid.path).is_none_or(Path::is_open));
+		pending
+			.new_tokens
+			.retain(|&remote| paths.fold(false, |any, p| any || (p.is_open() && p.data.remote == remote)));
+	}
+
+	/// Whether an abandoned path's acknowledgements are due now, which the data path sends
+	pub(super) fn abandoned_acks_due(&self) -> bool {
+		self.paths.len() > 1
+			&& self.paths.fold(false, |due, p| {
+				due || (!p.is_open() && p.spaces[SpaceId::Data].pending_acks.can_send())
+			})
+	}
+
+	/// Write the abandoned paths' PATH_ACKs into a data path's packet, as they send nothing more
+	/// (RFC 10069 section 3.4.3)
+	///
+	/// Only one due, or what arrived since its last PATH_ACK: nothing trims an abandoned path's
+	/// ranges, so they would otherwise ride every packet until it is freed.
+	pub(super) fn populate_abandoned_acks(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize) {
+		if self.paths.len() == 1 {
+			return;
+		}
+		for (id, abandoned) in self.paths.iter_mut() {
+			if abandoned.is_open() {
+				continue;
+			}
+			let numbers = &mut abandoned.spaces[SpaceId::Data];
+			let acks = &numbers.pending_acks;
+			if !acks.can_send_with_other_frames() || !(acks.can_send() || acks.heard_since_sent()) {
+				continue;
+			}
+			let mut ack = super::SentFrames::default();
+			Self::try_populate_acks(
+				now,
+				Some(id),
+				abandoned.receiving_ecn,
+				None,
+				&mut ack,
+				numbers,
+				buf,
+				&mut self.stats.frame_tx,
+				max_size,
+				0,
+			);
+			if ack.largest_acked.is_some() {
+				numbers.pending_acks.acks_sent();
+				abandoned.timers.stop(PathTimer::MaxAckDelay);
+			}
+		}
+	}
+
+	/// Queue again the multipath frames `path`'s lost packets carried: those it keeps for packets
+	/// no longer in flight there, which an ACK would have taken
+	pub(super) fn requeue_lost_path_frames(&mut self, path: PathId) {
+		let Some(p) = self.paths.get_mut(path) else {
+			return;
+		};
+		if p.route.sent.is_empty() {
+			return;
+		}
+		let space = &p.spaces[SpaceId::Data];
+		let lost = p
+			.route
+			.sent
+			.keys()
+			.copied()
+			.filter(|&pn| space.sent_packets.get(pn).is_none())
+			.collect::<tinyvec::TinyVec<[u64; 4]>>();
+		let frames = lost
+			.into_iter()
+			.filter_map(|pn| p.route.sent.remove(&pn))
+			.collect::<Vec<_>>();
+		for frames in frames {
+			self.requeue_path_frames(frames);
+		}
+	}
+
+	/// Write the multipath frames due into packet `pn` on `path`, returning whether it carries any
+	///
+	/// What it carries is kept with the path until the packet is acknowledged or lost, apart from
+	/// the frames every route's packets keep. Failover and the public API counts them in
+	/// `FrameStats`, which is public.
+	pub(super) fn populate_multipath(&mut self, path: PathId, pn: u64, buf: &mut Vec<u8>, max_size: usize) -> bool {
+		let Some(mp) = &self.route.multipath else {
+			return false;
+		};
+		let pending = &mut self.route.pending;
+		let mut sent = PathFrames::default();
+
+		// PATH_ABANDON, until the peer acknowledges it
+		while buf.len() + frame::PATH_FRAME_SIZE_BOUND < max_size {
+			let Some((path, error_code)) = pending.abandon.pop() else {
+				break;
+			};
+			if !mp.unanswered.contains(u64::from(path.0)) {
+				continue;
+			}
+			trace!(%path, %error_code, "PATH_ABANDON");
+			frame::PathAbandon {
+				path: path.into(),
+				error_code,
+			}
+			.encode(buf);
+			sent.abandon.push((path, error_code));
+		}
+
+		// MAX_PATH_ID, with the current limit
+		if pending.max_path_id && buf.len() + frame::PATH_FRAME_SIZE_BOUND < max_size {
+			pending.max_path_id = false;
+			trace!(max = %mp.local_max, "MAX_PATH_ID");
+			frame::encode_max_path_id(mp.local_max, buf);
+			sent.max_path_id = true;
+		}
+
+		// PATHS_BLOCKED, while the peer's limit still binds
+		if pending.paths_blocked && buf.len() + frame::PATH_FRAME_SIZE_BOUND < max_size {
+			pending.paths_blocked = false;
+			trace!(max = %mp.remote_max, "PATHS_BLOCKED");
+			frame::encode_paths_blocked(mp.remote_max, buf);
+			sent.paths_blocked = true;
+		}
+
+		// PATH_CIDS_BLOCKED, while the path still has none of the peer's CIDs
+		while buf.len() + frame::PATH_FRAME_SIZE_BOUND < max_size {
+			let Some(blocked) = pending.cids_blocked.pop() else {
+				break;
+			};
+			if self.cids.get(blocked).is_none_or(|cids| cids.remote.is_some()) {
+				continue;
+			}
+			trace!(path = %blocked, "PATH_CIDS_BLOCKED");
+			frame::encode_path_cids_blocked(blocked, VarInt(0), buf);
+			sent.cids_blocked.push(blocked);
+		}
+
+		if sent.is_empty() {
+			return false;
+		}
+		self.paths[path].route.sent.insert(pn, sent);
+		true
+	}
+
+	/// Queue again the multipath frames `path`'s packets in flight carry, which go out on another
+	/// path, as [`super::spaces::NumberSpace::resend_in_flight`] does the rest
+	fn resend_path_frames(&mut self, path: PathId) {
+		let Some(p) = self.paths.get_mut(path) else {
+			return;
+		};
+		for (_, frames) in mem::take(&mut p.route.sent) {
+			self.requeue_path_frames(frames);
+		}
+	}
+
+	/// Queue again the multipath frames a lost packet carried, but what no longer applies: an
+	/// abandon the peer already acknowledged, or a request for connection IDs a path since got
+	///
+	/// Each would be skipped when its packet is built, which would then carry nothing it counted
+	/// on as ack-eliciting.
+	pub(super) fn requeue_path_frames(&mut self, frames: PathFrames) {
+		let PathFrames {
+			abandon,
+			max_path_id,
+			paths_blocked,
+			cids_blocked,
+		} = frames;
+		for (path, code) in abandon {
+			if self.awaits_reply(path) {
+				self.route.pending.abandon(path, code);
+			}
+		}
+		let pending = &mut self.route.pending;
+		pending.max_path_id |= max_path_id;
+		pending.paths_blocked |= paths_blocked;
+		for path in cids_blocked {
+			if self.paths.get(path).is_some_and(Path::is_open)
+				&& self.cids.get(path).is_some_and(|cids| cids.remote.is_none())
+			{
+				pending.cids_blocked(path);
+			}
+		}
+	}
+
+	/// Start the extension, which both ends negotiated, as the handshake completes
+	///
+	/// A connection moves to this route at that point, as does one built on it, so either sends the
+	/// same from here on.
+	pub(super) fn start_multipath(&mut self, now: Instant) {
+		let (Some(paths), Some(remote_max)) = (self.config.max_paths, self.peer_params.initial_max_path_id) else {
+			return;
+		};
+		// Path 0 is still the 4-tuple the handshake reached, and holds this end's own CIDs
+		let handshake_remote = self.paths[PathId::ZERO].data.remote;
+		let cid_lifetime = self.cids[PathId::ZERO].local.lifetime();
+		self.route.multipath = Some(Multipath::new(paths, remote_max, handshake_remote, cid_lifetime));
+		// RFC 10069's ACKs carry their timestamps in PATH_ACK_RECEIVE_TIMESTAMPS, which this end
+		// does not send yet, so neither end emits receive timestamps on this route (see
+		// `quest/0.24/quic-multipath-receive-ts.md`)
+		self.receive_timestamps = None;
+		self.reset_path_idle(now, PathId::ZERO);
+		self.issue_path_cids(now);
+	}
+
+	/// This end's path limit, once the extension started
+	pub(super) fn path_limit(&self) -> Option<NonZeroU8> {
+		Some(self.route.multipath.as_ref()?.paths)
+	}
+
+	/// [`Self::path_limit`], for the tests and benches
+	#[cfg(any(test, all(feature = "fuzz", feature = "_multipath")))]
+	pub(crate) fn max_paths(&self) -> Option<NonZeroU8> {
+		self.path_limit()
+	}
+}
+
+/// What both routes answer for path events
+impl<R: Route> Conn<R> {
+	/// Where path 0 stands, which is all a one-path connection has
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn first_path_state(&self) -> State {
+		let p = &self.paths[R::ZERO];
+		match p.data.validated && p.data.challenge.is_none() {
+			true => State::Live,
+			false => State::Validating,
+		}
+	}
+
+	/// Wait for a path event: on the one-path route only the connection's loss, which ends its one
+	/// path
+	#[cfg_attr(
+		not(any(test, feature = "fuzz")),
+		allow(dead_code, reason = "crate-private until the public path API lands")
+	)]
+	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
+		match R::many(self) {
+			Some(conn) => conn.next_path_event(waiter),
+			None => self.streams.waits.poll_closed(waiter).map(Err),
+		}
 	}
 }
 
@@ -174,7 +1265,7 @@ impl Conn<One> {
 	/// Path 0 keeps everything it had, its handshake spaces boxed apart as the many-path route
 	/// keeps them while their keys are, and the extension starts at once
 	/// ([`Conn::start_multipath`]).
-	pub(super) fn into_many(self) -> Conn<Many> {
+	pub(super) fn into_many(self, now: Instant) -> Conn<Many> {
 		let Conn {
 			route: OneState { local_ip },
 			grease_quic_bit,
@@ -218,7 +1309,7 @@ impl Conn<One> {
 			arrival,
 			bandwidth_probe,
 			send_rate,
-			streams,
+			mut streams,
 			datagrams,
 			stats,
 			version,
@@ -262,7 +1353,10 @@ impl Conn<One> {
 			congestion_wait,
 			keep_alive_probes_sent,
 			stats: path_stats,
-			route: ManyPath { local_ip },
+			route: ManyPath {
+				local_ip,
+				..ManyPath::new(heard)
+			},
 		};
 		// The keys' end packet came on path 0, the only one there was
 		let prev_crypto = prev_crypto.map(|prev| super::packet_crypto::PrevCrypto {
@@ -270,6 +1364,9 @@ impl Conn<One> {
 			end_packet: prev.end_packet.map(|(_, pn, at)| (PathId::ZERO, pn, at)),
 			update_unacked: prev.update_unacked,
 		});
+		// A waiter for a path event on the one-path route waited on the connection's loss, and now
+		// waits on the paths' own list: woken, it polls again and registers there
+		streams.waits.wake_closed();
 		let mut conn = Conn {
 			route: ManyState::default(),
 			grease_quic_bit,
@@ -318,7 +1415,151 @@ impl Conn<One> {
 			stats,
 			version,
 		};
-		conn.start_multipath();
+		conn.start_multipath(now);
 		conn
+	}
+}
+
+#[cfg(test)]
+use super::{route::Paths, spaces::NumberSpaces};
+
+/// What the multipath tests read and nudge
+#[cfg(test)]
+impl<R: Route> Conn<R> {
+	/// How many of path `id`'s connection IDs of this end's the peer holds
+	pub(crate) fn local_cids(&self, id: PathId) -> Option<u64> {
+		Some(self.cids.get(R::path(id)?)?.local.active())
+	}
+
+	/// Whether path `id` holds a connection ID of the peer's
+	pub(crate) fn has_remote_cid(&self, id: PathId) -> bool {
+		R::path(id)
+			.and_then(|path| self.cids.get(path))
+			.is_some_and(|cids| cids.remote.is_some())
+	}
+
+	/// The peer's connection ID path `id` sends to
+	pub(crate) fn remote_cid(&self, id: PathId) -> Option<crate::ConnectionId> {
+		Some(self.cids.get(R::path(id)?)?.remote.as_ref()?.active())
+	}
+
+	/// The stateless reset token path `id` expects from the peer
+	pub(crate) fn reset_token(&self, id: PathId) -> Option<crate::ResetToken> {
+		self.path_reset_token(R::path(id)?)
+	}
+
+	/// How many of path `id`'s packets in flight carry multipath frames
+	pub(crate) fn path_frames_in_flight(&self, id: PathId) -> usize {
+		R::many_ref(self)
+			.and_then(|conn| conn.paths.get(id))
+			.map_or(0, |p| p.route.sent.len())
+	}
+
+	/// Whether multipath frames wait to be sent
+	pub(crate) fn path_frames_pending(&self) -> bool {
+		R::many_ref(self).is_some_and(|conn| !conn.route.pending.is_empty())
+	}
+
+	/// The largest path ID this end lets the peer use
+	pub(crate) fn local_max_path_id(&self) -> Option<PathId> {
+		Some(R::many_ref(self)?.route.multipath.as_ref()?.local_max)
+	}
+
+	/// The largest path ID the peer lets this end use, once the extension started
+	pub(crate) fn remote_max_path_id(&self) -> Option<PathId> {
+		Some(R::many_ref(self)?.route.multipath.as_ref()?.remote_max)
+	}
+
+	/// How many path IDs are retired, and in how many ranges
+	pub(crate) fn retired_path_ids(&self) -> (u64, usize) {
+		R::many_ref(self)
+			.and_then(|conn| conn.route.multipath.as_ref())
+			.map_or((0, 0), |mp| {
+				(mp.retired.iter().map(|range| range.end - range.start).sum(), mp.retired.len())
+			})
+	}
+
+	/// How many path IDs await the peer's acknowledgement of this end's PATH_ABANDON
+	pub(crate) fn unanswered_abandons(&self) -> u64 {
+		R::many_ref(self)
+			.and_then(|conn| conn.route.multipath.as_ref())
+			.map_or(0, |mp| mp.unanswered.iter().map(|range| range.end - range.start).sum())
+	}
+
+	/// How many path IDs hold connection IDs, either end's
+	pub(crate) fn path_ids_with_cids(&self) -> usize {
+		self.cids.fold(0, |n, _| n + 1)
+	}
+
+	/// How many retirements of the peer's connection IDs are queued
+	pub(crate) fn queued_retirements(&self) -> usize {
+		self.spaces[SpaceId::Data].pending.retire_cids.len()
+	}
+
+	/// The address path `id` sends to
+	pub(crate) fn path_remote(&self, id: PathId) -> Option<SocketAddr> {
+		Some(self.paths.get(R::path(id)?)?.data.remote)
+	}
+
+	/// Path `id`'s packet threshold
+	pub(crate) fn reordering(&self, id: PathId) -> Option<u32> {
+		Some(self.paths.get(R::path(id)?)?.data.reordering)
+	}
+
+	/// Whether path 0 still holds the handshake's packet number spaces
+	pub(crate) fn holds_handshake_spaces(&self) -> bool {
+		self.paths.get(R::ZERO).is_some_and(|p| p.spaces.has(SpaceId::Initial))
+	}
+
+	/// The current key phase
+	pub(crate) fn key_phase(&self) -> bool {
+		self.key_phase
+	}
+
+	/// Whether the previous key phase's keys are still kept
+	pub(crate) fn holds_prev_keys(&self) -> bool {
+		self.prev_crypto.is_some()
+	}
+
+	/// The path carrying data
+	pub(crate) fn data_path_id(&self) -> PathId {
+		R::id(R::data_path(self))
+	}
+
+	/// Take back a PATH_NEW_CONNECTION_ID for `id` as lost, as loss detection does
+	pub(crate) fn requeue_lost_new_cid(&mut self, id: PathId) {
+		let issued = crate::shared::IssuedCid {
+			path: id,
+			sequence: 1,
+			id: crate::ConnectionId::new(&[0xab; 8]),
+			reset_token: crate::ResetToken::from([0; crate::RESET_TOKEN_SIZE]),
+		};
+		self.spaces[SpaceId::Data].pending.new_cids.push(issued);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use rand::RngExt;
+
+	use super::*;
+
+	/// The walk past retired path IDs yields what checking every ID would, from any start
+	#[test]
+	fn unretired_skips_retired_ranges() {
+		let mut rng = rand::rng();
+		for _ in 0..1000 {
+			let mut mp = Multipath::new(NonZeroU8::new(4).unwrap(), PathId(64), "[::1]:1".parse().unwrap(), None);
+			for _ in 0..rng.random_range(0..8) {
+				let start = rng.random_range(0..64);
+				mp.retired.insert(start..start + rng.random_range(1..12));
+			}
+			let (from, through) = (rng.random_range(0..70), PathId(rng.random_range(0..70)));
+			let naive: Vec<_> = (u64::from(from)..=u64::from(through.0))
+				.map(|id| PathId(id as u32))
+				.filter(|&id| !mp.is_retired(id))
+				.collect();
+			assert_eq!(mp.unretired(from, through).collect::<Vec<_>>(), naive);
+		}
 	}
 }

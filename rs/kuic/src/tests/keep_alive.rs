@@ -459,7 +459,7 @@ fn full_window_probe_carries_only_a_ping() {
 	let mut sizes = Vec::new();
 	while let Some(at) = conn.poll_timeout().filter(|&at| at <= until) {
 		conn.handle_timeout(at);
-		while let Some(transmit) = conn.transmit(at, 1, &mut buf) {
+		while let Some((transmit, _)) = conn.transmit(at, 1, &mut buf) {
 			sizes.push(transmit.size);
 			buf.clear();
 		}

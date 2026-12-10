@@ -671,9 +671,10 @@ fn multipath_configs_are_refused_where_checked() {
 	with_paths(&mut timestamps.transport, None);
 	dial(&mut endpoint, &timestamps).unwrap();
 
+	// A limit over one path is served
 	let mut more = client_config();
-	with_paths(&mut more.transport, NonZeroU8::new(2));
-	refused(dial(&mut endpoint, &more));
+	with_paths(&mut more.transport, NonZeroU8::new(4));
+	dial(&mut endpoint, &more).unwrap();
 
 	let empty = || -> Box<dyn ConnectionIdGenerator> { Box::new(RandomConnectionIdGenerator::new(0)) };
 	let mut empty_cids = Endpoint::new(
