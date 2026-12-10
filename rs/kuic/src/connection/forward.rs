@@ -918,6 +918,26 @@ impl Connection {
 		route!(&mut self.inner, c => c.force_key_update_early())
 	}
 
+	/// Leave path `id` with `count` acknowledgement ranges far apart, due now or only heard
+	pub(crate) fn spread_acks(&mut self, id: crate::path::Id, count: u64, due: bool, now: Instant) {
+		route!(&mut self.inner, c => c.spread_acks(id, count, due, now))
+	}
+
+	/// The newest packet path `id` sent, and the STREAM bytes it carried
+	pub(crate) fn newest_sent(&self, id: crate::path::Id) -> Option<(u64, u64)> {
+		route!(&self.inner, c => c.newest_sent(id))
+	}
+
+	/// When path `id`'s loss detection timer fires, if it is set
+	pub(crate) fn loss_detection_at(&self, id: crate::path::Id) -> Option<Instant> {
+		route!(&self.inner, c => c.loss_detection_at(id))
+	}
+
+	/// Queue a keep-alive probe on path `id`, as its keep-alive timer does
+	pub(crate) fn queue_keep_alive_probe(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.queue_keep_alive_probe(id))
+	}
+
 	/// When path `id`'s keep-alive timer fires, if it is set
 	pub(crate) fn keep_alive_at(&self, id: crate::path::Id) -> Option<Instant> {
 		route!(&self.inner, c => c.keep_alive_at(id))

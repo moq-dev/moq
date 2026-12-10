@@ -1124,6 +1124,17 @@ impl PendingAcks {
 		self.largest_acked = self.largest_ack_eliciting_packet;
 	}
 
+	/// Hold `count` packets numbered far enough apart that each gap takes an eight-byte varint, as
+	/// a peer skipping packet numbers leaves them, ACK-eliciting and `due` now or only heard
+	#[cfg(test)]
+	pub(super) fn spread(&mut self, count: u64, due: bool, now: Instant) {
+		for i in 0..count {
+			self.insert_one(i << 31, now);
+		}
+		self.ack_eliciting_since_last_ack_sent = 1;
+		self.immediate_ack_required = due;
+	}
+
 	/// Insert one packet that needs to be acknowledged
 	pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
 		self.ranges.insert_one(packet);

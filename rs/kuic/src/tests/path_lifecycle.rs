@@ -2048,26 +2048,7 @@ fn another_paths_transmit_keeps_the_data_paths_pacing() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected(2, bloated(1_000_000));
 	let id = open_second(&mut pair, client_ch, server_ch);
-	let s = pair
-		.client_streams(client_ch)
-		.open(Dir::Uni, Default::default())
-		.unwrap();
-	// Write until the client's data waits on its pacer, which wakes it sooner than anything else
-	let deadline = pair.time.saturating_add(Duration::from_secs(10));
-	let paced = loop {
-		assert!(pair.time < deadline, "never paced");
-		let _ = pair.client_send(client_ch, s).write(&mut &[0xab; 1200][..]);
-		pair.drive_client();
-		let now = pair.time;
-		let client = pair.client_conn_mut(client_ch);
-		let next = client.poll_timeout().unwrap();
-		if client.pacing_release(now).is_some() && next < now.saturating_add(Duration::from_millis(2)) {
-			break next;
-		}
-		pair.drive_server();
-		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).unwrap();
-		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1)));
-	};
+	let paced = paced(&mut pair, client_ch);
 	let mut buf = Vec::new();
 	// A PATH_CHALLENGE on path 1 that the client answers there
 	let now = pair.time;
@@ -2523,5 +2504,253 @@ fn churn_stays_within_the_path_limit() {
 	assert!(
 		pair.server_conn_mut(server_ch).retired_path_ids().0 >= 10,
 		"path IDs churned"
+	);
+}
+
+/// Write until the client's data waits on its pacer, which wakes it sooner than anything else,
+/// and return when the pacer releases it
+fn paced(pair: &mut Pair, client_ch: ConnectionHandle) -> Instant {
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let deadline = pair.time.saturating_add(Duration::from_secs(10));
+	loop {
+		assert!(pair.time < deadline, "never paced");
+		let _ = pair.client_send(client_ch, s).write(&mut &[0xab; 1200][..]);
+		pair.drive_client();
+		let now = pair.time;
+		let client = pair.client_conn_mut(client_ch);
+		let next = client.poll_timeout().unwrap();
+		if client.pacing_release(now).is_some() && next < now.saturating_add(Duration::from_millis(2)) {
+			return next;
+		}
+		pair.drive_server();
+		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).unwrap();
+		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1)));
+	}
+}
+
+/// The data path's pacing deadline stands when its own transmit sends a keep-alive probe first,
+/// which asks the pacer nothing
+#[test]
+fn data_paths_keep_alive_probe_keeps_its_pacing() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, bloated(1_000_000));
+	open_second(&mut pair, client_ch, server_ch);
+	let paced = paced(&mut pair, client_ch);
+	let mut buf = Vec::new();
+	let now = pair.time;
+	let client = pair.client_conn_mut(client_ch);
+	client.queue_keep_alive_probe(PathId::ZERO);
+	let (_, local) = client.transmit(now, 1, &mut buf).expect("the probe");
+	assert_eq!(local, None);
+	let next = client.poll_timeout().unwrap();
+	assert!(next <= paced, "woken {:?} after the pacer", next - paced);
+}
+
+/// The abandoned paths' acknowledgements leave the frames beside them room however many ranges
+/// the peer left them: those not due go behind the data, and those due take no more than half
+/// the room the data would have
+#[test]
+fn abandoned_paths_acks_leave_the_data_room() {
+	let _guard = subscribe();
+	for due in [false, true] {
+		let (mut pair, client_ch, server_ch) = connected(4, Link::default());
+		let mut ids = vec![open_second(&mut pair, client_ch, server_ch)];
+		for local in [Local(2), Local(3)] {
+			pair.add_path(local);
+			let open = to_server(&pair, local);
+			let now = pair.time;
+			let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+			step_until(&mut pair, Duration::from_secs(2), |pair| {
+				both(pair).iter().all(|conn| conn.path_state(id) == Some(State::Live))
+			});
+			ids.push(id);
+		}
+		let now = pair.time;
+		let client = pair.client_conn_mut(client_ch);
+		for &id in &ids {
+			client.abandon_path(now, id).unwrap();
+			// About 370 bytes of PATH_ACK each, together nearly a whole packet
+			client.spread_acks(id, 40, due, now);
+		}
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.client_send(client_ch, s).write(&mut &[0xab; 4000][..]).unwrap();
+		let mut buf = Vec::new();
+		let deadline = now.saturating_add(Duration::from_secs(1));
+		let bytes = loop {
+			let now = pair.time;
+			assert!(now < deadline, "sent no data");
+			let client = pair.client_conn_mut(client_ch);
+			buf.clear();
+			if client.transmit(now, 1, &mut buf).is_some()
+				&& let Some((_, bytes)) = client.newest_sent(PathId::ZERO).filter(|&(_, bytes)| bytes > 0)
+			{
+				break bytes;
+			}
+			pair.time = client.poll_timeout().unwrap_or(deadline).max(now);
+		};
+		assert!(bytes >= 500, "{bytes} bytes of data beside the ACKs, due: {due}");
+	}
+}
+
+/// A loss probe that takes an old packet's frames sends none for a path abandoned since, and
+/// pings rather than go out with nothing that elicits an acknowledgement
+#[test]
+fn probe_sends_no_frames_of_an_abandoned_path() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	// What the client sends on path 0 from now on is lost, a PATH_NEW_CONNECTION_ID for path 1
+	// first
+	pair.to_server.loss = 1.0;
+	pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+	pair.drive_client();
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	pair.drive_client();
+	let sent = |pair: &mut Pair| {
+		let frames = pair.client_conn_mut(client_ch).stats().frame_tx;
+		(frames.new_connection_id, frames.ping + frames.immediate_ack)
+	};
+	let (cids, pings) = sent(&mut pair);
+	// Through the probe timeouts that follow
+	let end = pair.time.saturating_add(Duration::from_secs(2));
+	step_until(&mut pair, Duration::from_secs(3), |pair| pair.time >= end);
+	let (cids_after, pings_after) = sent(&mut pair);
+	assert_eq!(cids_after, cids, "sent path 1's connection ID again");
+	assert!(pings_after > pings, "probed with nothing to elicit an acknowledgement");
+}
+
+/// A late packet on a path abandoned once its probe timeout fired brings no loss probe forward:
+/// the path sends nothing more
+#[test]
+fn late_packet_on_an_abandoned_path_arms_no_probe() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	let real = pair.extra[0].addr;
+	// The server's data goes on path 1, which then carries nothing either way
+	pair.server_conn_mut(server_ch).set_data_path(id);
+	pair.extra[0].to_client.loss = 1.0;
+	pair.extra[0].to_server.loss = 1.0;
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &[0xab; 4000][..]).unwrap();
+	let end = pair.time.saturating_add(Duration::from_secs(1));
+	step_until(&mut pair, Duration::from_secs(2), |pair| pair.time >= end);
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).abandon_path(now, id).unwrap();
+	assert_eq!(pair.server_conn_mut(server_ch).loss_detection_at(id), None);
+	// The client, yet to hear of it, sends on path 1 once more
+	let server_addr = pair.server.addr;
+	let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, id, &[0x01]);
+	pair.rules.received(now, real, server_addr, &packet);
+	pair.server.receive_from(now, None, &packet, real);
+	let client_addr = pair.client.addr;
+	pair.server.receive_only(now, client_addr);
+	assert_eq!(pair.server_conn_mut(server_ch).loss_detection_at(id), None);
+}
+
+/// A late PATH_ACK of an abandoned path credits what it acknowledges but declares nothing lost:
+/// what the path had in flight went again on another path already
+#[test]
+fn late_ack_of_an_abandoned_path_declares_nothing_lost() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch);
+	pair.server_conn_mut(server_ch).set_data_path(id);
+	pair.extra[0].to_client.loss = 1.0;
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &[0xab; 8000][..]).unwrap();
+	pair.drive_server();
+	let (newest, _) = pair.server_conn_mut(server_ch).newest_sent(id).unwrap();
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).abandon_path(now, id).unwrap();
+	// The client acknowledges only the newest packet of path 1, late, on path 0
+	let mut ranges = ArrayRangeSet::new();
+	ranges.insert(newest..newest + 1);
+	let mut frame = Vec::new();
+	PathAck::encode(id, 0, &ranges, None, &mut frame);
+	client_sends(&mut pair, client_ch, &frame);
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(transport_error(server), None);
+	assert_eq!(server.path_stats(id).expect("draining").lost_packets, 0);
+}
+
+/// A path that idled out while the only other path was validating a new address gives way once
+/// that path falls back to the address it left, live again
+#[test]
+fn idle_path_gives_way_once_the_other_falls_back() {
+	let _guard = subscribe();
+	let idle = Duration::from_secs(5);
+	let (mut pair, mut config) = pair(Some(2), Some(2));
+	config.transport.idle_timeout = Some(idle);
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let one = open_second(&mut pair, client_ch, server_ch);
+	// The server stops hearing path 0
+	pair.to_server.loss = 1.0;
+	let (real, server_addr) = (pair.extra[0].addr, pair.server.addr);
+	let step = |pair: &mut Pair, span: Duration, from: Option<SocketAddr>| {
+		let end = pair.time.saturating_add(span);
+		if let Some(from) = from {
+			let now = pair.time;
+			let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, one, &[0x01]);
+			pair.rules.received(now, from, server_addr, &packet);
+			pair.server.receive_from(now, None, &packet, from);
+		}
+		while pair.time < end {
+			pair.drive_client();
+			pair.drive_server();
+			let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).unwrap_or(end);
+			pair.time = next.max(pair.time.saturating_add(Duration::from_micros(100))).min(end);
+		}
+	};
+	// Path 1 heard until just before path 0's idle timer runs out at the server
+	loop {
+		let now = pair.time;
+		let left = pair
+			.server_conn_mut(server_ch)
+			.path_idle_at(PathId::ZERO)
+			.unwrap()
+			.saturating_duration_since(now);
+		if left <= Duration::from_millis(30) {
+			break;
+		}
+		step(
+			&mut pair,
+			Duration::from_millis(100).min(left - Duration::from_millis(30)),
+			Some(real),
+		);
+	}
+	// Path 1 moves to another address, whose probe goes unanswered
+	pair.extra[0].to_client.loss = 1.0;
+	let elsewhere = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	step(&mut pair, Duration::from_millis(1), Some(elsewhere));
+	// Path 0 runs out with no other path live, so it waits
+	step(&mut pair, Duration::from_millis(60), None);
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(one), Some(State::Validating));
+	assert_eq!(pair.server_conn_mut(server_ch).path_idle_at(PathId::ZERO), None);
+	// Path 1 falls back to the address it left
+	step(&mut pair, Duration::from_millis(1_500), None);
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(one), Some(State::Live));
+	pair.extra[0].to_client.loss = 0.0;
+	for _ in 0..100 {
+		step(&mut pair, Duration::from_millis(100), Some(real));
+	}
+	assert_ne!(
+		pair.server_conn_mut(server_ch).path_state(PathId::ZERO),
+		Some(State::Live)
 	);
 }

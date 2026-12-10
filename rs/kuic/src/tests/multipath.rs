@@ -1095,7 +1095,7 @@ fn off_path_datagrams_after_migration_on_the_many_path_route() {
 /// Small authenticated packets carrying only a PATH_CHALLENGE, from an address the client never
 /// showed it receives at, draw answers there of no more than three times what came from it, however
 /// many arrive (RFC 9000 section 8.2.2)
-fn off_path_challenges(paths: Option<NonZeroU8>) {
+fn off_path_challenges(paths: Option<NonZeroU8>, per_packet: u8) {
 	let (mut pair, config) = pair(paths, paths);
 	let (client_ch, server_ch) = pair.connect_with(config);
 	pair.drive();
@@ -1103,8 +1103,12 @@ fn off_path_challenges(paths: Option<NonZeroU8>) {
 	let elsewhere = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
 	let (mut heard, mut sent) = (0, 0);
 	for token in 0..8 {
-		let mut challenge = vec![0x1a];
-		challenge.extend_from_slice(&[token; 8]);
+		let mut challenge = Vec::new();
+		for i in 0..per_packet {
+			challenge.push(0x1a);
+			challenge.extend_from_slice(&[token; 7]);
+			challenge.push(i);
+		}
 		let now = pair.time;
 		let packet = pair
 			.client_conn_mut(client_ch)
@@ -1114,24 +1118,34 @@ fn off_path_challenges(paths: Option<NonZeroU8>) {
 		pair.server.drive(now, elsewhere);
 		sent += sent_to(&mut pair, elsewhere);
 		sent += sent_through_timers(&mut pair, client, elsewhere);
+		// At every point, not only overall
+		assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
 	}
 	assert_eq!(pair.server_conn_mut(server_ch).is_many(), paths.is_some());
 	assert!(sent > 0, "answered none");
-	assert!(sent <= 3 * heard, "sent {sent} for {heard} heard");
 }
 
 /// [`off_path_challenges`] on the one-path route
 #[test]
 fn off_path_challenges_on_one_path() {
 	let _guard = subscribe();
-	off_path_challenges(None);
+	off_path_challenges(None, 1);
+}
+
+/// Several PATH_CHALLENGEs in one packet from an address not yet validated earn no more padding
+/// than one: the packet counts once toward three times what came from there
+#[test]
+fn off_path_challenges_packed_in_one_packet() {
+	let _guard = subscribe();
+	off_path_challenges(None, 10);
+	off_path_challenges(ONE, 10);
 }
 
 /// [`off_path_challenges`] on the many-path route
 #[test]
 fn off_path_challenges_on_the_many_path_route() {
 	let _guard = subscribe();
-	off_path_challenges(ONE);
+	off_path_challenges(ONE, 1);
 }
 
 /// A client's Finished coalesced behind its first Initial completes the server's handshake inside
