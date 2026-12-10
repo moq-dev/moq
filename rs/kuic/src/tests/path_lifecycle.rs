@@ -1547,6 +1547,69 @@ fn cids_keep_rotating_once_the_first_to_expire_is_freed() {
 	assert!(!pair.client_conn_mut(client_ch).is_closed());
 }
 
+/// A NEW_CONNECTION_ID lost while its connection IDs expired goes again with a Retire Prior To no
+/// later than its own sequence, which the peer takes, on either route and on any path
+#[test]
+fn lost_cid_resent_after_its_ids_expired() {
+	let _guard = subscribe();
+	const LIFETIME: Duration = Duration::from_secs(1);
+	for paths in [0, 2] {
+		let (mut pair, config) = rotating(paths, LIFETIME);
+		pair.latency = Duration::from_millis(20);
+		let (client_ch, server_ch) = pair.connect_with(config);
+		let id = match paths {
+			0 => PathId::ZERO,
+			_ => {
+				pair.add_path(SECOND);
+				open_second(&mut pair, client_ch, server_ch)
+			}
+		};
+		// Sequence 1 expires, and Retire Prior To moves past it
+		keep_busy(&mut pair, client_ch, 3 * LIFETIME);
+		pair.client_conn_mut(client_ch).requeue_lost_new_cid(id);
+		keep_busy(&mut pair, client_ch, Duration::from_millis(200));
+		let server = pair.server_conn_mut(server_ch);
+		assert_eq!(transport_error(server), None, "on {paths} paths");
+	}
+}
+
+/// A path opened while the peer's retirement of its ID's rotated-out connection ID arrives asks
+/// for no more of them than the peer allows, counting those it already asked for
+#[test]
+fn path_opened_as_its_rotated_cid_retires_stays_within_the_limit() {
+	let _guard = subscribe();
+	const LIFETIME: Duration = Duration::from_secs(1);
+	let (mut pair, config) = rotating(2, LIFETIME);
+	pair.latency = Duration::from_millis(20);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = PathId(1);
+	// Until the client's one connection ID for path ID 1 rotates and the server sends back its
+	// retirement of the one replaced
+	let first = pair.server_conn_mut(server_ch).remote_cid(id);
+	let deadline = pair.time.saturating_add(3 * LIFETIME);
+	while pair.server_conn_mut(server_ch).remote_cid(id) == first {
+		assert!(pair.time < deadline, "path ID 1's connection ID never rotated");
+		if !pair.step() {
+			pair.time = pair.time.saturating_add(Duration::from_millis(1));
+		}
+	}
+	assert_eq!(pair.client_conn_mut(client_ch).local_cids(id), Some(2));
+	// The client opens the path just before that retirement arrives
+	pair.time = pair.client.inbound.iter().map(|&(at, ..)| at).max().expect("in flight");
+	let open = to_server(&pair, SECOND);
+	let now = pair.time;
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(id));
+	pair.drive_client();
+	keep_busy(&mut pair, client_ch, Duration::from_millis(500));
+	let limit = pair.client_conn_mut(client_ch).peer_params_cids_limit();
+	for conn in both(&mut pair) {
+		assert_eq!(transport_error(conn), None);
+	}
+	let held = pair.client_conn_mut(client_ch).local_cids(id).unwrap();
+	assert!(held <= limit, "{held} connection IDs over the server's limit of {limit}");
+}
+
 /// A PATH_RETIRE_CONNECTION_ID lost after its path was abandoned is not sent again: the path's
 /// connection IDs of the peer's went with it
 #[test]
