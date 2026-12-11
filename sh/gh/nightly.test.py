@@ -184,7 +184,14 @@ class NightlyTest(unittest.TestCase):
                 # Stubs measure nothing, so they need not wait for another session's benchmark.
                 BENCH_LOCK_HELD="1",
             )
-            for name in ("BENCH_BASE", "GITHUB_ACTIONS", "NEXTEST_PROFILE", "NIGHTLY_NO_JUNIT", "NIGHTLY_UNMATCHED", "NIGHTLY_FAIL_LIKE"):
+            for name in (
+                "BENCH_BASE",
+                "GITHUB_ACTIONS",
+                "NEXTEST_PROFILE",
+                "NIGHTLY_NO_JUNIT",
+                "NIGHTLY_UNMATCHED",
+                "NIGHTLY_FAIL_LIKE",
+            ):
                 env.pop(name, None)
             env.update(environment)
             result = subprocess.run(
