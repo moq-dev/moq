@@ -122,6 +122,8 @@ test changed="--all":
     job python3 sh/kt/gradle.test.py
     job python3 infra/maven/upload.test.py
     job python3 sh/rs/select.test.py
+    job python3 sh/rs/lock-seeds.test.py
+    job python3 sh/flake-inputs.test.py
     job python3 sh/rs/config.test.py
     job python3 sh/rs/hakari.test.py
     job python3 sh/rs/arch.test.py

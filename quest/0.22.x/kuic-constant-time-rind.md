@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - owns core Rust verification in `moq`
 - [Mechanize sticky next-hop settling in Agda and prove route-algebra Rust equivalence with Kani](/quest/0.22.x/route-algebra-rust-proof.md) - owns route-algebra proof completion
-- [Fuzz moq-e2ee, moq-rtmp, moq-mux exporters, js/hang parsers, and model-check kodecs-srt](/quest/m3/fuzz-e2ee-rtmp-js.md) - owns `moq-e2ee` crypto invariant and fuzz coverage
+- [Fuzz moq-rtmp, moq-mux exporters, js/hang parsers, and model-check kodecs-srt](/quest/m3/fuzz-e2ee-rtmp-js.md) - owns remaining parser and protocol fuzz coverage (`moq-e2ee` is scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md))

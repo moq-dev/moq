@@ -38,7 +38,7 @@ module map, without requiring a JS toolchain before setup.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks
 require every npm `playwright` dependency outside `test/smoke` to pin that exact
-version. A root `flake.nix` or `flake.lock` change selects JS checks too: when
+version. A root `flake.nix` or `flake.lock` change selects JS checks too, unless it moves only inputs a narrower module names (`flake=` in `sh/dispatch.sh`, such as `quest`): when
 nixpkgs moves Playwright, update the reported manifests and regenerate `bun.lock`
 with `uv run --no-project python sh/js/install.py update` in the new shell. Smoke has its own flake and freshness check.
 
