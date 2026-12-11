@@ -10937,3 +10937,93 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 	drop(guards);
 	own.assert_next_wait();
 }
+
+/// The route a cursor rooted at `root` presents there, scanned the way the table ranked it
+/// before the root's routes were indexed: every route covering `root`, then the epochs and
+/// closest ways of the visible ones, then the most specific claim and its [`route_order`].
+fn scanned_best_at_root(table: &RouteTable, root: &Path, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<u64> {
+	let visible = table.covering(root).filter(|entry| {
+		entry.live()
+			&& visible(entry)
+			&& entry.authorizes(root)
+			&& !(own && table.node(&entry.prefix).is_some_and(|entries| entries.dominated(entry)))
+	});
+	let epochs = Epochs::of(visible.clone());
+	let eligible = visible.filter(|entry| !epochs.superseded(entry));
+	let closest = Closest::of(eligible.clone());
+	eligible
+		.filter(|entry| !closest.standby(entry))
+		.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry)))
+		.map(|entry| entry.id)
+}
+
+/// A route for [`rooted_ranking_matches_a_full_scan`]: [`ranked_entry`] at one of the prefixes
+/// covering `a/b` (or beneath it), some serving, some lite-06 transit or local.
+fn rooted_entry(id: u64, seed: [u8; 8], place: u8) -> RouteEntry {
+	const PREFIXES: [&str; 4] = ["", "a", "a/b", "a/b/c"];
+	let prefix = Path::from_static(PREFIXES[usize::from(place % 4)]);
+	let mut entry = ranked_entry(&prefix, id, seed);
+	if (place / 4).is_multiple_of(3) {
+		entry.server = Some(kio::Shared::default());
+	}
+	entry.link = match place / 12 % 4 {
+		0 => Link::Upstream,
+		1 => Link::Local,
+		_ => Link::Peer,
+	};
+	// A claim is never shown above the root of the table.
+	entry.lane.above = entry.lane.above.min(prefix.parts().count() as u8);
+	entry
+}
+
+proptest::proptest! {
+	/// What a cursor presents at its own root, walking the root's ranking index, matches a scan
+	/// of every route covering the root, with claims stacked at the root and above it, shown
+	/// above where they are filed, superseded across filings, and standing by across them.
+	#[test]
+	fn rooted_ranking_matches_a_full_scan(
+		seeds in proptest::collection::vec((proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 1..32),
+		edits in proptest::collection::vec((proptest::prelude::any::<u8>(), proptest::array::uniform8(proptest::prelude::any::<u8>()), proptest::prelude::any::<u8>()), 0..24),
+		hide in 0u64..4,
+	) {
+		let root = Path::from_static("a/b");
+		let mut table = RouteTable::default();
+		let mut next = 0;
+		for (seed, place) in seeds {
+			table.insert(rooted_entry(next, seed, place));
+			next += 1;
+		}
+		let check = |table: &RouteTable| {
+			for own in [false, true] {
+				let visible = |entry: &RouteEntry| entry.live() && (hide == 0 || entry.id % 4 != hide) && (!own || entry.node.is_none());
+				let indexed = table.best_at_root(&root, own, |entries, entry| {
+					visible(entry) && entry.authorizes(&root) && !(own && entries.has_legacy_transit() && entries.dominated(entry))
+				});
+				proptest::prop_assert_eq!(indexed.map(|entry| entry.id), scanned_best_at_root(table, &root, own, visible));
+			}
+			Ok(())
+		};
+		check(&table)?;
+		for (pick, seed, place) in edits {
+			let routes: Vec<(Path, u64)> = table.entries().map(|entry| (entry.prefix.clone(), entry.id)).collect();
+			match (pick % 4, routes.get(usize::from(pick) % routes.len().max(1))) {
+				(0, Some((prefix, id))) => {
+					table.node_mut(prefix).expect("the route's node").remove(*id);
+				}
+				(1, Some((prefix, id))) => {
+					let prefix = prefix.clone();
+					table.edit(&prefix, *id, |entry| {
+						let mut edited = ranked_entry(&prefix, entry.id, seed);
+						edited.lane.above = edited.lane.above.min(prefix.parts().count() as u8);
+						*entry = edited;
+					});
+				}
+				_ => {
+					table.insert(rooted_entry(next, seed, place));
+					next += 1;
+				}
+			}
+			check(&table)?;
+		}
+	}
+}

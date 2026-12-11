@@ -2245,22 +2245,6 @@ impl TableCursor {
 		}
 	}
 
-	/// The visible entry among `candidates` that presents at the absolute `at`: the most
-	/// specific claim, then the first eligible one in [`route_order`] resolving `at`, wherever
-	/// each claim of that tier is filed, so the stream advertises what a request for `at`
-	/// resolves to. One whose producer may not serve `at` is no candidate, as in
-	/// [`RouteTable::best_route`]; one that cannot serve `at`, such as a broadcast published
-	/// above it, still shadows broader claims but ranks behind every tier-mate that can.
-	fn best<'a>(&self, at: &Path, candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Option<&'a RouteEntry> {
-		let visible = candidates.filter(|entry| self.visible(entry) && entry.authorizes(at));
-		let epochs = Epochs::of(visible.clone());
-		let eligible = visible.filter(|entry| !epochs.superseded(entry));
-		let closest = Closest::of(eligible.clone());
-		eligible
-			.filter(|entry| !closest.standby(entry))
-			.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(at), route_order(at, entry)))
-	}
-
 	/// Whether the hidden rule lets this cursor discover a route at `prefix`.
 	fn discovers(&self, prefix: &Path) -> bool {
 		self.hidden.reaches(&self.heads, prefix)
@@ -7416,6 +7400,67 @@ impl RouteTable {
 		.flat_map(|node| node.entries.iter())
 	}
 
+	/// The route a cursor presents at its own `root`, among the routes covering it that
+	/// `visible` admits (given each route's own node), which must admit only live ones: the most specific claim, then the first
+	/// eligible one in [`route_order`] resolving `root`, wherever each claim of that tier is
+	/// filed, so the stream advertises what a request for `root` resolves to. One that cannot
+	/// serve `root`, such as a broadcast published above it, still shadows broader claims but
+	/// ranks behind every tier-mate that can. The routes filed at `root` are
+	/// walked in its node's ranking (only `node.is_none()` ones when `own`), which orders them
+	/// as a request for `root` does, so a peer stacking claims there costs work only in those
+	/// ranked above the winner. The routes filed above `root` are scanned whole. Epochs and
+	/// closest ways are still judged across both, per identity: a claim filed at `root` but
+	/// shown above it is in the same tier, and the same claim, as one filed where it is shown.
+	fn best_at_root<'a>(
+		&'a self,
+		root: &Path,
+		own: bool,
+		visible: impl Fn(&Entries, &RouteEntry) -> bool,
+	) -> Option<&'a RouteEntry> {
+		let visible = &visible;
+		let (above, at) = self.split(root);
+		let at = at.map(|node| &node.entries);
+		let ranked = |entries: &'a Entries| -> &'a BTreeSet<Ranking> {
+			match own {
+				true => &entries.own_ranked,
+				false => &entries.ranked,
+			}
+		};
+		let mut covering: HashMap<&Identity, Vec<&RouteEntry>> = HashMap::new();
+		for node in above {
+			for entry in (node.entries.iter()).filter(|entry| visible(&node.entries, entry)) {
+				covering.entry(&entry.identity).or_default().push(entry);
+			}
+		}
+		if covering.is_empty() {
+			return at.and_then(|entries| entries.best_in(ranked(entries), |entry| visible(entries, entry)));
+		}
+
+		// Each identity's visible routes, filed above `root` or at it, scanned once.
+		let mut showings: HashMap<&Identity, Showing<'a>> = HashMap::new();
+		let mut wins = |entry: &'a RouteEntry| {
+			let showing = showings.entry(&entry.identity).or_insert_with(|| {
+				let above = covering.get(&entry.identity).into_iter().flatten().copied();
+				let filed = at.into_iter().flat_map(|entries| {
+					(entries.of(&entry.identity)).filter(move |route| visible(entries, route))
+				});
+				Showing::new(above.chain(filed), |_| true)
+			});
+			showing.wins(entry)
+		};
+		let key = |entry: &RouteEntry| (Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry));
+		let above = (covering.values().flatten().copied())
+			.filter(|entry| wins(entry))
+			.min_by_key(|entry| key(entry));
+		let filed = at.and_then(|entries| {
+			(ranked(entries).iter())
+				.filter_map(|(_, _, (_, _, Reverse(id)))| entries.get(*id))
+				.filter(|entry| visible(entries, entry))
+				.find(|entry| wins(entry))
+		});
+		above.into_iter().chain(filed).min_by_key(|entry| key(entry))
+	}
+
 	/// Whether the live route `id` still covers `path`.
 	fn covers(&self, path: &Path, id: u64) -> bool {
 		self.covering(path).any(|entry| entry.id == id && entry.live())
@@ -7889,22 +7934,11 @@ impl OriginState {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true if own && cursor.root.is_empty() => (routes.node(&absolute)).and_then(|entries| {
-				entries.best_own(|entry| {
-					cursor.visible(entry)
-						&& entry.authorizes(&absolute)
-						&& !(entries.has_legacy_transit() && entries.dominated(entry))
-				})
+			true => routes.best_at_root(&absolute, own, |entries, entry| {
+				cursor.visible(entry)
+					&& entry.authorizes(&absolute)
+					&& !(own && entries.has_legacy_transit() && entries.dominated(entry))
 			}),
-			true if own => cursor.best(
-				&cursor.root,
-				routes.covering(&cursor.root).filter(|entry| {
-					!routes
-						.node(&entry.prefix)
-						.is_some_and(|entries| entries.dominated(entry))
-				}),
-			),
-			true => cursor.best(&cursor.root, routes.covering(&cursor.root)),
 			false if own => (routes.node(&absolute)).and_then(|entries| {
 				entries.best_own(|entry| {
 					cursor.visible(entry)
