@@ -70,21 +70,10 @@ harness:
 # `just test interop --publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
 # `--versions ietf` reruns them with every client pinned to each even moq-transport draft.
-# Both runs first check the Rust/JS wire and session interop suites, in both directions.
+# `--changed BASE` picks clients based on the branch diff. `--parallel` overlaps matrix and tail lanes.
 [positional-arguments]
 interop *args:
-    uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-net --features moq-net/async --lib \
-        auth_unsupported_interop \
-        ietf_compression_fallback_interop \
-        ietf_datagram_interop \
-        ietf_track_status_interop \
-        ietf_range_updates_interop \
-        tracks_interop \
-        meta_interop \
-        varint_interop \
-        --run-ignored all
-    ./interop/interop.sh "$@"
+    bash interop/run.sh "$@"
 
 # The harnesses append one record per case to HARNESS_RESULTS; flags link the page to its
 # workflow run. See interop/report.py.

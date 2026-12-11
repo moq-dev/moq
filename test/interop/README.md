@@ -305,6 +305,12 @@ just test interop --all
 # Pick your own axes:
 just test interop --publishers rust,python --subscribers rust,c,js-native-bun
 
+# Test clients affected since a base, including staged and unstaged changes.
+just test interop --changed origin/main
+
+# Build once, then overlap the media matrix and finish cases with the tail cases.
+just test interop --all --parallel
+
 # CLI FETCH close, late joins, and finite track tails only: Rust-to-Rust and Rust/Node/Bun in both directions.
 just test interop --tail
 
@@ -326,6 +332,16 @@ just test media
 
 Subscriber names: `rust`, `python`, `go`, `cpp`, `js` (browser), `js-native-node`,
 `js-native-bun`, `c`, `gst`. Publisher names: `rust`, `python`, `go`, `cpp`, `js`.
+
+The diff-scoped run pairs each affected client with Rust and with any other
+affected clients. It skips the Rust/JS wire preflight for client-only diffs.
+Shared or unclassified changes select the full matrix and preflight, including
+wire, FFI, and gateway changes. A diff of only documentation and quest Markdown
+skips interop. Use `--all` to run the full matrix independently of the diff.
+
+`--parallel` also works with `--changed BASE` and explicit matrix axes. The two
+shards use separate relay endpoints and logs, and either shard failing fails the
+run. Each shard records into the same results file when `HARNESS_RESULTS` is set.
 
 A client whose source build fails fails only its own matrix cells (see
 `mark_broken` in `interop.sh`); it never aborts the rest of the run.
