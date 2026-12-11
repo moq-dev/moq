@@ -152,7 +152,12 @@ fn prepare(state: &mut State) {
 			let slack = 4 * (state.table.rows.len() / state.table.stride) as u64;
 			let config = Config::default().with_max_group_bytes(len + slack);
 			state.encoder = Encoder::new(config);
-			state.encoder.update(&state.table).unwrap().expect("an initial snapshot").commit();
+			state
+				.encoder
+				.update(&state.table)
+				.unwrap()
+				.expect("an initial snapshot")
+				.commit();
 			assert!(state.encoder.update(&state.table).unwrap().is_none());
 		}
 		Mode::Snapshots => {}
