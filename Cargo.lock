@@ -4920,34 +4920,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-transcribe"
-version = "0.22.0"
-dependencies = [
- "anyhow",
- "bytes",
- "futures",
- "hang",
- "kio",
- "moq-audio",
- "moq-crypto",
- "moq-json",
- "moq-mux",
- "moq-net",
- "moq-tokio",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "url",
- "usage-rs",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-uring"
 version = "0.22.0"
 dependencies = [
