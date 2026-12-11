@@ -814,6 +814,32 @@ function liveMax(subscription: Moq.Track.Subscription | undefined): Duration | n
 	return typeof start === "object" ? (start.live.max ?? Duration.ZERO) : undefined;
 }
 
+// A reply written in one burst has its future-dated end as the live edge, so a buffered player
+// joins the whole lookahead further back, where live playback joins at the delay. Both of its
+// subscriptions ask the same join, since they share one upstream request.
+for (const buffered of [false, true]) {
+	it(`joins ${buffered ? "a buffered" : "live"} subscription ${buffered ? "delay + lookahead" : "the delay"} behind the live edge`, async () => {
+		const joins: (Duration | null | undefined)[] = [];
+		const subscribe = Moq.Track.Consumer.prototype.subscribe;
+		const subscribes = spyOn(Moq.Track.Consumer.prototype, "subscribe").mockImplementation(function (
+			this: Moq.Track.Consumer,
+			...args: Parameters<typeof subscribe>
+		) {
+			const start = args[0]?.ranges?.[0]?.start;
+			joins.push(typeof start === "object" ? start.live.min : undefined);
+			return subscribe.apply(this, args);
+		});
+		const playback = await play(Duration.millis(100), buffered);
+		try {
+			await playback.play();
+			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100), Duration.millis(buffered ? 1100 : 100)]);
+		} finally {
+			subscribes.mockRestore();
+			playback.close();
+		}
+	});
+}
+
 describe("Decoder across a delay change", () => {
 	it("reaches back and trims the join for a catalog warmup no further than the delay cap", async () => {
 		const trims = spyOn(Terminal.prototype, "clear");
@@ -2226,7 +2252,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 // and a zero stretch turns the time stretch off in either mode. The subscription reaches the
 // estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
 // delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
-// plus that bound, never less than one stretch window.
+// plus that bound, never less than one stretch window, nor less than the join's lag, which a buffered
+// player sets at `delay + lookahead`.
 for (const buffered of [false, true]) {
 	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone`, async () => {
 		// The max delay each subscription last asked for, in the order they opened.
@@ -2262,7 +2289,7 @@ for (const buffered of [false, true]) {
 			playback.stretch.set(Duration.ZERO);
 			await waitFor(bound, (value) => value === 0);
 			expect(bound()).toBe(0);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(130));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(buffered ? 1100 : 130));
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();

@@ -604,8 +604,10 @@ class Rendition {
 	timestamp = new Signal<Duration | undefined>(undefined);
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
-	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// A cold join starts the shared max delay behind the live edge, which is also how late it may fall:
+	// the playout delay when live, and the delay plus the lookahead when buffered, so a reply written in
+	// one burst ahead of its playback starts at its opening. Its subscription and its consumer take the
+	// same delay.
 	#delay: Getter<Container.Delay>;
 	// Oldest first while buffered; an update carries a toggle to the live subscription.
 	#order: Getter<Moq.Track.Order>;
@@ -666,7 +668,7 @@ class Rendition {
 		this.stats = props.stats;
 		this.tally = props.tally;
 		this.key = props.key;
-		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
 		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;

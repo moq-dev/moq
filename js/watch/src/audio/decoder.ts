@@ -213,13 +213,14 @@ export class Decoder {
 
 	// The subscription's live join max: the shared budget, raised to the delay plus the estimator's ceiling.
 	#subscribeMaxDelay = new Signal<Duration>(Duration.ZERO);
-	// The subscription's min delay: the playout delay plus the warmup, where the publisher starts a
-	// live join.
+	// The subscription's min delay: the join's lag (the shared max delay) plus the warmup, where the
+	// publisher starts a live join.
 	#subscribeMinDelay = new Signal<Duration>(Duration.ZERO);
 	// The ordered reader's max delay, how long it waits for a missing group before reporting a gap:
-	// as long as the ring could still play it, plus the warmup the subscription adds.
+	// as long as the ring could still play it, and no less than the join's lag, plus the warmup the
+	// subscription adds.
 	#readMaxDelay = new Signal<Duration>(Duration.ZERO);
-	// The container consumer's delay: the playout delay to start at and the shared budget. Its warmup
+	// The container consumer's delay: the join's lag to start at and the shared budget. Its warmup
 	// reaches the start further back, to the media the decoder primes on.
 	#delay = new Signal<Container.Delay>({});
 
@@ -387,10 +388,15 @@ export class Decoder {
 		const ring = effect.get(this.#ring);
 		if (ring) effect.get(ring.output);
 		const held = ring ? ring.held(delay) : delay;
-		this.#delay.set({ min: delay, max });
-		this.#subscribeMinDelay.set(delay.add(warmup));
+		// A cold join starts the shared max delay behind the live edge: the delay when live, and the
+		// delay plus the lookahead when buffered, so a reply written in one burst ahead of its playback
+		// starts at its opening. The ordered read waits at least that long, since a max below the join's
+		// lag would skip the join's own oldest groups.
+		const join = budget.maxDelay;
+		this.#delay.set({ min: join, max });
+		this.#subscribeMinDelay.set(join.add(warmup));
 		this.#subscribeMaxDelay.set(max.add(warmup));
-		this.#readMaxDelay.set(holeWait(held, bound(budget)).add(warmup));
+		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(join).add(warmup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
