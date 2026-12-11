@@ -291,8 +291,10 @@ objc2-screen-capture-kit = { workspace = true }
 # NV12 deinterleaved to I420 for openh264. Links only system import libs, no
 # vendor SDK. The Direct3D11 / Dxgi features cover the shared D3D11 device and
 # the `IMFDXGIBuffer` surfaces wrapping each captured texture; Direct3D12 and
-# Security cover the `render` export's textures shared from wgpu's device.
-windows = { version = "0.101", features = [
+# Security cover the `render` export's textures shared from wgpu's device, so this
+# stays on the `windows` version wgpu-hal uses: the export passes its COM types
+# across that boundary.
+windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Metadata",
     "Graphics_Capture",

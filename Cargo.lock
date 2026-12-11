@@ -5047,7 +5047,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "wgpu",
- "windows 0.101.0",
+ "windows 0.62.2",
  "workspace-hack",
  "x11rb 0.14.0",
  "yuv",
