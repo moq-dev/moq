@@ -25,8 +25,8 @@ Decided 2026-12-07 (maintainer, takeover of
 ✅ land the MP4 import additively while `main` is in `phase = "additive"`, and
 move the variant rename, the re-export's removal, and the libmoq, moq-ffi, and
 Go additions here (rejected: park the whole PR until `phase = "api"`).
-`just api-diff` counts a line added inside an existing C enum or UniFFI object
-as a break, which is why the binding additions wait too.
+`just api-diff` counts a constant added inside an existing C enum as a break,
+which is why the binding additions wait too.
 
 - Rename the variant in `rs/moq-mux/src/error.rs` and delete the `pub use` in
   `rs/moq-mux/src/container/fmp4/mod.rs`. Update what names either: the fMP4
@@ -50,4 +50,4 @@ as a break, which is why the binding additions wait too.
 
 Public API: breaking in moq-mux (`Error::Cmaf`, `fmp4::{Error, Result}`);
 additive in libmoq, moq-ffi, and the Go wrapper, though `just api-diff`
-reports the C and UniFFI additions as breaks. Wire: none.
+reports the C enum addition as a break. Wire: none.

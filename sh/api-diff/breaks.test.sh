@@ -343,8 +343,18 @@ new='struct Logger {
     virtual ~Logger() {}
     virtual
     void log(std::string message) = 0;
-    void flush();
+    virtual void flush() = 0;
 };'
-check break ffi "a non-virtual method added to a foreign trait"
+check break ffi "a one-line virtual method added to a foreign trait"
+
+old='struct moq_origin_config {
+	bool hidden;
+};'
+new='struct moq_origin_config {
+	bool hidden;
+	uint8_t reserved[sizeof(uint64_t)];
+	MOQ_DEPRECATED("use hidden") bool hide;
+};'
+check break ffi "C struct fields whose size or attribute has a call"
 
 exit "$fail"
