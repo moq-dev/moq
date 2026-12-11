@@ -10,7 +10,9 @@
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
 # A local run skips a `memo` module's phase that last passed in this worktree
-# on the same inputs; CHECK_RERUN=1 runs it anyway. GitHub Actions never skips one.
+# on the same inputs, and runs the modules quest.toml declares as its tasks,
+# which skip one that passed on this host on the same inputs; CHECK_RERUN=1
+# runs them anyway. GitHub Actions never skips one.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
@@ -51,10 +53,14 @@ tooling_changed=$(mktemp)
 trap 'rm -f "$changed" "$js_changed" "$tooling_changed"' EXIT
 
 all=
+merge_base=
 if [[ "$base" == --all ]]; then
     all=1
 else
-    sh/changed.sh "$base" >"$changed"
+    # Resolved once, so quest test (see task) diffs from the same commit, a
+    # stacked PR's base included.
+    merge_base=$(sh/changed.sh --merge-base "$base")
+    sh/changed.sh "$merge_base" >"$changed"
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
@@ -473,12 +479,48 @@ files() {
     done <"$listed.all" >"$listed"
 }
 
+# Whether a module's quest.toml task runs through `quest test`, which skips it
+# while its inputs match a pass this user recorded on this host. GitHub Actions
+# runs each module's own command instead, so the merge queue checks everything
+# it selects, as it does for a memo module.
+cached() {
+    ! github
+}
+
+# Run quest.toml's tasks over the same diff, or every unit under --all.
+# CHECK_RERUN=1 runs them whatever passed before.
+task() {
+    local each args=()
+    for each; do args+=(--only "$each"); done
+    [[ -z "${CHECK_RERUN:-}" ]] || args+=(--no-cache)
+    if [[ -n "$all" ]]; then
+        run bash sh/quest.sh test "${args[@]}" --all
+    else
+        run bash sh/quest.sh test "${args[@]}" --base "$merge_base"
+    fi
+}
+
 # One phase of one module, run through `run`. The bindings run their tests in
-# their check; rs, js, and py test right after it, in the same lane.
+# their check; rs, js, and py test right after it, in the same lane. Locally,
+# the modules quest.toml declares run as its tasks; a lint that checks only the
+# diff's files (see whole) runs directly, as it costs less than a cache lookup.
 step() {
     local listed=$logs/$2.files
     case "$1:$2" in
-        check:js) run just js check-changed "$js_list" ;;
+        check:biome | check:markdown | check:toml | check:nix | check:justfile | check:shell)
+            if cached && whole "$2"; then
+                task "$2"
+                return
+            fi
+            ;;
+    esac
+    case "$1:$2" in
+        check:js)
+            if cached; then task js-check js-doc; else run just js check-changed "$js_list"; fi
+            ;;
+        check:go | check:c | check:cpp)
+            if cached; then task "$2"; else run just "$2" check; fi
+            ;;
         check:workers) run just js workers ;;
         check:dead_code) run just js dead-code ;;
         check:moq_sh) run just infra moq-sh test ;;
@@ -492,7 +534,10 @@ step() {
             run bash sh/local.sh cargo check --locked --package moq-relay --package moq-bench
             ;;
         check:quest) run bash sh/quest.sh check ;;
-        check:tooling) run just gh test "$tooling_list" ;;
+        check:tooling)
+            # A diff runs the tests sh/gh/tooling-tests.py picks for it directly.
+            if cached && [[ -n "$all" ]]; then task tooling; else run just gh test "$tooling_list"; fi
+            ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
@@ -564,7 +609,9 @@ step() {
             [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --check --justfile <"$listed"
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
-        test:js) run just js test-changed "$js_list" ;;
+        test:js)
+            if cached; then task js-test; else run just js test-changed "$js_list"; fi
+            ;;
         test:py) run just py test ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;

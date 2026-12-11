@@ -22,6 +22,7 @@ shell = ["nix/"]
 [tests.js-check]
 tier = "pr"
 workspace = "js"
+exclude_units = ["moq-doc"]
 inputs = [
   "package.json",
   "bun.lock",
@@ -70,6 +71,7 @@ run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
 [tests.js-test]
 tier = "pr"
 workspace = "js"
+exclude_units = ["moq-doc"]
 inputs = [
   "package.json",
   "bun.lock",
@@ -113,6 +115,17 @@ inputs = [
   "test/vr/",
 ]
 run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
+
+# The doc site renders every published package's API from its sources through moq-doc-api, a
+# dev-dependency chain a package's digest leaves out, and Sphinx reads py/, so it caches as one
+# task over the dispatcher's whole js scope.
+[tests.js-doc]
+tier = "pr"
+paths = ["doc/", "js/", "drafts/", "py/", "bench/browser/", "demo/boy/", "demo/web/", "demo/carla/web/", "test/", "rs/**/*.json", "sh/js/", "sh/rs/stats-docs.py", "package.json", "bun.lock", "biome.jsonc"]
+run = """
+python3 sh/js/workspace.py check --units moq-doc
+python3 sh/js/workspace.py test --units moq-doc
+"""
 
 # The bindings build moq-ffi from source, so they read every crate it depends on and Cargo's
 # configuration as well as their own trees.
