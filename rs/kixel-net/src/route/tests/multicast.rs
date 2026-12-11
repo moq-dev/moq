@@ -803,7 +803,10 @@ fn the_debounce_outlasts_a_failure() {
 		(fail_only(undebounced, &shape.mesh, false, Some(&[Failure::Move])).iter())
 			.any(|(_, row)| row.cost.sent.starts > 0)
 	});
-	assert!(restarted, "without a debounce, no move showed a reader a claim start again");
+	assert!(
+		restarted,
+		"without a debounce, no move showed a reader a claim start again"
+	);
 }
 
 /// What one failure's row says, by field.
