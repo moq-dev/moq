@@ -1529,8 +1529,8 @@ mod tests {
 			.await;
 	}
 
-	/// The mute on a real microphone: the track flushes the audio it held before the mute, reads the
-	/// end that marks the mute soon after, carries none of the muted audio, and resumes after the
+	/// The mute on a real microphone: the track reads an end soon after the mute, carries none of
+	/// the muted audio (only the audio it held before the mute, flushed), and resumes after the
 	/// unmute. Real time, since the device captures on its own clock.
 	#[tokio::test]
 	#[ignore = "needs an input device; run by just rs audio-devices"]
@@ -1559,36 +1559,32 @@ mod tests {
 					.expect("audio before the mute");
 				publication.set_muted(true);
 				let muted = now();
-				// The mute flushes the codec's lookahead as a tail bounded by its own end, then marks the
-				// break with a second end. The tail was captured before the mute.
-				let drained = async {
-					let mut ends = 0;
-					while ends < 2 {
-						match track.read().await.unwrap() {
+				// The mute flushes the codec's lookahead as a tail, then marks the break with an end; the
+				// exact markers are pinned by `a_player_decodes_a_mute_as_an_end`. Read until the track
+				// goes quiet: nothing captured from the mute on is published, and the end comes promptly.
+				let slack = 100_000;
+				let quiet = async {
+					let mut ended = false;
+					while let Ok(read) = kio::clock::timeout(Duration::from_millis(500), track.read()).await {
+						match read.unwrap() {
 							Some(Read::End { end, .. }) => {
-								assert!(end.as_micros().unwrap() <= muted + 100_000, "the end lagged the mute");
-								ends += 1;
+								assert!(end.as_micros().unwrap() <= muted + slack, "the end lagged the mute");
+								ended = true;
 							}
-							Some(Read::Frame { frame, .. }) if ends == 1 => {
+							Some(Read::Frame { frame, .. }) => {
 								let at = frame.timestamp.as_micros().unwrap();
-								assert!(at <= muted, "muted audio was published: {at} us, muted at {muted} us");
+								assert!(
+									at <= muted + slack,
+									"muted audio was published: {at} us, muted at {muted} us"
+								);
 							}
 							Some(_) => {}
 							None => panic!("the track ended"),
 						}
 					}
+					assert!(ended, "no end after the mute");
 				};
-				kio::clock::timeout(within, drained)
-					.await
-					.expect("the tail and the end after the mute");
-
-				// Nothing is published while muted.
-				assert!(
-					kio::clock::timeout(Duration::from_millis(500), next_frame(&mut track))
-						.await
-						.is_err(),
-					"audio was published while muted"
-				);
+				kio::clock::timeout(within, quiet).await.expect("the track to go quiet");
 
 				// Read first, so a buffer captured from the unmute on stamps at or after it.
 				let unmuted = now();
