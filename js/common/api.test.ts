@@ -396,7 +396,10 @@ test("a cached report is reused until a file its render loaded changes", async (
 	for (const [file, body] of [
 		["dep/index.d.ts", "export interface Value {\n\tvalue: number;\n}\n"],
 		["dep/package.json", JSON.stringify({ name: "dep", exports: { ".": { types: "./index.d.ts" }, "./x": {} } })],
-		["dist/index.d.ts", `import type { Value } from "dep";\n/** Read the value. */\nexport declare function read(): Value;\n`],
+		[
+			"dist/index.d.ts",
+			`import type { Value } from "dep";\n/** Read the value. */\nexport declare function read(): Value;\n`,
+		],
 	] as const) {
 		stored();
 		writeFileSync(join(directory, file), body);

@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -211,16 +212,39 @@ def run(action, plan):
     def command(*args, cwd=ROOT):
         subprocess.run(args, cwd=cwd, check=True)
 
+    # Package scripts run side by side, at most one per CPU across every phase: a workspace
+    # dependency resolves to its sources, so no build reads a dist/ another one writes, and more
+    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines.
+    slots = threading.BoundedSemaphore(os.cpu_count() or 1)
+    printing = threading.Lock()
+
+    def script(verb, name):
+        with slots:
+            started = time.monotonic()
+            result = subprocess.run(
+                ["bun", "run", verb],
+                cwd=ROOT / plan["directories"][name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        # A script's output prints whole once it finishes, so concurrent ones never interleave.
+        status = "done" if result.returncode == 0 else f"failed with exit code {result.returncode}"
+        with printing:
+            for line in result.stdout.decode(errors="replace").splitlines():
+                print(f"{name}:{verb} | {line}")
+            print(f"{name}:{verb} | {status} in {time.monotonic() - started:.2f}s", flush=True)
+        return result.returncode == 0
+
     def scripts(verb, names=packages):
-        filters = [
-            f"--filter={name}"
+        names = [
+            name
             for name in names
-            if verb in packages[name]["manifest"].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
+            if verb in plan["manifests"][name].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
         ]
-        if filters:
-            # Every package's scripts run at once: a workspace dependency resolves to its sources, so
-            # no build reads a dist/ another one writes. The suite is admitted to the host as a whole.
-            command("bun", "run", "--parallel", *filters, "--elide-lines=0", verb)
+        with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+            passed = list(pool.map(lambda name: script(verb, name), names))
+        if failed := [name for name, ok in zip(names, passed) if not ok]:
+            raise RuntimeError(f"js: {verb} failed in {' '.join(failed)}")
 
     def reports():
         # Each published package's API reports against its fresh build; `just fix` sets
@@ -296,21 +320,11 @@ def run(action, plan):
             finally:
                 Path(name).unlink()
 
-    # Static checks, package typechecks and package builds share no mutable outputs.
     built = [
         name
         for name, package in packages.items()
         if name != SITE and "build" in package["manifest"].get("scripts", {}) and name not in INSTALL_BUILT
     ]
-    parallel(
-        lambda: command("python3", "sh/rs/stats-docs.py"),
-        check_import_meta_env,
-        lambda: command("python3", "sh/js/playwright.py"),
-        lambda: command("bun", "js/common/deps.ts"),
-        lambda: scripts("check"),
-        check_harnesses,
-        lambda: scripts("build", built),
-    )
 
     def site():
         if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
@@ -337,16 +351,28 @@ def run(action, plan):
         if loaded:
             # The check loads each workspace dependency from its dist, so build the unselected ones.
             if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
-                command(
-                    "bun", "run", "--parallel", *(f"--filter={name}" for name in missing), "--elide-lines=0", "build"
-                )
+                scripts("build", missing)
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
         for name in ("@moq/watch", "@moq/publish"):
             if name in packages:
                 path = "./" + packages[name]["directory"] + "/dist/index.js"
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
-    parallel(reports, check_dist, site)
+    def build():
+        scripts("build", built)
+        parallel(reports, check_dist, site)
+
+    # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
+    # of their output.
+    parallel(
+        lambda: command("python3", "sh/rs/stats-docs.py"),
+        check_import_meta_env,
+        lambda: command("python3", "sh/js/playwright.py"),
+        lambda: command("bun", "js/common/deps.ts"),
+        lambda: scripts("check"),
+        check_harnesses,
+        build,
+    )
 
 
 def main():

@@ -215,7 +215,7 @@ class SelectionTest(unittest.TestCase):
             set(self.plan(["js/view/src/index.ts"])["packages"]), {"@example/core", "@example/view", "docs"}
         )
 
-    def calls(self, paths, action="check", github_actions=False):
+    def calls(self, paths, action="check", github_actions=False, failing=()):
         calls = []
         self.configurations = []
 
@@ -224,6 +224,12 @@ class SelectionTest(unittest.TestCase):
         def invoke(args, **kwargs):
             if args[0] == "git":
                 return run(args, **kwargs)
+            if args[:2] == ["bun", "run"]:
+                # A package script, named by its directory.
+                directory = str(Path(kwargs["cwd"]).relative_to(self.root))
+                calls.append([*args, directory])
+                code = 1 if (args[2], directory) in failing else 0
+                return type("Result", (), {"returncode": code, "stdout": b"output\n"})()
             calls.append(list(args))
             if args[:3] == ("bun", "check", "--no-script") and args[-1] != "test/tsconfig.json":
                 self.configurations.append(json.loads(Path(args[-1]).read_text()))
@@ -252,30 +258,16 @@ class SelectionTest(unittest.TestCase):
         self.packages["js/private"] = {"name": "@example/private", "private": True, "scripts": {"build": tsc}}
         self.write()
         calls = self.calls(["js/room/src/index.ts", "js/lib/src/index.ts", "js/private/src/index.ts"])
-        self.assertIn(
-            [
-                "bun",
-                "run",
-                "--parallel",
-                "--filter=@example/core",
-                "--filter=@example/view",
-                "--elide-lines=0",
-                "build",
-            ],
-            calls,
-        )
-        self.assertEqual(calls[-1], ["node", "sh/js/dist-imports.test.mjs", "js/lib", "js/room"])
+        self.assertIn(["bun", "run", "build", "js/core"], calls)
+        self.assertIn(["bun", "run", "build", "js/view"], calls)
+        loads = calls.index(["node", "sh/js/dist-imports.test.mjs", "js/lib", "js/room"])
+        # The dependencies it loads build first.
+        self.assertLess(calls.index(["bun", "run", "build", "js/view"]), loads)
 
     def test_executor_runs_only_selected_package_scripts(self):
         calls = self.calls(["doc/index.md"])
-        scripts = [c for c in calls if c[:2] == ["bun", "run"]]
-        self.assertEqual(
-            scripts,
-            [
-                ["bun", "run", "--parallel", "--filter=docs", "--elide-lines=0", "check"],
-                ["bun", "run", "--parallel", "--filter=docs", "--elide-lines=0", "build"],
-            ],
-        )
+        scripts = sorted(c for c in calls if c[:2] == ["bun", "run"])
+        self.assertEqual(scripts, [["bun", "run", "build", "doc"], ["bun", "run", "check", "doc"]])
         self.assertTrue(any(c[:3] == ["bun", "check", "--no-script"] for c in calls))
         self.assertEqual(
             self.configurations,
@@ -285,10 +277,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_tests_do_not_build_unselected_packages(self):
         calls = self.calls(["doc/index.md"], "test")
-        self.assertEqual(
-            calls[1:],
-            [["bun", "run", "--parallel", "--filter=docs", "--elide-lines=0", "test"]],
-        )
+        self.assertEqual(calls[1:], [["bun", "run", "test", "doc"]])
         # Only a change to the selector's own tooling, which selects everything, tests it.
         self.assertIn(["python3", "sh/js/playwright.test.py"], self.calls(None, "test"))
 
@@ -311,29 +300,24 @@ class SelectionTest(unittest.TestCase):
         self.packages["js/core"]["scripts"]["release"] = "bun ../common/release.ts"
         self.write()
         check_calls = self.calls(["js/libav/build.ts"], "check")
-        self.assertIn(
-            [
-                "bun",
-                "run",
-                "--parallel",
-                "--filter=@example/core",
-                "--filter=@example/view",
-                "--filter=@moq/libav",
-                "--filter=docs",
-                "--elide-lines=0",
-                "check",
-            ],
-            check_calls,
+        self.assertEqual(
+            sorted(c[-1] for c in check_calls if c[:3] == ["bun", "run", "check"]),
+            ["doc", "js/core", "js/libav", "js/view"],
         )
-        build_calls = [c for c in check_calls if c[:2] == ["bun", "run"] and c[-1] == "build"]
+        build_calls = [c for c in check_calls if c[:3] == ["bun", "run", "build"]]
         self.assertTrue(build_calls)
-        self.assertFalse(any("--filter=@moq/libav" in c for c in build_calls), build_calls)
+        self.assertFalse(any("js/libav" in c for c in build_calls), build_calls)
         # Runtime closure for unselected deps must also reuse the install-built libav artifact.
         dep_calls = self.calls(["js/core/src/index.ts"], "check")
         self.assertIn(["node", "sh/js/dist-imports.test.mjs", "js/core"], dep_calls)
-        dep_builds = [c for c in dep_calls if c[:2] == ["bun", "run"] and c[-1] == "build"]
+        dep_builds = [c for c in dep_calls if c[:3] == ["bun", "run", "build"]]
         self.assertTrue(dep_builds)
-        self.assertFalse(any("--filter=@moq/libav" in c for c in dep_builds), dep_builds)
+        self.assertFalse(any("js/libav" in c for c in dep_builds), dep_builds)
+
+    def test_a_failed_script_fails_the_run_after_the_others_finish(self):
+        # Both failures are named, so neither stopped the other.
+        with self.assertRaisesRegex(RuntimeError, "^js: test failed in browser docs$"):
+            self.calls(None, "test", failing={("test", "test/browser"), ("test", "doc")})
 
     def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
         self.packages["doc"]["name"] = selector.SITE
@@ -350,7 +334,7 @@ class SelectionTest(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(body)
         subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
-        build = ["bun", "run", "--parallel", f"--filter={selector.SITE}", "--elide-lines=0", "build"]
+        build = ["bun", "run", "build", "doc"]
 
         def builds(paths, **kwargs):
             return build in self.calls(paths, **kwargs)
