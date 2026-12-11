@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Coverage-guided fuzzing: sh/rs/fuzz.sh [--minimize] TARGET [ARGS...]
 #
-# TARGET names a file in some crate's fuzz/fuzz_targets/, such as moq-net's lite or
+# TARGET names a shim in fuzz/fuzz_targets/<crate>/, such as moq-net's lite or
 # moq-mux's fmp4; names are unique across crates, since fuzz/Cargo.toml builds them all
 # as one package. ARGS pass to `cargo fuzz run`, so
 # `just rs fuzz lite -- -max_total_time=300` bounds a run.
@@ -24,15 +24,15 @@ target=${1:?usage: sh/rs/fuzz.sh [--minimize] TARGET [ARGS...]}
 shift
 
 shopt -s nullglob
-shims=(rs/*/fuzz/fuzz_targets/"$target".rs)
+shims=(fuzz/fuzz_targets/*/"$target".rs)
 shopt -u nullglob
 if [[ ${#shims[@]} -ne 1 ]]; then
     echo "rs: expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
     exit 1
 fi
-# The crate directory is named after its crate. Nightly's fuzz job finds the corpus
+# The shim's directory is named after its crate. Nightly's fuzz job finds the corpus
 # directory to cache the same way (.github/workflows/nightly.yml, Locate corpus).
-crate=$(basename "$(dirname "$(dirname "$(dirname "${shims[0]}")")")")
+crate=$(basename "$(dirname "${shims[0]}")")
 dir=rs/$crate/fuzz
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then

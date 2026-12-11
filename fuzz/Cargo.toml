@@ -7,9 +7,9 @@
 # dependencies resolve exactly as the root workspace pins them.
 #
 # One package, so every target shares one feature-unified build of the instrumented crates.
-# Each target body lives in its crate's `fuzz` module, where the crate's own tests replay the
-# committed regressions on stable. The one-line shims, regressions, and corpora sit beside it
-# in `rs/<crate>/fuzz/`. Cargo's default release profile is deliberate: the root's fat LTO
+# Each target is a shim in `fuzz_targets/<crate>/` calling a body in that crate's `fuzz`
+# module, where the crate's own tests replay the regressions committed under
+# `rs/<crate>/fuzz/`. Its corpus and seeds are kept there too. Cargo's default release profile is deliberate: the root's fat LTO
 # drops the sanitizer-coverage globals ASan references, and its stripping hides symbols.
 [package]
 name = "moq-fuzz"
@@ -26,231 +26,231 @@ cargo-fuzz = true
 
 [[bin]]
 name = "packet"
-path = "../rs/kuic/fuzz/fuzz_targets/packet.rs"
+path = "fuzz_targets/kuic/packet.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "params"
-path = "../rs/kuic/fuzz/fuzz_targets/params.rs"
+path = "fuzz_targets/kuic/params.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "streamid"
-path = "../rs/kuic/fuzz/fuzz_targets/streamid.rs"
+path = "fuzz_targets/kuic/streamid.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "streams"
-path = "../rs/kuic/fuzz/fuzz_targets/streams.rs"
+path = "fuzz_targets/kuic/streams.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "frame"
-path = "../rs/kuic/fuzz/fuzz_targets/frame.rs"
+path = "fuzz_targets/kuic/frame.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "connection"
-path = "../rs/kuic/fuzz/fuzz_targets/connection.rs"
+path = "fuzz_targets/kuic/connection.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "endpoint"
-path = "../rs/kuic/fuzz/fuzz_targets/endpoint.rs"
+path = "fuzz_targets/kuic/endpoint.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "mux_wire"
-path = "../rs/kuic/fuzz/fuzz_targets/mux_wire.rs"
+path = "fuzz_targets/kuic/mux_wire.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "sock_cmsg"
-path = "../rs/kuic-sock/fuzz/fuzz_targets/sock_cmsg.rs"
+path = "fuzz_targets/kuic-sock/sock_cmsg.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "archive"
-path = "../rs/moq-archive/fuzz/fuzz_targets/archive.rs"
+path = "fuzz_targets/moq-archive/archive.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "token"
-path = "../rs/moq-auth/fuzz/fuzz_targets/token.rs"
+path = "fuzz_targets/moq-auth/token.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "jwk"
-path = "../rs/moq-auth/fuzz/fuzz_targets/jwk.rs"
+path = "fuzz_targets/moq-auth/jwk.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "fmp4"
-path = "../rs/moq-mux/fuzz/fuzz_targets/fmp4.rs"
+path = "fuzz_targets/moq-mux/fmp4.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "mp4"
-path = "../rs/moq-mux/fuzz/fuzz_targets/mp4.rs"
+path = "fuzz_targets/moq-mux/mp4.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "mkv"
-path = "../rs/moq-mux/fuzz/fuzz_targets/mkv.rs"
+path = "fuzz_targets/moq-mux/mkv.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "ts"
-path = "../rs/moq-mux/fuzz/fuzz_targets/ts.rs"
+path = "fuzz_targets/moq-mux/ts.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "flv"
-path = "../rs/moq-mux/fuzz/fuzz_targets/flv.rs"
+path = "fuzz_targets/moq-mux/flv.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "cmaf"
-path = "../rs/moq-mux/fuzz/fuzz_targets/cmaf.rs"
+path = "fuzz_targets/moq-mux/cmaf.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "annexb"
-path = "../rs/moq-mux/fuzz/fuzz_targets/annexb.rs"
+path = "fuzz_targets/moq-mux/annexb.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "catalog"
-path = "../rs/moq-mux/fuzz/fuzz_targets/catalog.rs"
+path = "fuzz_targets/moq-mux/catalog.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "mp4_repair"
-path = "../rs/moq-mux/fuzz/fuzz_targets/mp4_repair.rs"
+path = "fuzz_targets/moq-mux/mp4_repair.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "loc"
-path = "../rs/moq-mux/fuzz/fuzz_targets/loc.rs"
+path = "fuzz_targets/moq-mux/loc.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "lite"
-path = "../rs/moq-net/fuzz/fuzz_targets/lite.rs"
+path = "fuzz_targets/moq-net/lite.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "announce"
-path = "../rs/moq-net/fuzz/fuzz_targets/announce.rs"
+path = "fuzz_targets/moq-net/announce.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "ietf"
-path = "../rs/moq-net/fuzz/fuzz_targets/ietf.rs"
+path = "fuzz_targets/moq-net/ietf.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "varint"
-path = "../rs/moq-net/fuzz/fuzz_targets/varint.rs"
+path = "fuzz_targets/moq-net/varint.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "path"
-path = "../rs/moq-net/fuzz/fuzz_targets/path.rs"
+path = "fuzz_targets/moq-net/path.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "ingest"
-path = "../rs/moq-net/fuzz/fuzz_targets/ingest.rs"
+path = "fuzz_targets/moq-net/ingest.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "request"
-path = "../rs/moq-net/fuzz/fuzz_targets/request.rs"
+path = "fuzz_targets/moq-net/request.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "session_lite"
-path = "../rs/moq-net/fuzz/fuzz_targets/session_lite.rs"
+path = "fuzz_targets/moq-net/session_lite.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "session_ietf"
-path = "../rs/moq-net/fuzz/fuzz_targets/session_ietf.rs"
+path = "fuzz_targets/moq-net/session_ietf.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "uring_cmsg"
-path = "../rs/moq-uring/fuzz/fuzz_targets/uring_cmsg.rs"
+path = "fuzz_targets/moq-uring/uring_cmsg.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
 name = "qmux"
-path = "../rs/qmux/fuzz/fuzz_targets/qmux.rs"
+path = "fuzz_targets/qmux/qmux.rs"
 test = false
 doc = false
 bench = false

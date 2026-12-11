@@ -1094,12 +1094,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           shopt -s nullglob
-          shims=(rs/*/fuzz/fuzz_targets/"$TARGET".rs)
+          shims=(fuzz/fuzz_targets/*/"$TARGET".rs)
           if [[ ${#shims[@]} -ne 1 ]]; then
             echo "::error::expected one fuzz target named $TARGET, found ${#shims[@]}"
             exit 1
           fi
-          echo "path=${shims[0]%/fuzz_targets/*}/corpus/$TARGET" >> "$GITHUB_OUTPUT"
+          crate=$(basename "$(dirname "${shims[0]}")")
+          echo "path=rs/$crate/fuzz/corpus/$TARGET" >> "$GITHUB_OUTPUT"
       - name: Restore corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -16,7 +16,7 @@ Linux, as the crate does.
 
 ## How it fits together
 
-The target body is not in `fuzz_targets/`; it is in `moq-uring`'s `udp::fuzz` module
+The target body is not in its shim in `fuzz/fuzz_targets/moq-uring/`; it is in `moq-uring`'s `udp::fuzz` module
 (`src/udp/fuzz.rs`), because the walk is private, and so `just check` replays it on the
 pinned stable toolchain and `just rs miri` runs its seeds under Miri.
 

@@ -5,10 +5,7 @@
 exclude = ["rs/moq-loc", "rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
-members = [
-    "rs/*",
-    "rs/kio/macros",
-]
+members = ["rs/*", "rs/kio/macros"]
 default-members = [
     "rs/kio",
     "rs/kio/macros",

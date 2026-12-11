@@ -100,30 +100,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "kuic-fuzz" = rec {
-      packageId = "kuic-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kuic-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "kuic-sock" = rec {
       packageId = "kuic-sock";
       build = internal.buildRustCrateWithFeatures {
         packageId = "kuic-sock";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "kuic-sock-fuzz" = rec {
-      packageId = "kuic-sock-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "kuic-sock-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -150,16 +130,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-archive-fuzz" = rec {
-      packageId = "moq-archive-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-archive-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-audio" = rec {
       packageId = "moq-audio";
       build = internal.buildRustCrateWithFeatures {
@@ -174,16 +144,6 @@ rec {
       packageId = "moq-auth";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-auth";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-auth-fuzz" = rec {
-      packageId = "moq-auth-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-auth-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -310,30 +270,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-mux-fuzz" = rec {
-      packageId = "moq-mux-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-mux-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-net" = rec {
       packageId = "moq-net";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-net";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-net-fuzz" = rec {
-      packageId = "moq-net-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-net-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -450,16 +390,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-uring-fuzz" = rec {
-      packageId = "moq-uring-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-uring-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-video" = rec {
       packageId = "moq-video";
       build = internal.buildRustCrateWithFeatures {
@@ -484,16 +414,6 @@ rec {
       packageId = "qmux 0.8.0";
       build = internal.buildRustCrateWithFeatures {
         packageId = "qmux 0.8.0";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "qmux-fuzz" = rec {
-      packageId = "qmux-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "qmux-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -16249,70 +16169,6 @@ rec {
           "sim"
         ];
       };
-      "kuic-fuzz" = rec {
-        crateName = "kuic-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "connection";
-            path = "fuzz_targets/connection.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "endpoint";
-            path = "fuzz_targets/endpoint.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "frame";
-            path = "fuzz_targets/frame.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mux_wire";
-            path = "fuzz_targets/mux_wire.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "packet";
-            path = "fuzz_targets/packet.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "params";
-            path = "fuzz_targets/params.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "streamid";
-            path = "fuzz_targets/streamid.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "streams";
-            path = "fuzz_targets/streams.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./kuic/fuzz;
-        };
-        dependencies = [
-          {
-            name = "kuic";
-            packageId = "kuic";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-        ];
-
-      };
       "kuic-sock" = rec {
         crateName = "kuic-sock";
         version = "0.1.0";
@@ -16414,34 +16270,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "fuzz" ];
       };
-      "kuic-sock-fuzz" = rec {
-        crateName = "kuic-sock-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "sock_cmsg";
-            path = "fuzz_targets/sock_cmsg.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./kuic-sock/fuzz;
-        };
-        dependencies = [
-          {
-            name = "kuic-sock";
-            packageId = "kuic-sock";
-            features = [ "fuzz" ];
-          }
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-        ];
-
-      };
       "lazy_static" = rec {
         crateName = "lazy_static";
         version = "1.5.1";
@@ -16539,37 +16367,6 @@ rec {
         features = {
         };
         resolvedDefaultFeatures = [ "expose-hacl" ];
-      };
-      "libfuzzer-sys" = rec {
-        crateName = "libfuzzer-sys";
-        version = "0.4.13";
-        edition = "2018";
-        sha256 = "1li9z5q55wi81zzyifm7a4rw1xvcclsnqsqbkbvrk86bl50jzzd9";
-        libName = "libfuzzer_sys";
-        authors = [
-          "The rust-fuzz Project Developers"
-        ];
-        dependencies = [
-          {
-            name = "arbitrary";
-            packageId = "arbitrary";
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "cc";
-            packageId = "cc";
-            features = [ "parallel" ];
-          }
-        ];
-        features = {
-          "arbitrary-derive" = [ "arbitrary/derive" ];
-          "default" = [ "link_libfuzzer" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "link_libfuzzer"
-        ];
       };
       "libloading 0.8.9" = rec {
         crateName = "libloading";
@@ -17835,34 +17632,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "fuzz" ];
       };
-      "moq-archive-fuzz" = rec {
-        crateName = "moq-archive-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "archive";
-            path = "fuzz_targets/archive.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-archive/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-archive";
-            packageId = "moq-archive";
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-audio" = rec {
         crateName = "moq-audio";
         version = "0.22.0";
@@ -18444,39 +18213,6 @@ rec {
           "serve"
           "test-support"
         ];
-      };
-      "moq-auth-fuzz" = rec {
-        crateName = "moq-auth-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "jwk";
-            path = "fuzz_targets/jwk.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "token";
-            path = "fuzz_targets/token.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-auth/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-auth";
-            packageId = "moq-auth";
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-bench" = rec {
         crateName = "moq-bench";
@@ -20177,79 +19913,6 @@ rec {
           "fuzz"
         ];
       };
-      "moq-mux-fuzz" = rec {
-        crateName = "moq-mux-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "annexb";
-            path = "fuzz_targets/annexb.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "catalog";
-            path = "fuzz_targets/catalog.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "cmaf";
-            path = "fuzz_targets/cmaf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "flv";
-            path = "fuzz_targets/flv.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "fmp4";
-            path = "fuzz_targets/fmp4.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "loc";
-            path = "fuzz_targets/loc.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mkv";
-            path = "fuzz_targets/mkv.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mp4";
-            path = "fuzz_targets/mp4.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "mp4_repair";
-            path = "fuzz_targets/mp4_repair.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ts";
-            path = "fuzz_targets/ts.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-mux/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-mux";
-            packageId = "moq-mux";
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-net" = rec {
         crateName = "moq-net";
         version = "0.22.0";
@@ -20422,74 +20085,6 @@ rec {
           "fuzz"
           "test-support"
         ];
-      };
-      "moq-net-fuzz" = rec {
-        crateName = "moq-net-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "announce";
-            path = "fuzz_targets/announce.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ietf";
-            path = "fuzz_targets/ietf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "ingest";
-            path = "fuzz_targets/ingest.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "lite";
-            path = "fuzz_targets/lite.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "path";
-            path = "fuzz_targets/path.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "request";
-            path = "fuzz_targets/request.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "session_ietf";
-            path = "fuzz_targets/session_ietf.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "session_lite";
-            path = "fuzz_targets/session_lite.rs";
-            requiredFeatures = [ ];
-          }
-          {
-            name = "varint";
-            path = "fuzz_targets/varint.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-net/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-net-tests" = rec {
         crateName = "moq-net-tests";
@@ -22371,35 +21966,6 @@ rec {
           "fuzz"
           "quic"
         ];
-      };
-      "moq-uring-fuzz" = rec {
-        crateName = "moq-uring-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "uring_cmsg";
-            path = "fuzz_targets/uring_cmsg.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./moq-uring/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-uring";
-            packageId = "moq-uring";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "moq-video" = rec {
         crateName = "moq-video";
@@ -41608,35 +41174,6 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "qmux-fuzz" = rec {
-        crateName = "qmux-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "qmux";
-            path = "fuzz_targets/qmux.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ./qmux/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "qmux";
-            packageId = "qmux 0.8.0";
-            usesDefaultFeatures = false;
-            features = [ "fuzz" ];
-          }
-        ];
-
       };
       "quick-xml 0.41.0" = rec {
         crateName = "quick-xml";

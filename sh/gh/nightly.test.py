@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import tomllib
 import unittest
 from pathlib import Path
 
@@ -449,7 +448,7 @@ class FuzzTest(unittest.TestCase):
             script = root / "sh/rs/fuzz.sh"
             script.parent.mkdir(parents=True)
             shutil.copy(ROOT / "sh/rs/fuzz.sh", script)
-            target = root / "rs/moq-net/fuzz/fuzz_targets/lite.rs"
+            target = root / "fuzz/fuzz_targets/moq-net/lite.rs"
             target.parent.mkdir(parents=True)
             target.touch()
             corpus = root / "rs/moq-net/fuzz/corpus/lite"
@@ -459,7 +458,6 @@ class FuzzTest(unittest.TestCase):
             seeds.mkdir(parents=True)
             (seeds / "generated").write_bytes(b"generated seed")
             (root / "Cargo.lock").write_text("root lockfile")
-            (root / "fuzz").mkdir()
             (root / "fuzz/Cargo.lock").write_text("stale lockfile")
             binary = root / "bin"
             binary.mkdir()
@@ -504,8 +502,7 @@ class FuzzTest(unittest.TestCase):
             [
                 "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features fuzz --example fuzz-seeds -- "
                 "rs/moq-net/fuzz/seeds",
-                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite "
-                "-- -runs=2",
+                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
             ],
         )
 
@@ -518,7 +515,7 @@ class FuzzTest(unittest.TestCase):
         # sh/rs/fuzz.sh finds a target by its shim; cargo-fuzz builds it by its `[[bin]]`.
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text())
         bins = {(target["name"], (ROOT / "fuzz" / target["path"]).resolve()) for target in manifest["bin"]}
-        shims = {(shim.stem, shim.resolve()) for shim in ROOT.glob("rs/*/fuzz/fuzz_targets/*.rs")}
+        shims = {(shim.stem, shim.resolve()) for shim in ROOT.glob("fuzz/fuzz_targets/*/*.rs")}
         self.assertGreater(len(shims), 1)
         self.assertEqual(bins, shims)
 

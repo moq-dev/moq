@@ -27,8 +27,8 @@ corpus and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target bodies are not in `fuzz_targets/`; they are in `moq-net`'s `fuzz`
-module (`src/fuzz.rs`), and the files here are one-line shims. Two reasons:
+The target bodies are not in the shims in `fuzz/fuzz_targets/moq-net/`; they are in `moq-net`'s `fuzz`
+module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 
 - `lite` and `ietf` are private modules, so an outside crate cannot reach a single
   decoder.

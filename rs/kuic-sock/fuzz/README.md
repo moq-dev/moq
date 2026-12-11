@@ -16,7 +16,7 @@ Linux.
 
 ## How it fits together
 
-The target body is not in `fuzz_targets/`; it is in `kuic-sock`'s `udp::fuzz` module
+The target body is not in its shim in `fuzz/fuzz_targets/kuic-sock/`; it is in `kuic-sock`'s `udp::fuzz` module
 (`src/udp/fuzz.rs`), because the walk is private, and so `just check` replays it on the
 pinned stable toolchain and `just rs miri` runs its seeds under Miri. moq-uring's
 `uring_cmsg` target reads the same input format through `udp::fuzz::Control`. See
