@@ -147,7 +147,8 @@ impl<R: Incoming> Serving<R> {
 		self
 	}
 
-	/// See [`Connection::run`].
+	/// See [`Connection::run`]; the tokio path takes [`run_tokio`] instead.
+	#[cfg(any(uring, feature = "test-support"))]
 	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
 		let (lifecycle, shared, start) = self.begin();
 		lifecycle.start_then_serve(shared, start)
