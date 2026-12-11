@@ -55,7 +55,6 @@ runs:
         MBX_HTTP_RETRIES: "6"
       with:
         auth: oidc
-        mbx-version: 2.0.0
 
     # Kixel Quest picks the mode, so a job that must not publish lowers it here.
     # A writer also needs Git history: a Cargo.lock change starts a new task
