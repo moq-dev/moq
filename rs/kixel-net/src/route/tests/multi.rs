@@ -63,16 +63,14 @@ pub(super) fn started(id: Id) -> (Id, u64) {
 
 /// One node on a route's path, and the session it learned the route on. The
 /// forwarding node a route leads to names itself with session 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(test, derive(Hash))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Hop {
 	pub node: Id,
 	pub session: u64,
 }
 
 /// What a route says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(Hash))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Offer {
 	/// Every node it crossed, the forwarding node it leads to first and the sender last.
 	pub path: Vec<Hop>,
@@ -187,8 +185,7 @@ pub(super) fn floor_of(tune: Tune, hop: Hop, far: Id) -> ((Id, Id), (u64, u64)) 
 }
 
 /// A claim as a forwarding node announces it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(Hash))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Claim {
 	/// From the announcing node to the publisher: 0 for its own endpoint.
 	pub cost: Metric,
@@ -229,8 +226,7 @@ pub(super) enum Msg {
 }
 
 /// What a neighbour is to this node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(Hash))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Role {
 	/// A forwarding node trusted with the whole tree: routes are exchanged.
 	Routing,

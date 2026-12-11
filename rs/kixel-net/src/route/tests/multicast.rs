@@ -779,7 +779,9 @@ fn the_router_settles_after_churn() {
 
 /// Every failure on every shape of the bake-off: it settles, every relay with a path
 /// routes to its publisher, no reader sees an end the publisher never made or a life it
-/// had seen end, and nothing waits on another node once it settles.
+/// had seen end, nothing waits on another node once it settles, and a failure that brings
+/// nothing back never shows a reader a claim start again (the gate's only check that the
+/// debounce outlasts a failure).
 #[test]
 fn the_router_carries_every_failure_on_every_shape() {
 	carries(Arm::RELAY, 9);

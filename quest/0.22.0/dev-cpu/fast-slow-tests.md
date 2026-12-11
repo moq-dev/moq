@@ -4,7 +4,7 @@
 
 Settle, and then carry out, how the CPU-bound exhaustive tests that still dominate PR-gate test-slot time get faster without shrinking what they explore: `kixel-net` `route::tests::multicast_search::*` (triangle about 4.8 s, shared hop about 1.9 s), `moq-net` `publisher_accounting::parity::*` (about 21 CPU-s over five tests), and `mesh_sweep::*` (about 8 CPU-s).
 
-Non-goals: weakening exhaustive search bounds or moving PR-gate invariants to Nightly; pruning `rs/moq-net` test volume (owned by [prune-tests/moq-net](/quest/0.22.0/prune-tests/moq-net.md)).
+Non-goals: weakening exhaustive search bounds or moving PR-gate invariants to Nightly.
 
 ## Plan
 
@@ -17,12 +17,13 @@ Non-goals: weakening exhaustive search bounds or moving PR-gate invariants to Ni
 ## Waiting
 
 - Maintainer: The exhaustive `kixel-net` and `moq-net` explorers spend most of their time in `-O0` std generics, and optimizing those in-tree crates costs more compile than it saves on every gate run that tests them. How should this quest continue?
-  - Accept the current cost and delete this quest (Recommended) - the waits and waste are gone; swole test caching and the `moq-net` pruning quest cover the rest without a compile-time trade
+  - Accept the current cost and delete this quest (Recommended) - the waits and waste are gone, and [swole test caching](/quest/0.22.0/swole-test-rollout.md) skips these tests on every run that leaves their crates unchanged, with no compile-time trade
   - Optimize `kixel-net` (and `moq-net`) in the test profile at `opt-level = 1` - the explorers get about 2x faster, every edit to those crates rebuilds about 6x slower
   - Run the explorers in a separate optimized build in the gate - the tests get about 5x faster, the gate compiles `kixel-net` and `moq-net` a second time
 
 ## Related
 
 - [Cut development and merge-queue CPU 10x](/quest/0.22.0/dev-cpu/README.md) - parent epic
-- [Prune and consolidate rs/moq-net unit and integration tests](/quest/0.22.0/prune-tests/moq-net.md) - owns pruning `publisher_accounting` and `mesh_sweep`
+- [Prune and consolidate rs/moq-net unit and integration tests](/quest/0.22.0/prune-tests/moq-net.md) - prunes `moq-net` test volume, though not its `kla` proofs
+- [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - skips unchanged test binaries
 - [Let the moq-gst redial tests skip real reconnect backoff](/quest/0.22.0/dev-cpu/gst-redial-backoff.md) - the moq-gst redial tests' real backoff waits
