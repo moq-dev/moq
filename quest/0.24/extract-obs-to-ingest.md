@@ -13,6 +13,7 @@ Decided 2026-12-11 (maintainer, `/quest-plan` repository organization): ✅ comb
 Steps:
 
 - Confirm `moq-dev/ingest` has adopted the OBS plugin ([moq-dev/moq-ingest#3](https://github.com/moq-dev/moq-ingest/issues/3)), builds against published `cpp-v*` (`moq-cpp`) archives on Linux, macOS, and Windows, and passes unit tests and release dry-runs.
+- Update `@moq/obs` (`js/obs/src/obs.ts`, its tests, and docs): repoint the missing-plugin diagnostic from `moq-dev/moq` to `moq-dev/ingest`'s install/release page for current downloads and OBS version requirements instead of keeping an unvalidated `PLUGIN_OBS` pin after `sh/obs/check.sh` is deleted.
 - Delete `obs/` (or `cpp/obs/`), `sh/obs/`, `.github/workflows/obs.yml`, and the OBS build/release jobs from `.github/workflows/release-cpp.yml` and `.github/workflows/nightly.yml`.
 - Remove `obs-headers`, `obs-linked-version`, `obsDeps`, and `legacyPackages.obs` from `flake.nix` (keeping `clang-tools` if `sdk/c` and `sdk/cpp` still format with `clang-format`), and remove `obs` / `obs_compile` modules from `sh/dispatch.sh` / `quest.toml` and `mod obs` from `justfile`.
 - Remove `"obs"` from `sh/version.py` / `sdk/manifest.toml` and update `RELEASE.md`, `doc/bin/obs.md`, and `doc/setup/repository.md` to point to `moq-dev/ingest`.

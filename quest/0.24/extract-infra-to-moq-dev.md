@@ -13,8 +13,8 @@ Decided 2026-12-11 (maintainer, `/quest-plan` repository organization): ✅ move
 Steps:
 
 - Confirm `moq-dev/moq.dev` has adopted `apt`, `rpm`, `go`, `maven`, `moq-sh`, and `corpus` ([moq-dev/moq.dev#347](https://github.com/moq-dev/moq.dev/issues/347)) and live domains deploy cleanly from `moq-dev/moq.dev`.
-- Update `moq`'s release workflows (`apt-repo.yml`, `rpm-repo.yml`, `release-kt-*.yml`, `moq-sh.yml`, `video.yml`) to invoke the minimal upload/dispatch interface provided by `moq-dev/moq.dev` (or inline the thin artifact upload calls without Worker code in `moq`).
-- Delete `infra/`, `mod infra` in `justfile`, `sh/js/workers.sh`, and the `workers` / `moq_sh` modules in `sh/dispatch.sh` / `quest.toml`.
+- Update `moq`'s release workflows and publishers (`apt-repo.yml`, `rpm-repo.yml`, `release-kt-*.yml`, `moq-sh.yml`, `video.yml`, and `sh/go/publish-ffi.sh` / `just go publish-ffi`, including its `--dry-run` path which currently resolves `infra/go` before checking `--dry-run`) to use the minimal publish/dispatch interface provided by `moq-dev/moq.dev` (or inline thin upload calls without Worker code in `moq`). Verify both `publish-ffi --dry-run` and that a newly published Go FFI version resolves through `go.moq.dev` before deleting `infra/go/`.
+- Delete `infra/`, `mod infra` in `justfile`, `sh/js/workers.sh` (keeping `demo/pub`'s Worker check covered), and the `workers` / `moq_sh` modules in `sh/dispatch.sh` / `quest.toml`.
 - Update `doc/setup/repository.md`, `README.md`, and `.github/workflows/` references.
 - Verify with `just ci`.
 

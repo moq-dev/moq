@@ -15,7 +15,7 @@ Today `pyproject.toml` lives at the repository root primarily so `maturin` can p
 Steps:
 
 - Move root `pyproject.toml` and `uv.lock` into `sdk/py/pyproject.toml` and `sdk/py/uv.lock` (moving Ruff repo-wide formatting config to `ruff.toml` or keeping `[tool.ruff]` explicit for repo Python scripts).
-- Update `uv` invocations in `tools/xtask`, `sdk/justfile`, `quest.toml` / `sh/`, and `.github/workflows/` to pass `--project sdk/py` (or run from `sdk/py`).
+- Update `uv` invocations in `rs/xtask`, `sdk/justfile`, `quest.toml` / `sh/`, and `.github/workflows/` to pass `--project sdk/py` (or run from `sdk/py`).
 - Verify `just sdk check --lang py`, `ruff check`, and `just ci`.
 
 Public API: none. Wire: none.

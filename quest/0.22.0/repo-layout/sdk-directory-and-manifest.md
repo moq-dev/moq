@@ -15,14 +15,14 @@ Steps:
 1. **Move binding directories**:
    - `c/moq/` -> `sdk/c/`
    - `cpp/moq/` -> `sdk/cpp/` (and move `cpp/obs/` -> `obs/` so `cpp/` is removed and `sdk/cpp/` has zero OBS coupling; move `cpp/obs/.clang-format` to root `.clang-format` so `sdk/c`, `sdk/cpp`, and `obs/` all share it cleanly)
-   - `go/` -> `sdk/go/` (preserving Go mirror staging into `moq-dev/moq-go` and `moq-dev/moq-go-ffi`)
+   - `go/` -> `sdk/go/` (preserving Go import paths and whichever Go publisher is active when this lands, whether `go.moq.dev` or mirror staging)
    - `kt/` -> `sdk/kt/`
-   - `py/` -> `sdk/py/` (updating `pyproject.toml`'s `python-source` and `[tool.uv.workspace]` members until [py-manifest-into-sdk](/quest/0.24/py-manifest-into-sdk.md) moves the root manifest too)
+   - `py/` -> `sdk/py/` (updating every `py/` path in root `pyproject.toml`: `readme`, `python-source`, `[tool.uv.workspace]` `members`, and `[tool.pyright]` `include` and `extraPaths`, until [py-manifest-into-sdk](/quest/0.24/py-manifest-into-sdk.md) moves the root manifest too)
    - `swift/` -> `sdk/swift/` (preserving Swift mirror staging into `moq-dev/moq-swift` and `moq-dev/moq-swift-ffi`)
-2. **Add `sdk/manifest.toml` and wire `tools/xtask sdk`**:
+2. **Add `sdk/manifest.toml` and wire `rs/xtask sdk`**:
    - Declare each SDK's directory, version file/pattern, FFI dependency constraint pattern, doc-sample runner, in-process FFI bench command, and release target matrix in `sdk/manifest.toml`.
-   - Drive `just sdk check|fix|bench|package|version [--lang ...]` through `tools/xtask` reading `sdk/manifest.toml`, deleting per-language boilerplate scripts under `sh/{c,cpp,go,kt,py,swift}/` that duplicate the same flow.
-   - Parameterize duplicated `release-*-ffi.yml` / `release-<lang>*.yml` wrapper steps via reusable workflow templates where not already scheduled for replacement by `rust2-ffi`'s `release.yml` (`ffi-exporter`).
+   - Drive `just sdk check|fix|bench|package [--lang ...]` through `rs/xtask` reading `sdk/manifest.toml`, deleting per-language boilerplate scripts under `sh/{c,cpp,go,kt,py,swift}/` that duplicate the same flow.
+   - Parameterize duplicated `release-*-ffi.yml` / `release-<lang>*.yml` wrapper steps via reusable workflow templates only where not already scheduled for replacement by `rust2-ffi`'s `release.yml` (`ffi-exporter`).
 3. **Update references**:
    - Update `justfile`, `sdk/justfile`, `quest.toml` / `sh/dispatch.sh`, `.github/workflows/`, `.github/ffi.md`, `test/interop/`, `RELEASE.md`, `AGENTS.md`, `doc/setup/repository.md`, and `doc/lib/`.
    - Note: keep Go/Swift mirror publishing paths and published package names unchanged so downstream consumers see zero breaking change.
@@ -33,7 +33,7 @@ Public API: none (all published package names, import paths, and mirror repo lay
 ## Required
 
 - [Delete experimental Dart and Flutter bindings](/quest/0.22.0/delete-dart.md) - removes `dart/` first so it is not moved under `sdk/`
-- [Add targeted Rust xtask for shared relay harness and slim justfiles](/quest/0.22.0/repo-layout/xtask-harness-and-justfiles.md) - provides `tools/xtask` that reads `sdk/manifest.toml`
+- [Add targeted Rust xtask for shared relay harness and slim justfiles](/quest/0.22.0/repo-layout/xtask-harness-and-justfiles.md) - provides `rs/xtask` that reads `sdk/manifest.toml`
 
 ## Related
 
