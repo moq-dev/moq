@@ -22,7 +22,6 @@ match CI. `just check` and `just fix` refuse to run outside it; set
 | `just fix --all`, `just check --all` | The same, over every package. |
 | `just api-diff` | Diff every published API against its last release, the JS reports against ones rendered from `origin/release`. `release`'s merge queue runs it with `--deny`, which fails a backport on any break. |
 | `just pub bbb <url>` | Publish Big Buck Bunny (also `tos`, `clock`, `gst`, `hls`). |
-| `just sub gst bbb <url>` | Play a broadcast through GStreamer. |
 | `just relay` | Run a local relay on its own. |
 | `just boy` | Run the [MoQ Boy](/bin/demo) demo. |
 
