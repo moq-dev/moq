@@ -1743,7 +1743,7 @@ mod tests {
 
 		// An accept parked as a session's reader keeps one, as moq-net does.
 		let parked = server.clone();
-		let _accepting = tokio::spawn(async move {
+		let _accepting = crate::runtime::spawn(async move {
 			let mut held = Vec::new();
 			while let Ok(recv) = parked.accept_uni().await {
 				held.push(recv);

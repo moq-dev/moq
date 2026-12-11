@@ -242,7 +242,7 @@ mod tests {
 
 		assert_eq!(listener.get_local_addr().unwrap().0, addr);
 
-		let connect = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+		let connect = crate::task::spawn(async move { TcpStream::connect(addr).await.unwrap() });
 		let (accepted, peer) = listener.accept_stream().await.unwrap();
 		let client = connect.await.unwrap();
 

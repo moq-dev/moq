@@ -817,7 +817,7 @@ mod tests {
 		let peer = server.local_addr().unwrap();
 		let origin = crate::origin::spawn();
 		let server_origin = origin.clone();
-		let accepted = tokio::spawn(async move {
+		let accepted = crate::runtime::spawn(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.path(), "/room");
 			assert_eq!(request.query(), Some("jwt=secret"));
@@ -1201,7 +1201,7 @@ tls.insecure = true
 
 		let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
 		let ws_port = listener.local_addr().unwrap().port();
-		let forbid = tokio::spawn(async move {
+		let forbid = crate::runtime::spawn(async move {
 			let (mut stream, _) = listener.accept().await?;
 			let mut buf = [0; 1024];
 			let _ = stream.read(&mut buf).await?;
@@ -1219,7 +1219,7 @@ tls.insecure = true
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let quic_port = server.local_addr().unwrap().port();
 		let origin = crate::origin::spawn();
-		let accepted = tokio::spawn(async move {
+		let accepted = crate::runtime::spawn(async move {
 			let request = server.accept().await.expect("no incoming connection");
 			request
 				.with_publisher(&origin)
@@ -1286,7 +1286,7 @@ tls.insecure = true
 			.expect("failed to bind WebSocket listener");
 		let ws_port = ws_listener.local_addr().expect("failed to get ws addr").port();
 		let (connected, quic_connected) = tokio::sync::oneshot::channel();
-		let websocket_handle = tokio::spawn(async move {
+		let websocket_handle = crate::runtime::spawn(async move {
 			quic_connected.await.expect("QUIC connected");
 			ws_listener.accept().await
 		});
@@ -1315,7 +1315,7 @@ tls.insecure = true
 		// Keep this aligned with the newest default Lite version, as in tests/integration/broadcast.rs.
 		let expected_version: moq_net::Version = "moq-lite-07".parse().expect("invalid version");
 
-		let server_handle = tokio::spawn(async move {
+		let server_handle = crate::runtime::spawn(async move {
 			let request = server.accept().await.expect("no incoming connection");
 			assert_eq!(
 				request.transport(),

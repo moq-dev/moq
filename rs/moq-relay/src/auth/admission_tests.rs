@@ -14,7 +14,7 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	let mut grant = Grant::new(prefixes(&["media"]), prefixes(&["watch"]));
 	grant.root = Some("canonical".into());
 	grant.tier = Some("gateway".into());
-	let decider = tokio::spawn(async move {
+	let decider = crate::task::spawn(async move {
 		let admission = admissions.next().await.expect("gateway asks to connect");
 		assert_eq!(admission.request.transport, Transport::Rtmp);
 		let (producer, consumer) = lease::Producer::new(grant);
@@ -44,7 +44,7 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 async fn a_gateway_role_without_scope_is_forbidden() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	tokio::spawn(async move {
+	crate::task::spawn(async move {
 		let admission = admissions.next().await.unwrap();
 		admission.grant(lease::Consumer::fixed(Grant::new(
 			prefixes(&["media"]),
@@ -63,7 +63,7 @@ async fn a_gateway_role_without_scope_is_forbidden() {
 async fn completed_gateway_work_closes_its_lease() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	let decider = tokio::spawn(async move {
+	let decider = crate::task::spawn(async move {
 		let admission = admissions.next().await.unwrap();
 		let (producer, consumer) = lease::Producer::new(Grant::new(prefixes(&["media"]), Prefixes::new()));
 		admission.grant(consumer);
@@ -82,7 +82,7 @@ async fn completed_gateway_work_closes_its_lease() {
 async fn a_narrowed_gateway_grant_stops_work() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	let decider = tokio::spawn(async move {
+	let decider = crate::task::spawn(async move {
 		let admission = admissions.next().await.unwrap();
 		let (producer, consumer) = lease::Producer::new(Grant::new(prefixes(&["media"]), Prefixes::new()));
 		admission.grant(consumer);
@@ -118,7 +118,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
 	let mut grant = Grant::new(prefixes(&["media"]), Prefixes::new());
 	grant.tier = Some("gateway".into());
-	let decider = tokio::spawn({
+	let decider = crate::task::spawn({
 		let grant = grant.clone();
 		async move {
 			let admission = admissions.next().await.unwrap();
@@ -134,7 +134,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 	let producer = decider.await.unwrap();
 	assert_eq!(active("gateway"), 1);
 
-	let work = tokio::spawn(auth::hold(admitted.lease, std::future::pending::<()>()));
+	let work = crate::task::spawn(auth::hold(admitted.lease, std::future::pending::<()>()));
 	grant.tier = Some("moved".into());
 	producer.update(grant);
 	kio::clock::timeout(std::time::Duration::from_secs(5), async {

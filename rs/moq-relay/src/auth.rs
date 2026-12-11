@@ -1346,7 +1346,7 @@ mod tests {
 	async fn embedded_admissions_end_once_every_auth_is_gone() {
 		let (auth, mut admissions) = Auth::embedded("test");
 		let clone = auth.clone();
-		let next = tokio::spawn(async move { admissions.next().await.is_none() });
+		let next = crate::task::spawn(async move { admissions.next().await.is_none() });
 		tokio::task::yield_now().await;
 		drop(auth);
 		tokio::task::yield_now().await;

@@ -355,7 +355,7 @@ mod tests {
 				}),
 			);
 			let (io, service) = acceptor.accept(server, router).await.unwrap();
-			let serving = tokio::spawn(async move {
+			let serving = crate::task::spawn(async move {
 				let mut builder =
 					hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).http2_only();
 				builder
@@ -392,7 +392,7 @@ mod tests {
 			}
 			let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 			let observed = pings.clone();
-			let peer = tokio::spawn(async move {
+			let peer = crate::task::spawn(async move {
 				loop {
 					let mut header = [0u8; 9];
 					if client.read_exact(&mut header).await.is_err() {

@@ -719,7 +719,7 @@ impl WebAcceptor {
 		else {
 			return;
 		};
-		tokio::spawn(async move {
+		crate::task::spawn(async move {
 			let Some(request) = state.shutdown.until_deadline(acceptor.accept(*stream, active)).await else {
 				return;
 			};
@@ -1428,7 +1428,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = crate::task::spawn(async move {
 			for _ in 0..2 {
 				let mut refusal = moq_auth::Refusal::default();
 				refusal.reason = moq_auth::refusal::Reason::Expired;
@@ -1489,7 +1489,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = crate::task::spawn(async move {
 			let mut leases = Vec::new();
 			for _ in 0..6 {
 				let admission = admissions.next().await.unwrap();
@@ -1691,11 +1691,11 @@ mod tests {
 
 		// A remote worker publishing a prefix claim.
 		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
-		let worker_origin_task = tokio::spawn(moq_net::clock::run(worker_driver));
+		let worker_origin_task = crate::task::spawn(moq_net::clock::run(worker_driver));
 		let claim = worker_origin.claim("job", Default::default()).unwrap();
 		let answered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 		let answered_worker = answered.clone();
-		let worker = tokio::spawn(async move {
+		let worker = crate::task::spawn(async move {
 			let mut held = Vec::new();
 			while let Some(request) = claim.requested().await {
 				let path = request.path().to_string();
@@ -1803,7 +1803,7 @@ mod tests {
 		config.protocol = Some(version.alpn().to_string());
 		config.latency = std::time::Duration::from_millis(50);
 		let (client_link, server_link) = moq_net::transport::memory::pair(config);
-		let server = tokio::spawn(async move {
+		let server = crate::task::spawn(async move {
 			let handshake = moq_net::Server::new()
 				.with_versions(version.into())
 				.handshake(moq_net::clock::Instant::now(), server_link)
@@ -1818,7 +1818,7 @@ mod tests {
 			.connect(moq_net::clock::Instant::now(), client_link)
 			.await
 			.unwrap();
-		let client = tokio::spawn(async move {
+		let client = crate::task::spawn(async move {
 			let _session = session;
 			let _ = moq_net::clock::run(driver).await;
 		});
@@ -1831,7 +1831,7 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(async move {
+		let decider = crate::task::spawn(async move {
 			let mut leases = Vec::new();
 			for _ in 0..2 {
 				let admission = admissions.next().await.unwrap();
@@ -1982,7 +1982,7 @@ mod tests {
 	async fn web_acceptor_skips_capture_without_websockets() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+		let connecting = crate::task::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
 		let (accepted, _) = listener.accept().await.unwrap();
 		let mut client = connecting.await.unwrap();
 		tokio::io::AsyncWriteExt::write_all(&mut client, b"GET").await.unwrap();
@@ -2091,7 +2091,7 @@ mod tests {
 		else {
 			panic!("both listeners are configured");
 		};
-		let serving = tokio::spawn(web.serve(Router::new().route("/socket", get(report_socket))));
+		let serving = crate::task::spawn(web.serve(Router::new().route("/socket", get(report_socket))));
 
 		assert_eq!(
 			get_socket(tokio::net::TcpStream::connect(http).await.unwrap()).await,
@@ -2147,7 +2147,7 @@ mod tests {
 			panic!("both listeners are configured");
 		};
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = crate::task::spawn(web.serve(routes));
 
 		let connect = async |tls: bool| -> Box<dyn Stream> {
 			let tcp = tokio::net::TcpStream::connect(if tls { https } else { http })
@@ -2185,7 +2185,7 @@ mod tests {
 				.write_all(b"GET /room HTTP/1.1\r\nHost: Tenant.Example:8443\r\n")
 				.await
 				.unwrap();
-			let client = tokio::spawn(drain::upgrade_while_draining(stream, true));
+			let client = crate::task::spawn(drain::upgrade_while_draining(stream, true));
 			let admission = admissions.next().await.expect("a WebSocket admission");
 			assert_eq!(admission.request.transport, moq_auth::Transport::WebSocket);
 			assert_eq!(
@@ -2228,7 +2228,7 @@ mod tests {
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = crate::task::spawn(relay.run());
 		ready.wait().await.unwrap();
 
 		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
@@ -2303,12 +2303,12 @@ mod tests {
 		let auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		config.auth.url = Some(format!("http://{}/", auth.local_addr().unwrap()).parse().unwrap());
 		let auth_server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(async move { auth_server.serve(auth).await });
+		crate::task::spawn(async move { auth_server.serve(auth).await });
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = crate::task::spawn(relay.run());
 		ready.wait().await.unwrap();
 
 		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
@@ -2418,7 +2418,7 @@ mod tests {
 				panic!("both listeners are configured");
 			};
 			let routes = web.routes();
-			(tokio::spawn(web.serve(routes)), http, https, incoming)
+			(crate::task::spawn(web.serve(routes)), http, https, incoming)
 		};
 		let connect = async |addr: net::SocketAddr, alpn: Option<&[&[u8]]>| -> Box<dyn Io> {
 			let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2515,7 +2515,7 @@ mod tests {
 			"/remote",
 			get(|ConnectInfo(remote): ConnectInfo<net::SocketAddr>| async move { remote.to_string() }),
 		);
-		let serving = tokio::spawn(web.serve(app));
+		let serving = crate::task::spawn(web.serve(app));
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let expected = tcp.local_addr().unwrap().to_string();
 		tcp.write_all(
@@ -2606,7 +2606,7 @@ mod tests {
 			.bind()
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
-		let serving = tokio::spawn(web.serve(Router::new()));
+		let serving = crate::task::spawn(web.serve(Router::new()));
 
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let start = kio::clock::now();
@@ -2647,7 +2647,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = crate::task::spawn(web.serve(routes));
 
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let start = kio::clock::now();
@@ -2688,7 +2688,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = crate::task::spawn(web.serve(routes));
 
 		// Prior-knowledge HTTP/2: the preface, then an empty SETTINGS frame.
 		let mut tcp = tokio::net::TcpStream::connect(http).await.unwrap();
@@ -2746,7 +2746,7 @@ mod tests {
 		config.quic.max_streams = Some(17);
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let http = relay.web_addrs().http.unwrap();
-		let serving = tokio::spawn(relay.run());
+		let serving = crate::task::spawn(relay.run());
 
 		for version in qmux::Version::ALL {
 			let mut request = format!("ws://{http}/").into_client_request().unwrap();
@@ -2826,7 +2826,7 @@ mod tests {
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
 		let routes = web.routes();
-		let serving = tokio::spawn(web.serve(routes));
+		let serving = crate::task::spawn(web.serve(routes));
 
 		let tcp = tokio::net::TcpStream::connect(http).await.unwrap();
 		let mut tcp = tokio::io::BufReader::new(tcp);
@@ -2991,7 +2991,7 @@ mod tests {
 				let addr = if tls { addr.https.unwrap() } else { addr.http.unwrap() };
 				let shutdown = relay.shutdown().clone();
 				let trigger = relay.shutdown_trigger().clone();
-				let running = tokio::spawn(relay.run());
+				let running = crate::task::spawn(relay.run());
 				let stream = socket_step(tokio::net::TcpStream::connect(addr)).await.unwrap();
 				while health.stalled().is_some() {
 					tokio::task::yield_now().await;
@@ -3053,7 +3053,7 @@ mod tests {
 				.connect()
 				.await
 				.unwrap();
-			tokio::spawn(driver);
+			crate::task::spawn(driver);
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
 				.with_versions("moq-lite-06".parse::<moq_net::Version>().unwrap().into())
@@ -3061,7 +3061,7 @@ mod tests {
 				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::clock::run(driver));
+			crate::task::spawn(moq_net::clock::run(driver));
 			session
 		}
 

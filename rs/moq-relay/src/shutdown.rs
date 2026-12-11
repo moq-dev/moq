@@ -635,8 +635,8 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = crate::task::spawn(relay.run());
+		let connecting = crate::task::spawn(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
@@ -671,7 +671,7 @@ mod tests {
 		let addr = relay.web_addrs().http.unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let admission = relay.shutdown().admission.clone();
-		let running = tokio::spawn(relay.run());
+		let running = crate::task::spawn(relay.run());
 
 		// Upgraded, then silent: no MoQ SETUP ever follows.
 		let (_session, driver) = qmux::ws::Client::new()
@@ -679,7 +679,7 @@ mod tests {
 			.connect(&format!("ws://{addr}/room"))
 			.await
 			.unwrap();
-		tokio::spawn(driver);
+		crate::task::spawn(driver);
 
 		// Only timers decide what follows.
 		tokio::time::pause();
@@ -700,7 +700,7 @@ mod tests {
 		let _admissions = relay.admissions().unwrap();
 		let active = relay.shutdown().admission().enter().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = crate::task::spawn(relay.run());
 		trigger.start();
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(!running.is_finished(), "drain ended under an embedder's admission");
@@ -737,8 +737,8 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = crate::task::spawn(relay.run());
+		let connecting = crate::task::spawn(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
@@ -771,8 +771,8 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = crate::task::spawn(relay.run());
+		let connecting = crate::task::spawn(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
@@ -802,7 +802,7 @@ mod tests {
 		assert_eq!(changes.changed().await, Tally { open: 2, ending: 0 });
 		trigger.start();
 
-		let drained = tokio::spawn({
+		let drained = crate::task::spawn({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
 		});
@@ -883,7 +883,7 @@ mod tests {
 		trigger.start();
 		shutdown.admission.close().await;
 		let serving = shutdown.serve();
-		let drained = tokio::spawn({
+		let drained = crate::task::spawn({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
 		});
@@ -906,7 +906,7 @@ mod tests {
 		kio::clock::sleep(window / 2).await;
 		established.closed();
 		drop(draining);
-		let drained = tokio::spawn({
+		let drained = crate::task::spawn({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
 		});

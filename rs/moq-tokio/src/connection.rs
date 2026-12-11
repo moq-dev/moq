@@ -2200,7 +2200,7 @@ mod tests {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
 		let addr = listener.local_addr().expect("local addr");
 		// Dropping each stream unread hangs up before the qmux handshake completes.
-		tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+		crate::runtime::spawn(async move { while listener.accept().await.is_ok() {} });
 		url(&format!("tcp://{addr}/"))
 	}
 
@@ -2396,7 +2396,7 @@ mod tests {
 	async fn the_walk_lands_past_the_dead_addresses() {
 		let (mut server, live) = live().await;
 		let (accepted, mut sessions) = tokio::sync::mpsc::unbounded_channel();
-		tokio::spawn(async move {
+		crate::runtime::spawn(async move {
 			while let Ok(request) = server.accept().await {
 				// Held open: a session the server drops before the client reads its answer
 				// is a refusal.
@@ -2678,7 +2678,7 @@ mod tests {
 			.unwrap()
 			.connect(url(&format!("tcp://{addr}/")));
 		let auth = connection.auth();
-		let added = tokio::spawn({
+		let added = crate::runtime::spawn({
 			let auth = auth.clone();
 			async move {
 				let token = auth.add("token")?;
@@ -2893,7 +2893,7 @@ mod tests {
 			// Each datagram waits for the gate on its own task.
 			fn relay(gate: &tokio::sync::watch::Receiver<bool>, send: impl Future<Output = ()> + Send + 'static) {
 				let mut gate = gate.clone();
-				tokio::spawn(async move {
+				crate::runtime::spawn(async move {
 					if gate.wait_for(|open| *open).await.is_ok() {
 						send.await;
 					}
@@ -2902,7 +2902,7 @@ mod tests {
 
 			{
 				let (front, back, gate) = (front.clone(), back.clone(), rx.clone());
-				tokio::spawn(async move {
+				crate::runtime::spawn(async move {
 					let mut buf = vec![0; 65536];
 					while let Ok((len, from)) = front.recv_from(&mut buf).await {
 						client_tx.send_replace(Some(from));
@@ -2915,7 +2915,7 @@ mod tests {
 				});
 			}
 
-			tokio::spawn(async move {
+			crate::runtime::spawn(async move {
 				let mut buf = vec![0; 65536];
 				while let Ok(len) = back.recv(&mut buf).await {
 					let Some(client) = *client_rx.borrow() else { continue };
@@ -2955,7 +2955,7 @@ mod tests {
 		let mut server = config.init().unwrap().listen().await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let (accepted, mut sessions) = tokio::sync::mpsc::unbounded_channel();
-		tokio::spawn(async move {
+		crate::runtime::spawn(async move {
 			while let Ok(request) = server.accept().await {
 				let transport = request.transport();
 				if let Ok(session) = request.ok().await {
@@ -2982,7 +2982,7 @@ mod tests {
 		// Take the fallback's socket but never answer its upgrade, and only then let QUIC
 		// through: QUIC wins with both dials under way. The socket closing is the client
 		// cancelling the dial that lost.
-		let cancelled = tokio::spawn(async move {
+		let cancelled = crate::runtime::spawn(async move {
 			let (mut socket, _) = fallback.accept().await.unwrap();
 			forwarder.open();
 			let mut buf = [0; 1024];
@@ -3029,7 +3029,7 @@ mod tests {
 		let addr = server.tcp_local_addr().expect("tcp listener bound");
 
 		let (accepted, sessions) = tokio::sync::mpsc::unbounded_channel();
-		let task = tokio::spawn(async move {
+		let task = crate::runtime::spawn(async move {
 			while let Ok(request) = server.accept().await {
 				if let Ok(session) = request.with_publisher(&origin).ok().await {
 					let _ = accepted.send(session);
@@ -3318,7 +3318,7 @@ mod tests {
 		}
 
 		let started = kio::clock::now();
-		let drained = tokio::spawn(connection.drain(DRAIN));
+		let drained = crate::runtime::spawn(connection.drain(DRAIN));
 		let draining = session.draining();
 		kio::clock::timeout(WAIT, kio::wait(|waiter| draining.poll(waiter)))
 			.await
@@ -3357,7 +3357,7 @@ mod tests {
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let reading = reading(&origin, &subscriber, "cam").await;
 
-		let drained = tokio::spawn(connection.drain(DRAIN));
+		let drained = crate::runtime::spawn(connection.drain(DRAIN));
 		let draining = session.draining();
 		kio::clock::timeout(WAIT, kio::wait(|waiter| draining.poll(waiter)))
 			.await
@@ -3399,7 +3399,7 @@ mod tests {
 		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
 
 		let hold = connection.hold();
-		let drained = tokio::spawn(connection.drain(DRAIN));
+		let drained = crate::runtime::spawn(connection.drain(DRAIN));
 		let draining = session.draining();
 		kio::clock::timeout(WAIT, kio::wait(|waiter| draining.poll(waiter)))
 			.await
@@ -3477,7 +3477,7 @@ mod tests {
 		let reading = reading(&origin, &subscriber, "cam").await;
 
 		let clone = connection.clone();
-		let drained = tokio::spawn(connection.drain(DRAIN));
+		let drained = crate::runtime::spawn(connection.drain(DRAIN));
 		let draining = session.draining();
 		kio::clock::timeout(WAIT, kio::wait(|waiter| draining.poll(waiter)))
 			.await
@@ -3582,13 +3582,13 @@ mod tests {
 				let (origin, accepted) = (origin.clone(), accepted.clone());
 				async move {
 					let (client, server) = qmux_pair().await;
-					tokio::spawn(async move {
+					crate::runtime::spawn(async move {
 						let versions = moq_net::Versions::from(fallback_version());
 						let server_config = moq_net::Server::new().with_versions(versions).with_publisher(&origin);
 						if let Ok((session, driver)) =
 							server_config.accept(moq_net::clock::Instant::now(), server).await
 						{
-							tokio::spawn(moq_net::clock::run(driver));
+							crate::runtime::spawn(moq_net::clock::run(driver));
 							let _ = accepted.send((probe, session));
 						}
 					});
@@ -3649,7 +3649,7 @@ mod tests {
 	/// The MoQ handshake a test dial runs over `transport`.
 	async fn connect_session(moq: &moq_net::Client, transport: qmux::Session) -> crate::Result<moq_net::Session> {
 		let (session, driver) = moq.connect(moq_net::clock::Instant::now(), transport).await?;
-		tokio::spawn(moq_net::clock::run(driver));
+		crate::runtime::spawn(moq_net::clock::run(driver));
 		Ok(session)
 	}
 
@@ -3793,7 +3793,7 @@ mod tests {
 				Box::pin(async move {
 					skips.send(crate::websocket::won(addr.url())).unwrap();
 					let (client, server) = qmux_pair().await;
-					tokio::spawn(async move {
+					crate::runtime::spawn(async move {
 						let versions = moq_net::Versions::from(fallback_version());
 						let mut handshake = moq_net::Server::new()
 							.with_versions(versions)
@@ -3879,8 +3879,8 @@ mod tests {
 						// covers the broadcast.
 						let mut requests = request.requests();
 						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(moq_net::clock::run(driver));
-						tokio::spawn(async move {
+						crate::runtime::spawn(moq_net::clock::run(driver));
+						crate::runtime::spawn(async move {
 							let _session = session;
 							let mut issued = Vec::new();
 							while let Some(request) = requests.next().await {
@@ -3894,7 +3894,7 @@ mod tests {
 					};
 					let client = async {
 						let (session, driver) = client.await.unwrap();
-						tokio::spawn(moq_net::clock::run(driver));
+						crate::runtime::spawn(moq_net::clock::run(driver));
 						session
 					};
 					let (session, ()) = tokio::join!(client, server);
@@ -3971,8 +3971,8 @@ mod tests {
 							.unwrap();
 						let mut requests = request.requests();
 						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(moq_net::clock::run(driver));
-						tokio::spawn(async move {
+						crate::runtime::spawn(moq_net::clock::run(driver));
+						crate::runtime::spawn(async move {
 							let mut issued = Vec::new();
 							while let Some(request) = requests.next().await {
 								issued.push(request.accept(moq_net::auth::Grant::all()));
@@ -3982,11 +3982,11 @@ mod tests {
 					};
 					let client = async {
 						let (session, driver) = client.await.unwrap();
-						tokio::spawn(moq_net::clock::run(driver));
+						crate::runtime::spawn(moq_net::clock::run(driver));
 						session
 					};
 					let (session, server) = tokio::join!(client, server);
-					tokio::spawn(async move {
+					crate::runtime::spawn(async move {
 						kio::clock::sleep(Duration::from_secs(3600)).await;
 						drop(server)
 					});
@@ -4001,7 +4001,7 @@ mod tests {
 		// Answer every dial, recording why the last one failed, until the dials end.
 		let answer = |dials: &Dials| {
 			let answerer = dials.clone();
-			tokio::spawn(async move {
+			crate::runtime::spawn(async move {
 				let mut failures = Vec::new();
 				while let Some(dial) = answerer.next().await {
 					failures.push(dial.failure().map(ToString::to_string));

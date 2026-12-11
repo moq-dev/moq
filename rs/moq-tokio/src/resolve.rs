@@ -571,7 +571,7 @@ impl Query {
 		let addrs = addrs.to_vec();
 
 		Self {
-			call: Some(tokio::spawn(async move {
+			call: Some(crate::runtime::spawn(async move {
 				kio::clock::sleep(delay).await;
 				Ok(addrs)
 			})),
@@ -772,7 +772,7 @@ mod tests {
 	async fn ipv4_does_not_wait_for_a_failed_full_lookup() {
 		let mut candidates = Candidates::slow((&[], Duration::ZERO), (&addrs(&["1.2.3.4:443"]), Duration::ZERO));
 		candidates.delay = Some(DEFAULT_RESOLUTION_DELAY);
-		candidates.full.call = Some(tokio::spawn(async { Err(io::Error::other("nope")) }));
+		candidates.full.call = Some(crate::runtime::spawn(async { Err(io::Error::other("nope")) }));
 
 		let start = kio::clock::now();
 		assert_eq!(candidates.next().await, Some(addr("1.2.3.4:443")));

@@ -1056,7 +1056,7 @@ mod tests {
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(async move {
+		crate::runtime::spawn(async move {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 1024];
 			let _ = socket.read(&mut buf).await;
@@ -1331,7 +1331,7 @@ mod tests {
 		.expect("server init");
 		let addr = server.local_addr();
 
-		let accepted = tokio::spawn(async move {
+		let accepted = crate::runtime::spawn(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
 			Controller::of(&conn)
