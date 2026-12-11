@@ -32,7 +32,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
-kio = { workspace = true, features = ["runtime"] }
+kio = { path = "../kio", features = ["runtime"] }
 tracing-subscriber = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

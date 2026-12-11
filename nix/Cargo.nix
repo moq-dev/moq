@@ -23016,11 +23016,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "moq-tokio";
-            packageId = "moq-tokio";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "rind";
             packageId = "rind";
             usesDefaultFeatures = false;
