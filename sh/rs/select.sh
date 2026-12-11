@@ -244,6 +244,8 @@ required_features() {
 # selected crates in $1 (every crate under ALL), one argument per line,
 # or nothing when no selected crate defines a bench or example. Naming targets
 # explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
+# Features are bare names, which Cargo enables on each selected package that has
+# them, since a qualified `moq-uring/fuzz` is refused under `--package` on macOS.
 lint_target_args() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -257,7 +259,7 @@ lint_target_args() {
             ($pkgs | map(.id) | unique | .[] | ("--package", .)),
             ([$pkgs[].be[] | select(.kind // [] | index("bench")) | .name] | unique | .[] | ("--bench", .)),
             ([$pkgs[].be[] | select(.kind // [] | index("example")) | .name] | unique | .[] | ("--example", .)),
-            ([$pkgs[] | .name as $name | .be[] | (.["required-features"] // [])[] | "\($name)/\(.)"] | unique | if length > 0 then ("--features", join(" ")) else empty end)
+            ([$pkgs[].be[] | (.["required-features"] // [])[]] | unique | if length > 0 then ("--features", join(" ")) else empty end)
         end'
 }
 
