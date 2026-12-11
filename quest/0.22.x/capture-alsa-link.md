@@ -25,7 +25,7 @@ follow-up; simplified 2026-12-11 in
 [moq-dev/moq#11312](https://github.com/moq-dev/moq/issues/11312) to drop
 the pure-Rust PulseAudio host): ✅ Linux audio leaves upstream `cpal` for
 `kodecs-pipewire` and `kodecs-alsa`, each loaded at runtime
-([Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md)), rather than waiting
+([Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md)), rather than waiting
 on a cpal release that loads libasound at runtime (rejected: keeping the
 wait on [RustAudio/cpal#1421](https://github.com/RustAudio/cpal/issues/1421)).
 Once that lands, this quest proves the shipped binary and flips the default.
@@ -47,7 +47,7 @@ covers it. Keep the platform jobs. Update the Cargo feature comments and
 
 ## Required
 
-- [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md) - moves Linux capture and playback onto hosts loaded at runtime
+- [Linux audio off cpal](/quest/0.22.x/cpal-alsa-runtime.md) - moves Linux capture and playback onto hosts loaded at runtime
 
 ## Related
 
