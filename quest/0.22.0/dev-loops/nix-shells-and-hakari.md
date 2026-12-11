@@ -10,7 +10,7 @@ Non-goals: breaking `nix develop` (`.#default` stays a full union of all layers)
 
 Baseline (2026-11-28 audit of `flake.nix`, `rs/workspace-hack/Cargo.toml`, and `.config/hakari.toml`):
 
-- `flake.nix`'s default `devShell` bundles ~160 store paths (~10 KiB `PATH`), pulling Playwright browsers, Qt6, JDK/Gradle, Go, Dart, OpenTofu, Ruby/`kramdown-rfc`/`xml2rfc`, and GStreamer into every workflow that enters `nix develop`, even JS-only, Rust-only, or docs-only jobs. (`flake.nix` already sets the precedent with `.#obs`, `.#verus`, and `benchmark-site`.)
+- `flake.nix`'s default `devShell` bundles ~160 store paths (~10 KiB `PATH`), pulling Playwright browsers, Qt6, JDK/Gradle, Go, OpenTofu, Ruby/`kramdown-rfc`/`xml2rfc`, and GStreamer into every workflow that enters `nix develop`, even JS-only, Rust-only, or docs-only jobs. (`flake.nix` already sets the precedent with `.#obs`, `.#verus`, and `benchmark-site`.)
 - `rs/workspace-hack/Cargo.toml` unifies heavy third-party features (such as `object_store` cloud backends, `cudarc`, `windows` Win32 features, and `[build-dependencies]`) across every workspace member, enlarging compile graphs for small leaf crates.
 
 Approach:

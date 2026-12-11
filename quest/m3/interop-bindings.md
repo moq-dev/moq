@@ -13,7 +13,7 @@ C++, browser JS) and nine subscribers (those five, native Node, native Bun,
 C, GStreamer). The binding tests cover less than it looks: Kotlin's and
 Swift's smoke tests never deliver a frame over a connection (only a connect
 that fails). Updated 2026-12-10: dropped Dart from this quest because Dart
-bindings are deleted in [delete-dart](/quest/0.22.0/delete-dart.md).
+bindings are deleted in [moq-dev/moq#11332](https://github.com/moq-dev/moq/pull/11332).
 
 Every binding wraps moq-ffi, so this tests each wrapper's marshalling of
 timestamps, catalogs, and close, not the Rust core the Python, Go, and C++

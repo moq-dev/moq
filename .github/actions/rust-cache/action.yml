@@ -103,8 +103,8 @@ runs:
     # avoidable recompiles. Most of this runner's disk holds data mbx does not
     # own, so those sweeps empty the cache without closing the gap. Sweep once
     # here, before anything builds, and never during the job. The runner's
-    # global mbx config carries the setting, since Dart's build hooks drop
-    # MBX_* variables. The runner provides it, read-only (dotfiles'
+    # global mbx config carries the setting, so it holds even where a build
+    # strips MBX_* variables. The runner provides it, read-only (dotfiles'
     # nixos/modules/ci-runners.nix), so a job cannot write it: check it instead,
     # with the variables stripped as a hook strips them, so a runner without it
     # fails here and not mid-build.

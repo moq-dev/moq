@@ -399,38 +399,6 @@
           pkgs.govulncheck
         ];
 
-        # uniffi-bindgen-dart renders rs/moq-ffi into dart/moq_ffi. The fork
-        # carries the uniffi 0.32 port, library-mode CLI, and RustBuffer leak
-        # fixes while those changes remain open upstream. Its tags add a
-        # `-kixelated.N` pre-release so they never collide with upstream's.
-        uniffi-bindgen-dart = pkgs.rustPlatform.buildRustPackage rec {
-          pname = "uniffi-bindgen-dart";
-          version = "0.3.1-kixelated.7+v0.32.0";
-
-          src = pkgs.fetchFromGitHub {
-            owner = "kixelated";
-            repo = "uniffi-dart";
-            rev = "v${version}";
-            hash = "sha256-uSApyCocEhADWu8Koj5vXIt0fMYQVjnBVKctDWQHqLM=";
-          };
-
-          # The upstream repository ignores Cargo.lock so cargo installs test
-          # the unlocked resolver. Nix still consumes committed lock data.
-          cargoLock.lockFile = ./nix/uniffi-dart-Cargo.lock;
-          # Carry record converter, per-operation cancellation, and negative duration fixes at the source.
-          patches = [
-            ./nix/uniffi-dart-record-error.patch
-            ./nix/uniffi-dart-cancellation.patch
-            ./nix/uniffi-dart-duration-negative.patch
-          ];
-          postPatch = ''
-            cp ${./nix/uniffi-dart-Cargo.lock} Cargo.lock
-          '';
-          buildFeatures = [ "binary" ];
-          cargoBuildFlags = [ "--bin=uniffi_bindgen_dart" ];
-          doCheck = false;
-        };
-
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
         # with its C backend, c/moq. Not in nixpkgs, so build it from source;
         # without it `just check` skips the c and cpp modules, which CI_STRICT
@@ -476,12 +444,6 @@
         # C++ binding generator; CMake comes from rustDeps and the compiler from stdenv.
         cppDeps = [
           uniffi-bindgen-cpp
-        ];
-
-        # Dart bindings plus the pinned external generator.
-        dartDeps = [
-          pkgs.dart
-          uniffi-bindgen-dart
         ];
 
         # The libobs headers, unpacked from the same OBS release
@@ -594,7 +556,7 @@
             moq-gst
             ;
 
-          inherit uniffi-bindgen-cpp uniffi-bindgen-dart;
+          inherit uniffi-bindgen-cpp;
 
           # The @moq/libav npm package, which js/libav/build.ts copies into js/libav/dist.
           moq-libav = pkgs.callPackage ./js/libav/package.nix { };
@@ -706,7 +668,6 @@
             ++ ktDeps
             ++ goDeps
             ++ cppDeps
-            ++ dartDeps
             ++ devTools
             ++ [ quest-cli ]
             # `just bench-profile`: perf records relay waits and CPU stacks, and

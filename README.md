@@ -92,7 +92,6 @@ Two primary implementations (Rust and TypeScript) plus 7 native bindings, all sp
 [Kotlin](kt) ([docs](https://doc.moq.dev/lib/kt/)) ·
 [Python](py/moq-rs) ([docs](https://doc.moq.dev/lib/py/)) ·
 [Go](go) ([docs](https://doc.moq.dev/lib/go/)) ·
-[Dart](dart) ([docs](https://doc.moq.dev/lib/dart/)) ·
 [C++](cpp/moq) ([docs](https://doc.moq.dev/lib/cpp/)) ·
 [C (`libmoq`)](rs/libmoq) ([docs](https://doc.moq.dev/lib/c/))
 
