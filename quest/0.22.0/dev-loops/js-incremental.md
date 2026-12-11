@@ -4,7 +4,7 @@
 
 Cut local `just js check` and `just js test` turnaround by 5x to 15x (from ~30 to 60 s down to ~3 to 5 s on a warm `@moq/net` edit) by preserving incremental TypeScript build info, running local workspace checks in parallel, hash-caching TypeDoc API checks by `.d.ts` output, and replacing the `uv + python` install check with a fast Bun stat path.
 
-Non-goals: changing JS/TS runtime behavior, published bundle outputs, or `js/*/dist/` package structure; building a cross-repo JS runner here (generic parts later move into `kixel-ai/quest` via [quest-task-cache](/quest/0.22.0/quest-task-cache.md)).
+Non-goals: changing JS/TS runtime behavior, published bundle outputs, or `js/*/dist/` package structure; building a cross-repo JS runner here (generic parts later move into `kixel-ai/quest` via quest-task-cache (landed)).
 
 ## Plan
 
@@ -30,7 +30,3 @@ Acceptance:
 - Verify `just js check`, `just js test`, `just biome`, and `fallow` pass with identical outputs and stale deleted files do not linger in `dist/`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - generalizes cached JS/TS checks across Kixel repos via `kixel-ai/quest`

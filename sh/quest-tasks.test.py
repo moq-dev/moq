@@ -9,9 +9,10 @@ otherwise an edit that selects the module would reuse a pass recorded before it.
 import json
 import re
 import subprocess
-import tomllib
 import unittest
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -67,9 +68,7 @@ class QuestTasksTest(unittest.TestCase):
             return []
         globs = [pattern(g) for g in test["paths"] + test.get("inputs", []) + self.repo.get("invalidate_all", [])]
         owned = self.packages if test.get("workspace") == "js" else []
-        excluded = {
-            p for name in test.get("exclude_units", []) for p in self.packages if self.package_name(p) == name
-        }
+        excluded = {p for name in test.get("exclude_units", []) for p in self.packages if self.package_name(p) == name}
         return [
             path
             for path in self.files
