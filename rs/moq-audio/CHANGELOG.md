@@ -40,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hands back a partial frame it held from the previous callback.
 - `encode::Producer::discontinuity` bounds the open group where its last packet
   ends before the marker, as a voice encode's pause does.
+- `encode::Options::clock` takes an `encode::Clock`: `Host` gives an
+  application running its own capture loop the same drift correction as
+  `publish_capture`, with `Producer::new` or `Producer::requested` and each
+  buffer stamped with its capture time on the host clock, and needs no
+  `capture` feature. `Samples`, the default, advances by the sample count.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.24...moq-audio-v0.22.0) - 2026-12-06
+
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
 - `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
@@ -61,11 +69,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stamps that stay over 100 ms behind for a second, such as a suspended host,
   re-anchor so the gap lands in the PTS; over 100 ms ahead, input is dropped
   until they catch up.
-- `encode::Options::clock` takes an `encode::Clock`: `Host` gives an
-  application running its own capture loop the same drift correction as
-  `publish_capture`, with `Producer::new` or `Producer::requested` and each
-  buffer stamped with its capture time on the host clock, and needs no
-  `capture` feature. `Samples`, the default, advances by the sample count.
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.
