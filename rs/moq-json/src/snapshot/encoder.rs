@@ -344,9 +344,10 @@ impl<T> Encoder<T> {
 		// as it was rather than half-advanced with no frame to show for it. The size check runs
 		// first, so a value no reader could hold costs no parse.
 		//
-		// A patch the diff already produced reaches the same value without the parse: a group cap
+		// A patch the diff already produced reaches an equal value without the parse: a group cap
 		// rolling a change into a snapshot folds it in place, as a delta would, rather than
-		// rebuilding the whole document from bytes.
+		// rebuilding the whole document from bytes. Like a delta's, that baseline is equal to the
+		// emitted snapshot as JSON, not byte for byte: its key order follows the patches applied.
 		self.check_snapshot(&snapshot)?;
 		let edit = match patch {
 			Some(patch) => Edit::Patch(patch),
