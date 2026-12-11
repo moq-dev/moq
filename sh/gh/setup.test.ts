@@ -1,0 +1,137 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are literal strings.
+// Runner timing and action execution stay in CI. These tests check the cache and corpus setup.
+
+import { expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
+
+type Step = {
+	name?: string;
+	id?: string;
+	uses?: string;
+	run?: string;
+	if?: string;
+};
+
+type Job = {
+	uses?: string;
+	"runs-on"?: unknown;
+	environment?: unknown;
+	permissions?: Record<string, string>;
+	steps?: Step[];
+};
+
+test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
+	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
+	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
+	expect(setups).toHaveLength(1);
+	const selfHosted = setups[0];
+	expect(selfHosted.id).toBe("mbx-self-hosted");
+	expect(selfHosted.if).toBe("runner.environment == 'self-hosted'");
+	const evalExpr = (expr: string) => new Function("runner", `return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`);
+	const selfHostedBackend = evalExpr(selfHosted.with.backend);
+	// GitHub's expression `startsWith`, so the guard evaluates as written.
+	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
+	const guard = new Function("runner", "github", "startsWith", `return (${action.runs.steps[0].if});`);
+	const queues = [
+		"refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567",
+		"refs/heads/gh-readonly-queue/release/pr-1-0123456789abcdef0123456789abcdef01234567",
+	];
+	const refs = [
+		"refs/heads/main",
+		"refs/heads/release",
+		"refs/heads/feature",
+		"refs/pull/1/merge",
+		...queues,
+		"refs/heads/gh-readonly-queue/feature/pr-1-0",
+	];
+	for (const name of ["Queue", "Land", "Check", "Untrusted"]) {
+		for (const event of ["merge_group", "pull_request", "push"]) {
+			for (const ref of refs) {
+				const github = { workflow: name, event_name: event, ref };
+				const trusted = name === "Queue" && event === "merge_group" && queues.includes(ref);
+				expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
+				expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
+			}
+		}
+	}
+	// Linux self-hosted runners inherit MBX_REMOTE_* from their ci-slot unit without overrides;
+	// non-Linux self-hosted runners (such as Windows) stay on local storage.
+	expect(selfHosted.with["remote-url"]).toBeUndefined();
+	expect(selfHosted.with["server-url"]).toBeUndefined();
+	expect(selfHosted.with.namespace).toBeUndefined();
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" })).toBe("remote");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" })).toBe("local");
+	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" })).toBe("local");
+	const dropState = action.runs.steps.find((step: Step) => step.name === "Drop another mbx version's private state");
+	expect(dropState.env.VERSION).toBe("${{ steps.mbx-self-hosted.outputs.mbx-version }}");
+	expect(action.runs.steps.find((step: Step) => step.name === "Cargo shim").if).toBe(
+		"runner.environment == 'self-hosted'",
+	);
+	expect(action.runs.steps[0].run).toContain("exit 1");
+});
+
+test("every hosted job using the Rust cache can request an OIDC token and holds no mbx key", async () => {
+	const names = (await readdir(".github/workflows")).filter((name) => name.endsWith(".yml"));
+	const hostedUsers: string[] = [];
+	for (const name of names) {
+		const text = await Bun.file(`.github/workflows/${name}`).text();
+		expect(text, `${name} must not read the retired MBX_B2_* secrets`).not.toContain("MBX_B2_");
+		const workflow = Bun.YAML.parse(text);
+		const uses = (job: Job) => (job.steps ?? []).some((step) => step.uses === "./.github/actions/rust-cache");
+		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
+			if (!uses(job) || JSON.stringify(job["runs-on"] ?? "").includes("self-hosted")) continue;
+			hostedUsers.push(`${name}:${id}`);
+			expect(
+				(job.permissions ?? workflow.permissions)?.["id-token"],
+				`${name}:${id} must grant id-token: write`,
+			).toBe("write");
+			expect(JSON.stringify(job.environment ?? ""), `${name}:${id} needs no write environment`).not.toContain(
+				"cache-write",
+			);
+		}
+		// A reusable workflow's caller cannot raise its token above what the caller grants.
+		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
+			const callee = /^\.\/\.github\/workflows\/(.+\.yml)$/.exec(job.uses ?? "")?.[1];
+			if (callee === undefined) continue;
+			const called = Bun.YAML.parse(await Bun.file(`.github/workflows/${callee}`).text());
+			const needs = Object.values<Job>(called.jobs).some(
+				(inner) => (inner.permissions ?? called.permissions)?.["id-token"] === "write",
+			);
+			if (needs) {
+				expect((job.permissions ?? workflow.permissions)?.["id-token"], `${name}:${id} calls ${callee}`).toBe(
+					"write",
+				);
+			}
+		}
+	}
+	expect(hostedUsers.length).toBeGreaterThan(10);
+});
+
+test("nightly fuzzing restores and saves minimized target-specific corpora", async () => {
+	const nightly = Bun.YAML.parse(await Bun.file(".github/workflows/nightly.yml").text());
+	const steps = nightly.jobs.fuzz.steps;
+	const restore = steps.findIndex((step: Step) => step.uses?.startsWith("actions/cache/restore@"));
+	const run = steps.findIndex((step: Step) => step.name === "Fuzz");
+	const minimize = steps.findIndex((step: Step) => step.name === "Minimize corpus");
+	const save = steps.findIndex((step: Step) => step.uses?.startsWith("actions/cache/save@"));
+	expect(restore).toBeGreaterThan(0);
+	expect(run).toBeGreaterThan(restore);
+	expect(minimize).toBeGreaterThan(run);
+	expect(save).toBeGreaterThan(minimize);
+	// A concrete path: a glob over rs/* restores a renamed crate's directory and breaks the workspace.
+	const locate = steps.findIndex((step: Step) => step.id === "corpus");
+	expect(locate).toBeGreaterThan(0);
+	expect(restore).toBeGreaterThan(locate);
+	const cached = steps[restore].with;
+	expect(cached.path).toBe("${{ steps.corpus.outputs.path }}");
+	expect(cached.key).toContain("${{ matrix.target }}");
+	expect(cached.key).toContain("${{ github.run_id }}-${{ github.run_attempt }}");
+	expect(cached.key).toStartWith(cached["restore-keys"].trim());
+	expect(steps[save].with.path).toBe(cached.path);
+	expect(steps[save].with.key).toBe(cached.key);
+	// Default success guards preserve the last healthy corpus after a crash or failed minimization.
+	expect(steps[minimize].if).toBeUndefined();
+	expect(steps[save].if).toBeUndefined();
+	expect(steps[minimize].run).toBe("nix develop --command just rs fuzz --minimize ${{ matrix.target }}");
+	expect(steps.find((step: Step) => step.name === "Preserve failure inputs").if).toBe("${{ failure() }}");
+});

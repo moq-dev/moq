@@ -25,8 +25,9 @@ jobs:
   interop:
     name: Interop
     runs-on: ubuntu-latest
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # The matrix runs in real time (ffmpeg -re pacing + per-subscriber timeouts);
     # this is a safety net against a hung relay/client plus a cold first build.
     # A full run takes 40 to 60 minutes, so 60 cancelled a run that never hung.
@@ -47,12 +48,11 @@ jobs:
       - uses: ./.github/actions/nix
 
       # The relay, cli, moq-ffi, and libmoq all build from source.
+      # Skipped on a fork, which builds without mbx, so the report says so.
       - name: Rust cache
         id: rust-cache
+        if: github.repository_owner == 'moq-dev'
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Workspace dependencies
         id: setup
@@ -129,11 +129,41 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      - name: Video renderer
-        id: video
+      - name: Portrait transcode
+        id: portrait
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test video
+        run: nix develop --command just test portrait
         shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      - name: VR catalog fields
+        id: vr
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test vr
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      - name: CEA-608 captions
+        id: cc608
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test cc608
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
+      - name: Interop negative control
+        id: negative
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test interop-negative
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
       # Browser-to-browser media QA: presented frame progress, audible tone, audio/video skew, and
       # the publication lifecycle, plus the negative controls that prove each assertion can fail.
@@ -197,7 +227,10 @@ jobs:
             "Interop (full matrix)": "${{ steps.interop.outcome }}",
             "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
             "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
-            "Video renderer": "${{ steps.video.outcome }}",
+            "Portrait transcode": "${{ steps.portrait.outcome }}",
+            "VR catalog fields": "${{ steps.vr.outcome }}",
+            "CEA-608 captions": "${{ steps.cc608.outcome }}",
+            "Interop negative control": "${{ steps.negative.outcome }}",
             "Media output and lifecycle": "${{ steps.media.outcome }}",
             "Media track identity changes": "${{ steps.media-rename.outcome }}"
             }

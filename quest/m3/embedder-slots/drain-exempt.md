@@ -20,7 +20,7 @@ Public API: additive embedder option/handle in `moq-relay`. Wire: none.
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to pick the embedder API shape (separate internal shutdown/drain observer vs serde-skipped `Config` option on `cluster.listen`/peer links aligned with `Relay::load(config)`) before implementation starts (verify: chosen API shape is recorded in Plan and this wait is deleted).
+- Maintainer (action): pick the embedder API shape (separate internal shutdown/drain observer vs serde-skipped `Config` option on `cluster.listen`/peer links aligned with `Relay::load(config)`) before implementation starts (verify: chosen API shape is recorded in Plan and this wait is deleted).
 
 ## Closes
 

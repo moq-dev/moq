@@ -263,6 +263,7 @@ def run(action, plan):
     # Read-only static checks and package typechecks share no mutable outputs.
     # On CI, overlap package builds with them as well since workspace exports point to src/.
     readonly = [
+        lambda: command("python3", "sh/rs/stats-docs.py"),
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),
@@ -284,6 +285,8 @@ def run(action, plan):
             if missing := sorted(runtime_closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT):
                 command("bun", "run", *(f"--filter={name}" for name in missing), "--elide-lines=0", "build")
             command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
+        if "@moq/clock" in packages:
+            command("bun", "sh/js/clock-copies.mjs")
         for name in ("@moq/watch", "@moq/publish"):
             if name in packages:
                 path = "./" + packages[name]["directory"] + "/dist/index.js"

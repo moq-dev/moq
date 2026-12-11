@@ -103,7 +103,7 @@ Classify each quest by **release compatibility** first (per
 2. Confirm `quest/0.23/` holds at least one quest (the `## Required` chain
    already blocks `0.23` on `0.22.0` and `0.22.x`, and `0.24` on `0.23`) and
    `/quest/0.24/cycle-cut.md` exists, then replace `quest/parked/README.md`'s
-   temporary `## Parked` section with `## Required` pointing to
+   temporary `## Waiting` section with `## Required` pointing to
    `/quest/0.24/cycle-cut.md`.
 3. Run `git grep 'quest/m[0-5]/'` across the whole repository and
    `git grep -E '\bm0\b' -- quest/` and update:

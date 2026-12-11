@@ -316,6 +316,7 @@
             zizmor
             taplo
             nixfmt
+            rumdl
             # Formats and lints every Python file; the same version uv.lock pins.
             ruff
           ]
@@ -622,14 +623,11 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
-          runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
+          # Nightly conformance needs both pinned Moxygen endpoints. Keep this
+          # C++ dependency build out of the default shell and flake checks.
+          moxygen = pkgs.callPackage ./nix/moxygen.nix { };
 
-          # Persistent NixOS runner VM tests (need KVM and user namespaces).
-          # Kept out of `checks` so `nix flake check` stays fast and runs
-          # without KVM; `just gh runner-vm` and runner-vm.yml build them.
-          runner-vm = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-            import ./nix/runner/checks.nix { inherit pkgs; }
-          );
+          runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 
           # Nightly `just test route-proof` type-checks the route rule's convergence
           # proof. Its own Agda pin, so neither the dev shell nor `nix flake check`
@@ -672,13 +670,15 @@
           # the dev shell, which every CI job downloads.
           rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
 
-          # The gate's `just rs cross-lint` runs clippy for the macOS and Windows
-          # targets from Linux with it: the dev shell's compiler plus those
-          # targets' std, kept out of the dev shell, which every CI job downloads.
+          # The gate's `just rs cross-lint` runs clippy for the macOS, iOS, and
+          # Windows targets from Linux with it: the dev shell's compiler plus
+          # those targets' std, kept out of the dev shell, which every CI job
+          # downloads.
           rust-cross = rust-stable.override {
             extensions = [ "clippy" ];
             targets = [
               "aarch64-apple-darwin"
+              "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
             ];
           };
@@ -857,10 +857,9 @@
               touch "$out"
             '';
         }
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # Pure NixOS module evaluation check (fast, needs no KVM).
-          github-runner-vm-config = import ./nix/runner/config-test.nix { inherit pkgs; };
-        };
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+          import ./nix/runner/checks.nix { inherit pkgs; }
+        );
       }
     );
 }

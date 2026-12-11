@@ -21,7 +21,7 @@
 use std::{
 	collections::{BTreeSet, HashSet, VecDeque, hash_map::DefaultHasher},
 	fmt,
-	hash::Hasher,
+	hash::{Hash, Hasher},
 	panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -151,10 +151,7 @@ impl World {
 	fn fingerprint(&self) -> u64 {
 		let mut hasher = DefaultHasher::new();
 		self.sim.fingerprint(&mut hasher);
-		digest(
-			&mut hasher,
-			&(self.changes, self.flaps, self.next, &self.ended, self.burst, self.churn),
-		);
+		(self.changes, self.flaps, self.next, &self.ended, self.burst, self.churn).hash(&mut hasher);
 		hasher.finish()
 	}
 
@@ -206,7 +203,8 @@ fn search(mesh: Mesh, bounds: &Bounds) -> Result<Report, Failure> {
 	})?;
 	let mut seen = HashSet::from([root.fingerprint()]);
 	let next = search.steps(&root);
-	let mut stack = vec![(root, None::<Step>, next)];
+	// Each state is taken, rather than copied, by the last step out of it.
+	let mut stack = vec![(Some(root), None::<Step>, next)];
 	let (mut steps, mut depth, mut burst) = (0, 0, 0);
 	while let Some(at) = stack.len().checked_sub(1) {
 		depth = depth.max(at);
@@ -215,7 +213,13 @@ fn search(mesh: Mesh, bounds: &Bounds) -> Result<Report, Failure> {
 			continue;
 		};
 		steps += 1;
-		let mut world = stack[at].0.clone();
+		let last = stack[at].2.is_empty();
+		let state = &mut stack[at].0;
+		let mut world = match last {
+			true => state.take(),
+			false => state.clone(),
+		}
+		.expect("a state with steps left");
 		if let Err(broken) = search.apply(&mut world, &step) {
 			let mut path: Vec<Step> = stack.iter().filter_map(|(_, by, _)| by.clone()).collect();
 			path.push(step);
@@ -226,7 +230,7 @@ fn search(mesh: Mesh, bounds: &Bounds) -> Result<Report, Failure> {
 			continue;
 		}
 		let next = search.steps(&world);
-		stack.push((world, Some(step), next));
+		stack.push((Some(world), Some(step), next));
 	}
 	Ok(Report {
 		states: seen.len(),

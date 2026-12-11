@@ -72,7 +72,7 @@ kuic's stream errors (reshaped in
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152)), `create_group`'s `Duplicate` (gone since
 [moq-dev/moq#9223](https://github.com/moq-dev/moq/pull/9223), which added
 `claim_group` for racing writers), and
-moq-e2ee ([e2ee-format](/quest/m3/e2ee-format.md)).
+moq-e2ee (being deleted in [delete-e2ee](/quest/0.23/delete-e2ee.md)).
 
 Public API: none expected, except a moq-net clean end becoming `Ok(None)`,
 which goes to m2 if split. Behavior: sites that now end on any error say so

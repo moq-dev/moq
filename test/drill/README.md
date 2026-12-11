@@ -10,12 +10,14 @@ The drills themselves are ordinary Rust integration tests in
 `rs/moq-relay/tests/drills.rs`, so `just check` already runs their loopback
 lane whenever moq-relay or anything under it changes. The impaired lane is
 `#[ignore]`d there and runs nightly (see [Two lanes](#two-lanes)). This
-directory holds the focused recipe, which runs both lanes.
+directory holds the focused recipe, which runs both lanes, and the sensitivity
+proof.
 
 ```bash
 just test drill                 # the drills, plus the negative control
 just test drill relay_killed    # one of them, in both lanes
 just test drill impaired        # every drill over the impaired path
+just test drill-sensitivity     # prove each drill fails without its fix
 ```
 
 ## What each drill does
@@ -171,6 +173,63 @@ cargo run -p moq-shaper -- --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
 Kernel-real impairment (`netem` in a network namespace) is deliberately not
 used: it is Linux only, needs `CAP_NET_ADMIN`, and the drills grade the
 protocol's reaction to loss and delay, not the kernel's rendering of them.
+
+## Sensitivity
+
+The Nightly workflow runs all mutations, so patches that stop applying and drills
+that stop detecting their recovery failures fail CI. `just check` also runs
+`--apply-only` whenever Rust or this directory changes, so a patch that no longer
+applies fails `just ci` and the landing gate for the PR that moved its code rather
+than the next nightly.
+
+Pull requests do not run the mutations: the drills' sockets still run on the host
+clock, so load can change the outcome.
+
+`sensitivity.sh` removes one recovery behavior at a time and requires the drill
+covering it to fail. Each mutation is a patch under `mutations/`, applied to a
+disposable copy of the tree; the checkout it runs from is never modified.
+
+```bash
+just test drill-sensitivity --list
+just test drill-sensitivity reconnect-stops-after-session-loss
+```
+
+Recovery mutations use the faster `loopback` lane. The ingress activation
+mutation uses `impaired`, where that fault is armed.
+
+| Mutation | Removes | Drill that must fail |
+|---|---|---|
+| `subscriber-leaks-broadcasts` | releasing the broadcasts a subscribing session fed when that session ends | `cancel_under_backpressure_releases_the_reader::loopback` |
+| `reconnect-stops-after-session-loss` | redialing after an established session is lost | `relay_killed_mid_group_aborts_then_resumes::loopback` |
+| `relay-withdraws-lost-publisher` | withdrawing a publisher's announcements when its session is lost | `interrupted_publisher_republishes_new_content::loopback` |
+| `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
+| `fills-never-asked` | asking upstream for a group a fill owes: on lite-07 through the subscription's ranges, or a `Recovery` subscription for a group it already accounted for or dropped as stale | `bursts_cross_a_cluster::loopback` |
+| `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::loopback` |
+| `stale-session-never-demoted` | ranking a stale session's routes as draining | `a_stale_peer_link_drains_its_routes_until_heard` |
+
+The `quic-` mutations break one of QUIC's rules in kuic while data still
+arrives, and require kuic's rule checker (`kuic::sim::Rules` and the
+congestion window check in its test `Pair`) to fail the test that shows it.
+Their `# package:` and `# target:` headers point the script at kuic's unit
+tests instead of the relay drills.
+
+| Mutation | Breaks | Test that must fail |
+|---|---|---|
+| `quic-amplification-full-datagram` | RFC 9000 §8.1: a server sends an unvalidated address at most three times what it received | `tests::long_header_packets_fit_a_large_mtu` |
+| `quic-client-initial-unpadded` | RFC 9000 §14.1: a client pads each datagram carrying an Initial to 1200 bytes | `tests::sim::random_workloads` |
+| `quic-coalesced-cid-mismatch` | RFC 9000 §12.2: coalesced packets share one connection ID | `tests::sim::random_workloads` |
+| `quic-long-header-length-overrun` | RFC 9000 §17.2: every long header parses within its datagram | `tests::sim::random_workloads` |
+| `quic-congestion-window-ignored` | RFC 9002 §7: bytes in flight stay within the congestion window | `tests::sim::random_workloads` |
+
+A mutated tree that fails to compile is a failure of the proof, not a pass: a
+compile error shows the patch touched something, not that the drill was
+watching. So is a drill that fails for a reason other than the one its mutation
+names, which is why each patch declares the message its failure must carry.
+The script runs every drill through nextest, whose process-level timeout also
+terminates a mutation that wedges outside the drill's own Tokio timeouts.
+
+Adding one: write the patch (a `git diff` of the behavior removed), give it the
+two headers (four for a test outside the drills), and add a row above.
 
 ## What is underneath
 

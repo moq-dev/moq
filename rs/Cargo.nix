@@ -16127,6 +16127,12 @@ rec {
             features = [ "alloc" ];
           }
           {
+            name = "tokio";
+            packageId = "tokio";
+            optional = true;
+            features = [ "rt" ];
+          }
+          {
             name = "tracing";
             packageId = "tracing";
             usesDefaultFeatures = false;
@@ -16155,6 +16161,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "manual"
               "runtime"
               "sim"
             ];
@@ -16202,6 +16209,11 @@ rec {
             packageId = "swole";
           }
           {
+            name = "tokio";
+            packageId = "tokio";
+            features = [ "rt" ];
+          }
+          {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
             usesDefaultFeatures = false;
@@ -16221,6 +16233,8 @@ rec {
         features = {
           "fuzz" = [
             "dep:arbitrary"
+            "dep:tokio"
+            "kio/manual"
             "sim"
             "_quiesce"
           ];
@@ -22425,6 +22439,12 @@ rec {
           {
             name = "block2";
             packageId = "block2 0.6.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22449,6 +22469,12 @@ rec {
               "cuda-12020"
               "nvrtc"
             ];
+          }
+          {
+            name = "dispatch2";
+            packageId = "dispatch2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
           }
           {
             name = "dispatch2";
@@ -22549,7 +22575,19 @@ rec {
           {
             name = "objc2";
             packageId = "objc2 0.6.5";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
             target = { target, features }: ("macos" == target."os" or null);
+          }
+          {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
           }
           {
             name = "objc2-av-foundation";
@@ -22580,6 +22618,12 @@ rec {
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
+            optional = true;
+            target = { target, features }: ("ios" == target."os" or null);
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
@@ -22589,9 +22633,37 @@ rec {
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
           }
           {
+            name = "objc2-replay-kit";
+            packageId = "objc2-replay-kit";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "block2"
+              "objc2-core-foundation"
+              "objc2-core-media"
+              "RPBroadcastExtension"
+              "RPError"
+              "RPScreenRecorder"
+            ];
+          }
+          {
             name = "objc2-screen-capture-kit";
             packageId = "objc2-screen-capture-kit";
             target = { target, features }: ("macos" == target."os" or null);
+          }
+          {
+            name = "objc2-ui-kit";
+            packageId = "objc2-ui-kit 0.3.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "UIApplication"
+              "UIResponder"
+            ];
           }
           {
             name = "objc2-video-toolbox";
@@ -22751,6 +22823,13 @@ rec {
             "dep:kodecs-v4l"
             "dep:x11rb"
             "dep:zune-jpeg"
+            "dep:block2"
+            "dep:dispatch2"
+            "dep:objc2"
+            "dep:objc2-av-foundation"
+            "dep:objc2-foundation"
+            "dep:objc2-replay-kit"
+            "dep:objc2-ui-kit"
           ];
           "default" = [
             "mediacodec"
@@ -22911,11 +22990,6 @@ rec {
           }
         ];
         devDependencies = [
-          {
-            name = "moq-tokio";
-            packageId = "moq-tokio";
-            usesDefaultFeatures = false;
-          }
           {
             name = "rind";
             packageId = "rind";
@@ -33622,6 +33696,113 @@ rec {
           "std"
         ];
       };
+      "objc2-replay-kit" = rec {
+        crateName = "objc2-replay-kit";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "0nx2v3drhk7hd3y93xp8jln5bq8d3nxlxa7n5fnbz25l1dnnnj7s";
+        libName = "objc2_replay_kit";
+        dependencies = [
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2-core-foundation";
+            packageId = "objc2-core-foundation";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CFCGTypes"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CMSampleBuffer"
+              "objc2"
+            ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "RPBroadcast" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPBroadcastExtension" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSExtensionContext"
+            "objc2-foundation/NSExtensionRequestHandling"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "RPError" = [ "objc2-foundation/NSString" ];
+          "RPPreviewViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "RPScreenRecorder" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSURL"
+          ];
+          "block2" = [ "dep:block2" ];
+          "default" = [
+            "std"
+            "RPBroadcast"
+            "RPBroadcastConfiguration"
+            "RPBroadcastExtension"
+            "RPError"
+            "RPPreviewViewController"
+            "RPScreenRecorder"
+            "block2"
+            "objc2-app-kit"
+            "objc2-core-foundation"
+            "objc2-core-media"
+          ];
+          "objc2-app-kit" = [ "dep:objc2-app-kit" ];
+          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
+          "objc2-core-media" = [ "dep:objc2-core-media" ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [
+          "RPBroadcastExtension"
+          "RPError"
+          "RPScreenRecorder"
+          "alloc"
+          "block2"
+          "objc2-core-foundation"
+          "objc2-core-media"
+          "std"
+        ];
+      };
       "objc2-screen-capture-kit" = rec {
         crateName = "objc2-screen-capture-kit";
         version = "0.3.2";
@@ -33840,7 +34021,7 @@ rec {
           "std"
         ];
       };
-      "objc2-ui-kit" = rec {
+      "objc2-ui-kit 0.2.2" = rec {
         crateName = "objc2-ui-kit";
         version = "0.2.2";
         edition = "2021";
@@ -36225,6 +36406,2125 @@ rec {
           "alloc"
           "bitflags"
           "default"
+          "std"
+        ];
+      };
+      "objc2-ui-kit 0.3.2" = rec {
+        crateName = "objc2-ui-kit";
+        version = "0.3.2";
+        edition = "2021";
+        sha256 = "08mbgqg8pffclyxpz2lr8r1fv8wn2i4m1k6bk1s5fvy06f766zfq";
+        libName = "objc2_ui_kit";
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2";
+            packageId = "objc2 0.6.5";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
+          }
+        ];
+        features = {
+          "NSAdaptiveImageGlyph" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSAttributedString" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFileWrapper"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "NSDataAsset" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSDiffableDataSourceSectionSnapshot" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSIndexPath_UIKitAdditions" = [ "objc2-foundation/NSIndexPath" ];
+          "NSItemProvider_UIKitAdditions" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutAnchor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutConstraint" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSLayoutManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSParagraphStyle" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCharacterSet"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSShadow" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "NSStringDrawing" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextAttachment" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSFileWrapper"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextContainer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "NSTextContentManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+          ];
+          "NSTextLayoutFragment" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOperation"
+          ];
+          "NSTextLayoutManager" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOperation"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextLineFragment" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextList" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextListElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextRange" = [ "objc2-foundation/NSObjCRuntime" ];
+          "NSTextSelection" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextSelectionNavigation" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "NSTextStorage" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccelerometer" = [ "objc2-foundation/NSDate" ];
+          "UIAccessibility" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityAdditions" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityConstants" = [
+            "bitflags"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityContainer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+          ];
+          "UIAccessibilityCustomAction" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityCustomRotor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAccessibilityElement" = [ "objc2-foundation/NSString" ];
+          "UIAccessibilityIdentification" = [ "objc2-foundation/NSString" ];
+          "UIAccessibilityLocationDescriptor" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UIAction" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIActionSheet" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivity" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityCollaborationModeRestriction" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIActivityIndicatorView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIActivityItemProvider" = [
+            "objc2-foundation/NSOperation"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfigurationReading" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UIActivityItemsConfigurationReading_ShareSheet" = [ "objc2-foundation/NSString" ];
+          "UIActivityViewController" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAlertController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAlertView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAppearance" = [ "objc2-foundation/NSArray" ];
+          "UIApplication" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIApplicationShortcutItem" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIAttachmentBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIBackgroundConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UIBackgroundExtensionView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBarAppearance" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBarButtonItem" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemBadge" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarButtonItemGroup" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBarItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIBezierPath" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIBlurEffect" = [ "objc2-foundation/NSObject" ];
+          "UIButton" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIButtonConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICalendarSelectionMultiDate" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCalendar"
+          ];
+          "UICalendarSelectionSingleDate" = [ "objc2-foundation/NSCalendar" ];
+          "UICalendarSelectionWeekOfYear" = [ "objc2-foundation/NSCalendar" ];
+          "UICalendarView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDateInterval"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UICellAccessory" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICellConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UICloudSharingController" = [
+            "bitflags"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionLayoutList" = [
+            "bitflags"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewCell" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewCompositionalLayout" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewFlowLayout" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionViewItemRegistration" = [
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewLayout" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewListCell" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UICollectionViewTransitionLayout" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICollectionViewUpdateItem" = [ "objc2-foundation/NSIndexPath" ];
+          "UICollisionBehavior" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIColor" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIColorPickerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIColorWell" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UICommand" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIConfigurationState" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UIContentSizeCategory" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableButtonProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIContentUnavailableImageProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableTextProperties" = [ "objc2-foundation/NSObject" ];
+          "UIContentUnavailableView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIContextMenuConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+          ];
+          "UIContextMenuInteraction" = [ "objc2-foundation/NSObject" ];
+          "UIContextualAction" = [ "objc2-foundation/NSString" ];
+          "UIControl" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIConversationContext" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSPersonNameComponents"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIConversationEntry" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UICornerConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UICornerRadius" = [ "objc2-foundation/NSObject" ];
+          "UIDataDetectors" = [ "bitflags" ];
+          "UIDataSourceTranslating" = [ "objc2-foundation/NSIndexPath" ];
+          "UIDatePicker" = [
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UIDeferredMenuElement" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIDevice" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIDiffableDataSource" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOrderedCollectionDifference"
+            "objc2-foundation/NSString"
+          ];
+          "UIDocument" = [
+            "bitflags"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFilePresenter"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUndoManager"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIDocumentBrowserAction" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentBrowserViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentInteractionController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentMenuViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentPickerExtensionViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentPickerViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentProperties" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSURL"
+          ];
+          "UIDocumentViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIDocumentViewControllerLaunchOptions" = [ "objc2-foundation/NSString" ];
+          "UIDragInteraction" = [ "objc2-foundation/NSArray" ];
+          "UIDragItem" = [ "objc2-foundation/NSItemProvider" ];
+          "UIDragPreview" = [ "objc2-foundation/NSObject" ];
+          "UIDragPreviewParameters" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSValue"
+          ];
+          "UIDragSession" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UIDropInteraction" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UIDynamicAnimator" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UIDynamicBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIDynamicItemBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIEditMenuInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIEvent" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSSet"
+          ];
+          "UIEventAttribution" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIEventAttributionView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIFieldBehavior" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+          ];
+          "UIFindInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIFindSession" = [ "objc2-foundation/NSString" ];
+          "UIFocus" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIFocusAnimationCoordinator" = [ "objc2-foundation/NSDate" ];
+          "UIFocusEffect" = [ "objc2-foundation/NSObject" ];
+          "UIFocusGuide" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIFocusMovementHint" = [ "objc2-foundation/NSObject" ];
+          "UIFocusSystem_UIKitAdditions" = [
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIFont" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontDescriptor" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontMetrics" = [ "objc2-foundation/NSString" ];
+          "UIFontPickerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIFontPickerViewControllerConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSPredicate"
+            "objc2-foundation/NSString"
+          ];
+          "UIGeometry" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIGestureRecognizer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIGestureRecognizerSubclass" = [ "objc2-foundation/NSSet" ];
+          "UIGlassEffect" = [ "objc2-foundation/NSObject" ];
+          "UIGraphics" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIGraphicsImageRenderer" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+          ];
+          "UIGraphicsPDFRenderer" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIGraphicsRenderer" = [ "objc2-foundation/NSObject" ];
+          "UIGraphicsRendererSubclass" = [ "objc2-foundation/NSError" ];
+          "UIGravityBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIGuidedAccess" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UIHoverEffect" = [ "objc2-foundation/NSObject" ];
+          "UIHoverEffectLayer" = [ "objc2-foundation/NSObject" ];
+          "UIHoverGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIHoverStyle" = [ "objc2-foundation/NSObject" ];
+          "UIImage" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIImageAsset" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIImageConfiguration" = [
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+          ];
+          "UIImagePickerController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UIImageReader" = [
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSURL"
+          ];
+          "UIImageSymbolConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSLocale"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIImageView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIIndirectScribbleInteraction" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIInputView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIInputViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIInteraction" = [ "objc2-foundation/NSArray" ];
+          "UIKey" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIKeyCommand" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIKeyboardLayoutGuide" = [ "objc2-foundation/NSObject" ];
+          "UILabel" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UILargeContentViewer" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UILayoutGuide" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UILexicon" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIListContentConfiguration" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIListContentImageProperties" = [ "objc2-foundation/NSObject" ];
+          "UIListContentTextProperties" = [ "objc2-foundation/NSObject" ];
+          "UIListSeparatorConfiguration" = [ "objc2-foundation/NSObject" ];
+          "UILocalNotification" = [
+            "objc2-foundation/NSCalendar"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSTimeZone"
+          ];
+          "UILocalizedIndexedCollation" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UILongPressGestureRecognizer" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+          ];
+          "UIMailConversationContext" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIMailConversationEntry" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIMainMenuSystem" = [ "objc2-foundation/NSObject" ];
+          "UIManagedDocument" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSFilePresenter"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIMenu" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuBuilder" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuDisplayPreferences" = [ "objc2-foundation/NSObject" ];
+          "UIMenuElement" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIMenuLeaf" = [ "objc2-foundation/NSString" ];
+          "UIMotionEffect" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationBarAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UINavigationItem" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UINib" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "UINibLoading" = [ "objc2-foundation/NSString" ];
+          "UIOpenURLContext" = [ "objc2-foundation/NSURL" ];
+          "UIOrientation" = [ "bitflags" ];
+          "UIPageControl" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPageControlProgress" = [ "objc2-foundation/NSDate" ];
+          "UIPageViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPanGestureRecognizer" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+          ];
+          "UIPasteConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPasteConfigurationSupporting" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSItemProvider"
+          ];
+          "UIPasteControl" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPasteboard" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPencilInteraction" = [ "objc2-foundation/NSDate" ];
+          "UIPickerView" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPinchGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIPointerAccessory" = [ "objc2-foundation/NSObject" ];
+          "UIPointerLockState" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIPointerRegion" = [ "objc2-foundation/NSObject" ];
+          "UIPointerStyle" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPopoverBackgroundView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIPopoverController" = [ "objc2-foundation/NSArray" ];
+          "UIPopoverPresentationController" = [ "objc2-foundation/NSArray" ];
+          "UIPopoverSupport" = [ "bitflags" ];
+          "UIPress" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+          ];
+          "UIPressesEvent" = [ "objc2-foundation/NSSet" ];
+          "UIPreviewParameters" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSValue"
+          ];
+          "UIPrintError" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintFormatter" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintInfo" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIPrintInteractionController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrintPageRenderer" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+          ];
+          "UIPrintPaper" = [ "objc2-foundation/NSArray" ];
+          "UIPrintServiceExtension" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrinter" = [
+            "bitflags"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UIPrinterPickerController" = [ "objc2-foundation/NSError" ];
+          "UIProgressView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UIPushBehavior" = [ "objc2-foundation/NSArray" ];
+          "UIReferenceLibraryViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIRefreshControl" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIRegion" = [ "objc2-foundation/NSObject" ];
+          "UIResponder" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUndoManager"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UIRotationGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIScene" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneActivationConditions" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSPredicate"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneConfiguration" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISceneDefinitions" = [
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+          ];
+          "UISceneDestructionCondition" = [ "objc2-foundation/NSObject" ];
+          "UISceneOptions" = [
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneSession" = [
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+            "UISceneConfiguration"
+          ];
+          "UISceneSessionActivationRequest" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUserActivity"
+          ];
+          "UISceneSystemProtectionManager" = [
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIScreen" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSString"
+          ];
+          "UIScreenEdgePanGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UIScreenshotService" = [ "objc2-foundation/NSData" ];
+          "UIScrollView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+          ];
+          "UISearchBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UISearchContainerViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchDisplayController" = [ "objc2-foundation/NSString" ];
+          "UISearchSuggestion" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSString"
+          ];
+          "UISearchTab" = [ "objc2-foundation/NSString" ];
+          "UISearchTextField" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISegmentedControl" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIShadowProperties" = [ "objc2-foundation/NSObject" ];
+          "UIShape" = [ "objc2-foundation/NSObject" ];
+          "UISheetPresentationController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UISlider" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UISliderTrackConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISmartReplySuggestion" = [ "objc2-foundation/NSString" ];
+          "UISplitViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIStackView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStandardTextCursorView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStateRestoration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSString"
+          ];
+          "UIStepper" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIStoryboard" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSString"
+          ];
+          "UIStoryboardPopoverSegue" = [ "objc2-foundation/NSString" ];
+          "UIStoryboardSegue" = [ "objc2-foundation/NSString" ];
+          "UIStringDrawing" = [ "objc2-foundation/NSString" ];
+          "UISwipeActionsConfiguration" = [ "objc2-foundation/NSArray" ];
+          "UISwipeGestureRecognizer" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+          ];
+          "UISwitch" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UISymbolContentTransition" = [ "objc2-foundation/NSObject" ];
+          "UITab" = [ "objc2-foundation/NSString" ];
+          "UITabBar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UITabBarAppearance" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITabBarController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UITabBarControllerSidebar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+          ];
+          "UITabBarItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITabGroup" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSString"
+          ];
+          "UITabSidebarItem" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITableView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSIndexPath"
+            "objc2-foundation/NSIndexSet"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSProgress"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewCell" = [
+            "bitflags"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITableViewHeaderFooterView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITapGestureRecognizer" = [ "objc2-foundation/NSCoder" ];
+          "UITargetedDragPreview" = [ "objc2-foundation/NSObject" ];
+          "UITargetedPreview" = [ "objc2-foundation/NSObject" ];
+          "UITextChecker" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UITextDragPreviewRenderer" = [ "objc2-foundation/NSRange" ];
+          "UITextDragURLPreviews" = [
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UITextDragging" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+          ];
+          "UITextDropProposal" = [ "objc2-foundation/NSObject" ];
+          "UITextDropping" = [ "objc2-foundation/NSProgress" ];
+          "UITextField" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UITextFormattingCoordinator" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerChangeValue" = [
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSValue"
+          ];
+          "UITextFormattingViewControllerComponent" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerConfiguration" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITextFormattingViewControllerFormattingDescriptor" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UITextFormattingViewControllerFormattingStyle" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInput" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInputTraits" = [
+            "bitflags"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UITextInteraction" = [ "objc2-foundation/NSArray" ];
+          "UITextItem" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+          ];
+          "UITextPasteDelegate" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSItemProvider"
+            "objc2-foundation/NSString"
+          ];
+          "UITextSearching" = [
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSOrderedSet"
+            "objc2-foundation/NSString"
+          ];
+          "UITextSelectionDisplayInteraction" = [ "objc2-foundation/NSArray" ];
+          "UITextSelectionHighlightView" = [ "objc2-foundation/NSArray" ];
+          "UITextView" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSValue"
+          ];
+          "UITimingCurveProvider" = [ "objc2-foundation/NSObject" ];
+          "UITimingParameters" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIToolTipInteraction" = [ "objc2-foundation/NSString" ];
+          "UIToolbar" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIToolbarAppearance" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UITouch" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSValue"
+          ];
+          "UITrackingLayoutGuide" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSObject"
+          ];
+          "UITrait" = [ "objc2-foundation/NSString" ];
+          "UITraitCollection" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIUpdateInfo" = [ "objc2-foundation/NSDate" ];
+          "UIUserActivity" = [ "objc2-foundation/NSUserActivity" ];
+          "UIUserNotificationSettings" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDictionary"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSSet"
+            "objc2-foundation/NSString"
+          ];
+          "UIVibrancyEffect" = [ "objc2-foundation/NSObject" ];
+          "UIVideoEditorController" = [
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIView" = [
+            "bitflags"
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewAnimating" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIViewConfigurationState" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIViewController" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSBundle"
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSExtensionContext"
+            "objc2-foundation/NSExtensionRequestHandling"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObjCRuntime"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewControllerTransitionCoordinator" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewControllerTransitioning" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIViewPropertyAnimator" = [
+            "objc2-foundation/NSDate"
+            "objc2-foundation/NSObject"
+          ];
+          "UIVisualEffect" = [ "objc2-foundation/NSObject" ];
+          "UIVisualEffectView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+          ];
+          "UIWebView" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSData"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSURL"
+            "objc2-foundation/NSURLRequest"
+          ];
+          "UIWindow" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSNotification"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIWindowScene" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSError"
+            "objc2-foundation/NSString"
+            "UISceneSizeRestrictions"
+          ];
+          "UIWindowSceneActivationAction" = [
+            "objc2-foundation/NSCoder"
+            "objc2-foundation/NSObject"
+            "objc2-foundation/NSString"
+          ];
+          "UIWindowSceneActivationConfiguration" = [ "objc2-foundation/NSUserActivity" ];
+          "UIWindowSceneActivationInteraction" = [ "objc2-foundation/NSError" ];
+          "UIWindowSceneGeometry" = [ "objc2-foundation/NSObject" ];
+          "UIWindowScenePlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneProminentPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowScenePushPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneReplacePlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWindowSceneStandardPlacement" = [ "objc2-foundation/NSObject" ];
+          "UIWritingToolsCoordinator" = [
+            "objc2-foundation/NSArray"
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSString"
+            "objc2-foundation/NSUUID"
+            "objc2-foundation/NSValue"
+          ];
+          "UIWritingToolsCoordinatorContext" = [
+            "objc2-foundation/NSAttributedString"
+            "objc2-foundation/NSRange"
+            "objc2-foundation/NSUUID"
+          ];
+          "UIZoomTransitionOptions" = [ "objc2-foundation/NSObject" ];
+          "bitflags" = [ "dep:bitflags" ];
+          "block2" = [ "dep:block2" ];
+          "default" = [
+            "std"
+            "DocumentManager"
+            "NSAdaptiveImageGlyph"
+            "NSAttributedString"
+            "NSDataAsset"
+            "NSDiffableDataSourceSectionSnapshot"
+            "NSFileProviderExtension"
+            "NSIndexPath_UIKitAdditions"
+            "NSItemProvider_UIKitAdditions"
+            "NSLayoutAnchor"
+            "NSLayoutConstraint"
+            "NSLayoutManager"
+            "NSParagraphStyle"
+            "NSShadow"
+            "NSStringDrawing"
+            "NSText"
+            "NSTextAttachment"
+            "NSTextContainer"
+            "NSTextContentManager"
+            "NSTextElement"
+            "NSTextLayoutFragment"
+            "NSTextLayoutManager"
+            "NSTextLineFragment"
+            "NSTextList"
+            "NSTextListElement"
+            "NSTextRange"
+            "NSTextSelection"
+            "NSTextSelectionNavigation"
+            "NSTextStorage"
+            "NSTextViewportLayoutController"
+            "NSToolbar_UIKitAdditions"
+            "NSTouchBar_UIKitAdditions"
+            "NSUserActivity_NSItemProvider"
+            "PrintKitUI"
+            "ShareSheet"
+            "UIAccelerometer"
+            "UIAccessibility"
+            "UIAccessibilityAdditions"
+            "UIAccessibilityConstants"
+            "UIAccessibilityContainer"
+            "UIAccessibilityContentSizeCategoryImageAdjusting"
+            "UIAccessibilityCustomAction"
+            "UIAccessibilityCustomRotor"
+            "UIAccessibilityElement"
+            "UIAccessibilityIdentification"
+            "UIAccessibilityLocationDescriptor"
+            "UIAccessibilityZoom"
+            "UIAction"
+            "UIActionSheet"
+            "UIActivity"
+            "UIActivityCollaborationModeRestriction"
+            "UIActivityIndicatorView"
+            "UIActivityItemProvider"
+            "UIActivityItemsConfiguration"
+            "UIActivityItemsConfigurationReading"
+            "UIActivityItemsConfigurationReading_ShareSheet"
+            "UIActivityViewController"
+            "UIAlert"
+            "UIAlertController"
+            "UIAlertView"
+            "UIAppearance"
+            "UIApplication"
+            "UIApplicationShortcutItem"
+            "UIAttachmentBehavior"
+            "UIBackgroundConfiguration"
+            "UIBackgroundExtensionView"
+            "UIBandSelectionInteraction"
+            "UIBarAppearance"
+            "UIBarButtonItem"
+            "UIBarButtonItemAppearance"
+            "UIBarButtonItemBadge"
+            "UIBarButtonItemGroup"
+            "UIBarCommon"
+            "UIBarItem"
+            "UIBehavioralStyle"
+            "UIBezierPath"
+            "UIBlurEffect"
+            "UIButton"
+            "UIButtonConfiguration"
+            "UICalendarSelection"
+            "UICalendarSelectionMultiDate"
+            "UICalendarSelectionSingleDate"
+            "UICalendarSelectionWeekOfYear"
+            "UICalendarView"
+            "UICalendarViewDecoration"
+            "UICanvasFeedbackGenerator"
+            "UICellAccessory"
+            "UICellConfigurationState"
+            "UICloudSharingController"
+            "UICollectionLayoutList"
+            "UICollectionView"
+            "UICollectionViewCell"
+            "UICollectionViewCompositionalLayout"
+            "UICollectionViewController"
+            "UICollectionViewFlowLayout"
+            "UICollectionViewItemRegistration"
+            "UICollectionViewLayout"
+            "UICollectionViewListCell"
+            "UICollectionViewTransitionLayout"
+            "UICollectionViewUpdateItem"
+            "UICollisionBehavior"
+            "UIColor"
+            "UIColorPickerViewController"
+            "UIColorWell"
+            "UICommand"
+            "UIConfigurationColorTransformer"
+            "UIConfigurationState"
+            "UIContentConfiguration"
+            "UIContentSizeCategory"
+            "UIContentSizeCategoryAdjusting"
+            "UIContentUnavailableButtonProperties"
+            "UIContentUnavailableConfiguration"
+            "UIContentUnavailableConfigurationState"
+            "UIContentUnavailableImageProperties"
+            "UIContentUnavailableTextProperties"
+            "UIContentUnavailableView"
+            "UIContextMenuConfiguration"
+            "UIContextMenuInteraction"
+            "UIContextMenuSystem"
+            "UIContextualAction"
+            "UIControl"
+            "UIConversationContext"
+            "UIConversationEntry"
+            "UICornerConfiguration"
+            "UICornerRadius"
+            "UIDataDetectors"
+            "UIDataSourceTranslating"
+            "UIDatePicker"
+            "UIDeferredMenuElement"
+            "UIDevice"
+            "UIDiffableDataSource"
+            "UIDocument"
+            "UIDocumentBrowserAction"
+            "UIDocumentBrowserViewController"
+            "UIDocumentInteractionController"
+            "UIDocumentMenuViewController"
+            "UIDocumentPickerExtensionViewController"
+            "UIDocumentPickerViewController"
+            "UIDocumentProperties"
+            "UIDocumentViewController"
+            "UIDocumentViewControllerLaunchOptions"
+            "UIDragInteraction"
+            "UIDragItem"
+            "UIDragPreview"
+            "UIDragPreviewParameters"
+            "UIDragSession"
+            "UIDropInteraction"
+            "UIDynamicAnimator"
+            "UIDynamicBehavior"
+            "UIDynamicItemBehavior"
+            "UIEditMenuInteraction"
+            "UIEvent"
+            "UIEventAttribution"
+            "UIEventAttributionView"
+            "UIFeedbackGenerator"
+            "UIFieldBehavior"
+            "UIFindInteraction"
+            "UIFindSession"
+            "UIFocus"
+            "UIFocusAnimationCoordinator"
+            "UIFocusDebugger"
+            "UIFocusDefines"
+            "UIFocusEffect"
+            "UIFocusGuide"
+            "UIFocusMovementHint"
+            "UIFocusSystem"
+            "UIFocusSystem_UIKitAdditions"
+            "UIFocusUpdateContext_UIKitAdditions"
+            "UIFont"
+            "UIFontDescriptor"
+            "UIFontMetrics"
+            "UIFontPickerViewController"
+            "UIFontPickerViewControllerConfiguration"
+            "UIFoundation"
+            "UIGeometry"
+            "UIGestureRecognizer"
+            "UIGestureRecognizerSubclass"
+            "UIGlassEffect"
+            "UIGraphics"
+            "UIGraphicsImageRenderer"
+            "UIGraphicsPDFRenderer"
+            "UIGraphicsRenderer"
+            "UIGraphicsRendererSubclass"
+            "UIGravityBehavior"
+            "UIGuidedAccess"
+            "UIGuidedAccessRestrictions"
+            "UIHoverEffect"
+            "UIHoverEffectLayer"
+            "UIHoverGestureRecognizer"
+            "UIHoverStyle"
+            "UIImage"
+            "UIImageAsset"
+            "UIImageConfiguration"
+            "UIImagePickerController"
+            "UIImageReader"
+            "UIImageSymbolConfiguration"
+            "UIImageView"
+            "UIImpactFeedbackGenerator"
+            "UIIndirectScribbleInteraction"
+            "UIInputSuggestion"
+            "UIInputView"
+            "UIInputViewController"
+            "UIInteraction"
+            "UIInterface"
+            "UIKey"
+            "UIKeyCommand"
+            "UIKeyConstants"
+            "UIKeyboardLayoutGuide"
+            "UIKitCore"
+            "UIKitDefines"
+            "UILabel"
+            "UILargeContentViewer"
+            "UILayoutGuide"
+            "UILetterformAwareAdjusting"
+            "UILexicon"
+            "UIListContentConfiguration"
+            "UIListContentImageProperties"
+            "UIListContentTextProperties"
+            "UIListSeparatorConfiguration"
+            "UILocalNotification"
+            "UILocalizedIndexedCollation"
+            "UILongPressGestureRecognizer"
+            "UIMailConversationContext"
+            "UIMailConversationEntry"
+            "UIMainMenuSystem"
+            "UIManagedDocument"
+            "UIMenu"
+            "UIMenuBuilder"
+            "UIMenuController"
+            "UIMenuDisplayPreferences"
+            "UIMenuElement"
+            "UIMenuLeaf"
+            "UIMenuSystem"
+            "UIMessageConversationContext"
+            "UIMessageConversationEntry"
+            "UIMotionEffect"
+            "UINavigationBar"
+            "UINavigationBarAppearance"
+            "UINavigationController"
+            "UINavigationItem"
+            "UINib"
+            "UINibDeclarations"
+            "UINibLoading"
+            "UINotificationFeedbackGenerator"
+            "UIOpenURLContext"
+            "UIOrientation"
+            "UIPageControl"
+            "UIPageControlProgress"
+            "UIPageViewController"
+            "UIPanGestureRecognizer"
+            "UIPasteConfiguration"
+            "UIPasteConfigurationSupporting"
+            "UIPasteControl"
+            "UIPasteboard"
+            "UIPencilInteraction"
+            "UIPickerView"
+            "UIPinchGestureRecognizer"
+            "UIPointerAccessory"
+            "UIPointerInteraction"
+            "UIPointerLockState"
+            "UIPointerRegion"
+            "UIPointerStyle"
+            "UIPopoverBackgroundView"
+            "UIPopoverController"
+            "UIPopoverPresentationController"
+            "UIPopoverPresentationControllerSourceItem"
+            "UIPopoverSupport"
+            "UIPresentationController"
+            "UIPress"
+            "UIPressesEvent"
+            "UIPreviewInteraction"
+            "UIPreviewParameters"
+            "UIPrintError"
+            "UIPrintFormatter"
+            "UIPrintInfo"
+            "UIPrintInteractionController"
+            "UIPrintPageRenderer"
+            "UIPrintPaper"
+            "UIPrintServiceExtension"
+            "UIPrinter"
+            "UIPrinterPickerController"
+            "UIProgressView"
+            "UIPushBehavior"
+            "UIReferenceLibraryViewController"
+            "UIRefreshControl"
+            "UIRegion"
+            "UIResponder"
+            "UIResponder_UIActivityItemsConfiguration"
+            "UIRotationGestureRecognizer"
+            "UIScene"
+            "UISceneActivationConditions"
+            "UISceneConfiguration"
+            "UISceneDefinitions"
+            "UISceneDestructionCondition"
+            "UISceneEnhancedStateRestoration"
+            "UISceneOptions"
+            "UISceneSession"
+            "UISceneSessionActivationRequest"
+            "UISceneSizeRestrictions"
+            "UISceneSystemProtectionManager"
+            "UISceneWindowingBehaviors"
+            "UISceneWindowingControlStyle"
+            "UIScene_AVAudioSession"
+            "UIScreen"
+            "UIScreenEdgePanGestureRecognizer"
+            "UIScreenMode"
+            "UIScreenshotService"
+            "UIScribbleInteraction"
+            "UIScrollEdgeElementContainerInteraction"
+            "UIScrollView"
+            "UISearchBar"
+            "UISearchContainerViewController"
+            "UISearchController"
+            "UISearchDisplayController"
+            "UISearchSuggestion"
+            "UISearchTab"
+            "UISearchTextField"
+            "UISegmentedControl"
+            "UISelectionFeedbackGenerator"
+            "UIShadowProperties"
+            "UIShape"
+            "UISheetPresentationController"
+            "UISlider"
+            "UISliderTrackConfiguration"
+            "UISmartReplySuggestion"
+            "UISnapBehavior"
+            "UISplitViewController"
+            "UISplitViewControllerLayoutEnvironment"
+            "UISpringLoadedInteraction"
+            "UISpringLoadedInteractionSupporting"
+            "UIStackView"
+            "UIStandardTextCursorView"
+            "UIStateRestoration"
+            "UIStatusBarManager"
+            "UIStepper"
+            "UIStoryboard"
+            "UIStoryboardPopoverSegue"
+            "UIStoryboardSegue"
+            "UIStringDrawing"
+            "UISwipeActionsConfiguration"
+            "UISwipeGestureRecognizer"
+            "UISwitch"
+            "UISymbolContentTransition"
+            "UISymbolEffectCompletion"
+            "UITab"
+            "UITabAccessory"
+            "UITabBar"
+            "UITabBarAppearance"
+            "UITabBarController"
+            "UITabBarControllerSidebar"
+            "UITabBarItem"
+            "UITabGroup"
+            "UITabSidebarItem"
+            "UITableView"
+            "UITableViewCell"
+            "UITableViewController"
+            "UITableViewHeaderFooterView"
+            "UITapGestureRecognizer"
+            "UITargetedDragPreview"
+            "UITargetedPreview"
+            "UITextChecker"
+            "UITextCursorDropPositionAnimator"
+            "UITextCursorView"
+            "UITextDragPreviewRenderer"
+            "UITextDragURLPreviews"
+            "UITextDragging"
+            "UITextDropProposal"
+            "UITextDropping"
+            "UITextField"
+            "UITextFormattingCoordinator"
+            "UITextFormattingViewController"
+            "UITextFormattingViewControllerChangeValue"
+            "UITextFormattingViewControllerComponent"
+            "UITextFormattingViewControllerConfiguration"
+            "UITextFormattingViewControllerFormattingDescriptor"
+            "UITextFormattingViewControllerFormattingStyle"
+            "UITextInput"
+            "UITextInputContext"
+            "UITextInputTraits"
+            "UITextInteraction"
+            "UITextItem"
+            "UITextItemInteraction"
+            "UITextLoupeSession"
+            "UITextPasteConfigurationSupporting"
+            "UITextPasteDelegate"
+            "UITextSearching"
+            "UITextSelectionDisplayInteraction"
+            "UITextSelectionHandleView"
+            "UITextSelectionHighlightView"
+            "UITextView"
+            "UITimingCurveProvider"
+            "UITimingParameters"
+            "UIToolTipInteraction"
+            "UIToolbar"
+            "UIToolbarAppearance"
+            "UITouch"
+            "UITrackingLayoutGuide"
+            "UITrait"
+            "UITraitCollection"
+            "UITraitListEnvironment"
+            "UIUpdateActionPhase"
+            "UIUpdateInfo"
+            "UIUpdateLink"
+            "UIUserActivity"
+            "UIUserNotificationSettings"
+            "UIVibrancyEffect"
+            "UIVideoEditorController"
+            "UIView"
+            "UIViewAnimating"
+            "UIViewConfigurationState"
+            "UIViewController"
+            "UIViewControllerTransition"
+            "UIViewControllerTransitionCoordinator"
+            "UIViewControllerTransitioning"
+            "UIViewLayoutRegion"
+            "UIViewPropertyAnimator"
+            "UIVisualEffect"
+            "UIVisualEffectView"
+            "UIWebView"
+            "UIWindow"
+            "UIWindowScene"
+            "UIWindowSceneActivationAction"
+            "UIWindowSceneActivationConfiguration"
+            "UIWindowSceneActivationInteraction"
+            "UIWindowSceneActivationRequestOptions"
+            "UIWindowSceneDragInteraction"
+            "UIWindowSceneGeometry"
+            "UIWindowSceneGeometryPreferences"
+            "UIWindowSceneGeometryPreferencesIOS"
+            "UIWindowSceneGeometryPreferencesMac"
+            "UIWindowSceneGeometryPreferencesVision"
+            "UIWindowScenePlacement"
+            "UIWindowSceneProminentPlacement"
+            "UIWindowScenePushPlacement"
+            "UIWindowSceneReplacePlacement"
+            "UIWindowSceneStandardPlacement"
+            "UIWritingToolsCoordinator"
+            "UIWritingToolsCoordinatorAnimationParameters"
+            "UIWritingToolsCoordinatorContext"
+            "UIZoomTransitionOptions"
+            "UNNotificationResponse_UIKitAdditions"
+            "bitflags"
+            "block2"
+            "objc2-cloud-kit"
+            "objc2-core-data"
+            "objc2-core-foundation"
+            "objc2-core-graphics"
+            "objc2-core-image"
+            "objc2-core-location"
+            "objc2-core-text"
+            "objc2-quartz-core"
+            "objc2-user-notifications"
+          ];
+          "objc2-cloud-kit" = [ "dep:objc2-cloud-kit" ];
+          "objc2-core-data" = [ "dep:objc2-core-data" ];
+          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
+          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
+          "objc2-core-image" = [ "dep:objc2-core-image" ];
+          "objc2-core-location" = [ "dep:objc2-core-location" ];
+          "objc2-core-text" = [ "dep:objc2-core-text" ];
+          "objc2-quartz-core" = [ "dep:objc2-quartz-core" ];
+          "objc2-symbols" = [ "dep:objc2-symbols" ];
+          "objc2-uniform-type-identifiers" = [ "dep:objc2-uniform-type-identifiers" ];
+          "objc2-user-notifications" = [ "dep:objc2-user-notifications" ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [
+          "UIApplication"
+          "UIResponder"
+          "alloc"
+          "bitflags"
           "std"
         ];
       };
@@ -57623,7 +59923,7 @@ rec {
           }
           {
             name = "objc2-ui-kit";
-            packageId = "objc2-ui-kit";
+            packageId = "objc2-ui-kit 0.2.2";
             target = { target, features }: ("ios" == target."os" or null);
             features = [
               "UIApplication"

@@ -91,7 +91,10 @@ one after drops it once its last packet is out. `revision.py grade` holds the
 capture's PMTs to the source's layouts in order, each at the version after the one
 before and the KLV entry byte-equal, every packet of the stream between the PMT
 listing it and the one dropping it, and every PES of the stream in order and
-byte-equal.
+byte-equal. The default revision arm runs the importer and exporter in one process
+on a paused clock driven by the input's constant bitrate. A host stall adds no
+media time to the decoded picture and audio comparisons. With `--rate`, the arm
+uses the live relay and shaper to grade the impaired path.
 
 `--live` swaps the analyzer, not the rig: the same round-trip runs, but the
 subscriber's stdout goes straight into `pcr-timing.py` instead of a capture file.
