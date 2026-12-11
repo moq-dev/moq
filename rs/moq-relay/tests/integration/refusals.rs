@@ -107,34 +107,6 @@ async fn assert_refused(url: url::Url, publisher: bool) {
 	}
 }
 
-/// A path the public rules do not reach is `refused`.
-#[tokio::test]
-async fn refused_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_eq!(relay.refused("refused").await, 0);
-	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	assert_eq!(relay.refused("forbidden").await, 0);
-	relay.stop().await;
-}
-
-/// The WebSocket path counts a refusal the same way.
-#[tokio::test]
-async fn websocket_refused_sessions_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), true);
-	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = start(config).await;
-
-	assert_refused(format!("ws://{}/rooms", relay.http).parse().unwrap(), false).await;
-	assert_eq!(relay.refused("refused").await, 1);
-	relay.stop().await;
-}
-
 /// A grant that only allows subscribing refuses a publisher as `forbidden`.
 #[tokio::test]
 async fn forbidden_sessions_are_counted() {
@@ -207,12 +179,13 @@ async fn unavailable_auth_server_is_counted() {
 async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metrics() {
 	use moq_net::stats::{RefusalKind, Tier};
 	let dir = tempfile::tempdir().unwrap();
-	let mut config = config(dir.path(), false);
+	let mut config = config(dir.path(), true);
 	config.auth.public = vec!["anon".parse().unwrap()];
 	config.stats.enabled = true;
 	config.stats.depth = 1;
 	config.stats.node = Some("test".into());
 	let relay = start(config).await;
+	assert_eq!(relay.refused("refused").await, 0);
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
 		relay.refused("refused").await,
@@ -242,6 +215,9 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	})
 	.await
 	.expect("refusal-only root totals");
+	assert_refused(format!("ws://{}/rooms", relay.http).parse().unwrap(), false).await;
+	assert_eq!(relay.refused("refused").await, 2, "WebSocket admission counts once");
+	assert_eq!(relay.refused("forbidden").await, 0);
 	relay
 		.stats
 		.tier(Tier::new(moq_net::Path::from_static("gateway")))
