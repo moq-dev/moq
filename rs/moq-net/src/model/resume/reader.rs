@@ -583,6 +583,7 @@ impl Reader {
 			lease: Arc::new(()),
 			feeds: true,
 			drains: BTreeSet::new(),
+			skips_seen: track::SkipsSeen::default(),
 		};
 		copy.reading(self.front(), self.groups);
 		self.copies.push(copy);
@@ -806,6 +807,56 @@ impl Reader {
 			}
 		}
 		Poll::Pending
+	}
+
+	/// Poll the opt-in skip-run cursor for [`track::Ordered::poll_next_skip`], reading both the
+	/// logical track's harvested [`Skips`] and every active route copy, decoupled from [`Record`].
+	pub(super) fn poll_next_skip(
+		&mut self,
+		skips: &mut track::SkipCursor,
+		logical_closed: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<std::ops::Range<u64>>> {
+		self.sync(waiter);
+		let _ = self.poll_serving(waiter);
+		let generation = self.route.state.read().generation;
+		let _ = self.route.poll_changed(generation, waiter);
+		self.window();
+		let fin = self.declared.and_then(|end| end.final_key()).unwrap_or(u64::MAX);
+		let (start, end) = self.groups;
+		let span = start..end.unwrap_or(u64::MAX).min(fin).max(start);
+		let held = self.window.held().clone();
+		let rescan = skips.front_view.as_ref() != Some(&(span.clone(), held.clone()));
+		if rescan {
+			skips.queued.clear();
+			skips.front_view = Some((span.clone(), held));
+			for copy in &mut self.copies {
+				copy.skips_seen = track::SkipsSeen::default();
+			}
+		}
+		let harvested = self.route.skips.since(&mut skips.seen, rescan, &span, waiter);
+		for run in harvested.iter() {
+			skips.queue(run.clone(), &span, &self.window);
+		}
+		let mut all_copies_closed = true;
+		for copy in &mut self.copies {
+			let runs = copy.track.skips_since(&mut copy.skips_seen, span.end, waiter);
+			for run in runs.iter() {
+				skips.queue(run.clone(), &span, &self.window);
+			}
+			if copy.track.poll_closed(waiter).is_pending() {
+				all_copies_closed = false;
+			}
+		}
+		if let Some(run) = skips.pop() {
+			return Poll::Ready(Some(run));
+		}
+		let route_ended = self.route.state.is_closed() || self.route.state.read().phase.terminal();
+		let terminal = logical_closed || (route_ended && all_copies_closed);
+		match terminal {
+			true => Poll::Ready(None),
+			false => Poll::Pending,
+		}
 	}
 
 	/// Keep in [`Skips`] what the serving copy declared skipped below the floor it was asked
@@ -2087,6 +2138,7 @@ impl Reader {
 			lease: Arc::new(()),
 			feeds: true,
 			drains: BTreeSet::new(),
+			skips_seen: track::SkipsSeen::default(),
 		};
 		copy.reading(self.front(), self.groups);
 		// The last copy stays the newest route's own.

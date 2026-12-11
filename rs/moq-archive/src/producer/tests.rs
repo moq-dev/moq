@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::Info;
-use crate::layout::{At, Object};
+use crate::layout::{At, Object, SkipRecord};
 use crate::mock::Mock;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -103,13 +103,30 @@ async fn objects(store: &Store<Mock>, track: &str, timed: bool) -> BTreeMap<Stri
 		let Some(name) = key.strip_prefix(&dir) else {
 			continue;
 		};
-		if name == layout::TRACK_INFO || name == layout::TRACK_END {
+		if name == layout::TRACK_INFO || name == layout::TRACK_END || name.starts_with(layout::SKIP_PREFIX) {
 			continue;
 		}
 		let object = Object::decode(get(store, &key).await.unwrap(), timed).unwrap();
 		objects.insert(name.to_string(), object);
 	}
 	objects
+}
+
+/// A track's skip-only records by key name, in key order.
+async fn skip_records(store: &Store<Mock>, track: &str) -> BTreeMap<String, SkipRecord> {
+	let dir = format!("{}/", crate::path::encode_track(track).unwrap());
+	let mut records = BTreeMap::new();
+	for key in keys(store).await {
+		let Some(name) = key.strip_prefix(&dir) else {
+			continue;
+		};
+		if !name.starts_with(layout::SKIP_PREFIX) {
+			continue;
+		}
+		let record = SkipRecord::decode(get(store, &key).await.unwrap()).unwrap();
+		records.insert(name.to_string(), record);
+	}
+	records
 }
 
 /// Each object's entries as `(sequence, frames)`, where a frame is `pts/payload`.
@@ -1168,4 +1185,314 @@ async fn an_exclusive_producer_records_and_resumes_without_conditional_create() 
 		Some(End::Finish(At { group: 1001, frame: 0 }))
 	);
 	assert!(complete(&view).await);
+}
+
+/// Write a whole group through `requests`, leaving surrounding keys untouched.
+fn req_group(req: &track::Requests, frames: &[(u64, &str)]) {
+	let ((pts, payload), rest) = frames.split_first().expect("a group holds a frame");
+	let mut group = req.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+	for (pts, payload) in rest {
+		group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
+	}
+	group.finish().unwrap();
+}
+
+/// Default producers still write v2 objects and no skip-only records during the expand-before-contract rollout.
+#[tokio::test(start_paused = true)]
+async fn default_writer_stays_v2_and_writes_no_skip_records() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+
+	req.skip_groups(0..100);
+	req_group(&req, &[(100, "a")]);
+	req.skip_groups(101..200);
+	req_group(&req, &[(200, "b")]);
+	req.skip_groups(201..300);
+	let _video = video.finish_at(Position::group(300)).unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.len(), 1);
+	for (name, object) in &stored {
+		assert_eq!(object.skips, None, "default object must encode as v2");
+		let raw = get(&store, &format!("video/{name}")).await.unwrap();
+		assert_eq!(raw[0], 2);
+	}
+	assert!(skip_records(&store, "video").await.is_empty());
+}
+
+/// A v3 producer stores inline skip runs inside media objects, including multiple runs interrupted by a drop.
+#[tokio::test(start_paused = true)]
+async fn v3_inline_skips_preserve_runs_interrupted_by_drops() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let task = spawn(&store, &broadcast, config().with_version(3));
+	subscribed(&video).await;
+
+	req.skip_groups(0..100);
+	req_group(&req, &[(100, "a")]);
+	req.skip_groups(101..150);
+	req.drop_groups(150..160).unwrap();
+	req.skip_groups(160..200);
+	req_group(&req, &[(200, "b")]);
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.len(), 1);
+	let object = stored.values().next().unwrap();
+	assert_eq!(object.skips, Some(vec![0..100, 101..150, 160..200]));
+	assert!(skip_records(&store, "video").await.is_empty());
+}
+
+/// Trailing skips batch into one skip-only record per flush interval and flush at track end,
+/// including a track with only skips and no media objects.
+#[tokio::test(start_paused = true)]
+async fn v3_trailing_skips_flush_on_idle_and_track_end() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let video_req = video.requests();
+	let mut empty = broadcast.create_track("empty", timed()).unwrap();
+	let empty_req = empty.requests();
+	let cfg = config().with_flush(2 * SECOND).with_version(3);
+	let task = spawn(&store, &broadcast, cfg);
+	subscribed(&video).await;
+	subscribed(&empty).await;
+
+	req_group(&video_req, &[(0, "a")]);
+	settle().await;
+	sleep(2 * SECOND).await;
+	assert_eq!(objects(&store, "video", true).await.len(), 1);
+
+	// Several skip messages within one flush interval batch into a single skip-only record,
+	// leaving an intervening drop out of the skip table.
+	video_req.skip_groups(1..20);
+	video_req.skip_groups(20..50);
+	video_req.drop_groups(50..55).unwrap();
+	video_req.skip_groups(55..60);
+	settle().await;
+	assert!(skip_records(&store, "video").await.is_empty());
+	sleep(2 * SECOND).await;
+
+	let first = skip_records(&store, "video").await;
+	assert_eq!(first.len(), 1);
+	assert_eq!(first[&layout::skip_name(0).unwrap()].skips, vec![1..50, 55..60]);
+
+	// Trailing skips right before track end flush into the next skip-only record.
+	video_req.skip_groups(60..100);
+	let _video = video.finish_at(Position::group(100)).unwrap();
+
+	// A track with only skips and no media groups persists its skips too.
+	empty_req.skip_groups(0..10);
+	let _empty = empty.finish_at(Position::group(10)).unwrap();
+
+	broadcast.close();
+	finished(task).await;
+
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 2);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![1..50, 55..60]);
+	assert_eq!(records[&layout::skip_name(1).unwrap()].skips, vec![60..100]);
+	assert_eq!(
+		end(&store, "video").await,
+		Some(End::Finish(At { group: 100, frame: 0 }))
+	);
+
+	assert!(objects(&store, "empty", true).await.is_empty());
+	let empty_skips = skip_records(&store, "empty").await;
+	assert_eq!(empty_skips.len(), 1);
+	assert_eq!(empty_skips[&layout::skip_name(0).unwrap()].skips, vec![0..10]);
+	assert_eq!(
+		end(&store, "empty").await,
+		Some(End::Finish(At { group: 10, frame: 0 }))
+	);
+}
+
+/// A late skip overriding an earlier drop below an already-flushed group is persisted in a
+/// skip-only record even while a later group is still open and being read.
+#[tokio::test(start_paused = true)]
+async fn v3_late_skip_after_flush_persists_while_group_open() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let cfg = config().with_duration(SECOND).with_flush(2 * SECOND).with_version(3);
+	let task = spawn(&store, &broadcast, cfg);
+	subscribed(&video).await;
+
+	req_group(&req, &[(0, "a")]);
+	req.drop_groups(1..500).unwrap();
+	req_group(&req, &[(500, "b")]);
+	req.drop_groups(501..2000).unwrap();
+	// Group 2000 exceeds the 1s object duration, cutting and flushing the object holding [0, 500].
+	let mut open = req.create_group(Frame::new(ms(2000), "c0")).unwrap();
+	settle().await;
+	assert_eq!(objects(&store, "video", true).await.len(), 1);
+
+	// While group 2000 is still open, a late skip overrides part of the earlier drop below 500.
+	req.skip_groups(100..300);
+	settle().await;
+	sleep(2 * SECOND).await;
+
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![100..300]);
+
+	open.write_frame(Frame::new(ms(2100), "c1")).unwrap();
+	open.finish().unwrap();
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(
+		stored.keys().cloned().collect::<Vec<_>>(),
+		[key(0, 0), key(2000, 0), key(2000, 1)]
+	);
+	for object in stored.values() {
+		assert_eq!(object.skips, Some(Vec::new()));
+	}
+}
+
+/// A skip below a continuation object (`frame_start > 0`) cannot ride inline on that object and is
+/// written to a skip-only record instead, while skips after its first entry still ride inline.
+#[tokio::test(start_paused = true)]
+async fn v3_skip_below_continuation_writes_skip_record() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let cfg = config().with_duration(5 * SECOND).with_flush(SECOND).with_version(3);
+	let task = spawn(&store, &broadcast, cfg);
+	subscribed(&video).await;
+
+	req.drop_groups(0..100).unwrap();
+	let mut open = req.create_group(Frame::new(ms(100), "a0")).unwrap();
+	settle().await;
+	// Flush frame 0 of group 100 so frame 1 opens a continuation object (`frame_start = 1`).
+	sleep(SECOND).await;
+	assert_eq!(objects(&store, "video", true).await.len(), 1);
+
+	// Late skip below 100, then frame 1 of group 100, then in-order skip 101..200 and group 200.
+	req.skip_groups(20..80);
+	open.write_frame(Frame::new(ms(150), "a1")).unwrap();
+	open.finish().unwrap();
+	req.skip_groups(101..200);
+	req_group(&req, &[(200, "b0")]);
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(100, 0), key(100, 1)]);
+	assert_eq!(stored[&key(100, 0)].skips, Some(Vec::new()));
+	assert_eq!(stored[&key(100, 1)].frame_start, 1);
+	assert_eq!(stored[&key(100, 1)].skips, Some(vec![101..200]));
+
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![20..80]);
+}
+
+/// Restarting a v3 producer continues skip-only sequence numbers past stored ones without conflict.
+#[tokio::test(start_paused = true)]
+async fn v3_restart_continues_skip_sequence_without_conflict() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let cfg = config().with_flush(SECOND).with_version(3);
+
+	let task = spawn(&store, &broadcast, cfg.clone());
+	subscribed(&video).await;
+	req_group(&req, &[(0, "a")]);
+	req.skip_groups(1..10);
+	settle().await;
+	sleep(SECOND).await;
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	assert_eq!(
+		skip_records(&store, "video").await[&layout::skip_name(0).unwrap()].skips,
+		vec![1..10]
+	);
+
+	// Resume on the same store: new skips take sequence 1 without colliding with sequence 0.
+	let task = spawn(&store, &broadcast, cfg);
+	settle().await;
+	req.skip_groups(10..20);
+	let _video = video.finish_at(Position::group(20)).unwrap();
+	broadcast.close();
+	finished(task).await;
+
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 2);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![1..10]);
+	assert_eq!(records[&layout::skip_name(1).unwrap()].skips, vec![1..20]);
+}
+
+/// DVR keeps the newest media object and newest trailing skip-only record while idle, then prunes
+/// superseded skip-only records (both trailing and late) after `window + grace`.
+#[tokio::test(start_paused = true)]
+async fn v3_dvr_prunes_old_skip_records_without_superseding_media() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let req = video.requests();
+	let dvr = Dvr::new(2 * SECOND, SECOND);
+	let cfg = config()
+		.with_duration(SECOND)
+		.with_flush(SECOND)
+		.with_dvr(dvr)
+		.with_version(3);
+	let task = spawn(&store, &broadcast, cfg);
+	subscribed(&video).await;
+
+	req_group(&req, &[(0, "a")]);
+	settle().await;
+	sleep(SECOND).await;
+	req.skip_groups(1..50);
+	settle().await;
+	sleep(SECOND).await;
+
+	// Idle well past window + grace: both newest media object and newest trailing skip stay.
+	sleep(5 * SECOND).await;
+	assert_eq!(objects(&store, "video", true).await.len(), 1);
+	assert_eq!(skip_records(&store, "video").await.len(), 1);
+
+	// A newer media object supersedes both the old media object and the old trailing skip.
+	req.drop_groups(50..1000).unwrap();
+	req_group(&req, &[(1000, "b")]);
+	settle().await;
+	sleep(SECOND).await;
+	sleep(3 * SECOND).await;
+	assert_eq!(
+		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
+		[key(1000, 0)]
+	);
+	assert!(skip_records(&store, "video").await.is_empty());
+
+	// A late skip below the newest media object is pruned after window + grace without touching media.
+	req.skip_groups(100..200);
+	settle().await;
+	sleep(SECOND).await;
+	assert_eq!(skip_records(&store, "video").await.len(), 1);
+	sleep(3 * SECOND).await;
+	assert!(skip_records(&store, "video").await.is_empty());
+	assert_eq!(
+		objects(&store, "video", true).await.keys().cloned().collect::<Vec<_>>(),
+		[key(1000, 0)]
+	);
+
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
 }

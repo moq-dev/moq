@@ -18,8 +18,14 @@ pub(super) struct Stored {
 	pub superseded: Vec<Path>,
 	/// The newest media object and any end-only continuation.
 	pub newest: Vec<Path>,
+	/// The newest skip-only record, kept by DVR until superseded.
+	pub newest_skip: Option<Path>,
 	/// Where the track continues, past the last stored frame or declared group end.
 	pub next: Option<Position>,
+	/// The highest group sequence stored in any media object.
+	pub flushed_high: Option<u64>,
+	/// The next monotonic sequence number for a skip-only record.
+	pub next_skip: u64,
 	/// How its last run ended, when the producer that stored it saw that.
 	pub end: Option<End>,
 }
@@ -67,6 +73,7 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 	let timed = info.timescale.is_some();
 
 	let mut objects: Vec<(Start, Path)> = Vec::new();
+	let mut skips: Vec<(u64, Path)> = Vec::new();
 	let mut end = None;
 	for entry in entries {
 		// A flat listing only returns objects directly under the track; anything deeper is foreign.
@@ -81,11 +88,14 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 			Name::Info => {}
 			Name::End => end = Some(End::decode(&store.inner().get(&entry.location).await?.bytes().await?)?),
 			Name::Object(start) => objects.push((start, entry.location)),
+			Name::Skip(seq) => skips.push((seq, entry.location)),
 		}
 	}
 	objects.sort();
+	skips.sort();
 
 	let mut retained = 0;
+	let mut flushed_high = None;
 	let next = match objects.last() {
 		Some((start, path)) => {
 			let object = Object::decode(store.inner().get(path).await?.bytes().await?, timed)?;
@@ -94,17 +104,25 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 			}
 			// An end-only object is written immediately after the media it closes.
 			retained = if object.is_end_only() { 2 } else { 1 };
+			flushed_high = object.entries.last().map(|entry| entry.sequence);
 			Some(object.next()?)
 		}
 		None => None,
 	};
 
 	let newest = objects.split_off(objects.len().saturating_sub(retained));
+	let next_skip = skips.last().map_or(0, |(seq, _)| seq + 1);
+	let newest_skip = skips.pop().map(|(_, path)| path);
+	let mut superseded: Vec<Path> = objects.into_iter().map(|(_, path)| path).collect();
+	superseded.extend(skips.into_iter().map(|(_, path)| path));
 	Ok(Stored {
 		info,
-		superseded: objects.into_iter().map(|(_, path)| path).collect(),
+		superseded,
 		newest: newest.into_iter().map(|(_, path)| path).collect(),
+		newest_skip,
 		next,
+		flushed_high,
+		next_skip,
 		end,
 	})
 }

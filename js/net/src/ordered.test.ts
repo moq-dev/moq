@@ -1213,3 +1213,77 @@ test("a bounded range refuses its last group past max age", () => {
 		expect(items(zero)).toEqual([want]);
 	}
 });
+
+test("nextSkip and tryNextSkip report in-order, interrupted, late, and trailing skips", async () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	const ordered = producer.subscribe({ ranges: [{ order: "ascending" }] }).ordered();
+
+	const drainSkips = () => {
+		const out: [bigint, bigint][] = [];
+		for (;;) {
+			const skip = ordered.tryNextSkip();
+			if (!skip) return out;
+			out.push([skip.start, skip.end]);
+		}
+	};
+
+	put(producer, 0n);
+	requests.skipGroups(1n, 3n);
+	requests.dropGroups(3n, 5n);
+	requests.skipGroups(5n, 7n);
+	put(producer, 7n);
+
+	expect(drainSkips()).toEqual([
+		[1n, 3n],
+		[5n, 7n],
+	]);
+	expect(ordered.tryNextSkip()).toBeUndefined();
+
+	// The key-ordered stream keeps groups and drop gaps only, never skips.
+	expect(items(ordered)).toEqual(["group 0", "gap 3..5 (not found)", "group 7"]);
+
+	// Late skip replaces the already-reported drop 3..5 below cursor: never re-enters nextItem,
+	// and arrives on nextSkip without repeating 1..3 or 5..7.
+	const late = ordered.nextSkip();
+	requests.skipGroups(3n, 5n);
+	expect(await late).toEqual({ start: 3n, end: 5n });
+	expect(items(ordered)).toEqual([]);
+
+	// Adjacent skips yield only the newly skipped part.
+	requests.skipGroups(8n, 10n);
+	expect(drainSkips()).toEqual([[8n, 10n]]);
+	requests.skipGroups(10n, 12n);
+	expect(drainSkips()).toEqual([[10n, 12n]]);
+
+	// Trailing skip before a declared end is drained; skips past the end are clipped.
+	requests.skipGroups(12n, 15n);
+	requests.skipGroups(20n, 25n);
+	producer.finishAt({ group: 15n, frame: 0 });
+	expect(drainSkips()).toEqual([[12n, 15n]]);
+
+	requests.close();
+	producer.close();
+	expect(await ordered.nextSkip()).toBeUndefined();
+});
+
+test("nextSkip clips to ranges and wakes when widened", async () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	put(producer, 0n);
+	requests.skipGroups(1n, 5n);
+	put(producer, 10n);
+	requests.skipGroups(11n, 15n);
+	put(producer, 20n);
+
+	const ordered = producer.subscribe({ ranges: [{ start: 10n, end: 15n, order: "ascending" }] }).ordered();
+	expect(ordered.tryNextSkip()).toEqual({ start: 11n, end: 15n });
+	expect(ordered.tryNextSkip()).toBeUndefined();
+
+	const widened = ordered.nextSkip();
+	ordered.update({ ranges: [{ order: "ascending" }] });
+	expect(await widened).toEqual({ start: 1n, end: 5n });
+	expect(ordered.tryNextSkip()).toBeUndefined();
+	requests.close();
+	producer.close();
+});

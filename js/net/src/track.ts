@@ -63,6 +63,8 @@ import {
 	removeRun,
 	runGaps,
 	runsFrom,
+	type SkipRunCursor,
+	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
 	settles,
@@ -123,6 +125,50 @@ export type Item =
 	 * as a join's backlog skipped as stale.
 	 */
 	| { kind: "gap"; start: bigint; end: bigint; error: Error; landed?: Instant; group?: never };
+
+/** A run of group keys `[start, end)` the publisher declared skipped. */
+export interface Skip {
+	/** The first skipped group key (inclusive). */
+	start: bigint;
+	/** One past the last skipped group key (exclusive). */
+	end: bigint;
+}
+
+// What an ordered skip read found: a skip run, or idle/done.
+type SkipRecv = ({ kind: "skip" } & Skip) | { kind: "idle" } | { kind: "done" };
+
+// Opt-in cursor for {@link Ordered.nextSkip}, decoupled from `#reported`/`#floor` so late skips
+// overriding earlier gaps are still reported. Mirrors the Rust `SkipCursor`.
+class SkipCursor implements SkipRunCursor {
+	seen = 0;
+	scanned?: { start: bigint; end?: bigint; revision: number; final?: bigint };
+	routeSeen = 0;
+	frontView?: string;
+	copies = new WeakMap<Subscriber, SkipsSeenState>();
+	queued: Run[] = [];
+	reported = new Runs<Run>(() => true);
+
+	queue(start: bigint, end: bigint, spanStart: bigint, spanEnd: bigint, placed: Run[]): void {
+		const from = max(start, spanStart);
+		const to = min(end, spanEnd);
+		if (from >= to) return;
+		for (const part of intersect(placed, from, to)) {
+			for (const fresh of runGaps(this.reported.overlapping(part.start, part.end), part.start, part.end)) {
+				insertRun(this.queued, fresh.start, fresh.end);
+			}
+		}
+	}
+
+	pop(): Run | undefined {
+		const run = this.queued.shift();
+		if (!run) return undefined;
+		this.reported.set(run.start, run.end, { start: run.start, end: run.end });
+		if (this.reported.size > MAX_RUNS) {
+			this.reported.clear(this.reported.all.slice(0, this.reported.size - MAX_RUNS));
+		}
+		return run;
+	}
+}
 
 // What an ordered read found: an item, or the same idle, end, and error as a group read.
 type ItemRecv = Item | { kind: "idle" } | { kind: "done" } | { kind: "error"; error: Error };
@@ -1334,6 +1380,8 @@ let ordered_: {
 	nextGroup(subscriber: Subscriber): Promise<GroupConsumer | undefined>;
 	nextItem(subscriber: Subscriber): Promise<Item | undefined>;
 	tryItem(subscriber: Subscriber): ItemRecv;
+	nextSkip(subscriber: Subscriber): Promise<Skip | undefined>;
+	trySkip(subscriber: Subscriber): Skip | undefined;
 	readFrame(subscriber: Subscriber): Promise<({ group: bigint; frame: number } & Frame) | undefined>;
 };
 
@@ -4352,6 +4400,8 @@ export class Subscriber {
 	#wired = false;
 	// What an ordered read owes before its next group; unset before its first read. See #tryItem.
 	#items?: Items;
+	// Opt-in skip-run cursor for {@link Ordered.nextSkip}; unset until first polled.
+	#skipCursor?: SkipCursor;
 	// The group the frame-level helpers are currently draining, acquired through the
 	// key cursor so frame reads and {@link Ordered.nextGroup} share one floor.
 	#frameGroup?: GroupConsumer;
@@ -6540,6 +6590,21 @@ export class Subscriber {
 				.overlapping(start, end)
 				.filter((run) => run.reason === "skip")
 				.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		hooks.skipsSince = (subscriber, seen, below) => {
+			if (subscriber.#resume) return subscriber.#resume.skipsSince(seen, below);
+			const drops = subscriber.#state.drops;
+			const changed = seen.revision === 0 ? [{ start: 0n, end: below }] : drops.since(seen.revision);
+			seen.revision = drops.revision;
+			const out: Run[] = [];
+			for (const span of changed) {
+				const to = min(span.end, below);
+				if (span.start >= to) continue;
+				for (const run of drops.overlapping(span.start, to)) {
+					if (run.reason === "skip") insertRun(out, max(run.start, span.start), min(run.end, to));
+				}
+			}
+			return out;
+		};
 		hooks.tryDrop = (subscriber) => subscriber.#tryDrop();
 		hooks.fillRuns = (subscriber) =>
 			subscriber.#asked.length +
@@ -6922,6 +6987,8 @@ export class Subscriber {
 			nextGroup: (subscriber) => subscriber.#nextGroup(),
 			nextItem: (subscriber) => subscriber.#nextItem(),
 			tryItem: (subscriber) => subscriber.#tryItem(),
+			nextSkip: (subscriber) => subscriber.#nextSkip(),
+			trySkip: (subscriber) => subscriber.#tryNextSkip(),
 			readFrame: (subscriber) => subscriber.#readFrame(),
 		};
 	}
@@ -7846,6 +7913,63 @@ export class Subscriber {
 			const item = await this.#nextItem();
 			if (!item || item.kind === "group") return item?.group;
 		}
+	}
+
+	// Opt-in skip-run channel for {@link Ordered.nextSkip}. Mirrors the Rust `Ordered::poll_next_skip`.
+	async #nextSkip(): Promise<Skip | undefined> {
+		for (;;) {
+			const recv = this.#trySkipRecv();
+			if (recv.kind === "skip") return { start: recv.start, end: recv.end };
+			if (recv.kind === "done") return undefined;
+			await this.#wait();
+		}
+	}
+
+	#tryNextSkip(): Skip | undefined {
+		const recv = this.#trySkipRecv();
+		return recv.kind === "skip" ? { start: recv.start, end: recv.end } : undefined;
+	}
+
+	#trySkipRecv(): SkipRecv {
+		if (!this.#skipCursor) this.#skipCursor = new SkipCursor();
+		const skips = this.#skipCursor;
+		if (this.#resume) return this.#resume.trySkipRun(skips);
+		this.#settle();
+		const { start, end } = this.#cursor.peek();
+		const final = this.#finalKey();
+		const spanEnd = end === undefined ? (final ?? UNBOUNDED) : final === undefined ? end : min(end, final);
+		const drops = this.#state.drops;
+		const full =
+			!skips.scanned ||
+			skips.scanned.start !== start ||
+			skips.scanned.end !== end ||
+			skips.scanned.revision !== this.#revision ||
+			skips.scanned.final !== final;
+		const placed = this.#placedIn(start, spanEnd);
+		if (full) {
+			skips.queued = [];
+			if (start < spanEnd) {
+				for (const run of drops.overlapping(start, spanEnd)) {
+					if (run.reason === "skip") skips.queue(run.start, run.end, start, spanEnd, placed);
+				}
+			}
+			skips.scanned = { start, end, revision: this.#revision, final };
+			skips.seen = drops.revision;
+		} else if (drops.revision !== skips.seen) {
+			for (const changed of drops.since(skips.seen)) {
+				const from = max(changed.start, start);
+				const to = min(changed.end, spanEnd);
+				if (from >= to) continue;
+				for (const run of drops.overlapping(from, to)) {
+					if (run.reason === "skip") skips.queue(run.start, run.end, start, spanEnd, placed);
+				}
+			}
+			skips.seen = drops.revision;
+		}
+		const next = skips.pop();
+		if (next) return { kind: "skip", start: next.start, end: next.end };
+		if (this.#state.closed.peek() !== undefined) return { kind: "done" };
+		return { kind: "idle" };
 	}
 
 	// The first group the track's declared end excludes whole, undefined while it is open ended.
@@ -8819,6 +8943,32 @@ export class Ordered {
 			default:
 				return undefined;
 		}
+	}
+
+	/**
+	 * The next run of group keys `[start, end)` the publisher declared skipped, within this
+	 * subscription's placed ranges. Mirrors the Rust `Ordered::next_skip`.
+	 *
+	 * Opt-in: readers that never call this keep no skip cursor. Unlike {@link nextItem}, this
+	 * channel is independent of the key-ordered cursor, so a late skip (one replacing an earlier
+	 * drop or aged-out gap below a group already handed out) is still reported here and may lie
+	 * below keys already returned, overriding the earlier gap. Each skipped key is normally
+	 * yielded once; under memory pressure a coalesced run may overlap an earlier one, so callers
+	 * should union returned runs idempotently.
+	 *
+	 * Resolves to `undefined` once the track has closed and every recorded skip has been drained.
+	 */
+	nextSkip(): Promise<Skip | undefined> {
+		return ordered_.nextSkip(this.#subscriber);
+	}
+
+	/**
+	 * Take the next declared skip run as {@link nextSkip} would, without waiting: `undefined` when
+	 * none is ready right now, which is not by itself the end of the track. Mirrors the Rust
+	 * `Ordered::poll_next_skip`.
+	 */
+	tryNextSkip(): Skip | undefined {
+		return ordered_.trySkip(this.#subscriber);
 	}
 
 	/**

@@ -69,6 +69,8 @@ pub struct Config {
 	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
 	/// default.
 	pub exclusive: bool,
+	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	version: u64,
 }
 
 impl Default for Config {
@@ -78,6 +80,7 @@ impl Default for Config {
 			flush: Duration::from_secs(4),
 			dvr: None,
 			exclusive: false,
+			version: layout::WRITE_VERSION,
 		}
 	}
 }
@@ -104,6 +107,13 @@ impl Config {
 	/// Set [`exclusive`](Self::exclusive).
 	pub fn with_exclusive(mut self, exclusive: bool) -> Self {
 		self.exclusive = exclusive;
+		self
+	}
+
+	/// Override the binary object version this producer writes (test-only until v3 becomes default).
+	#[cfg(test)]
+	pub(crate) fn with_version(mut self, version: u64) -> Self {
+		self.version = version;
 		self
 	}
 

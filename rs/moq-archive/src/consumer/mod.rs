@@ -48,7 +48,7 @@ use moq_net::broadcast;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 
-use crate::layout::{self, End, Object};
+use crate::layout::{self, End, Object, SkipRecord};
 use crate::{Error, Result, Store};
 use index::{Index, Start};
 
@@ -312,6 +312,10 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 	for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
+		for (_, path) in &listed.skips {
+			let bytes = store.inner().get(path).await?.bytes().await?;
+			SkipRecord::decode(bytes)?;
+		}
 		if ended {
 			ends.push((track.name.clone(), listed.end));
 		}

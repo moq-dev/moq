@@ -35,10 +35,23 @@ impl Archive {
 	/// Store one object whose first entry starts at `frame_start`.
 	async fn object(&self, track: &str, frame_start: u64, entries: Vec<Entry>) {
 		let timed = self.store.get_info(track).await.unwrap().timescale.is_some();
-		let object = Object { frame_start, entries };
+		let object = Object {
+			frame_start,
+			entries,
+			skips: None,
+		};
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
 		let bytes = object.encode(timed).unwrap();
+		self.store.inner().put(&path, bytes.into()).await.unwrap();
+	}
+
+	/// Store one skip-only record under `skip-<seq>`.
+	async fn skip_record(&self, track: &str, seq: u64, skips: Vec<std::ops::Range<u64>>) {
+		let record = SkipRecord { skips };
+		let name = layout::skip_name(seq).unwrap();
+		let path = crate::path::push(&self.dir(track), &name).unwrap();
+		let bytes = record.encode().unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -1554,4 +1567,114 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	}
 	// Retention really rotated: the store held a few objects at a time, not all of them.
 	assert!(retained.iter().all(|count| *count <= 5), "{retained:?}");
+}
+
+/// A consumer decodes v3 media objects and skip-only records end-to-end, keeps skip-only records
+/// out of media lookups, discovers new skip records on refresh, drops pruned ones, and rejects
+/// unsupported skip-record versions.
+#[tokio::test(start_paused = true)]
+async fn consumer_serves_v3_objects_and_indexes_skip_records() {
+	let store = Store::new(Mock::memory(), "rec");
+	let source = broadcast::Info::new().produce();
+	let mut video = source
+		.create_track(
+			"video",
+			track::Info::default()
+				.with_timescale(Timescale::MILLI)
+				.with_max_age(None),
+		)
+		.unwrap();
+	let cfg = crate::producer::Config::default()
+		.with_duration(Duration::from_secs(1))
+		.with_flush(Duration::from_secs(2))
+		.with_version(3);
+	let recording = tokio::spawn(crate::Producer::new(store.clone(), source.consume(), cfg).run());
+	while video.subscription().is_none() {
+		sleep(Duration::from_millis(1)).await;
+	}
+
+	let req = video.requests();
+	let write = |pts: u64| {
+		req.create_group(moq_net::frame::Frame::new(
+			Timestamp::from_millis(pts).unwrap(),
+			Bytes::from(format!("{pts}")),
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+	};
+	req.skip_groups(0..1000);
+	write(1000);
+	req.skip_groups(1001..2000);
+	write(2000);
+	req.skip_groups(2001..3000);
+	let _video = video.finish_at(Position::group(3000)).unwrap();
+	source.close();
+	recording.await.unwrap().unwrap();
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&store, &broadcast, Config::default().with_cache(0)).await;
+	assert_eq!(indexes["video"].lock().unwrap().len(), 2);
+	assert_eq!(indexes["video"].lock().unwrap().skips().len(), 1);
+	assert_eq!(
+		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
+		[1000, 2000]
+	);
+
+	// Live discovery and pruning reconciliation of skip-only records on a growing archive.
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![timed(0, 0..1)]).await;
+	archive.skip_record("video", 0, vec![1..5]).await;
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
+	assert_eq!(indexes["video"].lock().unwrap().skips().len(), 1);
+
+	// Add a second skip-only record and prune the first; refresh reconciles both.
+	archive.skip_record("video", 1, vec![5..10]).await;
+	let first_skip = crate::path::push(&archive.dir("video"), &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&first_skip).await.unwrap();
+	sleep(REFRESH + Duration::from_millis(10)).await;
+	assert_eq!(
+		indexes["video"]
+			.lock()
+			.unwrap()
+			.skips()
+			.into_iter()
+			.map(|(seq, _)| seq)
+			.collect::<Vec<_>>(),
+		vec![1]
+	);
+	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
+
+	// A skip-only record with an unsupported version is rejected on open.
+	let bad = Archive::new();
+	bad.track("video", 0, true).await;
+	bad.raw(&format!("video/{}", layout::skip_name(0).unwrap()), &[4, 1, 0, 0])
+		.await;
+	let err = Consumer::open(bad.store, broadcast::Info::new().produce(), Config::default())
+		.await
+		.err()
+		.expect("v4 skip record must fail");
+	assert!(matches!(err, Error::Version(4)), "{err}");
+}
+
+/// A completed track that only recorded skips and no media objects opens and finishes cleanly.
+#[tokio::test(start_paused = true)]
+async fn consumer_opens_skip_only_track_without_media() {
+	let archive = Archive::new();
+	archive.track("empty", 0, true).await;
+	archive.skip_record("empty", 0, vec![0..50]).await;
+	archive.end("empty", End::Finish(At { group: 50, frame: 0 })).await;
+	archive.complete().await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert_eq!(indexes["empty"].lock().unwrap().len(), 0);
+	assert_eq!(indexes["empty"].lock().unwrap().skips().len(), 1);
+	assert_eq!(
+		read_range(&broadcast, "empty", moq_net::track::Range::ALL).await,
+		Vec::<u64>::new()
+	);
 }
