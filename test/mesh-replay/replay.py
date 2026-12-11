@@ -325,7 +325,7 @@ SHAPER_REPORT = "250ms"
 def shaper_bytes(log: Path) -> int:
     """The bytes a shaper received both ways as of the newest counter line in its log: UDP
     payload, so QUIC's framing, acknowledgments, and retransmissions too, and datagrams loss or a
-    full queue then dropped, but not those an outage cut. 0 before its first."""
+    full queue then dropped, and those the kernel held while a reopen stopped it. 0 before its first."""
     with log.open("rb") as f:
         f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
         lines = f.read().decode(errors="replace").splitlines()
@@ -1003,6 +1003,7 @@ class Run:
         and who was not."""
         deadline = restored + self.script.settle
         quiet_at = fed_at = linked_at = None
+        first = True
         while True:
             now = time.time()
             unfed, unrouted = self.hungry(now, restored)
@@ -1016,8 +1017,10 @@ class Run:
             if "down" in self.versions().values():
                 linked_at = None
             elif linked_at is None:
-                # Stamped after the checks above, so their time never counts toward quiet.
-                linked_at = time.time()
+                # Up from the first poll, they never went down after the fault ended; otherwise
+                # stamped after the checks above, so their time never counts toward quiet.
+                linked_at = restored if first else time.time()
+            first = False
             # After reading the readers, which takes a while, so counters that moved meanwhile count.
             # Quiet counts from the links' return too, so what they announce on it is waited for.
             last = max(self.changed(), restored, linked_at or restored)
@@ -1451,8 +1454,8 @@ COLUMNS = (
 )
 
 NOTE = (
-    "Quiet is how long after the fault ended until the last route or announce message moved, once "
-    "every link the dialers' builds dial was up and nothing more moved for the script's quiet window, "
+    "Quiet is how long after the fault ended until the later of the last route or announce message "
+    "and every dialed link's return, once those links were up and nothing more moved for the script's quiet window, "
     "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
     "online, read a group sent after the fault; `-` never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
@@ -1616,7 +1619,9 @@ def main() -> int:
     run.add_argument("--old-versions", default="")
     run.add_argument("--report", type=Path, required=True)
     # Link versions are read from the relays' INFO `negotiated` lines, so nothing quieter.
-    run.add_argument("--log", default="info", type=str.lower, choices=["info", "debug", "trace"], help="the relays' log level")
+    run.add_argument(
+        "--log", default="info", type=str.lower, choices=["info", "debug", "trace"], help="the relays' log level"
+    )
     args = parser.parse_args()
     if args.command == "run" and args.follow < 0:
         parser.error("--follow must be 0 (all) or more")

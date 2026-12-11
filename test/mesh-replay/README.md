@@ -143,8 +143,8 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
 - **Link bytes**: every UDP payload byte the links' shapers received either way during
-  the event, including datagrams loss or a full queue then dropped (an outage's are
-  not), so QUIC's framing, acknowledgments, and retransmissions count too, read from
+  the event, including datagrams loss or a full queue then dropped and those the kernel
+  held while a reopen stopped the shaper, so QUIC's framing, acknowledgments, and retransmissions count too, read from
   the counters each shaper prints every 250ms, so an event's boundaries are approximate
   to that sample. The media readers pull through
   the event counts too, so compare one event across builds; a sweep with `--follow`
