@@ -28,7 +28,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
         for script in (
@@ -64,6 +64,7 @@ class QueryTests(unittest.TestCase):
             "realpath",
             "ps",
             "tail",
+            "python3",
         ):
             (self.bin / command).symlink_to(shutil.which(command))
         self.env = dispatch_env(
@@ -258,6 +259,8 @@ class QueryTests(unittest.TestCase):
             "cargo-deny",
         ):
             path = self.bin / tool
+            # Replace, never write through, a symlink to the host's tool.
+            path.unlink(missing_ok=True)
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
         path = self.bin / "just"
