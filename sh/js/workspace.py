@@ -236,19 +236,20 @@ def run(action, plan):
     def script(verb, name):
         with slots:
             started = time.monotonic()
-            result = subprocess.run(
+            with subprocess.Popen(
                 ["bun", "run", verb],
                 cwd=ROOT / plan["directories"][name],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-            )
-        # A script's output prints whole once it finishes, so concurrent ones never interleave.
-        status = "done" if result.returncode == 0 else f"failed with exit code {result.returncode}"
+            ) as process:
+                # Each line prints as it arrives, prefixed by its script, so a hung one shows how far it got.
+                for line in process.stdout:
+                    with printing:
+                        print(f"{name}:{verb} | {line.decode(errors='replace').rstrip()}", flush=True)
+        status = "done" if process.returncode == 0 else f"failed with exit code {process.returncode}"
         with printing:
-            for line in result.stdout.decode(errors="replace").splitlines():
-                print(f"{name}:{verb} | {line}")
             print(f"{name}:{verb} | {status} in {time.monotonic() - started:.2f}s", flush=True)
-        return result.returncode == 0
+        return process.returncode == 0
 
     def scripts(verb, names=packages):
         names = [

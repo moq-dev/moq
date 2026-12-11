@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from test_env import dispatch_env
@@ -220,26 +220,34 @@ class SelectionTest(unittest.TestCase):
         self.configurations = []
 
         run = subprocess.run
+        popen = subprocess.Popen
 
         def invoke(args, **kwargs):
             if args[0] == "git":
                 return run(args, **kwargs)
-            if args[:2] == ["bun", "run"]:
-                # A package script, named by its directory.
-                directory = str(Path(kwargs["cwd"]).relative_to(self.root))
-                calls.append([*args, directory])
-                code = 1 if (args[2], directory) in failing else 0
-                return type("Result", (), {"returncode": code, "stdout": b"output\n"})()
             calls.append(list(args))
             if args[:3] == ("bun", "check", "--no-script") and args[-1] != "test/tsconfig.json":
                 self.configurations.append(json.loads(Path(args[-1]).read_text()))
             return type("Result", (), {"returncode": 1 if args[0] == "grep" else 0})()
+
+        def script(args, **kwargs):
+            if args[:2] != ["bun", "run"]:
+                # The real subprocess.run, as for git, starts its process through here.
+                return popen(args, **kwargs)
+            # A package script, named by its directory.
+            directory = str(Path(kwargs["cwd"]).relative_to(self.root))
+            calls.append([*args, directory])
+            process = MagicMock(stdout=[b"output\n"], returncode=1 if (args[2], directory) in failing else 0)
+            process.__enter__.return_value = process
+            process.__exit__.return_value = False
+            return process
 
         with (
             patch.dict(selector.os.environ, GITHUB_ACTIONS=str(github_actions).lower()),
             patch.object(selector, "ROOT", self.root),
             patch.object(selector.os, "chdir"),
             patch.object(selector.subprocess, "run", side_effect=invoke),
+            patch.object(selector.subprocess, "Popen", side_effect=script),
         ):
             selector.run(action, self.plan(paths))
         return calls
