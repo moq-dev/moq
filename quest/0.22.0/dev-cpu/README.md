@@ -14,7 +14,7 @@ Once all children merge, record a before/after table of merge-queue CPU-seconds 
 
 ## Related
 
-- [Local dev-loop and build speed](/quest/0.22.0/dev-loops/README.md) - sibling FFI single-cdylib, incremental JS, layered Nix shells, and fast-linker epic
+- [Local dev-loop and build speed](/quest/0.22.0/dev-loops/README.md) - sibling incremental JS, layered Nix shells, and fast-linker epic
 - [Prune and consolidate redundant unit tests](/quest/0.22.0/prune-tests/README.md) - sibling test-volume pruning epic (including `a_sparse_live_track_keeps_a_bounded_record`)
 - [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - content-addressed caching for JS, FFI bindings, and repo lints
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - content-addressed Rust test-result caching over `mbx-cache`

@@ -11,7 +11,7 @@ Non-goals: changing GitHub merge-queue policy, runner concurrency, or `rs_cross`
 Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 - Scope: ✅ target both `moq-relay`'s media data plane and developer feedback loops (rejected: relay only, dev loops only, client/browser latency, `quest` CLI, drop).
-- Rust compile/link overhaul: ✅ full Rust overhaul (split-moq-net-tests + [moq-wire split](/quest/m3/moq-wire-crate.md) + fast linker `mold`/`lld` + single `cdylib` FFI dev build + integration test binary consolidation), with anything generic planned and implemented in `kixel-ai/swole` (rejected: keeping `moq-net` one crate; skipping Rust build changes).
+- Rust compile/link overhaul: ✅ full Rust overhaul (split-moq-net-tests + [moq-wire split](/quest/m3/moq-wire-crate.md) + fast linker `mold`/`lld` + integration test binary consolidation), with anything generic planned and implemented in `kixel-ai/swole` (rejected: keeping `moq-net` one crate; skipping Rust build changes).
   Superseded 2026-12-07 (maintainer, [moq-dev/moq#10989](https://github.com/moq-dev/moq/pull/10989)): split-moq-net-tests shipped only its in-crate half, [moq-dev/moq#10872](https://github.com/moq-dev/moq/pull/10872), which moved every inline `moq-net` test module into its own file. Its remaining move of black-box suites into external test targets was dropped and the quest deleted: only 178 of 34,361 candidate test lines compile against `moq-net`'s public API, and even moving all of them cuts `moq_net "lib" (test)` by 13.4% of rustc instructions with no measurable incremental wall-time gain. The remaining test-edit win was gate selection, [moq-dev/moq#10890](https://github.com/moq-dev/moq/issues/10890); its quest (`rs-select-cfg-test-src.md`) was deleted and the issue closed 2026-12-07 (maintainer, backlog audit in [moq-dev/moq#11091](https://github.com/moq-dev/moq/pull/11091)) as not worth its cost, so `sh/rs/select.sh` keeps treating every `src/` edit as a library change.
 - Workflow, queue, and JS/TS scope: ✅ local `just check`/Nix and incremental JS/TS only, leaving merge queue policy unchanged (rejected: changing merge queue batching/CI policy; merge queue only).
 - Cross-repo shared tooling home: ✅ grow `kixel-ai/swole` into the shared fast runner across `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` (fast-linker `mold`/`lld` support alongside `RUSTFLAGS`, `swole test`, diff-scoped polyglot repo lints over `mbx-cache`, and incremental Bun/TS checks), keeping `kixel-ai/quest` focused on quests and CPU admission, and keeping `moq`-specific wins here (rejected: splitting between `swole` and `quest`; creating a brand-new shared CLI repo; keeping `swole` Rust-only and optimizing only inside `moq`).
@@ -19,10 +19,9 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 Children in this epic cover the `moq`-specific wins and the adoption of `kixel-ai/swole`:
 
-1. [Single FFI dev build for every binding check](/quest/0.22.0/dev-loops/ffi-and-test-linking.md)
-2. [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/0.22.0/dev-loops/js-incremental.md)
-3. [Layered Nix devShells and workspace-hack diet](/quest/0.22.0/dev-loops/nix-shells-and-hakari.md)
-4. [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`; `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md) and [quest-task-cache](/quest/0.22.0/quest-task-cache.md))
+1. [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/0.22.0/dev-loops/js-incremental.md)
+2. [Layered Nix devShells and workspace-hack diet](/quest/0.22.0/dev-loops/nix-shells-and-hakari.md)
+3. [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`; `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md) and [quest-task-cache](/quest/0.22.0/quest-task-cache.md))
 
 Once all children merge, record a before/after table of warm incremental Rust (`moq-net`, `moq-wire`, `moq-ffi`), JS (`@moq/net`), and non-code `just check` wall and CPU times in the closing PR.
 
