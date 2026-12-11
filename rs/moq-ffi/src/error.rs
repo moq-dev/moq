@@ -73,7 +73,7 @@ pub enum MoqProtocolKind {
 	/// A control request took too long to be answered. Stream only; the session
 	/// counterpart is [`Self::Timeout`].
 	ControlTimeout,
-	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	/// A peer aborted a group it could not make room for.
 	GroupTooLarge,
 	/// The publisher declared that no group will ever exist at these starts.
 	Skip,

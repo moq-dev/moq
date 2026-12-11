@@ -16,15 +16,19 @@ use std::{
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
 
+mod extensions;
+
+pub(super) use extensions::PREFIX as EXTENSIONS;
+
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
 use crate::{
-	Dir, Duration, Instant, Limits, Side, StreamId,
-	connection::Connection,
+	Dir, Duration, EcnCodepoint, Instant, Limits, Side, StreamId, Transmit,
+	connection::{Connection, send},
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
 	recv,
-	sim::Rules,
+	sim::{Clock, Rules},
 	transport,
 };
 
@@ -43,11 +47,45 @@ const MAX_WRITE: usize = 16 * 1024;
 /// Each side's connection receive window: four of the largest writes.
 const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
-/// Both sides' transport: a receive window a few writes fill, so leases that wait spend it and
-/// the stuck-window eviction runs.
-fn transport() -> transport::Config {
+/// Which run an input gets: from its prefix, and with the extensions from its mode byte
+#[derive(Clone, Copy)]
+struct Variant {
+	/// ACK frequency and receive timestamps on, and datagrams keep their ECN codepoint
+	extensions: bool,
+	/// Both ends set a path limit of one, so the connection moves to the many-path route
+	multipath: bool,
+}
+
+impl Variant {
+	/// The plain ops alone, which negotiate multipath
+	const PLAIN: Self = Self {
+		extensions: false,
+		multipath: true,
+	};
+}
+
+/// The mode bit that has the extensions' run negotiate multipath too, which the checked-in
+/// regressions leave clear
+pub(super) const MULTIPATH_MODE: u8 = 0x80;
+
+/// `side`'s transport: a receive window a few writes fill, so leases that wait spend it and the
+/// stuck-window eviction runs.
+///
+/// With multipath both ends set a limit of one path, so the route change and the many-path route
+/// take the injected and reordered packets. With the extensions the server asks for receive
+/// timestamps and sets a path limit, as a multipath relay may. Its client asks for receive
+/// timestamps and sets no limit, so the one-path connections stay fuzzed with timestamps, unless
+/// it negotiates multipath, which refuses receive timestamps on a client.
+fn transport(side: Side, variant: Variant) -> transport::Config {
 	let mut transport = transport::Config::default();
 	transport.limits.receive_window = NonZeroU64::new(RECEIVE_WINDOW.into());
+	if variant.extensions {
+		transport.ack_frequency = Some(Default::default());
+		if side.is_server() || !variant.multipath {
+			transport.receive_timestamps = std::num::NonZeroU32::new(16);
+		}
+	}
+	transport.max_paths = (variant.multipath || side.is_server()).then_some(std::num::NonZeroU8::MIN);
 	transport
 }
 
@@ -188,6 +226,8 @@ struct Sent {
 #[derive(Clone)]
 struct Inbound {
 	data: BytesMut,
+	remote: SocketAddr,
+	ecn: Option<EcnCodepoint>,
 	/// The first byte a tamper op may have changed, tainting it once the connection takes it.
 	tampered: Option<usize>,
 }
@@ -204,6 +244,7 @@ struct Peer {
 	send: Vec<StreamId>,
 	/// Streams this side reads: accepted, or opened here bidirectional.
 	recv: Vec<StreamId>,
+	groups: Vec<send::Group>,
 	/// How far each stream has been read, in order.
 	read: HashMap<StreamId, u64>,
 	/// The length of each datagram this side sent, indexed by the sequence number it carries.
@@ -215,13 +256,16 @@ struct Peer {
 	forged_streams: HashSet<StreamId>,
 	/// Payloads of the datagrams a tampered packet this side's connection took carried.
 	forged_datagrams: HashSet<Bytes>,
+	/// Whether its connections negotiate multipath, so RFC 10069's frames decode once the
+	/// handshake completes
+	multipath: bool,
 }
 
 impl Peer {
-	fn new(side: Side, port: u16) -> Self {
+	fn new(side: Side, port: u16, variant: Variant) -> Self {
 		let server = side.is_server().then(|| {
 			let mut config = Plaintext::server();
-			config.transport = transport();
+			config.transport = transport(side, variant);
 			config
 		});
 		// A fixed seed per side keeps connection IDs and packet number skips stable across
@@ -240,11 +284,13 @@ impl Peer {
 			inbound: VecDeque::new(),
 			send: Vec::new(),
 			recv: Vec::new(),
+			groups: Vec::new(),
 			read: HashMap::new(),
 			datagrams_sent: Vec::new(),
 			datagrams_received: HashSet::new(),
 			forged_streams: HashSet::new(),
 			forged_datagrams: HashSet::new(),
+			multipath: variant.multipath,
 		}
 	}
 
@@ -285,7 +331,10 @@ impl Peer {
 			let Some(len) = packet.payload.len().checked_sub(TAG_LEN) else {
 				continue;
 			};
-			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len), false) else {
+			// With multipath, as the connection decodes once it moved routes: decoding stops at the
+			// first frame it refuses, so a STREAM or DATAGRAM behind an RFC 10069 frame would go
+			// untainted. Before the move the connection reads less, which only skips a check.
+			let Ok(frames) = frame::Iter::new(packet.payload.freeze().slice(..len), self.multipath) else {
 				continue;
 			};
 			for frame in frames {
@@ -312,6 +361,8 @@ struct Pair {
 	sent: HashMap<(Side, StreamId), Sent>,
 	/// What crosses between the sides.
 	wire: Wire,
+	/// The ambient clock while either side runs, so the tokens they stamp replay.
+	clock: Clock,
 }
 
 /// Everything that watches the datagrams either side sends.
@@ -320,22 +371,32 @@ struct Wire {
 	capture: Option<Vec<Vec<u8>>>,
 	/// Judges each datagram against QUIC's rules, panicking on the first that breaks one.
 	rules: Rules,
+	/// Whether datagrams keep the ECN codepoint they were sent with, so ECN validation passes and
+	/// a later CE mark reaches congestion control; the plain ops' runs strip it, as they always did.
+	ecn: bool,
+	/// Whether injected datagrams arrive with an ECN codepoint too, which only a run that
+	/// negotiates multipath with the extensions gives them, so no checked-in regression changes
+	mark_injected: bool,
 }
 
 impl Wire {
 	/// Queue what `from` transmitted toward `to`'s side, split into its datagrams.
-	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], segment_size: Option<usize>) {
-		for datagram in data.chunks(segment_size.unwrap_or(data.len()).max(1)) {
-			if let Err(violation) = self.rules.sent(now, from, to.addr, datagram) {
+	fn send(&mut self, now: Instant, from: SocketAddr, to: &mut Peer, data: &[u8], transmit: Transmit) {
+		for datagram in data.chunks(transmit.segment_size.unwrap_or(data.len()).max(1)) {
+			if let Err(violation) = self.rules.sent(now, from, transmit.remote, datagram) {
 				panic!("{violation}");
 			}
 			if let Some(capture) = &mut self.capture {
 				capture.push(datagram.to_vec());
 			}
-			to.inbound.push_back(Inbound {
-				data: BytesMut::from(datagram),
-				tampered: None,
-			});
+			if to.addr == transmit.remote {
+				to.inbound.push_back(Inbound {
+					data: BytesMut::from(datagram),
+					remote: from,
+					ecn: transmit.ecn.filter(|_| self.ecn),
+					tampered: None,
+				});
+			}
 		}
 	}
 }
@@ -343,19 +404,27 @@ impl Wire {
 impl Pair {
 	/// A client and server with a connection mid-handshake.
 	fn new() -> Self {
+		Self::with_variant(Variant::PLAIN)
+	}
+
+	fn with_variant(variant: Variant) -> Self {
+		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
 		let mut pair = Self {
-			now: Instant::ZERO.saturating_add(Duration::from_secs(1)),
-			client: Peer::new(Side::Client, 4433),
-			server: Peer::new(Side::Server, 4434),
+			now,
+			clock: Clock::new(now),
+			client: Peer::new(Side::Client, 4433, variant),
+			server: Peer::new(Side::Server, 4434, variant),
 			sent: HashMap::new(),
 			wire: Wire {
 				capture: None,
 				rules: Rules::new(),
+				ecn: variant.extensions,
+				mark_injected: variant.extensions && variant.multipath,
 			},
 		};
 
 		let mut config = Plaintext::client();
-		config.transport = transport();
+		config.transport = transport(Side::Client, variant);
 		let (ch, conn) = pair
 			.client
 			.endpoint
@@ -440,23 +509,30 @@ impl Pair {
 	/// Hand up to `count` queued datagrams to `side`'s endpoint.
 	fn deliver(&mut self, side: Side, count: usize) {
 		let now = self.now;
+		let _clock = self.clock.enter(now);
 		let (peer, other, wire) = self.split(side);
 		let mut buf = Vec::new();
 		for _ in 0..count {
-			let Some(Inbound { data, tampered }) = peer.inbound.pop_front() else {
+			let Some(Inbound {
+				data,
+				remote,
+				ecn,
+				tampered,
+			}) = peer.inbound.pop_front()
+			else {
 				break;
 			};
-			wire.rules.received(now, other.addr, peer.addr, &data);
+			wire.rules.received(now, remote, peer.addr, &data);
 			// Only what the connection takes can deliver frames; the endpoint drops the rest.
 			let tampered = tampered.map(|from| (data.clone(), from));
 			let event = peer.endpoint.handle(
 				now,
 				Received {
-					remote: other.addr,
+					remote,
 					local_ip: None,
-					ecn: None,
+					ecn,
 					data,
-					arrival: None,
+					arrival: Some(now),
 				},
 				&mut buf,
 			);
@@ -482,7 +558,7 @@ impl Pair {
 				}
 				Some(DatagramEvent::Response(transmit)) => {
 					let data = &buf[..transmit.size];
-					wire.send(now, peer.addr, other, data, transmit.segment_size);
+					wire.send(now, peer.addr, other, data, transmit);
 				}
 				None => {}
 			}
@@ -495,6 +571,7 @@ impl Pair {
 	/// whatever it transmits, and consume what it reports.
 	fn poll(&mut self, side: Side) {
 		let now = self.now;
+		let _clock = self.clock.enter(now);
 		let (peer, other, wire) = self.split(side);
 		let from = peer.addr;
 		let Some((ch, conn)) = &mut peer.conn else {
@@ -516,7 +593,7 @@ impl Pair {
 			}
 			while let Some(transmit) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
-				wire.send(now, from, other, &buf[..transmit.size], transmit.segment_size);
+				wire.send(now, from, other, &buf[..transmit.size], transmit);
 				buf.clear();
 			}
 			if !progress {
@@ -629,13 +706,13 @@ impl Pair {
 				let (peer, sent) = self.writer(who);
 				if let Some(id) = pick(&peer.recv, stream) {
 					let want = if id.index() % 2 == 1 { max.into() } else { 1 };
-					lease(peer, sent, id, want, max.into());
+					lease(peer, sent, id, LeaseRead::release(want, max.into()));
 				}
 			}
 			Op::Release { who } => {
 				let (peer, sent) = self.writer(who);
 				for id in peer.recv.clone() {
-					lease(peer, sent, id, 1, usize::MAX);
+					lease(peer, sent, id, LeaseRead::release(1, usize::MAX));
 				}
 			}
 			Op::Stop { who, stream, code } => {
@@ -674,32 +751,7 @@ impl Pair {
 					conn.set_limits(limits).unwrap();
 				}
 			}
-			Op::Datagram { who, len, priority } => {
-				let peer = self.peer(who);
-				let seq = peer.datagrams_sent.len() as u64;
-				let Some(conn) = peer.conn() else {
-					return;
-				};
-				let data: Bytes = seq
-					.to_le_bytes()
-					.into_iter()
-					.chain((0..len).map(|i| datagram_byte(seq, i.into())))
-					.collect();
-				let size = data.len();
-				if conn
-					.datagrams()
-					.send(
-						data,
-						crate::send::Options {
-							group: None,
-							priority: priority.into(),
-						},
-					)
-					.is_ok()
-				{
-					peer.datagrams_sent.push(size);
-				}
-			}
+			Op::Datagram { who, len, priority } => self.datagram(who, len, priority, None),
 			Op::Ping { who } => {
 				if let Some(conn) = self.peer(who).conn() {
 					conn.ping();
@@ -742,8 +794,16 @@ impl Pair {
 				}
 			}
 			Op::Inject { to, data } => {
+				let remote = match to {
+					Who::Client => self.server.addr,
+					Who::Server => self.client.addr,
+				};
+				let marks = [EcnCodepoint::Ect0, EcnCodepoint::Ect1, EcnCodepoint::Ce];
+				let ecn = self.wire.mark_injected.then(|| marks[data.len() % marks.len()]);
 				self.peer(to).inbound.push_back(Inbound {
 					data: BytesMut::from(&data[..]),
+					remote,
+					ecn,
 					tampered: Some(0),
 				});
 			}
@@ -776,6 +836,42 @@ impl Pair {
 		}
 	}
 
+	fn datagram(&mut self, who: Who, len: u16, priority: i8, group: Option<u8>) {
+		let peer = self.peer(who);
+		let Some((_, conn)) = &mut peer.conn else {
+			return;
+		};
+		let group = match group {
+			Some(index) => {
+				let Some(group) = select(&peer.groups, index) else {
+					return;
+				};
+				Some(group)
+			}
+			None => None,
+		};
+		let seq = peer.datagrams_sent.len() as u64;
+		let data: Bytes = seq
+			.to_le_bytes()
+			.into_iter()
+			.chain((0..len).map(|i| datagram_byte(seq, i.into())))
+			.collect();
+		let size = data.len();
+		if conn
+			.datagrams()
+			.send(
+				data,
+				send::Options {
+					group,
+					priority: priority.into(),
+				},
+			)
+			.is_ok()
+		{
+			peer.datagrams_sent.push(size);
+		}
+	}
+
 	/// Run out the network and every stream, accepting what is pending, and check all of it.
 	fn drain(&mut self) {
 		for _ in 0..ROUNDS {
@@ -787,7 +883,7 @@ impl Pair {
 					}
 				}
 				for id in peer.recv.clone() {
-					lease(peer, &self.sent, id, 1, usize::MAX);
+					lease(peer, &self.sent, id, LeaseRead::release(1, usize::MAX));
 				}
 			}
 			self.tick();
@@ -801,7 +897,11 @@ fn dir(uni: bool) -> Dir {
 }
 
 fn pick(streams: &[StreamId], index: u8) -> Option<StreamId> {
-	(!streams.is_empty()).then(|| streams[index as usize % streams.len()])
+	select(streams, index).copied()
+}
+
+fn select<T>(items: &[T], index: u8) -> Option<&T> {
+	(!items.is_empty()).then(|| &items[usize::from(index) % items.len()])
 }
 
 fn send_stream(peer: &mut Peer, index: u8) -> Option<(StreamId, &mut Connection)> {
@@ -809,16 +909,34 @@ fn send_stream(peer: &mut Peer, index: u8) -> Option<(StreamId, &mut Connection)
 	Some((id, peer.conn()?))
 }
 
+struct LeaseRead {
+	want: usize,
+	max: usize,
+	window: Option<u16>,
+	restore: bool,
+}
+
+impl LeaseRead {
+	fn release(want: usize, max: usize) -> Self {
+		Self {
+			want,
+			max,
+			window: None,
+			restore: false,
+		}
+	}
+}
+
 /// Lease a stream once `want` bytes arrived, then consume up to `max` bytes of it, checking each
 /// against what was sent unless a tampered packet carried data for it. An evicted stream is
 /// stopped, as moq-net does.
-fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, want: usize, max: usize) {
+fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, read: LeaseRead) {
 	let writer = !peer.side;
 	let forged = peer.forged_streams.contains(&id);
 	let Some((_, conn)) = &mut peer.conn else {
 		return;
 	};
-	let mut lease = match conn.recv_stream(id).try_lease(want) {
+	let mut lease = match conn.recv_stream(id).try_lease(read.want) {
 		Poll::Ready(Ok(lease)) => lease,
 		Poll::Ready(Err(recv::Error::Evicted)) => {
 			conn.recv_stream(id)
@@ -827,7 +945,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 			return;
 		}
 		// Nothing was left before the reset, so the read freed the stream.
-		Poll::Ready(Err(recv::Error::Reset(_))) if want == 1 => {
+		Poll::Ready(Err(recv::Error::Reset(_))) if read.want == 1 => {
 			assert_eq!(conn.recv_stream(id).received_reset(), Err(recv::Error::Closed));
 			return;
 		}
@@ -835,7 +953,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 		_ => return,
 	};
 	let offset = peer.read.entry(id).or_default();
-	let n = max.min(lease.remaining());
+	let n = read.max.min(lease.remaining());
 	if !forged {
 		let written = sent.get(&(writer, id)).map_or(0, |sent| sent.len);
 		assert!(
@@ -853,7 +971,14 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 		assert!(sent.fin, "finished a stream never finished");
 		assert_eq!(sent.len, *offset, "finished before all data arrived");
 	}
-	conn.recv_stream(id).release(lease);
+	if let Some(window) = read.window {
+		lease.set_window(window.into());
+	}
+	if read.restore {
+		conn.recv_stream(id).restore(lease);
+	} else {
+		conn.recv_stream(id).release(lease);
+	}
 }
 
 /// The byte a writer puts at `offset` of a stream, unique enough to catch misplaced data.
@@ -890,17 +1015,48 @@ fn check_datagram(datagram: &Bytes, sent: &[usize]) -> u64 {
 /// written, at the offset it was written to, except on the streams and datagrams a
 /// corrupted or injected packet carried.
 pub fn connection(data: &[u8]) -> bool {
-	let mut pair = Pair::new();
+	run(data, true)
+}
+
+/// [`connection`] with the plain ops on the one-path route, where they ran before they negotiated
+/// multipath, so the regressions found there still replay there
+#[cfg(test)]
+pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
+	run(data, false)
+}
+
+/// [`connection`], negotiating multipath in the plain run when `plain_multipath`
+fn run(data: &[u8], plain_multipath: bool) -> bool {
+	let extended = data.strip_prefix(EXTENSIONS);
+	let mut u = Unstructured::new(extended.unwrap_or(data));
+	let mode = extended.and_then(|_| u.arbitrary::<u8>().ok());
+	let mut pair = Pair::with_variant(Variant {
+		extensions: extended.is_some(),
+		multipath: match mode {
+			Some(mode) => mode & MULTIPATH_MODE != 0,
+			None => extended.is_none() && plain_multipath,
+		},
+	});
+	if let Some(mode) = mode
+		&& mode & 4 != 0
+	{
+		extensions::perturb_handshake(&mut pair, mode);
+	}
 	if !pair.handshake() {
 		return false;
 	}
 
-	let mut u = Unstructured::new(data);
 	while !u.is_empty() {
-		let Ok(op) = Op::arbitrary(&mut u) else {
-			break;
-		};
-		pair.apply(op);
+		if extended.is_some() && u.arbitrary::<bool>().unwrap_or_default() {
+			if extensions::apply(&mut pair, &mut u).is_err() {
+				break;
+			}
+		} else {
+			let Ok(op) = Op::arbitrary(&mut u) else {
+				break;
+			};
+			pair.apply(op);
+		}
 		pair.check_leases();
 	}
 

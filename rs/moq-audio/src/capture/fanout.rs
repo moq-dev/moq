@@ -17,7 +17,7 @@ const RETENTION: Duration = Duration::from_millis(80);
 pub struct Buffer {
 	/// Samples in the consumer's fixed input layout.
 	pub data: Arc<[f32]>,
-	/// When the first sample was captured, stamped once before fanout.
+	/// When the first sample was captured, as the source estimated it before fanout.
 	pub captured: Instant,
 	/// Whether samples were lost before this buffer, including this reader's lag.
 	pub gap: bool,
@@ -135,7 +135,7 @@ impl Consumer {
 		&self.source
 	}
 
-	/// The concrete microphone in use, or none for system audio.
+	/// The concrete microphone in use, or none for system or application audio.
 	pub fn device(&self) -> Option<&Device> {
 		self.device.as_ref()
 	}

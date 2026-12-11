@@ -15,7 +15,7 @@ import { Video } from "@moq/watch";
 
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "backend" | "visible" | "versions" | "video-priority" | "audio-priority" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -68,7 +68,7 @@ export default class extends HTMLElement {
 	get muted(): boolean;
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;
-	set name(value: string | Net.Path.Valid);
+	set name(value: Net.Path.Valid | string);
 	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	get paused(): boolean;
 	set paused(value: boolean);
@@ -81,7 +81,7 @@ export default class extends HTMLElement {
 	readonly text: Text.Source;
 	readonly textRenderer: Text.Renderer;
 	get url(): URL | undefined;
-	set url(value: string | URL | undefined);
+	set url(value: URL | string | undefined);
 	get versions(): readonly string[] | undefined;
 	set versions(value: readonly string[] | undefined);
 	readonly video: Video.Decoder;

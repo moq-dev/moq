@@ -2,7 +2,7 @@
 
 ## Goal
 
-In `@moq/net`, a plain ordered reader of a received copy (`copy.subscribe(budget).ordered()` on a copy from `hooks.receiveTrack`) reads the same sequence as a Rust plain reader of a copy in the equivalent mode, for every case of `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it` (`rs/moq-net/src/model/resume.rs`), and never places a time start from what the cache happens to hold when upstream could place it elsewhere. Non-goals: changing the Rust reader; matching Rust's `Anchors::Refused` (lite-05/06) emulation, which stays only until lite-05/06 itself is dropped.
+In `@moq/net`, a plain ordered reader of a received copy (`copy.subscribe(budget).ordered()` on a copy from `hooks.receiveTrack`) reads the same sequence as a Rust plain reader of a copy in the equivalent mode, for every case of `a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it` (`rs/moq-net/src/model/resume/test.rs`), and never places a time start from what the cache happens to hold when upstream could place it elsewhere. Non-goals: changing the Rust reader; matching Rust's `Anchors::Refused` (lite-05/06) emulation, which stays only until lite-05/06 itself is dropped.
 
 ## Plan
 

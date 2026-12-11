@@ -19,7 +19,7 @@ assert.equal(
 
 // Queue is the one merge group build: the main and release rulesets require the
 // `Merge queue / CI` context, which queue-pr.yml reports (skipped) on their PRs and the build below
-// reports from the merge queue, on the host's runner, without secrets.
+// reports from the merge queue, on a `public` runner, without secrets.
 const queue = await workflow("queue");
 // Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
 assert.equal(queue.name, "Queue");
@@ -32,7 +32,7 @@ assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
-	"the runner group admits only main's queue-build.yml",
+	"the `public` runner group admits this repository's queue-build.yml only at main",
 );
 assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
@@ -102,15 +102,15 @@ try {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the one workflow the
-// moq-queue runner group admits. Only that call runs it, and it builds
-// only in the merge queue, on the host's runner, read-only and without secrets.
+// queue-build.yml is the build queue.yml calls at main, the workflow the
+// `public` runner group admits for this repository. Only that call runs it, and it builds
+// only in the merge queue, on a `public` runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(build.jobs), ["build"]);
 assert.equal(build.jobs.build.name, "CI");
-assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
-assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
+assert.equal(build.jobs.build.if, "github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'");
+assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
 // release, whose group runs every module and the API diff.
@@ -177,14 +177,14 @@ try {
 		return git("rev-parse", "HEAD");
 	};
 	git("init", "-q", "-b", "release");
-	const base = commit("release", "api");
+	const base = commit("release", "breaking");
 	git("checkout", "-q", "-b", "main");
-	const mainApi = commit("main api", "api");
+	const mainBreaking = commit("main breaking", "breaking");
 	git("checkout", "-q", "-b", "additive", base);
 	const mainAdditive = commit("main additive", "additive");
 	git("checkout", "-q", "-b", "backport", base);
-	const backport = commit("backport", "api");
-	git("update-ref", "refs/remotes/origin/main", mainApi);
+	const backport = commit("backport", "breaking");
+	git("update-ref", "refs/remotes/origin/main", mainBreaking);
 	git("branch", "-f", "main", mainAdditive);
 	const bin = join(apiRepo, ".bin");
 	Bun.spawnSync(["mkdir", bin]);
@@ -202,12 +202,12 @@ try {
 		return run.stdout.toString().trim();
 	};
 	const merge = (head: string) => () => git("merge", "-q", "--no-ff", "-m", "merge", head);
-	assert.equal(diff(merge(mainApi)), "api-diff", "a cut in the API phase only reports");
+	assert.equal(diff(merge(mainBreaking)), "api-diff", "a cut in the breaking phase only reports");
 	git("update-ref", "refs/remotes/origin/main", mainAdditive);
 	assert.equal(diff(merge(mainAdditive)), "api-diff --deny", "a cut in the additive phase denies");
 	assert.equal(diff(merge(backport)), "api-diff --deny", "a backport denies");
 	assert.equal(
-		diff(() => git("cherry-pick", mainApi)),
+		diff(() => git("cherry-pick", mainBreaking)),
 		"api-diff --deny",
 		"a single-parent group, even of main's change, denies",
 	);

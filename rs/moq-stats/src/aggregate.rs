@@ -329,6 +329,14 @@ impl Mergeable for Traffic {
 			|| self.stale.bytes < prev.stale.bytes
 			|| self.stale.frames < prev.stale.frames
 			|| self.stale.groups < prev.stale.groups
+			|| self.timestamp_regressions < prev.timestamp_regressions
+			|| self.stalls < prev.stalls
+			|| self
+				.drift
+				.buckets()
+				.iter()
+				.zip(prev.drift.buckets())
+				.any(|(now, prev)| now < prev)
 	}
 }
 
@@ -373,6 +381,8 @@ impl Mergeable for Presence {
 			|| self.sessions_ended < prev.sessions_ended
 			|| self.sent_bytes < prev.sent_bytes
 			|| self.received_bytes < prev.received_bytes
+			// Lost to a node without it is no reset: the merged readout only stops knowing it.
+			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
 			|| self.routes.regressed(&prev.routes)
@@ -2207,6 +2217,27 @@ mod tests {
 			}
 		}
 		assert_eq!(traffic.inner.nodes.len(), 3, "one entry per identity");
+	}
+
+	/// Nodes' timeliness counters merge bucket by bucket, and each is a counter a reset
+	/// shows in.
+	#[test]
+	fn timeliness_merges_and_regresses_like_every_counter() {
+		let traffic = |json: &str| serde_json::from_str::<Traffic>(json).expect("traffic");
+		let node = traffic(r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":3,"stalls":1}"#);
+		let mut merged = node;
+		Traffic::merge(&mut merged, traffic(r#"{"drift":{"1s":4},"stalls":2}"#));
+		assert_eq!(merged.drift.buckets(), &[5, 0, 0, 0, 4, 0, 0, 2]);
+		assert_eq!((merged.timestamp_regressions, merged.stalls), (3, 3));
+
+		assert!(!node.regressed(&node));
+		for lower in [
+			r#"{"drift":{"50ms":4,"inf":2},"timestamp_regressions":3,"stalls":1}"#,
+			r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":2,"stalls":1}"#,
+			r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":3}"#,
+		] {
+			assert!(traffic(lower).regressed(&node), "{lower}");
+		}
 	}
 
 	#[test]

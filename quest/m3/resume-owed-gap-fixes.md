@@ -106,4 +106,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Fix moq-net resume reader audit bugs](/quest/m3/resume-reader-audit-fixes.md) - earlier resume bugs from the same PRs
-- [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - the structural fix for this class of bug

@@ -1,5 +1,4 @@
-//! Lite-07 subscription accounting across a real session, checked exhaustively with
-//! [`kio::model`].
+//! Lite-07 subscription accounting across a real session, checked exhaustively with [`kla`].
 //!
 //! The publisher side's wire is checked against the draft in `publisher/accounting_model.rs`.
 //! This one checks what the subscriber makes of it: a history replays on a fresh origin
@@ -15,7 +14,7 @@
 
 use std::time::Duration;
 
-use kio::model::{self, Disabled, Explore, Machine};
+use kla::{Disabled, Explore, Machine};
 
 use crate::frame::Frame;
 use crate::model::ProduceTest;
@@ -113,10 +112,11 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 		.unwrap();
 	broadcast.announce().unwrap();
 	let subscriber = origin(2);
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		latency: LATENCY,
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config.latency = LATENCY;
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version.into())
@@ -289,6 +289,15 @@ impl Machine for Session {
 }
 
 impl Explore for Session {
+	/// Only the depth bound ends a history: every shorter one has an event left to take.
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.ops.len() >= self.depth {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Op>) {
 		if self.ops.len() >= self.depth {
 			return;
@@ -315,11 +324,12 @@ fn the_reader_gets_every_start() {
 		depth: 3,
 		broken: replay(&[]).expect("the empty history replays"),
 	};
-	match model::check(init) {
+	match kla::checker(init).check() {
 		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
-		Err(violation) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.0).collect();
+		Err(kla::Error::Violation(violation)) => {
+			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
 			panic!("{} after {ops:?}", violation.rule);
 		}
+		Err(err) => panic!("{err:?}"),
 	}
 }

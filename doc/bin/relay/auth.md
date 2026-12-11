@@ -71,7 +71,10 @@ scopes tenants by hostname can read `host`; it is just as client-chosen.
 `{"reason":"expired","root":"rooms/123","tier":"edge"}`. The reason is
 `refused`, `forbidden`, `expired`, or `malformed` (the token does not parse);
 unknown reason strings read as `refused`.
-A legacy plain-text 401 or 403 still reads as `refused`. Optional `root` and
+A 401 without a JSON reason reads as `refused` (no valid credential), and a 403
+without one as `forbidden` (a valid credential that does not reach this path).
+An auth server that answers a plain 403 for a credential it cannot verify is
+counted as `forbidden`: answer 401 or a JSON `reason` instead. Optional `root` and
 `tier` attribute refusal counters, with an absent tier using the default.
 Only name a root from a verified credential, including an expired token whose
 signature and key scope were verified. Never copy the unverified dialed path
@@ -79,7 +82,7 @@ into `root`: that would let callers create unbounded stats entries.
 Anything else,
 including a timeout, refuses and logs an error, so
 nothing is admitted because the server was down. A grant that names nothing
-refuses, and so does one already expired: expiry is exact, with no grace for
+refuses as `forbidden`, and one already expired refuses as `expired`: expiry is exact, with no grace for
 clock skew, so keep the auth server's clock in sync. A 2xx the relay cannot
 read or accept (an unknown field, a `revalidate` without `expires`, an invalid
 `tier` or `label`) is logged as the server's fault and refuses the session for
@@ -201,7 +204,9 @@ A native client can instead replace its configured tokens through its
 connection's tokens (`Connection::tokens()`, `session.tokens()` in the
 bindings): the next dial presents them, a live session presents them in band and
 withdraws each old one once its replacement is answered, `answered()` reports
-the relay's verdict, and once a session has connected, a refusal that closes
+the relay's verdict, `watch(&token)` (JavaScript `connection.watch(token)`, not
+yet in the bindings) follows one token's own verdict and grant past it, such as a
+later revocation, and once a session has connected, a refusal that closes
 it is retried with backoff like any other failure, within the retry window,
 presenting whatever tokens are current.
 Older versions refuse in-band tokens.
@@ -226,18 +231,36 @@ credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
 cannot verify a presented token; both refuse it as unsupported. On moq-transport,
-each distinct `AUTHORIZATION TOKEN` is verified once while any open request on
-that session names it. Its grant admits only requests naming that token,
-independently of the session's scope. Discovery reveals only paths it grants;
-a `PUBLISH_NAMESPACE` grant must cover the whole namespace: a grant of `room/a`
-does not admit announcing `room`. The last naming request ending releases the lease at the auth server;
-a later request verifies the token again. Expiry or revocation ends every
-request naming it. Expiry says so, so the client knows to renew the token: a
-request not yet answered is refused with `EXPIRED_AUTH_TOKEN`, and an answered
-one ends with it: a `FETCH` resets its request stream, a `PUBLISH_NAMESPACE`
-cancels its request stream both ways, and a subscription reports `PUBLISH_DONE`
-as `EXPIRED_AUTH_TOKEN` from draft 23 and `UNAUTHORIZED` before it. Data streams
-reset as on any other cancel. A revoked token ends them without it. A joining `FETCH` still follows its subscription. A session verifies at most
+a request's `AUTHORIZATION TOKEN` is a session credential. Each distinct token on a
+`SUBSCRIBE`, `FETCH`, `TRACK_STATUS`, or `SUBSCRIBE_NAMESPACE`, or on a
+`REQUEST_UPDATE` for one, is verified once per session, and its grant joins the
+session's grant like an in-band token's, outliving the request that carried it:
+a later request under it is admitted with or without a token, and a newer token
+renews every request at once, paused ones included. A token only adds to what
+the session allows: a request the session already covers is served at once while
+its token verifies, and a refused token, or one a relay that verifies no tokens
+turns away, refuses only a request nothing else covers. The session keeps the
+newest such token's grant: once a newer one is granted, the one before leaves the
+session and its lease at the auth server ends. The grant leaves the session when it
+expires, is refused at revalidation, or the session ends, and requests nothing else
+covers then end as unauthorized. A route's token on a `PUBLISH_NAMESPACE` or `PUBLISH` still admits
+only the requests naming it, independently of the session's grant: a
+`PUBLISH_NAMESPACE` grant must cover the whole namespace (a grant of `room/a`
+does not admit announcing `room`), the last naming request ending releases the
+lease at the auth server, and a later request verifies the token again. Its
+expiry ends every request naming it and says so, so the client knows to renew
+it: a request not yet answered is refused with `EXPIRED_AUTH_TOKEN`, and a
+`PUBLISH_NAMESPACE` already answered cancels its request stream both ways with
+it. A revoked route token ends them without it. A native client dialing over
+moq-transport carries its connection credential on each `SUBSCRIBE`, `FETCH`,
+`TRACK_STATUS`, and `SUBSCRIBE_NAMESPACE`, so a relay or origin that reads tokens
+only from requests admits it. After a token change (`Connection::tokens()`) the
+next request carries the new one, and a `REQUEST_UPDATE` carries it on every
+live subscription and `SUBSCRIBE_NAMESPACE`, since a previous-release relay
+renews only the request a token arrives on; a `FETCH` keeps the token it went out
+with. A dial whose URL brings its own `?jwt=`, as a cluster peer's does, keeps
+carrying that one, and one whose tokens a per-dial signer (`Dials`) made carries
+none, since its proof is presented once, in `SETUP`. A session verifies at most
 128 tokens at once, counting
 checks still running past the admission timeout. Later tokens wait their turn
 rather than being refused. Each HTTP request is admitted on its own, so an
@@ -524,7 +547,26 @@ admissions itself, without the HTTP: leave `[auth]` empty and take
 refusal. Pass the shared `moq_auth::Refusal` in `auth::Error::Refused` to
 `Admission::refuse`, using the same verified-root rule as an HTTP server.
 A fixed lease never changes; a `lease::Producer` the application keeps
-re-checks, updates, and revokes on its own clock. The relay still closes the
+re-checks, updates, and revokes on its own clock. Revoking a connection's
+lease with `lease::Reason::Reconnect` asks the session to move to a fresh one
+instead, such as when a bound on its lifetime is reached or its credential must
+be presented again, and `revoke` returns `Reconnect` as the lease's end unless
+the session closed it first, in which case it returns the session's reason.
+While the connection credential is still in the session, the relay sends a
+GOAWAY pointing back at itself and keeps serving the session on its current
+grant, in-band credentials included, as a shutdown drains it, until the client
+leaves or the drain deadline passes: `drain_timeout` from the revocation, or
+the deadline of a shutdown already under way. At a zero `drain_timeout` the
+session closes at once with `GoawayTimeout`, likely before the GOAWAY reaches
+the client. A `moq-lite-03` session cannot carry a GOAWAY, so it is held
+to the same deadline and then closed, as in a shutdown drain. The connection
+grant's `expires` does not cut that drain short, though a request token's grant
+still ends its request at its own `expires`. Once the connection credential has
+left the session, for example because its grant expired while in-band
+credentials kept the session open, a later `Reconnect` on it drains nothing.
+Revoking an in-band credential's lease with `Reconnect` withdraws only that
+credential, as any other reason does, unless it is the last credential holding
+the session, which then drains the same way. Otherwise the relay closes the
 session at the grant's `expires`, and a connection whose admission is still
 unanswered at its `listen.timeout` handshake deadline is closed; a token
 presented in band is refused after ten seconds. `Admission::attached()` marks a token presented

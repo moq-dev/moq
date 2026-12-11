@@ -73,7 +73,7 @@ import { type Framed, malformed, RequestStream, refuseReserved, refuseUpdate } f
 import type { Session } from "./session.ts";
 import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
-import { MalformedAuthToken } from "./token.ts";
+import { MalformedAuthToken, tokenIntoRequest } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { isDraft23 } from "./version.ts";
 
@@ -249,9 +249,6 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
-	#activeCount: boolean;
-
 	// Settles when the peer sends GOAWAY, ranking this session's routes last.
 	#goaway?: GetPromise<Goaway>;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
@@ -271,7 +268,6 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
-		activeCount = false,
 		goaway,
 		grant,
 		auth,
@@ -286,8 +282,6 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Whether both SETUPs declared MoQ Active Count. */
-		activeCount?: boolean;
 		/** Settles when the peer sends GOAWAY. */
 		goaway?: GetPromise<Goaway>;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
@@ -304,7 +298,6 @@ export class Subscriber {
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
-		this.#activeCount = activeCount;
 		this.#goaway = goaway;
 		this.#grant = grant;
 		this.#auth = auth;
@@ -584,7 +577,8 @@ export class Subscriber {
 			const request = await deadline.wait(RequestStream.open(this.#session, deadline, { quic: this.#quic }));
 
 			const run = async () => {
-				const msg = new SubscribeNamespace({ namespace: prefix, requestId, hidden });
+				const token = this.#credential();
+				const msg = new SubscribeNamespace({ namespace: prefix, requestId, hidden, token });
 				await Message.write(request.writer, SubscribeNamespace.id, msg, version);
 				console.debug(`subscribe_namespace written: requestId=${requestId}`);
 
@@ -610,14 +604,8 @@ export class Subscriber {
 					if (framed === undefined) throw new Error("namespace stream ended before its response");
 					if (framed.type === RequestOk.id) {
 						const ok = await RequestOk.decode(framed.reader, version);
-						// A count the negotiation did not promise, or a missing one it did, is
-						// the peer breaking the extension. Without it, the answer is the best
-						// boundary there is.
-						const count = ok.parameters.activeCount;
-						if (this.#activeCount !== (count !== undefined)) {
-							throw new ProtocolViolation("ACTIVE_COUNT does not match the negotiation");
-						}
-						return count ?? 0;
+						// Without a count, the answer is the best boundary there is.
+						return ok.parameters.activeCount ?? 0;
 					}
 					// A well-formed refusal already ended the request, so end ours cleanly before
 					// failing it. Anything else leaves the stream for the reset.
@@ -634,6 +622,7 @@ export class Subscriber {
 					return;
 				}
 				let initial = answered;
+				const renewals = this.#renewNamespace(request, token);
 
 				// Loop reading Namespace/NamespaceDone entries
 				const readLoop = (async () => {
@@ -643,17 +632,13 @@ export class Subscriber {
 						const framed = await request.next();
 						// Ending: `end` drains the rest.
 						if (released) break;
+						// The peer ended it, so what arrived is all it will report.
 						if (framed === undefined) {
-							if (initial > 0)
-								throw new ProtocolViolation("namespace stream ended inside the initial set");
+							announced.synced();
 							break;
 						}
 						const msgType = framed.type;
 
-						// The counted initial set is NAMESPACEs only, so anything else cuts it short.
-						if (initial > 0 && msgType !== SubscribeNamespaceEntry.id) {
-							throw new ProtocolViolation(`message 0x${msgType.toString(16)} inside the initial set`);
-						}
 						if (msgType === SubscribeNamespaceEntry.id) {
 							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
 								cluster: Cluster.negotiated(this.#cluster),
@@ -699,6 +684,12 @@ export class Subscriber {
 							const held = live.get(path);
 							live.delete(path);
 							if (held?.id !== undefined) this.#detachAnnounce(path, held.id, true);
+						} else if ((msgType === RequestOk.id || msgType === RequestError.id) && renewals.owed() > 0) {
+							// The answer to a renewal. A refused one leaves the request to the peer,
+							// which ends it once the credential it holds lapses.
+							if (msgType === RequestOk.id) await RequestOk.decode(framed.reader, version);
+							else await RequestError.decode(framed.reader, version);
+							renewals.answered();
 						} else {
 							throw new Error(
 								`unexpected message on subscribe_namespace stream: 0x${msgType.toString(16)}`,
@@ -717,7 +708,11 @@ export class Subscriber {
 				readLoop.catch((err: unknown) => request.abort(err));
 
 				// Wait for either the read loop or the announced to close
-				await race([readLoop, announced.closed]);
+				try {
+					await race([readLoop, announced.closed]);
+				} finally {
+					renewals.stop();
+				}
 				await end(readLoop);
 			};
 			await request.serve(run());
@@ -733,6 +728,63 @@ export class Subscriber {
 		} finally {
 			release();
 		}
+	}
+
+	/** The session credential a new request carries, if any. */
+	#credential(): Uint8Array | undefined {
+		return this.#auth?.sessionCredential.peek();
+	}
+
+	/**
+	 * Renew a SUBSCRIBE_NAMESPACE that went out carrying `held` with REQUEST_UPDATE whenever the
+	 * session credential changes, one at a time, since a previous-release acceptor renews only
+	 * the request a token arrives on. The read loop reports each answer.
+	 */
+	#renewNamespace(request: RequestStream, held: Uint8Array | undefined) {
+		const version = this.#session.version;
+		const stop = new AbortController();
+		let owed = 0;
+		let sending = false;
+		const send = async () => {
+			const credential = this.#credential();
+			if (sending || owed > 0 || held === undefined || credential === undefined || credential === held) return;
+			sending = true;
+			try {
+				const requestId = await this.#session.nextRequestId(stop.signal);
+				if (requestId === undefined || stop.signal.aborted) return;
+				const parameters = new Parameters();
+				tokenIntoRequest(parameters, credential);
+				owed += 1;
+				held = credential;
+				await Message.write(
+					request.writer,
+					SubscribeUpdate.id,
+					new SubscribeUpdate({ requestId, parameters }),
+					version,
+				);
+			} catch {
+				// The request is ending, or the session is.
+				return;
+			} finally {
+				sending = false;
+			}
+			// The credential may have changed again while this one went out.
+			void send();
+		};
+		const dispose = this.#auth?.sessionCredential.subscribe(() => void send());
+		// It may have changed while the request awaited its answer.
+		void send();
+		return {
+			owed: () => owed,
+			answered: () => {
+				owed -= 1;
+				void send();
+			},
+			stop: () => {
+				stop.abort();
+				dispose?.();
+			},
+		};
 	}
 
 	/**
@@ -872,6 +924,8 @@ export class Subscriber {
 		let trackAlias: bigint;
 		// The SUBSCRIBER_PRIORITY the request went out with.
 		let priority: number;
+		// The session credential it went out with, if any.
+		let token: Uint8Array | undefined;
 		const abandoned = new Error("subscribe abandoned before it was accepted");
 		try {
 			// Returning demand keeps the same setup.
@@ -884,6 +938,7 @@ export class Subscriber {
 					binding = result.binding;
 					trackAlias = result.alias;
 					priority = result.priority;
+					token = result.token;
 					break;
 				}
 				if (hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek()) continue;
@@ -982,7 +1037,7 @@ export class Subscriber {
 				stream,
 				requestId,
 				producer,
-				priority,
+				{ priority, token },
 				unanswered,
 				race([done, stopped.promise]),
 			);
@@ -1094,6 +1149,7 @@ export class Subscriber {
 						requestId: id,
 						trackNamespace: broadcast,
 						trackName: request.name,
+						token: this.#credential(),
 					}),
 					this.#session.version,
 				);
@@ -1260,6 +1316,7 @@ export class Subscriber {
 					requestId: id,
 					subscriberPriority: toWire(fill.priority),
 					groupOrder: "ascending",
+					token: this.#credential(),
 					type: isDraft20(version)
 						? {
 								kind: "filtered",
@@ -1325,6 +1382,7 @@ export class Subscriber {
 				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
 				last: covered,
 				bound: bound === undefined ? undefined : Number(bound),
+				requireGroupEnd: isDraft23(version) && ok.largest?.group === covered,
 				version,
 			});
 			accepted.resolve(receiving);
@@ -1431,12 +1489,15 @@ export class Subscriber {
 	 * each under a Request ID of its own. The answer comes back on this stream, so one update is
 	 * in flight at a time and changes meanwhile coalesce. No draft lets an update change the
 	 * group order, so it stays as asked.
+	 *
+	 * A subscription that went out carrying the session credential renews it the same way once
+	 * it changes, since a previous-release acceptor renews only the request a token arrives on.
 	 */
 	async #runUpdates(
 		stream: RequestStream,
 		requestId: bigint,
 		producer: track.Producer,
-		sent: number,
+		{ priority: sent, token: held }: { priority: number; token: Uint8Array | undefined },
 		unanswered: Signal<number>,
 		done: Promise<unknown>,
 	): Promise<void> {
@@ -1453,13 +1514,19 @@ export class Subscriber {
 			// keeps what it last asked for until one returns, as on lite and in Rust.
 			const subscription = hooks.requested(producer).peek();
 			const wanted = toWire(rangesPolicy(subscription?.ranges ?? []).priority);
-			if (!subscription || wanted === sent || unanswered.peek() > 0) {
+			const reprice = subscription !== undefined && wanted !== sent;
+			const credential = this.#credential();
+			const renew =
+				held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
+			if ((!reprice && !renew) || unanswered.peek() > 0) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
 					disposes.push(
 						hooks.requested(producer).changed(() => resolve()),
 						unanswered.changed(() => resolve()),
 					);
+					if (held !== undefined && this.#auth)
+						disposes.push(this.#auth.sessionCredential.changed(() => resolve()));
 				});
 				await race([wake, stopped]);
 				for (const dispose of disposes) dispose();
@@ -1476,7 +1543,8 @@ export class Subscriber {
 			if (own === undefined) return;
 
 			const parameters = new Parameters();
-			parameters.subscriberPriority = wanted;
+			if (reprice) parameters.subscriberPriority = wanted;
+			if (renew) tokenIntoRequest(parameters, renew);
 			const update = new SubscribeUpdate({ requestId: own, parameters });
 			let message: Uint8Array;
 			try {
@@ -1495,8 +1563,9 @@ export class Subscriber {
 				// The publisher stopped reading; its responses decide how the track ends.
 				return;
 			}
-			sent = wanted;
-			console.debug(`subscribe update: id=${requestId} priority=${wanted}`);
+			if (reprice) sent = wanted;
+			if (renew) held = renew;
+			console.debug(`subscribe update: id=${requestId} priority=${wanted} renewed=${renew !== undefined}`);
 		}
 	}
 
@@ -1535,6 +1604,7 @@ export class Subscriber {
 				type: { kind: "relativeJoining", subscription: subscribeId, offset: 0n },
 				subscriberPriority: priority,
 				groupOrder: "ascending",
+				token: this.#credential(),
 			});
 			await Message.write(request.writer, Fetch.id, msg, version);
 			console.debug(`joining fetch: id=${fetchId} group=${join.key}`);
@@ -1599,6 +1669,7 @@ export class Subscriber {
 		binding: Binding;
 		alias: bigint;
 		priority: number;
+		token: Uint8Array | undefined;
 	}> {
 		const version = this.#session.version;
 
@@ -1627,6 +1698,7 @@ export class Subscriber {
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.
 			...joinFilter(version, start),
+			token: this.#credential(),
 		});
 		if (msg.fill) {
 			// The fill names this request and can overtake SUBSCRIBE_OK, so it waits on it here.
@@ -1756,6 +1828,7 @@ export class Subscriber {
 			binding,
 			alias: ok.trackAlias,
 			priority: msg.subscriberPriority,
+			token: msg.token,
 		};
 	}
 
@@ -1836,8 +1909,6 @@ export class Subscriber {
 					update = await PublishNamespaceUpdate.decode(framed.reader, version);
 				} catch (err) {
 					if (!(err instanceof MalformedAuthToken)) throw err;
-					// A refused update's request ID is still checked.
-					if (err.requestId !== undefined) this.#session.checkRequestId(err.requestId);
 					// Section 8.9 rejects the update, which withdraws the advertisement as any
 					// refused update does.
 					await refuseUpdate(request.writer, version, "publish_namespace", {
@@ -1847,18 +1918,11 @@ export class Subscriber {
 					request.close();
 					break;
 				}
-				this.#session.checkRequestId(update.requestId);
 
-				// The parameters exist only on a session that negotiated the extension;
-				// anywhere else they are the peer's violation.
-				if (held === undefined) {
-					if (update.update.hops !== undefined || update.update.cost !== undefined) {
-						throw new ProtocolViolation("cluster parameters on a session that negotiated none");
-					}
-				} else {
-					// A different original publisher applies in place too, as it does inline.
-					held = Cluster.apply(held, update.update);
-				}
+				// A different original publisher applies in place too, as it does inline. The
+				// parameters mean nothing on a session that negotiated no extension, so they are
+				// ignored there.
+				if (held !== undefined) held = Cluster.apply(held, update.update);
 
 				// A path that now runs through us is unusable, so give it back. The update
 				// itself is accepted, and reading continues: this stream is the

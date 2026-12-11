@@ -12,8 +12,7 @@
 # only reports, as the cut PR does: release-plz bumps Rust versions after the cut
 # lands, so a break there is expected. Feature PRs record migration in their
 # Impact section; the breaking cut writes the MIGRATE.md version sections.
-# For JS and FFI, a removed or changed line is a break, and so is a line added
-# inside an existing declaration; only new declarations are additions.
+# For JS and FFI, sh/api-diff/breaks.awk tells a break from additions.
 set -euo pipefail
 
 usage="usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]..."
@@ -51,36 +50,10 @@ row() {
     printf '\n### %s\n\n%s%s\n%s\n%s\n' "$surface" '````' "$lang" "$body" '````' >>"$details"
 }
 
-# Whether a full-context diff on stdin breaks the baseline: it removes a line,
-# which includes changing one, or adds a line inside a declaration the baseline
-# has, such as a required field on an input interface or a C struct, since a line
-# diff cannot tell which of those break callers, except an optional TypeScript
-# property (`name?: T`), which no caller must pass. A line's declaration is the
-# nearest line above it indented less, so only whole new declarations are
-# additions.
-breaks() {
-    awk '
-        /^(@@|\\)/ { next }
-        { mark = substr($0, 1, 1); line = substr($0, 2) }
-        mark == "-" { broke = 1; exit }
-        line ~ /^[[:space:]]*$/ { next }
-        {
-            match(line, /^[[:space:]]*/)
-            sibling = ""
-            while (depth && indent[depth] >= RLENGTH) { if (indent[depth] == RLENGTH) sibling = parent[depth]; depth-- }
-            optional = line ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?:/
-            # A closing bracket ends the added line it lines up with, such as an optional property'"'"'s inline object type.
-            closes = sibling == "+" && line ~ /^[[:space:]]*[]})]/
-            if (mark == "+" && depth && parent[depth] == " " && !optional && !closes) { broke = 1; exit }
-            indent[++depth] = RLENGTH
-            parent[depth] = mark
-        }
-        END { exit !broke }'
-}
-
-# Diff a baseline file against its current one, as a break, additions, or unchanged.
+# Diff a baseline file against its current one, as a break, additions, or unchanged,
+# by `lang`'s rule in breaks.awk.
 compare() {
-    local surface=$1 baseline=$2 old=$3 new=$4 body full
+    local lang=$1 surface=$2 baseline=$3 old=$4 new=$5 body full
     if [[ ! -f "$new" ]]; then
         row "$surface" "$baseline" break "(removed)"
         return
@@ -95,7 +68,7 @@ compare() {
     full=$(git diff --no-index --no-color -U"$(($(wc -l <"$old") + $(wc -l <"$new")))" "$old" "$new" | tail -n +5) || [[ $? == 1 ]]
     if [[ -z "$body" ]]; then
         row "$surface" "$baseline" unchanged
-    elif breaks <<<"$full"; then
+    elif awk -v lang="$lang" -f sh/api-diff/breaks.awk <<<"$full"; then
         row "$surface" "$baseline" break "$body"
     else
         row "$surface" "$baseline" additions "$body"
@@ -116,7 +89,7 @@ compare() {
 # one is documented again alone on both sides without it: in the shared builds, a
 # dependent that enables it would unify it in.
 rust() {
-    local name kinds lib id path index version features status log target private public dir
+    local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
     local -A released=() isolated=() isolated_released=()
     local manifest=$out/rust/baseline/Cargo.toml
@@ -157,6 +130,11 @@ rust() {
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
         features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
+        # Temporary: moq-mux 0.22.0's `fuzz` reads files its tarball lacks, so that baseline can't
+        # build with it (moq-dev/moq#10897). Delete once moq-mux 0.22.1 is published.
+        if [[ $name == moq-mux && $version == 0.22.0 ]]; then
+            features=$(jq -c 'map(select(. != "fuzz"))' <<<"$features")
+        fi
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
         if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
@@ -220,7 +198,19 @@ rust() {
             # Keep each failed lint's title and the items it failed on, with
             # paths relative to the checkout or the crates.io source.
             100)
-                row "$name" "${versions[$i]}" break "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
+                result="break"
+                # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
+                # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
+                # moq-net 0.22.2, which re-exports them too, is published.
+                # Only item-level lints fire on a crate move; member-level ones (methods,
+                # variants, fields) still read as a break. Test empty output, not `grep -q`,
+                # which exits early and lets SIGPIPE under pipefail fake a match.
+                other=$(grep -E '^--- failure ' "$log" |
+                    grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
+                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 && -z $other ]]; then
+                    result=re-exported
+                fi
+                row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
                     sed -E "/^Description:$/,/^ +impl: /d; s|$root/||g; s|[^ ]*/registry/src/[^/]+/||g")" text
                 ;;
             *)
@@ -281,7 +271,7 @@ js() {
             entry=${file%.api.md}
             surface=$name/$entry
             [[ "$entry" != index ]] || surface=$name
-            compare "$surface" "${js_versions[$name]}" "$out/js/baseline/$name/$file" "$dir/api/$file"
+            compare js "$surface" "${js_versions[$name]}" "$out/js/baseline/$name/$file" "$dir/api/$file"
         done < <(find "$out/js/baseline/$name" "$dir/api" -name '*.api.md' -printf '%f\n' 2>/dev/null | sort -u)
     done < <(printf '%s\n' "${!js_versions[@]}" | LC_ALL=C sort)
 }
@@ -290,7 +280,7 @@ ffi() {
     sh/api-diff/ffi.sh "$out/ffi"
     local surface baseline file
     while IFS=$'\t' read -r surface baseline file; do
-        compare "$surface" "$baseline" "$out/ffi/baseline/$file" "$out/ffi/current/$file"
+        compare ffi "$surface" "$baseline" "$out/ffi/baseline/$file" "$out/ffi/current/$file"
     done <"$out/ffi/surfaces.tsv"
 }
 

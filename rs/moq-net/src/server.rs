@@ -10,8 +10,7 @@ use crate::driver::Transport;
 use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
-	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
-	ALPN_LITE_07, Consume, Error, NEGOTIATED, Session, SessionError, Version, Versions,
+	ALPN_LITE, Consume, Error, Session, SessionError, Version, Versions,
 	coding::{Closing, Encode, Reader, Stream, Writer},
 	ietf, lite,
 	setup::{self, Role},
@@ -194,9 +193,14 @@ impl Server {
 	/// The configured origin pair, each tagged with the stats context so the
 	/// model attributes reads (egress) and writes (ingress) for this session.
 	/// One shared context across both halves keeps presence and viewer counts
-	/// from double-attributing.
-	fn stat_tagged_origins(&self) -> (Option<origin::Consumer>, Option<origin::Producer>) {
-		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+	/// from double-attributing. The publish side counts its subscriptions for
+	/// `allocator`'s connection, which its reservations tell apart from other readers.
+	fn stat_tagged_origins(
+		&self,
+		allocator: &crate::bandwidth::Allocator,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+		let egress = self.stats.clone().with_audience(allocator.audience());
+		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
 			.clone()
@@ -205,17 +209,24 @@ impl Server {
 	}
 
 	/// Start a lite session on an accepted transport: wire the origins, answer
-	/// with our SETUP, and return the session and its driver.
+	/// with our SETUP, and return the session and its driver. `setup_stream` is the
+	/// negotiation stream a lite-01/02 session continues on.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "private; each caller passes a different subset"
+	)]
 	fn start_lite(
 		&self,
 		runtime: Deadlines,
 		session: Transport,
 		version: lite::Version,
 		client_setup: Option<lite::AcceptedSetup>,
+		setup_stream: Option<Stream<Transport, Version>>,
 		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.stat_tagged_origins();
+		let allocator = self.allocator();
+		let (publish, subscribe) = self.stat_tagged_origins(&allocator);
 
 		// We report what the transport actually measures; a server never
 		// advertises a request Path or Role. Versions without a Setup Stream have
@@ -246,7 +257,7 @@ impl Server {
 			limits: self.limits,
 			viewers: viewers.clone(),
 			session: session.clone(),
-			setup_stream: None,
+			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
 			subscribe,
 			peer_node,
@@ -270,7 +281,7 @@ impl Server {
 				credential: start.credential,
 				estimate: Some(start.estimate),
 				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
+				bandwidth: allocator,
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
@@ -278,50 +289,13 @@ impl Server {
 		))
 	}
 
-	/// Pause a lite handshake with the client's SETUP, which only versions with a Setup
-	/// Stream carry.
-	fn lite_handshake(
-		&self,
-		runtime: Deadlines,
-		session: Transport,
-		version: lite::Version,
-		client_setup: Option<lite::AcceptedSetup>,
-	) -> Handshake {
-		let (path, role, origin, token, peer_implementation, handshake) = match client_setup {
-			// Seeded back into `start` on `ok()` so PROBE gating resolves without
-			// re-reading the (consumed) Setup Stream.
-			Some(client_setup) => (
-				client_setup.setup.path.clone(),
-				client_setup.setup.role,
-				// Lite-07 declares a Node ID where older versions declare a Hop ID.
-				(client_setup.setup.hop)
-					.or((client_setup.setup.node).and_then(|node| crate::route::node::hop(node.relay))),
-				client_setup.setup.token.clone(),
-				client_setup.setup.implementation.clone(),
-				PausedHandshake::LiteSetup {
-					session,
-					version,
-					client_setup,
-				},
-			),
-			None => (
-				None,
-				None,
-				None,
-				None,
-				None,
-				PausedHandshake::LiteBare { session, version },
-			),
-		};
+	/// Pause a handshake once the client's SETUP told us `peer`; `ok()` starts the session.
+	fn paused(&self, runtime: Deadlines, peer: Peer, auth: crate::auth::Link, handshake: PausedHandshake) -> Handshake {
 		Handshake {
-			path,
-			role,
-			origin,
-			token,
-			peer_implementation,
+			peer,
 			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
-			auth: crate::auth::Link::new(version.has_auth()),
+			auth,
 			inner: Some(RequestInner {
 				server: self.clone(),
 				runtime,
@@ -379,73 +353,6 @@ impl Server {
 			// Box before any protocol code runs, so it is compiled once rather than per transport.
 			handshake: Handshaking::new(Deadlines::new(now), Transport::new(session)),
 			park: kio::Park::default(),
-		}
-	}
-
-	/// Pause a lite-01/02 handshake once the client's SETUP picked the version; `ok()` sends
-	/// the server SETUP and starts.
-	fn negotiated_handshake(
-		&self,
-		runtime: Deadlines,
-		session: Transport,
-		stream: Stream<Transport, Version>,
-		version: lite::Version,
-		client_setup_size: usize,
-	) -> Handshake {
-		Handshake {
-			path: None,
-			role: None,
-			origin: None,
-			token: None,
-			peer_implementation: None,
-			assigned_node: crate::NodeId::random(),
-			timer: Timer::new(None),
-			// Lite 01/02 carry no AUTH.
-			auth: crate::auth::Link::new(false),
-			inner: Some(RequestInner {
-				server: self.clone(),
-				runtime,
-				handshake: PausedHandshake::Negotiated(PausedNegotiated {
-					session,
-					stream,
-					version,
-					client_setup_size,
-				}),
-			}),
-		}
-	}
-
-	/// Pause a moq-transport handshake with the client's SETUP (and its request path).
-	/// `ok()` starts the session and hands the SETUP stream back for GOAWAY.
-	fn ietf_handshake(
-		&self,
-		runtime: Deadlines,
-		session: Transport,
-		version: ietf::Version,
-		peer_setup: ietf::PeerSetup,
-	) -> Handshake {
-		let options = &peer_setup.options;
-		Handshake {
-			path: options.path.clone(),
-			role: None,
-			// A moq-transport peer only has an identity if it negotiated the MoQ
-			// Cluster extension and declared a non-zero Hop ID.
-			origin: options.declared.cluster.hop.filter(|h| *h != crate::Hop::UNKNOWN),
-			token: options.token.clone(),
-			peer_implementation: options.implementation.clone(),
-			assigned_node: crate::NodeId::random(),
-			timer: Timer::new(None),
-			// moq-transport carries no AUTH: a token rides the requests that name it.
-			auth: crate::auth::Link::ietf(),
-			inner: Some(RequestInner {
-				server: self.clone(),
-				runtime,
-				handshake: PausedHandshake::Ietf(PausedIetf {
-					session,
-					version,
-					peer_setup,
-				}),
-			}),
 		}
 	}
 }
@@ -626,39 +533,28 @@ impl Handshaking {
 						unreachable!("matched above");
 					};
 					self.step = match session.protocol() {
-						Some(alpn @ (ALPN_23 | ALPN_22 | ALPN_20 | ALPN_18)) => {
-							let version = match alpn {
-								ALPN_23 => ietf::Version::Draft23,
-								ALPN_22 => ietf::Version::Draft22,
-								ALPN_20 => ietf::Version::Draft20,
-								_ => ietf::Version::Draft18,
-							};
-							server.versions.select(Version::ietf(version)).ok_or(Error::Version)?;
-							AcceptStep::Ietf {
-								runtime,
-								session,
-								version,
-								setup: ietf::SetupAccept::new(version),
-							}
-						}
-						Some(alpn @ (ALPN_LITE_07 | ALPN_LITE_06 | ALPN_LITE_05 | ALPN_LITE_04 | ALPN_LITE_03)) => {
-							let version = match alpn {
-								ALPN_LITE_07 => lite::Version::Lite07,
-								ALPN_LITE_06 => lite::Version::Lite06,
-								ALPN_LITE_05 => lite::Version::Lite05,
-								ALPN_LITE_04 => lite::Version::Lite04,
-								_ => lite::Version::Lite03,
-							};
-							Self::lite_step(server, runtime, session, version)?
-						}
 						// No ALPN, or `moql`: negotiate moq-lite in a bidi SETUP.
 						Some(ALPN_LITE) | None => AcceptStep::Negotiate {
 							runtime,
 							session,
-							supported: server.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
+							supported: server.versions.lite().ok_or(Error::Version)?,
 							stream: None,
 						},
-						Some(p) => return Poll::Ready(Err(Error::UnknownAlpn(p.to_string()))),
+						Some(alpn) => {
+							let version = Version::pinned(alpn).ok_or_else(|| Error::UnknownAlpn(alpn.to_string()))?;
+							if !server.versions.contains(&version) {
+								return Poll::Ready(Err(Error::Version));
+							}
+							match version.0 {
+								crate::Draft::Lite(version) => Self::lite_step(runtime, session, version),
+								crate::Draft::Ietf(version) => AcceptStep::Ietf {
+									runtime,
+									session,
+									version,
+									setup: ietf::SetupAccept::new(version),
+								},
+							}
+						}
 					};
 				}
 				AcceptStep::Ietf { session, setup, .. } => {
@@ -672,7 +568,17 @@ impl Handshaking {
 					else {
 						unreachable!("matched above");
 					};
-					return Poll::Ready(Ok(server.ietf_handshake(runtime, session, version, peer_setup)));
+					return Poll::Ready(Ok(server.paused(
+						runtime,
+						Peer::ietf(&peer_setup.options),
+						// moq-transport carries no AUTH: a token rides the requests that name it.
+						crate::auth::Link::ietf(),
+						PausedHandshake::Ietf(PausedIetf {
+							session,
+							version,
+							peer_setup,
+						}),
+					)));
 				}
 				AcceptStep::Lite { session, setup, .. } => {
 					// Gate on the client's SETUP: read it before serving so the caller can
@@ -690,7 +596,16 @@ impl Handshaking {
 					else {
 						unreachable!("matched above");
 					};
-					return Poll::Ready(Ok(server.lite_handshake(runtime, session, version, client_setup)));
+					return Poll::Ready(Ok(server.paused(
+						runtime,
+						client_setup.as_ref().map(Peer::lite).unwrap_or_default(),
+						crate::auth::Link::new(version.has_auth()),
+						PausedHandshake::Lite {
+							session,
+							version,
+							client_setup,
+						},
+					)));
 				}
 				AcceptStep::Negotiate {
 					session,
@@ -719,12 +634,17 @@ impl Handshaking {
 						unreachable!("matched above");
 					};
 					if !Version::lite(version).hands_off() {
-						return Poll::Ready(Ok(server.negotiated_handshake(
+						return Poll::Ready(Ok(server.paused(
 							runtime,
-							session,
-							stream,
-							version,
-							client_setup_size,
+							Peer::default(),
+							// Lite 01/02 carry no AUTH.
+							crate::auth::Link::new(false),
+							PausedHandshake::Negotiated(PausedNegotiated {
+								session,
+								stream,
+								version,
+								client_setup_size,
+							}),
 						)));
 					}
 
@@ -772,27 +692,21 @@ impl Handshaking {
 					else {
 						unreachable!("matched above");
 					};
-					self.step = Self::lite_step(server, runtime, session, version)?;
+					self.step = Self::lite_step(runtime, session, version);
 				}
 				AcceptStep::Done => panic!("handshake polled after it resolved"),
 			}
 		}
 	}
 
-	/// The step that reads a lite client's SETUP, refusing a version the server doesn't speak.
-	fn lite_step(
-		server: &Server,
-		runtime: Deadlines,
-		session: Transport,
-		version: lite::Version,
-	) -> Result<AcceptStep, Error> {
-		server.versions.select(Version::lite(version)).ok_or(Error::Version)?;
-		Ok(AcceptStep::Lite {
+	/// The step that reads a lite client's SETUP, for a version the server speaks.
+	fn lite_step(runtime: Deadlines, session: Transport, version: lite::Version) -> AcceptStep {
+		AcceptStep::Lite {
 			runtime,
 			session,
 			version,
 			setup: version.has_setup_stream().then(|| lite::SetupAccept::new(version)),
-		})
+		}
 	}
 }
 
@@ -804,11 +718,7 @@ impl Handshaking {
 /// [`close`](Self::close) to reject it. Modeled on the WebTransport `Request` in
 /// moq-tokio.
 pub struct Handshake {
-	path: Option<String>,
-	role: Option<Role>,
-	origin: Option<crate::Hop>,
-	token: Option<setup::Token>,
-	peer_implementation: Option<String>,
+	peer: Peer,
 	/// The node id this end assigns the peer: what its routes are attributed to, and the
 	/// identity split horizon uses when the peer declares none on the wire; it never enters
 	/// a hop chain. Fresh per request unless the caller overrides it
@@ -823,6 +733,44 @@ pub struct Handshake {
 	inner: Option<RequestInner>,
 }
 
+/// What the client's SETUP told us, which only versions with a SETUP carry.
+#[derive(Default)]
+struct Peer {
+	path: Option<String>,
+	role: Option<Role>,
+	origin: Option<crate::Hop>,
+	token: Option<setup::Token>,
+	implementation: Option<String>,
+}
+
+impl Peer {
+	/// A moq-lite-05+ client's Setup Stream.
+	fn lite(client_setup: &lite::AcceptedSetup) -> Self {
+		let setup = &client_setup.setup;
+		Self {
+			path: setup.path.clone(),
+			role: setup.role,
+			// Lite-07 declares a Node ID where older versions declare a Hop ID.
+			origin: setup.hop.or(setup.node.and_then(|node| crate::route::hop(node.relay))),
+			token: setup.token.clone(),
+			implementation: setup.implementation.clone(),
+		}
+	}
+
+	/// A moq-transport client's SETUP.
+	fn ietf(options: &ietf::SetupOptions) -> Self {
+		Self {
+			path: options.path.clone(),
+			role: None,
+			// A moq-transport peer only has an identity if it negotiated the MoQ
+			// Cluster extension and declared a non-zero Hop ID.
+			origin: options.declared.cluster.hop.filter(|h| *h != crate::Hop::UNKNOWN),
+			token: options.token.clone(),
+			implementation: options.implementation.clone(),
+		}
+	}
+}
+
 /// The parts of a [`Handshake`] consumed by [`Handshake::ok`] / [`Handshake::close`].
 struct RequestInner {
 	server: Server,
@@ -834,17 +782,13 @@ struct RequestInner {
 /// The handshake state captured at the pause point. Every variant defers its
 /// session start to [`Handshake::ok`] so origins set on the handshake still apply.
 enum PausedHandshake {
-	/// moq-lite 03/04: no Setup Stream.
-	LiteBare {
+	/// moq-lite 03+: the client's Setup Stream has been read, or `None` on 03/04, which
+	/// have none. `ok()` starts the session, seeding the SETUP back so PROBE gating resolves
+	/// without re-reading the (consumed) Setup Stream.
+	Lite {
 		session: Transport,
 		version: lite::Version,
-	},
-	/// moq-lite 05+: the client's Setup Stream has been read. `ok()` starts the
-	/// session, seeding the SETUP back so PROBE gating resolves.
-	LiteSetup {
-		session: Transport,
-		version: lite::Version,
-		client_setup: lite::AcceptedSetup,
+		client_setup: Option<lite::AcceptedSetup>,
 	},
 	Ietf(PausedIetf),
 	Negotiated(PausedNegotiated),
@@ -874,7 +818,8 @@ impl PausedIetf {
 			peer_setup,
 		} = self;
 		server.stats.control(stats::Message::Session, peer_setup.size, true);
-		let (publish, subscribe) = server.stat_tagged_origins();
+		let allocator = server.allocator();
+		let (publish, subscribe) = server.stat_tagged_origins(&allocator);
 		let peer_implementation = setup::PeerImplementation::known(peer_setup.options.implementation);
 
 		// The client's SETUP was read at the pause; hand the stream back
@@ -917,7 +862,7 @@ impl PausedIetf {
 				credential: None,
 				estimate: None,
 				peer_target: None,
-				bandwidth: server.allocator(),
+				bandwidth: allocator,
 				viewers: Default::default(),
 				peer_implementation,
 				datagrams_unrouted: None,
@@ -938,14 +883,8 @@ struct PausedNegotiated {
 
 impl PausedNegotiated {
 	/// Buffer the server SETUP, counting the client's under the final stats. The returned
-	/// reply sends it and starts the session.
-	fn reply(
-		self,
-		server: Server,
-		runtime: Deadlines,
-		peer_node: crate::NodeId,
-		auth: crate::auth::Link,
-	) -> Result<NegotiatedReply, Error> {
+	/// start sends it and starts the session.
+	fn reply(self, server: Server, runtime: Deadlines) -> Result<NegotiatedStart, Error> {
 		let Self {
 			session,
 			stream,
@@ -954,108 +893,29 @@ impl PausedNegotiated {
 		} = self;
 		let mut stream = stream.with_stats(&server.stats);
 		server.stats.control(stats::Message::Session, client_setup_size, true);
-		let (publish, subscribe) = server.stat_tagged_origins();
 
 		stream.writer.buffer(&setup::Server {
 			version: Version::lite(version).into(),
 			parameters: lite::Parameters::default().encode_bytes(version)?,
 		})?;
-		Ok(NegotiatedReply(Some(NegotiatedStart {
+		Ok(NegotiatedStart {
 			server,
 			runtime,
 			session,
 			stream,
 			version,
-			peer_node,
-			auth,
-			publish,
-			subscribe,
-		})))
+		})
 	}
 }
 
-/// A negotiated client's server SETUP on its way out. Dropped before it lands, it resets the
-/// negotiation stream.
-struct NegotiatedReply(Option<NegotiatedStart>);
-
-impl NegotiatedReply {
-	/// The started session, once the server SETUP has hit the stream.
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(Session, crate::Driver), Error>> {
-		let start = self.0.as_mut().expect("reply polled after it resolved");
-		let flushed = ready!(start.stream.writer.poll_flush(waiter));
-		let start = self.0.take().expect("checked above");
-		Poll::Ready(flushed.and_then(|()| start.start()))
-	}
-}
-
-/// What a negotiated session starts with, held while its server SETUP flushes.
+/// What a negotiated session starts with, held while its server SETUP flushes. Dropped before
+/// it lands, it resets the negotiation stream.
 struct NegotiatedStart {
 	server: Server,
 	runtime: Deadlines,
 	session: Transport,
 	stream: Stream<Transport, Version>,
 	version: lite::Version,
-	peer_node: crate::NodeId,
-	auth: crate::auth::Link,
-	publish: Option<origin::Consumer>,
-	subscribe: Option<origin::Producer>,
-}
-
-impl NegotiatedStart {
-	fn start(self) -> Result<(Session, crate::Driver), Error> {
-		let Self {
-			server,
-			runtime,
-			session,
-			stream,
-			version,
-			peer_node,
-			auth,
-			publish,
-			subscribe,
-		} = self;
-		let stream = stream.with_version(version);
-		// Pre-lite-05: no Setup Stream, so nothing to advertise or seed.
-		// One registry, which the subscriber sends and the session hands out.
-		let viewers = crate::bandwidth::Viewers::default();
-		let start = lite::start(lite::Config {
-			runtime: runtime.clone(),
-			stats: server.stats.clone(),
-			client: false,
-			limits: server.limits,
-			viewers: viewers.clone(),
-			session: session.clone(),
-			setup_stream: Some(stream),
-			publish,
-			subscribe,
-			peer_node,
-			version,
-			our_setup: lite::Setup::default(),
-			peer_setup: None,
-			auth,
-		})?;
-
-		Ok(Session::new(
-			runtime,
-			session,
-			version.into(),
-			start.recv_bandwidth,
-			crate::driver::Protocol::Lite(Box::new(start.driver)),
-			crate::session::Handles {
-				peer_node,
-				stats: server.stats.clone(),
-				goaway: start.goaway,
-				auth: start.auth,
-				credential: start.credential,
-				estimate: Some(start.estimate),
-				peer_target: Some(start.peer_target),
-				bandwidth: server.allocator(),
-				viewers,
-				peer_implementation: start.peer_implementation,
-				datagrams_unrouted: start.datagrams_unrouted,
-			},
-		))
-	}
 }
 
 impl Handshake {
@@ -1066,7 +926,7 @@ impl Handshake {
 	/// wire distinction isn't surfaced. Populated for moq-lite-05 and newer,
 	/// and every moq-transport draft we speak. See the note on [`Server::handshake`].
 	pub fn path(&self) -> &str {
-		self.path.as_deref().unwrap_or("")
+		self.peer.path.as_deref().unwrap_or("")
 	}
 
 	/// The single [`Role`] the client advertised in its SETUP, or `None` for a
@@ -1078,7 +938,7 @@ impl Handshake {
 	/// (the client may publish and subscribe), so authorize on what the token grants.
 	/// See the note on [`Server::handshake`].
 	pub fn role(&self) -> Option<Role> {
-		self.role
+		self.peer.role
 	}
 
 	/// Returns the Node ID the peer declared for itself, when the negotiated protocol
@@ -1096,7 +956,7 @@ impl Handshake {
 	/// correlation hint rather than an authenticated identity: authorize on the token or
 	/// client certificate.
 	pub fn declared_node(&self) -> Option<crate::NodeId> {
-		self.origin.and_then(|hop| crate::NodeId::new(hop.id()))
+		self.peer.origin.and_then(|hop| crate::NodeId::new(hop.id()))
 	}
 
 	/// The implementation the client advertised in its SETUP, such as `moq-net-rs/0.3.10`.
@@ -1105,7 +965,7 @@ impl Handshake {
 	/// which in practice means it predates the parameter. Peer-controlled: use it for
 	/// logs and rollout counts, never to authorize.
 	pub fn peer_implementation(&self) -> Option<&str> {
-		self.peer_implementation.as_deref()
+		self.peer.implementation.as_deref()
 	}
 
 	/// The session's auth handle, the same one [`Session::auth`] returns once accepted.
@@ -1137,7 +997,7 @@ impl Handshake {
 	/// Older moq-lite versions carry none, so they return `None`. The transport has not
 	/// verified it: authorize on it the way you would a URL token.
 	pub fn token(&self) -> Option<&setup::Token> {
-		self.token.as_ref()
+		self.peer.token.as_ref()
 	}
 
 	/// Publish to the connected client. Overrides any value from the [`Server`]
@@ -1256,12 +1116,7 @@ impl RequestInner {
 /// server SETUP. Dropped before it resolves, it refuses the session as the deadline does.
 // Fields drop in order: the reply before the guard refuses, and the handshake last.
 struct Answer {
-	/// What starts the session, taken by the first poll; `None` when the deadline already
-	/// refused it.
-	start: Option<(Server, Deadlines, PausedHandshake)>,
-	/// A negotiated client's server SETUP on its way out. Boxed so the bidi SETUP write of
-	/// these old versions doesn't size every caller's handshake.
-	reply: Option<Box<NegotiatedReply>>,
+	step: AnswerStep,
 	/// The accept deadline.
 	timer: Timer,
 	unanswered: Unanswered,
@@ -1269,44 +1124,58 @@ struct Answer {
 	handshake: Handshake,
 }
 
+/// Where [`Answer`] waits.
+#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+enum AnswerStep {
+	/// Not polled yet: what starts the session.
+	Start {
+		server: Server,
+		runtime: Deadlines,
+		paused: PausedHandshake,
+	},
+	/// A negotiated client's server SETUP on its way out. Boxed so the bidi SETUP write of
+	/// these old versions doesn't size every caller's handshake.
+	Reply(Box<NegotiatedStart>),
+	/// Resolved, or refused by the deadline before `ok`.
+	Done,
+}
+
 impl Answer {
 	fn new(mut handshake: Handshake) -> Self {
 		let timer = std::mem::replace(&mut handshake.timer, Timer::new(None));
-		let Some(RequestInner {
-			server,
-			runtime,
-			handshake: paused,
-		}) = handshake.inner.take()
-		else {
-			return Self {
-				start: None,
-				reply: None,
-				timer,
-				unanswered: Unanswered(None),
-				handshake,
-			};
+		let (step, unanswered) = match handshake.inner.take() {
+			Some(RequestInner {
+				server,
+				runtime,
+				handshake: paused,
+			}) => {
+				let (session, version) = paused.transport();
+				let unanswered = Unanswered(Some((session, version, server.stats.clone())));
+				(
+					AnswerStep::Start {
+						server,
+						runtime,
+						paused,
+					},
+					unanswered,
+				)
+			}
+			None => (AnswerStep::Done, Unanswered(None)),
 		};
-		let stats = server.stats.clone();
-		let (session, version) = paused.transport();
 		Self {
-			start: Some((server, runtime, paused)),
-			reply: None,
+			step,
 			timer,
-			unanswered: Unanswered(Some((session, version, stats))),
+			unanswered,
 			handshake,
 		}
 	}
 
 	/// The started session, or why it failed.
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(Session, crate::Driver), Error>> {
-		let res = ready!(self.poll_reply(waiter));
-		// Release the reply before the guard closes over a deadline.
-		self.reply = None;
+		let res = ready!(self.poll_step(waiter));
+		// Release the reply before the guard closes over a failure.
+		self.step = AnswerStep::Done;
 		self.timer = Timer::new(None);
-		let Some(res) = res else {
-			drop(std::mem::replace(&mut self.unanswered, Unanswered(None)));
-			return Poll::Ready(Err(Error::Timeout));
-		};
 		match &res {
 			Ok(_) => self.unanswered.answered(),
 			Err(err) => self.unanswered.refuse(err),
@@ -1314,51 +1183,77 @@ impl Answer {
 		Poll::Ready(res)
 	}
 
-	/// The reply's outcome, or `None` once the deadline passed first.
-	fn poll_reply(&mut self, waiter: &kio::Waiter) -> Poll<Option<Result<(Session, crate::Driver), Error>>> {
-		if let Some((server, runtime, paused)) = self.start.take() {
-			// Admission ran out the deadline: refuse rather than start.
-			if self.timer.poll(waiter).is_ready() {
-				return Poll::Ready(None);
-			}
-			if let Err(err) = open_window(&server, &paused) {
-				return Poll::Ready(Some(Err(err)));
-			}
-			let peer_node = self.handshake.assigned_node;
-			let auth = self.handshake.auth.clone();
-			let started = match paused {
-				PausedHandshake::LiteBare { session, version } => {
-					server.start_lite(runtime, session, version, None, peer_node, auth)
-				}
-				PausedHandshake::LiteSetup {
-					session,
-					version,
-					client_setup,
-				} => {
-					server.stats.control(stats::Message::Session, client_setup.size, true);
-					server.start_lite(runtime, session, version, Some(client_setup), peer_node, auth)
-				}
-				PausedHandshake::Ietf(paused) => paused.ok(server, runtime, peer_node, auth),
-				PausedHandshake::Negotiated(paused) => match paused.reply(server, runtime, peer_node, auth) {
-					Ok(reply) => {
-						self.reply = Some(Box::new(reply));
-						return self.poll_reply(waiter);
+	/// The started session, or why it failed: [`Error::Timeout`] once the deadline passed first.
+	fn poll_step(&mut self, waiter: &kio::Waiter) -> Poll<Result<(Session, crate::Driver), Error>> {
+		loop {
+			match &mut self.step {
+				AnswerStep::Start { .. } => {
+					let AnswerStep::Start {
+						server,
+						runtime,
+						paused,
+					} = std::mem::replace(&mut self.step, AnswerStep::Done)
+					else {
+						unreachable!("matched above");
+					};
+					// Admission ran out the deadline: refuse rather than start.
+					if self.timer.poll(waiter).is_ready() {
+						return Poll::Ready(Err(Error::Timeout));
 					}
-					Err(err) => Err(err),
-				},
-			};
-			return Poll::Ready(Some(started));
+					open_window(&server, &paused)?;
+					let peer_node = self.handshake.assigned_node;
+					let auth = self.handshake.auth.clone();
+					let started = match paused {
+						PausedHandshake::Negotiated(paused) => {
+							self.step = AnswerStep::Reply(Box::new(paused.reply(server, runtime)?));
+							continue;
+						}
+						PausedHandshake::Lite {
+							session,
+							version,
+							client_setup,
+						} => {
+							if let Some(client_setup) = &client_setup {
+								server.stats.control(stats::Message::Session, client_setup.size, true);
+							}
+							server.start_lite(runtime, session, version, client_setup, None, peer_node, auth)
+						}
+						PausedHandshake::Ietf(paused) => paused.ok(server, runtime, peer_node, auth),
+					};
+					return Poll::Ready(started);
+				}
+				AnswerStep::Reply(start) => {
+					// The reply is polled first, so one that is ready wins even past the deadline.
+					let Poll::Ready(flushed) = start.stream.writer.poll_flush(waiter) else {
+						ready!(self.timer.poll(waiter));
+						return Poll::Ready(Err(Error::Timeout));
+					};
+					flushed?;
+					let AnswerStep::Reply(start) = std::mem::replace(&mut self.step, AnswerStep::Done) else {
+						unreachable!("matched above");
+					};
+					let NegotiatedStart {
+						server,
+						runtime,
+						session,
+						stream,
+						version,
+					} = *start;
+					let peer_node = self.handshake.assigned_node;
+					let auth = self.handshake.auth.clone();
+					return Poll::Ready(server.start_lite(
+						runtime,
+						session,
+						version,
+						None,
+						Some(stream),
+						peer_node,
+						auth,
+					));
+				}
+				AnswerStep::Done => return Poll::Ready(Err(Error::Timeout)),
+			}
 		}
-		// Neither a start nor a reply: the deadline refused the request before `ok`.
-		let Some(reply) = self.reply.as_mut() else {
-			return Poll::Ready(None);
-		};
-		// The reply is polled first, so one that is ready wins even past the deadline.
-		if let Poll::Ready(res) = reply.poll(waiter) {
-			return Poll::Ready(Some(res));
-		}
-		ready!(self.timer.poll(waiter));
-		Poll::Ready(None)
 	}
 }
 
@@ -1368,9 +1263,8 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 	let Some(window) = server.receive_window else {
 		return Ok(());
 	};
-	let limits = crate::transport::Limits {
-		receive_window: Some(window),
-	};
+	let mut limits = crate::transport::Limits::default();
+	limits.receive_window = Some(window);
 	match paused.transport().0.set_limits(limits) {
 		Ok(()) | Err(crate::transport::LimitsError::Unsupported) => Ok(()),
 		Err(err) => Err(Error::Transport(err.to_string())),
@@ -1398,10 +1292,7 @@ impl Unanswered {
 
 impl Drop for Unanswered {
 	fn drop(&mut self) {
-		if let Some((mut session, version, stats)) = self.0.take() {
-			close(&mut session, &Error::Timeout, Some(version));
-			stats.end(&Error::Timeout);
-		}
+		self.refuse(&Error::Timeout);
 	}
 }
 
@@ -1409,9 +1300,7 @@ impl PausedHandshake {
 	/// The transport, and the version whose codes close it.
 	fn transport(&self) -> (Transport, Version) {
 		match self {
-			Self::LiteBare { session, version } | Self::LiteSetup { session, version, .. } => {
-				(session.clone(), (*version).into())
-			}
+			Self::Lite { session, version, .. } => (session.clone(), (*version).into()),
 			Self::Ietf(paused) => (paused.session.clone(), paused.version.into()),
 			Self::Negotiated(paused) => (paused.session.clone(), paused.version.into()),
 		}
@@ -1437,862 +1326,4 @@ impl Drop for Handshake {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::Hop;
-	use crate::model::ProduceTest;
-	use std::{
-		collections::VecDeque,
-		sync::{Arc, Mutex},
-	};
-
-	use crate::ALPN_LITE_05;
-	use bytes::Bytes;
-
-	fn occurrences(log: &crate::lite::test_transport::Log, needle: &[u8]) -> usize {
-		let writes = log.writes.lock().unwrap();
-		writes.windows(needle.len()).filter(|window| *window == needle).count()
-	}
-
-	#[derive(Debug, Clone, Default)]
-	struct FakeError;
-	impl std::fmt::Display for FakeError {
-		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-			write!(f, "fake transport error")
-		}
-	}
-	impl std::error::Error for FakeError {}
-	impl crate::transport::Error for FakeError {
-		fn session_error(&self) -> Option<(u32, String)> {
-			Some((0, "closed".to_string()))
-		}
-	}
-
-	/// A session that replays a queue of streams (each a `Vec<u8>`) in order from
-	/// `accept_uni` and `accept_bi`, and records the code it was closed with; everything
-	/// else is inert.
-	#[derive(Clone)]
-	struct FakeSession {
-		address: crate::transport::Address,
-		protocol: Option<&'static str>,
-		uni: Arc<Mutex<VecDeque<Vec<u8>>>>,
-		bi: Arc<Mutex<VecDeque<Vec<u8>>>>,
-		closed: Arc<Mutex<Option<u32>>>,
-		stops: Arc<Mutex<Vec<u32>>>,
-		/// The peer grants no credit, so nothing this side writes is ever taken.
-		withheld: bool,
-		/// The receive window `set_limits` opened, or why it refused, or `None` when the
-		/// transport cannot change it.
-		window: Option<Opened>,
-	}
-
-	/// The window a transport opened, or why it refused.
-	type Opened = Arc<Mutex<Result<Option<std::num::NonZeroU64>, String>>>;
-
-	impl FakeSession {
-		fn new(protocol: &'static str, uni: impl IntoIterator<Item = Vec<u8>>) -> Self {
-			Self {
-				address: crate::transport::Address::Setup,
-				protocol: Some(protocol),
-				uni: Arc::new(Mutex::new(uni.into_iter().collect())),
-				bi: Default::default(),
-				closed: Default::default(),
-				stops: Default::default(),
-				withheld: false,
-				window: None,
-			}
-		}
-
-		/// A transport that can change its receive window, or refuses with `refusal`.
-		fn widening(mut self, refusal: Option<&str>) -> Self {
-			let state = match refusal {
-				Some(reason) => Err(reason.to_string()),
-				None => Ok(None),
-			};
-			self.window = Some(Arc::new(Mutex::new(state)));
-			self
-		}
-
-		/// The receive window `set_limits` opened.
-		fn window(&self) -> Option<std::num::NonZeroU64> {
-			let window = self.window.as_ref().expect("a widening transport");
-			window.lock().unwrap().clone().expect("limits accepted")
-		}
-
-		fn withholding_credit(mut self) -> Self {
-			self.withheld = true;
-			self
-		}
-
-		fn with_bi(self, bi: Vec<u8>) -> Self {
-			self.bi.lock().unwrap().push_back(bi);
-			self
-		}
-
-		fn close_code(&self) -> Option<u32> {
-			*self.closed.lock().unwrap()
-		}
-	}
-
-	impl crate::transport::poll::Session for FakeSession {
-		type SendStream = FakeSend;
-		type RecvStream = FakeRecv;
-		type Error = FakeError;
-
-		fn poll_accept_uni(&self, _waiter: &kio::Waiter) -> std::task::Poll<Result<Self::RecvStream, Self::Error>> {
-			match self.uni.lock().unwrap().pop_front() {
-				Some(data) => std::task::Poll::Ready(Ok(crate::transport::poll::Buffered::new(FakeChunks {
-					data: data.into(),
-					stops: self.stops.clone(),
-				}))),
-				None if self.close_code().is_some() => std::task::Poll::Ready(Err(FakeError)),
-				None => std::task::Poll::Pending,
-			}
-		}
-		fn poll_accept_bi(
-			&self,
-			_waiter: &kio::Waiter,
-		) -> std::task::Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
-			match self.bi.lock().unwrap().pop_front() {
-				Some(data) => std::task::Poll::Ready(Ok((
-					FakeSend {
-						withheld: self.withheld,
-					},
-					crate::transport::poll::Buffered::new(FakeChunks {
-						data: data.into(),
-						stops: self.stops.clone(),
-					}),
-				))),
-				None => std::task::Poll::Pending,
-			}
-		}
-		fn poll_open_bi(
-			&self,
-			_waiter: &kio::Waiter,
-			_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
-		) -> std::task::Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
-			std::task::Poll::Pending
-		}
-
-		fn poll_open_uni(
-			&self,
-			_waiter: &kio::Waiter,
-			_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
-		) -> std::task::Poll<Result<Self::SendStream, Self::Error>> {
-			std::task::Poll::Pending
-		}
-		fn set_limits(&self, limits: crate::transport::Limits) -> Result<(), crate::transport::LimitsError> {
-			let Some(window) = &self.window else {
-				return Err(crate::transport::LimitsError::Unsupported);
-			};
-			let mut window = window.lock().unwrap();
-			match &mut *window {
-				Ok(opened) => {
-					*opened = limits.receive_window;
-					Ok(())
-				}
-				Err(reason) => Err(crate::transport::LimitsError::Refused(reason.clone())),
-			}
-		}
-		fn send_group(&self, _: i64) -> Option<crate::transport::poll::Ungrouped> {
-			None
-		}
-
-		fn send_datagram(
-			&self,
-			_: Bytes,
-			_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
-		) -> Result<(), Self::Error> {
-			Ok(())
-		}
-		fn poll_recv_datagram(&self, _waiter: &kio::Waiter) -> std::task::Poll<Result<Bytes, Self::Error>> {
-			std::task::Poll::Pending
-		}
-		fn max_datagram_size(&self) -> usize {
-			1200
-		}
-		fn address(&self) -> crate::transport::Address {
-			self.address
-		}
-		fn protocol(&self) -> Option<&str> {
-			self.protocol
-		}
-		fn close(&self, code: u32, _reason: &str) {
-			self.closed.lock().unwrap().get_or_insert(code);
-		}
-		fn poll_closed(&self, _waiter: &kio::Waiter) -> std::task::Poll<Self::Error> {
-			std::task::Poll::Pending
-		}
-	}
-
-	#[derive(Clone, Default)]
-	struct FakeSend {
-		withheld: bool,
-	}
-	impl crate::transport::poll::SendStream for FakeSend {
-		type Error = FakeError;
-		type Group = crate::transport::poll::Ungrouped;
-		type Offset = ();
-
-		fn offset(&self) -> Self::Offset {}
-		fn poll_write(&mut self, _waiter: &kio::Waiter, buf: &[u8]) -> std::task::Poll<Result<usize, Self::Error>> {
-			match self.withheld {
-				true => std::task::Poll::Pending,
-				false => std::task::Poll::Ready(Ok(buf.len())),
-			}
-		}
-		fn set_priority(&mut self, _order: i64) {}
-		fn set_group(&mut self, group: &Self::Group) {
-			match *group {}
-		}
-
-		fn finish(&mut self) -> Result<(), Self::Error> {
-			Ok(())
-		}
-		fn reset(&mut self, _code: u32) {}
-		fn reset_at(&mut self, _offset: &(), _code: u32) {}
-		fn poll_closed(&self, _waiter: &kio::Waiter) -> std::task::Poll<Result<(), Self::Error>> {
-			std::task::Poll::Ready(Ok(()))
-		}
-	}
-
-	type FakeRecv = crate::transport::poll::Buffered<FakeChunks>;
-
-	struct FakeChunks {
-		data: VecDeque<u8>,
-		stops: Arc<Mutex<Vec<u32>>>,
-	}
-	impl crate::transport::poll::Chunks for FakeChunks {
-		type Error = FakeError;
-		fn poll_read_chunk(
-			&mut self,
-			_waiter: &kio::Waiter,
-			max: usize,
-		) -> std::task::Poll<Result<Option<Bytes>, Self::Error>> {
-			if self.data.is_empty() {
-				return std::task::Poll::Ready(Ok(None));
-			}
-			let size = max.min(self.data.len());
-			std::task::Poll::Ready(Ok(Some(self.data.drain(..size).collect())))
-		}
-		fn stop(&mut self, code: u32) {
-			self.stops.lock().unwrap().push(code);
-		}
-	}
-
-	/// Encode a lite-05 Setup Stream: the `DataType::Setup` tag then the SETUP message.
-	fn lite05_setup(path: Option<&str>, role: Option<Role>, hop: Option<Hop>) -> Vec<u8> {
-		let v = lite::Version::Lite05;
-		let mut buf = Vec::new();
-		lite::DataType::Setup
-			.encode(&mut crate::coding::Encoder::new(&mut buf, v.into()), v)
-			.unwrap();
-		lite::Setup {
-			probe: lite::ProbeLevel::None,
-			path: path.map(str::to_string),
-			role,
-			cost: None,
-			hop,
-			node: None,
-			token: None,
-			ietf: false,
-			implementation: None,
-		}
-		.encode(&mut crate::coding::Encoder::new(&mut buf, v.into()), v)
-		.unwrap();
-		buf
-	}
-
-	/// Encode a moq-transport Setup Stream: the unified SETUP message, whose parameters
-	/// carry the request path the same way lite-05's does.
-	fn ietf_setup(version: ietf::Version, path: Option<&str>) -> Vec<u8> {
-		let mut params = ietf::Parameters::default();
-		if let Some(path) = path {
-			params.set_bytes(ietf::ParameterBytes::Path, path.as_bytes().to_vec());
-		}
-		ietf_setup_with(version, params)
-	}
-
-	fn ietf_setup_with(version: ietf::Version, params: ietf::Parameters) -> Vec<u8> {
-		let parameters = params.encode_bytes(version).unwrap();
-
-		let mut buf = Vec::new();
-		setup::Setup { parameters }
-			.encode(
-				&mut crate::coding::Encoder::new(&mut buf, (crate::Version::ietf(version)).into()),
-				crate::Version::ietf(version),
-			)
-			.unwrap();
-		buf
-	}
-
-	/// A moq-lite-02 CLIENT_SETUP, sent on the bidi stream the `moql` ALPN negotiates over.
-	fn moql_setup() -> Vec<u8> {
-		let version = crate::Version::lite(lite::Version::Lite02);
-		let mut buf = Vec::new();
-		setup::Client {
-			versions: crate::coding::Versions::from([version.into()]),
-			parameters: Bytes::new(),
-		}
-		.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
-		.unwrap();
-		buf
-	}
-
-	fn setup_token() -> setup::Token {
-		setup::Token {
-			kind: setup::Token::OUT_OF_BAND,
-			value: vec![0x00, 0xff, b'j', b'w', b't'],
-		}
-	}
-
-	fn token_params(version: ietf::Version) -> ietf::Parameters {
-		let mut params = ietf::Parameters::default();
-		ietf::token::into_setup(&mut params, &setup_token(), version).unwrap();
-		params
-	}
-
-	/// An acceptor taken with `Handshake::requests()` BEFORE `ok()` must govern the
-	/// session the driver then runs, through the REAL accept path (`handshake` -> `ok`).
-	/// Its auth link routes a request token to that pre-ok consumer after `ok()`, instead of
-	/// falling to the `Unsupported` default, and granting admits.
-	/// A QUIC server has no other point to install the verifier.
-	#[kio::test]
-	async fn a_pre_ok_verifier_governs_the_session() {
-		let cases = [(
-			FakeSession::new(ALPN_18, [ietf_setup(ietf::Version::Draft18, Some("room/alice"))]),
-			ietf::Version::Draft18,
-		)];
-
-		for (session, version) in cases {
-			let mut request = Server::new()
-				.handshake(kio::clock::now(), session)
-				.await
-				.unwrap_or_else(|e| panic!("accept at {version:?}: {e}"));
-
-			// Install the verifier before ok(), as a QUIC server must.
-			let mut requests = request.requests();
-			let auth = request.auth.clone();
-			let (_net_session, _driver) = request.ok().await.unwrap_or_else(|e| panic!("ok at {version:?}: {e}"));
-
-			// The same link passed to the driver must still reach the pre-ok consumer.
-			let verdict = auth.verify_request(
-				crate::setup::Token {
-					kind: crate::setup::Token::OUT_OF_BAND,
-					value: b"jwt".to_vec(),
-				},
-				None,
-			);
-			let received = requests.next().await.expect("the pre-ok consumer receives the request");
-			assert_eq!(received.token().as_ref(), b"jwt", "{version:?}");
-			let _issued = received.accept(crate::auth::Grant::all());
-			assert!(verdict.grant().await.is_ok(), "granting admits at {version:?}");
-		}
-	}
-
-	/// An accepted session reserves into the registry the server was given, so one
-	/// allocator spans every session a server accepts, as a client's spans its dials.
-	#[kio::test]
-	async fn an_accepted_session_shares_the_servers_allocator() {
-		let allocator = crate::bandwidth::Allocator::default();
-		let mut target = allocator.target();
-		let session = FakeSession::new(ALPN_18, [ietf_setup(ietf::Version::Draft18, None)]);
-		let request = Server::new()
-			.with_allocator(allocator.clone())
-			.handshake(kio::clock::now(), session)
-			.await
-			.expect("accept");
-		let (session, _driver) = request.ok().await.expect("ok");
-
-		let broadcast = crate::broadcast::Info::default().produce();
-		let track = broadcast.create_track("t", crate::track::Info::timed()).unwrap();
-		let _reserved = session
-			.allocator()
-			.reserve(&track.demand(), crate::bandwidth::Rate::from_bps(1_000_000));
-		assert_eq!(
-			target.poll_changed(&kio::Waiter::noop()),
-			std::task::Poll::Ready(crate::bandwidth::Rate::from_bps(1_000_000))
-		);
-	}
-
-	/// A peer that never takes the SETUP reply is refused at the handshake's deadline
-	/// with the timeout code, and the session's stats count it.
-	#[kio::test]
-	async fn a_reply_the_peer_never_takes_fails_at_the_deadline() {
-		let registry = stats::Registry::new(Default::default());
-		let version = Version::lite(lite::Version::Lite02);
-		let session = FakeSession::new(ALPN_LITE, [])
-			.with_bi(moql_setup())
-			.withholding_credit();
-		let start = kio::clock::now();
-		let deadline = start.saturating_add(DEFAULT_TIMEOUT);
-		let request = Server::new()
-			.handshake(start, session.clone())
-			.await
-			.unwrap()
-			.with_stats(
-				registry
-					.tier(Default::default())
-					.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
-			);
-		let Err(err) = request.ok().await else {
-			panic!("a reply the peer never took completed");
-		};
-		assert!(matches!(err, Error::Timeout), "{err:?}");
-		assert_eq!(kio::clock::now(), deadline);
-		assert_eq!(session.close_code(), Some(version.session_code(&SessionError::Timeout)));
-		let failed = registry.snapshot().sessions()[0].1.sessions_failed;
-		assert_eq!(failed.count(stats::Failure::Application), 1, "{failed:?}");
-	}
-
-	/// A client that never sends its SETUP is refused at the accept deadline with the timeout
-	/// code, which its version can't pick yet. The deadline is the one the caller handed over,
-	/// as after a transport handshake that started the clock.
-	#[kio::test]
-	async fn a_setup_that_never_arrives_fails_at_the_deadline() {
-		for session in [
-			FakeSession::new(ALPN_22, []),
-			FakeSession::new(ALPN_LITE_05, []),
-			FakeSession::new(ALPN_LITE, []),
-		] {
-			let deadline = kio::clock::now().saturating_add(std::time::Duration::from_secs(3));
-			let accept = Server::new()
-				.handshake(kio::clock::now(), session.clone())
-				.with_deadline(Some(deadline));
-			let Err(err) = accept.await else {
-				panic!("{:?}: accepted without a SETUP", session.protocol);
-			};
-			assert!(matches!(err, Error::Timeout), "{err:?}");
-			assert_eq!(kio::clock::now(), deadline);
-			assert_eq!(session.close_code(), Some(SessionError::Timeout.to_code()));
-		}
-	}
-
-	/// An admission decision that never comes is refused at the deadline the accept started,
-	/// counted in the session's stats, and `ok` after it fails rather than starting.
-	#[kio::test]
-	async fn an_admission_past_the_deadline_is_refused() {
-		let registry = stats::Registry::new(Default::default());
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("room"), None, None)]);
-		let start = kio::clock::now();
-		let mut request = Server::new()
-			.with_timeout(Some(std::time::Duration::from_secs(5)))
-			.handshake(start, session.clone())
-			.await
-			.unwrap()
-			.with_stats(
-				registry
-					.tier(Default::default())
-					.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
-			);
-		request.expired().await;
-		assert_eq!(
-			kio::clock::now(),
-			start.saturating_add(std::time::Duration::from_secs(5))
-		);
-		let version = Version::lite(lite::Version::Lite05);
-		assert_eq!(session.close_code(), Some(version.session_code(&SessionError::Timeout)));
-		let failed = registry.snapshot().sessions()[0].1.sessions_failed;
-		assert_eq!(failed.count(stats::Failure::Application), 1, "{failed:?}");
-		let Err(err) = request.with_limits(Default::default()).ok().await else {
-			panic!("an expired handshake started");
-		};
-		assert!(matches!(err, Error::Timeout), "{err:?}");
-	}
-
-	/// A caller that admits past the deadline without racing it gets the timeout from `ok`.
-	#[kio::test]
-	async fn ok_past_the_deadline_is_refused() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let request = Server::new()
-			.with_timeout(Some(std::time::Duration::from_secs(1)))
-			.handshake(kio::clock::now(), session.clone())
-			.await
-			.unwrap();
-		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
-		let Err(err) = request.ok().await else {
-			panic!("a late admission started");
-		};
-		assert!(matches!(err, Error::Timeout), "{err:?}");
-		let version = Version::lite(lite::Version::Lite05);
-		assert_eq!(session.close_code(), Some(version.session_code(&SessionError::Timeout)));
-	}
-
-	/// Admitting opens the receive window the server or the request names, before the
-	/// session starts; a transport that cannot change its window starts as it is.
-	#[kio::test]
-	async fn ok_opens_the_receive_window() {
-		let window = std::num::NonZeroU64::new(1 << 20).unwrap();
-		let wider = std::num::NonZeroU64::new(4 << 20).unwrap();
-		let server = Server::new().with_receive_window(window);
-
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]).widening(None);
-		let request = server.handshake(kio::clock::now(), session.clone()).await.unwrap();
-		let _accepted = request.ok().await.expect("ok");
-		assert_eq!(session.window(), Some(window));
-
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]).widening(None);
-		let request = server.handshake(kio::clock::now(), session.clone()).await.unwrap();
-		let _accepted = request.with_receive_window(wider).ok().await.expect("ok");
-		assert_eq!(session.window(), Some(wider));
-
-		let fixed = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let request = server.handshake(kio::clock::now(), fixed.clone()).await.unwrap();
-		let _accepted = request.ok().await.expect("a transport that can't widen starts");
-		assert_eq!(fixed.close_code(), None);
-	}
-
-	/// A window the transport refuses fails the session and tells the peer, rather than
-	/// serving it on the window it was held back to.
-	#[kio::test]
-	async fn a_refused_window_closes_the_session() {
-		let window = std::num::NonZeroU64::new(1 << 20).unwrap();
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]).widening(Some("too small"));
-		let request = Server::new()
-			.with_receive_window(window)
-			.handshake(kio::clock::now(), session.clone())
-			.await
-			.unwrap();
-		let Err(err) = request.ok().await else {
-			panic!("served on a refused window");
-		};
-		assert!(matches!(err, Error::Transport(_)), "{err:?}");
-		let version = Version::lite(lite::Version::Lite05);
-		let code = version.session_code(&SessionError::from(&err));
-		assert_eq!(session.close_code(), Some(code));
-	}
-
-	/// A reply the caller stops waiting for, as a relay does at its drain deadline, is
-	/// refused like one past the handshake's own deadline.
-	#[kio::test]
-	async fn an_abandoned_reply_fails_like_the_deadline() {
-		let registry = stats::Registry::new(Default::default());
-		let version = Version::lite(lite::Version::Lite02);
-		let session = FakeSession::new(ALPN_LITE, [])
-			.with_bi(moql_setup())
-			.withholding_credit();
-		let request = Server::new()
-			.handshake(kio::clock::now(), session.clone())
-			.await
-			.unwrap()
-			.with_stats(
-				registry
-					.tier(Default::default())
-					.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
-			);
-		let abandoned = kio::clock::timeout(std::time::Duration::from_secs(1), request.ok()).await;
-		assert!(abandoned.is_err(), "a reply the peer never took completed");
-		assert_eq!(session.close_code(), Some(version.session_code(&SessionError::Timeout)));
-		let failed = registry.snapshot().sessions()[0].1.sessions_failed;
-		assert_eq!(failed.count(stats::Failure::Application), 1, "{failed:?}");
-	}
-
-	/// A handshake the caller stops waiting for before the client's SETUP arrives closes
-	/// nothing and lets go of the transport, so the caller's own deadline decides the close.
-	#[kio::test]
-	async fn an_abandoned_accept_closes_nothing() {
-		for session in [
-			FakeSession::new(ALPN_22, []),
-			FakeSession::new(ALPN_LITE_05, []),
-			FakeSession::new(ALPN_LITE, []),
-		] {
-			let observed = session.clone();
-			let abandoned = kio::clock::timeout(
-				std::time::Duration::from_secs(1),
-				Server::new().handshake(kio::clock::now(), session),
-			)
-			.await;
-			assert!(abandoned.is_err(), "{:?}: accepted without a SETUP", observed.protocol);
-			assert_eq!(observed.close_code(), None, "{:?}", observed.protocol);
-			assert_eq!(Arc::strong_count(&observed.closed), 1, "{:?}", observed.protocol);
-		}
-	}
-
-	/// A rejection counts by the code the peer is told, so a "no error" close is clean
-	/// however this side spelled it.
-	#[kio::test]
-	async fn a_rejection_counts_by_its_code() {
-		for (err, failed) in [
-			(Error::GoingAway, None),
-			(Error::Session(SessionError::Cancel), None),
-			(
-				Error::Stream(crate::StreamError::Unauthorized),
-				Some(stats::Failure::Application),
-			),
-		] {
-			let registry = stats::Registry::new(Default::default());
-			let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);
-			Server::new()
-				.handshake(kio::clock::now(), session)
-				.await
-				.unwrap()
-				.with_stats(
-					registry
-						.tier(Default::default())
-						.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
-				)
-				.close(err.clone());
-			let failures = registry.snapshot().sessions()[0].1.sessions_failed;
-			for kind in stats::Failure::ALL {
-				let expected = u64::from(failed == Some(*kind));
-				assert_eq!(failures.count(*kind), expected, "{err:?}: {kind:?}");
-			}
-		}
-	}
-
-	#[kio::test]
-	async fn handshake_exposes_the_setup_token() {
-		let ietf = FakeSession::new(
-			ALPN_22,
-			[ietf_setup_with(
-				ietf::Version::Draft22,
-				token_params(ietf::Version::Draft22),
-			)],
-		);
-		let request = Server::new().handshake(kio::clock::now(), ietf).await.unwrap();
-		assert_eq!(request.token(), Some(&setup_token()));
-	}
-
-	#[kio::test]
-	async fn handshake_without_a_token_reports_none() {
-		let ietf = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);
-		let lite = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		for (name, session) in [("draft-22", ietf), ("lite-05", lite)] {
-			let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-			assert_eq!(request.token(), None, "{name}");
-		}
-	}
-
-	/// A SETUP the server refuses closes the session with the code naming why.
-	#[kio::test]
-	async fn a_refused_setup_token_closes_with_its_code() {
-		let delete = [0x0, 0x7]; // DELETE alias 7
-		let truncated = [0x3]; // USE_VALUE with no Token Type
-		for (raw, code) in [
-			(&delete[..], SessionError::ProtocolViolation),
-			(&truncated[..], crate::ietf::error::session::KEY_VALUE_FORMATTING),
-		] {
-			let mut params = ietf::Parameters::default();
-			params.set_bytes(ietf::ParameterBytes::AuthorizationToken, raw.to_vec());
-
-			let session = FakeSession::new(ALPN_22, [ietf_setup_with(ietf::Version::Draft22, params)]);
-			let result = Server::new().handshake(kio::clock::now(), session.clone()).await;
-			assert!(result.is_err());
-			assert_eq!(session.close_code(), Some(code.to_code()), "{code}");
-		}
-	}
-
-	/// Every version gates on the SETUP stream before starting, so the path is known at
-	/// authorization time. An empty path is valid on the wire and means the same as omitting
-	/// it, so a client that wants the root doesn't have to special-case the parameter; a
-	/// client that omits the role is bidirectional.
-	#[kio::test]
-	async fn handshake_reads_the_path() {
-		let room = Some("/team/room");
-		for (alpn, setup, want) in [
-			(ALPN_18, ietf_setup(ietf::Version::Draft18, room), "/team/room"),
-			(ALPN_22, ietf_setup(ietf::Version::Draft22, room), "/team/room"),
-			(ALPN_22, ietf_setup(ietf::Version::Draft22, None), ""),
-			(ALPN_22, ietf_setup(ietf::Version::Draft22, Some("")), ""),
-			(ALPN_LITE_05, lite05_setup(room, None, None), "/team/room"),
-			(ALPN_LITE_05, lite05_setup(None, None, None), ""),
-			(ALPN_LITE_05, lite05_setup(Some(""), None, None), ""),
-		] {
-			let session = FakeSession::new(alpn, [setup]);
-			let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-			assert_eq!((request.path(), request.role()), (want, None), "{alpn}");
-		}
-	}
-
-	/// Encode a lite-05 GROUP uni stream header (just the `DataType::Group` tag).
-	fn lite05_group() -> Vec<u8> {
-		let mut buf = Vec::new();
-		lite::DataType::Group
-			.encode(
-				&mut crate::coding::Encoder::new(&mut buf, lite::Version::Lite05.into()),
-				lite::Version::Lite05,
-			)
-			.unwrap();
-		buf
-	}
-
-	#[kio::test]
-	async fn uri_address_rejects_setup_path_presence() {
-		for version in [
-			Version::lite(lite::Version::Lite05),
-			Version::lite(lite::Version::Lite06),
-			Version::lite(lite::Version::Lite07),
-			Version::ietf(ietf::Version::Draft18),
-			Version::ietf(ietf::Version::Draft22),
-		] {
-			let alpn = version.alpn();
-			for path in ["", "/team/room?jwt=other"] {
-				let setup = match version {
-					Version(crate::Draft::Lite(_)) => lite05_setup(Some(path), None, None),
-					Version(crate::Draft::Ietf(version)) => ietf_setup(version, Some(path)),
-				};
-				let mut session = FakeSession::new(alpn, [setup]);
-				session.address = crate::transport::Address::Uri;
-				let observed = session.clone();
-				let result = Server::new()
-					.with_versions(version.into())
-					.handshake(kio::clock::now(), session)
-					.await;
-				assert!(
-					matches!(result, Err(Error::ProtocolViolation)),
-					"{alpn}: URI address accepted a SETUP path"
-				);
-				assert_eq!(observed.close_code(), Some(3));
-			}
-		}
-	}
-
-	#[kio::test]
-	async fn uri_address_accepts_setup_without_path() {
-		for version in [
-			Version::lite(lite::Version::Lite05),
-			Version::lite(lite::Version::Lite06),
-			Version::lite(lite::Version::Lite07),
-			Version::ietf(ietf::Version::Draft18),
-			Version::ietf(ietf::Version::Draft22),
-		] {
-			let alpn = version.alpn();
-			let setup = match version {
-				Version(crate::Draft::Lite(_)) => lite05_setup(None, None, None),
-				Version(crate::Draft::Ietf(version)) => ietf_setup(version, None),
-			};
-			let mut session = FakeSession::new(alpn, [setup]);
-			session.address = crate::transport::Address::Uri;
-			let request = Server::new()
-				.with_versions(version.into())
-				.handshake(kio::clock::now(), session)
-				.await
-				.unwrap();
-			assert_eq!(request.path(), "");
-		}
-	}
-
-	#[kio::test]
-	async fn handshake_reads_lite05_role() {
-		let session = FakeSession::new(
-			ALPN_LITE_05,
-			[lite05_setup(Some("/team/room"), Some(Role::Publisher), None)],
-		);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.role(), Some(Role::Publisher));
-	}
-
-	#[kio::test]
-	async fn handshake_holds_uni_stream_before_setup() {
-		let session = FakeSession::new(
-			ALPN_LITE_05,
-			[lite05_group(), lite05_setup(Some("/team/room"), None, None)],
-		);
-		let stops = session.stops.clone();
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "/team/room");
-		assert!(stops.lock().unwrap().is_empty(), "the early stream must stay open");
-	}
-
-	#[kio::test]
-	async fn handshake_reads_buffered_setup_after_transport_close() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/closed"), None, None)]);
-		crate::transport::poll::Session::close(&session, SessionError::Cancel.to_code(), "closed");
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "/closed");
-	}
-
-	#[kio::test]
-	async fn accepted_lite_setup_refuses_a_second_setup_stream() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let transport = session.clone();
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		let (_session, mut driver) = request.ok().await.unwrap();
-		transport.uni.lock().unwrap().push_back(vec![1]);
-		let _ = driver.poll(kio::clock::now(), &kio::Waiter::noop());
-		assert_eq!(transport.close_code(), Some(SessionError::ProtocolViolation.to_code()));
-	}
-
-	#[kio::test]
-	async fn handshake_reads_lite05_peer_hop() {
-		let hop = Hop::new(42).unwrap();
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, Some(hop))]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.declared_node(), crate::NodeId::new(42));
-	}
-
-	#[kio::test]
-	async fn anonymous_peer_hop_filters_routes_from_server_session() {
-		let other = Hop::new(778).unwrap();
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-
-		let gate = kio::Producer::new(true);
-		let transport = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
-		let log = transport.log.clone();
-		let version = ietf::Version::Draft18;
-		let request = Handshake {
-			path: None,
-			role: None,
-			origin: None,
-			token: None,
-			peer_implementation: None,
-			assigned_node: crate::NodeId::random(),
-			auth: crate::auth::Link::ietf(),
-			timer: Timer::new(None),
-			inner: Some(RequestInner {
-				server: Server::new().with_publisher(&origin),
-				runtime: Deadlines::new(kio::clock::now()),
-				handshake: PausedHandshake::Ietf(PausedIetf {
-					session: Transport::new(transport),
-					version,
-					peer_setup: ietf::PeerSetup {
-						stream: crate::coding::Reader::new(
-							crate::transport::boxed::RecvStream::new(crate::lite::test_transport::PendingRecv),
-							Version::ietf(version),
-						),
-						size: 0,
-						options: ietf::SetupOptions {
-							path: None,
-							token: None,
-							implementation: None,
-							declared: ietf::peer::Peer::default(),
-						},
-						early: Vec::new(),
-					},
-				}),
-			}),
-		};
-		let assigned = Hop::from(request.assigned_node);
-
-		let mut echoed_hops = crate::Hops::new();
-		echoed_hops.push(crate::Hop::UNKNOWN).unwrap();
-		let _echoed = origin
-			.announce(
-				"echoed-route",
-				crate::origin::RouteInfo::new()
-					.with_hops(echoed_hops)
-					.with_via(assigned),
-			)
-			.unwrap();
-
-		let mut local_hops = crate::Hops::new();
-		local_hops.push(other).unwrap();
-		let _local = origin
-			.announce("local-route", crate::origin::RouteInfo::new().with_hops(local_hops))
-			.unwrap();
-
-		let (session, driver) = request.ok().await.unwrap();
-		kio::clock::sim::spawn(crate::clock::run(driver));
-
-		for _ in 0..100 {
-			if occurrences(&log, b"local-route") > 0 {
-				break;
-			}
-			kio::clock::sleep(std::time::Duration::from_millis(1)).await;
-		}
-
-		assert_eq!(occurrences(&log, b"echoed-route"), 0);
-		assert_eq!(occurrences(&log, b"local-route"), 1);
-		drop(session);
-	}
-}
+mod tests;

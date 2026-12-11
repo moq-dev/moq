@@ -1,4 +1,4 @@
-# [M] Scheduled CI passes on main
+# Scheduled CI passes on main
 
 ## Goal
 
@@ -384,7 +384,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 
 New children:
 - the amplification-limited handshake probe, quinn `handshakeloss`, fixed in [moq-dev/moq#9995](https://github.com/moq-dev/moq/pull/9995); its remaining 1-in-8 stall, a first Initial counted without its AEAD tag, fixed in [moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017)
-- [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md)
+- the aarch64 `wire_ack` step (accepted as an aarch64-only regression and quest deleted 2026-12-07 by maintainer: x86_64 flat; later Nightlies compare against a base that already includes it, so they do not show it resolved)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -441,8 +441,8 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   the night before exactly, though kuic changed in between
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
-- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
-  [the aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md): it does not reproduce on x86_64.
+- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) was tracked in
+  `wire-ack-creep` (accepted as an aarch64-only regression and quest deleted 2026-12-07 by maintainer: it does not reproduce on x86_64).
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
 this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic
@@ -548,7 +548,7 @@ Triaged 2026-12-01 (maintainer, /quest-plan). No scheduled Nightly had run since
 [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170), whose fixes have all merged.
 The dispatched Nightlies since are the `measure/audio-bursty/*` runs, owned by
 the bursty audio rows, which [moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037) finished,
-moving the 20 ms bisect to [the opus 20 ms groups](/quest/m3/opus-20ms-groups.md). No new child.
+moving the 20 ms bisect to `opus-20ms-groups` (accepted and quest deleted 2026-12-07 by maintainer: all lite-07 rows pass; legacy lite-06 20 ms skipped). No new child.
 
 Fixed in this triage's PR: `Cache push` failed 10 of about 100 runs on `main` from 11-29 to 12-01, nine of
 them on a B2 `.narinfo` request timing out at 15 s. The tenth, a 503, already had `download-attempts 8`
@@ -569,11 +569,11 @@ Decided 2026-12-01 (maintainer, cross-repo release model), superseding the 2026-
 Triaged 2026-11-30 (agent, run unattended; recommendations for review), the latest scheduled run of each workflow beside the Nightly triage above:
 
 - Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `features / Features (rs features)` was cancelled at its 60-minute job limit during the workspace nextest, after ten nights of growth. New child: Features finishes inside its job limit, since Features is a release check.
-- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. [The aarch64 `wire_ack` step](/quest/m3/ci/wire-ack-creep.md) read its cells' head times there and no longer waits.
+- The same run paired no `kuic/*` bench cell, since the bench targets were renamed from `moq-quic` and their cells read as `new`. That is a one-night gap: the next run pairs them under the new names. `wire-ack-creep` (deleted 2026-12-07) read its cells' head times there and no longer waits.
 - TS: green on 11-29 ([46285255867](https://github.com/moq-dev/moq/actions/runs/46285255867)) and 11-30 ([46508987509](https://github.com/moq-dev/moq/actions/runs/46508987509)). The congested path failed 11-23 to 11-26 until [moq-dev/moq#9621](https://github.com/moq-dev/moq/pull/9621), then once more on 11-27 ([46044376056](https://github.com/moq-dev/moq/actions/runs/46044376056)); that stays the one-night failure the 11-28 triage dropped, so re-check it if it repeats. `TS long recovery` was fixed by [moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856), and `EIT fixtures` failed only on 11-23 and 11-24.
 - Smoke: green on 11-30 ([46511088744](https://github.com/moq-dev/moq/actions/runs/46511088744)). Its two red runs had different causes, each fixed: 11-25's Pages deploy ([moq-dev/moq#9759](https://github.com/moq-dev/moq/pull/9759)) and 11-29's upstream Docker interop ([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)).
 
-Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m3/ci/release-checks.md) joined m0 (moved to m3 on 2026-12-03) and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and [Cache's cadence](/quest/m3/ci/cache-per-batch.md). Interop green and test-flakes-5 moved to m3.
+Planned 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): [moq's release checks](/quest/m3/ci/release-checks.md) joined m0 (moved to m3 on 2026-12-03) and [the x86_64 macOS drop](https://github.com/moq-dev/moq/pull/10302) joined m2, and the ci epic took [the 6-hour batches](/quest/m3/ci/nightly-batch.md), [the release checks' 20-minute target](/quest/m3/ci/release-checks-fast.md), and Cache's cadence. Interop green and test-flakes-5 moved to m3.
 
 Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 [46804888103](https://github.com/moq-dev/moq/actions/runs/46804888103) (`8d36b4c11a`), scheduled Interop
@@ -584,12 +584,12 @@ Triaged 2026-12-02 (maintainer, /quest-plan), from Nightly
 Fixed in this triage's PR:
 - `Nightly (JS audit)`: `ws` below 8.23.0 (GHSA-37g9-w4hg-h9qr, high), pinned exactly by miniflare (even its newest beta) under wrangler in all eight Bun projects, plus the root's minimatch, glob, and terser advisories. Each project now overrides `ws@8`, the root's minimatch and glob overrides start past their advisories, and terser updated within its range.
 - `TLA+ (rest)`, cancelled at its 180-minute limit: [moq-dev/moq#10138](https://github.com/moq-dev/moq/pull/10138) and [moq-dev/moq#10186](https://github.com/moq-dev/moq/pull/10186) changed the subscribe models, so every subscribe config re-ran in that leg (`SubscribeAccounting` 59 minutes, `PlainReset` 27, `Dedup` 15, `Mesh` 30) and `SubscribeDedupThree` (37 minutes locally, so about 100 here) never finished. The four large subscribe configs now run in two legs of their own, `SubscribeDedupThree` alone since its CI time is only estimated.
-- Release FFI's Kotlin publish ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905) called it without `secrets: inherit`), which kept `moq-ffi` 0.4.29 off maven.moq.dev and failed Smoke's Kotlin cells. Decided (maintainer): ✅ republish 0.4.29 now (rejected: Kotlin only; skipping 0.4.29): `release-kt-ffi.yml` dispatched on `release` with `tag=moq-ffi-v0.4.29`, and the 0.4.29 run's Go bindings job, which hung 50 minutes in `cargo install uniffi-bindgen-go` with no log, re-run. The `release` port is [its backport](/quest/m1/kt-ffi-secrets-backport.md).
+- Release FFI's Kotlin publish ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905) called it without `secrets: inherit`), which kept `moq-ffi` 0.4.29 off maven.moq.dev and failed Smoke's Kotlin cells. Decided (maintainer): ✅ republish 0.4.29 now (rejected: Kotlin only; skipping 0.4.29): `release-kt-ffi.yml` dispatched on `release` with `tag=moq-ffi-v0.4.29`, and the 0.4.29 run's Go bindings job, which hung 50 minutes in `cargo install uniffi-bindgen-go` with no log, re-run. The `release` port landed as [moq-dev/moq#10393](https://github.com/moq-dev/moq/pull/10393).
 
 New children (outside m0, by the questline's routing):
 - [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
-- [the supplemental benchmarks' split](/quest/m3/ci/bench-extra-split.md): timed out two minutes short, a repeat of 11-25.
+- the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
 - [kuic on a reused address](/quest/m3/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
 
@@ -597,7 +597,7 @@ Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
 - `Features (rs features)`: Features finishes inside its job limit ([moq-dev/moq#10290](https://github.com/moq-dev/moq/pull/10290)).
 - `Tests (rs v4l2)`, which failed its cache check on B2's `503 SlowDown`: [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
-- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [Cache warms once per batch](/quest/m3/ci/cache-per-batch.md).
+- Cache: 2 of 39 completed runs on `main` since 12-01 failed, both `.narinfo` 503s rather than the timeouts 12-01's fix lifted (it was 10 of about 100): [moq-dev/moq#11296](https://github.com/moq-dev/moq/pull/11296).
 
 Not a failure on `main`: `Nightly (Relay session benchmarks)` failed only its paired base build at `64ff4bb1d2` (`one upstream request per group`, 6 against 5), fixed since by [moq-dev/moq#10092](https://github.com/moq-dev/moq/pull/10092). The next base carries the fix.
 
@@ -634,10 +634,8 @@ Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
 unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
 four crates; Drop).
 
-- `Tests (test drill-sensitivity)`: [the cluster drill misses `fills-never-asked`](/quest/m3/ci/nightly/drill-fills-never-asked.md),
-  bisected to [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull/10307).
 - `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/m3/ci/nightly/hls-include-lookup.md),
-  [moq-e2ee protection](/quest/m3/ci/nightly/e2ee-protect.md), and [moq-mux's flat decode clock drain](/quest/m3/ci/nightly/mux-decode-clock-drain.md).
+  `moq-e2ee` protection (accepted 2026-12-10 with no owner; the crate and bench leave in [delete-e2ee](/quest/0.23/delete-e2ee.md)), and `mux-decode-clock-drain` (accepted and quest deleted 2026-12-07 by maintainer as noise).
 - `Nightly (Rust bench targets)`: [moq-net's deep-history fetch budget](/quest/m3/ci/nightly/net-fetch-budgets-history.md).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
@@ -646,13 +644,48 @@ four crates; Drop).
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
   comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
 
+Triaged 2026-12-04 (agent, scheduled /quest-plan run), from Nightly
+[47365344448](https://github.com/moq-dev/moq/actions/runs/47365344448) (`01c79c6a8a`, read while its release
+builds still ran), Instructions [47365176069](https://github.com/moq-dev/moq/actions/runs/47365176069)
+(`01c79c6a8a`), and scheduled Interop [47080476045](https://github.com/moq-dev/moq/actions/runs/47080476045)
+(`848dc39221`, 12-03). TS and Smoke passed on 12-04 (`80db6dacda`); that day's Interop goes to the next triage. Decided 2026-12-06
+(maintainer, [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626)): ✅ land the children below as written
+in m3 (rejected: gate-py-readonly to m0; dropping the kuic child).
+
+Fixed in [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625):
+- Instructions and `Nightly (Rust supplemental benchmarks)`: `moq-mux`'s `parameter_sets` bench panicked on
+  `distinct[4096]` (`Annexb(ParameterSetId(8))`) once [moq-dev/moq#10499](https://github.com/moq-dev/moq/pull/10499)
+  bounded PPS ids at 255. The panic stopped the `extra` group before its paired comparison, so 12-03's hls, e2ee,
+  and decode-clock children got no verdict this night.
+- `Nightly (OBS)`: two `moq-source-test` audio cases waited for a consumer that, since
+  [moq-dev/moq#10576](https://github.com/moq-dev/moq/pull/10576) joins at the live edge, opens only after the
+  first group they had not yet written.
+
+New children:
+- [Gate's `check py` on a read-only cache](/quest/m3/ci/nightly/gate-py-readonly.md): repeated 12-03's
+  `not writeable` rmeta, exposed by [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760) moving Gate to
+  a hosted runner. Gate is a release-check member, but it stays in m3 under the 2026-12-03 rule.
+- [kuic's 256-stream cells](/quest/m3/ci/nightly/kuic-256-streams.md) in `Nightly (Rust shared bench targets)`,
+  +11% to +23%.
+- [A JS relay copy refills what it evicted](/quest/m3/interop-green/relay-fill-js-evict.md): Interop's
+  `relay_fill_javascript` lite-07 `evicted by the copy`, new in `caebaed0d3..848dc39221`.
+
+Owned elsewhere:
+- `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
+  [the typed throttled verdict](/quest/m3/ci/mbx-doctor-throttled.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
+
+Dropped as a one-night failure (re-check if it repeats): `platform / macOS`'s `just swift check`, where
+uniffi-bindgen's `cargo metadata` could not resolve `static.crates.io`. Passing `--metadata-no-deps` to
+`sh/swift/check.sh` and `sh/kt/generate.sh` would keep it off the network if it recurs.
+
 Triaged 2026-12-05 (agent, scheduled /quest-plan run), from Nightly
 [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240) (`8cdf41b658`), Instructions
 [47539295349](https://github.com/moq-dev/moq/actions/runs/47539295349) (`8cdf41b658`), and scheduled Interop
 [47378674576](https://github.com/moq-dev/moq/actions/runs/47378674576) (`80db6dacda`, 12-04) and
 [47544385080](https://github.com/moq-dev/moq/actions/runs/47544385080) (`4225487400`, 12-05). TS, Smoke, and Video
-passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626),
-still open. Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
+passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
+Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
 ✅ land the children below as written in m3 (rejected: fuzz-fill-history to m0; dropping the bench children).
 
 Owned by open PRs:
@@ -669,16 +702,15 @@ New children:
 - `Fuzz (session_lite)`: [a long max-age subscription costs work linear in history](/quest/m3/ci/nightly/fuzz-fill-history.md).
   Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
   `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
-- `Tests (test drill-sensitivity)`: [the backpressure drill misses subscriber-leaks-broadcasts](/quest/m3/ci/nightly/drill-leaks-broadcasts.md),
-  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595). `fills-never-asked` stays with
-  [its child](/quest/m3/ci/nightly/drill-fills-never-asked.md).
+- `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
+  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
 - `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
   in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
-- `Nightly (Relay session benchmarks)`: [moq-transport relay delivery](/quest/m3/ci/nightly/ietf-relay-delivery.md),
+- `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
-- `Nightly (Rust supplemental benchmarks)`: [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
-  [moq-mux's CMAF import](/quest/m3/ci/nightly/mux-cmaf-import.md), +13.6% with one flat round, to confirm first.
+  `mux-cmaf-import` (accepted and quest deleted 2026-12-07 by maintainer as unconfirmed noise), +13.6% with one flat round.
 Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
 `stream_limits::javascript_over_websocket`, failing `unroutable` since
 [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595) made lite-07 the default: the fixture's relay origin

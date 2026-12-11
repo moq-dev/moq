@@ -25,7 +25,7 @@
 #   ./run.sh --full                # the same with two audio PIDs, filling its multiplex with no nulls
 #   ./run.sh --fragment-pes        # split generated clear PES headers across packets
 #   ./run.sh --clockless sections # sections, pes, or audio-scte35 without video
-#   ./run.sh --klv                 # add KLV and DVB AC-3, carried as whole PES, and grade them
+#   ./run.sh --klv                 # add KLV, carried as whole PES, beside DVB AC-3, and grade them
 #   ./run.sh --mpeg2               # MPEG-2 video, carried as whole PES, graded by decoding it
 #   ./run.sh --revision            # revise the PMT mid-stream, adding then dropping a KLV stream
 #   ./run.sh --delay 2s            # pass the exporter's --delay
@@ -94,7 +94,7 @@ LEAK=""         # publish video with no HRD at its level's leak, as a full-rate 
 FULL=""         # the same with audio, in a multiplex the source fills with no nulls
 FRAGMENT_PES="" # use following null slots for fragmented PES headers
 CLOCKLESS=""    # generated programs clocked by audio or a dedicated PCR-only PID
-KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every PES
+KLV=""          # inject asynchronous and synchronous KLV beside DVB AC-3, and grade every KLV PES
 MPEG2=""        # publish MPEG-2 video, which the importer carries whole, and decode the capture
 REVISION=""     # revise the PMT twice mid-stream, and grade the export's revisions
 RATE=""         # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
@@ -328,6 +328,10 @@ if [[ -n "$KLV" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAG
     echo "error: --klv generates its own clip and grades the demultiplexed export's PES" >&2
     exit 1
 fi
+if [[ -n "$REVISION" && -n "$PORT" && -z "$RATE" ]]; then
+    echo "error: --revision uses a paused clock without a relay; --port and TSC_PORT require a live path" >&2
+    exit 1
+fi
 if [[ -n "$REVISION" && -n "$SOURCE$ANALYZE_ONLY$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES$PAIR$LIVE$PASSTHROUGH$MPTS$KLV$CLOCKLESS$MPEG2" ]]; then
     echo "error: --revision revises the generated closed-GOP clip and grades the demultiplexed export's PMT" >&2
     exit 1
@@ -470,6 +474,99 @@ analyze() {
     python3 "$DIR/compliance.py" --ts "$1" ${ref[@]+"${ref[@]}"} ${report[@]+"${report[@]}"} $STRICT ${PASSTHRU[@]+"${PASSTHRU[@]}"}
 }
 
+dump_logs() {
+    if [[ -f "$HARNESS_RUN/process-status.log" ]]; then
+        cat "$HARNESS_RUN/process-status.log" >&2
+    fi
+    local role
+    for role in pub sub; do
+        if [[ -f "$HARNESS_RUN/$role.log" ]]; then
+            sed "s/^/  $role: /" "$HARNESS_RUN/$role.log" >&2
+        fi
+    done
+}
+
+grade_decode() {
+    if ! python3 "$DIR/decode.py" "$SRC_TS" "$SUB_TS" --output "$HARNESS_RUN/decode"; then
+        # The exporter counts what it dropped (late), trimmed (before its output began),
+        # and lost upstream (gaps), and logs each loss, so the failure says which it was.
+        echo >&2
+        echo "error: the decoded capture differs from the source; the exporter reported:" >&2
+        grep -E 'TS export release clock|media skipped upstream|missed its deadline|group evicted' \
+            "$HARNESS_RUN/sub.log" | sed 's/^/  sub: /' >&2 || true
+        exit 1
+    fi
+}
+
+grade_revision() {
+    echo
+    if ! python3 "$DIR/revision.py" grade "$SRC_TS" "$SUB_TS" --report-json "$HARNESS_RUN/revision.json"; then
+        echo >&2
+        echo "error: PMT revision analysis failed (see round-trip logs below)" >&2
+        dump_logs
+        exit 1
+    fi
+}
+
+report_si() {
+    # Which SI survived the round-trip. Informational: the exporter rebuilds SI from the
+    # catalog, so a PID the import path does not route simply is not there, and that is a
+    # statement about SI_PIDS rather than a malformed stream. compliance.py grades the stream
+    # an IRD receives; this says what it was carrying on the way in.
+    if [[ -n "$WITH_EIT" ]]; then
+        echo
+        echo "### SI round-trip (source -> capture)"
+        count_pid() {
+            tsp -I file "$1" -P count --pid "$2" --total -O drop 2>&1 |
+                sed -n 's/.*counted \([0-9,]*\) packets.*/\1/p' | head -1
+        }
+        printf '  %-10s %-8s %12s %12s\n' TABLE PID SOURCE CAPTURE
+        for spec in "NIT:0x0010" "SDT:0x0011" "EIT:0x0012" "TDT/TOT:0x0014"; do
+            printf '  %-10s %-8s %12s %12s\n' "${spec%%:*}" "${spec##*:}" \
+                "$(count_pid "$SRC_TS" "${spec##*:}")" "$(count_pid "$SUB_TS" "${spec##*:}")"
+        done
+    fi
+}
+
+grade_compliance() {
+    echo
+    # Pass the source so duration-fidelity can pin the exported stream's rate. A tiny
+    # capture still parses, so the round-trip can fail here with a non-empty file;
+    # dump the logs and publisher status so the failure is diagnosable, not a mystery.
+    if ! analyze "$SUB_TS" "$SRC_TS"; then
+        echo >&2
+        echo "error: compliance analysis failed (see round-trip logs below)" >&2
+        dump_logs
+        exit 1
+    fi
+
+    # compliance.py grades rate in aggregate and over fixed windows, neither of which says
+    # whether the bytes between consecutive PCRs are the ones the mux rate implies, so the
+    # capture goes through pcr-timing.py as well. Its hard checks gate here as they do under
+    # --live, and so does pcr-schedule when the rate is known (SCHEDULE).
+    echo
+    if ! python3 "$DIR/pcr-timing.py" "$SUB_TS" --report-json "$HARNESS_RUN/pcr-timing.json" ${SCHEDULE[@]+"${SCHEDULE[@]}"} $STRICT; then
+        echo >&2
+        echo "error: PCR timing analysis failed (see round-trip logs below)" >&2
+        dump_logs
+        exit 1
+    fi
+
+    # pcr-schedule allows each PCR a packet of slack, but an IRD or a TR 101 290 probe holds
+    # every PCR to within 500 ns of its byte position at the mux rate (PCR_accuracy_error).
+    # TSDuck's pcrverify measures exactly that, including the first PCR interval.
+    if [[ ${#SCHEDULE[@]} -gt 0 ]]; then
+        echo
+        echo "### PCR accuracy (tsp -P pcrverify, +/-500 ns at ${EXPORT_RATE} b/s)"
+        if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --log "$HARNESS_RUN/pcrverify.log"; then
+            echo >&2
+            echo "error: PCRs stray from their byte position (see $HARNESS_RUN/pcrverify.log)" >&2
+            dump_logs
+            exit 1
+        fi
+    fi
+}
+
 require_tools
 
 # ── analyze-only: no relay, no build ────────────────────────────────────────
@@ -490,21 +587,8 @@ ffmpeg -version >"$HARNESS_RUN/ffmpeg-version.txt"
 ffprobe -version >"$HARNESS_RUN/ffprobe-version.txt"
 tsp --version >"$HARNESS_RUN/tsduck-version.txt" 2>&1
 
-TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE/Cargo.toml" --no-deps |
-    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-[[ -n "$TARGET_BASE" ]] || {
-    echo "error: could not resolve cargo target directory" >&2
-    exit 1
-}
-
-echo "### building moq-relay + moq-cli ($PROFILE)"
 flag=()
 [[ "$PROFILE" == "release" ]] && flag=(--release)
-[[ -n "$RATE" ]] && flag+=(-p moq-shaper)
-(cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay -p moq-cli)
-RELAY="$TARGET_BASE/$PROFILE/moq-relay"
-MOQ="$TARGET_BASE/$PROFILE/moq"
-SHAPER="$TARGET_BASE/$PROFILE/moq-shaper"
 
 BROADCAST="tscompliance-$$-${RANDOM}.hang"
 SRC_TS="$HARNESS_RUN/source.ts"
@@ -592,8 +676,7 @@ elif [[ -n "$FULL" ]]; then
     # against their group's keyframe. The video absorbs the time the nulls leave
     # (drop_nulls.py), since it goes out far enough ahead of its DTS for its packets to
     # arrive a little earlier or later: muxed at most 0.5 s ahead, it arrives up to about
-    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement, which the
-    # export keeps for the AC-3 it carries whole.
+    # 0.65 s ahead once the nulls are gone. The audio keeps ffmpeg's placement.
     PADDED_TS="$HARNESS_RUN/padded.ts"
     PADDED_RATE=27000000
     ffmpeg -y -hide_banner -loglevel error \
@@ -627,10 +710,10 @@ elif [[ -n "$CLOCKLESS" ]]; then
     python3 "$DIR/clockless.py" generate "$CLOCKLESS" "$SRC_TS" --duration "$DURATION" --bitrate "$BITRATE" "${AUDIO_ARGS[@]}"
 elif [[ -n "$KLV" ]]; then
     echo "### generating ~${DURATION}s clip with DVB AC-3 and KLV"
-    # The importer decodes neither DVB AC-3 (system_b's private data with an AC-3 descriptor)
-    # nor KLV, so it carries each PES whole. FFmpeg's default PES size puts several AC-3 sync
-    # frames in each, whose PTS times only the first: the export has to remove each from the
-    # T-STD buffer at its own decode time. klv.py then fills null slots with KLV.
+    # The importer carries KLV whole and decodes DVB AC-3 (system_b's private data with an
+    # AC-3 descriptor) into its sync frames, which the export packs anew and announces as DVB
+    # again. FFmpeg's default PES size puts several AC-3 sync frames in each, whose PTS times
+    # only the first. klv.py then fills null slots with KLV.
     ffmpeg -y -hide_banner -loglevel error \
         -f lavfi -i "testsrc=size=1280x720:rate=25" \
         -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
@@ -691,6 +774,51 @@ if [[ -n "$WITH_EIT" ]]; then
     "$DIR/make-eit-fixture.sh" "$SRC_TS" "$HARNESS_RUN/source-eit.ts"
     mv "$HARNESS_RUN/source-eit.ts" "$SRC_TS"
 fi
+
+# SCHEDULE carries the rate pcr-timing.py's schedule check grades against, and gates
+# on it. The generated clip is muxed at $BITRATE, which is the rate the catalog records.
+# The exporter pads to that plus one packet per 25 ms slot (60,160 b/s, its room for its
+# own clock), and passthrough carries the source's own rate, on a constant-rate schedule
+# from the first PCR: every interval is the bytes the rate implies, to one packet. A
+# --source capture's rate is not known here, so for that the grader estimates it, says
+# so, and only reports.
+EXPORT_RATE=$((BITRATE + 60160))
+[[ -n "$PASSTHROUGH" ]] && EXPORT_RATE="$BITRATE"
+SCHEDULE=()
+[[ -z "$SOURCE" ]] && SCHEDULE=(--mux-rate "$EXPORT_RATE" --schedule-pct-min 99)
+
+# The PMT/content comparison needs clean delivery as the input clock advances.
+# An explicitly impaired path still measures what the live transport sheds.
+if [[ -n "$REVISION" && -z "$RATE" ]]; then
+    echo "### round-tripping PMT revisions on a paused clock"
+    if ! (cd "$WORKSPACE" && cargo run --locked ${flag[@]+"${flag[@]}"} -p moq-cli --example ts-roundtrip -- \
+        "$BITRATE" "${EXPORT[1]:-1s}" <"$SRC_TS" >"$SUB_TS" 2>"$HARNESS_RUN/sub.log"); then
+        dump_logs
+        exit 1
+    fi
+    if [[ -n "$CAPTURE_OUT" ]]; then
+        cp "$SUB_TS" "$CAPTURE_OUT"
+    fi
+    grade_decode
+    report_si
+    grade_revision
+    grade_compliance
+    exit 0
+fi
+
+TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE/Cargo.toml" --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+[[ -n "$TARGET_BASE" ]] || {
+    echo "error: could not resolve cargo target directory" >&2
+    exit 1
+}
+
+echo "### building moq-relay + moq-cli ($PROFILE)"
+[[ -n "$RATE" ]] && flag+=(-p moq-shaper)
+(cd "$WORKSPACE" && cargo build --locked ${flag[@]+"${flag[@]}"} -p moq-relay -p moq-cli)
+RELAY="$TARGET_BASE/$PROFILE/moq-relay"
+MOQ="$TARGET_BASE/$PROFILE/moq"
+SHAPER="$TARGET_BASE/$PROFILE/moq-shaper"
 
 # Held for the rest of the run, so a concurrent harness cannot pick the same
 # number between here and the relay's bind.
@@ -758,18 +886,6 @@ fi
 # stamps each 188-byte read, which is the only way release timing survives at all
 # (a file has none left in it). It stops itself after its own window, so the
 # round-trip below still bounds the run.
-
-# SCHEDULE carries the rate pcr-timing.py's schedule check grades against, and gates
-# on it. The generated clip is muxed at $BITRATE, which is the rate the catalog records.
-# The exporter pads to that plus one packet per 25 ms slot (60,160 b/s, its room for its
-# own clock), and passthrough carries the source's own rate, on a constant-rate schedule
-# from the first PCR: every interval is the bytes the rate implies, to one packet. A
-# --source capture's rate is not known here, so for that the grader estimates it, says
-# so, and only reports.
-EXPORT_RATE=$((BITRATE + 60160))
-[[ -n "$PASSTHROUGH" ]] && EXPORT_RATE="$BITRATE"
-SCHEDULE=()
-[[ -z "$SOURCE" ]] && SCHEDULE=(--mux-rate "$EXPORT_RATE" --schedule-pct-min 99)
 
 # Both halves matter and `wait` can only report one, so record each. The
 # exporter's own status is not incidental here: it decides whether the grader saw
@@ -899,13 +1015,6 @@ if [[ -n "$PROGRAM" ]]; then
     harness_spawn sub - capture_program
     SUB_PID="$HARNESS_PID"
 fi
-
-# shellcheck disable=SC2329  # invoked from multiple failure paths below
-dump_logs() {
-    cat "$HARNESS_RUN/process-status.log" >&2 || true
-    sed 's/^/  pub: /' "$HARNESS_RUN/pub.log" >&2 || true
-    sed 's/^/  sub: /' "$HARNESS_RUN/sub.log" >&2 || true
-}
 
 if ! ts_wait "$PUB_PID" publisher; then
     dump_logs
@@ -1087,15 +1196,7 @@ fi
 # acquisition and decoder-priming contracts are covered by fixtures. A path
 # narrower than the media sheds groups, which only holes.py grades.
 if [[ -z "$SOURCE$OPEN_GOP$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2$CLOCKLESS$RATE" ]]; then
-    if ! python3 "$DIR/decode.py" "$SRC_TS" "$SUB_TS" --output "$HARNESS_RUN/decode"; then
-        # The exporter counts what it dropped (late), trimmed (before its output began),
-        # and lost upstream (gaps), and logs each loss, so the failure says which it was.
-        echo >&2
-        echo "error: the decoded capture differs from the source; the exporter reported:" >&2
-        grep -E 'TS export release clock|media skipped upstream|missed its deadline|group evicted' \
-            "$HARNESS_RUN/sub.log" | sed 's/^/  sub: /' >&2 || true
-        exit 1
-    fi
+    grade_decode
 else
     echo "decoded-content comparison: not covered for this profile"
 fi
@@ -1117,23 +1218,7 @@ if [[ -n "$HRD$HEADROOM$LEAK$FULL$KLV$MPEG2" || (-n "$RATE" && -z "$SOURCE") ]];
     fi
 fi
 
-# Which SI survived the round-trip. Informational: the exporter rebuilds SI from the
-# catalog, so a PID the import path does not route simply is not there, and that is a
-# statement about SI_PIDS rather than a malformed stream. compliance.py grades the stream
-# an IRD receives; this says what it was carrying on the way in.
-if [[ -n "$WITH_EIT" ]]; then
-    echo
-    echo "### SI round-trip (source -> capture)"
-    count_pid() {
-        tsp -I file "$1" -P count --pid "$2" --total -O drop 2>&1 |
-            sed -n 's/.*counted \([0-9,]*\) packets.*/\1/p' | head -1
-    }
-    printf '  %-10s %-8s %12s %12s\n' TABLE PID SOURCE CAPTURE
-    for spec in "NIT:0x0010" "SDT:0x0011" "EIT:0x0012" "TDT/TOT:0x0014"; do
-        printf '  %-10s %-8s %12s %12s\n' "${spec%%:*}" "${spec##*:}" \
-            "$(count_pid "$SRC_TS" "${spec##*:}")" "$(count_pid "$SUB_TS" "${spec##*:}")"
-    done
-fi
+report_si
 
 # Leading pictures are only decodable in continuous playback, which is the case this
 # subscriber is in, so the round-trip owes every one of them, in decode order.
@@ -1174,13 +1259,7 @@ fi
 
 # The export announces each layout the source's PMT revised to, at the next version.
 if [[ -n "$REVISION" ]]; then
-    echo
-    if ! python3 "$DIR/revision.py" grade "$SRC_TS" "$SUB_TS" --report-json "$HARNESS_RUN/revision.json"; then
-        echo >&2
-        echo "error: PMT revision analysis failed (see round-trip logs below)" >&2
-        dump_logs
-        exit 1
-    fi
+    grade_revision
 fi
 
 # The delay's lead over the source's hides packets the export spends beyond the source's
@@ -1194,39 +1273,4 @@ if [[ -n "$FULL" ]]; then
         exit 1
     fi
 fi
-echo
-# Pass the source so duration-fidelity can pin the exported stream's rate. A tiny
-# capture still parses, so the round-trip can fail here with a non-empty file;
-# dump the logs and publisher status so the failure is diagnosable, not a mystery.
-if ! analyze "$SUB_TS" "$SRC_TS"; then
-    echo >&2
-    echo "error: compliance analysis failed (see round-trip logs below)" >&2
-    dump_logs
-    exit 1
-fi
-
-# compliance.py grades rate in aggregate and over fixed windows, neither of which says
-# whether the bytes between consecutive PCRs are the ones the mux rate implies, so the
-# capture goes through pcr-timing.py as well. Its hard checks gate here as they do under
-# --live, and so does pcr-schedule when the rate is known (SCHEDULE).
-echo
-if ! python3 "$DIR/pcr-timing.py" "$SUB_TS" --report-json "$HARNESS_RUN/pcr-timing.json" ${SCHEDULE[@]+"${SCHEDULE[@]}"} $STRICT; then
-    echo >&2
-    echo "error: PCR timing analysis failed (see round-trip logs below)" >&2
-    dump_logs
-    exit 1
-fi
-
-# pcr-schedule allows each PCR a packet of slack, but an IRD or a TR 101 290 probe holds
-# every PCR to within 500 ns of its byte position at the mux rate (PCR_accuracy_error).
-# TSDuck's pcrverify measures exactly that, including the first PCR interval.
-if [[ ${#SCHEDULE[@]} -gt 0 ]]; then
-    echo
-    echo "### PCR accuracy (tsp -P pcrverify, +/-500 ns at ${EXPORT_RATE} b/s)"
-    if ! python3 "$DIR/accuracy.py" "$SUB_TS" --bitrate "$EXPORT_RATE" --log "$HARNESS_RUN/pcrverify.log"; then
-        echo >&2
-        echo "error: PCRs stray from their byte position (see $HARNESS_RUN/pcrverify.log)" >&2
-        dump_logs
-        exit 1
-    fi
-fi
+grade_compliance

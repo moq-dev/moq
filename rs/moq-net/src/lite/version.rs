@@ -24,6 +24,10 @@ pub enum Version {
 	/// announcement on the same stream, and name a Route ID in place of the hop chain.
 	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges.
 	Lite07,
+	/// Lite-08, still work in progress: advertised over ALPN as `moq-lite-08-wip` and
+	/// only when a caller names it, so the default version sets leave it out. Its wire
+	/// is lite-07's so far.
+	Lite08,
 }
 
 // Feature predicates list the old versions explicitly, so a future version falls
@@ -185,7 +189,7 @@ impl Version {
 	pub(crate) fn has_group_order(self) -> bool {
 		match self {
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 => true,
-			Self::Lite06 | Self::Lite07 => false,
+			Self::Lite06 | Self::Lite07 | Self::Lite08 => false,
 		}
 	}
 
@@ -392,6 +396,7 @@ impl fmt::Display for Version {
 			Self::Lite05 => write!(f, "moq-lite-05"),
 			Self::Lite06 => write!(f, "moq-lite-06"),
 			Self::Lite07 => write!(f, "moq-lite-07"),
+			Self::Lite08 => write!(f, "moq-lite-08-wip"),
 		}
 	}
 }
@@ -406,6 +411,7 @@ impl From<Version> for crate::Version {
 			Version::Lite05 => crate::Version::lite(Version::Lite05),
 			Version::Lite06 => crate::Version::lite(Version::Lite06),
 			Version::Lite07 => crate::Version::lite(Version::Lite07),
+			Version::Lite08 => crate::Version::lite(Version::Lite08),
 		}
 	}
 }

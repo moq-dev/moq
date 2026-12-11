@@ -86,9 +86,33 @@ allow-wildcard-paths = true
 crate = "rind"
 deny-multiple-versions = true
 
+# kuic is the only QUIC stack we develop; sh/rs/arch.py checks direct dependencies, these the whole graph.
+[[bans.deny]]
+crate = "quinn"
+
+[[bans.deny]]
+crate = "quinn-proto"
+
+[[bans.deny]]
+crate = "quinn-udp"
+
+[[bans.deny]]
+crate = "noq"
+
+[[bans.deny]]
+crate = "noq-proto"
+
+[[bans.deny]]
+crate = "noq-udp"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
-allow-git = ["https://github.com/kixelated/uniffi-rs"]
+allow-git = [
+    # uniffi-bindgen's generator-only UniFFI fork. Unpublished, so it never ships in a crate.
+    "https://github.com/kixelated/uniffi-rs",
+    # The benches' harness, a dev-dependency at the revision of the flake's swole runner, which
+    # refuses a harness of another release.
+    "https://github.com/kixel-ai/swole",
+]

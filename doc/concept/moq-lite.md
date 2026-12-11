@@ -15,7 +15,10 @@ implement in an afternoon. The wire spec is
 Rust and TypeScript speak moq-lite 01 through 07 and moq-transport drafts 18
 through 22. Clients offer `moq-lite-07` first and fall back to older versions.
 moq-lite 07 is the version that carries
-[publisher identities](#publisher-identities).
+[publisher identities](#publisher-identities). moq-lite 08 is in progress as
+`moq-lite-08-wip`, offered only where a peer names it; its wire can change
+between any two builds, so pin it only between peers built from the same
+source.
 
 ## Terminology
 
@@ -48,7 +51,7 @@ Once that first reply is read, the reader has **synced**: a broadcast not
 announced by then is absent rather than late, so a player can say "offline"
 instead of waiting. A relay replies from what it holds now and never waits on
 its own upstreams. moq-lite 05 and later, and moq-transport with the
-[active-count](/draft/moq-active-count) extension, mark exactly where the first
+[namespace-count](/draft/moq-namespace-count) extension, mark exactly where the first
 reply ends. Older versions sync on the peer's answer, or as soon as the
 request is sent, as a best effort. Reading an origin fed by sessions, a reader
 has synced once every current session's first reply is in, so a reconnect
@@ -244,7 +247,9 @@ expires; under public rules or a client certificate it refuses them as
 
 A subscription or fetch that loses access resets with the `UNAUTHORIZED` stream
 code and the session stays up. A client that publishes outside its grant closes
-the session with `UNAUTHORIZED`, naming the path. A session whose last
+the session with `UNAUTHORIZED`, naming the path. A relay dialing another
+relay instead leaves that broadcast off the link and sends the rest, since
+its origin holds every publisher's broadcasts. A session whose last
 credential expires closes with `EXPIRED_AUTH_TOKEN` instead: refresh the token
 and reconnect, rather than treating the credential as invalid. Older versions
 and moq-transport have no grant; the URL token keeps working everywhere. On
@@ -460,6 +465,13 @@ finished whole and its own end stands in for a successor. A fetch
 obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
+
+A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
+fetch or a bounded range without asking upstream while the max age keeps the group fresh,
+and refuses one as old itself once a successor or the group's own end proves it past. A
+group it holds with neither, and no live subscription that would bring a successor, expires
+by its arrival at the relay instead, at once under a max age of zero: the next read of it
+is a cache miss that asks upstream, and readers already holding it read on.
 
 Put together, a conference might use:
 

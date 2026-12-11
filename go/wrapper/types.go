@@ -9,7 +9,7 @@ import (
 // ffi.MoqPosition, constructible and comparable across the boundary.
 type (
 	// CongestionControl is the congestion control algorithm for a QUIC connection. Build one with
-	// BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
+	// KBRCongestionControl, BBRCongestionControl, CubicCongestionControl, or UnlimitedCongestionControl; a new algorithm
 	// joins as a new builder named after it.
 	CongestionControl = ffi.MoqCongestionControl
 	// ErrorScope is whether a protocol code is from the session or stream registry.
@@ -80,7 +80,14 @@ func DeflateCompression() *Compression {
 	return ffi.MoqCompressionDeflate()
 }
 
-// BBRCongestionControl is BBR v3, the default: it keeps queues short and the send rate steady.
+// KBRCongestionControl is KBR, the default: BBR v3 that also steps down when a lossless
+// capacity drop builds a queue.
+func KBRCongestionControl() *CongestionControl {
+	return ffi.MoqCongestionControlKbr()
+}
+
+// BBRCongestionControl is BBR v3 without KBR's step-down: it keeps queues short and the send
+// rate steady.
 func BBRCongestionControl() *CongestionControl {
 	return ffi.MoqCongestionControlBbr()
 }
@@ -181,7 +188,7 @@ const (
 	ProtocolKindUnsupported = ffi.MoqProtocolKindUnsupported
 	// ProtocolKindControlTimeout identifies a control request that took too long to answer (stream only).
 	ProtocolKindControlTimeout = ffi.MoqProtocolKindControlTimeout
-	// ProtocolKindGroupTooLarge identifies a group that could not make room for a write and was aborted.
+	// ProtocolKindGroupTooLarge identifies a group a peer aborted because it could not make room for it.
 	ProtocolKindGroupTooLarge = ffi.MoqProtocolKindGroupTooLarge
 	// ProtocolKindSkip identifies a publisher declaring that no group will ever exist at these starts.
 	ProtocolKindSkip = ffi.MoqProtocolKindSkip
