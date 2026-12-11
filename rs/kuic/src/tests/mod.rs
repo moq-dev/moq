@@ -2828,23 +2828,6 @@ fn idle_keep_alive_gaps(
 	gaps
 }
 
-/// A client that sets no PING interval still probes a server that advertises a shorter idle
-/// timeout, below the negotiated timeout rather than its own.
-#[test]
-fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
-	let _guard = subscribe();
-	const PEER: Duration = Duration::from_secs(2);
-	let mut server = server_config();
-	server.transport.idle_timeout = Some(PEER);
-	let mut client = client_config();
-	client.transport.idle_timeout = Some(Duration::from_secs(10));
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, server_ch) = pair.connect_with(client);
-	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, PEER);
-	assert!(gaps.len() >= 10, "{gaps:?}");
-	assert!(gaps.iter().all(|&gap| gap * 3 < PEER), "{gaps:?}");
-}
-
 /// A peer advertising the smallest idle timeout the wire carries still idles on three probe
 /// timeouts, so it draws PINGs no faster than those allow, and the connection stays up.
 #[test]
@@ -2888,26 +2871,29 @@ fn keep_alive_follows_the_local_idle_timeout() {
 }
 
 /// An explicit PING interval no shorter than the negotiated idle timeout falls back to the derived
-/// interval, and an unset one uses that same default.
+/// interval. An unset interval also derives from the peer's shorter idle timeout.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
 	let _guard = subscribe();
 	const IDLE: Duration = Duration::from_secs(2);
-	let connect = |keep_alive| {
+	let connect = |keep_alive, local_idle| {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
 		client.transport.limits.ping_interval = keep_alive;
+		if let Some(local_idle) = local_idle {
+			client.transport.idle_timeout = Some(local_idle);
+		}
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
 	};
 
-	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)));
+	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)), None);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 
-	let (mut pair, client_ch, server_ch) = connect(None);
+	let (mut pair, client_ch, server_ch) = connect(None, Some(Duration::from_secs(10)));
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");

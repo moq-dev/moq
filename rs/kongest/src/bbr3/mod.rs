@@ -3366,6 +3366,8 @@ mod test {
 
         // The cut leaves the link below the drain pacing rate. Re-time the queued
         // STARTUP backlog too, or it drains at the old rate and ends DRAIN early.
+        // The link keeps sending when the congestion window allows it and reports
+        // window limitation while the backlog is above BDP.
         sim.set_bw(BW * 0.8 * DRAIN_PACING_GAIN);
         let mut served = sim.now_ns;
         for packet in &mut sim.flight {
@@ -4682,7 +4684,7 @@ mod test {
     ///
     /// Two phases over the same constant-rate FIFO simulator as A.1:
     ///  1. Reach steady state with plain (unaggregated) delivery, one ACK per packet, as in
-    ///     `probe_bw_exits_probe_down_to_probe_cruise_on_inflight`, driving STARTUP -> DRAIN ->
+    ///     `backlogged_flow_enters_and_cycles_probe_bw`, driving STARTUP -> DRAIN ->
     ///     PROBE_BW and on into PROBE_CRUISE.
     ///  2. On entering PROBE_CRUISE, switch the path to aggregate ACKs: completed packets are held
     ///     and released in bursts on a fixed `AGG_NS` epoch grid (the L2 batching / radio-DRX
@@ -4752,7 +4754,7 @@ mod test {
 
         // Aggregation is off until the flow reaches PROBE_CRUISE; before that the path acks
         // one packet at a time (distinct ack_ns), exactly like the cruise-reaching harness in
-        // probe_bw_exits_probe_down_to_probe_cruise_on_inflight.
+        // backlogged_flow_enters_and_cycles_probe_bw.
         let mut agg_on = false;
         let mut cruise_start_round: Option<u64> = None;
 
@@ -5050,7 +5052,7 @@ mod test {
         let mut pn: u64 = 0;
 
         // Delayed-ACK receiver is off until PROBE_CRUISE; before that one ACK per packet, as in
-        // probe_bw_exits_probe_down_to_probe_cruise_on_inflight.
+        // backlogged_flow_enters_and_cycles_probe_bw.
         let mut delayed_on = false;
         // Packet number of the first packet of a pair still waiting for its partner (the
         // "every other packet" hold). When the partner is sent, both are stamped with the

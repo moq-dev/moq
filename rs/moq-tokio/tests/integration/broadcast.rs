@@ -89,6 +89,7 @@ async fn receive_hello(sub_consumer: &moq_net::origin::Consumer, announcements: 
 async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<Item = (&'static str, &'static str)>) {
 	let (pub_origin, _broadcast, _track) = hello_track();
 	let (mut server, addr) = test_server_version(server_version.map(|version| version.parse().unwrap())).await;
+	let mut closing = tokio::task::JoinSet::new();
 	for (scheme, version) in cases {
 		let expected = version.parse().unwrap();
 		let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
@@ -96,7 +97,7 @@ async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<I
 			let request = server.accept().await.expect("no incoming connection");
 			let session = request.with_publisher(&pub_origin).ok().await.expect("accept session");
 			assert_eq!(session.version(), expected, "{scheme} {version}");
-			let _ = session.closed().await;
+			session
 		};
 		let subscriber = async {
 			let sub_origin = moq_tokio::origin::spawn();
@@ -108,12 +109,17 @@ async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<I
 			receive_hello(&sub_consumer, &mut announcements).await;
 			drop(connection);
 		};
-		kio::clock::timeout(TIMEOUT, async {
-			tokio::join!(publisher, subscriber);
-		})
-		.await
-		.unwrap_or_else(|_| panic!("{scheme} {version} broadcast timed out"));
+		let (session, ()) = kio::clock::timeout(TIMEOUT, async { tokio::join!(publisher, subscriber) })
+			.await
+			.unwrap_or_else(|_| panic!("{scheme} {version} broadcast timed out"));
+		// Let the old session finish closing while the listener handles the next dial.
+		closing.spawn(async move {
+			let _ = kio::clock::timeout(TIMEOUT, session.closed())
+				.await
+				.unwrap_or_else(|_| panic!("{scheme} {version} close timed out"));
+		});
 	}
+	closing.join_all().await;
 }
 
 /// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
@@ -1359,7 +1365,7 @@ async fn broadcast_max_age_omitted() {
 /// The newest moq-lite version both sides advertise by default.
 ///
 /// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
-/// so `broadcast_websocket` keeps tracking "the newest", not a frozen value.
+/// so both WebSocket cases keep checking the newest version.
 const NEWEST_LITE: &str = "moq-lite-07";
 
 /// Both direct and fallback dials reach the WebSocket listener, with the URI
