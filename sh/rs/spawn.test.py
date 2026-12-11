@@ -74,6 +74,10 @@ class SpawnTest(unittest.TestCase):
     def allow(self) -> str:
         return (self.root / "sh/rs/spawn.allow").read_text()
 
+    def test_repo_passes(self):
+        result = subprocess.run(["python3", str(SCRIPT)], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_counts_only_library_code(self):
         self.assertEqual(self.run_script("--write").returncode, 0)
         listed = [line for line in self.allow().splitlines() if not line.startswith("#")]

@@ -318,6 +318,11 @@ mod tests {
 	///
 	/// Call it from the test's own thread, which libtest names after the test.
 	fn checked(cycle: bool, case: fn()) {
+		child(true, cycle, case);
+	}
+
+	/// [`checked`], with the checker on only if `enabled`, whatever the test runner set.
+	fn child(enabled: bool, cycle: bool, case: fn()) {
 		if std::env::var_os(CHILD).is_some() {
 			case();
 			return;
@@ -326,12 +331,13 @@ mod tests {
 			.name()
 			.expect("checked runs on the test's own thread")
 			.to_owned();
-		let output = std::process::Command::new(std::env::current_exe().unwrap())
-			.args([&test, "--exact", "--test-threads=1"])
-			.env("KIO_LOCK_ORDER", "1")
-			.env(CHILD, "1")
-			.output()
-			.unwrap();
+		let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+		command.args([&test, "--exact", "--test-threads=1"]).env(CHILD, "1");
+		match enabled {
+			true => command.env("KIO_LOCK_ORDER", "1"),
+			false => command.env_remove("KIO_LOCK_ORDER"),
+		};
+		let output = command.output().unwrap();
 		let stdout = String::from_utf8_lossy(&output.stdout);
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		assert!(stdout.contains("running 1 test"), "no test named {test}: {stdout}");
@@ -431,18 +437,17 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn off_unless_enabled() {
-		// The test runner may set the variable; this case only holds in a process without it.
-		if std::env::var_os("KIO_LOCK_ORDER").is_some() {
-			return;
-		}
-		let a = Lock::new(First);
-		let b = Lock::new(Second);
-		{
-			let _a = a.lock();
+		child(false, false, || {
+			let a = Lock::new(First);
+			let b = Lock::new(Second);
+			{
+				let _a = a.lock();
+				let _b = b.lock();
+			}
 			let _b = b.lock();
-		}
-		let _b = b.lock();
-		let _a = a.lock();
+			let _a = a.lock();
+		});
 	}
 }

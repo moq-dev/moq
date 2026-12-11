@@ -564,8 +564,7 @@ impl Consumer {
 		frame_start: u64,
 	) -> Option<(kio::Consumer<TrackState>, group::Consumer)> {
 		// The routes cloned out first, so the logical track's lock never nests the route's.
-		let routes = self.with_state(|state| state?.read().routes.clone())?;
-		let copy = routes.parked()?;
+		let copy = self.routes()?.parked()?;
 		copy.with_state(|state| {
 			let state = state?;
 			let opened = state.read().cache.pool().now_wall();
