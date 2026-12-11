@@ -22,12 +22,11 @@ Mutex<Option<flate::Encoder>>` parks one finished group's encoder until "another
 group needs it or the account drops", so a sparse telemetry track that writes
 one snapshot group a tick pins a full encoder between ticks.
 
+Decided 2026-12-11 (maintainer, /quest-run): a finished group's encoder
+returns to one shared, capped compressor pool (encoders are interchangeable
+after `reset()`), so busy tracks keep reuse while idle tracks hold nothing;
+pick and document the cap's default (rejected: free the encoder when each
+group ends; free the per-track spare after the track sits idle).
+
 Rerun `session_high_streams` before and after and report `setup_bytes` and
 per-update time for both deflate and plain.
-
-## Waiting
-
-- Maintainer: Where should a finished group's deflate encoder go instead of a per-track spare?
-  - Pool-wide bounded free list (Recommended) - encoders are interchangeable after `reset()`, so one `cache::Pool`-level stack capped by count keeps reuse for busy tracks while idle tracks hold nothing; the cap needs a default
-  - Drop the encoder when its group finishes - simplest and zero idle heap, but every group allocates and zeroes 384 KiB, which hurts high-rate compressed tracks
-  - Keep the per-track spare but free it after the track goes idle for one expiry window - keeps today's reuse, adds a timer-driven sweep per track

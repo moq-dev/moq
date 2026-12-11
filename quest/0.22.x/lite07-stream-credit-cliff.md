@@ -24,12 +24,10 @@ benches run with unlimited stream credit, so they measure software cost and
 cannot show this cliff (module docs in `rs/moq-net/benches/session/mod.rs`).
 
 Reproduce it first with `cluster.join`'s transport limits set to 10,000 in the
-`Dense` fixture, then implement the chosen fix and add a regression test under
+`Dense` fixture, then implement the fix and add a regression test under
 `rs/moq-net/tests/`.
 
-## Waiting
-
-- Maintainer: What should a lite-07 subscribe do once the peer's concurrent bidi stream grant is used up?
-  - Fail loud past the grant (Recommended) - the subscribe returns an error that names stream credit (and stats count it), so a 10,000-track consumer sees why instead of hanging; the default grant stays as it is
-  - Raise the default grant to cover `session::Limits` scale - keeps large consumers working, but every connection's peer may then hold that many streams' state
-  - Keep waiting, but report it - a subscribe stays queued until credit returns, with a stats gauge of subscribes waiting on credit
+Decided 2026-12-11 (maintainer, /quest-run): a subscribe past the peer's
+concurrent bidi stream limit fails with an error that names stream credit,
+and the default limit stays as it is (rejected: raise the default stream
+limit; keep the subscribe waiting and report it in stats).

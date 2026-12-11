@@ -33,8 +33,8 @@ The in-memory transport preallocates no buffers, but every stream still costs
 its shared channel state, and the bench's mock wrapper
 (`rs/moq-net/tests/integration/support/mock.rs`) adds an `Arc<Line>` per
 direction. Part of the measured heap is therefore harness-only. Profile one
-storm call's live allocations by call site (`swole inspect` on Linux, or a
-heap profiler on macOS), subtract the transport and mock share, attribute the
-rest per subscription, and fix the largest
+storm call's allocations still live when it returns, by call site, with a
+heap profiler (such as `heaptrack` on Linux), subtract the transport and
+mock share, attribute the rest per subscription, and fix the largest
 non-essential holders and growth reallocations (swole flags `realloc-moves` on
 every case) one measured commit at a time.
