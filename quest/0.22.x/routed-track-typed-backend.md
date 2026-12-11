@@ -12,6 +12,11 @@ their readers' records.
 
 ## Plan
 
+- First, build a front's routed `TrackState` with `Backend::Routed` from birth, so
+  `Request::routes` no longer swaps the backend late (or allocates and drops a default
+  `Box<CacheState>`), and delete the in-poll backend re-checks (`Consumer::poll_largest_after`'s `*_attached`,
+  `poll_group`, `poll_grouped`, and `fetch_group`) that catch reads parked on the cache before
+  the swap.
 - Move the cache-only logic in `rs/moq-net/src/model/track/state.rs`, `miss.rs`, `cursor.rs`,
   `slot.rs`, `producer.rs`, and `fill.rs` onto `impl CacheState` (or functions taking
   `&CacheState`/`&mut CacheState` plus the shared fields they need), reached from one
@@ -19,5 +24,3 @@ their readers' records.
 - Cover `Request::renew` on a routed track (the backend stays `Routed` with the old routes) and
   the routed `charge_debt` branch, which drops debt `owe_readers` leaves unpaid instead of
   carrying it as `pay_written` does; decide each by the shape the types force.
-- Build a routed `TrackState` with `Backend::Routed` directly, so `Request::routes` no longer
-  allocates and drops a default `Box<CacheState>`.

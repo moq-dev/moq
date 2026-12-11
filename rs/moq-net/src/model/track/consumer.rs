@@ -947,12 +947,17 @@ impl Consumer {
 			let Some(state) = state else {
 				return Poll::Ready(None);
 			};
-			let cache = {
+			// Poll the route only once the guard drops: it locks a copy's own track state.
+			let backend = {
 				let guard = state.read();
-				if let Some(routes) = guard.routes() {
-					return routes.poll_largest(seen, bounds, waiter);
+				match guard.routes() {
+					Some(routes) => Err(routes.clone()),
+					None => Ok(guard.cache.clone()),
 				}
-				guard.cache.clone()
+			};
+			let cache = match backend {
+				Ok(cache) => cache,
+				Err(routes) => return routes.poll_largest(seen, bounds, waiter),
 			};
 			let mut live_attached = None;
 			let mut ended_attached = None;

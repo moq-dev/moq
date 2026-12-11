@@ -3672,7 +3672,9 @@ impl TrackState {
 		waiter: &kio::Waiter,
 	) -> bool {
 		let Some(c) = self.cache_ref() else {
-			return false;
+			// As an empty cache answers: with the floor, every key before the end may land.
+			let open = groups.start..groups.end.min(self.final_key().unwrap_or(u64::MAX));
+			return floor && !open.is_empty() && !delivered.is_some_and(|delivered| delivered.covers(open));
 		};
 		let grace = match c.upstream.proven {
 			true => Duration::MAX,

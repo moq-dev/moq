@@ -27353,6 +27353,14 @@ fn routed_track_consumer_and_late_route_attach() {
 	assert!(consumer.skips().is_empty());
 	assert!(consumer.skipped_in(0..5, &noop).is_empty());
 	assert!(consumer.skips_since(&mut SkipsSeen::default(), 5, &noop).is_empty());
+	assert!(
+		consumer.may_land(0..5, true, Duration::ZERO, None, &noop),
+		"with the floor, any group may still land"
+	);
+	assert!(
+		!consumer.may_land(0..5, false, Duration::ZERO, None, &noop),
+		"without the floor, nothing has arrived to land past"
+	);
 	consumer.ask(Ask::Refresh);
 
 	// The parked reads now wait on the route for a copy to serve.
