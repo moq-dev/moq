@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::{
 	Error, Path,
 	coding::{Form, varint},
+	util::shrink,
 };
 
 use super::{PathRef, Version};
@@ -48,8 +49,7 @@ fn resolve(base: Option<&Path>, path: PathRef) -> Result<Option<Path>, Error> {
 		return Ok(Some(path.rest));
 	};
 	let keep = usize::try_from(path.keep).map_err(|_| Error::ProtocolViolation)?;
-	let head = base.head(keep).ok_or(Error::ProtocolViolation)?;
-	let suffix = head.join(&path.rest);
+	let suffix = base.head_join(keep, &path.rest).ok_or(Error::ProtocolViolation)?;
 	Ok(suffix
 		.ok()
 		.filter(|suffix| crate::path::wire_depth(suffix) <= Path::MAX_PARTS))
@@ -102,10 +102,14 @@ impl AnnounceDecoder {
 	/// An ANNOUNCE_END: retire the id, returning its suffix, or `None` if it was refused.
 	pub fn end(&mut self, id: u64) -> Result<Option<Path>, Error> {
 		if let Some(suffix) = self.live.suffixes.remove(&id) {
+			shrink(&mut self.live.suffixes);
 			return Ok(Some(suffix));
 		}
 		match self.refused.remove(&id) {
-			true => Ok(None),
+			true => {
+				shrink(&mut self.refused);
+				Ok(None)
+			}
 			false => Err(Error::ProtocolViolation),
 		}
 	}
@@ -154,6 +158,7 @@ impl Trie {
 		// Nothing else passes through here, so nothing else is beneath it either.
 		if node.ids.is_empty() {
 			children.remove(key);
+			shrink(children);
 			return;
 		}
 		Self::remove_from(&mut node.children, keys, id);
@@ -224,6 +229,7 @@ impl AnnounceEncoder {
 			return;
 		}
 		let suffix = self.live.suffixes.remove(&id).expect("end for a live id");
+		shrink(&mut self.live.suffixes);
 		self.heads.remove(suffix.parts(), id);
 	}
 

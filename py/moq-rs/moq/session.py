@@ -318,8 +318,9 @@ class Reservation:
     """One track's standing claim on an :class:`Allocator`.
 
     :meth:`rate` is a snapshot: ``None`` means no estimate, so hold the
-    current rate, and ``0`` is a real zero rate. While nothing subscribes it
-    is the share the track would get.
+    current rate, and ``0`` is a real zero rate. While nothing subscribes (on
+    a session's allocator, nothing through its own connection) it is the
+    share the track would get.
     """
 
     def __init__(self, inner: MoqReservation) -> None:

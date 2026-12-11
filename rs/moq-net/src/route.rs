@@ -15,6 +15,7 @@ pub(crate) fn close(err: Error) -> crate::stats::RouteClose {
 		Error::Role | Error::Partial => RouteClose::Role,
 		Error::Unasked | Error::Unrouted => RouteClose::Unasked,
 		Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => RouteClose::Other,
+		_ => RouteClose::Other,
 	}
 }
 

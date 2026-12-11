@@ -304,6 +304,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
+	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets
@@ -387,6 +388,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		going_away: goaway.going_away().clone(),
 		auth: auth.clone(),
 		announces,
+		announce_bytes,
 		viewers,
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
@@ -582,7 +584,7 @@ struct Present {
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
 	/// Set by a token whose peer broke the protocol, which ends the session.
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	/// Whether the first poll decided who answers the peer's tokens.
 	started: bool,
 	/// The connection's own credential, held for the life of the session.
@@ -628,7 +630,7 @@ struct PresentToken {
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	id: u64,
 	/// Its place in line for the peer's stream credit while a request stream opens.
 	open: crate::transport::open::Open,
@@ -757,10 +759,9 @@ impl PresentToken {
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
-							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
+							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
 								Some(None) => return Poll::Ready(Error::ProtocolViolation),
 								expires => expires.flatten(),
 							};

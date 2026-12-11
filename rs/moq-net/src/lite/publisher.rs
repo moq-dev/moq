@@ -32,6 +32,8 @@ use super::Version;
 #[cfg(test)]
 mod accounting_model;
 pub(super) mod routed;
+#[cfg(feature = "fuzz")]
+pub use routed::RequestBench;
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.
@@ -224,11 +226,14 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.map(|via| {
-			origin.with_node(match via {
+		Poll::Ready(via.and_then(|via| {
+			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
-				crate::route::node::Via::Route { node } => origin::NodeFilter::Route { node },
-			})
+				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
+				// A way this build cannot follow reaches nothing.
+				_ => return None,
+			};
+			Some(origin.with_node(filter))
 		}))
 	}
 
@@ -700,14 +705,11 @@ impl AuthServe {
 
 	fn write(stream: &mut Stream<Transport, Version>, reply: crate::auth::Reply) -> Result<bool, Error> {
 		let msg = match reply {
-			crate::auth::Reply::Grant(grant) => {
-				let now = kio::clock::wall();
-				lite::AuthReply::Ok(lite::AuthOk {
-					publish: grant.publish,
-					subscribe: grant.subscribe,
-					expires: grant.expires.map(|at| at.saturating_duration_since(now)),
-				})
-			}
+			crate::auth::Reply::Grant(grant) => lite::AuthReply::Ok(lite::AuthOk {
+				publish: grant.publish,
+				subscribe: grant.subscribe,
+				expires: grant.expires.map(|at| at.saturating_duration_since(kio::clock::wall())),
+			}),
 			crate::auth::Reply::Refuse { code, reason } => lite::AuthReply::Error(lite::AuthError {
 				code: crate::lite::error::to_session_code(&code).into(),
 				reason,
@@ -1365,6 +1367,7 @@ impl AnnounceRun {
 			// Filtered on the way out; the peer never saw it.
 			return Ok(());
 		};
+		crate::util::shrink(&mut self.live);
 		tracing::debug!(route = %absolute, "unannounce");
 		match advertised.id {
 			Some(id) => {

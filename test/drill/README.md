@@ -203,7 +203,7 @@ mutation uses `impaired`, where that fault is armed.
 | `reconnect-stops-after-session-loss` | redialing after an established session is lost | `relay_killed_mid_group_aborts_then_resumes::loopback` |
 | `relay-withdraws-lost-publisher` | withdrawing a publisher's announcements when its session is lost | `interrupted_publisher_republishes_new_content::loopback` |
 | `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
-| `fills-never-asked` | asking upstream for a group a fill owes, which on lite-07 joins the subscription's ranges | `bursts_cross_a_cluster::loopback` |
+| `fills-never-asked` | asking upstream for a group a fill owes: on lite-07 through the subscription's ranges, or a `Recovery` subscription for a group it already accounted for or dropped as stale | `bursts_cross_a_cluster::loopback` |
 | `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::loopback` |
 | `stale-session-never-demoted` | ranking a stale session's routes as draining | `a_stale_peer_link_drains_its_routes_until_heard` |
 

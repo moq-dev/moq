@@ -15,7 +15,9 @@ pub struct Grant {
 	pub publish: Prefixes,
 	/// The paths this side may subscribe to from the peer.
 	pub subscribe: Prefixes,
-	/// The wall-clock time the grant ends at, or `None` for never.
+	/// The wall-clock time the grant ends at, or `None` for never. Holding the grant does not
+	/// enforce it: whoever issued it revokes it at this time, unless the protocol carrying it
+	/// lapses it on its own (as a moq-transport route token's grant does).
 	pub expires: Option<kio::clock::Wall>,
 }
 

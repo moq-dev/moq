@@ -618,8 +618,8 @@ mod tests {
 		assert!("::ffff:203.0.113.0/129".parse::<Remote>().is_err());
 	}
 
-	#[test]
-	fn list_omits_credentials() {
+	#[kio::test]
+	async fn list_omits_credentials() {
 		let registry = Registry::new();
 		let mut session = request("abc", "/room", "127.0.0.1:1");
 		session.query = Some("jwt=secret".into());
@@ -635,8 +635,8 @@ mod tests {
 
 	/// Two live sessions sharing an id are both listed and nudged, and ending one
 	/// leaves the other registered.
-	#[test]
-	fn a_shared_id_keeps_each_registration_apart() {
+	#[kio::test]
+	async fn a_shared_id_keeps_each_registration_apart() {
 		let registry = Registry::new();
 		let first = registry.register(request("abc", "/one", "127.0.0.1:1"));
 		let second = registry.register(request("abc", "/two", "127.0.0.1:2"));
@@ -651,7 +651,7 @@ mod tests {
 		assert!(registry.list(&Filter::default()).is_empty());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_push_wakes_the_registration_once() {
 		use futures::FutureExt;
 

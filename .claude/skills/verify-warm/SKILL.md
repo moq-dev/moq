@@ -1,6 +1,9 @@
 ---
 name: verify-warm
 description: Model-check warm-pull routing convergence (`rs/moq-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/moq-net`.
+paths:
+  - "rs/kixel-net/**"
+  - "rs/moq-net/**"
 ---
 
 # Verify warm pulls settle

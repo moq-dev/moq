@@ -3,6 +3,7 @@ import { Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals
 import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Liveness } from "../connection/liveness.ts";
@@ -90,6 +91,12 @@ export interface ConnectionProps {
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
 	probeTarget?: Getter<number>;
+	/**
+	 * The connection whose allocator counts the subscriptions this session serves.
+	 *
+	 * @internal
+	 */
+	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 	liveness?: Getter<Liveness>;
 	/** This link's price, declared in our SETUP and winning over the peer's (lite-06+). */
@@ -199,6 +206,7 @@ export class Connection implements Session {
 		token,
 		implementation = IMPLEMENTATION,
 		probeTarget,
+		audience,
 		liveness,
 		cost,
 		priority = 0,
@@ -274,10 +282,17 @@ export class Connection implements Session {
 			this.#fail(err);
 		});
 
-		this.#publisher = new Publisher(this.#quic, this.#version, this.hop, publish, {
-			grant: this.#auth.scope,
-			ready: this.#auth.setupAnswered(),
-		});
+		this.#publisher = new Publisher(
+			this.#quic,
+			this.#version,
+			this.hop,
+			publish,
+			{
+				grant: this.#auth.scope,
+				ready: this.#auth.setupAnswered(),
+			},
+			audience,
+		);
 		this.#subscriber = new Subscriber(
 			this.#quic,
 			this.#version,

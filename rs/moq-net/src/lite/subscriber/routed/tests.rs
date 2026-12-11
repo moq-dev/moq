@@ -132,6 +132,43 @@ async fn a_claim_is_served_as_it_arrives() {
 	cursor.expect_next_ended("room").await;
 }
 
+/// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes
+/// naming a base past the session's byte budget close the session, however few claims it
+/// holds, and an ended claim gives its bytes back.
+#[kio::test]
+async fn claim_paths_are_charged_by_their_bytes() {
+	let (session, _consumer) = subscriber();
+	let mut routed = asking(&session, &Permit::default());
+	routed.bytes = crate::session::Slots::new(100);
+	let long = "x".repeat(60);
+	let start = |suffix: PathRef| Wire::Start {
+		suffix,
+		identity: Identity::random(),
+		claim: claim(0),
+	};
+	routed
+		.receive(start(PathRef::literal(Path::new(&long).unwrap())))
+		.unwrap();
+	// Keeps the whole 60-byte segment of the claim before it and adds two bytes.
+	let copy = || PathRef {
+		base: 1,
+		keep: 1,
+		rest: Path::from_static("y"),
+	};
+	routed.receive(start(copy())).unwrap_err();
+
+	// An ended claim's bytes go to the next.
+	let (session, _consumer) = subscriber();
+	let mut routed = asking(&session, &Permit::default());
+	routed.bytes = crate::session::Slots::new(100);
+	for id in 0..3 {
+		routed
+			.receive(start(PathRef::literal(Path::new(&long).unwrap())))
+			.unwrap();
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+}
+
 /// A session whose peer declared no Node ID asks it only for what the origin's readers
 /// want, and for nothing once none does.
 #[kio::test]
@@ -940,4 +977,65 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	pump(&mut routed, &subscriber);
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
+}
+
+/// A session that once held a burst of the peer's routes and claims gives back the room for
+/// them once they end, rather than holding it for as long as the session lives.
+#[kio::test]
+async fn ended_routes_and_claims_give_back_their_room() {
+	const BURST: u64 = 1024;
+	// Far below room for the whole burst, whatever the table rounds to.
+	const DRAINED: usize = BURST as usize / 8;
+
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	for i in 0..BURST {
+		let suffix = PathRef::literal(Path::new(&format!("live/{i}")).unwrap());
+		let identity = Identity::random();
+		let claim = claim(0);
+		routed
+			.receive(Wire::Start {
+				suffix,
+				identity,
+				claim,
+			})
+			.unwrap();
+	}
+	assert_eq!(routed.pending.live.len(), BURST as usize);
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed).len(), BURST as usize);
+
+	for id in 0..BURST {
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+	routed.receive(Wire::Floor { id: 0, revision: 2 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert!(served(&routed).is_empty());
+
+	// Routes to as many other nodes, each ended.
+	for relay in 0..BURST {
+		let node = NodeName {
+			relay: 100 + relay,
+			marked: false,
+		};
+		routed.receive(route(node)).unwrap();
+	}
+	for id in 1..=BURST {
+		routed.receive(Wire::RouteEnd { id }).unwrap();
+	}
+	pump(&mut routed, &subscriber);
+
+	let tables = [
+		("claims", routed.claims.capacity()),
+		("served", routed.served.capacity()),
+		("batch", routed.pending.live.capacity()),
+		("slots", routed.held.capacity()),
+		("routes", routed.routes.capacity()),
+		("named", routed.named.capacity()),
+	];
+	for (table, capacity) in tables {
+		assert!(capacity <= DRAINED, "{table}: {capacity}");
+	}
 }

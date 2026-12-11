@@ -1110,7 +1110,7 @@ struct Unis {
 	uni: Uni,
 	early: std::collections::VecDeque<Reader<RecvStream, crate::Version>>,
 	tasks: TaskSet,
-	fatal: kio::Shared<Option<Error>>,
+	fatal: kio::Lock<Option<Error>>,
 	ended: Option<Error>,
 }
 
@@ -1205,7 +1205,7 @@ struct Uni {
 struct UniServe {
 	uni: Uni,
 	step: UniStep,
-	fatal: kio::Shared<Option<Error>>,
+	fatal: kio::Lock<Option<Error>>,
 }
 
 /// Where [`UniServe`] waits.
@@ -1224,7 +1224,7 @@ enum UniStep {
 }
 
 impl UniServe {
-	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Shared<Option<Error>>) -> Self {
+	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Lock<Option<Error>>) -> Self {
 		let reader = reader.with_stats(uni.subscriber.stats());
 		Self {
 			uni,

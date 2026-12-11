@@ -24,7 +24,6 @@
 
 All of the hosted demos at **[moq.dev/demo](https://moq.dev/demo)** run on the open-source code in this repository:
 
-- **[Voice AI](https://moq.dev/voice)**: talk to a Pipecat voice agent over MoQ with faster-than-real-time TTS bursts, instant barge-in, and live transcripts (no WebRTC).
 - **[CARLA Teleoperation](https://moq.dev/carla)**: steer simulated trucks in real time with on-demand cameras, vehicle controls, and telemetry on one connection.
 - **[MoQ Boy](https://moq.dev/boy)**: crowd-controlled Game Boy (video down, button inputs up, sleeps when nobody is watching).
 - **[hang.live](https://hang.live)**: multi-party video conferencing with spatial audio and chat, built without WebRTC.
@@ -167,6 +166,10 @@ just ci          # run the merge queue's gate locally before pushing
 ```
 
 See the [development guide](doc/setup/dev.md), [troubleshooting](https://doc.moq.dev/setup/troubleshooting), and [justfile](justfile) for full-repo checks (`--all`, `just gate`), cross-language interop tests, and Windows setup.
+
+## Sponsors
+
+MoQ is sponsored by [Variadic](https://variadic.sh), makers of [Pullfrog](https://pullfrog.com).
 
 ## License
 

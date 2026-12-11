@@ -142,10 +142,10 @@ class Versions(unittest.TestCase):
         for value in ("", "0.22.0", "0.0", "0.022"):
             self.write("version.json", json.dumps({**self.config, "minor": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
-        for value in ("additive", "api", "wire"):
+        for value in ("additive", "breaking"):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertIn("disabled", self.check().stdout)
-        for value in ("", "Additive", "breaking"):
+        for value in ("", "Additive", "api", "wire"):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
 

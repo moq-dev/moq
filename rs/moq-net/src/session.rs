@@ -1393,12 +1393,13 @@ impl Drop for Working {
 /// Bounds on what one peer can make a session hold, where its transport does not already.
 ///
 /// Each request holds a stream of its own, so the transport's stream credit bounds those.
-/// A peer that announces past `announces` loses the session, closed with
+/// A peer that announces past `announces` or `announce_bytes` loses the session, closed with
 /// `TOO_MANY_REQUESTS`. The stats sessions rows report announcement and subscription peaks.
 ///
 /// ```
 /// let mut limits = moq_net::session::Limits::default();
 /// limits.announces = 1_000;
+/// limits.announce_bytes = 256 << 10;
 /// limits.live_edges = Some(256 << 20);
 /// let client = moq_net::Client::new().with_limits(limits);
 /// ```
@@ -1408,6 +1409,13 @@ pub struct Limits {
 	/// Broadcasts (moq-lite) or namespaces (moq-transport) the peer may have announced to us.
 	pub announces: usize,
 
+	/// Bytes of path the claims a moq-lite-07 peer has announced to us may name in all.
+	///
+	/// A lite-07 claim may copy most of its path from another the peer holds, so a few bytes
+	/// on the wire can name a path thousands of bytes long; this bounds what those paths hold,
+	/// whatever the count.
+	pub announce_bytes: usize,
+
 	/// Bytes the newest group of every track we receive from the peer may hold in all.
 	///
 	/// The cache never evicts a live track's newest group, so a peer holding many quiet
@@ -1416,6 +1424,10 @@ pub struct Limits {
 	/// track and then the edge that moved longest ago first: the frames readers took (a
 	/// compressed track's inflated copies aside), then whole edges, of which the one being
 	/// written keeps its newest frame. `None` leaves them unbounded.
+	///
+	/// A pool with a floor (`cache::Config::with_floor`) bills each local track's floor here
+	/// too, and a session past this first gives up its floors' protection, evicting nothing,
+	/// before it sheds any live edge.
 	pub live_edges: Option<u64>,
 }
 
@@ -1424,6 +1436,8 @@ impl Default for Limits {
 	fn default() -> Self {
 		Self {
 			announces: 100_000,
+			// An average path of about 160 bytes at the full count.
+			announce_bytes: 16 << 20,
 			live_edges: None,
 		}
 	}
@@ -1464,29 +1478,38 @@ impl Slots {
 	///
 	/// A peer whose own request runs past its limits loses the session.
 	pub(crate) fn acquire(&self) -> Result<Slot, Error> {
+		self.take(1)
+	}
+
+	/// Take `count` slots until the returned guard drops, or [`Error::TooManyRequests`] when
+	/// they would run past the cap.
+	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
 		let held = self
 			.live
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
-				(live < self.max).then_some(live + 1)
+				live.checked_add(count).filter(|held| *held <= self.max)
 			})
 			.map_err(|_| Error::TooManyRequests)?
-			+ 1;
-		Ok(self.held(held))
+			+ count;
+		Ok(self.held(held, count))
 	}
 
 	/// Count one entry the transport already bounds until the returned guard drops, past the
 	/// cap too, so entries taken with [`Self::acquire`] see it.
 	pub(crate) fn hold(&self) -> Slot {
 		let held = self.live.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-		self.held(held)
+		self.held(held, 1)
 	}
 
-	fn held(&self, held: usize) -> Slot {
+	fn held(&self, held: usize, count: usize) -> Slot {
 		if let Some((stats, cap)) = &self.stats {
 			stats.hold(*cap, held as u64);
 		}
-		Slot(self.live.clone())
+		Slot {
+			live: self.live.clone(),
+			count,
+		}
 	}
 }
 
@@ -1497,12 +1520,15 @@ impl Default for Slots {
 	}
 }
 
-/// One taken [`Slots`] entry, released on drop.
-pub(crate) struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+/// Slots taken from [`Slots`], released on drop.
+pub(crate) struct Slot {
+	live: Arc<std::sync::atomic::AtomicUsize>,
+	count: usize,
+}
 
 impl Drop for Slot {
 	fn drop(&mut self) {
-		self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+		self.live.fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
 	}
 }
 

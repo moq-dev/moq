@@ -119,9 +119,9 @@ pub fn escape(content: &str) -> Cow<'_, str> {
 	Cow::Owned(out)
 }
 
-/// Whether `segment` is one escaped segment: every `\` escapes a `\` or `/`, and no `/` is bare.
-/// Whether `segment` is a single valid path segment.
-pub fn is_segment(segment: &str) -> bool {
+/// Whether `segment` is escaped: every `\` escapes a `\` or `/`, and no `/` is bare. An empty
+/// segment passes, so callers check emptiness themselves.
+pub(crate) fn is_segment(segment: &str) -> bool {
 	let mut bytes = segment.bytes();
 	while let Some(b) = bytes.next() {
 		match b {

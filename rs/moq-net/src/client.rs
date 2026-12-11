@@ -314,11 +314,18 @@ impl Client {
 	/// subscriptions from the peer resolve to a source whose route excludes it.
 	/// A declared identity still wins inside each publisher; announce filtering
 	/// is per-protocol and handled there too.
-	fn origins(&self, peer_node: crate::Hop) -> (Option<origin::Consumer>, Option<origin::Producer>) {
+	/// The publish side counts its subscriptions for `allocator`'s connection, which its
+	/// reservations tell apart from other readers.
+	fn origins(
+		&self,
+		peer_node: crate::Hop,
+		allocator: &crate::bandwidth::Allocator,
+	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
 			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
-		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+		let egress = self.stats.clone().with_audience(allocator.audience());
+		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe
 			.clone()
@@ -338,7 +345,8 @@ impl Client {
 		peer_node: crate::NodeId,
 		setup_stream: Option<Stream<Transport, Version>>,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.origins(peer_node.into());
+		let allocator = self.allocator();
+		let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -397,7 +405,7 @@ impl Client {
 				credential: start.credential,
 				estimate: Some(start.estimate),
 				peer_target: Some(start.peer_target),
-				bandwidth: self.allocator(),
+				bandwidth: allocator,
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
@@ -459,7 +467,8 @@ impl Client {
 				.start_lite(runtime, session, version, peer_node, None)
 				.map(|started| Connect::Started(Box::new(started))),
 			crate::Draft::Ietf(draft) => {
-				let (publish, subscribe) = self.origins(peer_node.into());
+				let allocator = self.allocator();
+				let (publish, subscribe) = self.origins(peer_node.into(), &allocator);
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
@@ -521,7 +530,7 @@ impl Client {
 						credential: None,
 						estimate: None,
 						peer_target: None,
-						bandwidth: self.allocator(),
+						bandwidth: allocator,
 						viewers: self.viewers(),
 						peer_implementation,
 						datagrams_unrouted: None,

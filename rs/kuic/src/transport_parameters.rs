@@ -192,6 +192,10 @@ impl TransportParameters {
 			grease_quic_bit: endpoint_config.grease_quic_bit,
 			min_ack_delay: Some(VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap()),
 			reset_stream_at: config.reset_stream_at,
+			// A path is one more than the largest ID, starting from 0
+			initial_max_path_id: config
+				.max_paths
+				.map(|paths| crate::path::Id(u32::from(paths.get()) - 1)),
 			max_receive_timestamps_per_ack: config.receive_timestamps.map_or(VarInt(0), |max| max.get().into()),
 			grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
 			write_order: Some({

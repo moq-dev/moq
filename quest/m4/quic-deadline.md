@@ -97,7 +97,9 @@ not this quest: the early probe never exceeds the congestion window, which is
 full of unacknowledged packets during an outage. This quest is the
 "below the deadline, recovery gets faster" half and the datagram expiry.
 Rejected: restoring `quic-careful-resume` too, whose gain is reasoned, not
-measured.
+measured. (Superseded 2026-12-08, maintainer, `/quest-plan`: re-opened in
+`/quest/0.24/quic-careful-resume.md` with a measure-first redial-ramp
+precondition.)
 
 ## Related
 
