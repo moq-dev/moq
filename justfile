@@ -30,6 +30,7 @@ mod gh '.github'
 # Shortcuts to avoid `demo::` prefix.
 mod boy 'demo/boy'
 mod carla 'demo/carla'
+mod voice 'demo/voice'
 mod pub 'demo/pub'
 mod relay 'demo/relay'
 mod web 'demo/web'

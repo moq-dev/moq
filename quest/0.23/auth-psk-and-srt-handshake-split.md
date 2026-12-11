@@ -6,7 +6,7 @@ Add an `Event::Key` pre-shared key lookup event (with redacted, zeroized secret 
 
 ## Plan
 
-Imported 2026-12-08 from [moq-dev/moq#11153](https://github.com/moq-dev/moq/issues/11153). Placed in `0.23.0` (breaking API phase) because widening `@moq/auth`'s `RequestSchema` discriminated union (`js/auth/src/contract.ts:203-232`) fails `just api-diff --deny` during `phase = "additive"` (`sh/api-diff/breaks.awk:30, 70-76`) and breaks exhaustive TypeScript `switch (req.event)` callers.
+Imported 2026-12-08 from [moq-dev/moq#11153](https://github.com/moq-dev/moq/issues/11153). Placed in `0.23.0` (breaking API phase) because widening `@moq/auth`'s `RequestSchema` discriminated union (`js/auth/src/contract.ts:203-232`) fails `just api-diff --deny` during `phase = "additive"` (`sh/api-diff/breaks.awk`) and breaks exhaustive TypeScript `switch (req.event)` callers.
 
 Decided 2026-12-08 (maintainer, `/quest-import` of [#11153](https://github.com/moq-dev/moq/issues/11153)):
 - ✅ Land in `0.23.0` so Rust `moq-auth` and `@moq/auth` share one clean `Event::Key` variant inside `RequestSchema`, and split `moq-srt` `Publish`/`Play` into `handshake(passphrase)` returning a handshaked handle with `serve(...)` while keeping `accept(...)` as a thin wrapper for callers without an intermediate auth step (rejected: landing in `0.22.x-later` with a separate JS `KeyRequestSchema`; replacing `Publish::accept`/`Play::accept` outright; deferring PSK auth until `kodecs-srt` supports post-proof reject codes).

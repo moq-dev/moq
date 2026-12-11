@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -226,6 +227,28 @@ def site_key(root, plan, built):
     return digest.hexdigest()
 
 
+@contextlib.contextmanager
+def dist_lock():
+    """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
+
+    `quest test` runs each package as its own concurrent workspace.py, and each one rebuilds
+    dist/ for itself and the dependencies its checks load, so one run's build must not delete
+    a dist/ another run is building or reading.
+    """
+    (ROOT / ".tmp").mkdir(exist_ok=True)
+    with (ROOT / ".tmp/js-dist.lock").open("ab") as lock:
+        # Native Windows supports sequential recipes; Unix coordinates parallel runs.
+        if os.name != "nt":
+            import fcntl
+
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("js: waiting for another run's dist/ builds", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run(action, plan):
     packages = plan["packages"]
     if not packages:
@@ -238,8 +261,9 @@ def run(action, plan):
         subprocess.run(args, cwd=cwd, check=True)
 
     # Package scripts run side by side, at most one per CPU across every phase: a workspace
-    # dependency resolves to its sources, so no build reads a dist/ another one writes, and more
-    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines.
+    # dependency resolves to its sources, so no build in this run reads a dist/ another one writes
+    # (dist_lock covers concurrent runs), and more at once would only queue on the CPUs and
+    # stretch the tests' wall-clock deadlines.
     slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
@@ -297,8 +321,9 @@ def run(action, plan):
         scripts("test")
         return
     if action == "build":
-        scripts("build")
-        reports()
+        with dist_lock():
+            scripts("build")
+            reports()
         return
 
     missing = unmapped(ROOT, plan["inputs"])
@@ -383,8 +408,9 @@ def run(action, plan):
                 command("bun", "-e", f"await import({json.dumps(path)})")
 
     def build():
-        scripts("build", built)
-        parallel(reports, check_dist, site)
+        with dist_lock():
+            scripts("build", built)
+            parallel(reports, check_dist, site)
 
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.

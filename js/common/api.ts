@@ -866,6 +866,45 @@ function modifiers(item: Reflection): string {
 	return `${flags.isProtected ? "protected " : ""}${flags.isStatic ? "static " : ""}${flags.isAbstract ? "abstract " : ""}${flags.isReadonly ? "readonly " : ""}`;
 }
 
+// A union's members, printed and sorted. An object variant sorts first by its discriminator, the
+// required literal properties every object variant has (such as `kind: "gap"`), so a field added to
+// one variant leaves it in place; then by its text, as every other member does.
+//
+// Invariant: adding an optional field to an object variant with a unique tag never moves it. Three
+// shapes still can, and `sh/api-diff` then reports a compatible change as a break, which fails
+// closed under `--deny` until someone renders it: object variants with no shared tag, or sharing a
+// tag value, tie-break by text, so a new field can move them; and a reference prints as its name,
+// which `locate` takes from where the type is exported, so re-exporting it elsewhere can move it.
+// TypeScript orders unions program-wide, so no per-union key makes both sides agree without
+// rendering them through the same program. Maintainer decision, kept deliberately:
+// https://github.com/moq-dev/moq/pull/10924#issuecomment-7523690879
+function sortUnion(types: SomeType[], indent: string): string[] {
+	const literals = (member: SomeType) =>
+		member.type === "reflection"
+			? (member.declaration.children ?? []).filter(
+					(child) => child.type?.type === "literal" && !child.flags.isOptional,
+				)
+			: [];
+	// A function type has no properties to tag, so it must not empty the shared set.
+	const objects = types.filter((member) => member.type === "reflection" && member.declaration.children).map(literals);
+	const shared = new Set(
+		(objects[0] ?? [])
+			.map((child) => child.name)
+			.filter((name) => objects.every((children) => children.some((child) => child.name === name))),
+	);
+	const members = types.map((member) => {
+		const text = print(member, indent, "union");
+		const discriminator = literals(member)
+			.filter((child) => shared.has(child.name))
+			.map((child) => `${child.name}: ${print(child.type, "")}`)
+			.sort()
+			.join("; ");
+		return { key: discriminator ? `{ ${discriminator} }` : text, text };
+	});
+	const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+	return members.sort((a, b) => order(a.key, b.key) || order(a.text, b.text)).map((member) => member.text);
+}
+
 // Where a type is printed, for the parentheses TypeScript's precedence needs there.
 type Position = "top" | "union" | "intersection" | "operand" | "check";
 
@@ -895,13 +934,7 @@ function print(type: SomeType | undefined, indent: string, at: Position = "top")
 			// TypeScript orders a union's members by when the checker first created each type, which
 			// depends on what the program loaded first, so the same union reads differently from a
 			// built package and from a baseline's declarations. Sort them: the order means nothing.
-			return wrap(
-				type.types
-					.map((member) => print(member, indent, "union"))
-					.sort()
-					.join(" | "),
-				["intersection", "operand"],
-			);
+			return wrap(sortUnion(type.types, indent).join(" | "), ["intersection", "operand"]);
 		case "intrinsic":
 			return type.name;
 		case "unknown":
