@@ -6668,6 +6668,50 @@ rec {
           "zeroize" = [ "hybrid-array/zeroize" ];
         };
       };
+      "ctor" = rec {
+        crateName = "ctor";
+        version = "1.0.14";
+        edition = "2021";
+        sha256 = "1x70wiws6i947v3phh8b70hrdn17xyijp2wv863x12b4ygciwsga";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        dependencies = [
+          {
+            name = "link-section";
+            packageId = "link-section";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "link-section";
+            packageId = "link-section";
+            usesDefaultFeatures = false;
+            target = { target, features }: ("uefi" == target."os" or null);
+          }
+          {
+            name = "linktime-proc-macro";
+            packageId = "linktime-proc-macro";
+            optional = true;
+            features = [ "ctor" ];
+          }
+        ];
+        features = {
+          "default" = [
+            "std"
+            "proc_macro"
+            "priority"
+          ];
+          "priority" = [ "dep:link-section" ];
+          "proc_macro" = [ "dep:linktime-proc-macro" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "priority"
+          "proc_macro"
+          "std"
+        ];
+      };
       "ctr" = rec {
         crateName = "ctr";
         version = "0.10.1";
@@ -16771,6 +16815,40 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
+      "link-section" = rec {
+        crateName = "link-section";
+        version = "0.19.4";
+        edition = "2021";
+        sha256 = "0g5xcvjhjs6v5ink84rv7syhw8gkab8p8ykp958j66iwcxbsx6jd";
+        libName = "link_section";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        features = {
+          "default" = [
+            "proc_macro"
+            "std"
+          ];
+          "proc_macro" = [ "dep:linktime-proc-macro" ];
+        };
+      };
+      "linktime-proc-macro" = rec {
+        crateName = "linktime-proc-macro";
+        version = "0.2.3";
+        edition = "2021";
+        sha256 = "05ln47rqwf1gpa2hz9bnzmvnj8fj3pxwv0a2c1yd63w63s6c6mvy";
+        procMacro = true;
+        libName = "linktime_proc_macro";
+        authors = [
+          "Matt Mastracci <matthew@mastracci.com>"
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [
+          "ctor"
+          "default"
+        ];
+      };
       "linux-raw-sys 0.12.1" = rec {
         crateName = "linux-raw-sys";
         version = "0.12.1";
@@ -18704,6 +18782,10 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "ctor";
+            packageId = "ctor";
+          }
           {
             name = "libc";
             packageId = "libc";
@@ -60803,18 +60885,6 @@ rec {
             ];
           }
           {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
-            ];
-          }
-          {
             name = "once_cell";
             packageId = "once_cell";
           }
@@ -62308,18 +62378,6 @@ rec {
               "objc2-core-graphics"
               "objc2-metal"
               "std"
-            ];
-          }
-          {
-            name = "object_store";
-            packageId = "object_store";
-            usesDefaultFeatures = false;
-            features = [
-              "aws-base"
-              "azure-base"
-              "fs"
-              "gcp-base"
-              "reqwest"
             ];
           }
           {

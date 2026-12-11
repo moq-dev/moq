@@ -105,12 +105,14 @@ test changed="--all":
     job python3 sh/tlc.test.py
     job python3 sh/tla.test.py
     job python3 sh/dispatch-query.test.py
+    job python3 sh/quest-tasks.test.py
     job python3 sh/gh/test-inventory.test.py
     job python3 sh/gh/tooling-tests.test.py
     job bun test ./sh/gh/remeasure.test.ts
     job bun test ./sh/gh/setup.test.ts
     job bun test ./sh/gh/cache.test.ts
     job bun sh/gh/queue.test.ts
+    job python3 sh/gh/dependabot.test.py
     job python3 sh/gh/install-formula.test.py
     job sh/gh/release.test.sh
     job sh/api-diff/breaks.test.sh
@@ -126,8 +128,10 @@ test changed="--all":
     job python3 sh/rs/config.test.py
     job python3 sh/rs/hakari.test.py
     job python3 sh/rs/arch.test.py
+    job python3 sh/rs/spawn.test.py
     job python3 sh/rs/test-lints.test.py
     job python3 sh/js/install.test.py
+    job python3 sh/js/playwright.test.py
     job python3 sh/js/workspace.test.py
     job python3 sh/js/audit.test.py
     job python3 sh/gh/nightly.test.py
@@ -246,3 +250,8 @@ pages-deploy artifact:
 # Re-measure stale planned-break pins and prepare their release update PR.
 remeasure:
     bun sh/gh/remeasure.ts
+
+# Classify a Dependabot PR for auto-landing or writer handoff.
+[positional-arguments]
+dependabot *args:
+    python3 sh/gh/dependabot.py "$@"

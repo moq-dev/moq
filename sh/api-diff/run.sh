@@ -13,6 +13,12 @@
 # lands, so a break there is expected. Feature PRs record migration in their
 # Impact section; the breaking cut writes the MIGRATE.md version sections.
 # For JS and FFI, sh/api-diff/breaks.awk tells a break from additions.
+# JS reports sort each union's members, since TypeScript orders them by program
+# and the committed reports and the baseline come from different programs. Object
+# variants sort by their shared literal tag, so adding a field to one with a unique
+# tag leaves it in place. Object variants with no shared tag or a shared tag value,
+# and references (sorted by export location), can still move on a compatible change, which then reads as a break and fails --deny
+# until rendered; that fails closed. See sortUnion in js/common/api.ts.
 set -euo pipefail
 
 usage="usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]..."

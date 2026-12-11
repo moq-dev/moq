@@ -23,6 +23,7 @@ pub struct Shared<T> {
 }
 
 impl<T: Default> Default for Shared<T> {
+	#[cfg_attr(debug_assertions, track_caller)]
 	fn default() -> Self {
 		Self::new(T::default())
 	}
@@ -30,6 +31,7 @@ impl<T: Default> Default for Shared<T> {
 
 impl<T> Shared<T> {
 	/// Create a new shared value.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			state: Arc::new(Channel::new(value)),

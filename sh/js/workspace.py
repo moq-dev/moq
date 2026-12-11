@@ -81,8 +81,12 @@ def reads(path, target):
     return path == target or path.startswith(target + "/") or os.path.splitext(path)[0] == target
 
 
-def selection(root, paths):
-    """Read ownership and dependency edges from the current workspace manifests."""
+def selection(root, paths, units=None):
+    """Read ownership and dependency edges from the current workspace manifests.
+
+    UNITS names the packages to run outright, as `quest test` passes the ones its
+    cache missed after selecting dependents itself (quest.toml).
+    """
     manifest = json.loads((root / "package.json").read_text())
     packages = {}
     for directory in manifest["workspaces"]:
@@ -114,7 +118,12 @@ def selection(root, paths):
         # Manifests miss a package reading another tree's files, so add those readers too.
         selected |= {name for name, package in packages.items() if any(reads(path, i) for i in package["inputs"])}
 
-    if fallback:
+    if units is not None:
+        if unknown := sorted(set(units) - set(packages)):
+            raise ValueError(f"unknown workspace packages: {' '.join(unknown)}")
+        selected = set(units)
+        fallback = selected == set(packages)
+    elif fallback:
         selected = set(packages)
     else:
         while True:
@@ -285,11 +294,7 @@ def run(action, plan):
 
     command("uv", "run", "--no-project", "python", str(ROOT / "sh/js/install.py"), "frozen")
     if action == "test":
-        # The selector's own tooling is unowned, so a change to it selects every package.
-        parallel(
-            *([lambda: command("python3", "sh/js/playwright.test.py")] if plan["all"] else []),
-            lambda: scripts("test"),
-        )
+        scripts("test")
         return
     if action == "build":
         scripts("build")
@@ -395,11 +400,16 @@ def run(action, plan):
 
 
 def main():
-    action, source = sys.argv[1:]
+    """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME..."""
+    action, source, *names = sys.argv[1:]
     if action not in ("check", "test", "build", "plan"):
         raise ValueError(f"unsupported action: {action}")
-    paths = None if source == "--all" else Path(source).read_text().splitlines()
-    plan = selection(ROOT, paths)
+    if names and source != "--units":
+        raise ValueError(main.__doc__)
+    if source == "--units":
+        plan = selection(ROOT, None, units=names)
+    else:
+        plan = selection(ROOT, None if source == "--all" else Path(source).read_text().splitlines())
     if action == "plan":
         print(json.dumps(plan, default=sorted))
     else:

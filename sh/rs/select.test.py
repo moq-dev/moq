@@ -138,7 +138,7 @@ class SelectTest(unittest.TestCase):
     def test_nextest_launcher_selects_workspace(self):
         features = [*DEVICE_FEATURES.split(), "moq-relay/test-support", "moq-net/async"]
         features += [feature for feature in target_features("tests") if feature not in features]
-        bench_features = target_features("benches-examples")
+        bench_features = sorted({feature.split("/", 1)[1] for feature in target_features("benches-examples")})
         for github_actions in (False, True):
             for action in ("check", "check-test", "lint", "test"):
                 with self.subTest(action=action, github_actions=github_actions):
@@ -653,10 +653,10 @@ class SelectTest(unittest.TestCase):
         # skip the targets without a word. Benches are linted in check mode
         # during `lint`, not linked during `test`.
         for bench, feature in (
-            ("rs/moq-stats/benches/producer_tick.rs", "moq-stats/bench"),
-            ("rs/moq-net/benches/codec.rs", "moq-net/fuzz"),
-            ("rs/moq-relay/benches/session.rs", "moq-relay/test-support"),
-            ("rs/kuic/benches/wire.rs", "kuic/fuzz"),
+            ("rs/moq-stats/benches/producer_tick.rs", "bench"),
+            ("rs/moq-net/benches/codec.rs", "fuzz"),
+            ("rs/moq-relay/benches/session.rs", "test-support"),
+            ("rs/kuic/benches/wire.rs", "fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
@@ -666,6 +666,32 @@ class SelectTest(unittest.TestCase):
                 (test_call,) = test_calls(self.selected(bench, action="test"))
                 self.assertNotIn("--benches", test_call)
                 self.assertNotIn("--examples", test_call)
+
+    def test_lint_targets_plan_every_target_with_required_features(self):
+        # The arguments name every bench and example, so Cargo refuses a target
+        # whose required features are off rather than skipping it, and macOS
+        # refuses a qualified `package/feature` under `--package`. Planning the
+        # real arguments (the unit graph needs no compile) fails on either.
+        script = (ROOT / "sh/rs/select.sh").read_text()
+        function = re.search(r"^lint_target_args\(\) \{\n.*?^\}\n", script, re.M | re.S).group(0)
+        env = dict(os.environ, BASH_ENV=os.devnull)
+        args = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\npackages=ALL\n{function}lint_target_args ''"],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn("--example", args)
+        subprocess.run(
+            ["cargo", "check", "--locked", "--unit-graph", "-Zunstable-options", *args],
+            cwd=ROOT,
+            env=dict(env, RUSTC_BOOTSTRAP="1"),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     def test_a_binary_alone_enables_its_required_features(self):
         # moq-boy's only target is its binary, so without openh264 the build

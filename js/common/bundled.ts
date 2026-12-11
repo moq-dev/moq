@@ -5,7 +5,7 @@
 // baseline renders the declarations a release ships.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { specifiers } from "./deps.ts";
 
@@ -57,6 +57,10 @@ export function bundleDeclarations(
 					throw new Error(`${file}: imports ${name}${subpath}, which has no such code export`);
 				}
 				const code = target.replace(/^\.\/src/, ".").replace(/\.tsx?$/, ".js");
+				// A failed emit (tolerated when not strict) must not leave an import of nothing.
+				if (!existsSync(join(out, code.replace(/\.js$/, ".d.ts")))) {
+					throw new Error(`${file}: ${name}${subpath} emitted no declarations under ${out}`);
+				}
 				// A module specifier separates with "/" on every platform, unlike a Windows path.
 				const path = relative(dirname(file), join(out, code)).split(sep).join("/");
 				return `${quote}${path.startsWith(".") ? path : `./${path}`}${quote}`;
