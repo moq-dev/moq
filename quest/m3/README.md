@@ -127,9 +127,9 @@ quests are classified into the versioned milestones, so `quest-run` never starts
 unclassified breaking quests or the completed `0.22.0`
 [release cut](/quest/m3/release/cut.md).
 
-## Parked
+## Waiting
 
-- until [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) drains and retires `m3` - holds unclassified legacy quests (including breaking API/wire work and the completed `0.22.0` cut) so `quest-run` never starts them before classification into the versioned milestones
+- Maintainer (action): until [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md) drains and retires `m3` - holds unclassified legacy quests (including breaking API/wire work and the completed `0.22.0` cut) so `quest-run` never starts them before classification into the versioned milestones
 
 ## Required
 

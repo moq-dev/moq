@@ -16,4 +16,4 @@ When a fill drops keys on its publisher's own track and the head later skips pas
 
 ## Waiting
 
-- Maintainer (action): run a dedicated `/quest-plan` session to pick the fill-drop record bound (per-track cap with span fallback vs reserved track credit) before implementation starts (verify: chosen bound is recorded in Plan and this wait is deleted).
+- Maintainer (action): pick the fill-drop record bound (per-track cap with span fallback vs reserved track credit) before implementation starts (verify: chosen bound is recorded in Plan and this wait is deleted).

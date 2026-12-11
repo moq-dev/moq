@@ -29,5 +29,4 @@ Public API / Wire: breaking wire-compat removal of `moq-lite-01` through `moq-li
 ## Related
 
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - tracks `@moq/net` shipping bundle size growth
-- [Prune and consolidate js/net tests](/quest/0.22.0/prune-tests/js-net.md) - complementary `js/net` test reduction
 - [@moq/net runs the Rust model in the browser](/quest/m5/rs2ts-js.md) - longer-term replacement of hand-written `@moq/net`
