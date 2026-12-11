@@ -186,8 +186,21 @@ def site_key(root, plan, built):
         if name in directories
     ]
     declared = {directories[name] for name in built if directories[name] in documented}
+    # The reference reads every workspace manifest to require that it declares each published package.
+    manifests = [directory + "/package.json" for directory in plan["workspaces"]]
     listed = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *SITE_INPUTS, *documented],
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *SITE_INPUTS,
+            *documented,
+            *manifests,
+        ],
         cwd=root,
         stdout=subprocess.PIPE,
         check=True,

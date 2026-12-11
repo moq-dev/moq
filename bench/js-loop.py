@@ -84,11 +84,12 @@ def main():
     changed = ROOT / ".tmp/js-loop.list"
     changed.parent.mkdir(exist_ok=True)
     changed.write_text("js/net/src/track.ts\n")
-    # Warm the install, builds, and caches so the first sample measures a warm loop.
-    for action in args.actions:
-        sample(action, "internal", changed)
     for scenario in args.scenarios:
         for action in args.actions:
+            if scenario != "cold":
+                # Warm the install, builds, and caches for this scenario, as the one before it may
+                # have left the doc site's stamp keyed on another edit.
+                sample(action, scenario, changed)
             for _ in range(args.samples if scenario != "cold" else 1):
                 print(json.dumps(sample(action, scenario, changed)), flush=True)
 
