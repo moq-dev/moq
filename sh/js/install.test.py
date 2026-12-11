@@ -21,7 +21,7 @@ class Install(unittest.TestCase):
             (root / "test").mkdir()
             # Extract the setup commands from actual root and test recipes,
             # leaving lint and playback to their own suites.
-            recipe_setup = (ROOT / "justfile").read_text().split("biome-fix:\n")[1].splitlines()[0]
+            recipe_setup = (ROOT / "justfile").read_text().split("biome-fix *args:\n")[1].splitlines()[0]
             test_setup = (ROOT / "test/justfile").read_text().splitlines()
             test_setup = next(line for line in test_setup if "install.py" in line)
             (root / "justfile").write_text("biome:\n" + recipe_setup + "\n")

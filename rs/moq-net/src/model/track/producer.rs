@@ -200,7 +200,7 @@ impl Writer<'_> {
 			adopted
 		};
 		state.cap(&group.handle())?;
-		state.commit_group(&group.handle());
+		state.commit_group(&group.handle(), state::Placement::Publish);
 		Ok(Some((Received::Group(group), adopted)))
 	}
 
@@ -456,12 +456,6 @@ impl Producer {
 		&self.info
 	}
 
-	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
-	/// refused before the group exists, so a refused frame leaves no group behind.
-	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
-		self.writer().first_frame(timestamp, size)
-	}
-
 	/// The group creation this producer shares with its [`Requests`].
 	pub(super) fn writer(&self) -> Writer<'_> {
 		Writer(&self.state, None)
@@ -522,31 +516,41 @@ impl Producer {
 	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
 	/// only corrupts this broadcast for its readers.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
-		frame.timestamp = self.first_frame(frame.timestamp, frame.payload.len() as u64)?;
-		let group = self.append_key(frame.timestamp.value())?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64)?;
+		frame.timestamp = timestamp;
 		open_with(group, frame)
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		let timestamp = self.first_frame(frame.timestamp, frame.size)?;
-		let group = self.append_key(timestamp.value())?;
+		let (group, timestamp) = self.append_first(frame.timestamp, frame.size)?;
 		// It ends the group itself when it refuses the frame.
 		group.create_frame(frame::Info { timestamp, ..frame })
+	}
+
+	/// Validate the first frame and reserve its group with one track lock.
+	fn append_first(&self, timestamp: Timestamp, size: u64) -> Result<(group::Producer, Timestamp)> {
+		if size > group::MAX_CACHE_BYTES {
+			return Err(Error::Stream(StreamError::FrameTooLarge));
+		}
+		let state = self.modify()?;
+		let timestamp = self.info.rescale(timestamp)?;
+		let group = self.append_locked(state, timestamp.value())?;
+		Ok((group, timestamp))
 	}
 
 	/// [`Self::append_group`] with no frame yet, as a received GROUP header opens it: for tests
 	/// that write its frames themselves.
 	#[cfg(test)]
 	pub(crate) fn append_empty(&self, start: Timestamp) -> Result<group::Producer> {
-		let start = self.modify()?.info.as_ref().unwrap().rescale(start)?.value();
-		self.append_key(start)
+		let state = self.modify()?;
+		let start = self.info.rescale(start)?.value();
+		self.append_locked(state, start)
 	}
 
 	/// The next group at `start`, the group's key in the track's timescale, with no frame yet.
-	pub(super) fn append_key(&self, start: u64) -> Result<group::Producer> {
-		let mut state = self.modify()?;
+	fn append_locked(&self, mut state: kio::Mut<'_, TrackState>, start: u64) -> Result<group::Producer> {
 		// Reserved, so every group fits an exclusive range.
 		if start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
@@ -567,11 +571,9 @@ impl Producer {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 
-		let track = state.info.clone().unwrap();
-
-		let group = state.new_group(group::Info { start }, track, true);
+		let group = state.new_group(group::Info { start }, self.info.clone(), true);
 		state.cap(&group.handle())?;
-		state.commit_group(&group.handle());
+		state.commit_group(&group.handle(), state::Placement::Append);
 		state.appended(start);
 		let deferred = state.deferred();
 		drop(state);
@@ -580,12 +582,18 @@ impl Producer {
 		Ok(group)
 	}
 
+	#[cfg(all(test, feature = "async"))]
+	pub(super) fn append_key(&self, start: u64) -> Result<group::Producer> {
+		self.append_locked(self.modify()?, start)
+	}
+
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
 	/// track: for tests that count groups rather than time them.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
-		let start = self.modify()?.next_key();
-		self.append_key(start)
+		let state = self.modify()?;
+		let start = state.next_key();
+		self.append_locked(state, start)
 	}
 
 	/// Append a group holding only `frame`, whose timestamp is where the group starts.

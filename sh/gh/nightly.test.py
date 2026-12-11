@@ -184,7 +184,14 @@ class NightlyTest(unittest.TestCase):
                 # Stubs measure nothing, so they need not wait for another session's benchmark.
                 BENCH_LOCK_HELD="1",
             )
-            for name in ("BENCH_BASE", "NEXTEST_PROFILE", "NIGHTLY_NO_JUNIT", "NIGHTLY_UNMATCHED", "NIGHTLY_FAIL_LIKE"):
+            for name in (
+                "BENCH_BASE",
+                "GITHUB_ACTIONS",
+                "NEXTEST_PROFILE",
+                "NIGHTLY_NO_JUNIT",
+                "NIGHTLY_UNMATCHED",
+                "NIGHTLY_FAIL_LIKE",
+            ):
                 env.pop(name, None)
             env.update(environment)
             result = subprocess.run(
@@ -233,6 +240,7 @@ class NightlyTest(unittest.TestCase):
                 subprocess.run([*git, "rev-parse", revision], capture_output=True, text=True, check=True).stdout.strip()
                 for revision in ("HEAD", "HEAD~1")
             )
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
             runs = json.dumps([{"databaseId": 2, "headSha": parent}, {"databaseId": 1, "headSha": head}])
             result, _ = self.run_group(
@@ -248,6 +256,21 @@ class NightlyTest(unittest.TestCase):
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({base for base, _ in self.swole}, {parent})
+            # In Actions, the job holds an OIDC token, so a base outside main's history never
+            # builds, nor does one the checkout lacks, which a fetch could aim at origin/main.
+            subprocess.run([*git, "checkout", "-q", "-b", "side", parent], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "side"], check=True)
+            subprocess.run([*git, "checkout", "-q", "-"], check=True)
+            for outside in ("side", "+refs/heads/side:refs/remotes/origin/main"):
+                result, calls = self.run_group("rust-uring", cwd=repo, BENCH_BASE=outside, GITHUB_ACTIONS="true")
+                self.assertEqual(result.returncode, 1, outside)
+                self.assertIn("not in origin/main's history", result.stderr)
+                self.assertEqual(calls, [])
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1", GITHUB_ACTIONS="true")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # A local run pairs with any revision, as against a release branch.
+            result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="side")
+            self.assertEqual(result.returncode, 0, result.stderr)
             # Without a base, swole times this commit alone.
             result, _ = self.run_group("rust-uring", cwd=repo)
             self.assertEqual(result.returncode, 0, result.stderr)
