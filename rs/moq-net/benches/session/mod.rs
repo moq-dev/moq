@@ -1189,11 +1189,13 @@ impl fmt::Display for GroupOpenCase {
 pub(crate) fn group_open_cases() -> impl Iterator<Item = GroupOpenCase> {
 	[1, 16].into_iter().flat_map(|viewers| {
 		[true, false].into_iter().flat_map(move |timed| {
-			[1, GROUP_OPEN_FRAMES].into_iter().map(move |frames_per_group| GroupOpenCase {
-				viewers,
-				timed,
-				frames_per_group,
-			})
+			[1, GROUP_OPEN_FRAMES]
+				.into_iter()
+				.map(move |frames_per_group| GroupOpenCase {
+					viewers,
+					timed,
+					frames_per_group,
+				})
 		})
 	})
 }
@@ -1214,7 +1216,11 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 	Running::retired(runtime(), async move {
 		let (publisher, _) = make_origin(1, Some(RELAY_CACHE), false);
 		let route = publisher.route("group-open", origin::RouteOptions::default()).unwrap();
-		let info = if case.timed { timed() } else { track::Info::default().with_max_age(None) };
+		let info = if case.timed {
+			timed()
+		} else {
+			track::Info::default().with_max_age(None)
+		};
 		let producer = route.broadcast().create_track(TRACK, info).unwrap();
 		let mut subscribers = Vec::with_capacity(case.viewers);
 		let mut pairs = Vec::with_capacity(case.viewers);
@@ -1226,14 +1232,23 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 			options.server_publish = Some(origins[0].consume());
 			options.client_subscribe = Some(origin.clone());
 			pairs.push(connect_mock(options).await);
-			let broadcast = origin.consume().follow("group-open", None).unwrap().available().await.unwrap().unwrap();
+			let broadcast = origin
+				.consume()
+				.follow("group-open", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
 			let subscriber = broadcast.track(TRACK).unwrap().subscribe(None).await.unwrap();
 			subscribers.push(subscriber);
 			origins.push(origin);
 		}
 
 		let payload = Bytes::from_static(&[15; 64]);
-		let first = producer.append_group(Frame::new(case.stamp(0, 0), payload.clone())).unwrap();
+		let first = producer
+			.append_group(Frame::new(case.stamp(0, 0), payload.clone()))
+			.unwrap();
 		first.finish().unwrap();
 		for subscriber in &mut subscribers {
 			assert_eq!(read_group(subscriber).await, payload.len());
