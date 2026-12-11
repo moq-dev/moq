@@ -127,6 +127,7 @@ test changed="--all":
     job python3 sh/rs/config.test.py
     job python3 sh/rs/hakari.test.py
     job python3 sh/rs/arch.test.py
+    job python3 sh/rs/spawn.test.py
     job python3 sh/rs/test-lints.test.py
     job python3 sh/js/install.test.py
     job python3 sh/js/playwright.test.py

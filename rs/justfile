@@ -87,6 +87,7 @@ lint *args:
     run python3 sh/rs/crypto.py & pids+=($!)
     run just rs bans & pids+=($!)
     run python3 sh/rs/arch.py & pids+=($!)
+    run python3 sh/rs/spawn.py & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
@@ -439,7 +440,7 @@ media-features *args:
 # Run library, binary, and integration tests, enforcing clippy from the same compile.
 [positional-arguments]
 test *args:
-    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
+    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
 
 # kuic's tests again with both ends negotiating multipath at a limit of one path, so each
 # single-path test also runs the many-path route; a test that cannot keeps one path and says why.

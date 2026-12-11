@@ -872,16 +872,17 @@ mod tests {
 		let reported = attached.reported();
 		drop(attached);
 		reported.await;
-		let events = log.0.read();
-		assert!(matches!(events.last().unwrap().event, Event::End { .. }));
-		let attachment = events[1].event.auth().expect("attachment identity");
-		assert_eq!(events[2].event.auth(), Some(attachment));
-		// The attachment speaks for the connection: its request, with the new token.
-		let mut expected = events[0].clone();
-		expected.token = Some(replacement());
-		expected.event = events[1].event.clone();
-		assert_eq!(events[1], expected);
-		drop(events);
+		{
+			let events = log.0.read();
+			assert!(matches!(events.last().unwrap().event, Event::End { .. }));
+			let attachment = events[1].event.auth().expect("attachment identity");
+			assert_eq!(events[2].event.auth(), Some(attachment));
+			// The attachment speaks for the connection: its request, with the new token.
+			let mut expected = events[0].clone();
+			expected.token = Some(replacement());
+			expected.event = events[1].event.clone();
+			assert_eq!(events[1], expected);
+		}
 		owner.close("done", Bytes { sent: 7, received: 11 });
 		match log.end().await.event {
 			Event::End { reason, bytes, .. } => {

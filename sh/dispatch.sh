@@ -326,7 +326,7 @@ module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\
     tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
+module coverage_tables '^(rs/|js/.*\.ts$|js/(room|watch|publish)/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
     tools='python3 bun uv'
 module toml '\.toml$' \
     tools='taplo' fix full='^(\.taplo\.toml|flake\.lock)$'
@@ -604,7 +604,7 @@ step() {
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
-            run python3 sh/coverage-tables.py js/room/verify/README.md
+            run python3 sh/coverage-tables.py js/room/verify/README.md js/watch/verify/README.md js/publish/verify/README.md
             ;;
         check:python)
             files python '*.py' '*.pyi'

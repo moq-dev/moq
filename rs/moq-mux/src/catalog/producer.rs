@@ -3671,7 +3671,7 @@ mod test {
 			Producer::new(&mut broadcast, config),
 			Err(crate::Error::UnmappableTimestamp(_))
 		));
-		broadcast
+		let _ = broadcast
 			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 			.expect("a refused seed leaves the broadcast untouched");
 	}
