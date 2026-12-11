@@ -71,8 +71,9 @@ bash "$WORKSPACE_DIR/doc/lib/samples.sh" go \
 cd "$WRAPPER_PKG"
 export CGO_ENABLED=1 GOFLAGS=-mod=mod
 # vet type-checks every package, docs/ included, with its full analyzer set
-# (`go test` runs only a subset), and `go test -race` compiles and links them,
-# so a separate `go build` would only link CGo again without the race detector.
+# (`go test` runs only a subset), and `go test -race` builds and links every
+# package with tests against the same CGo library. A separate `go build` would
+# add only a link of docs/'s samples, which call the API vet already checked.
 echo "go check: go vet ./..."
 go vet ./...
 echo "go check: go test -race ./..."
