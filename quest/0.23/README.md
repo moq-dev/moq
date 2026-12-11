@@ -17,7 +17,7 @@ fixes and additive work settle or while `just api-diff --deny` refuses them.
 The maintainer opens this milestone in the PR that sets `version.json`
 `phase = "breaking"` (after selected `0.22.0` and `0.22.x` work finishes or
 moves to [0.24](/quest/0.24/README.md) / [parked](/quest/parked/README.md)) by
-removing both `## Parked` and `## Required` below. Keeping `0.22.0` and
+removing the phase item under `## Waiting` and `## Required` below. Keeping `0.22.0` and
 `0.22.x` alive until `0.23` publishes leaves `0.22.0` open for `release`
 backport ports, velocity/signal-only flakes, and the recurring on-demand
 `release/cut.md`, and leaves `0.22.x` open for `cut-gate/` without re-blocking
@@ -25,9 +25,9 @@ backport ports, velocity/signal-only flakes, and the recurring on-demand
 
 Retire this milestone with `quest rm` once empty after `0.23` publishes.
 
-## Parked
+## Waiting
 
-- until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this heading alongside `## Required` when opening `phase = "breaking"`
+- Maintainer (action): until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this waiting item alongside `## Required` when opening `phase = "breaking"`
 
 ## Required
 
