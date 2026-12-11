@@ -460,13 +460,13 @@ gpu:
 
 # The media tasks run against a recorder rather than a device (see
 # `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
-# binary's own tests: the integration tests spawn verbs `play` leaves alone,
-# and the default pass already runs them.
+# binary's own tests: the `integration::` process tests spawn verbs `play`
+# leaves alone, and the default pass already runs them.
 
 # Test moq-cli's `play` feature, which default features leave out.
 [positional-arguments]
 play *args:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p moq-cli --features play,openh264 --bins "$@"
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p moq-cli --features play,openh264 --bins -E 'not test(/^integration::/)' "$@"
 
 # Compile and run the `/// ```` examples, which nextest skips.
 [positional-arguments]
@@ -547,7 +547,7 @@ frame-drop:
 # Run moq-cli's `moq export` process tests, which feed a real relay and wait out follows in real time.
 [positional-arguments]
 cli-export *args:
-    just rs test -p moq-cli --test integration --run-ignored only -E 'test(/^export::/)' "$@"
+    just rs test -p moq-cli --bin moq --run-ignored only -E 'test(/^integration::export::/)' "$@"
 
 # Probe every segment moq-hls serves with ffprobe against its HLS playlists and DASH manifest.
 [positional-arguments]

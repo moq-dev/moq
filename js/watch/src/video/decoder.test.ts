@@ -238,7 +238,8 @@ class Feeds {
 // `reads` stands in for the container consumer, unless `live`, which reads what tests publish into
 // `producer` through real consumers instead, or `feeds`, which gives each consumer its own queue.
 // `fields` add to the rendition's catalog entry, and `initial` and `priority` are the delay and
-// priority the decoder subscribes with.
+// priority the decoder subscribes with. `prefill` writes a live playback's track before the decoder
+// subscribes to it.
 async function guardedPlayback(
 	kind: "legacy" | "cmaf",
 	reads: Read[],
@@ -250,7 +251,14 @@ async function guardedPlayback(
 		initial,
 		feeds,
 		priority,
-	}: { fields?: Partial<Catalog.VideoConfig>; initial?: Delay; feeds?: Feeds; priority?: Signal<number> } = {},
+		prefill,
+	}: {
+		fields?: Partial<Catalog.VideoConfig>;
+		initial?: Delay;
+		feeds?: Feeds;
+		priority?: Signal<number>;
+		prefill?: (track: Moq.Track.Producer) => void;
+	} = {},
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
 	if (kind === "cmaf") await import("@moq/hang/cmaf");
@@ -392,6 +400,7 @@ async function guardedPlayback(
 				mediaProducer.createTrack("video", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
 			)
 		: undefined;
+	if (track) prefill?.(track);
 	const lastFrame = reads.findLast((read) => read.kind === "frame");
 	const decoder = new Decoder({ source, sync, enabled, priority });
 	// Another track on the same clock, whose arrivals the tests drive by hand.
@@ -1620,6 +1629,31 @@ it("buffered video holds its poster until its own span reaches the floor", async
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(40_000);
 	} finally {
 		group.finish();
+		playback.close();
+		clock.installed.close();
+	}
+});
+
+// A reply written in one burst before the viewer subscribes has its future-dated end as the live
+// edge, so a join only the delay behind it would start at the reply's last 100ms.
+it("buffered video joins a reply written in one burst from its opening", async () => {
+	const clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true, 1000, {
+		prefill: (track) => {
+			for (let i = 0; i < 10; i++) {
+				const group = hooks.createEmpty(track, BigInt(i));
+				group.writeFrame(legacyFrame(Duration.millis(i * 100)));
+				group.finish();
+			}
+		},
+	});
+	try {
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count === 10,
+		);
+		expect(playback.submitted).toEqual(Array.from({ length: 10 }, (_, i) => i * 100_000));
+	} finally {
 		playback.close();
 		clock.installed.close();
 	}

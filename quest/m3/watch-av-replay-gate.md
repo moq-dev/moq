@@ -30,4 +30,4 @@ Public API: none. Wire: none.
 
 - [Audio continuity, video freeze budgets, and ABR adaptation under bufferbloat](/quest/m3/audio-bufferbloat-av.md) - live real-browser / `moq-shaper` Nightly complement to these deterministic PR replays
 - [Video quality](/quest/m3/video-quality/README.md) - VMAF/SSIM perceptual quality harness on GPU runners
-- [Replace JS TLA+ flow models with a TypeScript BFS checker](/quest/m3/js-verify-bfs.md) - proves finite-state UI/player invariants exhaustively alongside these trace replays
+- [Replace JS TLA+ flow models with a TypeScript BFS checker](/quest/0.22.x/js-verify-bfs.md) - proves finite-state UI/player invariants exhaustively alongside these trace replays
