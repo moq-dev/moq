@@ -86,7 +86,9 @@ def tested(call):
 def test_calls(calls, kuic_many=False):
     """The `rs test` calls among a selection's recipe calls, besides kuic's many-path rerun unless asked."""
     return [
-        call for call in calls if call.startswith("rs test ") and (kuic_many or not call.endswith("package(=kuic) & kind(lib)"))
+        call
+        for call in calls
+        if call.startswith("rs test ") and (kuic_many or not call.endswith("package(=kuic) & kind(lib)"))
     ]
 
 
