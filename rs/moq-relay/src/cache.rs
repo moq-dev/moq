@@ -2,7 +2,9 @@
 //!
 //! The pool itself lives in [`moq_net::cache`]; this module resolves the relay's
 //! size knobs (absolute bytes, a percentage of memory, or a dynamic headroom
-//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session.
+//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session, plus
+//! what pressure never evicts beside each live edge: the budget in-process consumers
+//! pin within and the floor kept for every track this relay originates.
 
 use std::time::Duration;
 
@@ -19,6 +21,16 @@ mod psi;
 /// publisher opening tracks is held toward a memory target instead of growing the
 /// cache freely. Only a target: see [`governor`].
 const DEFAULT_HEADROOM: &str = "10%";
+
+/// What in-process consumers may pin past pressure when `pins` is unset: a bounded
+/// overshoot past the target, which a shrink cannot reclaim until their pins drop.
+const DEFAULT_PINS: &str = "1%";
+
+/// The recent history kept past pressure behind the live edge of every track a client or
+/// in-process publisher sends this relay: a couple of typical groups, enough for a segment
+/// or a short rewind to survive pressure. A peer's copy keeps none, since it can be fetched
+/// again.
+const FLOOR: Duration = Duration::from_secs(5);
 
 /// How often the headroom governor re-samples system memory where no memory pressure
 /// trigger watches this process's own cgroup (any host but Linux with PSI, or a cgroup
@@ -67,7 +79,9 @@ pub struct Config {
 	/// first thing reclaimed when the rest of the system needs it: a shrink evicts
 	/// idle groups at once. It is a target, not a guarantee: memory taken outside
 	/// the cache between samples can overshoot it, and the newest group of every
-	/// live track is kept past it, bounded per session by `limits.*.live_edges` instead.
+	/// live track is kept past it, bounded per session by `limits.*.live_edges` instead,
+	/// as are the 5 s floors behind the tracks this relay originates and consumer pins
+	/// (bounded by `pins`).
 	/// `capacity` caps that target.
 	/// "none" removes the governor, leaving the cache unbounded unless `capacity`
 	/// is set: an authenticated publisher can then grow the relay without limit.
@@ -90,6 +104,18 @@ pub struct Config {
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
+
+	/// Bytes in-process consumers (a segmenter, a recorder) may pin past cache pressure in
+	/// all, e.g. "1GiB" or "5%". Defaults to "1%"; "0" refuses every pin over cached groups,
+	/// and "none" is refused: the budget must be finite.
+	///
+	/// A pin holds groups a consumer still needs until the consumer drops it, and a pin past
+	/// this budget is refused. Pins never stop idle expiry (`duration`), so a stalled consumer
+	/// keeps only what idle expiry spares anyway, such as a live track's latest group. Pinned bytes are a bounded overshoot past the target:
+	/// a shrink evicts everything else and waits for pins to drop.
+	#[usage(long = "cache-pins", env = "MOQ_CACHE_PINS", setting = "cache.pins")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pins: Option<Size>,
 }
 
 /// The relay's resolved cache settings: the shared byte-budget pool plus the
@@ -136,9 +162,18 @@ impl Config {
 		let headroom = headroom.resolve_nonzero("cache.headroom")?;
 		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
 		let duration = self.duration.map(Into::into);
+		let pins = match self.pins {
+			Some(pins) => pins,
+			None => DEFAULT_PINS.parse().expect("the default pin budget parses"),
+		};
+		let pins = pins
+			.resolve()?
+			.ok_or_else(|| anyhow::anyhow!("cache.pins = none is refused: the pin budget must be finite"))?;
 		let config = cache::Config::default()
 			.with_capacity(capacity)
-			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY));
+			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY))
+			.with_pins(pins)
+			.with_floor(FLOOR);
 		let pool = cache::Pool::new(config);
 
 		let mut governed = None;
@@ -394,6 +429,33 @@ mod tests {
 		let cache = config.init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(duration));
 		assert_eq!(cache.duration, Some(duration));
+	}
+
+	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin
+	/// over cached groups.
+	#[test]
+	fn pins_need_a_finite_budget() {
+		let none = Config {
+			pins: Some(Size::NONE),
+			..Default::default()
+		};
+		let err = none
+			.init()
+			.err()
+			.expect("an unbounded pin budget is refused")
+			.to_string();
+		assert!(err.contains("cache.pins"), "{err}");
+
+		let off = Config {
+			pins: Some(Size::from(0)),
+			capacity: Some(Size::from(1 << 30)),
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		let cache = off.init().unwrap();
+		let (_broadcast, track) = track(&cache.pool);
+		append(&track, 0, 1_000);
+		assert!(track.consume().pin(..).is_none(), "a zero budget refuses every pin");
 	}
 
 	/// A zero capacity is zero bytes, and `none` is no capacity.

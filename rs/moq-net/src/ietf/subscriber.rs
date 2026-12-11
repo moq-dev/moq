@@ -2995,7 +2995,7 @@ impl Subscriber {
 			Entry::Vacant(entry) => {
 				// moq-transport carries no identity, so each namespace the peer advertises anew
 				// is a stream of its own, even one it advertised before on this session.
-				route.identity = Some(crate::Identity::minted());
+				route.identity = Some(crate::identity::minted());
 				let adverts = vec![(id, route.clone())];
 				// A late arrival on a dying connection can't take over as primary.
 				route.draining = self.draining.is_set();

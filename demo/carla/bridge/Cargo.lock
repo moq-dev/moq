@@ -861,19 +861,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "kixel-net"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bytes",
+ "kio",
+ "rand",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-h264"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee5d542b1b2616febac15d4b3ad9dace9345dfff4692fbee20726a2b35f9f3a"
+checksum = "578d54892f0d0edb849c35a72fd16b55eede915f9342bbb643805046b807d7c5"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a3d9bc674117663951da81f3f531fd5cb9a898a6df330f09b3a33b46c635ca3"
+checksum = "d4bf844f19d6a6b2c7590afcdc9e0a603ab9721c5883dde0e4c2809fe827488e"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -1036,6 +1048,7 @@ dependencies = [
  "futures",
  "hashbrown 0.17.2",
  "kio",
+ "kixel-net",
  "num_enum",
  "rand",
  "rangemap",

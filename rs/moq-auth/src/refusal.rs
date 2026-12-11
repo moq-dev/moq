@@ -31,6 +31,17 @@ impl std::fmt::Display for Reason {
 	}
 }
 
+impl Reason {
+	/// The reason a lease ends with when a re-check answers this refusal.
+	pub(crate) fn lease(self) -> crate::lease::Reason {
+		match self {
+			Self::Forbidden => crate::lease::Reason::Forbidden,
+			Self::Expired => crate::lease::Reason::Expired,
+			Self::Malformed | Self::Refused => crate::lease::Reason::Refused,
+		}
+	}
+}
+
 /// A refusal's reason and optional attribution, returned as JSON with HTTP 403.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

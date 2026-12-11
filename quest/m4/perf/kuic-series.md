@@ -10,9 +10,10 @@ relay's CPU under one-path and negotiated connections together. A change
 past a series' own noise files a regression, and its bisect runs on the
 same host.
 
-This is the slow, always-quiet half of measuring kuic. The half every
-change meets before it merges is
-[its own epic](/quest/m3/kuic-perf/README.md), and is not waiting on this.
+This is the hardware-benchmark half of measuring kuic, paired with pre-release
+hardware comparisons ([Performance audit](/quest/m3/audit-perf.md) and
+`RELEASE.md`). Per-PR instruction counts stay in
+[its own epic](/quest/m3/kuic-perf/README.md).
 
 ## Plan
 
@@ -23,14 +24,23 @@ quest, below the PR-time measurement in priority (rejected: one quest for
 both, landed with the multipath plan). The two alternatives that plan had
 offered beside a dedicated host, a scheduled job on the shared `desktop`
 workstation and hosted runners with instructions only, were not taken. It
-sits in the perf epic as bench tooling nobody is blocked on. Until the
-host exists the maintainer keeps the PR-time measurement host quiet, and
-[the rule](/quest/m3/kuic-perf/README.md) covers hardware there.
+sits in the perf epic as bench tooling nobody is blocked on.
+
+Decided 2026-12-08 (maintainer, triggered by
+[moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
+✅ hardware benchmarks are no longer required per PR; run them nightly (this
+quest, once its dedicated runner is active) and before releases
+([Performance audit](/quest/m3/audit-perf.md) and `RELEASE.md`) instead
+(superseding the 2026-11-30 PR-time hardware rule in
+[kuic-perf](/quest/m3/kuic-perf/README.md)). Until the dedicated nightly runner
+exists, pre-release runs on the quiet measurement host provide kuic's hardware
+coverage. This quest stays in `m4` (blocked on the host wait below) and blocks
+nothing.
 
 What exists, to build on and not beside:
 
-- **The command.** [One command](/quest/m3/kuic-perf/compare.md) measures a
-  kuic branch against a base with the rule's bounds and this kind of
+- **The command.** `just bench-kuic compare --hardware` (`bench/README.md`, kuic) measures a
+  kuic branch against a base with the instruction and hardware bounds and this kind of
   CPU's quirks built in (one core of one type, no more events a pass than
   counters free, the vendor's refill events, several copies of each side's
   binary as the A/A). The series runs that command against the previous
@@ -53,8 +63,9 @@ What exists, to build on and not beside:
   rule, not a second one.
 - **Real crypto.** Bench coverage (finished in
   [moq-dev/moq#10869](https://github.com/moq-dev/moq/pull/10869)) added the
-  `rind` AEAD and header-protection benches, and the multipath protocol quest
-  adds a real-TLS handshake and seal and open first. The series takes
+  `rind` AEAD and header-protection benches, and the `endpoint_tls/*` rows
+  ([moq-dev/moq#10445](https://github.com/moq-dev/moq/pull/10445)) added a
+  real-TLS handshake and seal and open. The series takes
   whichever exist.
 
 What this quest adds:
@@ -97,15 +108,11 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- Maintainer (action): provide the dedicated host: a bare-metal Linux machine nothing else runs on, with `kernel.perf_event_paranoid` at 2 or lower, registered as a self-hosted runner under a label of its own. An agent cannot buy or rack a machine, and a shared one was ruled out. Done when `gh api repos/moq-dev/moq/actions/runners` lists the runner online under that label.
-
-## Required
-
-- [One command measures a kuic change against its merge-base](/quest/m3/kuic-perf/compare.md) - the measurement the series runs every night
+- Maintainer (action): provide the dedicated host: a bare-metal Linux machine nothing else runs on, with `kernel.perf_event_paranoid` at 2 or lower and an AMD Zen CPU with at least five free hardware counters (matching `bench/kuic.py`'s `ic_cache_fill_l2`/`ic_cache_fill_sys` events, unless `bench/kuic.py` is first widened to pick refill events by CPU vendor), registered as a self-hosted runner under a label of its own. An agent cannot buy or rack a machine, and a shared one was ruled out. Done when `gh api repos/moq-dev/moq/actions/runners` lists the runner online under that label.
 
 ## Related
 
-- [kuic's cost is measured before a change merges](/quest/m3/kuic-perf/README.md) - the rule and the PR-time half
-- [Performance audit](/quest/m3/audit-perf.md) - each release's audit reads these series for kuic
+- [kuic's cost is measured before a change merges](/quest/m3/kuic-perf/README.md) - the per-PR instruction-count rule and epic
+- [Performance audit](/quest/m3/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside

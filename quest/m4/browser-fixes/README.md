@@ -16,7 +16,7 @@ rejects is reported back to the maintainer, not maintained.
 ## Plan
 
 Decided 2026-11-25 (maintainer, /quest-plan from a brainstorm of outlandish
-improvements): ✅ write the fixes ourselves for the four bugs below
+improvements): ✅ write the fixes ourselves for the four bugs below (two remain: the Chromium reset-before-accept and Firefox reset-code children were deleted 2026-12-07 as won't-fix, since their workarounds stay)
 (rejected: also propose a W3C receive-credit API; keep waiting on vendors).
 
 Decided 2026-11-25 (maintainer, /quest-plan): ✅ agents build, the maintainer

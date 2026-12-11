@@ -73,9 +73,10 @@ async fn handshake() -> (Session, Session) {
 /// With `withhold`, the server answers the client's tokens itself and never does, returning
 /// the queue that keeps them unanswered while it is held.
 async fn handshake_with(version: crate::Version, withhold: bool) -> (Session, Session, Option<auth::Requests>) {
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new().with_versions(version.into());
 	let serve = crate::Server::new().with_versions(version.into());
@@ -1430,9 +1431,10 @@ async fn busy_handshake() -> (Session, Session, Vec<Box<dyn std::any::Any>>) {
 	broadcast.announce().unwrap();
 	let subscriber = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version().alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version().alpn().to_string());
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version().into())
@@ -2030,9 +2032,10 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			panic!("signed={signed}: no dial");
 		};
 		let dial = attempt.client(&crate::Client::new().with_versions(version.into()));
-		let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-			protocol: Some(version.alpn().to_string()),
-			..Default::default()
+		let (client, server) = crate::transport::memory::pair({
+			let mut config = crate::transport::memory::Config::default();
+			config.protocol = Some(version.alpn().to_string());
+			config
 		});
 		let serve = crate::Server::new().with_versions(version.into());
 		let (session, _server) = futures::join!(

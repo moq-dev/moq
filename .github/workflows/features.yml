@@ -14,7 +14,9 @@ jobs:
   features:
     name: Features (${{ matrix.recipe }})
     runs-on: ubuntu-24.04-arm
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -40,9 +42,6 @@ jobs:
           filter: blob:none
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       # The workspace-hack unifies third-party features so the gate's builds
       # share a cache, which would hide a crate using a feature it does not
       # declare. Every build here checks declarations, so it runs without it.

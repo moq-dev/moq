@@ -505,6 +505,8 @@ async fn matrix(io_uring: bool) {
 
 #[tokio::test]
 async fn tokio_keeps_tenants_apart() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	matrix(false).await;
 }
 
@@ -514,6 +516,8 @@ async fn uring_keeps_tenants_apart() {
 	if !crate::runtime_uring::supported() {
 		return;
 	}
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	matrix(true).await;
 }
 
@@ -521,6 +525,8 @@ async fn uring_keeps_tenants_apart() {
 /// whichever runtime serves QUIC, so once is enough.
 #[tokio::test]
 async fn http_routes_keep_tenants_apart() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	let relay = start(false).await;
 	let mut a = Publisher::connect(relay.url("/", "a")).await;
 	a.publish("secret/cam");

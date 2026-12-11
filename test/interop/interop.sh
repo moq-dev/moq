@@ -77,6 +77,8 @@ MEDIA_ENGINES="chromium"
 MEDIA_PUBLISHER="chromium"
 TAIL_ONLY=0
 FINISH_ONLY=0
+SHARDING=auto
+FULL_MATRIX=0
 # The versions the matrix runs on, one pass each. `auto` leaves every client its defaults,
 # except the clients the harness reads a grant from, which offer $AUTH_VERSION alone. Any other
 # entry pins every client in its pass to that version, and `ietf` expands to IETF_VERSIONS.
@@ -132,6 +134,14 @@ while [[ $# -gt 0 ]]; do
             TAIL_ONLY=1
             shift
             ;;
+        --parallel)
+            SHARDING=parallel
+            shift
+            ;;
+        --serial)
+            SHARDING=serial
+            shift
+            ;;
         --versions)
             require_value "$@"
             VERSIONS="$2"
@@ -161,6 +171,7 @@ while [[ $# -gt 0 ]]; do
         # The full matrix. --timeout 30 gives headless Chromium cold-start
         # headroom; flags after it still override.
         --all)
+            FULL_MATRIX=1
             PUBLISHERS="rust,python,go,cpp,js"
             SUBSCRIBERS="rust,python,go,cpp,js,js-native-node,js-native-bun,c,gst"
             TIMEOUT=30
@@ -176,6 +187,16 @@ done
 if [[ -n "$MEDIA_CASES" && "$MEDIA" -ne 1 ]]; then
     echo "error: --media-cases requires --media" >&2
     exit 2
+fi
+
+if [[ "$NEGATIVE" -eq 1 || "$MEDIA" -eq 1 || "$TAIL_ONLY" -eq 1 ||
+    "$FINISH_ONLY" -eq 1 || "$IN_TREE" -eq 0 || -n "${INTEROP_VERSION:-}" ]]; then
+    if [[ "$SHARDING" == parallel ]]; then
+        echo "error: --parallel requires an in-tree matrix and its tail lanes" >&2
+        exit 2
+    fi
+elif [[ "$SHARDING" == auto && "$FULL_MATRIX" -eq 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+    SHARDING=parallel
 fi
 
 # Numeric guards so a fat-fingered --timeout / INTEROP_PORT fails clearly here
@@ -924,35 +945,25 @@ prepare_gst() {
 }
 
 # ── setup ───────────────────────────────────────────────────────────────────
-require_tools
-build_cargo
+prepare_clients() {
+    require_tools
+    build_cargo
 
-echo "relay:   $RELAY"
-echo "moq-cli: $MOQ"
+    echo "relay:   $RELAY"
+    echo "moq-cli: $MOQ"
 
-needs python && prepare_python
-needs go && prepare_go
-needs cpp && prepare_cpp
-needs_js && prepare_js
-needs c && prepare_c
-needs gst && prepare_gst
+    needs python && prepare_python
+    needs go && prepare_go
+    needs cpp && prepare_cpp
+    needs_js && prepare_js
+    needs c && prepare_c
+    needs gst && prepare_gst
+    return 0
+}
 
-# Held for the rest of the run, so a concurrent harness cannot pick the same
-# number between here and the relay's bind.
-harness_port relay "$PORT"
-PORT="$HARNESS_PORT"
-URL="http://127.0.0.1:${PORT}"
-
-# The reservation covers other harness runs, not the rest of the machine, so
-# still refuse a port some unrelated process is already serving on.
-if harness_probe "$URL/certificate.sha256"; then
-    echo "error: something is already listening on 127.0.0.1:${PORT} (stale relay?)" >&2
-    exit 1
-fi
-
-# The relay's auth server: `moq auth serve` verifying every token this run mints
-# against one fresh key. It answers only POST, so readiness is any HTTP reply.
-if [[ "$COMPAT" -eq 0 ]]; then
+# `moq auth serve` verifies every token this run mints against one fresh key.
+# It answers only POST, so readiness is any HTTP reply.
+start_auth() {
     harness_port auth
     AUTH_URL="http://127.0.0.1:${HARNESS_PORT}/"
     auth_up() { curl -s -o /dev/null --max-time 1 "$AUTH_URL"; }
@@ -973,49 +984,71 @@ if [[ "$COMPAT" -eq 0 ]]; then
         fi
         sleep 0.05
     done
-fi
+}
 
-echo "starting relay on 127.0.0.1:${PORT}..."
-# interop.toml is the source of truth; rewrite its ports into a scratch copy so the
-# committed file never has to be edited for a run.
-if [[ "$COMPAT" -eq 1 ]]; then
-    # Anonymous, offering only the pinned version, which comes from the executable's
-    # advertised CLI choices. TEMPORARY MIGRATION, delete once `release` ships prefix grants:
-    # a released relay's help does not yet say "Prefixes an anonymous session", and it refuses
-    # the empty prefix at startup, reading only `**` as everything.
-    relay_help=$("$RELAY" --help 2>&1 | tr -s '[:space:]' ' ')
-    everything='""'
-    [[ "$relay_help" == *"Prefixes an anonymous session"* ]] || everything='"**"'
-    sed -e "s|:4443\"|:${PORT}\"|g" -e '/^version = \[/,/^\]/d' -e "s|^url = \"http://127.0.0.1:4440/\"|public = ${everything}|" \
-        "$INTEROP_DIR/interop.toml" >"$HARNESS_RUN/relay.toml"
-    sed -i "/\[listen\]/a version = [\"${INTEROP_VERSION}\"]" "$HARNESS_RUN/relay.toml"
-    [[ "$(grep -c '^version = ' "$HARNESS_RUN/relay.toml")" == 1 && "$(grep -c '^public = ' "$HARNESS_RUN/relay.toml")" == 1 ]] || {
-        echo "relay.toml needs exactly one pinned [listen] version and anonymous access" >&2
+start_relay() {
+    local port="$1"
+    URL="http://127.0.0.1:${port}"
+    if harness_probe "$URL/certificate.sha256"; then
+        echo "error: something is already listening on $URL (stale relay?)" >&2
         exit 1
-    }
-else
-    sed -e "s|:4443\"|:${PORT}\"|g" -e "s|http://127.0.0.1:4440/|${AUTH_URL}|" \
-        "$INTEROP_DIR/interop.toml" >"$HARNESS_RUN/relay.toml"
-    # The compressed-catalog lane reads the relay's inflate counter from /metrics, which counts
-    # only while stats are enabled.
-    harness_port metrics
-    METRICS_URL="http://127.0.0.1:${HARNESS_PORT}/metrics"
-    printf '\n[internal]\nlisten = "127.0.0.1:%s"\n\n[stats]\nenabled = true\n' "$HARNESS_PORT" >>"$HARNESS_RUN/relay.toml"
-fi
-# info stays the base, ahead of the inherited RUST_LOG so its own level still wins: a filter naming
-# only targets, such as quinn=debug, would otherwise silence every other warning, such as why the
-# relay refused a request. Connection spans and clean closes must survive an
-# inherited warn-only filter. The idle-out check reads its upstream subscribe and fetch starts; the
-# downstream ones record what each reader asked, so a reader starved after its resume shows its request.
-harness_spawn relay "$HARNESS_RUN/relay.log" env \
-    "RUST_LOG=info,${RUST_LOG:+$RUST_LOG,}moq_relay::connection=info,moq_relay::relay=info,moq_net::lite::subscriber=debug,moq_net::lite::publisher=debug" \
-    "$RELAY" "$HARNESS_RUN/relay.toml"
-if ! harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"; then
-    echo "relay never became ready" >&2
-    sed 's/^/  relay: /' "$HARNESS_RUN/relay.log" >&2 || true
-    exit 1
-fi
-harness_endpoint relay "$URL"
+    fi
+    echo "starting relay on 127.0.0.1:${port}..."
+    # interop.toml is the source of truth; rewrite its ports into a scratch copy so the
+    # committed file never has to be edited for a run.
+    if [[ "$COMPAT" -eq 1 ]]; then
+        # Anonymous, offering only the pinned version, which comes from the executable's
+        # advertised CLI choices. TEMPORARY MIGRATION, delete once `release` ships prefix grants:
+        # a released relay's help does not yet say "Prefixes an anonymous session", and it refuses
+        # the empty prefix at startup, reading only `**` as everything.
+        relay_help=$("$RELAY" --help 2>&1 | tr -s '[:space:]' ' ')
+        everything='""'
+        [[ "$relay_help" == *"Prefixes an anonymous session"* ]] || everything='"**"'
+        sed -e "s|:4443\"|:${port}\"|g" -e '/^version = \[/,/^\]/d' -e "s|^url = \"http://127.0.0.1:4440/\"|public = ${everything}|" \
+            "$INTEROP_DIR/interop.toml" >"$HARNESS_RUN/relay.toml"
+        sed -i "/\[listen\]/a version = [\"${INTEROP_VERSION}\"]" "$HARNESS_RUN/relay.toml"
+        [[ "$(grep -c '^version = ' "$HARNESS_RUN/relay.toml")" == 1 && "$(grep -c '^public = ' "$HARNESS_RUN/relay.toml")" == 1 ]] || {
+            echo "relay.toml needs exactly one pinned [listen] version and anonymous access" >&2
+            exit 1
+        }
+    else
+        sed -e "s|:4443\"|:${port}\"|g" -e "s|http://127.0.0.1:4440/|${AUTH_URL}|" \
+            "$INTEROP_DIR/interop.toml" >"$HARNESS_RUN/relay.toml"
+        # The compressed-catalog lane reads the relay's inflate counter from /metrics, which counts
+        # only while stats are enabled.
+        harness_port metrics
+        METRICS_URL="http://127.0.0.1:${HARNESS_PORT}/metrics"
+        printf '\n[internal]\nlisten = "127.0.0.1:%s"\n\n[stats]\nenabled = true\n' "$HARNESS_PORT" >>"$HARNESS_RUN/relay.toml"
+    fi
+    # info stays the base, ahead of the inherited RUST_LOG so its own level still wins: a filter naming
+    # only targets, such as quinn=debug, would otherwise silence every other warning, such as why the
+    # relay refused a request. Connection spans and clean closes must survive an
+    # inherited warn-only filter. The idle-out check reads its upstream subscribe and fetch starts; the
+    # downstream ones record what each reader asked, so a reader starved after its resume shows its request.
+    harness_spawn relay "$HARNESS_RUN/relay.log" env \
+        "RUST_LOG=info,${RUST_LOG:+$RUST_LOG,}moq_relay::connection=info,moq_relay::relay=info,moq_net::lite::subscriber=debug,moq_net::lite::publisher=debug" \
+        "$RELAY" "$HARNESS_RUN/relay.toml"
+    if ! harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"; then
+        echo "relay never became ready" >&2
+        sed 's/^/  relay: /' "$HARNESS_RUN/relay.log" >&2 || true
+        exit 1
+    fi
+    harness_endpoint relay "$URL"
+}
+
+start_servers() {
+    # Reserve the primary relay first so auth can't claim its requested port.
+    harness_port relay "$PORT"
+    PORT="$HARNESS_PORT"
+    [[ "$COMPAT" -eq 1 ]] || start_auth
+    start_relay "$PORT"
+}
+
+TIMINGS='wall=%3Rs user=%3Us sys=%3Ss'
+TIMEFORMAT="interop builds: $TIMINGS"
+time prepare_clients
+TIMEFORMAT="interop startup: $TIMINGS"
+time start_servers
 
 # shellcheck source-path=SCRIPTDIR source=relay-log.sh
 source "$INTEROP_DIR/relay-log.sh"
@@ -2823,6 +2856,71 @@ run_tails() {
     fi
 }
 
+run_passes() {
+    local shard="$1" TIMEFORMAT
+    for VERSION in "${VERSION_LIST[@]}"; do
+        LOGS="$HARNESS_RUN"
+        if [[ "$VERSION" != auto ]]; then
+            echo "##### version: $VERSION ($shard) #####"
+            LOGS="$HARNESS_RUN/$VERSION"
+            mkdir -p "$LOGS"
+        fi
+        if [[ "$shard" != tails ]]; then
+            TIMEFORMAT="interop matrix ($VERSION): $TIMINGS"
+            [[ "$TAIL_ONLY" -eq 1 || "$FINISH_ONLY" -eq 1 ]] || { time run_matrix; }
+            TIMEFORMAT="interop finish ($VERSION): $TIMINGS"
+            [[ "$IN_TREE" -eq 0 || "$TAIL_ONLY" -eq 1 ]] || { time run_finishes; }
+        fi
+        if [[ "$shard" != matrix && "$IN_TREE" -eq 1 && "$FINISH_ONLY" -eq 0 ]]; then
+            TIMEFORMAT="interop tails ($VERSION): $TIMINGS"
+            time run_tails
+        fi
+    done
+}
+
+# Report dropped producers even when the case that lost the end passed.
+check_unfinished() {
+    local unfinished log
+    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
+    if [[ -n "$unfinished" ]]; then
+        while IFS= read -r log; do
+            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
+            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
+        done <<<"$unfinished"
+        overall=1
+    fi
+}
+
+# The tail lanes use only the staged Rust and native JS clients. Share those
+# artifacts and the auth server, and give the tails a private relay and run
+# directory so their log slices and inflate counter contain only tail traffic.
+tail_shard() {
+    HARNESS_RUNS=$(dirname "$HARNESS_RUN")
+    HARNESS_PIDS=() HARNESS_LABELS=() HARNESS_STATES=() HARNESS_PORTS=()
+    harness_begin interop-tails "$RERUN"
+    harness_port relay
+    TIMEFORMAT="interop tail relay startup: $TIMINGS"
+    time start_relay "$HARNESS_PORT"
+    run_passes tails
+    check_unfinished
+    if [[ "$overall" -ne 0 ]]; then
+        echo "interop: tail failures detected, see $HARNESS_RUN/relay.log" >&2
+    fi
+    exit "$overall"
+}
+
+tail_pid=
+# shellcheck disable=SC2329 # invoked from traps
+finish_with_tail() {
+    local status="$1"
+    if [[ -n "$tail_pid" ]]; then
+        # Allow the shard's trap to reap its fixture groups and release ports.
+        kill -TERM %tail_shard 2>/dev/null || true
+        wait "$tail_pid" || true
+    fi
+    harness_finish "$status"
+}
+
 if [[ "$MEDIA" -eq 1 ]]; then
     # One token for the whole run: every media case publishes and watches its own broadcast.
     MEDIA_URL=$(token_url --publish '' --subscribe '')
@@ -2842,36 +2940,20 @@ elif [[ "$NEGATIVE" -eq 1 ]]; then
     # no data), proving the harness can actually report failure.
     echo "=== negative control: subscribers expect NO data ==="
     run_round "none" "interop-missing-$$-$RANDOM.hang" "" nothing "$(relay_next_line)"
+elif [[ "$SHARDING" == parallel ]]; then
+    trap 'finish_with_tail "$?"' EXIT
+    trap 'finish_with_tail 130; exit 130' INT
+    trap 'finish_with_tail 143; exit 143' TERM
+    tail_shard &
+    tail_pid=$!
+    run_passes matrix
+    wait "$tail_pid" || overall=1
+    tail_pid=
 else
-    for VERSION in "${VERSION_LIST[@]}"; do
-        LOGS="$HARNESS_RUN"
-        if [[ "$VERSION" != auto ]]; then
-            echo "##### version: $VERSION #####"
-            LOGS="$HARNESS_RUN/$VERSION"
-            mkdir -p "$LOGS"
-        fi
-        [[ "$TAIL_ONLY" -eq 1 || "$FINISH_ONLY" -eq 1 ]] || run_matrix
-        if [[ "$IN_TREE" -eq 1 ]]; then
-            [[ "$TAIL_ONLY" -eq 1 ]] || run_finishes
-            if [[ "$FINISH_ONLY" -eq 0 ]]; then
-                run_tails
-            fi
-        fi
-    done
+    run_passes all
 fi
 
-# A track producer dropped unfinished means some client or the relay lost a track's end; the
-# round that did it may still have passed. Released binaries are not held to it.
-if [[ "$IN_TREE" -eq 1 ]]; then
-    unfinished=$(grep -rlF --include='*.log' 'track::Producer dropped without finish() or abort()' "$HARNESS_RUN" || true)
-    if [[ -n "$unfinished" ]]; then
-        while IFS= read -r log; do
-            echo "  FAIL  a track::Producer was dropped without finish() or abort(), in $log"
-            record fail case="unfinished producer" version=all log="$log" detail="track::Producer dropped without finish() or abort()"
-        done <<<"$unfinished"
-        overall=1
-    fi
-fi
+[[ "$IN_TREE" -eq 0 ]] || check_unfinished
 
 if [[ "$overall" -eq 0 ]]; then
     echo "interop: all checks passed"

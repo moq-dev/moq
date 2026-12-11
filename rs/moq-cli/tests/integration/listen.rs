@@ -22,8 +22,9 @@ async fn listen(stage: &str, flags: &[&str]) -> Listening {
 	let socket = directory.path().join("moq.sock");
 	let mut command =
 		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
-	// The guard on host timers is for tests, not the binaries they run.
+	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("KIO_DENY_HOST_WALL");
 	for (name, _) in std::env::vars_os() {
 		if name.to_string_lossy().starts_with("MOQ_") {
 			command.env_remove(name);

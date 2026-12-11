@@ -23,12 +23,17 @@ medium bugs in `m1`; all medium bugs in `m3`).
 2. **Restrict `VP9::from_str` `full_range` to `0 | 1`.**
    - `rs/hang/src/catalog/video/vp9.rs:94` parses `full_range` too loosely
      instead of accepting only `0` or `1` per the VP9 codec string grammar.
-3. **Reconcile PCM `description` validation with the draft.**
-   - Compare the PCM section of `drafts/draft-lcurley-moq-hang.md` (`{#audio-pcm}`) with
-     `rs/hang/src/catalog/audio/mod.rs:270-282` (and JS `js/hang` catalog
-     validation) so Rust, JS, and the hang draft agree on whether `description`
-     is forbidden, optional, or required for PCM renditions.
+3. **Reconcile PCM `description` and `bitrate` validation with the draft (folded 2026-12-09 from [moq-dev/moq#11189](https://github.com/moq-dev/moq/issues/11189)).**
+   - Compare the PCM section of `drafts/draft-lcurley-moq-hang.md` (`{#audio-pcm}`, lines 329-330) with
+     `rs/hang/src/catalog/audio/mod.rs:265-282` and `js/hang/src/catalog/audio.ts:101-105`
+     so Rust, JS, and the hang draft agree on rejecting `description` on `"pcm"`
+     and rejecting a present `bitrate` that differs from `sampleRate * numberOfChannels * 32`
+     (leaving omitted `bitrate` valid per the draft).
 
 Public API: none (stricter validation of invalid inputs). Wire: clarifies
 `hang-04` edge-case conformance. Add unit tests for each validation rule in
 `rs/hang` (and `js/hang` if PCM rules touch both) and run `just drafts check`.
+
+## Related
+
+- [Fix catalog conformance bugs in @moq/watch, moq-mux, and moq-msf](/quest/0.22.0/catalog-container-conformance.md) - owns `## Closes` for `#11189`

@@ -531,9 +531,10 @@ fn a_reset_ends_a_paused_stream() {
 		memory,
 		poll::{SendStream as _, Session as _},
 	};
-	let (publisher, relay) = memory::pair(memory::Config {
-		max_concurrent_uni_streams: Some(1),
-		..Default::default()
+	let (publisher, relay) = memory::pair({
+		let mut config = memory::Config::default();
+		config.max_concurrent_uni_streams = Some(1);
+		config
 	});
 	let Poll::Ready(Ok(mut send)) = publisher.poll_open_uni(noop, Default::default()) else {
 		panic!("first stream has credit");
