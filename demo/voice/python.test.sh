@@ -11,7 +11,7 @@ mkdir -p "$scratch/.venv/bin" "$scratch/bin"
 
 cat >"$scratch/.venv/bin/python" <<'EOF'
 #!/usr/bin/env bash
-printf '%s|%s\n' "$PYTHONPATH" "$LD_LIBRARY_PATH"
+printf '%s|%s|%s\n' "$PYTHONPATH" "$LD_LIBRARY_PATH" "${SSL_CERT_FILE:-}"
 EOF
 chmod +x "$scratch/.venv/bin/python"
 
@@ -25,8 +25,8 @@ esac
 EOF
 chmod +x "$scratch/bin/g++"
 
-actual="$(PATH="$scratch/bin:$PATH" PYTHONPATH=/devshell LD_LIBRARY_PATH=/existing "$scratch/python.sh")"
-expected="|/gcc/lib:/existing"
+actual="$(PATH="$scratch/bin:$PATH" PYTHONPATH=/devshell LD_LIBRARY_PATH=/existing SSL_CERT_FILE=/custom/ca.pem "$scratch/python.sh")"
+expected="|/gcc/lib:/existing|/custom/ca.pem"
 if [[ "$actual" != "$expected" ]]; then
     echo "python.test: expected $expected, got $actual" >&2
     exit 1

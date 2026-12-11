@@ -39,4 +39,17 @@ LD_LIBRARY_PATH="$(
 )${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH
 
+# 3. uv's standalone CPython looks for an FHS OpenSSL CA bundle that NixOS
+#    does not keep at the compiled-in path, and minimal systemd user units
+#    do not inherit SSL_CERT_FILE. Point OpenSSL at the system CA bundle when
+#    unset so aiohttp/httpx/websockets verify TLS cleanly everywhere.
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+    for bundle in /etc/ssl/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+        if [[ -r "$bundle" ]]; then
+            export SSL_CERT_FILE="$bundle"
+            break
+        fi
+    done
+fi
+
 exec "$venv/bin/python" "$@"
