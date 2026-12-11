@@ -7418,20 +7418,27 @@ impl RouteTable {
 		visible: impl Fn(&Entries, &RouteEntry) -> bool,
 	) -> Option<&'a RouteEntry> {
 		let visible = &visible;
-		let (above, at) = self.split(root);
-		let at = at.map(|node| &node.entries);
 		let ranked = |entries: &'a Entries| -> &'a BTreeSet<Ranking> {
 			match own {
 				true => &entries.own_ranked,
 				false => &entries.ranked,
 			}
 		};
+		// Walked lazily rather than through [`Self::split`], which allocates: the announce sync
+		// asks this per cursor presenting a prefix as its root.
 		let mut covering: HashMap<&Identity, Vec<&RouteEntry>> = HashMap::new();
-		for node in above {
-			for entry in (node.entries.iter()).filter(|entry| visible(&node.entries, entry)) {
+		let mut parts = root.parts();
+		let mut node = Some(&self.root);
+		let at = loop {
+			let Some(current) = node else { break None };
+			let Some(part) = parts.next() else {
+				break Some(&current.entries);
+			};
+			for entry in (current.entries.iter()).filter(|entry| visible(&current.entries, entry)) {
 				covering.entry(&entry.identity).or_default().push(entry);
 			}
-		}
+			node = current.children.get(part);
+		};
 		if covering.is_empty() {
 			return at.and_then(|entries| entries.best_in(ranked(entries), |entry| visible(entries, entry)));
 		}
