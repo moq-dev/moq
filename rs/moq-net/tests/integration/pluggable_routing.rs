@@ -671,3 +671,357 @@ async fn custom_router_refusal_peer_exclusion_and_kixel_adapter() {
 		bcast,
 	));
 }
+
+/// Reports every route it is given, even one reusing the last id, and records whether the
+/// front dropped its watch.
+struct ScriptedRouter {
+	current: kio::Producer<(u64, Option<ResolvedRoute>)>,
+	dropped: Arc<AtomicUsize>,
+}
+
+impl ScriptedRouter {
+	fn new(initial: Option<ResolvedRoute>) -> Arc<Self> {
+		Arc::new(Self {
+			current: kio::Producer::new((0, initial)),
+			dropped: Arc::new(AtomicUsize::new(0)),
+		})
+	}
+
+	fn set(&self, next: Option<ResolvedRoute>) {
+		let Ok(mut slot) = self.current.write() else {
+			panic!("router closed");
+		};
+		slot.0 += 1;
+		slot.1 = next;
+	}
+}
+
+struct ScriptedWatch {
+	consumer: kio::Consumer<(u64, Option<ResolvedRoute>)>,
+	seen: Option<u64>,
+	dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for ScriptedWatch {
+	fn drop(&mut self) {
+		self.dropped.fetch_add(1, Ordering::SeqCst);
+	}
+}
+
+impl RouteWatch for ScriptedWatch {
+	fn poll_route(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>> {
+		let seen = self.seen;
+		let Ok((version, route)) = ready!(self.consumer.poll(waiter, |state| match Some(state.0) == seen {
+			true => Poll::Pending,
+			false => Poll::Ready((state.0, state.1.clone())),
+		})) else {
+			return Poll::Ready(Ok(None));
+		};
+		self.seen = Some(version);
+		Poll::Ready(Ok(route))
+	}
+}
+
+impl Router for ScriptedRouter {
+	fn resolve(&self, _request: RouteRequest) -> Box<dyn RouteWatch> {
+		Box::new(ScriptedWatch {
+			consumer: self.current.consume(),
+			seen: None,
+			dropped: self.dropped.clone(),
+		})
+	}
+}
+
+/// A watch that never answers: the front waits on it as on a request in flight.
+struct SilentRouter {
+	dropped: Arc<AtomicUsize>,
+}
+
+struct SilentWatch(Arc<AtomicUsize>);
+
+impl Drop for SilentWatch {
+	fn drop(&mut self) {
+		self.0.fetch_add(1, Ordering::SeqCst);
+	}
+}
+
+impl RouteWatch for SilentWatch {
+	fn poll_route(&mut self, _waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>> {
+		Poll::Pending
+	}
+}
+
+impl Router for SilentRouter {
+	fn resolve(&self, _request: RouteRequest) -> Box<dyn RouteWatch> {
+		Box::new(SilentWatch(self.dropped.clone()))
+	}
+}
+
+/// Wait until `count` reaches `want`, polling the sim clock.
+async fn reaches(count: &AtomicUsize, want: usize) {
+	kio::clock::timeout(TIMEOUT, async {
+		while count.load(Ordering::SeqCst) < want {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("count timeout");
+}
+
+async fn read_newest(sub: &mut track::Subscriber) -> Vec<u8> {
+	let mut group = kio::clock::timeout(TIMEOUT, sub.newest_group())
+		.await
+		.expect("group timeout")
+		.expect("group ok")
+		.expect("group present");
+	group.read_frame().await.unwrap().unwrap().payload.to_vec()
+}
+
+/// A route reusing its id under a higher epoch is a replacement the front switches to.
+#[kio::test]
+async fn custom_router_epoch_bump_switches_source() {
+	let id = Identity::random();
+	let a = broadcast::Info::new().produce();
+	let ta = a.create_track("t", timed()).unwrap();
+	let b = broadcast::Info::new().produce();
+	let tb = b.create_track("t", timed()).unwrap();
+	let router = ScriptedRouter::new(Some(ResolvedRoute::new(7, a.consume(), id.clone())));
+	let origin = spawn_origin(origin::Config::default().with_router(router.clone()));
+
+	let resolved = kio::clock::timeout(TIMEOUT, origin.consume().request("room", None))
+		.await
+		.expect("request timeout")
+		.expect("request ok");
+	let mut sub = kio::clock::timeout(
+		TIMEOUT,
+		resolved.track("t").unwrap().subscribe(track::Subscription::default()),
+	)
+	.await
+	.expect("subscribe timeout")
+	.expect("subscribe ok");
+	support::harness::subscribed(&ta).await;
+	ta.append_next(b"a0".to_vec()).unwrap().finish().unwrap();
+	assert_eq!(read_newest(&mut sub).await, b"a0");
+
+	tb.append_next(b"a0".to_vec()).unwrap().finish().unwrap();
+	router.set(Some(ResolvedRoute::new(7, b.consume(), id.clone()).with_epoch(1)));
+	support::harness::subscribed(&tb).await;
+	tb.append_next(b"b1".to_vec()).unwrap().finish().unwrap();
+	assert_eq!(read_newest(&mut sub).await, b"b1");
+
+	drop((sub, resolved, origin, a, b));
+}
+
+/// A front whose watch never answered retires once its last requester gives up.
+#[kio::test]
+async fn custom_front_retires_when_unresolved_requester_leaves() {
+	let dropped = Arc::new(AtomicUsize::new(0));
+	let origin = spawn_origin(origin::Config::default().with_router(Arc::new(SilentRouter {
+		dropped: dropped.clone(),
+	})));
+	let consumer = origin.consume();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), consumer.request("never", None))
+			.await
+			.is_err(),
+		"the silent router never answers"
+	);
+	reaches(&dropped, 1).await;
+	drop((consumer, origin));
+}
+
+/// With nothing announced, `follow` reports each identity the router selects, its end, and
+/// whatever it selects next.
+#[kio::test]
+async fn follow_tracks_router_selection_without_announcements() {
+	let a = broadcast::Info::new().produce();
+	let b = broadcast::Info::new().produce();
+	let id_a = Identity::random();
+	let id_b = Identity::random();
+	let router = ScriptedRouter::new(Some(ResolvedRoute::new(1, a.consume(), id_a.clone())));
+	let origin = spawn_origin(origin::Config::default().with_router(router.clone()));
+	let mut following = origin.consume().follow("room", None).unwrap();
+
+	async fn next(following: &mut origin::Following) -> Option<broadcast::Consumer> {
+		kio::clock::timeout(TIMEOUT, following.available())
+			.await
+			.expect("follow timeout")
+			.expect("follow ok")
+	}
+	assert!(next(&mut following).await.is_some(), "first selection");
+	router.set(Some(ResolvedRoute::new(2, b.consume(), id_b.clone())));
+	assert!(next(&mut following).await.is_none(), "identity A ends");
+	assert!(next(&mut following).await.is_some(), "identity B serves");
+	router.set(None);
+	assert!(next(&mut following).await.is_none(), "offline");
+	router.set(Some(ResolvedRoute::new(3, a.consume(), id_a)));
+	assert!(next(&mut following).await.is_some(), "identity A serves again");
+
+	drop((following, origin, a, b));
+}
+
+/// `SingleSessionRouter` cannot prove a carried identity over a direct session, so a pinned
+/// request is unroutable rather than served whatever the peer publishes.
+#[kio::test]
+async fn single_session_router_refuses_carried_pin() {
+	let mut opts = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	opts.client_subscribe = None;
+	opts.client_publish = None;
+	opts.client_discovers_all = false;
+	let pair = connect_mock(opts).await;
+	let origin =
+		spawn_origin(origin::Config::default().with_router(Arc::new(SingleSessionRouter::new(pair.client.clone()))));
+	let err = kio::clock::timeout(TIMEOUT, origin.consume().request("room", Some(Identity::random())))
+		.await
+		.expect("request timeout")
+		.err()
+		.expect("a carried pin is unroutable");
+	assert!(matches!(err, Error::Stream(StreamError::Unroutable)), "{err:?}");
+	drop((origin, pair));
+}
+
+/// Repeat direct consumes of one path share a broadcast, so their tracks share one
+/// subscription (and lite-05/06 datagram routing), and a client attaching only a publish
+/// origin may still consume directly.
+#[kio::test]
+async fn direct_consumes_share_one_broadcast_per_path() {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
+		let version: Version = version.parse().unwrap();
+		let broadcast = broadcast::Info::new().produce();
+		let live = broadcast.create_track("live", timed()).unwrap();
+		let server_origin = spawn_origin(origin::Config::default().with_router(StaticRouter::new([(
+			"live/cam",
+			broadcast.consume(),
+			Identity::random(),
+		)])));
+		let client_origin = spawn_origin(origin::Config::default());
+		let mut opts = MockConnectOptions::new(version);
+		opts.server_publish = Some(server_origin.consume());
+		opts.client_subscribe = None;
+		opts.client_publish = Some(client_origin.consume());
+		opts.client_discovers_all = false;
+		let pair = connect_mock(opts).await;
+
+		let first = pair.client.consume_broadcast("live/cam").unwrap();
+		let second = pair.client.consume_broadcast("live/cam").unwrap();
+		assert!(first.is_clone(&second), "{version}");
+
+		let mut sub1 = kio::clock::timeout(
+			TIMEOUT,
+			first.track("live").unwrap().subscribe(track::Subscription::default()),
+		)
+		.await
+		.expect("sub1 timeout")
+		.expect("sub1 ok");
+		let mut sub2 = kio::clock::timeout(
+			TIMEOUT,
+			second.track("live").unwrap().subscribe(track::Subscription::default()),
+		)
+		.await
+		.expect("sub2 timeout")
+		.expect("sub2 ok");
+		support::harness::subscribed(&live).await;
+		live.append_next(b"g0".to_vec()).unwrap().finish().unwrap();
+		assert_eq!(read_newest(&mut sub1).await, b"g0", "{version}");
+		assert_eq!(read_newest(&mut sub2).await, b"g0", "{version}");
+
+		drop((sub1, sub2, first, second, pair, server_origin, client_origin, broadcast));
+	}
+}
+
+/// A router that only exists once the session it routes over does.
+struct LateRouter(std::sync::OnceLock<SingleSessionRouter>);
+
+impl Router for LateRouter {
+	fn excludes_peer(&self, path: &Path, peer: NodeId) -> bool {
+		self.0.get().unwrap().excludes_peer(path, peer)
+	}
+
+	fn resolve(&self, request: RouteRequest) -> Box<dyn RouteWatch> {
+		self.0.get().unwrap().resolve(request)
+	}
+}
+
+/// The upstream peer asking back over the session a `SingleSessionRouter` forwards on is
+/// excluded by the hop its SETUP declared, as the serving session names it.
+#[kio::test]
+async fn single_session_router_excludes_peer_by_declared_hop() {
+	// Lite-06 peers declare a hop in SETUP; lite-07 ones only a Node ID when exchanging routes.
+	let version: Version = "moq-lite-06".parse().unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	let _track = broadcast.create_track("t", timed()).unwrap();
+	let upstream = spawn_origin(origin::Config::default().with_router(StaticRouter::new([(
+		"loop/x",
+		broadcast.consume(),
+		Identity::random(),
+	)])));
+
+	let router = Arc::new(LateRouter(Default::default()));
+	let relay = spawn_origin(origin::Config::default().with_router(router.clone()));
+	let mut opts = MockConnectOptions::new(version);
+	opts.server_publish = Some(upstream.consume());
+	opts.client_publish = Some(relay.consume());
+	opts.client_subscribe = None;
+	opts.client_discovers_all = false;
+	let pair = connect_mock(opts).await;
+	assert!(router.0.set(SingleSessionRouter::new(pair.client.clone())).is_ok());
+
+	// The upstream asks the relay for what the relay would route straight back to it.
+	let back = pair.server.consume_broadcast("loop/x").unwrap();
+	let err = kio::clock::timeout(
+		TIMEOUT,
+		back.track("t").unwrap().subscribe(track::Subscription::default()),
+	)
+	.await
+	.expect("subscribe timeout")
+	.err()
+	.expect("the upstream is excluded");
+	assert!(matches!(err, Error::Stream(StreamError::Unroutable)), "{err:?}");
+	drop((back, pair, relay, upstream, broadcast));
+}
+
+/// `KixelRouter` reports another identity taking the backing origin's path over while the
+/// first is still open: new requests get the newcomer, and the replaced one ends.
+#[kio::test]
+async fn kixel_router_follows_identity_takeover() {
+	let backing = spawn_origin(origin::Config::default());
+	let first = backing
+		.route(
+			"kixel/demo",
+			origin::RouteOptions::default().with_identity(Identity::random(), 0),
+		)
+		.unwrap();
+	let t1 = first.broadcast().create_track("t", timed()).unwrap();
+	t1.append_next(b"first".to_vec()).unwrap().finish().unwrap();
+
+	let fronted = spawn_origin(origin::Config::default().with_router(Arc::new(KixelRouter::new(backing.consume()))));
+	let consumer = fronted.consume();
+	let resolved = kio::clock::timeout(TIMEOUT, consumer.request("kixel/demo", None))
+		.await
+		.expect("first timeout")
+		.expect("first ok");
+
+	let second = backing
+		.route(
+			"kixel/demo",
+			origin::RouteOptions::default().with_identity(Identity::random(), 0),
+		)
+		.unwrap();
+	let t2 = second.broadcast().create_track("t", timed()).unwrap();
+	t2.append_next(b"second".to_vec()).unwrap().finish().unwrap();
+
+	kio::clock::timeout(TIMEOUT, resolved.closed())
+		.await
+		.expect("the replaced identity ends");
+	let next = kio::clock::timeout(TIMEOUT, consumer.request("kixel/demo", None))
+		.await
+		.expect("second timeout")
+		.expect("second ok");
+	let mut group = kio::clock::timeout(TIMEOUT, next.track("t").unwrap().fetch_group(0, None))
+		.await
+		.expect("fetch timeout")
+		.expect("fetch ok");
+	assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"second");
+
+	drop((group, next, resolved, consumer, fronted, first, second, backing));
+}

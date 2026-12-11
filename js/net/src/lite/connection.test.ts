@@ -1436,3 +1436,38 @@ test("consumeBroadcast subscribes and fetches directly without announcements on 
 		origin.close();
 	}
 });
+
+test("consumeBroadcast shares one broadcast per path, stamps its path, and ends every clone with the session", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const server = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.server,
+		version: Version.DRAFT_07,
+	});
+	const client = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.client,
+		version: Version.DRAFT_07,
+	});
+	try {
+		const first = client.consumeBroadcast("direct/shared");
+		const second = client.consumeBroadcast("direct/shared");
+		expect(first.path).toBe(Path.from("direct/shared"));
+		expect(second.path).toBe(Path.from("direct/shared"));
+		// Shared: releasing one handle leaves the broadcast open for the other.
+		first.close();
+		expect(second.closed.peek()).toBeUndefined();
+
+		const clone = second.clone();
+		second.close();
+		expect(clone.closed.peek()).toBeUndefined();
+
+		client.abort();
+		expect(await clone.closed).toBeNull();
+		// A broadcast consumed after the session ended is already over.
+		expect(await client.consumeBroadcast("direct/late").closed).toBeNull();
+	} finally {
+		client.abort();
+		server.abort();
+	}
+});

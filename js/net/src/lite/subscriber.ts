@@ -1110,13 +1110,6 @@ export class Subscriber {
 			}
 		})();
 
-		if (this.#closed.signal.aborted) {
-			consumer.close();
-		} else {
-			this.#closed.signal.addEventListener("abort", () => consumer.close(), {
-				once: true,
-			});
-		}
 		return consumer;
 	}
 

@@ -1,6 +1,7 @@
 //! A MoQ session handle and a snapshot of its connection statistics.
 
 use std::{
+	collections::HashMap,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
@@ -295,6 +296,12 @@ pub(crate) struct Direct {
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
 	pub meta: bool,
+	/// The direct broadcasts still held, shared per path so repeat requests for one path
+	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
+	pub live: Arc<std::sync::Mutex<HashMap<crate::Path, crate::model::broadcast::WeakConsumer>>>,
+	/// The [`Hop`](crate::Hop) the peer's SETUP declared, once it arrived: what a session
+	/// serving this peer excludes in place of [`Session::peer_node`].
+	pub declared: Arc<dyn Fn() -> Option<crate::Hop> + Send + Sync>,
 }
 
 /// Two handles are equal when they are clones of the same session.
@@ -595,6 +602,9 @@ impl Session {
 	/// are sent directly to the peer on this session, even when the peer sent no
 	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
 	///
+	/// Repeat calls for a path while a handle to it is still held share that broadcast, so
+	/// its tracks share one subscription each. The broadcast ends with the session.
+	///
 	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
 	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
 	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
@@ -605,6 +615,14 @@ impl Session {
 	) -> Result<crate::broadcast::Consumer, Error> {
 		let path = crate::path::convert(path)?;
 		crate::origin::validate_direct_path(&path)?;
+		let mut live = self.direct.live.lock().expect("direct broadcasts lock poisoned");
+		if let Some(shared) = live.get(&path).map(|weak| weak.consume())
+			&& !shared.is_closed()
+		{
+			return Ok(shared);
+		}
+		// Only now, so a session consuming many paths in turn holds no closed ones.
+		live.retain(|_, weak| !weak.consume().is_closed());
 		let source =
 			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
 		if self.direct.meta {
@@ -612,11 +630,23 @@ impl Session {
 		}
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
-		let req = DirectRequest { path, source, handlers };
+		let req = DirectRequest {
+			path: path.clone(),
+			source,
+			handlers,
+		};
 		if self.direct.queue.try_push(req).is_err() {
 			return Err(self.closed_now().unwrap_or(Error::Session(SessionError::Cancel)));
 		}
+		live.insert(path, consumer.weak());
 		Ok(consumer)
+	}
+
+	/// Whether `peer` names this session's peer as a request it serves would: the node this
+	/// end assigned it, or the one its SETUP declared.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn is_peer(&self, peer: crate::NodeId) -> bool {
+		peer == self.peer_node || (self.direct.declared)() == Some(crate::Hop::from(peer))
 	}
 
 	/// Synchronously read how the session ended, if it already has.

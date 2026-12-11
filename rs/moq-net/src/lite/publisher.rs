@@ -188,7 +188,8 @@ impl Shared {
 	/// else the claim it follows to `node`. `None` when nothing reaches that node or the
 	/// way would lead back to the peer. A request naming no node resolves through any
 	/// route. Waits while the session the request would leave on has yet to serve the claim,
-	/// whether or not the request names a node.
+	/// whether or not the request names a node. With a pluggable router, a named node the
+	/// route node cannot reach is left to it: the origin asks it on a table miss.
 	fn poll_node_filter(
 		&self,
 		origin: origin::Consumer,
@@ -197,12 +198,6 @@ impl Shared {
 		node: Option<crate::route::NodeName>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<origin::Consumer>> {
-		if origin.has_router() {
-			return Poll::Ready(Some(match node {
-				Some(node) => origin.with_node(origin::NodeFilter::Route { node }),
-				None => origin,
-			}));
-		}
 		let claim = origin.resolve(broadcast).zip(identity.cloned());
 		let Some(node) = node else {
 			// The node shows a peer's claim to the sessions it reaches before the session
@@ -217,24 +212,27 @@ impl Shared {
 			}
 			return Poll::Ready(Some(origin));
 		};
+		let routed = || {
+			origin
+				.has_router()
+				.then(|| origin.clone().with_node(origin::NodeFilter::Route { node }))
+		};
 		// A node is named for the claim of one identity.
 		let Some(claim) = claim else {
-			return Poll::Ready(None);
+			return Poll::Ready(routed());
 		};
 		let via = ready!(
 			origin
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.and_then(|via| {
-			let filter = match via {
-				crate::route::node::Via::Here => origin::NodeFilter::Own,
-				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
-				// A way this build cannot follow reaches nothing.
-				_ => return None,
-			};
-			Some(origin.with_node(filter))
-		}))
+		let filter = match via {
+			Some(crate::route::node::Via::Here) => origin::NodeFilter::Own,
+			Some(crate::route::node::Via::Route { node, .. }) => origin::NodeFilter::Route { node },
+			// Nothing reaches the node, or a way this build cannot follow.
+			_ => return Poll::Ready(routed()),
+		};
+		Poll::Ready(Some(origin.with_node(filter)))
 	}
 
 	/// The origin to resolve a peer-requested broadcast from: excludes routes

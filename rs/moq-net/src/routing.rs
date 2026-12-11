@@ -19,7 +19,7 @@ use std::{
 	task::{Poll, ready},
 };
 
-use crate::{Error, Identity, NodeId, Path, StreamError, broadcast, origin};
+use crate::{Error, Identity, NodeId, Path, broadcast, origin};
 
 pub use kixel_net::route::NodeName;
 
@@ -71,15 +71,16 @@ impl RouteRequest {
 
 /// A resolved broadcast source returned by a [`RouteWatch`].
 ///
-/// A front identifies route changes by [`id`](Self::id): returning a new `id` with the same
-/// [`identity`](Self::identity) switches the front to the new [`source`](Self::source) and
-/// splices live tracks seamlessly across the switch.
+/// A front treats a route with a new [`id`](Self::id) or a higher [`epoch`](Self::epoch) as
+/// a replacement: with the same [`identity`](Self::identity), it switches to the new
+/// [`source`](Self::source) and splices live tracks seamlessly across the switch.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ResolvedRoute {
 	/// Unique identifier for this route candidate within its [`RouteWatch`].
 	///
-	/// Changing `id` tells the front to switch to the new [`source`](Self::source).
+	/// Changing `id`, or `epoch` under the same `id`, tells the front to switch to the new
+	/// [`source`](Self::source).
 	pub id: u64,
 	/// Broadcast source serving the requested path.
 	pub source: broadcast::Consumer,
@@ -174,6 +175,10 @@ pub trait Router: Send + Sync + 'static {
 
 /// Built-in [`Router`] that forwards every request directly over a single
 /// [`Session`](crate::Session) without waiting for announcements or discovery.
+///
+/// The direct wire names no identity, so a request pinned to a carried (non-minted)
+/// [`Identity`] is unroutable here. The session's own peer, by the node this end assigned
+/// it or the one its SETUP declared, is excluded so a request never loops back to it.
 #[cfg(feature = "async")]
 #[derive(Clone, Debug)]
 pub struct SingleSessionRouter {
@@ -201,11 +206,16 @@ impl SingleSessionRouter {
 #[cfg(feature = "async")]
 impl Router for SingleSessionRouter {
 	fn excludes_peer(&self, _path: &Path, peer: NodeId) -> bool {
-		peer == self.session.peer_node()
+		self.session.is_peer(peer)
 	}
 
 	fn resolve(&self, request: RouteRequest) -> Box<dyn RouteWatch> {
-		if request.exclude_peer == Some(self.session.peer_node()) {
+		if request.exclude_peer.is_some_and(|peer| self.session.is_peer(peer)) {
+			return Box::new(ImmediateWatch::new(Ok(None)));
+		}
+		// The direct wire carries no identity, so only a minted pin, which names the path
+		// rather than a stream, can be answered here: nothing proves a carried one.
+		if request.identity.as_ref().is_some_and(|identity| !identity.is_minted()) {
 			return Box::new(ImmediateWatch::new(Ok(None)));
 		}
 		let path = match self.root.join(&request.path) {
@@ -214,7 +224,8 @@ impl Router for SingleSessionRouter {
 		};
 		let source = match self.session.consume_broadcast(path) {
 			Ok(source) => source,
-			Err(Error::Session(_) | Error::Transport(_) | Error::IdleTimeout | Error::Closed) => {
+			// A session that ended routes nothing; any other failure refuses the request.
+			Err(_) if self.session.poll_closed(&kio::Waiter::noop()).is_ready() => {
 				return Box::new(ImmediateWatch::new(Ok(None)));
 			}
 			Err(err) => return Box::new(ImmediateWatch::new(Err(err))),
@@ -261,19 +272,16 @@ impl RouteWatch for SingleSessionWatch {
 }
 
 /// One-shot [`RouteWatch`] that yields a single result and then parks forever.
-#[cfg(feature = "async")]
 struct ImmediateWatch {
 	result: Option<Result<Option<ResolvedRoute>, Error>>,
 }
 
-#[cfg(feature = "async")]
 impl ImmediateWatch {
 	fn new(result: Result<Option<ResolvedRoute>, Error>) -> Self {
 		Self { result: Some(result) }
 	}
 }
 
-#[cfg(feature = "async")]
 impl RouteWatch for ImmediateWatch {
 	fn poll_route(&mut self, _waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>> {
 		match self.result.take() {
@@ -320,70 +328,53 @@ impl Router for KixelRouter {
 		if let Some(node) = request.pinned_node {
 			consumer = consumer.with_node(origin::NodeFilter::Route { node });
 		}
-		let requesting = consumer
-			.request(request.path.clone(), request.identity.clone())
-			.into_inner();
-		Box::new(KixelWatch {
-			consumer,
-			path: request.path,
-			identity: request.identity,
-			next_id: 1,
-			state: KixelWatchState::Resolving(Box::new(requesting)),
-		})
+		match consumer.follow(request.path, request.identity.clone()) {
+			Ok(following) => Box::new(KixelWatch {
+				following,
+				identity: request.identity,
+				next_id: 1,
+				answered: false,
+			}),
+			Err(err) => Box::new(ImmediateWatch::new(Err(err))),
+		}
 	}
 }
 
+/// Follows the backing origin's identity serving the path: each identity taking over is a
+/// new route, and a source switch within one identity stays inside the backing origin.
 struct KixelWatch {
-	consumer: origin::Consumer,
-	path: Path,
+	following: origin::Following,
 	identity: Option<Identity>,
 	next_id: u64,
-	state: KixelWatchState,
-}
-
-enum KixelWatchState {
-	Resolving(Box<origin::Requesting>),
-	Active(broadcast::Consumer),
-	Ended,
+	/// Whether anything was reported yet, so a path nothing announces answers once synced.
+	answered: bool,
 }
 
 impl RouteWatch for KixelWatch {
 	fn poll_route(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<ResolvedRoute>, Error>> {
-		loop {
-			match &mut self.state {
-				KixelWatchState::Resolving(requesting) => match ready!(requesting.poll_ok(waiter)) {
-					Ok(source) => {
-						let id = self.next_id;
-						self.next_id += 1;
-						let identity = source
-							.info()
-							.identity
-							.clone()
-							.or_else(|| self.identity.clone())
-							.unwrap_or_else(Identity::random);
-						let route = ResolvedRoute::new(id, source.clone(), identity);
-						self.state = KixelWatchState::Active(source);
-						return Poll::Ready(Ok(Some(route)));
-					}
-					Err(Error::Stream(StreamError::Unroutable)) => {
-						self.state = KixelWatchState::Ended;
-						return Poll::Ready(Ok(None));
-					}
-					Err(err) => {
-						self.state = KixelWatchState::Ended;
-						return Poll::Ready(Err(err));
-					}
-				},
-				KixelWatchState::Active(source) => {
-					ready!(source.poll_closed(waiter));
-					let requesting = self
-						.consumer
-						.request(self.path.clone(), self.identity.clone())
-						.into_inner();
-					self.state = KixelWatchState::Resolving(Box::new(requesting));
-				}
-				KixelWatchState::Ended => return Poll::Pending,
+		let next = match self.following.poll_available(waiter) {
+			Poll::Ready(next) => next,
+			// Once the backing origin has heard everything, a path it does not serve is
+			// unroutable now rather than a wait.
+			Poll::Pending if !self.answered => {
+				ready!(self.following.poll_absent(waiter));
+				Ok(None)
 			}
-		}
+			Poll::Pending => return Poll::Pending,
+		};
+		self.answered = true;
+		Poll::Ready(next.map(|source| {
+			source.map(|source| {
+				let id = self.next_id;
+				self.next_id += 1;
+				let identity = source
+					.info()
+					.identity
+					.clone()
+					.or_else(|| self.identity.clone())
+					.unwrap_or_else(Identity::random);
+				ResolvedRoute::new(id, source, identity)
+			})
+		}))
 	}
 }

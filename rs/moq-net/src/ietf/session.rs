@@ -214,13 +214,6 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	let subscribe = subscribe
 		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
 		.with_own_budgets(limits.live_edges);
-	let direct_queue = kio::Queue::new();
-	let direct = crate::session::Direct {
-		queue: direct_queue.clone(),
-		params: subscribe.direct_params(),
-		kinds: false,
-		meta: false,
-	};
 
 	let withdrawal = crate::session::Withdrawal::default();
 	let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -237,6 +230,22 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		None if client => peer_setup = peer_setup.accepting(auth.clone()),
 		None => {}
 	}
+
+	let direct_queue = kio::Queue::new();
+	let direct = crate::session::Direct {
+		queue: direct_queue.clone(),
+		params: subscribe.direct_params(),
+		kinds: false,
+		meta: false,
+		live: Default::default(),
+		declared: {
+			let peer_setup = peer_setup.clone();
+			std::sync::Arc::new(move || match peer_setup.poll_get(&kio::Waiter::noop()) {
+				Poll::Ready(peer) => peer.cluster.identity(),
+				Poll::Pending => None,
+			})
+		},
+	};
 
 	let launch = Launch {
 		auth,

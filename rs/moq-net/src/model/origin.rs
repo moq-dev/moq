@@ -4728,16 +4728,82 @@ impl Drop for DriverState {
 /// Where a front gets its route candidates from: the origin's route table, or a
 /// pluggable per-request [`Router`](crate::routing::Router).
 enum FrontBackend {
-	Table {
-		watch: Watch,
-		seen: u64,
-	},
-	Custom {
-		watch: Box<dyn crate::routing::RouteWatch>,
-		current: Option<crate::routing::ResolvedRoute>,
-		refused: Option<Error>,
-		ready: bool,
-	},
+	Table { watch: Watch, seen: u64 },
+	Custom(Box<CustomRoutes>),
+}
+
+/// What a front's [`RouteWatch`](crate::routing::RouteWatch) selected last.
+struct CustomRoutes {
+	watch: Box<dyn crate::routing::RouteWatch>,
+	/// The selected route, under the key the front knows it by.
+	current: Option<(u64, crate::routing::ResolvedRoute)>,
+	/// The last key handed out: a route gets a new one whenever its id, epoch, or identity
+	/// changes, so the front asks every replacement, even one a router reuses an id for.
+	key: u64,
+	refused: Option<Error>,
+	/// Whether the watch answered yet. Until it does, the front waits on it as on a request
+	/// in flight.
+	ready: bool,
+}
+
+impl CustomRoutes {
+	fn new(watch: Box<dyn crate::routing::RouteWatch>) -> Self {
+		Self {
+			watch,
+			current: None,
+			key: 0,
+			refused: None,
+			ready: false,
+		}
+	}
+
+	/// Take one answer of the watch.
+	fn apply(&mut self, update: Result<Option<crate::routing::ResolvedRoute>, Error>) {
+		self.ready = true;
+		self.refused = None;
+		self.current = match update {
+			Ok(Some(route)) => {
+				let key = match &self.current {
+					Some((key, current))
+						if current.id == route.id
+							&& current.epoch == route.epoch
+							&& current.identity == route.identity =>
+					{
+						*key
+					}
+					_ => {
+						self.key += 1;
+						self.key
+					}
+				};
+				Some((key, route))
+			}
+			Ok(None) => None,
+			Err(err) => {
+				self.refused = Some(err);
+				None
+			}
+		};
+	}
+
+	/// Take every answer already on hand, returning whether there was any.
+	fn drain(&mut self) -> bool {
+		let noop = kio::Waiter::noop();
+		let mut changed = false;
+		while let Poll::Ready(update) = self.watch.poll_route(&noop) {
+			changed = true;
+			self.apply(update);
+		}
+		changed
+	}
+
+	/// The selected route if `key` names it.
+	fn get(&self, key: u64) -> Option<&crate::routing::ResolvedRoute> {
+		self.current
+			.as_ref()
+			.filter(|(current, _)| *current == key)
+			.map(|(_, route)| route)
+	}
 }
 
 /// Everything [`FrontServeRun`] owns, queued by [`Consumer::request`].
@@ -5429,46 +5495,11 @@ impl FrontServe {
 		}
 	}
 
-	/// Drain any already-ready updates from a custom [`RouteWatch`](crate::routing::RouteWatch),
-	/// returning `true` if at least one update arrived.
-	fn drain_custom(&mut self) -> bool {
-		let FrontBackend::Custom {
-			watch,
-			current,
-			refused,
-			ready,
-		} = &mut self.backend
-		else {
-			return false;
-		};
-		let noop = kio::Waiter::noop();
-		let mut changed = false;
-		while let Poll::Ready(update) = watch.poll_route(&noop) {
-			changed = true;
-			*ready = true;
-			match update {
-				Ok(Some(route)) => {
-					*current = Some(route);
-					*refused = None;
-				}
-				Ok(None) => {
-					*current = None;
-					*refused = None;
-				}
-				Err(err) => {
-					*current = None;
-					*refused = Some(err);
-				}
-			}
-		}
-		changed
-	}
-
 	/// Whether the backend already has a route change ready to read synchronously.
 	fn poll_pending_route(&mut self) -> bool {
-		match &self.backend {
+		match &mut self.backend {
 			FrontBackend::Table { watch, seen } => watch.poll_changed(&kio::Waiter::noop(), *seen).is_ready(),
-			FrontBackend::Custom { .. } => self.drain_custom(),
+			FrontBackend::Custom(custom) => custom.drain(),
 		}
 	}
 
@@ -5476,11 +5507,11 @@ impl FrontServe {
 		// Drain any already-ready failover or retraction from the watch synchronously
 		// (outside the table lock) before deciding, so a source close that the watch
 		// can already replace splices onto the replacement without ending the front.
-		self.drain_custom();
-
-		let FrontBackend::Custom { current, refused, .. } = &self.backend else {
+		let FrontBackend::Custom(custom) = &mut self.backend else {
 			unreachable!("checked by caller");
 		};
+		custom.drain();
+		let CustomRoutes { current, refused, .. } = &**custom;
 		let mut table = self.shared.lock();
 		if table.closed {
 			return Event::Closed;
@@ -5493,15 +5524,15 @@ impl FrontServe {
 			pending.resolved.get_or_insert(Err(err.clone()));
 		}
 		self.front
-			.retain_routes(|route| current.as_ref().is_some_and(|cur| cur.id == route));
+			.retain_routes(|route| current.as_ref().is_some_and(|(key, _)| *key == route));
 		let expected = self.resolved.as_ref().or(self.pin.as_ref());
-		let superseded = expected.is_some_and(|id| current.as_ref().is_some_and(|cur| cur.identity != *id));
+		let superseded = expected.is_some_and(|id| current.as_ref().is_some_and(|(_, cur)| cur.identity != *id));
 		let selected = current
 			.as_ref()
-			.filter(|cur| expected.is_none_or(|id| cur.identity == *id))
-			.filter(|cur| !self.front.excluded_routes().contains(&cur.id));
+			.filter(|(_, cur)| expected.is_none_or(|id| cur.identity == *id))
+			.filter(|(key, _)| !self.front.excluded_routes().contains(key));
 		if self.resolved.is_none()
-			&& let Some(route) = selected
+			&& let Some((_, route)) = selected
 			&& let Ok(mut pending) = self.request.write()
 		{
 			if pending.selected != route.identity {
@@ -5511,8 +5542,8 @@ impl FrontServe {
 				pending.epoch = route.epoch;
 			}
 		}
-		let best = selected.map(|route| Candidate {
-			route: route.id,
+		let best = selected.map(|(key, route)| Candidate {
+			route: *key,
 			local: route.local,
 			carried: !route.identity.is_minted(),
 			claim: false,
@@ -5552,7 +5583,7 @@ impl FrontServe {
 				)
 				.is_some_and(|best| best.id == route)
 			}
-			FrontBackend::Custom { current, .. } => current.as_ref().is_some_and(|cur| cur.id == route),
+			FrontBackend::Custom(custom) => custom.get(route).is_some(),
 		}
 	}
 
@@ -5588,10 +5619,10 @@ impl FrontServe {
 					None => best.identity != asked.0 || best.epoch > asked.1,
 				})
 			}
-			FrontBackend::Custom { current, .. } => {
-				current
-					.as_ref()
-					.is_none_or(|cur| cur.id != route || cur.identity != asked.0 || cur.epoch > asked.1)
+			FrontBackend::Custom(custom) => {
+				custom
+					.get(route)
+					.is_none_or(|cur| cur.identity != asked.0 || cur.epoch > asked.1)
 					|| self.resolved.as_ref().is_some_and(|resolved| *resolved != asked.0)
 			}
 		}
@@ -5600,8 +5631,8 @@ impl FrontServe {
 	/// Ask `route` for the front's path: a source it already serves, or a request to its
 	/// claimant. A route that materialized the path attaches without another round trip.
 	fn ask(&mut self, route: u64) -> Ask {
-		if let FrontBackend::Custom { current, .. } = &self.backend {
-			let Some(cur) = current.as_ref().filter(|cur| cur.id == route) else {
+		if let FrontBackend::Custom(custom) = &self.backend {
+			let Some(cur) = custom.get(route) else {
 				return Ask::Missing;
 			};
 			let source = cur.source.clone();
@@ -5885,7 +5916,7 @@ impl FrontServe {
 		}
 		match &mut self.backend {
 			FrontBackend::Table { watch, seen } => watch.poll_changed(waiter, *seen).map(|()| FrontStep::Table),
-			FrontBackend::Custom { watch, .. } => watch.poll_route(waiter).map(FrontStep::Route),
+			FrontBackend::Custom(custom) => custom.watch.poll_route(waiter).map(FrontStep::Route),
 		}
 	}
 }
@@ -6474,6 +6505,14 @@ impl kio::Task for FrontServe {
 					self.held = !self.held;
 					match self.held {
 						true => Event::Held,
+						// Nothing but the watch's first answer was awaited, which nobody waits for
+						// any more: the front ends as one asking a route would.
+						false
+							if self.tracks.is_empty()
+								&& matches!(&self.backend, FrontBackend::Custom(custom) if !custom.ready) =>
+						{
+							Event::Retired
+						}
 						false => Event::Unheld,
 					}
 				}
@@ -6486,28 +6525,8 @@ impl kio::Task for FrontServe {
 				}
 				FrontStep::Table => self.select(),
 				FrontStep::Route(update) => {
-					if let FrontBackend::Custom {
-						current,
-						refused,
-						ready,
-						..
-					} = &mut self.backend
-					{
-						*ready = true;
-						match update {
-							Ok(Some(route)) => {
-								*current = Some(route);
-								*refused = None;
-							}
-							Ok(None) => {
-								*current = None;
-								*refused = None;
-							}
-							Err(err) => {
-								*current = None;
-								*refused = Some(err);
-							}
-						}
+					if let FrontBackend::Custom(custom) = &mut self.backend {
+						custom.apply(update);
 					}
 					self.select()
 				}
@@ -9284,7 +9303,6 @@ impl Consumer {
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,
 	/// if any. `None` when it does not fit the wire limits there.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn resolve(&self, path: &Path) -> Option<Path> {
 		self.scope.resolve(&self.root.join(path).ok()?)
 	}
@@ -9956,12 +9974,7 @@ impl Consumer {
 		scope: stats::Scope,
 		identity: Option<&Identity>,
 	) -> kio::Pending<Lookup> {
-		let exclude_peer = self
-			.horizon
-			.exclude
-			.and_then(|hop| NonZeroU64::new(hop.id()))
-			.map(crate::NodeId::from)
-			.filter(|peer| router.excludes_peer(&absolute, *peer));
+		let exclude_peer = self.router_exclusion(&*router, &absolute);
 		let horizon = Horizon {
 			exclude: exclude_peer.map(Hop::from),
 			max_hops: None,
@@ -10006,17 +10019,7 @@ impl Consumer {
 			}
 		}
 
-		let mut req = crate::routing::RouteRequest::new(absolute.clone());
-		if let Some(id) = identity {
-			req = req.with_identity(id.clone());
-		}
-		if let NodeFilter::Route { node } = self.horizon.node {
-			req = req.with_pinned_node(node);
-		}
-		if let Some(peer) = exclude_peer {
-			req = req.with_exclude_peer(peer);
-		}
-		let watch = router.resolve(req);
+		let watch = router.resolve(self.route_request(absolute.clone(), identity.cloned(), exclude_peer));
 
 		let mut state = self.shared.lock();
 		if state.closed {
@@ -10059,12 +10062,7 @@ impl Consumer {
 				path: absolute,
 				horizon,
 				pin,
-				backend: FrontBackend::Custom {
-					watch,
-					current: None,
-					refused: None,
-					ready: false,
-				},
+				backend: FrontBackend::Custom(Box::new(CustomRoutes::new(watch))),
 				request,
 				timers: self.timers.clone(),
 			},
@@ -10076,6 +10074,44 @@ impl Consumer {
 				.with_stats(scope)
 				.with_identity(identity.cloned()),
 		)
+	}
+
+	/// The requesting peer `router` excludes from `absolute`, if any.
+	fn router_exclusion(&self, router: &dyn crate::routing::Router, absolute: &Path) -> Option<crate::NodeId> {
+		self.horizon
+			.exclude
+			.and_then(|hop| NonZeroU64::new(hop.id()))
+			.map(crate::NodeId::from)
+			.filter(|peer| router.excludes_peer(absolute, *peer))
+	}
+
+	/// What this handle asks a router for `absolute`.
+	fn route_request(
+		&self,
+		absolute: Path,
+		identity: Option<Identity>,
+		exclude_peer: Option<crate::NodeId>,
+	) -> crate::routing::RouteRequest {
+		let mut request = crate::routing::RouteRequest::new(absolute);
+		request.identity = identity;
+		if let NodeFilter::Route { node } = self.horizon.node {
+			request.pinned_node = Some(node);
+		}
+		request.exclude_peer = exclude_peer;
+		request
+	}
+
+	/// A watch on what this origin's router selects for `path`, relative to this handle's
+	/// root, or `None` with no router or a path outside the scope.
+	pub(super) fn watch_route(
+		&self,
+		path: &Path,
+		identity: Option<Identity>,
+	) -> Option<Box<dyn crate::routing::RouteWatch>> {
+		let router = self.shared.read().router.clone()?;
+		let absolute = self.resolve(path)?;
+		let exclude_peer = self.router_exclusion(&*router, &absolute);
+		Some(router.resolve(self.route_request(absolute, identity, exclude_peer)))
 	}
 
 	/// Whether this origin has a pluggable [`Router`](crate::routing::Router) attached.
