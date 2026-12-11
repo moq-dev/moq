@@ -13,7 +13,7 @@ Decided 2026-12-10 (maintainer, `/quest-plan` feature audit): ✅ delete `demo/v
 Steps:
 - Delete `demo/vr/`, `test/vr/`, and `test/interop/clients/js/vr.ts`, and remove `demo/vr` from root `package.json` workspaces (regenerating `bun.lock` to drop `three` and `@types/three`).
 - Delete `demo/sub/` (a 15-line `gst-launch-1.0` stub; ensure `doc/bin/gstreamer.md` already covers subscribing with `gst-launch-1.0`).
-- Remove `mod sub 'demo/sub'` and `mod vr 'demo/vr'` from `justfile`, the `vr` recipe from `test/justfile` and `test/README.md`, and the `demo/vr` / `demo/sub` references in `doc/bin/demo.md`, `doc/setup/examples.md`, `demo/justfile`, and any workflow or script referencing `test/vr` or `demo/vr`.
+- Remove `mod sub 'demo/sub'` and `mod vr 'demo/vr'` from `justfile`, the `vr` recipe from `test/justfile` and `test/README.md`, and the `demo/vr` / `demo/sub` references in `doc/bin/demo.md`, `doc/setup/examples.md`, `doc/setup/dev.md` (`just sub gst bbb`), `demo/justfile`, and any workflow or script referencing `test/vr` or `demo/vr`.
 - Run `just check` and verify `bun install --frozen-lockfile` succeeds cleanly.
 
 Public API: none. Wire: none.

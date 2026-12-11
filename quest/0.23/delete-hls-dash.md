@@ -12,7 +12,7 @@ Decided 2026-12-10 (maintainer, `/quest-plan` feature audit): ✅ delete DASH MP
 
 Steps:
 - Delete `rs/moq-hls/src/export/mpd.rs` and remove `mod mpd`, `Broadcaster::manifest()`, `Resource::Manifest`, and any DASH-only `Rendition::representation()` / time-addressed DASH helpers in `rs/moq-hls/src/export/`.
-- Remove the `application/dash+xml` / `/manifest.mpd` handler and tests from `rs/moq-hls/src/server/` and `rs/moq-hls/tests/`.
+- Remove the `application/dash+xml` / `/manifest.mpd` handler and tests from `rs/moq-hls/src/server/` and `rs/moq-hls/tests/` (including the DASH timeline checks and stale `/quest/m3/dash-reconfigure.md` exemption comments in `rs/moq-hls/tests/integration/conformance.rs`).
 - Update `rs/moq-hls/Cargo.toml` description, `rs/moq-cli/src/hls.rs` help text (if it mentions DASH/`manifest.mpd`), `doc/bin/hls.md`, and `BREAKING.md`.
 - Run `cargo nextest run -p moq-hls -p moq-cli` and `just check`.
 

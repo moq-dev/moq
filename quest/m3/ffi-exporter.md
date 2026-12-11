@@ -2,18 +2,17 @@
 
 ## Goal
 
-moq's bindings (Kotlin, Swift, Python, Go, Dart, C++, and C) come from
+moq's bindings (Kotlin, Swift, Python, Go, C++, and C) come from
 [rust2's exporter](https://github.com/kixel-ai/rust2/blob/main/ffi/README.md)
 (`rust2-ffi`), which exports moq's crates' `pub` API as a C ABI with no
 attributes. moq-ffi shrinks to the remainder that is genuinely new API.
-`rs/uniffi-bindgen`, `nix/uniffi-dart-*`, the per-generator pins, and the
-UniFFI dependency are deleted, and the three `kixelated/uniffi-*` generator
+`rs/uniffi-bindgen`, the per-generator pins, and the
+UniFFI dependency are deleted, and the remaining `kixelated/uniffi-*` generator
 forks are archived. The switch is a breaking release of every binding
 (decided 2026-11-16): the hand-written parts of each wrapper keep their API
 except where a decision below says so, and the generated names the wrappers
 re-export may change. Nightly compiles each target once for every binding,
-with no second moq-ffi build for the Python wheels or for generating the Dart
-bindings.
+with no second moq-ffi build for the Python wheels.
 
 ## Plan
 
@@ -88,10 +87,9 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
 - Verify rust2's C backend accepts `Duration` (used by moq-ffi's audio configs).
 - **One pin**: rust2 becomes a flake input, its `ffi` package the exporter, and `flake.nix`, the release
   workflows, `rs/moq-ffi/build.sh`, and `sh/` read the generators from it.
-  Delete `rs/uniffi-bindgen`, the "five places" comments in `flake.nix`, and the
-  `nix/uniffi-dart-*` lockfile and patch. The `sh/{kt,swift,dart,cpp}`
-  packaging scripts stay, except the Swift FFI ones the release template below
-  replaces.
+  Delete `rs/uniffi-bindgen` and the "five places" comments in `flake.nix`.
+  The `sh/{kt,swift,cpp}` packaging scripts stay, except the Swift FFI ones
+  the release template below replaces.
 - **Python and Swift FFI releases** (maintainer, 2026-11-17, from
   [kixel-ai/rust2#852](https://github.com/kixel-ai/rust2/pull/852), which added
   rust2's [release template](https://github.com/kixel-ai/rust2/blob/main/ffi/release/README.md)):
@@ -124,56 +122,16 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     exactly what `package.py init` writes and a rust2 pin bump is a re-init
     (rejected: hand-editing moq's copy to the existing `bot` environment;
     renaming the template's environment in rust2 to moq's name).
-- **Dart FFI release** (from
-  [kixel-ai/rust2#915](https://github.com/kixel-ai/rust2/pull/915), kept by the
-  maintainer 2026-11-22 for planning here): `moq_ffi` becomes the pub package
-  the export writes in `dart/`, with rust2's shared build hook, released by the
-  `pub` job that the same `package.py init` writes. That job publishes through
-  pub.dev's automated publishing on the `moq-ffi-v*` tags, after the GitHub
-  release hosts the libraries the package's `hook/release.json` names by size
-  and SHA-256; without that file, as in a checkout, the hook builds the crate
-  with Cargo. The package name is the library's prefix, so it stays `moq_ffi`.
-  It lands in the switch, not after it, since the re-init brings the `pub`
-  job, which would publish beside `release-dart-ffi.yml`, and deleting UniFFI
-  removes what generates today's package.
-  - Point `moq_ffi`'s automated publishing on pub.dev at a new `pub`
-    environment (tag pattern `moq-ffi-v{{version}}`), deployable only from
-    `moq-ffi-v*` tags, as `swift-mirror` above; `release-dart-ffi.yml` uses
-    `pub.dev` today. An
-    agent can make the change by driving the maintainer's signed-in Chrome.
-  - Delete `dart/moq_ffi` (its hook, `pubspec.yaml`, packaging, and tests that
-    the export replaces), `dart/uniffi.toml`, `release-dart-ffi.yml`, its
-    packaging in `sh/dart/package.sh`, and its leg of the shared native build
-    (`release-shared-ffi.yml`, `sh/gh/ffi.test.ts`). The `moq` wrapper
-    (`dart/moq`, `release-dart.yml`) stays, depending on the published
-    `moq_ffi` and, in a checkout, on the export's `dart/` by path.
-  - Consumers lose what rust2 rejected in #915: the hook's `user_defines`
-    override of the library (a checkout builds from source instead), the
-    `x86_64-apple-ios` simulator library (Intel Macs; [drop x86_64
-    macOS](https://github.com/moq-dev/moq/pull/10302) drops it first, decided 2026-12-01),
-    and the `.sha256` release assets (`release.json` pins them).
-    Floors are not Flutter's defaults: the build carries moq's Android API 26
-    (MediaCodec, checked today in `dart/moq_ffi/hook/build.dart`) and iOS 16.0
-    (the `IPHONEOS_DEPLOYMENT_TARGET` `release-ffi.yml` sets to avoid
-    `___chkstk_darwin` link errors) into rust2's pub builder and hook, the
-    Android check moving into the hook. Lower the iOS floor only after the
-    package links and runs at the lower target. macOS stays 10.15 and the Dart
-    SDK 3.10 (found re-reviewing
-    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). List the
-    changes in `moq_ffi`'s `MIGRATE.md`.
-  - Decided 2026-11-25 (maintainer, /quest-run): ✅ `moq_ffi` accepts rust2's
-    pub package as it is, losing these three, as for Python and Swift, so a
-    pin bump stays a re-init and every binding ships one way (rejected:
-    adding `x86_64-apple-ios` to rust2's builder; keeping moq's own hook
-    beside the export's).
-  - The first exporter release has no API history: rust2's builder loads
-    `api.json` from the newest earlier `moq-ffi-v*` release, even across a
-    breaking bump, and stops when it is missing, and no UniFFI-era release
-    attached one. Before the first exporter release, attach to the latest
-    UniFFI-era `moq-ffi-v*` release the `api.json` an export of that tag
-    writes, so later releases keep the baseline check (found re-reviewing
-    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
-  - Dart bindings are being deleted in [delete-dart](/quest/0.22.0/delete-dart.md), so `rust2`'s exporter does not need a Dart target here.
+- **Shared API baseline (`api.json`)**: the first exporter release has no API
+  history: rust2's builder loads `api.json` from the newest earlier `moq-ffi-v*`
+  release, even across a breaking bump, and stops when it is missing, and no
+  UniFFI-era release attached one. Before the first exporter release, attach to
+  the latest UniFFI-era `moq-ffi-v*` release the `api.json` an export of that
+  tag writes, so later releases keep the baseline check (found re-reviewing
+  [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
+- **No Dart target** (decided 2026-12-10, `/quest-plan` feature audit): Dart
+  bindings are deleted in [delete-dart](/quest/0.22.0/delete-dart.md), so
+  `rust2`'s exporter does not configure or publish a Dart package here.
 - **Kotlin FFI release and Android debug symbols** (from
   [kixel-ai/rust2#1104](https://github.com/kixel-ai/rust2/pull/1104), folded
   here 2026-11-29): `rust2`'s `bindings.yml` strips DWARF from Android AARs
@@ -192,8 +150,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     `AMediaCodec_setParameters`, matching `minSdk = 26` in
     `kt/moq-ffi/build.gradle.kts` and `kt/moq/build.gradle.kts`. Preserve
     Android API 26 for both the native NDK link and the AAR manifest (carrying
-    the API 26 floor into `rust2`'s Android builder, matching the Dart Android
-    floor above).
+    the API 26 floor into `rust2`'s Android builder).
   - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ fold `kixel-ai/rust2#1104`
     here rather than adding a separate `release.yml` sync quest, since `moq`
     has no `release.yml` or `rust2` pin until this switch lands and
@@ -230,21 +187,17 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   two leave both bounds unset, and their docs say to start from
   `subscription_defaults()` (accepted docs-only on #7697). It lands in
   this quest.
-- Negative durations (2026-10-25, maintainer): the Dart negative-duration
-  patch moq carries goes upstream into the fork's Dart generator, and the Go
+- Negative durations (2026-10-25, maintainer): the Go
   generator stops panicking on a negative `time.Duration` (the Go wrapper
   guards it today; delete the guard in the PR that pins a generator with the
   fix, with a test passing a negative duration through the Go binding).
-- Python running-loop preference and Dart buffer ownership (2026-10-31, from
+- Python running-loop preference (2026-10-31, from
   [moq-dev/moq#7461](https://github.com/moq-dev/moq/pull/7461)):
   [kixelated/uniffi-rs#1](https://github.com/kixelated/uniffi-rs/pull/1)
-  carries Python's running-loop preference (`f903c36c`), and
-  [kixelated/uniffi-dart#7](https://github.com/kixelated/uniffi-dart/pull/7)
-  carries Dart's nested input-scratch cleanup (`71dc9f8b`) and disposal status
-  reservation (`a2751c4c`).
-  [kixel-ai/rust2#364](https://github.com/kixel-ai/rust2/pull/364) mirrors them
-  into the maintenance fork. The exporter's generators must retain these
-  behaviors too, rechecking each against their design before the switch.
+  carries Python's running-loop preference (`f903c36c`).
+  [kixel-ai/rust2#364](https://github.com/kixel-ai/rust2/pull/364) mirrors it
+  into the maintenance fork. The exporter's Python generator must retain this
+  behavior too, rechecking against its design before the switch.
 - Update the quests that name a `kixelated/uniffi-*` fork
   ([Generated C bindings](/quest/m3/c/README.md)) to point at rust2, then
   archive the three forks.
@@ -281,7 +234,6 @@ generated layer is public API in most languages, counted 2026-11-16.
   `uniffi.moq.*` classes, handles included (104 in `Aliases.kt`), and a test
   requires one for every generated record and handle
   (`SmokeTest.kt:224`).
-- Dart: 157 `typedef` lines under `dart/moq/lib`.
 - Swift wraps handles but has 102 `typealias` lines under
   `swift/Sources/Moq` (46 in `Aliases.swift`), among them `MoqError`,
   `ProtocolKind`, `AnnounceEvent`, and `ConnectionPhase`.
@@ -291,16 +243,16 @@ So "wrapper APIs do not change" in the bullets above, carried over from the
 abandoned fork plan, is a property to measure, not assume: the switch's PR diffs each
 language's public API (`sh/api-diff`) and its Impact section lists every
 rename for the packages' `MIGRATE.md`. `sh/api-diff/ffi.sh` itself needs
-migrating in the switch PR: it downloads the Dart release's
-`*-x86_64-unknown-linux-gnu-libmoq_ffi.so` and runs `uniffi-bindgen-cpp` on
-both sides, and the switch deletes that asset and moq-ffi's UniFFI metadata.
+migrating in the switch PR: it extracts `libmoq_ffi.so` from the latest
+release and runs `uniffi-bindgen-cpp` on both sides, and the switch deletes
+moq-ffi's UniFFI metadata.
 The switch diffs once against the last UniFFI binding surfaces, and later
 releases diff the exporter's API records (found re-reviewing
 [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). Reshapes that outlive the generator
 land before the cut instead: the open-set rule in `rs/moq-ffi/AGENTS.md`
 (selector objects, `Unknown` variants, and a null `max_age` for no limit) and
 the group rename; the switch keeps those shapes. The audit's other binding findings were not picked: the `Moq`
-facade Kotlin and Dart start from stays, and `MoqError`'s variants stay as
+facade Kotlin starts from stays, and `MoqError`'s variants stay as
 they are.
 
 Public API: breaking in every binding. moq-ffi's dependency names change,
@@ -309,7 +261,7 @@ generated C type names become CamelCase, every generated C async callback gains
 `MoqAudioEncoderFinished` becomes `MoqAudioEncoderFinish` in every language,
 the FFI Swift module
 becomes `MoqFfi`, moq-ffi's floors rise to Python 3.11, macOS 13, and Swift
-6.2 with no sdist, `moq_ffi` loses its `user_defines` override, and any other generated name the wrappers
+6.2 with no sdist, and any other generated name the wrappers
 re-export may change, each listed in the PR.
 Wire: none.
 

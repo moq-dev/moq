@@ -8,9 +8,9 @@ fMP4, and Matroska for raw caption tracks) write a broadcast's
 `cc_data` in A/53 SEI for any caption channel or service not already carried in
 the exported video bitstream (authored WebVTT/TTML, live transcripts, or
 transcoded video that dropped SEI), so a broadcast chain, RTMP ingest, or TV
-decoder downstream sees the captions it expects. On-demand HLS and DASH export
+decoder downstream sees the captions it expects. On-demand HLS export
 (`moq-hls`) keeps passthrough in-band SEI untouched, declares those passthrough
-channels per output video rendition in HLS playlists and DASH manifests, and
+channels per output video rendition in HLS playlists, and
 serves text-native captions as WebVTT sidecars through
 [export](/quest/0.23/text-export.md) instead of re-injecting stateful SEI
 into stateless segments.
@@ -33,7 +33,8 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
   (authored captions, live transcripts, or transcoded video that dropped SEI).
 - ✅ Scope SEI re-injection to push container exporters (`ts`, `flv`, `fmp4`,
   and `mkv` for raw caption tracks) and keep on-demand `moq-hls` stateless:
-  `moq-hls` declares passthrough in-band SEI channels in HLS/DASH manifests and
+  `moq-hls` declares passthrough in-band SEI channels in HLS playlists (DASH
+  MPD export is removed in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)) and
   uses [export](/quest/0.23/text-export.md)'s WebVTT sidecar subtitles for
   authored and transcribed text-native tracks across all variants (rejected:
   injecting stateful 608 SEI inside stateless on-demand `moq-hls` segments).
@@ -161,7 +162,7 @@ missing from that channel in the video (even when the video already carries
 other in-band channels), while text-native renditions stay on Matroska's own
 `S_TEXT` tracks via [export](/quest/0.23/text-export.md).
 
-### On-demand HLS and DASH manifest declarations (`moq-hls` and `moq-transcode`)
+### On-demand HLS playlist declarations (`moq-hls` and `moq-transcode`)
 
 `moq-hls` does not inject SEI into on-demand segments (`fmp4::Muxer::fragment`):
 passthrough H.264/H.265 renditions keep their original in-band SEI intact, and
@@ -194,16 +195,6 @@ authored/transcribed text-native captions are served as WebVTT sidecars through
   channels after a silent intro (documenting that late-discovered channels
   require a master playlist reload); emit `CLOSED-CAPTIONS=NONE` only when no
   variant in the playlist can carry closed captions (e.g. AV1/VP9-only).
-- **DASH (MPEG-DASH MPD schema):** place `Accessibility`
-  (`urn:scte:dash:cc:cea-608:2015`, built from `TextConfig.channel` and `lang`)
-  on `AdaptationSet` (never directly under `Representation`). Keep same-codec
-  representations in one `AdaptationSet` only when every representation in that
-  set shares the same caption channel set; whenever a same-codec ladder mixes
-  captioned passthrough representations and uncaptioned transcoded
-  representations, split them into separate `AdaptationSet`s by caption
-  availability (so passthrough captions stay declared) and link the split sets
-  with `urn:mpeg:dash:adaptation-set-switching:2016` `SupplementalProperty` so
-  ABR switching keeps working. Omit caption `Accessibility` on AV1/VP9 sets.
 
 Public API: none beyond the exporters' output. Wire: none.
 

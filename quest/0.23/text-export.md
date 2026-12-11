@@ -20,12 +20,15 @@ phase: `just api-diff --deny` reads two `moq-hls` changes as breaks against
 third `subtitles` argument. Its `moq-mux` and CLI additions went with it,
 since they only feed those exporters.
 
-Re-land once the API phase opens by reverting the revert's `rs/` and `doc/`
-changes only, then merging `main`. Its quest edits stay: the follow-ups that
+Re-land once the API phase opens by reverting only the non-DASH parts of the
+revert's `rs/` and `doc/` changes (exclude `rs/moq-hls/src/export/mpd.rs` and
+DASH `text/vtt` manifest/doc hunks per [delete-hls-dash](/quest/0.23/delete-hls-dash.md),
+or resolve conflicts by dropping MPD changes if `delete-hls-dash` lands first),
+then merging `main`. Its quest edits stay: the follow-ups that
 now require this quest drop that link instead of returning to
 [stpp](/quest/m3/text-export-stpp.md), which waits on mp4-atom. That PR's body holds the design and every decision it settled (cue
 conversion in `moq_mux::container::text::Decoder`, the `wvtt` and `S_TEXT`
-writers, HLS `GROUP-ID="subs"` renditions and DASH `text/vtt` segments, and
+writers, HLS `GROUP-ID="subs"` renditions, and
 which edge cases were deferred). It is breaking, so the PR title takes `!`
 and its Impact section carries the migration: handle `Kind::Text` in
 exhaustive matches, and pass `&[]` as `master::render`'s `subtitles` to keep

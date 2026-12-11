@@ -68,9 +68,8 @@ Implementation guidance:
   with HLS `CLOSED-CAPTIONS` (`SERVICE1`..`SERVICE63`, unique `NAME` falling
   back to channel ID and disambiguating duplicates per RFC 8216 §4.3.4.1, and
   omitting the attribute on uncaptioned variants in mixed playlists per
-  §4.3.4.2) and DASH `urn:scte:dash:cc:cea-708:2015` `Accessibility` elements
-  on `AdaptationSet`s (splitting mixed same-codec ladders by caption
-  availability and linking with `adaptation-set-switching`).
+  §4.3.4.2). DASH MPD `Accessibility` is omitted per
+  [delete-hls-dash](/quest/0.23/delete-hls-dash.md).
 
 Public API: additive `TextFormat::Cea708` (`#[non_exhaustive]` in `rs/hang`).
 Wire: new `"cea708"` value for `TextConfig.format` in
