@@ -198,13 +198,16 @@ class ArchLintTest(unittest.TestCase):
             errors, ["error: rs/moq-relay/Cargo.toml: [dependencies] `kio` must use `{ workspace = true }`"]
         )
 
-        # Path-only dev-dependencies are exempt; a versioned one is not.
+        # Path-only dev-dependencies are exempt; an unpublished crate's versioned one still inherits.
         dev = relay + '[dev-dependencies]\nkio-macros = { path = "../kio/macros" }\n'
         self.assertEqual(self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev}), [])
-        dev = dev.replace('{ path = "../kio/macros" }', '{ version = "0.0.0", path = "../kio/macros" }')
-        errors = self.run_arch(inherit | {"rs/moq-relay/Cargo.toml": dev})
+        unpub = package(
+            "moq-unpub",
+            'publish = false\n[dev-dependencies]\nkio-macros = { version = "0.0.0", path = "../kio/macros" }\n',
+        )
+        errors = self.run_arch(inherit | {"rs/moq-unpub/Cargo.toml": unpub})
         self.assertEqual(
-            errors, ["error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must use `{ workspace = true }`"]
+            errors, ["error: rs/moq-unpub/Cargo.toml: [dev-dependencies] `kio-macros` must use `{ workspace = true }`"]
         )
 
         # Target-specific tables are checked too.
@@ -221,6 +224,79 @@ class ArchLintTest(unittest.TestCase):
         # Turning off default features the root entry keeps is exempt, since inheritance cannot express it.
         hang = package("hang", '[dependencies]\nkio-macros = { path = "../kio/macros", default-features = false }\n')
         self.assertEqual(self.run_arch(inherit | {"rs/hang/Cargo.toml": hang}), [])
+
+    def test_rejects_versioned_workspace_dev_dependency(self):
+        base = {
+            "Cargo.toml": (
+                BASE["Cargo.toml"]
+                + '[workspace.dependencies]\nkio-macros = { version = "0.0.0", path = "rs/kio/macros" }\n'
+            ),
+            "rs/kio/Cargo.toml": package("kio", "[dependencies]\nkio-macros = { workspace = true }\n"),
+        }
+        # Inheriting a versioned workspace dependency in [dev-dependencies] breaks release-plz ordering.
+        relay = BASE["rs/moq-relay/Cargo.toml"] + "[dev-dependencies]\nkio-macros = { workspace = true }\n"
+        errors = self.run_arch(base | {"rs/moq-relay/Cargo.toml": relay})
+        self.assertEqual(
+            errors,
+            [
+                "error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                "(drop `workspace = true` so `cargo publish` strips it)"
+            ],
+        )
+
+        # Inline version + path (including wildcard `*`) on a publishable crate is rejected.
+        for ver in ("0.0.0", "*"):
+            inline = BASE["rs/moq-relay/Cargo.toml"] + (
+                f'[dev-dependencies]\nkio-macros = {{ version = "{ver}", path = "../kio/macros" }}\n'
+            )
+            errors = self.run_arch(base | {"rs/moq-relay/Cargo.toml": inline})
+            self.assertEqual(
+                errors,
+                [
+                    "error: rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                    "(drop `version` so `cargo publish` strips it)"
+                ],
+            )
+
+        # Target-specific dev-dependencies are checked too.
+        target_dev = BASE["rs/moq-relay/Cargo.toml"] + (
+            "[target.'cfg(unix)'.dev-dependencies]\nkio-macros = { workspace = true }\n"
+        )
+        errors = self.run_arch(base | {"rs/moq-relay/Cargo.toml": target_dev})
+        self.assertEqual(
+            errors,
+            [
+                "error: rs/moq-relay/Cargo.toml: [target.'cfg(unix)'.dev-dependencies] `kio-macros` "
+                "must be path-only (drop `workspace = true` so `cargo publish` strips it)"
+            ],
+        )
+
+        # A registry-only dev-dependency on a workspace member is rejected too (cannot run offline
+        # through `cargo generate-lockfile`, so call `workspace_inheritance` directly).
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("arch", ROOT / "sh/rs/arch.py")
+        assert spec and spec.loader
+        arch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(arch)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(base["Cargo.toml"])
+            manifest = root / "rs/moq-relay/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(BASE["rs/moq-relay/Cargo.toml"] + '[dev-dependencies]\nkio-macros = "0.0.0"\n')
+            errors = arch.workspace_inheritance(root, [(manifest, True)])
+            self.assertEqual(
+                errors,
+                [
+                    "rs/moq-relay/Cargo.toml: [dev-dependencies] `kio-macros` must be path-only "
+                    '(use `path = "..."` without `version` so `cargo publish` strips it)'
+                ],
+            )
+
+        # Unpublished crates are exempt because they are never published to crates.io.
+        unpub = package("moq-unpub", "publish = false\n[dev-dependencies]\nkio-macros = { workspace = true }\n")
+        self.assertEqual(self.run_arch(base | {"rs/moq-unpub/Cargo.toml": unpub}), [])
 
 
 if __name__ == "__main__":
