@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `KIO_DENY_HOST_WALL=1` exits a test process that reads `clock::wall()` (or a host `Clock` capture's `wall()`) from the running host clock, as `KIO_DENY_HOST_TIMERS=1` does for timers; `clock::host_time()` opts out of both, with or without the `runtime` feature.
+
 ## [0.7.0](https://github.com/moq-dev/moq/compare/kio-v0.6.4...kio-v0.7.0) - 2026-11-30
 
 A breaking release: [MIGRATE.md](MIGRATE.md) lists every change that breaks 0.6.4 code, including the `async` feature gate, the wanted rename, and the thread-scoped `Hold`.

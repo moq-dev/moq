@@ -509,7 +509,7 @@ pub(crate) mod alias {
 	// any wildcard but a subtree pattern is refused rather than excluding nothing.
 	#[derive(Deserialize)]
 	#[serde(deny_unknown_fields)]
-	struct ReadPublish {
+	pub(crate) struct ReadPublish {
 		path: List,
 		#[serde(default, deserialize_with = "present")]
 		rate: Option<crate::Rate>,

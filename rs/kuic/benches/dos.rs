@@ -3,29 +3,21 @@
 //! token log each address validation token is checked against.
 
 use std::{
+	fmt,
 	hint::black_box,
 	net::{Ipv6Addr, SocketAddr},
 	sync::{Arc, LazyLock},
 };
 
 use bytes::BytesMut;
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use kio::clock::Instant;
 use kuic::{
 	client,
 	endpoint::{self, DatagramEvent, Dial, Endpoint, Received},
-	fuzz::TokenLog,
 	server,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-
-#[allow(
-	dead_code,
-	reason = "a harness shared by several benches, each using only part of it"
-)]
-mod common;
-
-use common::ThreadCpu;
+use swole::bench;
 
 /// Datagrams handled per iteration.
 const BATCH: usize = 256;
@@ -56,7 +48,7 @@ fn server() -> Endpoint {
 }
 
 /// The first datagram a real TLS client sends: its padded Initial.
-fn initial() -> BytesMut {
+fn client_initial() -> BytesMut {
 	let mut roots = rustls::RootCertStore::empty();
 	roots.add(IDENTITY.0.clone()).expect("root");
 	let config = client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS");
@@ -88,133 +80,169 @@ fn received(remote: SocketAddr, data: BytesMut) -> Received {
 	}
 }
 
+/// A server endpoint, the datagrams each call hands it, and what the last call left of them.
+struct Flood {
+	endpoint: Endpoint,
+	datagrams: Vec<BytesMut>,
+	pending: Vec<BytesMut>,
+	buf: Vec<u8>,
+}
+
+impl Flood {
+	fn new(datagrams: Vec<BytesMut>) -> Self {
+		Self {
+			endpoint: server(),
+			datagrams,
+			pending: Vec::with_capacity(BATCH),
+			buf: Vec::new(),
+		}
+	}
+}
+
+/// Hands the next call a fresh copy of the datagrams, which it consumes.
+fn refill(flood: &mut Flood) {
+	flood.pending.clone_from(&flood.datagrams);
+}
+
 /// Short header datagrams whose connection IDs the server never issued: they miss every route
 /// (connection IDs, path IDs, and reset tokens), then fail the authenticated generator's check.
-fn bench_miss(c: &mut Criterion<ThreadCpu>) {
-	let mut group = c.benchmark_group("dos_miss");
-	group.throughput(Throughput::Elements(BATCH as u64));
-	let mut endpoint = server();
-	// A fixed-seed LCG, so both sides of a comparison send the same connection IDs.
-	let mut state = 0x9e37_79b9_7f4a_7c15u64;
-	let datagrams: Vec<BytesMut> = (0..BATCH)
-		.map(|_| {
-			state = state
-				.wrapping_mul(6364136223846793005)
-				.wrapping_add(1442695040888963407);
-			let mut datagram = BytesMut::zeroed(1200);
-			datagram[0] = 0x43;
-			datagram[1..9].copy_from_slice(&state.to_be_bytes());
-			datagram
-		})
-		.collect();
-	group.bench_function("short_header", |b| {
-		let mut buf = Vec::new();
-		b.iter_batched(
-			|| datagrams.clone(),
-			|datagrams| {
-				for (index, datagram) in datagrams.into_iter().enumerate() {
-					let event = endpoint.handle(Instant::ZERO, received(remote(index), datagram), &mut buf);
-					black_box(event);
-				}
-			},
-			BatchSize::SmallInput,
-		);
-	});
-	group.finish();
+mod dos_miss {
+	use std::hint::black_box;
+
+	use bytes::BytesMut;
+	use kio::clock::Instant;
+	use swole::bench;
+
+	use super::{BATCH, Flood, received, refill, remote};
+
+	fn flood() -> Flood {
+		// A fixed-seed LCG, so both sides of a comparison send the same connection IDs.
+		let mut state = 0x9e37_79b9_7f4a_7c15u64;
+		let datagrams = (0..BATCH)
+			.map(|_| {
+				state = state
+					.wrapping_mul(6364136223846793005)
+					.wrapping_add(1442695040888963407);
+				let mut datagram = BytesMut::zeroed(1200);
+				datagram[0] = 0x43;
+				datagram[1..9].copy_from_slice(&state.to_be_bytes());
+				datagram
+			})
+			.collect();
+		Flood::new(datagrams)
+	}
+
+	#[bench(setup = flood, before = refill, items = BATCH)]
+	fn short_header(flood: &mut Flood) {
+		for (index, datagram) in flood.pending.drain(..).enumerate() {
+			let event = flood
+				.endpoint
+				.handle(Instant::ZERO, received(remote(index), datagram), &mut flood.buf);
+			black_box(event);
+		}
+	}
+}
+
+/// Whether a flooded server drops each attempt silently or refuses it.
+#[derive(Clone, Copy)]
+struct Answer {
+	refuse: bool,
+}
+
+impl fmt::Display for Answer {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_str(if self.refuse { "refuse" } else { "ignore" })
+	}
+}
+
+const ANSWERS: [Answer; 2] = [Answer { refuse: false }, Answer { refuse: true }];
+
+fn initial_flood(answer: Answer) -> (Answer, Flood) {
+	(answer, Flood::new(vec![client_initial(); BATCH]))
+}
+
+fn initial_refill((_, flood): &mut (Answer, Flood)) {
+	refill(flood);
+}
+
+/// Every attempt the call started ended with it.
+fn drained((_, flood): &mut (Answer, Flood)) {
+	assert_eq!(flood.endpoint.open_connections(), 0);
 }
 
 /// What a server under an Initial flood does with each: decode and decrypt it, then drop the
 /// attempt silently or refuse it with a sealed CONNECTION_CLOSE.
-fn bench_initial(c: &mut Criterion<ThreadCpu>) {
-	let mut group = c.benchmark_group("dos_initial");
-	group.throughput(Throughput::Elements(BATCH as u64));
-	let initial = initial();
-	for refuse in [false, true] {
-		let mut endpoint = server();
-		let name = if refuse { "refuse" } else { "ignore" };
-		group.bench_function(BenchmarkId::from_parameter(name), |b| {
-			let mut buf = Vec::new();
-			b.iter_batched(
-				|| vec![initial.clone(); BATCH],
-				|datagrams| {
-					for (index, datagram) in datagrams.into_iter().enumerate() {
-						let Some(DatagramEvent::NewConnection(incoming)) =
-							endpoint.handle(Instant::ZERO, received(remote(index), datagram), &mut buf)
-						else {
-							panic!("the Initial started no attempt");
-						};
-						if refuse {
-							black_box(endpoint.refuse(incoming, &mut buf).size);
-						} else {
-							endpoint.ignore(incoming);
-						}
-					}
-				},
-				BatchSize::SmallInput,
-			);
-			assert_eq!(endpoint.open_connections(), 0);
-		});
+#[bench(args = ANSWERS, setup = initial_flood, before = initial_refill, after = drained, items = |_: Answer| BATCH)]
+fn dos_initial((answer, flood): &mut (Answer, Flood)) {
+	for (index, datagram) in flood.pending.drain(..).enumerate() {
+		let Some(DatagramEvent::NewConnection(incoming)) =
+			flood
+				.endpoint
+				.handle(Instant::ZERO, received(remote(index), datagram), &mut flood.buf)
+		else {
+			panic!("the Initial started no attempt");
+		};
+		if answer.refuse {
+			black_box(flood.endpoint.refuse(incoming, &mut flood.buf).size);
+		} else {
+			flood.endpoint.ignore(incoming);
+		}
 	}
-	group.finish();
 }
 
 /// Address validation tokens checked into a log of 64 KiB: inserts while it holds a set, a fill
 /// that converts the set to bloom filters, and inserts into the filters.
-fn bench_token_log(c: &mut Criterion<ThreadCpu>) {
+mod dos_token_log {
+	use std::hint::black_box;
+
+	use kuic::fuzz::TokenLog;
+	use swole::bench;
+
 	const MAX_BYTES: usize = 64 << 10;
 	const EXPECTED: u64 = 100_000;
-	/// Tokens per iteration, which a fresh log still holds in its set.
+	/// Tokens per call, which a fresh log still holds in its set.
 	const INSERTS: u128 = 1024;
 	/// Tokens past the set's 32 KiB, so the fill converts it.
 	const FILL: u128 = 8192;
 
-	let mut group = c.benchmark_group("dos_token_log");
-	group.throughput(Throughput::Elements(INSERTS as u64));
-	group.bench_function("set", |b| {
-		b.iter_batched(
-			|| TokenLog::new(MAX_BYTES, EXPECTED),
-			|log| {
-				for nonce in 0..INSERTS {
-					black_box(log.insert(nonce));
-				}
-				log
-			},
-			BatchSize::SmallInput,
-		);
-	});
-	group.throughput(Throughput::Elements(FILL as u64));
-	group.bench_function("convert", |b| {
-		b.iter_batched(
-			|| TokenLog::new(MAX_BYTES, EXPECTED),
-			|log| {
-				for nonce in 0..FILL {
-					black_box(log.insert(nonce));
-				}
-				log
-			},
-			BatchSize::SmallInput,
-		);
-	});
-	group.throughput(Throughput::Elements(INSERTS as u64));
-	let log = TokenLog::new(MAX_BYTES, EXPECTED);
-	for nonce in 0..FILL {
-		log.insert(nonce);
+	fn fresh() -> TokenLog {
+		TokenLog::new(MAX_BYTES, EXPECTED)
 	}
-	let mut next = FILL;
-	group.bench_function("bloom", |b| {
-		b.iter(|| {
-			for _ in 0..INSERTS {
-				black_box(log.insert(next));
-				next += 1;
-			}
-		});
-	});
-	group.finish();
+
+	#[bench(setup = fresh, items = INSERTS)]
+	fn set(log: TokenLog) -> TokenLog {
+		for nonce in 0..INSERTS {
+			black_box(log.insert(nonce));
+		}
+		log
+	}
+
+	#[bench(setup = fresh, items = FILL)]
+	fn convert(log: TokenLog) -> TokenLog {
+		for nonce in 0..FILL {
+			black_box(log.insert(nonce));
+		}
+		log
+	}
+
+	/// A converted log and the next nonce to insert.
+	fn converted() -> (TokenLog, u128) {
+		let log = fresh();
+		for nonce in 0..FILL {
+			log.insert(nonce);
+		}
+		(log, FILL)
+	}
+
+	#[bench(setup = converted, items = INSERTS)]
+	fn bloom((log, next): &mut (TokenLog, u128)) {
+		for _ in 0..INSERTS {
+			black_box(log.insert(*next));
+			*next += 1;
+		}
+	}
 }
 
-criterion_group! {
-	name = group;
-	config = common::config();
-	targets = bench_miss, bench_initial, bench_token_log
+fn main() {
+	swole::main();
 }
-criterion_main!(group);

@@ -628,6 +628,7 @@ export class Reload {
 								timeout: signed.left,
 								auth: this.auth,
 								viewers: this.viewers,
+								allocator: this.allocator,
 								signal,
 							},
 							reusing,

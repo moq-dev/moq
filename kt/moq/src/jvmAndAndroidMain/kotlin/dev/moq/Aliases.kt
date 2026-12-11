@@ -44,8 +44,8 @@ typealias QuicConfig = uniffi.moq.MoqQuicConfig
 typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
 
 /**
- * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.bbr()`,
- * `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
+ * The congestion control algorithm for a QUIC connection. Build one with `CongestionControl.kbr()`,
+ * `bbr()`, `cubic()`, or `unlimited()`; a new algorithm joins as a new constructor named after it.
  */
 typealias CongestionControl = uniffi.moq.MoqCongestionControl
 

@@ -215,6 +215,15 @@ pub(super) struct Notifications {
 	demand: bool,
 }
 
+impl std::ops::BitOrAssign for Notifications {
+	fn bitor_assign(&mut self, other: Self) {
+		self.track |= other.track;
+		self.status |= other.status;
+		self.error |= other.error;
+		self.demand |= other.demand;
+	}
+}
+
 /// The GObject implementation backing a named `moqsink` request pad.
 #[derive(Default)]
 pub struct MoqSinkPadImp {
@@ -424,7 +433,8 @@ impl ObjectImpl for MoqSinkPadImp {
 					.blurb(
 						"What this pad's track is doing: pending until CAPS builds a producer, active \
 						 once the broadcast reserved the track, ended when it was finalized, error when \
-						 the pad was invalidated. A connection drop is the element's `status`",
+						 the pad was invalidated. Back to pending when the pad joins the publication a \
+						 flush or new stream starts after EOS. A connection drop is the element's `status`",
 					)
 					.read_only()
 					.build(),
@@ -432,7 +442,8 @@ impl ObjectImpl for MoqSinkPadImp {
 					.nick("Track error")
 					.blurb(
 						"Why this pad was invalidated, or null when it was not. Set with status=error \
-						 and cleared when the pad is released or the element goes back to READY",
+						 and cleared when the pad is released, the element goes back to READY, or the \
+						 pad joins the publication a flush or new stream starts after EOS",
 					)
 					.read_only()
 					.build(),

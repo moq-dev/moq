@@ -466,6 +466,7 @@ impl<S: Stream> Export<S> {
 		}
 
 		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
+			let ready = ready?;
 			let (kind, index) = ready.track;
 			return Poll::Ready(Ok(Some(self.encode_frame(kind == 0, index, ready.item)?)));
 		}

@@ -83,7 +83,7 @@ re-enqueues. Enable it only once the ruleset has the merge queue: on a base with
 runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
-gets the regenerated `nix/Cargo.nix` commit
+gets the regenerated `rs/Cargo.nix` commit
 ([moq-dev/moq#8684](https://github.com/moq-dev/moq/pull/8684)) and passes
 the `release` merge queue (`just gate`): that step has never run (found by the
 [feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins
@@ -97,9 +97,9 @@ release-plz skip a crate until its published contents change.
 
 Status (2026-12-06): the `0.22.0` cut is published, and `phase` is `additive`.
 The re-split below moved to
-[resplit-milestones](/quest/0.22.x/resplit-milestones/README.md)
+[resplit-milestones](/quest/0.22.0/resplit-milestones/README.md)
 ([moq-dev/moq#10907](https://github.com/moq-dev/moq/pull/10907)), whose
-[release-and-audits](/quest/0.22.x/resplit-milestones/release-and-audits.md)
+[release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)
 quest retires this file.
 
 This cut carries stats epochs, so it drops
@@ -137,7 +137,7 @@ and adoption follow-ups included) so no quest lands earlier than its latest
 `Required` prerequisite, preserving the rule that no quest requires one in a
 later milestone, with one exception: post-publication install or archive proofs
 whose artifacts already shipped in the completed cut (such as
-`release/assets-release.md` and `release/dart-publish.md` once `0.22.0`
+`release/assets-release.md` once `0.22.0`
 publishes) release into m1 subject to their remaining prerequisites, whereas
 any post-publication proof (and its dependents, such as C publication requiring
 the breaking FFI exporter switch) whose artifact still awaits a future breaking
@@ -201,6 +201,13 @@ Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
   public API work): the readiness checks, with the API diff refusing any break.
   Changed JS packages and binding wrappers take patch bumps on `main` first;
   release-plz proposes the Rust patches.
+  Decided 2026-12-07 (maintainer, [moq-dev/moq#11073](https://github.com/moq-dev/moq/issues/11073)):
+  ✅ run a `release-plz` dry run on the next additive cut first; if it proposes
+  a minor bump because of reverted `!` commits (`#10828`, `#10316`, `#10840`),
+  keep those crates on patch versions and drop the reverted changelog entries
+  in the cut PR, and document this step in `RELEASE.md` (rejected: changing
+  `release-plz`'s config to skip reverted breaking commits before the cut,
+  since that puts more work on the critical path).
 - **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
   re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
   [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
@@ -340,7 +347,7 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
   ([its own unpublished crate](https://github.com/moq-dev/moq/pull/8947)),
   so `moq-e2ee` is no longer a retired name, and the paragraph above about
   publishing a pointer above 0.0.25 no longer applies: the name is held for
-  [the finished format](/quest/m3/e2ee-format.md). `release` still holds
+  the deleted `e2ee-format.md` (now scheduled for removal in [delete-e2ee](/quest/0.23/delete-e2ee.md)). `release` still holds
   `rs/moq-e2ee` at 0.0.25 and publishes it; once the cut merges `main` into
   `release`, its copy is `publish = false` at 0.0.26. Check that
   release-plz proposes nothing for `moq-e2ee`. Superseded by [moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184), which publishes the finished format: the cut publishes `moq-e2ee` 0.0.27.
@@ -481,3 +488,4 @@ Decided 2026-12-06 (maintainer, answering the cut's asks):
 ## Closes
 
 - [#10476](https://github.com/moq-dev/moq/issues/10476)
+- [#11073](https://github.com/moq-dev/moq/issues/11073)
