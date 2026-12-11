@@ -14,5 +14,4 @@
 - [Mock the moq-mux clock](/quest/0.22.0/deny-host-wall/moq-mux-clock.md) - largest group
 - [moq-auth](/quest/0.22.0/deny-host-wall/moq-auth.md) - auth group
 - [moq-uring](/quest/0.22.0/deny-host-wall/moq-uring.md) - io_uring group
-- [Smaller groups](/quest/0.22.0/deny-host-wall/small-groups.md) - remaining groups
 - [Guard origin()](/quest/0.22.0/deny-host-wall/origin.md) - widens the guard before it turns on
