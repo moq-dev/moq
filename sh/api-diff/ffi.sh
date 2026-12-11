@@ -37,7 +37,10 @@ latest() {
 
 # Copy release `tag`'s one asset matching `pattern` to `dest`. A release's assets never
 # change, so a persistent runner downloads each once, keeping it under `dest`'s name.
+# Releases unused for 30 days go.
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/ffi
+mkdir -p "$cache"
+find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} +
 asset() {
     local tag=$1 pattern=$2 dest=$3 kept staged
     kept=$cache/$tag/${dest##*/}
@@ -49,6 +52,7 @@ asset() {
         mv "$staged"/* "$kept"
         rm -rf "$staged"
     fi
+    touch "$cache/$tag"
     cp "$kept" "$dest"
 }
 
