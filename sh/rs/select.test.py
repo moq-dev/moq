@@ -86,7 +86,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(listed.stdout.split(), FUZZ_CRATES)
 
     # CI runs target lints before its test build.
-    def selected(self, *paths, action="lint", github_actions=False, strict=False):
+    def selected(self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -100,6 +100,14 @@ class SelectTest(unittest.TestCase):
                 "os.write(fd, (' '.join(sys.argv[1:]) + '\\n').encode())\n"
             )
             just.chmod(0o755)
+            if lock_seeds is not None:
+                # Stands in for the lockfile diff, which reads this checkout's own history.
+                python = scratch / "python3"
+                python.write_text(
+                    f'#!/bin/sh\n[ "$1" != sh/rs/lock-seeds.py ] || {{ printf "%s" "$LOCK_SEEDS"; exit; }}\n'
+                    f'exec {sys.executable} "$@"\n'
+                )
+                python.chmod(0o755)
             changed = scratch / "changed"
             changed.write_text("\n".join(paths) + "\n")
             env = dict(
@@ -111,6 +119,10 @@ class SelectTest(unittest.TestCase):
                 GITHUB_ACTIONS=str(github_actions).lower(),
             )
             env.pop("CI_STRICT", None)
+            # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
+            env.pop("CHANGED_BASE", None)
+            if lock_seeds is not None:
+                env.update(CHANGED_BASE="HEAD", LOCK_SEEDS="".join(f"{seed}\n" for seed in lock_seeds))
             if strict:
                 env["CI_STRICT"] = "1"
             subprocess.run(
@@ -550,14 +562,32 @@ class SelectTest(unittest.TestCase):
         calls = self.selected(bench, "rs/moq-stats/src/lib.rs", action="test")
         self.assertTrue(any("/rs/moq-relay#" in call for call in calls), calls)
 
-    def selected_crates(self, *paths):
+    def selected_crates(self, *paths, lock_seeds=None):
         """The crates the test build holds for a diff, by name."""
-        (call,) = [call for call in self.selected(*paths, action="test") if call.startswith("rs test ")]
+        calls = self.selected(*paths, action="test", lock_seeds=lock_seeds)
+        tests = [call for call in calls if call.startswith("rs test ")]
+        if not tests:
+            return set()
+        (call,) = tests
         # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
         return {
             re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id)
             for id in re.findall(r"--package (\S+)", call)
         }
+
+    def test_a_lockfile_change_selects_the_crates_it_reaches(self):
+        # A seed selects what a change to its source would: itself and its dependents.
+        source = self.selected_crates("rs/moq-stats/src/lib.rs")
+        self.assertIn("moq-relay", source)
+        self.assertNotIn("moq-net", source)
+        for path in ("Cargo.lock", "Cargo.toml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(path, lock_seeds=["moq-stats"]), source)
+        self.assertEqual(self.selected_crates("Cargo.lock", lock_seeds=[]), set())
+        for seeds in (["ALL"], None):
+            with self.subTest(seeds=seeds):
+                calls = self.selected("Cargo.lock", action="test", lock_seeds=seeds)
+                self.assertTrue(any(call.startswith("rs test --workspace ") for call in calls), calls)
 
     def test_a_target_change_selects_only_its_crate(self):
         # No crate depends on another's tests or examples, so their changes stop there.

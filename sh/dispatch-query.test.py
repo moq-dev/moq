@@ -280,6 +280,9 @@ class QueryTests(unittest.TestCase):
             path.unlink(missing_ok=True)
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
+        # Dispatch reads the flake.lock diff itself, so that script stays real.
+        python = self.bin / "python3"
+        python.write_text(f'#!/bin/sh\n[ "$1" != sh/flake-inputs.py ] || exec {shutil.which("python3")} "$@"\n')
         path = self.bin / "just"
         path.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$CALLS"\n' + just)
         path.chmod(0o755)
@@ -1032,6 +1035,37 @@ esac
                 (self.repo / path).unlink()
                 self.assertEqual("nix flake check --print-build-logs" in calls, expected)
         self.assertIn("nix flake check --print-build-logs", self.run_ci("--all"))
+
+    def test_a_narrow_flake_bump_selects_only_the_modules_reading_it(self):
+        lock = json.loads((ROOT / "flake.lock").read_text())
+        (self.repo / "flake.lock").write_text(json.dumps(lock))
+        self.commit_base()
+        for nodes in (("quest",), ("swole",), ("nixpkgs",)):
+            with self.subTest(nodes=nodes):
+                bumped = json.loads(json.dumps(lock))
+                for node in nodes:
+                    bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+                (self.repo / "flake.lock").write_text(json.dumps(bumped))
+                calls = self.run_ci()
+                (self.repo / "flake.lock").write_text(json.dumps(lock))
+                rs_cross = any(call.startswith("rs cross-lint-changed ") for call in calls)
+                js = any(call.startswith("js ") for call in calls)
+                self.assertEqual(rs_cross, nodes == ("nixpkgs",), calls)
+                self.assertEqual(js, nodes == ("nixpkgs",), calls)
+                self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)
+                self.assertEqual("nix flake check --print-build-logs" in calls, nodes != ("quest",), calls)
+                # swole's binary must match its Cargo.lock pin, which a tooling test checks.
+                self.assertEqual(any(call.startswith("gh test ") for call in calls), nodes != ("quest",), calls)
+                if nodes == ("swole",):
+                    (self.repo / "flake.lock").write_text(json.dumps(bumped))
+                    self.assertIn("just gh test flake.lock", self.run_lints())
+                    (self.repo / "flake.lock").write_text(json.dumps(lock))
+        # A bump that also moves the nixpkgs moq follows from quest is a nixpkgs bump.
+        bumped = json.loads(json.dumps(lock))
+        for node in ("quest", "nixpkgs"):
+            bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+        (self.repo / "flake.lock").write_text(json.dumps(bumped))
+        self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
 
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (

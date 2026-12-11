@@ -18,8 +18,9 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 HACK = "workspace-hack"
@@ -102,14 +103,18 @@ def lock_seeds(old, new):
     return seeds
 
 
+def shared(manifest):
+    """The root manifest without `[workspace.dependencies]`: what every crate reads."""
+    workspace = {k: v for k, v in manifest.get("workspace", {}).items() if k != "dependencies"}
+    return {**{k: v for k, v in manifest.items() if k != "workspace"}, "workspace": workspace}
+
+
 def manifest_seeds(old, new, members):
     """Workspace crates a root Cargo.toml change reaches, or None for a change every crate shares.
 
     `members` maps each workspace crate's name to its parsed manifest.
     """
-    rest = lambda manifest: {k: v for k, v in manifest.items() if k != "workspace"}
-    workspace = lambda manifest: {k: v for k, v in manifest.get("workspace", {}).items() if k != "dependencies"}
-    if rest(old) != rest(new) or workspace(old) != workspace(new):
+    if shared(old) != shared(new):
         return None
     before = old.get("workspace", {}).get("dependencies", {})
     after = new.get("workspace", {}).get("dependencies", {})
@@ -117,7 +122,9 @@ def manifest_seeds(old, new, members):
     seeds = set()
     for name, manifest in members.items():
         tables = [manifest.get(table, {}) for table in DEPENDENCY_TABLES]
-        tables += [target.get(table, {}) for target in manifest.get("target", {}).values() for table in DEPENDENCY_TABLES]
+        tables += [
+            target.get(table, {}) for target in manifest.get("target", {}).values() for table in DEPENDENCY_TABLES
+        ]
         if any(
             isinstance(spec, dict) and spec.get("workspace") is True and key in changed
             for table in tables
@@ -136,6 +143,12 @@ def at(base, path):
             raise SystemExit(f"error: {base} is not a commit")
         return {}
     return tomllib.loads(shown.stdout.decode())
+
+
+def current(path):
+    """`path` in the working tree, parsed; empty when absent."""
+    file = ROOT / path
+    return tomllib.loads(file.read_text()) if file.exists() else {}
 
 
 def workspace_manifests():
@@ -158,7 +171,6 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: python3 sh/rs/lock-seeds.py BASE")
     base = sys.argv[1]
-    current = lambda path: tomllib.loads((ROOT / path).read_text()) if (ROOT / path).exists() else {}
     seeds = set()
     old, new = at(base, "Cargo.toml"), current("Cargo.toml")
     if old != new:

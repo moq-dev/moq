@@ -57,11 +57,7 @@ def moved(old, new):
     after = new["nodes"][new["root"]].get("inputs", {})
     if before.keys() != after.keys():
         return None
-    return {
-        name
-        for name in before
-        if tree(old, resolve(old, before[name])) != tree(new, resolve(new, after[name]))
-    }
+    return {name for name in before if tree(old, resolve(old, before[name])) != tree(new, resolve(new, after[name]))}
 
 
 def classify(old, new):

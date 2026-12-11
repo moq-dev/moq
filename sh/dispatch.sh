@@ -72,7 +72,7 @@ fi
 # selects the modules naming those inputs in `flake=`, and drops out of the list
 # the patterns, rs, and js select from, so a quest bump checks quest alone.
 # Any other flake.lock change keeps flake.lock, and every module it selects.
-cp "$changed" "$selecting"
+cat "$changed" >"$selecting"
 flake_moved=
 if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
     flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
