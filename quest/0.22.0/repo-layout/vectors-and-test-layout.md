@@ -29,6 +29,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Delete stale demo/vr and demo/sub directories](/quest/0.22.0/delete-vr-and-sub-demos.md) - deletes `test/vr/` independently
 - [Delete experimental moq-e2ee crates and packages](/quest/0.23/delete-e2ee.md) - deletes `drafts/moq-e2ee-01.json`, so E2EE fixtures stay untouched here
 - [Keep proof-only edits from rebuilding Rust dependents in the merge queue](/quest/m4/rs-select-non-build-paths.md) - extends `sh/rs/reads.sh`, which stays intact
