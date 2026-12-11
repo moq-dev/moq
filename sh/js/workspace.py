@@ -216,12 +216,8 @@ def run(action, plan):
 
     # Package scripts run side by side, at most one per CPU across every phase: a workspace
     # dependency resolves to its sources, so no build reads a dist/ another one writes, and more
-    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines. Local test
-    # suites still run one at a time, as before: js/common's release tests start chains of real
-    # processes under Bun's 5 s per-test timeout, which side-by-side suites on a host other agents
-    # load stretch past it (quest/0.22.x/test-flakes-6/js-release-test-spawns.md).
-    local_tests = action == "test" and os.environ.get("GITHUB_ACTIONS") != "true"
-    slots = threading.BoundedSemaphore(1 if local_tests else os.cpu_count() or 1)
+    # at once would only queue on the CPUs and stretch the tests' wall-clock deadlines.
+    slots = threading.BoundedSemaphore(os.cpu_count() or 1)
     printing = threading.Lock()
 
     def script(verb, name):
