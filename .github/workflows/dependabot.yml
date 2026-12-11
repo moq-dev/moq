@@ -8,6 +8,8 @@ name: Dependabot
 # neither read APP_PRIVATE_KEY nor request landing. That trigger is only safe
 # because this job never checks out or executes the pull request's code; it
 # reads the pull request files and runs Quest from main, never from its head.
+# PRs editing `.github/workflows/` skip landing cleanly for maintainer handoff
+# because `moq-bot` intentionally lacks `workflows` write permission.
 #
 # The host land daemon picks up the head-pinned auto-merge moq-bot enables.
 
@@ -35,29 +37,85 @@ jobs:
     environment: bot
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Classify the pinned PR head before checking out, setting up Nix/Quest,
+      # or minting the write token:
+      # - Smoke's flake and npm Playwright pin move together through its updater,
+      #   so a lock-only Dependabot PR fails loudly instead of auto-enqueueing.
+      # - PRs touching `.github/workflows/` skip cleanly for maintainer handoff
+      #   because `moq-bot` lacks `workflows` write permission.
+      - name: Classify pull request files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          live_head=$(jq -er '.head.sha | strings' <<<"$pr")
+          if [[ "$live_head" != "$PR_HEAD" ]]; then
+            echo "::error::PR head moved from $PR_HEAD to $live_head; refusing to classify stale head" >&2
+            exit 1
+          fi
+          changed_files=$(jq -er '.changed_files | numbers | select(. >= 0 and . == floor)' <<<"$pr")
+          decision=$(
+            gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" |
+              jq -er --argjson expected "$changed_files" '
+                if (type != "array") or any(.[]; type != "array") then
+                  error("unexpected files response")
+                else
+                  (add // [])
+                end as $files |
+                if ($files | length) != $expected then
+                  error("changed file count mismatch: got \($files | length), expected \($expected)")
+                else
+                  [
+                    $files[] |
+                    (.filename | if type == "string" and length > 0 then . else error("missing filename") end),
+                    (if .previous_filename == null then empty elif (.previous_filename | type) == "string" then .previous_filename else error("invalid previous_filename") end)
+                  ] as $paths |
+                  if any($paths[]; . == "test/smoke/flake.lock") then
+                    error("Use the Smoke toolchain update workflow for the coupled lock and Playwright bump")
+                  elif any($paths[]; startswith(".github/workflows/")) then
+                    "skip-workflow"
+                  else
+                    "enqueue"
+                  end
+                end
+              '
+          )
+          case "$decision" in
+            enqueue)
+              echo "enqueue=true" >> "$GITHUB_OUTPUT"
+              echo "Update can request landing"
+              ;;
+            skip-workflow)
+              echo "enqueue=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Skipping automatic landing because this PR edits .github/workflows/ (moq-bot lacks workflows permission). A maintainer with write access can review and run \`quest merge $PR_URL --land $PR_HEAD\`."
+              ;;
+            *)
+              echo "unexpected classification: $decision" >&2
+              exit 1
+              ;;
+          esac
+
+      - if: steps.classify.outputs.enqueue == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: ./.github/actions/nix
+      - if: steps.classify.outputs.enqueue == 'true'
+        uses: ./.github/actions/nix
       - name: Install trusted quest
+        if: steps.classify.outputs.enqueue == 'true'
         run: | # zizmor: ignore[github-env] the path is a build of main's flake, not of the PR.
           mkdir -p .tmp
           nix build --out-link .tmp/quest-cli .#quest
           echo "$PWD/.tmp/quest-cli/bin" >> "$GITHUB_PATH"
-      # Smoke's flake and npm Playwright pin move together through its updater.
-      # A lock-only Dependabot PR is discovery, not a change safe to auto-enqueue.
-      - name: Require a coupled smoke update
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: >-
-          gh pr view "$PR_URL" --json files --jq
-          'if any(.files[]; .path == "test/smoke/flake.lock") then
-          error("Use the Smoke toolchain update workflow for the coupled lock and Playwright bump")
-          else "Update can request landing" end'
 
       - name: Generate moq-bot token
+        if: steps.classify.outputs.enqueue == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         id: token
         with:
@@ -71,6 +129,7 @@ jobs:
           permission-merge-queues: write
 
       - name: Request checked landing
+        if: steps.classify.outputs.enqueue == 'true'
         env:
           # Token is minted fresh per run, expires in 1 hour, never at rest.
           BOT_TOKEN: ${{ steps.token.outputs.token }}

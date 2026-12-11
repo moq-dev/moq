@@ -238,6 +238,24 @@ for (const file of files) {
 
 const dependabot = await workflow("dependabot");
 const request = dependabot.jobs["request-landing"];
+const classify = request.steps[0];
+assert.equal(classify.id, "classify");
+assert.equal(classify.name, "Classify pull request files");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(classify.env.GH_TOKEN, "${{ github.token }}");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(classify.env.PR_HEAD, "${{ github.event.pull_request.head.sha }}");
+assert.ok(!classify.run.includes("gh pr view"), "classification must use pinned REST pagination, not gh pr view");
+for (const later of request.steps.slice(1)) {
+	assert.equal(
+		later.if,
+		"steps.classify.outputs.enqueue == 'true'",
+		`${later.name ?? later.uses} must wait on classify`,
+	);
+}
+const dependabotCheckout = request.steps.find((s: { uses?: string }) => s.uses?.startsWith("actions/checkout@"));
+assert.equal(dependabotCheckout.with.ref, "main");
+assert.equal(dependabotCheckout.with["persist-credentials"], false);
 const enqueue = request.steps.find((step: { name?: string }) => step.name === "Request checked landing");
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(enqueue.env.PR_HEAD, "${{ github.event.pull_request.head.sha }}");
@@ -245,6 +263,124 @@ assert.ok(enqueue.run.includes('quest merge "$PR_URL" --land "$PR_HEAD"'));
 // Requesting a landing only enqueues the pinned head; the queue and its watcher do the rest.
 assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land daemons' commands");
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
+
+// Exercise dependabot.yml's classification step across every branch with a stubbed `gh`.
+const dependabotStub = mkdtempSync(join(tmpdir(), "moq-dependabot-classify-"));
+try {
+	const head = "d".repeat(40);
+	const staleHead = "e".repeat(40);
+	const prFile = join(dependabotStub, "pr.json");
+	const pagesFile = join(dependabotStub, "pages.json");
+	const outputFile = join(dependabotStub, "github-output");
+	const argsFile = join(dependabotStub, "args");
+	writeFileSync(
+		join(dependabotStub, "gh"),
+		[
+			"#!/usr/bin/env bash",
+			'printf "%s\\n" "$@" >> "$GH_ARGS"',
+			'if [[ "$1" == "api" && "$2" == "repos/o/r/pulls/42" ]]; then',
+			'  cat "$GH_PR"',
+			"  exit 0",
+			"fi",
+			'if [[ "$1" == "api" && "$2" == "--paginate" && "$3" == "--slurp" && "$4" == "repos/o/r/pulls/42/files?per_page=100" ]]; then',
+			'  cat "$GH_PAGES"',
+			"  exit 0",
+			"fi",
+			'echo "unexpected gh args: $*" >&2',
+			"exit 1",
+		].join("\n"),
+		{ mode: 0o755 },
+	);
+	const runClassify = (
+		pr: { head: { sha: string }; changed_files: number },
+		pages: Array<Array<{ filename: string; previous_filename?: string }>>,
+	) => {
+		writeFileSync(prFile, JSON.stringify(pr));
+		writeFileSync(pagesFile, JSON.stringify(pages));
+		writeFileSync(outputFile, "");
+		rmSync(argsFile, { force: true });
+		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", classify.run], {
+			env: {
+				PATH: `${dependabotStub}:${process.env.PATH}`,
+				GH_ARGS: argsFile,
+				GH_PR: prFile,
+				GH_PAGES: pagesFile,
+				GITHUB_OUTPUT: outputFile,
+				REPO: "o/r",
+				PR_NUMBER: "42",
+				PR_URL: "https://github.com/o/r/pull/42",
+				PR_HEAD: head,
+			},
+		});
+		return {
+			exitCode: run.exitCode,
+			stdout: run.stdout.toString(),
+			stderr: run.stderr.toString(),
+			output: readFileSync(outputFile, "utf8").trim(),
+			args: readFileSync(argsFile, "utf8").split("\n"),
+		};
+	};
+
+	// Normal multi-page update: enqueues.
+	const normal = runClassify({ head: { sha: head }, changed_files: 3 }, [
+		[{ filename: "Cargo.lock" }, { filename: "rs/Cargo.toml" }],
+		[{ filename: "js/package.json" }],
+	]);
+	assert.equal(normal.exitCode, 0, normal.stderr);
+	assert.equal(normal.output, "enqueue=true");
+
+	// Workflow edit via filename: skips cleanly with writer-handoff notice.
+	const workflowEdit = runClassify({ head: { sha: head }, changed_files: 1 }, [
+		[{ filename: ".github/workflows/ci.yml" }],
+	]);
+	assert.equal(workflowEdit.exitCode, 0, workflowEdit.stderr);
+	assert.equal(workflowEdit.output, "enqueue=false");
+	assert.match(workflowEdit.stdout, /::notice::.*\.github\/workflows\//);
+	assert.ok(workflowEdit.stdout.includes(`quest merge https://github.com/o/r/pull/42 --land ${head}`));
+
+	// Workflow rename via previous_filename: also skips cleanly.
+	const workflowRename = runClassify({ head: { sha: head }, changed_files: 1 }, [
+		[{ filename: "docs/old.yml", previous_filename: ".github/workflows/old.yml" }],
+	]);
+	assert.equal(workflowRename.exitCode, 0, workflowRename.stderr);
+	assert.equal(workflowRename.output, "enqueue=false");
+
+	// Coupled smoke lock update via filename: fails closed.
+	const smoke = runClassify({ head: { sha: head }, changed_files: 1 }, [[{ filename: "test/smoke/flake.lock" }]]);
+	assert.notEqual(smoke.exitCode, 0);
+	assert.equal(smoke.output, "");
+	assert.match(smoke.stderr, /Smoke toolchain update workflow/);
+
+	// Coupled smoke lock rename via previous_filename: fails closed.
+	const smokeRename = runClassify({ head: { sha: head }, changed_files: 1 }, [
+		[{ filename: "other.lock", previous_filename: "test/smoke/flake.lock" }],
+	]);
+	assert.notEqual(smokeRename.exitCode, 0);
+	assert.equal(smokeRename.output, "");
+
+	// Both smoke lock and workflow edit: smoke lock failure still wins.
+	const smokeAndWorkflow = runClassify({ head: { sha: head }, changed_files: 2 }, [
+		[{ filename: ".github/workflows/ci.yml" }, { filename: "test/smoke/flake.lock" }],
+	]);
+	assert.notEqual(smokeAndWorkflow.exitCode, 0);
+	assert.equal(smokeAndWorkflow.output, "");
+
+	// Stale PR head: fails closed before paginating files.
+	const stale = runClassify({ head: { sha: staleHead }, changed_files: 1 }, [[{ filename: "Cargo.lock" }]]);
+	assert.notEqual(stale.exitCode, 0);
+	assert.equal(stale.output, "");
+	assert.ok(!stale.args.includes("--paginate"), "stale head must fail before fetching files");
+
+	// Truncated file list (returned count != changed_files): fails closed.
+	const truncated = runClassify({ head: { sha: head }, changed_files: 3 }, [
+		[{ filename: "Cargo.lock" }, { filename: "rs/Cargo.toml" }],
+	]);
+	assert.notEqual(truncated.exitCode, 0);
+	assert.equal(truncated.output, "");
+	assert.match(truncated.stderr, /changed file count mismatch/);
+} finally {
+	rmSync(dependabotStub, { recursive: true, force: true });
+}
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
 assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
