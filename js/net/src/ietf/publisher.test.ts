@@ -234,7 +234,8 @@ async function refusalCode(wire: Reader, version: IetfVersion): Promise<number> 
 // without subscribing to the track. INCLUDE_PROPERTIES=0 empties the properties.
 test("TRACK_STATUS is answered on every draft without subscribing", async () => {
 	for (const version of IETF_VERSIONS) {
-		for (const wanted of [true, false]) {
+		// Draft 18 always requests properties. Later drafts can opt out.
+		for (const wanted of version === Version.DRAFT_18 ? [true] : [true, false]) {
 			const pair = createMockTransportPair(ALPNS[version]);
 			const session = new NativeSession(pair.server, version, true);
 			const { pub, origin } = publisher(pair.server, { session });
@@ -252,8 +253,7 @@ test("TRACK_STATUS is answered on every draft without subscribing", async () => 
 			const subscribed = spyOn(track, "subscribe");
 
 			const { stream, wire } = requestStream(version);
-			// Only draft-22 can carry the opt-out.
-			await pub.runTrackStatusRequest(trackStatus("room", wanted || version < Version.DRAFT_20), stream);
+			await pub.runTrackStatusRequest(trackStatus("room", wanted), stream);
 			expect(subscribed).not.toHaveBeenCalled();
 
 			const r = wire();
@@ -262,14 +262,13 @@ test("TRACK_STATUS is answered on every draft without subscribing", async () => 
 			expect(await r.done()).toBe(true);
 
 			expect(ok.largest).toEqual({ groupId: 4n, objectId: 1n });
-			const expected =
-				!wanted && version >= Version.DRAFT_20
-					? {}
-					: {
-							timescale: Timescale.MILLI,
-							priority: toWire(2),
-							groupOrder: GroupOrder.Descending,
-						};
+			const expected = !wanted
+				? {}
+				: {
+						timescale: Timescale.MILLI,
+						priority: toWire(2),
+						groupOrder: GroupOrder.Descending,
+					};
 			expect(ok.properties).toEqual(expected);
 			origin.close();
 		}
@@ -1733,12 +1732,9 @@ const VIA: Hop = toHop(3n);
 const MID: Hop = toHop(4n);
 const OTHER: Hop = toHop(5n);
 
-/**
- * A reprice is a REQUEST_UPDATE on the request that already carries the namespace, with
- * only what changed. A cost that drops to 0 has to say so: REQUEST_UPDATE keeps an omitted
- * parameter, so leaving it out would leave the peer holding the old price.
- */
-test("a price change on a held namespace is one REQUEST_UPDATE, not a withdrawal", async () => {
+// A PUBLISH_NAMESPACE carries only changed fields in REQUEST_UPDATE. After each
+// acknowledgement the same request stays live, including when the original publisher changes.
+test("a price or hop change sends one REQUEST_UPDATE on the held namespace", async () => {
 	const { clock, self, pub, origin, streams, close } = clustered();
 	try {
 		const broadcast = origin.route(Path.from("mine"), { hidden: true });
@@ -1748,37 +1744,20 @@ test("a price change on a held namespace is one REQUEST_UPDATE, not a withdrawal
 		const stream = await take(clock, streams);
 		expect(await acceptClustered(stream)).toEqual({ hops: [VIA, self], cost: 4n });
 
-		wireOf(broadcast).update({ hops: [VIA], cost: 8n });
-		expect(await readUpdate(stream)).toEqual({ hops: undefined, cost: 8n });
-		await acceptPublishNamespace(stream);
-
-		wireOf(broadcast).update({ hops: [VIA], cost: 0n });
-		expect(await readUpdate(stream)).toEqual({ hops: undefined, cost: 0n });
-		await acceptPublishNamespace(stream);
-
-		// Still the one request, still open: nothing was withdrawn or advertised again.
-		const more = watch(stream.reader.done());
-		await clock.advance(Duration.ZERO);
-		expect(more.state).toBe("pending");
-		expect(streams).toHaveLength(0);
-	} finally {
-		close();
-	}
-});
-
-test("a hop path change behind the same publisher is one REQUEST_UPDATE carrying HOP_PATH", async () => {
-	const { clock, self, pub, origin, streams, close } = clustered();
-	try {
-		const broadcast = origin.route(Path.from("mine"), { hidden: true });
-		wireOf(broadcast).update({ hops: [VIA], cost: 4n });
-		void pub.runPublishNamespaces();
-
-		const stream = await take(clock, streams);
-		await acceptClustered(stream);
-
-		wireOf(broadcast).update({ hops: [VIA, MID], cost: 4n });
-		expect(await readUpdate(stream)).toEqual({ hops: [VIA, MID, self], cost: undefined });
-		await acceptPublishNamespace(stream);
+		const changes = [
+			{ hops: [VIA], cost: 8n, expected: { hops: undefined, cost: 8n } },
+			// Omitting zero would leave the peer holding the old price.
+			{ hops: [VIA], cost: 0n, expected: { hops: undefined, cost: 0n } },
+			{ hops: [VIA, MID], cost: 0n, expected: { hops: [VIA, MID, self], cost: undefined } },
+			{ hops: [OTHER], cost: 0n, expected: { hops: [OTHER, self], cost: undefined } },
+		];
+		for (const { hops, cost, expected } of changes) {
+			wireOf(broadcast).update({ hops, cost });
+			expect(await readUpdate(stream)).toEqual(expected);
+			await acceptPublishNamespace(stream);
+			await clock.advance(Duration.ZERO);
+			expect(streams).toHaveLength(0);
+		}
 
 		const more = watch(stream.reader.done());
 		await clock.advance(Duration.ZERO);
@@ -1829,33 +1808,6 @@ test.each([
 		await clock.advance(Duration.ZERO);
 		expect(more.state).toBe("pending");
 		subscription.close();
-	} finally {
-		close();
-	}
-});
-
-/**
- * A different original publisher updates the PUBLISH_NAMESPACE in place, as any other
- * change does: withdrawing it would make the namespace briefly vanish downstream.
- */
-test("a first-hop change is one REQUEST_UPDATE carrying HOP_PATH, not a withdrawal", async () => {
-	const { clock, self, pub, origin, streams, close } = clustered();
-	try {
-		const broadcast = origin.route(Path.from("mine"), { hidden: true });
-		wireOf(broadcast).update({ hops: [VIA], cost: 4n });
-		void pub.runPublishNamespaces();
-
-		const stream = await take(clock, streams);
-		await acceptClustered(stream);
-
-		wireOf(broadcast).update({ hops: [OTHER], cost: 4n });
-		expect(await readUpdate(stream)).toEqual({ hops: [OTHER, self], cost: undefined });
-		await acceptPublishNamespace(stream);
-
-		const more = watch(stream.reader.done());
-		await clock.advance(Duration.ZERO);
-		expect(more.state).toBe("pending");
-		expect(streams).toHaveLength(0);
 	} finally {
 		close();
 	}
@@ -4639,74 +4591,45 @@ test("draft-22: reported Largest survives absent headers, older cache entries, a
 	}
 });
 
-test("draft-22: Next Object behind an upstream group report still delivers its first object", async () => {
-	const fx = fixture();
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	// What an IETF SUBSCRIBE_OK leaves on a cold copy: the group, but no frame it can name.
-	hooks.reportedGroup(track, 0n);
-	const { client, ok } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 0n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-			filter: { kind: "nextObject" },
-			fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
-		}),
-	);
-	const group = hooks.appendNext(track);
-	try {
-		expect(ok.largest).toBeUndefined();
-		expect(group.start).toBe(0n);
-		group.writeFrame({
-			payload: new TextEncoder().encode("first"),
-			timestamp: Timestamp.fromMillis(Number(group.start)),
-		});
-		group.finish();
-		const stream = await nextUni(fx.uni);
-		expect((await readGroup(stream)).objects).toEqual([{ id: 0, payload: "first" }]);
-	} finally {
-		client.close();
-		group.finish();
-		track.finish();
-		track.close();
-		fx.close();
-	}
-});
-
-test("draft-22: Next Object on an empty group still delivers its first object", async () => {
-	const fx = fixture();
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const group = hooks.appendNext(track);
-	const { client, ok } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 0n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-			filter: { kind: "nextObject" },
-			fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
-		}),
-	);
-	try {
-		expect(ok.largest).toBeUndefined();
-		group.writeFrame({
-			payload: new TextEncoder().encode("first"),
-			timestamp: Timestamp.fromMillis(Number(group.start)),
-		});
-		group.finish();
-		const stream = await nextUni(fx.uni);
-		expect((await readGroup(stream)).objects).toEqual([{ id: 0, payload: "first" }]);
-	} finally {
-		client.close();
-		group.finish();
-		track.finish();
-		track.close();
-		fx.close();
-	}
-});
+test.each(["reported group", "empty group"] as const)(
+	"draft-22: Next Object on a %s delivers its first object",
+	async (kind) => {
+		const fx = fixture();
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+		// What an IETF SUBSCRIBE_OK leaves on a cold copy: the group, but no frame it can name.
+		if (kind === "reported group") hooks.reportedGroup(track, 0n);
+		const empty = kind === "empty group" ? hooks.appendNext(track) : undefined;
+		const { client, ok } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 0n,
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				subscriberPriority: 0,
+				filter: { kind: "nextObject" },
+				fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
+			}),
+		);
+		const group = empty ?? hooks.appendNext(track);
+		try {
+			expect(ok.largest).toBeUndefined();
+			expect(group.start).toBe(0n);
+			group.writeFrame({
+				payload: new TextEncoder().encode("first"),
+				timestamp: Timestamp.fromMillis(Number(group.start)),
+			});
+			group.finish();
+			const stream = await nextUni(fx.uni);
+			expect((await readGroup(stream)).objects).toEqual([{ id: 0, payload: "first" }]);
+		} finally {
+			client.close();
+			group.finish();
+			track.finish();
+			track.close();
+			fx.close();
+		}
+	},
+);
 
 test("draft-22: cancellation releases a fill parked on flow control", async () => {
 	const fx = fixture();

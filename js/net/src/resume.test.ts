@@ -3029,86 +3029,45 @@ test("a group no route continues is given up once a newer one supersedes it", as
 	close();
 });
 
-// A read that moves a group onto a new route judges it within the reader's own window: newer groups
-// that route holds for others never expire it, and groups in the window do, even below where the new
-// route's subscription starts. Mirrors the Rust `a_recovered_group_expires_only_within_the_readers_window`.
-for (const [name, end, held, newer, expires] of [
-	["outside the window", 0n, undefined, 4n, false],
-	// The old route's group 4 puts the boundary past the window, so the new route's own subscription
-	// asks for nothing: its groups 1 to 3 are the reader's all the same.
-	["below the boundary", 3n, 4n, 3n, true],
-] as const) {
-	test(`a recovered group expires only within the reader's window (${name})`, async () => {
-		const { a, b, swap, active, close } = await setup();
-		const ta = timedCopy(a);
-		const tb = timedCopy(b);
-		// A live join from the first group, whose groups go stale past its max.
-		const sub = active
-			.track("seq")
-			.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
-		ta.write(0n, 1, false);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		if (held !== undefined) ta.write(held);
+// A stalled group is judged within the reader's window, whether the new route already
+// holds it or is still being asked for it.
+for (const ready of [true, false]) {
+	test.each([
+		["outside the window", 0n, undefined, 4n, false],
+		// The old route's group 4 puts the boundary past the window: the new route's
+		// subscription asks for nothing, but groups 1 to 3 still belong to the reader.
+		["below the boundary", 3n, 4n, 3n, true],
+	] as const)(
+		`a ${ready ? "recovered" : "pending"} group expires only within the reader's window (%s)`,
+		async (_name, end, held, newer, expires) => {
+			const { a, b, swap, active, close } = await setup();
+			const ta = timedCopy(a);
+			const tb = timedCopy(b);
+			const sub = active
+				.track("seq")
+				.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
+			ta.write(0n, 1, false);
+			const group = defined(sub.tryRecvGroup());
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+			if (held !== undefined) ta.write(held);
 
-		tb.write(0n, 1, false);
-		await swap();
-		// The stalled read moves onto the new route's copy.
-		const next = group.readFrame();
-		next.catch(() => {});
-		expect(await isPending(next)).toBe(true);
-		for (let key = 1n; key <= newer; key++) tb.write(key);
-		if (expires) {
-			await expectOld(next);
-		} else {
+			if (ready) tb.write(0n, 1, false);
+			await swap();
+			const next = group.readFrame();
+			next.catch(() => {});
 			expect(await isPending(next)).toBe(true);
-		}
+			for (let key = 1n; key <= newer; key++) tb.write(key);
+			if (expires) {
+				await expectOld(next);
+			} else {
+				expect(await isPending(next)).toBe(true);
+			}
 
-		group.close();
-		sub.close();
-		close();
-	});
-}
-
-// A stalled read still waiting for the new route to continue it is judged within the reader's window
-// too: the new route's groups in it expire the read, though its subscription starts past them, and
-// those it holds for others past the window never do. Mirrors the Rust
-// `a_pending_recovery_expires_within_the_readers_window`.
-for (const [name, end, held, newer, expires] of [
-	["outside the window", 0n, undefined, 4n, false],
-	["below the boundary", 3n, 4n, 3n, true],
-] as const) {
-	test(`a pending recovery expires within the reader's window (${name})`, async () => {
-		const { a, b, swap, active, close } = await setup();
-		const ta = timedCopy(a);
-		const tb = timedCopy(b);
-		// A live join from the first group, whose groups go stale past its max.
-		const sub = active
-			.track("seq")
-			.subscribe(withMax({ delay: { max: Duration.millis(2_000) }, ranges: [{ end }] }));
-		ta.write(0n, 1, false);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		if (held !== undefined) ta.write(held);
-
-		await swap();
-		// The new route never has group 0, so the read waits on it.
-		const next = group.readFrame();
-		next.catch(() => {});
-		expect(await isPending(next)).toBe(true);
-		for (let key = 1n; key <= newer; key++) tb.write(key);
-		if (expires) {
-			await expectOld(next);
-		} else {
-			expect(await isPending(next)).toBe(true);
-		}
-
-		group.close();
-		sub.close();
-		close();
-	});
+			group.close();
+			sub.close();
+			close();
+		},
+	);
 }
 
 // An unbounded reader judges a group moved onto a replaced copy past that copy's cap: the copy's
@@ -8044,36 +8003,6 @@ test("a failed copy hands out its buffered group under ranges no copy places", a
 // A failed copy holding a group back for a placement still reports its failure: a route still
 // serving is asked afresh, and that copy places the start, rather than the read waiting on a copy
 // that can deliver nothing more. It got a group, so its route did not refuse the track.
-test("a failed copy holding a group back is still subscribed afresh", async () => {
-	const { a, active, close } = await setup();
-	const ta = copy(a);
-	hooks.receiveTrack(ta.producer);
-	ta.write(64n);
-	const sub = active.track("seq").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 66n }] }));
-	await settle();
-	expect(sub.tryRecvGroup()).toBeUndefined();
-
-	hooks.abortTrack(ta.producer, new StreamError(StreamCode.Internal));
-	const again = copy(a);
-	hooks.receiveTrack(again.producer);
-	again.write(66n);
-	again.write(67n);
-	const read: bigint[] = [];
-	for (let attempt = 0; attempt < 10 && read.length < 2; attempt++) {
-		await settle();
-		for (let group = sub.tryRecvGroup(); group; group = sub.tryRecvGroup()) {
-			read.push(group.start);
-			group.close();
-		}
-	}
-	expect(read).toEqual([67n, 66n]);
-	expect(sub.closed.peek()).toBeUndefined();
-
-	sub.close();
-	close();
-});
-
-// As above, with the fresh copy failing too while it holds a group back: the read asks again.
 test("failed copies holding groups back are each subscribed afresh", async () => {
 	const { a, active, close } = await setup();
 	const ta = copy(a);
