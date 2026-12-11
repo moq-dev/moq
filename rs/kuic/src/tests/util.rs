@@ -5,6 +5,7 @@ use std::{
 	io::{self, Write},
 	mem,
 	net::{Ipv6Addr, SocketAddr, UdpSocket},
+	rc::Rc,
 	str,
 	sync::{Arc, LazyLock, Mutex},
 	task::Poll,
@@ -21,7 +22,7 @@ use tracing::{debug_span, trace};
 
 use super::crypto::rustls::QuicServerConfig;
 use super::*;
-pub(super) use crate::sim::{Bottleneck, Link, QueueStats, Rules};
+pub(super) use crate::sim::{Bottleneck, Clock, Link, QueueStats, Rules};
 use crate::{
 	Duration, Instant,
 	connection::{Datagrams, Streams, WindowState},
@@ -60,6 +61,8 @@ pub(super) struct Pair {
 	port: u16,
 	/// Judges every datagram either side sends, failing the test on the first that breaks a rule
 	pub(super) rules: Rules,
+	/// Every datagram either side sent, in order, while recording
+	pub(super) sent: Option<Vec<Bytes>>,
 }
 
 impl Pair {
@@ -90,9 +93,11 @@ impl Pair {
 
 	pub(super) fn new_from_endpoint(client: Endpoint, server: Endpoint) -> Self {
 		let now = Instant::now();
+		// Shared, so both sides stamp and check tokens on one wall clock
+		let clock = Rc::new(Clock::new(now));
 		let mut pair = Self {
-			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433)),
-			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433)),
+			server: TestEndpoint::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433), clock.clone()),
+			client: TestEndpoint::new(client, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 44433), clock),
 			epoch: now,
 			time: now,
 			mtu: DEFAULT_MTU,
@@ -106,6 +111,7 @@ impl Pair {
 			rng: StdRng::from_rng(&mut entropy::rng()),
 			port: 44434,
 			rules: Rules::new(),
+			sent: None,
 		};
 		pair.server.bind();
 		pair.client.bind();
@@ -185,6 +191,9 @@ impl Pair {
 			if let Some(socket) = &self.client.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
 			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
+			}
 			if let Err(violation) = self.rules.sent(self.time, self.client.addr, packet.remote, &buffer) {
 				panic!("{violation}");
 			}
@@ -215,6 +224,9 @@ impl Pair {
 			}
 			if let Some(socket) = &self.server.socket {
 				socket.send_to(&buffer, packet.remote).unwrap();
+			}
+			if let Some(sent) = &mut self.sent {
+				sent.push(buffer.clone());
 			}
 			if let Err(violation) = self.rules.sent(self.time, self.server.addr, packet.remote, &buffer) {
 				panic!("{violation}");
@@ -360,6 +372,9 @@ pub(super) struct TestEndpoint {
 	pub(super) waiting_incoming: Vec<Incoming>,
 	/// Every draining and drained endpoint event, in the order connections raised them
 	pub(super) lifecycle: Vec<(ConnectionHandle, Lifecycle)>,
+	/// The ambient clock while the endpoint or its connections run, so their token stamps read
+	/// the test's instants
+	clock: Rc<Clock>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -385,7 +400,7 @@ pub(super) fn validate_incoming(incoming: &Incoming) -> IncomingConnectionBehavi
 }
 
 impl TestEndpoint {
-	fn new(endpoint: Endpoint, addr: SocketAddr) -> Self {
+	fn new(endpoint: Endpoint, addr: SocketAddr, clock: Rc<Clock>) -> Self {
 		Self {
 			endpoint,
 			addr,
@@ -402,6 +417,7 @@ impl TestEndpoint {
 			handle_incoming: Box::new(|_| IncomingConnectionBehavior::Accept),
 			waiting_incoming: Vec::new(),
 			lifecycle: Vec::new(),
+			clock,
 		}
 	}
 
@@ -430,6 +446,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn drive_incoming(&mut self, now: Instant, remote: SocketAddr) {
+		let _clock = self.clock.enter(now);
 		if let Some(socket) = &self.socket {
 			loop {
 				let mut buf = [0; 8192];
@@ -463,7 +480,7 @@ impl TestEndpoint {
 							self.reject(incoming);
 						}
 						IncomingConnectionBehavior::Retry => {
-							self.retry(incoming);
+							self.retry(incoming, now);
 						}
 						IncomingConnectionBehavior::Wait => {
 							self.waiting_incoming.push(incoming);
@@ -499,6 +516,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn drive_outgoing(&mut self, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let buffer_size = self.endpoint.max_udp_payload_size() as usize;
 		let mut buf = Vec::with_capacity(buffer_size);
 
@@ -577,6 +595,7 @@ impl TestEndpoint {
 	}
 
 	pub(super) fn try_accept(&mut self, incoming: Incoming, now: Instant) -> Result<ConnectionHandle, ConnectionError> {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		match self.endpoint.accept(incoming, now, &mut buf) {
 			Ok((ch, conn)) => {
@@ -625,7 +644,8 @@ impl TestEndpoint {
 		error.cause
 	}
 
-	pub(super) fn retry(&mut self, incoming: Incoming) {
+	pub(super) fn retry(&mut self, incoming: Incoming, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		let transmit = self.endpoint.retry(incoming, &mut buf).unwrap();
 		let size = transmit.size;
@@ -866,6 +886,26 @@ pub(super) fn client_config() -> client::Config {
 	let mut cfg = client::Config::new(Arc::new(client_crypto()));
 	cfg.transport = transport::Config::default();
 	cfg
+}
+
+/// Keep `transport` on one path whatever path limit `just rs kuic-many` gives every test, for a
+/// test that multipath refuses (`ConfigError::Multipath`), which says why where it calls this
+pub(super) fn one_path(transport: &mut transport::Config) {
+	transport.max_paths = None;
+}
+
+/// A server config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_server_config() -> server::Config {
+	let mut config = server_config();
+	one_path(&mut config.transport);
+	config
+}
+
+/// A client config that keeps one path, as [`one_path`] says
+pub(super) fn one_path_client_config() -> client::Config {
+	let mut config = client_config();
+	one_path(&mut config.transport);
+	config
 }
 
 pub(super) fn client_config_with_deterministic_pns() -> client::Config {

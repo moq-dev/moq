@@ -8,8 +8,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a finished import stays up: long enough for a subscriber to request its media
-/// after reading the final catalog, short enough that the process exits within `TIMEOUT`.
+/// How long a finished import stays up for a subscriber that asks for its media only after
+/// EOF: long enough to request it after reading the final catalog. The test kills the import
+/// once it has the media, rather than waiting the linger out.
 const LINGER: &str = "5s";
 const BBB: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 
@@ -25,17 +26,14 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 	}
 }
 
-/// Start `moq import ts`, publishing `demo` from stdin to the relay at `url`.
-fn import(url: &str, fingerprint: &str) -> Child {
-	import_as(url, fingerprint, &[], "demo")
-}
-
-/// Start `moq <global> import ts`, publishing `name` from stdin to the relay at `url`.
-fn import_as(url: &str, fingerprint: &str, global: &[&str], name: &str) -> Child {
+/// Start `moq import ts`, publishing `demo` from stdin to the relay at `url` and keeping the
+/// finished broadcast up for `linger` after EOF.
+fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
 	let mut command =
 		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
-	// The guard on host timers is for tests, not the binaries they run.
+	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("KIO_DENY_HOST_WALL");
 	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
 	for (var, _) in std::env::vars_os() {
 		if var.to_string_lossy().starts_with("MOQ_") {
@@ -49,10 +47,12 @@ fn import_as(url: &str, fingerprint: &str, global: &[&str], name: &str) -> Child
 			"--connect-tls-fingerprint",
 			fingerprint,
 			"--broadcast",
-			name,
+			"demo",
+			"import",
+			"--linger",
+			linger,
+			"ts",
 		])
-		.args(global)
-		.args(["import", "--linger", LINGER, "ts"])
 		.stdin(Stdio::piped())
 		.kill_on_drop(true)
 		.spawn()
@@ -67,7 +67,8 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 	tokio::spawn(fixture.relay.run());
 	ready.wait().await.expect("relay ready");
 
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint);
+	// No linger: the process exits at EOF, with the finish still queued.
+	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, "0s");
 	let mut stdin = child.stdin.take().expect("stdin");
 	stdin.write_all(BBB).await.expect("write stdin");
 
@@ -142,7 +143,7 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 	tokio::spawn(fixture.relay.run());
 	ready.wait().await.expect("relay ready");
 
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint);
+	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, LINGER);
 	let mut stdin = child.stdin.take().expect("stdin");
 
 	let origin = moq_tokio::origin::spawn();
@@ -205,10 +206,5 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 		}
 	}
 	assert!(frames > 0, "the subscriber received no video");
-
-	let status = kio::clock::timeout(TIMEOUT, child.wait())
-		.await
-		.expect("moq never exited")
-		.expect("wait for moq");
-	assert!(status.success(), "moq exited with {status}");
+	child.kill().await.expect("kill moq");
 }

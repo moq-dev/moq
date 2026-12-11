@@ -35,3 +35,7 @@ Decided 2026-11-05 (maintainer):
 Public API: none. Wire: fMP4 text `lang` changes from `eng` to `en` and
 from `und` to unset; fMP4 audio and TS audio `lang` become set where they
 were unset.
+
+## Related
+
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - moves `psi.rs` to `kodecs-mpegts`; TS descriptor reading adapts to whichever copy is active

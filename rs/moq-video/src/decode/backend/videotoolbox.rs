@@ -16,9 +16,11 @@
 //!   asks, via the same path the capture surfaces use.
 //!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
-//! higher-level crate we trust. Decoding is synchronous (no async flag), so
-//! callbacks run on the decode task. VideoToolbox can still retain reordered
-//! pictures until a later decode or an explicit drain.
+//! higher-level crate we trust. Decoding is synchronous, with neither the async
+//! nor the temporal-processing flag, so VideoToolbox emits each access unit's
+//! picture before `VTDecompressionSessionDecodeFrame` returns, in decode order.
+//! [`Reorder`] holds pictures back as deep as the SPS allows so they leave in
+//! presentation order, as every other backend's do.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -26,10 +28,10 @@ use std::ptr::{self, NonNull};
 
 use bytes::Bytes;
 use moq_mux::codec::annexb::NalIterator;
-use moq_net::Timestamp;
+use moq_net::{TimeOverflow, Timestamp};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFRetained, CFString};
 use objc2_core_media::{
-	CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags,
+	CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
 	CMVideoFormatDescriptionCreateFromH264ParameterSets, CMVideoFormatDescriptionCreateFromHEVCParameterSets,
 	kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid,
 };
@@ -43,16 +45,12 @@ use objc2_video_toolbox::{
 	kVTVideoDecoderUnsupportedDataFormatErr,
 };
 
+use super::reorder::{self, Reorder};
 use super::{Backend, Codec, Config, Stream};
 use crate::frame::{Surface, apple::PixelBuffer};
 use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "videotoolbox";
-
-/// Maximum access-unit timestamps retained while the decoder produces no
-/// picture. H.264 and H.265 decoded-picture buffers are smaller than this for
-/// the supported profiles, so anything older can no longer be a valid reorder.
-const MAX_PENDING: usize = 32;
 
 /// A parameter-set NAL we pull out of the stream to (re)build the format
 /// description; `Slice` is everything else (the coded picture data we decode).
@@ -105,12 +103,18 @@ impl Split {
 	}
 }
 
-/// Where the C output callback drops decoded frames, drained after each
-/// `decode_frame`. Boxed so its address is a stable refcon for the session.
+/// Where the C output callback drops the picture of the sample being decoded,
+/// drained after each `decode_frame`. Boxed so its address is a stable refcon
+/// for the session.
+///
+/// Written only from inside `decode_frame` or a wait, which return after the
+/// callback does, so nothing else touches it meanwhile.
 #[derive(Default)]
 struct Sink {
-	frames: Vec<(PixelBuffer, i64)>,
-	error: Option<String>,
+	/// Each picture with the presentation time its callback carried.
+	frames: Vec<(CMTime, PixelBuffer)>,
+	/// The status of a callback that failed.
+	failed: Option<i32>,
 }
 
 /// A live decompression session and what it was built from.
@@ -121,14 +125,6 @@ struct Session {
 	/// The exact ordered parameter sets it was built from, so a mid-stream
 	/// change triggers a rebuild.
 	built_from: Vec<Bytes>,
-}
-
-impl Session {
-	/// Finish the pictures the session delayed into the sink, then invalidate
-	/// it, returning the status of the wait.
-	fn finish(self) -> i32 {
-		unsafe { self.session.wait_for_asynchronous_frames() }
-	}
 }
 
 impl Drop for Session {
@@ -154,13 +150,13 @@ pub(crate) struct VideoToolbox {
 	vps: Option<Bytes>,
 	sps: Option<Bytes>,
 	pps: Option<Bytes>,
-	/// Synthetic presentation time assigned to the next input sample.
-	sample_index: i64,
-	/// Original container timestamps keyed by the synthetic presentation times
-	/// VideoToolbox returns through the callback.
-	pending: VecDeque<(i64, Timestamp)>,
+	/// The reorder depth the catalog declares, which bounds the SPS's: Apple's
+	/// own encoder writes an SPS without one, which infers the whole buffer.
+	declared_reorder: Option<u8>,
 	sink: Box<Sink>,
-	/// Pictures paired with their timestamps, waiting for `receive`.
+	/// Decoded pictures that a later access unit may still present ahead of.
+	reorder: Reorder<Frame>,
+	/// Pictures in presentation order, waiting for `receive`.
 	ready: VecDeque<Frame>,
 }
 
@@ -196,9 +192,9 @@ impl VideoToolbox {
 			vps: None,
 			sps: None,
 			pps: None,
-			sample_index: 0,
-			pending: VecDeque::new(),
-			sink: Box::new(Sink::default()),
+			declared_reorder: stream.reorder,
+			sink: Box::default(),
+			reorder: Reorder::default(),
 			ready: VecDeque::new(),
 		};
 		if let Some(parameter_sets) = &stream.parameter_sets {
@@ -222,10 +218,8 @@ impl VideoToolbox {
 	}
 
 	/// (Re)build the decompression session when the parameter sets first appear
-	/// or change, leaving none while the set is still incomplete.
-	///
-	/// A session being replaced is finished first, so the pictures it delayed
-	/// land in the sink ahead of the new session's rather than being lost with it.
+	/// or change, leaving none while the set is still incomplete, and take the
+	/// new sequence's reorder depth from its SPS.
 	fn ensure_session(&mut self, vps: Option<Bytes>, sps: Option<Bytes>, pps: Option<Bytes>) -> Result<(), Error> {
 		if let Some(vps) = vps {
 			self.vps = Some(vps);
@@ -248,15 +242,14 @@ impl VideoToolbox {
 		{
 			return Ok(());
 		}
-		if let Some(old) = self.session.take() {
-			let status = old.finish();
-			if status != 0 {
-				return Err(Error::codec(anyhow::anyhow!(
-					"VTDecompressionSessionWaitForAsynchronousFrames failed: {status}"
-				)));
-			}
-		}
+		// Decoding is synchronous, so the old session holds no picture.
+		self.session = None;
 
+		// The SPS is the second-last parameter set for either codec.
+		let mut depth = reorder::depth(self.codec, &params[params.len() - 2]);
+		if let Some(declared) = self.declared_reorder {
+			depth = depth.min(declared.into());
+		}
 		let format = create_format_description(self.codec, &params)?;
 		let attrs = nv12_output_attributes()?;
 
@@ -308,80 +301,81 @@ impl VideoToolbox {
 			format,
 			built_from: params,
 		});
+		self.reorder.set_depth(depth);
 		Ok(())
 	}
 
-	/// Pair one callback time back to the timestamp of its submitted access unit.
-	fn take_timestamp(&mut self, sample_time: i64) -> Result<Timestamp, Error> {
-		let found = self.pending.iter().position(|(fed, _)| *fed == sample_time);
-		let Some(index) = found else {
+	/// Take what the callback left in the sink: the one picture the last call
+	/// emitted, if any, failing on a callback error or on a picture of another
+	/// access unit than the one submitted at `time`.
+	fn take_picture(&mut self, time: CMTime) -> Result<Option<PixelBuffer>, Error> {
+		let failed = self.sink.failed.take();
+		let count = self.sink.frames.len();
+		let picture = self.sink.frames.pop();
+		self.sink.frames.clear();
+		if let Some(status) = failed {
 			return Err(Error::codec(anyhow::anyhow!(
-				"decoder output did not match fed sample time {sample_time}"
+				"VideoToolbox decode callback failed: decode status {status}"
 			)));
-		};
-		Ok(self.pending.remove(index).expect("index found above").1)
-	}
-
-	/// Queue every callback result collected by the last decode or drain.
-	fn take_frames(&mut self) -> Result<(), Error> {
-		// Taken out and put back so the callback's buffer keeps its capacity.
-		let mut frames = std::mem::take(&mut self.sink.frames);
-		let queued = frames.drain(..).try_for_each(|(surface, sample_time)| {
-			let timestamp = self.take_timestamp(sample_time)?;
-			self.ready
-				.push_back(Frame::new(timestamp, Surface::PixelBuffer(surface)));
-			Ok(())
-		});
-		frames.clear();
-		self.sink.frames = frames;
-		queued
+		}
+		if count > 1 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"VideoToolbox emitted {count} pictures for one access unit"
+			)));
+		}
+		// CMTime is packed, so its fields are copied out before comparing.
+		let want = (time.value, time.timescale);
+		match picture {
+			Some((pts, _)) if (pts.value, pts.timescale) != want => {
+				let got = (pts.value, pts.timescale);
+				Err(Error::codec(anyhow::anyhow!(
+					"VideoToolbox emitted the picture at {got:?} while decoding the one at {want:?}"
+				)))
+			}
+			picture => Ok(picture.map(|(_, picture)| picture)),
+		}
 	}
 }
 
 impl Backend for VideoToolbox {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+		// Video is timed: pictures are reordered by time, which an unscaled one lacks.
+		let time = presentation_time(timestamp)?;
+
 		// Split the Annex-B access unit, pull out any parameter sets, and gather
 		// the slices into length-prefixed (4-byte) form.
 		let Split { vps, sps, pps, avcc } = Split::new(self.codec, access_unit)?;
 
-		// Cleared ahead of the rebuild, which finishes the old session's pictures
-		// into the sink.
-		self.sink.frames.clear();
-		self.sink.error = None;
 		self.ensure_session(vps, sps, pps)?;
 		// No parameter sets yet (e.g. a delta frame before the first keyframe).
 		let Some(live) = &self.session else {
 			return Ok(());
 		};
-
 		// A parameter-set-only access unit has nothing to decode.
-		let decoded = if avcc.is_empty() {
-			None
-		} else {
-			let sample_time = self.sample_index;
-			let sample = make_sample_buffer(&avcc, &live.format, sample_time)?;
-			let status = unsafe {
-				live.session
-					.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
-			};
-			if status != 0 {
-				return Err(Error::codec(anyhow::anyhow!(
-					"VTDecompressionSessionDecodeFrame failed: {status}"
-				)));
-			}
-			Some(sample_time)
-		};
+		if avcc.is_empty() {
+			return Ok(());
+		}
 
-		if let Some(error) = self.sink.error.take() {
+		let buffer = make_sample_buffer(&avcc, &live.format, time)?;
+		// With neither flag set, the callback for this sample runs before this
+		// returns, so whatever lands in the sink is this access unit's picture.
+		let status = unsafe {
+			live.session
+				.decode_frame(&buffer, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut())
+		};
+		// Taken before the status check so a failed call leaves nothing behind.
+		let picture = self.take_picture(time);
+		if status != 0 {
 			return Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox decode callback failed: {error}"
+				"VTDecompressionSessionDecodeFrame failed: {status}"
 			)));
 		}
-		if let Some(sample_time) = decoded {
-			remember_timestamp(&mut self.pending, sample_time, timestamp);
-			self.sample_index += 1;
+		// None for a picture VideoToolbox dropped.
+		if let Some(picture) = picture? {
+			let frame = Frame::new(timestamp, Surface::PixelBuffer(picture));
+			self.reorder.push(timestamp, frame, &mut self.ready);
 		}
-		self.take_frames()
+		Ok(())
 	}
 
 	fn receive(&mut self) -> Result<Option<Frame>, Error> {
@@ -389,26 +383,10 @@ impl Backend for VideoToolbox {
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
-		self.sink.frames.clear();
-		self.sink.error = None;
-
-		let status = self.session.take().map_or(0, Session::finish);
-
-		let result = if status != 0 {
-			Err(Error::codec(anyhow::anyhow!(
-				"VTDecompressionSessionWaitForAsynchronousFrames failed: {status}"
-			)))
-		} else if let Some(error) = self.sink.error.take() {
-			Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox drain callback failed: {error}"
-			)))
-		} else {
-			self.take_frames()
-		};
-
-		self.sink.frames.clear();
-		self.pending.clear();
-		result
+		// The next access unit rebuilds the session from the parameter sets kept.
+		self.session = None;
+		self.reorder.drain(&mut self.ready);
+		Ok(())
 	}
 
 	fn name(&self) -> &str {
@@ -416,16 +394,16 @@ impl Backend for VideoToolbox {
 	}
 }
 
-/// Remember which container timestamp belongs to a submitted sample while
-/// bounding streams whose pictures are repeatedly dropped.
-fn remember_timestamp(pending: &mut VecDeque<(i64, Timestamp)>, sample_time: i64, timestamp: Timestamp) {
-	pending.push_back((sample_time, timestamp));
-	while pending.len() > MAX_PENDING {
-		pending.pop_front();
-	}
+/// The access unit's timestamp as a `CMTime`, refused when unscaled: such a
+/// timestamp has no time to order its picture by. VideoToolbox orders nothing
+/// by it, so microseconds suffice whatever the track's own scale.
+fn presentation_time(timestamp: Timestamp) -> Result<CMTime, TimeOverflow> {
+	timestamp.scale().ok_or(TimeOverflow)?;
+	let micros = i64::try_from(timestamp.as_micros()?).map_err(|_| TimeOverflow)?;
+	Ok(unsafe { CMTime::new(micros, 1_000_000) })
 }
 
-/// C callback VideoToolbox invokes from decode or drain for each decoded frame.
+/// C callback VideoToolbox invokes from decode for each decoded frame.
 /// Retains the NV12 pixel buffer so the picture stays on the GPU.
 unsafe extern "C-unwind" fn output_callback(
 	refcon: *mut c_void,
@@ -436,21 +414,17 @@ unsafe extern "C-unwind" fn output_callback(
 	pts: CMTime,
 	_duration: CMTime,
 ) {
+	// SAFETY: the refcon is the boxed sink, which outlives the session (`Drop`
+	// tears the session down first), and the callback runs inside a
+	// `decode_frame` that holds no other borrow of it.
 	let sink = unsafe { &mut *(refcon as *mut Sink) };
 	if status != 0 {
-		sink.error = Some(format!("decode status {status}"));
+		sink.failed = Some(status);
 		return;
 	}
 	let Some(image) = NonNull::new(image_buffer) else {
 		return; // dropped frame
 	};
-	let flags = pts.flags;
-	let timescale = pts.timescale;
-	let sample_time = pts.value;
-	if !flags.contains(CMTimeFlags::Valid) || timescale != 1 || sample_time < 0 {
-		sink.error = Some("invalid presentation timestamp".to_string());
-		return;
-	}
 
 	// The decoded image buffer is a CVPixelBuffer; retain it (the callback only
 	// borrows) and keep it as-is rather than downloading here. The retain is also
@@ -461,8 +435,7 @@ unsafe extern "C-unwind" fn output_callback(
 	let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
 	let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
 
-	sink.frames
-		.push((PixelBuffer::new(pixel_buffer, width, height), sample_time));
+	sink.frames.push((pts, PixelBuffer::new(pixel_buffer, width, height)));
 }
 
 /// Build a `CMVideoFormatDescription` from the ordered parameter-set NAL units
@@ -527,7 +500,7 @@ fn create_format_description(codec: Codec, params: &[Bytes]) -> Result<CFRetaine
 fn make_sample_buffer(
 	avcc: &[u8],
 	format: &CMFormatDescription,
-	sample_time: i64,
+	presentation_time: CMTime,
 ) -> Result<CFRetained<CMSampleBuffer>, Error> {
 	let mut block_ptr: *mut CMBlockBuffer = ptr::null_mut();
 	let status = unsafe {
@@ -565,7 +538,7 @@ fn make_sample_buffer(
 	let sizes: [usize; 1] = [avcc.len()];
 	let timing = CMSampleTimingInfo {
 		duration: unsafe { kCMTimeInvalid },
-		presentationTimeStamp: unsafe { CMTime::new(sample_time, 1) },
+		presentationTimeStamp: presentation_time,
 		decodeTimeStamp: unsafe { kCMTimeInvalid },
 	};
 	let mut sample_ptr: *mut CMSampleBuffer = ptr::null_mut();
@@ -692,18 +665,53 @@ mod tests {
 		);
 	}
 
+	/// Pictures of a stream with B-frames come out in presentation order, each
+	/// with its own access unit's timestamp, including those still held for
+	/// reordering when the stream ends.
 	#[test]
-	fn pending_timestamps_are_bounded() {
-		let mut pending = VecDeque::new();
-		for index in 0..MAX_PENDING + 5 {
-			remember_timestamp(
-				&mut pending,
-				index as i64,
-				Timestamp::from_micros(index as u64).unwrap(),
-			);
-		}
+	fn b_frames_come_out_in_presentation_order() {
+		let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
+		crate::decode::conformance::check_presentation_order(NAME, &mut backend);
+	}
 
-		assert_eq!(pending.len(), MAX_PENDING);
-		assert_eq!(pending.front().map(|(sample, _)| *sample), Some(5));
+	/// A stream whose SPS rules reordering out, by picture order count type 2
+	/// (x264's Baseline) or by a VUI depth of 0 (the VA-API encoder's Main),
+	/// returns each picture from the call that decoded it.
+	#[test]
+	fn a_stream_without_reordering_comes_out_as_it_decodes() {
+		let fixtures: [(&str, &[u8]); 2] = [
+			(
+				"seq_64x64_pattern_5f.h264",
+				include_bytes!("../test_data/seq_64x64_pattern_5f.h264"),
+			),
+			(
+				"main_poc0_64x64_pattern_5f.h264",
+				include_bytes!("../test_data/main_poc0_64x64_pattern_5f.h264"),
+			),
+		];
+		for (name, stream) in fixtures {
+			let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
+			for (index, unit) in crate::decode::conformance::split(stream).into_iter().enumerate() {
+				let decoded = backend
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.unwrap_or_else(|e| panic!("{name} failed to decode: {e}"));
+				assert_eq!(
+					decoded.iter().map(|frame| frame.timestamp).collect::<Vec<_>>(),
+					[unit.timestamp],
+					"{name}: access unit {index} did not come out as it decoded"
+				);
+			}
+		}
+	}
+
+	/// An unscaled timestamp has no time to order a picture by, so it is
+	/// refused before VideoToolbox sees the access unit.
+	#[test]
+	fn an_unscaled_timestamp_is_refused() {
+		let mut backend = VideoToolbox::new(&Codec::H264.into()).unwrap();
+		let unit =
+			crate::decode::conformance::split(include_bytes!("../test_data/seq_64x64_pattern_5f.h264")).remove(0);
+		assert!(backend.decode(unit.payload, Timestamp::unscaled(0), true).is_err());
+		assert!(backend.session.is_none());
 	}
 }

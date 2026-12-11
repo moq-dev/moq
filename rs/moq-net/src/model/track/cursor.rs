@@ -1057,7 +1057,7 @@ pub(super) struct DropCursor {
 	/// What [`Record::pending`] last folded in; see [`Scan`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) scanned: Option<Scan>,
-	/// The [`TrackState::drops_changes`] revision [`Record::pending`] folded in.
+	/// The [`Drops::changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) seen: u64,
 	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew
@@ -1161,8 +1161,20 @@ impl DropCursor {
 		if let Some(drift) = within.drift {
 			self.drift = Some((drift.budget.clone(), drift.coverage.clone()));
 		}
-		let scan = (span.clone(), within.revision, self.drift.clone());
 		let rescan = std::mem::take(&mut record.rescan);
+		let revision = state.cache_state().drops.changes.revision();
+		if !rescan
+			&& self.seen == revision
+			&& record.pending.is_empty()
+			&& self
+				.scanned
+				.as_ref()
+				.is_some_and(|(old_span, old_revision, old_drift)| {
+					old_span == span && *old_revision == within.revision && old_drift == &self.drift
+				}) {
+			return None;
+		}
+		let scan = (span.clone(), within.revision, self.drift.clone());
 		let grown = match &self.scanned {
 			_ if rescan => None,
 			Some(scanned) if *scanned == scan => Some(Vec::new()),
@@ -1193,7 +1205,7 @@ impl DropCursor {
 				vec![span.clone()]
 			}
 		};
-		self.seen = state.cache_state().drops.changes.revision();
+		self.seen = revision;
 		for changed in changed {
 			let changed = changed.start.max(span.start)..changed.end.min(span.end);
 			if changed.is_empty() {
@@ -3367,8 +3379,10 @@ impl Cursor {
 			end: None,
 		};
 		// The cursor judges the answer against its window when it hands it out.
+		// A group that arrived since this cursor's subscription asked may be its answer.
+		let opened = self.subscription.opened();
 		let mut fetching =
-			Fetching::cached_or_queued(self.state.clone(), key, request, stats::Scope::default()).unjudged();
+			Fetching::cached_or_queued(self.state.clone(), key, request, stats::Scope::default(), opened).unjudged();
 		let heads = self.heads.get_or_insert_default();
 		match kio::Task::poll(&mut fetching, waiter) {
 			Poll::Pending => {

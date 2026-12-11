@@ -23,14 +23,13 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 
 | Verb | Endpoint | |
 | --- | --- | --- |
-| `import` | `ts`, `fmp4`, `flv`, `h264` | Read a container from stdin (usually FFmpeg). |
+| `import` | `ts`, `fmp4`, `mp4`, `flv`, `h264` | Read a container from stdin (usually FFmpeg). |
 | `import` | `capture` | Capture a camera, display, window, or app plus a microphone, and encode natively. |
 | `import` | `hls <url>` | Follow a remote live HLS playlist. |
 | `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--listen`) or pull from a remote (`--connect`). |
 | `import` | `rtsp --connect <url>` | Pull an IP camera's stream. |
 | `import` | `archive <url>` | Replay a recording from an object store. |
 | `export` | `fmp4`, `mkv`, `ts`, `flv`, `h264`, `h265` | Write a container to stdout. |
-| `export` | `vtt`, `subrip` | Write one text rendition (captions, subtitles, or a transcript) to stdout as WebVTT or SubRip. |
 | `export` | `mp4 --output <file>` | Record a regular MP4 that stays playable if the recording is cut short. |
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
 | `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
@@ -93,7 +92,7 @@ moq --connect https://relay.example.com/rooms/1 --connect-token "$TOKEN" --broad
 
 ## Import
 
-The `ts`, `fmp4`, and `flv` imports publish the input's own timestamps, mapped
+The `ts`, `fmp4`, `mp4`, and `flv` imports publish the input's own timestamps, mapped
 to the wall time the first frame arrived. A timeline that rewinds, such as a
 restarted encoder or a looping file wrapping to the top, ends the import with
 an error; run it again to publish anew. `import ts` instead republishes when an
@@ -105,6 +104,22 @@ fMP4 import splits each fragment into one frame per sample, so players need no
 MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 [`cmaf`](/concept/hang#container) instead, keeping the source's exact sample
 timing.
+
+`import mp4` splits a regular MP4's audio and video the same way, applying
+each track's edit list, and reads a fragmented one too. It extracts no
+captions and skips subtitle tracks, so a captioned or subtitled fragmented file
+goes through `import fmp4`. A file with its `moov` first
+(`-movflags +faststart`) publishes as it streams in. One with its `moov` last,
+as most recorders write it, publishes nothing until the `moov` arrives. The
+import holds up to 64 MiB of media until then, and refuses a file with more.
+Move the `moov` to the front first, without re-encoding:
+
+```bash
+ffmpeg -i recording.mp4 -c copy -movflags +faststart faststart.mp4
+```
+
+Like the other stdin imports it publishes as fast as stdin delivers, so a file
+published at real speed goes through `ffmpeg -re` and `import ts` as above.
 
 With FFmpeg and GPAC installed, publish a 12-second test picture, two AAC
 tracks, and English WebVTT captions through `moq import fmp4`. Start the
@@ -143,24 +158,12 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
 and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags. `--text-name` keeps only the named text rendition
-in `fmp4`, `mp4`, `mkv`, and the `vtt` and `subrip` sidecars; the exports without text refuse it.
+export everything and refuse these flags.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
 moq ... export --video-name hd --audio off mkv > hd.mkv
-moq ... export --text-name captions.en vtt > captions.vtt
 ```
-
-Text renditions in `vtt`, `ttml`, `utf8`, or `transcript` format reach the
-`fmp4`, `mp4`, `mkv`, and `hls` exports (`flv` and `ts` write no text): `fmp4` and `mp4` write a `wvtt` WebVTT track (not yet for `ttml`),
-`mkv` an `S_TEXT/WEBVTT` track (`S_TEXT/UTF8` for `utf8`), and `hls` a WebVTT
-subtitles rendition in the playlists it serves (`hls --output` doesn't save subtitles
-yet, see [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852)). `vtt` and `subrip` write one text rendition as a sidecar
-file, in start order; `subrip` is SubRip's full name because `srt` is the SRT
-transport. A transcript exports only its final segments, so an interim revision
-never reaches a file. A cue is written once every cue starting before it is
-final, which for a transcript means the segment still being recognized.
 
 Every export skips a disabled rendition (catalog `enabled: false`). `h264` and
 `h265` move to an enabled sibling when theirs is disabled, and back at its next
@@ -277,8 +280,9 @@ cargo install moq-cli --no-default-features --features play,openh264
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang import capture
-moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows)
+moq ... import capture --display --system-audio          # share a screen with its sound (macOS, Windows, Linux PipeWire)
 moq ... import capture --window 39193 --app-audio 'C:\Program Files\Mozilla Firefox\firefox.exe'   # one window with one app's sound (Windows)
+moq ... import capture --video off --app-audio com.valvesoftware.Steam   # one Flatpak app's sound (Linux PipeWire)
 moq ... import capture --window 39193 --audio off        # one window (macOS, Windows, X11)
 moq ... import capture --window --audio off              # system window picker (Linux Portal)
 moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3000000 --codec h265
@@ -322,9 +326,25 @@ On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit
 `--window <id>` or `--display <id>` still selects a native source, including
 XWayland's through their `x11:` ids, and any other id fails rather than opening
-the picker. The portal may reuse its grant when capture reopens within the same
-process; a new process shows the picker again. Bare `--window` requires a Linux
-build with `pipewire`; other builds require an explicit window id.
+the picker. Once the user picks, the portal's restore token is kept in
+`$XDG_STATE_HOME/moq/portal/screen.token` or `window.token` (under
+`~/.local/state` when unset, readable only by the user), so a later run
+reopens the same source without the picker on a compositor that keeps grants.
+Delete the file to pick again; stopping the share from the desktop clears it.
+Bare `--window` requires a Linux build with `pipewire`; other builds require an
+explicit window id.
+
+On Linux, `--system-audio` records the default output's monitor, so it follows
+a switch to another output and, unlike macOS and Windows, includes what `moq`
+itself plays. `--app-audio` takes the id `moq devices` lists for an application
+with a playback stream open: a Flatpak's app id, otherwise its executable's
+path. Every stream the application and the processes it started play is mixed
+in, including streams opened after capture starts. Unlike Windows, which
+refuses an application with a second copy running, Linux mixes every running
+copy (each sandbox of a Flatpak, or each process running the executable) and
+ends the capture when the last one exits. Wine and Proton run every Windows
+program through one preloader executable, so all of them share one id. Both
+need the `pipewire` feature and a session manager such as WirePlumber.
 
 Requires the `capture` feature, plus `openh264` on a host without a hardware
 encoder. On Linux the microphone needs the ALSA
@@ -533,7 +553,7 @@ See [Authentication](/bin/relay/auth).
 `import --max-age` (default 30 s) tells relays how long a superseded media group stays
 fresh and fetchable, which the [HLS gateway](/bin/hls) depends on. `import archive`
 refuses it: a replay advertises no max age, and the archive's retention bounds what it serves. `export fmp4`, `export mp4`,
-`export h264`, `export h265`, `export vtt`, and `export subrip` take `--max-delay` (default 500 ms): how far a stalled group
+`export h264`, and `export h265` take `--max-delay` (default 500 ms): how far a stalled group
 may fall behind the live edge before *this* consumer skips it. Raising
 `--max-age` never delays playback.
 At stdin EOF, `import` keeps the finished broadcast announced for
@@ -559,17 +579,26 @@ time, as RTMP and browser publishers do, trails by the video's send-ahead on
 top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
-a stalled group once a newer one is ready.
+a stalled group once a newer one is ready. `export ts --passthrough --rtp` needs a
+nonzero delay to pace its datagrams by.
 FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
 message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
 A timeline that steps further than the delay absorbs with no restart marker, as
 a changeover between two encoders whose clocks disagree, re-acquires the clock
-as at startup rather than read the step as drift.
+as at startup rather than read the step as drift. A source that pauses for longer
+than the delay and resumes where it stopped loses nothing: the export holds its
+late frames for up to the delay, then re-anchors the clock a delay behind the
+frames after the pause. A stall whose backlog catches up keeps the clock and
+drops what it made late. A source that falls that far behind again before the
+re-anchored clock has settled, a track that does while the others keep sending,
+or one that keeps falling further behind, ends the export with an error, so a
+supervisor can restart it.
 
-`export ts --passthrough` writes the source's packets back out unchanged; see
-[passthrough](/bin/ts#passthrough-mode).
+`export ts --passthrough` writes the source's packets back out unchanged, or
+with `--rtp udp://HOST:PORT --rtp-rate BPS` sends them as RTP for an ST 2022-7
+pair; see [passthrough](/bin/ts#passthrough-mode).
 
 A stdout export ends when its catalog ends and its media has drained, so
 finishing only the media tracks leaves it waiting for catalog updates.
@@ -594,10 +623,10 @@ congested link. The marked switch drops the old identity's buffered tail, so
 the replacement plays at `--delay` rather than behind it. An unimpaired switch
 usable within that window adds no gap. Congestion can starve the old identity
 sooner or leave the replacement acquiring past the window, causing a gap. With
-`--passthrough`, `--stitch` instead switches as soon as the replacement's catalog
-subscription is served, with no overlap window: the old identity's buffered tail
-goes out on its clock, then the replacement's packets verbatim from the first
-group its live subscription delivers, so the seam is each PID's continuity break.
+`--passthrough`, the old identity keeps playing for up to `--follow` until the
+replacement's live subscription delivers the first object of a group; then the
+old identity's buffered tail goes out on its clock, followed by the replacement's
+packets verbatim from that group start, so the seam is each PID's continuity break.
 Timestamps across identities are not aligned. Without `--stitch` the export
 stays on the old publisher while it is up. Only lite-07 sessions carry
 identities, so on the default version every return is a replacement. A failure other than the
@@ -621,7 +650,7 @@ viewer could publish beneath: a segment holding `*`, or past 32 segments.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports. `play --echo <name>` also reports decoder and playout counters.
+exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
 Archive imports replay the recorded tracks verbatim, including any publisher

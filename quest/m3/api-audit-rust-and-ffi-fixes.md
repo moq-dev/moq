@@ -2,7 +2,7 @@
 
 ## Goal
 
-Fix the non-breaking correctness, validation, and leak bugs uncovered by the pre-`0.22.0` API audits across `moq-msf`, `moq-ffi`, `cpp/moq`, `dart/moq`, `moq-mux`, `moq-audio`, `moq-video`, `moq-gst`, `hang`, `moq-archive`, `moq-auth`, and `moq-json` without blocking the `0.22.0` cut.
+Fix the non-breaking correctness, validation, and leak bugs uncovered by the pre-`0.22.0` API audits across `moq-msf`, `moq-ffi`, `cpp/moq`, `moq-mux`, `moq-audio`, `moq-video`, `moq-gst`, `hang`, `moq-archive`, `moq-auth`, and `moq-json` without blocking the `0.22.0` cut.
 
 ## Plan
 
@@ -25,8 +25,7 @@ Items:
 13. **UniFFI stream error `NOT_SUPPORTED` (`rs/moq-ffi/src/error.rs`, `go/wrapper/types.go`; folded 2026-12-02 from [moq-dev/moq#10209](https://github.com/moq-dev/moq/issues/10209)):** map `moq_net::StreamError::NotSupported => MoqProtocolKind::Unsupported` (`0x30`) in `stream_kind` (matching `session_kind` and `rs/libmoq/src/error.rs`), update the `Unsupported` scope descriptions in `rs/moq-ffi/src/error.rs` and `go/wrapper/types.go` so they reflect both session and stream scopes instead of session-only, and replace the three-code stream-error test with an exhaustive check of all registered stream error names, scope, and numeric codes while preserving raw unknown codes and keeping graceful `SESSION_CLOSED` (`0x03`) as an explicit exception that returns `MoqError::Closed` (recognized by `is_shutdown()`). The JS half (`StreamCode.WrongSize = 0x37`) lives in [api-audit-js-fixes](https://github.com/moq-dev/moq/pull/10425).
 14. **`rs/moq-video/src/decode/consumer.rs:285` (folded 2026-12-04, final pre-`0.22.0` API cut `/quest-plan`):** `moq_video::decode::Consumer::set_priority` forgets to update `self.options.priority`, leaving subsequent reads/re-subscribes on the old priority. Update `self.options.priority` alongside the live subscription.
 15. **`rs/moq-audio/src/bus.rs:1346` (folded 2026-12-04, final pre-`0.22.0` API cut `/quest-plan`):** `moq_audio::bus::Strip::set_pan` returns `Result` and also calls `assert!`, panicking on invalid input instead of returning `Err(...)`. Replace the panic with an explicit error return.
-16. **`dart/moq/lib/src/server.dart:133` (folded 2026-12-04, final pre-`0.22.0` API cut `/quest-plan`):** Dart `Server.close()` never calls `dispose()`, leaking the native `MoqServer` handle. Dispose the native handle on close.
-17. **`rs/moq-gst` (folded 2026-12-04, final pre-`0.22.0` API cut `/quest-plan`):** share one global Tokio `RUNTIME` across `moq-gst` elements instead of constructing separate runtimes.
+16. **`rs/moq-gst` (folded 2026-12-04, final pre-`0.22.0` API cut `/quest-plan`):** share one global Tokio `RUNTIME` across `moq-gst` elements instead of constructing separate runtimes. (Former item 16 for `dart/moq` `Server.close()` dropped 2026-12-10 per [delete-dart](/quest/0.22.0/delete-dart.md).)
 
 Public API: additive only (trait impls and `moq_stats::consume::Consumer::bucket`). Wire: none. Add unit tests covering each fix.
 

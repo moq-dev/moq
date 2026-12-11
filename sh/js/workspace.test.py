@@ -85,7 +85,7 @@ class SelectionTest(unittest.TestCase):
                 DEV_SHELL_QUEST=str(tools / "quest"),
                 SELECT_CALLS=str(calls),
             )
-        for script in ("markdown.sh", "shell.sh", "large-files.sh", "text.sh"):
+        for script in ("shell.sh", "large-files.sh", "text.sh"):
             path = sh / script
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)

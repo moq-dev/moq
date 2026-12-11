@@ -4,6 +4,8 @@ use crate::frame::Frame;
 use crate::test_tracing::count_drop_warnings;
 use std::time::Duration;
 
+mod kept;
+
 /// Mint a track for tests with a default parent broadcast, since tracks are
 /// normally born from a [`broadcast::Producer`]. `None` is an untimed track with no
 /// publisher max age.
@@ -10657,6 +10659,62 @@ async fn a_header_read_continues_past_a_frame_its_copy_cut() {
 	reoffer.finish().unwrap();
 	assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 1);
 	assert!(reader.next_frame().await.unwrap().is_none());
+}
+
+/// A live copy whose frame disagrees with the content a fetched copy of its group holds is
+/// refused, whole or streamed, and sets no bar for the group after it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_conflicting_live_copy_sets_no_bar_for_the_next_group() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	for streamed in [false, true] {
+		let registry = stats::Registry::new(stats::Config::new());
+		let scope = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(crate::Path::from_static("root")))
+			.ingress(crate::Path::from_static("demo"));
+		let producer = received_producer(Info::timed()).with_stats(scope);
+		let mut fetched = producer
+			.state
+			.write()
+			.ok()
+			.unwrap()
+			.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
+			.unwrap()
+			.expect("a fresh group");
+		fetched.write_frame(Frame::new(at(0), &b"key"[..])).unwrap();
+		let _fetched = fetched.finish().unwrap();
+
+		let Ok(Received::Group(mut live)) = producer.create_group_at(group::Info { start: 0 }, 0, 0..0) else {
+			panic!("the live copy opens");
+		};
+		assert!(
+			live.handle().content().is_some(),
+			"it shares the fetched copy's content"
+		);
+		let conflict = frame::Info {
+			size: 5,
+			timestamp: at(90_000),
+		};
+		match streamed {
+			false => {
+				live.write_frame(Frame::new(conflict.timestamp, &b"other"[..]))
+					.expect_err("frame 0 is `key`");
+			}
+			true => assert!(live.create_frame(conflict).is_err(), "frame 0 is `key`"),
+		}
+		let Ok(Received::Group(mut next)) = producer.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
+			panic!("the next group opens");
+		};
+		next.write_frame(Frame::new(at(40), &b"next"[..])).unwrap();
+		let regressions = registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.find(|(_, role, _)| *role == stats::Role::Subscriber)
+			.map_or(0, |(_, _, traffic)| traffic.timestamp_regressions);
+		assert_eq!(regressions, 0, "streamed: {streamed}");
+	}
 }
 
 /// A failed copy's end follows its frame reads: it waits out a held re-offer rather than
@@ -21602,6 +21660,12 @@ fn an_untimed_sparse_feed_keeps_its_gaps() {
 ///   and budget retirement keeps `delivered` + `misses` bounded to the budget window.
 /// - Under an unlimited budget and finite cache capacity, pool debt folds both reporting and
 ///   non-reporting readers to O(1) runs.
+///
+/// A healthy record peaks at 15 runs (the budget's window of groups), and one left unbounded
+/// grows by a run or two per group: without budget retirement (`forget_past_budget`) the
+/// budgeted readers reach about `GROUPS` runs, and without debt folding (`Record::fold`) the
+/// pooled ones about twice that. `LIMIT` sits just above the healthy peak, so a leak of one
+/// run every eight groups still fails.
 #[test]
 #[cfg(feature = "async")]
 fn a_sparse_live_track_keeps_a_bounded_record() {
@@ -21613,7 +21677,8 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 		Receive,
 		Ordered,
 	}
-	const GROUPS: u64 = 2000;
+	const GROUPS: u64 = 200;
+	const LIMIT: u64 = 24;
 	const SPACING: u64 = 17;
 	// Live groups start well above key 0, as a timestamp does.
 	const BASE: u64 = 1_000_003;
@@ -21625,14 +21690,14 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 		Reader::Ordered,
 	] {
 		for received in [false, true] {
-			// (pool_capacity, max_delay, max_expected_runs)
-			let configs: &[(u64, Option<Duration>, u64)] = &[
+			// (pool_capacity, max_delay)
+			let configs: &[(u64, Option<Duration>)] = &[
 				// Finite freshness budget on a roomy pool (no debt folding needed).
-				(1 << 40, Some(Duration::from_millis(200)), 40),
+				(1 << 40, Some(Duration::from_millis(200))),
 				// Unlimited budget under finite pool capacity (debt folding keeps it O(1)).
-				(1 << 14, None, 200),
+				(1 << 11, None),
 			];
-			for &(capacity, max_delay, limit) in configs {
+			for &(capacity, max_delay) in configs {
 				let (producer, pool) = pooled_producer(capacity);
 				if received {
 					producer.received();
@@ -21706,8 +21771,8 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 					most = most.max(pool.recorded() / super::super::record::RUN_OVERHEAD);
 				}
 				assert!(
-					most <= limit,
-					"{reader:?} received={received} max_delay={max_delay:?}: the record grew to {most} runs (limit {limit})"
+					most <= LIMIT,
+					"{reader:?} received={received} max_delay={max_delay:?}: the record grew to {most} runs (limit {LIMIT})"
 				);
 			}
 		}
@@ -27236,27 +27301,48 @@ fn routed_track_holds_no_cache_state() {
 	drop(producer);
 }
 
-/// Routed logical tracks tolerate consumer queries when no copy is serving yet, and a cold
-/// fetch or largest poll started before `routes()` attaches switches cleanly to the route.
+/// Routed logical tracks tolerate consumer queries when no copy is serving yet, and reads
+/// parked before `routes()` attaches wake on the attach and again once a copy serves, then
+/// resolve through it.
 #[test]
 fn routed_track_consumer_and_late_route_attach() {
+	let flag = || {
+		let woken = Arc::new(AtomicBool::new(false));
+		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		(woken, waiter)
+	};
 	let broadcast = Arc::new(broadcast::Info::default());
 	let request = Request::new(broadcast.clone(), "video");
 	let consumer = request.consume();
-	let waiter = kio::Waiter::noop();
+	let noop = kio::Waiter::noop();
 
-	// Start a cold fetch and a largest poll before routes attach to the logical track.
+	// Park a cold fetch, a group read, a grouped wait, and a largest poll on the cache.
 	let mut fetch = consumer.fetch_group(0, None);
+	let (fetch_woken, fetch_waiter) = flag();
+	assert!(kio::Task::poll(&mut *fetch, &fetch_waiter).is_pending());
+	let (group_woken, group_waiter) = flag();
+	assert!(consumer.poll_group(0, &group_waiter).is_pending());
+	let (grouped_woken, grouped_waiter) = flag();
+	assert!(consumer.poll_grouped(&grouped_waiter).is_pending());
 	let mut seen = None;
+	let (largest_woken, largest_waiter) = flag();
 	assert!(
 		consumer
-			.poll_largest_after(&mut seen, Bounds::default(), &waiter)
+			.poll_largest_after(&mut seen, Bounds::default(), &largest_waiter)
 			.is_pending()
 	);
 
-	// Attach routes with no serving copy yet.
+	// Attach routes with no serving copy yet: every parked read wakes to look again.
 	let routes = super::super::resume::Producer::new();
 	let producer = request.routes(routes.consume()).accept(Info::default());
+	for (name, woken) in [
+		("fetch", &fetch_woken),
+		("group", &group_woken),
+		("grouped", &grouped_woken),
+		("largest", &largest_woken),
+	] {
+		assert!(woken.load(Ordering::SeqCst), "attaching routes wakes the parked {name}");
+	}
 
 	// Consumer queries with no serving copy return empty-cache answers without panicking.
 	assert_eq!(consumer.span_end(5), 5);
@@ -27264,22 +27350,39 @@ fn routed_track_consumer_and_late_route_attach() {
 	assert_eq!(consumer.hole_end(0, true), None);
 	consumer.ask(Ask::Refresh);
 
-	// Polling the previously-cold fetch and largest poll switches cleanly to the route.
-	assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
+	// The parked reads now wait on the route for a copy to serve.
+	let (fetch_woken, fetch_waiter) = flag();
+	assert!(kio::Task::poll(&mut *fetch, &fetch_waiter).is_pending());
+	let (group_woken, group_waiter) = flag();
+	assert!(consumer.poll_group(0, &group_waiter).is_pending());
+	let (grouped_woken, grouped_waiter) = flag();
+	assert!(consumer.poll_grouped(&grouped_waiter).is_pending());
+	let (largest_woken, largest_waiter) = flag();
 	assert!(
 		consumer
-			.poll_largest_after(&mut seen, Bounds::default(), &waiter)
+			.poll_largest_after(&mut seen, Bounds::default(), &largest_waiter)
 			.is_pending()
 	);
 
-	// Once a copy serves group 0, the migrated fetch resolves cleanly through it.
+	// Once a copy serves group 0, each wakes and resolves through it.
 	let copy = Producer::new(broadcast, "video", Info::timed());
 	let mut group = copy.create_empty(group::Info { start: 0 }).unwrap();
 	group.write_frame(Frame::new(Timestamp::ZERO, &b"ok"[..])).unwrap();
 	group.finish().unwrap();
 	routes.serve(copy.consume());
+	for (name, woken) in [
+		("fetch", &fetch_woken),
+		("group", &group_woken),
+		("grouped", &grouped_woken),
+		("largest", &largest_woken),
+	] {
+		assert!(
+			woken.load(Ordering::SeqCst),
+			"serving a copy wakes the {name} waiting on the route"
+		);
+	}
 
-	let fetched = match kio::Task::poll(&mut *fetch, &waiter) {
+	let fetched = match kio::Task::poll(&mut *fetch, &noop) {
 		Poll::Ready(Ok(group)) => group,
 		other => panic!(
 			"expected migrated fetch to resolve, got {:?}",
@@ -27287,5 +27390,17 @@ fn routed_track_consumer_and_late_route_attach() {
 		),
 	};
 	assert_eq!(fetched.start, 0);
+	match consumer.poll_group(0, &noop) {
+		Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, 0),
+		other => panic!(
+			"expected group 0 through the serving copy, got {:?}",
+			other.map(|res| res.map(|g| g.map(|g| g.start)))
+		),
+	}
+	assert!(consumer.poll_grouped(&noop).is_ready());
+	assert_eq!(
+		consumer.poll_largest_after(&mut seen, Bounds::default(), &noop),
+		Poll::Ready(Some(Position::group(0)))
+	);
 	drop(producer);
 }

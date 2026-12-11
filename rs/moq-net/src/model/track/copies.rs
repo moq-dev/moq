@@ -10,7 +10,7 @@ pub(super) struct Copies {
 	pub(super) detached: Vec<group::Detached>,
 	pub(super) detached_kept: usize,
 	/// The flights of each group: copies of their own, from a frame a cached copy shed, for
-	/// the readers riding them; see [`TrackState::board`]. Held weakly, so the last rider
+	/// the readers riding them; see [`board`]. Held weakly, so the last rider
 	/// leaving frees one, and pruned as they are looked up.
 	pub(super) flights: BTreeMap<u64, Vec<group::Detached>>,
 	/// The copies of each key still arriving that another received copy waits on, once per

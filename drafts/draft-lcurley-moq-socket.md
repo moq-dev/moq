@@ -41,7 +41,7 @@ This document specifies the rendezvous and replay-protection convention, then a 
 
 --- note_Note_to_Readers
 
-This document is maintained alongside the reference implementation at [github.com/moq-dev/moq](https://github.com/moq-dev/moq).
+This document is maintained at [github.com/moq-dev/moq](https://github.com/moq-dev/moq).
 Submit an [issue](https://github.com/moq-dev/moq/issues) or [PR](https://github.com/moq-dev/moq/pulls) if this spec sucks and you want to fix anything.
 
 --- middle
@@ -55,7 +55,7 @@ Namespace:
 : A Track Namespace in {{moqt}} or a Broadcast Path in {{moql}}.
 
 Advertise:
-: Announcing a namespace so relays can route subscriptions to it (`PUBLISH_NAMESPACE` or `NAMESPACE` in {{moqt}}; `ANNOUNCE` in {{moql}}).
+: Announcing a namespace so relays can route subscriptions to it (`PUBLISH_NAMESPACE` or `NAMESPACE` in {{moqt}}; `ANNOUNCE_START` in {{moql}}).
 
 Group ID:
 : A Group's sequence number in {{moqt}} and moq-lite-06, or its start in moq-lite versions that address Groups by start, where socket tracks are scale-less (`Timescale = 0`) so starts are bare numbers.
@@ -157,33 +157,31 @@ Session tracks MUST NOT be advertised in catalogs or track listings.
 ~~~
 Dialer A (.client/A)                            Acceptor B (.server/B/I)
   |                                               |
-  |  (serve T on .client/A, first Group open)     |
+  |  (serve T on .client/A)                       |
   |--- SUBSCRIBE .server/B/I, track T ----------->|
   |                                               | (validate T, admit
   |                                               |  it once)
   |<-- SUBSCRIBE .client/A, track T --------------|
   |  (confirm A dialed T to B)                    |
   |--- SUBSCRIBE_OK / SUBSCRIBE_START ----------->|
-  |                                               | (serve T, first
-  |                                               |  Group open)
+  |                                               | (serve T)
   |<-- SUBSCRIBE_OK / SUBSCRIBE_START ------------|
   |                                               |
   |<========== independent MoQ tracks ==========>|
 ~~~
 
-1. **Dial:** Dialer `A` waits until `B` advertises an incarnation `I` under its server namespace (the most recently advertised, if several), mints `<session>`, starts serving `T = <protocol>/<A>/<B>/<I>/<session>` in its client namespace, and sends `SUBSCRIBE` for `T` to `<prefix>/.server/<B>/<I>`.
+1. **Dial:** Dialer `A` waits until `B` advertises an incarnation `I` under its server namespace (the most recently advertised, if several), mints `<session>`, starts serving `T = <protocol>/<A>/<B>/<I>/<session>` in its client namespace, and sends `SUBSCRIBE` for `T` (with `Start = None` in {{moql}} or earliest object in {{moqt}}) to `<prefix>/.server/<B>/<I>`.
 2. **Validate:** Acceptor `B` receives the incoming `SUBSCRIBE` on its current incarnation and checks:
-   - The track name parses into five valid segments with `<acceptor> == B`, `<incarnation>` naming `B`'s current incarnation, and `<dialer> != B`. Otherwise `B` rejects with `NOT_FOUND`.
-   - `<protocol>` is recognized and matches what the listener expects. Otherwise `B` rejects with `UNSUPPORTED` or a protocol-mismatch application error code.
+   - The track name parses into five valid segments with `<acceptor> == B`, `<incarnation>` naming `B`'s current incarnation, and `<dialer> != B`. Otherwise `B` rejects with `NOT_FOUND` (`DOES_NOT_EXIST` in {{moqt}}).
+   - `<protocol>` is recognized and matches what the listener expects. Otherwise `B` rejects with `NOT_SUPPORTED` or a protocol-mismatch application error code.
    - `T` passes admission ([Replay Protection](#replay)). Otherwise `B` rejects with a non-retryable application error code.
-3. **Callback:** To accept, `B` sends `SUBSCRIBE` to `A`'s client namespace for the same track name `T`.
+3. **Callback:** To accept, `B` sends `SUBSCRIBE` (with `Start = None` / earliest object) to `A`'s client namespace for the same track name `T`.
    Because `A`'s advertisement can race with its dial across relays, `B` SHOULD wait for `A`'s client namespace to become advertised for as long as `A`'s `SUBSCRIBE` remains open.
-4. **Confirm:** `A` answers a subscription to `T` only while its dial of `T` is active, and rejects any other request with `NOT_FOUND`.
+4. **Confirm:** `A` answers a subscription to `T` only while its dial of `T` is active, and rejects any other request with `NOT_FOUND` (`DOES_NOT_EXIST` in {{moqt}}).
    Once the callback is answered, `B` knows the holder of publish authority for `A`'s client namespace actually dialed `B` with `<session>`, and `B` starts serving its half `T`, which answers `A`'s `SUBSCRIBE`.
 5. **Open:** Each endpoint writes to its own track as soon as it serves it, and reads from the peer's track once its subscription is answered.
 
-Each endpoint MUST open its half's first Group when it starts serving the half, before any application data and empty if it has none yet.
-A moq-lite publisher answers some subscriptions only once the Track holds a Group, so a half without one would leave the peer's subscription unanswered while each side waits for the other.
+Subscribing with `Start = None` (or earliest object in {{moqt}}) lets each side answer an empty Track immediately (`SUBSCRIBE_START(Empty)` in {{moql}}, `SUBSCRIBE_OK` in {{moqt}}) without writing a placeholder Group before application data arrives.
 
 ## Cancellation and Retries
 
@@ -238,7 +236,7 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 Group end marker:
 : A writer ends every Group with an empty Frame, its end marker, and writes no other empty Frame.
   The marker survives every hop, whereas a Group stream's own end does not distinguish a whole Group from a relay's partial copy in every version.
-  A Group that ends without its marker, and a Group ID skipped or dropped before the Track's end, are a connection reset.
+  A Group that ends without its marker, and a Group ID at or after the initial Group skipped or dropped before the Track's end, are a connection reset.
 
 Clean half-close (FIN):
 : To shut down its write half, an endpoint writes its current Group's end marker, ends the Group, and finishes the Track cleanly.
@@ -246,7 +244,7 @@ Clean half-close (FIN):
   The reverse half remains open.
 
 Abrupt reset (RST):
-: To reset the stream, an endpoint aborts its write Track with a non-retryable application error code (for example `0` for an unspecified reset).
+: To reset the stream, an endpoint aborts its write Track with a non-retryable application error code (in {{moql}}, codes `0x40` and above, e.g., `0x40` for an unspecified reset, never wire `0x0` which is retryable `INTERNAL_ERROR`; in {{moqt}}, `REQUEST_ERROR` with `Retry Interval = 0` for rejections).
   Any error on either half resets the entire byte stream: the endpoint aborts its own write half and reports a connection reset to both readers and writers.
   Dropping a byte stream before cleanly shutting down its write half MUST emit a reset rather than finishing the track.
 
@@ -262,8 +260,8 @@ If a relay reads an upstream Group stream at full speed into a large memory buff
 
 End-to-end backpressure emerges without wire changes when every relay along the path **paces** upstream reads against its fastest active reader:
 
-- Each hop stops reading from a Track's upstream Group streams once the Track's buffered bytes ahead of the fastest reader, summed across all its Groups, reach one pacing window (bounded by the transport's stream receive window).
-  Part of that window, and of the QUIC connection receive window, stays reserved for the earliest unread Group: the hop limits the stream credit it grants later Groups so their paused streams cannot hold the connection credit the earliest one needs, and later Groups delivered first cannot starve the one the reader is waiting on.
+- Each hop stops reading from an upstream Group stream once buffered bytes ahead of its fastest reader reach one pacing window (bounded by the transport's stream receive window).
+  To prevent paused Group streams from starving other streams of QUIC connection receive credit, the hop bounds the total connection credit held by paused streams (for example half of the connection receive window) and prioritizes the earliest unread Group so later Groups cannot starve the one the reader is waiting on.
 - For a 1-to-1 socket track there is only one reader, so "fastest reader" is that reader.
 - Backpressure therefore propagates hop by hop back to the sender, which pauses writes until the peer drains its stream.
 
@@ -277,8 +275,8 @@ A 1-to-1 byte stream never has mid-group joiners; keeping 32 MiB of already-deli
 To keep 1-to-1 flows lightweight without hurting media mid-group joins:
 
 - Relays SHOULD shed frames already consumed by all active readers when mid-group caching is not required, keeping only a flow-control window (for example 1 to 4 MiB) rather than the full media group cap.
-- Where a protocol supports per-track retention bounds (such as `MAX_CACHE_DURATION` in {{moqt}} or a per-track tail bound), byte-stream tracks SHOULD advertise the smallest retention compatible with their flow-control window.
-- Local writers SHOULD use a modest pacing window ahead of their reader (for example 1 to 2 MiB) rather than half of a 32 MiB media cache.
+- Byte-stream tracks MUST NOT set a time-based cache expiration (such as `Publisher Max Age` in {{moql}} or `MAX_CACHE_DURATION` in {{moqt}}), which would expire idle or slow-reader Groups; where a transport supports a per-track byte retention bound, tracks SHOULD request the smallest bound compatible with their flow-control window.
+- Local writers SHOULD use a modest pacing window ahead of their reader (for example 1 to 2 MiB) when configurable, rather than a large media cache window.
 
 ## Traversing Uncooperative Relays {#uncooperative}
 
@@ -292,7 +290,7 @@ The reader then sees a missing or truncated Group and resets the connection ([Ha
 ## Dead-Reader Detection
 
 If the peer stops reading (drops its subscription) without closing its write half, flow control stops advancing.
-A writer MUST monitor subscriber demand on its write track and treat the loss of all subscribers as a connection reset rather than blocking indefinitely.
+Once the peer's subscription has been established, a writer MUST monitor subscriber demand on its write track and treat the loss of all subscribers as a connection reset rather than blocking indefinitely.
 
 
 # Security Considerations {#security}

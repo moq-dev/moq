@@ -19,7 +19,8 @@ name: Nightly
 # link the FFI on every platform) and nothing notices until the tag is pushed.
 #
 # `audio-quality` is here because of what it measures. It plays twenty-eight rows of
-# audio in real time, a minute each, which no merge gate should carry, and every
+# audio in real time, a minute each, and four more of audio beside a video ladder
+# through a bloated link, which no merge gate should carry, and every
 # number it grades is a timing one that moves with whatever else the runner is
 # doing. A per-PR arm would fail on unrelated load often enough to be ignored;
 # nightly it competes with nothing, and a regression surfaces a day late against
@@ -78,7 +79,7 @@ on:
   workflow_dispatch:
     inputs:
       bench-base:
-        description: Revision the paired Rust benchmarks compare against; the run's own commit gives an A/A run. Empty is the previous scheduled Nightly's commit.
+        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled Nightly's commit.
         type: string
         default: ""
   schedule:
@@ -91,15 +92,21 @@ concurrency:
 jobs:
   features:
     uses: ./.github/workflows/features.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   ietf-conformance:
     uses: ./.github/workflows/ietf-conformance.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   quic-interop:
     uses: ./.github/workflows/quic-interop.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   runner-vm:
     uses: ./.github/workflows/runner-vm.yml
@@ -107,7 +114,9 @@ jobs:
   # The path-filtered gates the merge queue skips.
   x11:
     uses: ./.github/workflows/x11.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   android:
     uses: ./.github/workflows/android.yml
@@ -125,7 +134,9 @@ jobs:
   # otherwise (see RELEASE.md's Releases).
   api-diff:
     uses: ./.github/workflows/api-diff.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   # Each independent workload gets its own hour. Each benchmark group keeps one
   # build environment, so a benchmark reuses the dependencies its group already
@@ -138,13 +149,12 @@ jobs:
   nightly:
     name: Nightly (${{ matrix.name }})
     runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
     permissions:
       contents: read
       # Paired groups look up the previous scheduled Nightly's commit.
       actions: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +179,18 @@ jobs:
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
             paired: true
+          - name: moq-net session benchmarks
+            recipe: gh nightly rust-session
+            artifact: bench-rust-session
+            artifact-path: target/bench/nightly/rust-session
+            benchmark: true
+            paired: true
+          - name: moq-net track benchmarks
+            recipe: gh nightly rust-track
+            artifact: bench-rust-track
+            artifact-path: target/bench/nightly/rust-track
+            benchmark: true
+            paired: true
           - name: Rust shared bench targets
             recipe: gh nightly rust-shared
             artifact: bench-rust-shared
@@ -185,6 +207,12 @@ jobs:
             recipe: gh nightly rust-extra
             artifact: bench-rust-extra
             artifact-path: target/bench/nightly/rust-extra
+            benchmark: true
+            paired: true
+          - name: Rust standalone benchmarks
+            recipe: gh nightly rust-standalone
+            artifact: bench-rust-standalone
+            artifact-path: target/bench/nightly/rust-standalone
             benchmark: true
             paired: true
           - name: io_uring benchmarks
@@ -280,9 +308,6 @@ jobs:
       - name: Rust cache
         if: ${{ !matrix.uncached }}
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       # Inside the job's hour, so a workload that overruns fails the job, where the
       # failure-based triage sees it, instead of cancelling it, and later steps still run.
@@ -293,8 +318,6 @@ jobs:
         env:
           NEXTEST_PROFILE: default
           BENCH_BASE: ${{ matrix.paired && (inputs.bench-base || 'previous-nightly') || '' }}
-          # The previous Nightly's copy is the paired base's executables (see sh/gh/nightly.sh).
-          BENCH_BUILDS_ARTIFACT: ${{ matrix.paired && format('builds-{0}', matrix.artifact) || '' }}
           GH_TOKEN: ${{ matrix.paired && github.token || '' }}
 
       - name: Record benchmark outcome
@@ -309,16 +332,6 @@ jobs:
           path: ${{ matrix.artifact-path }}
           include-hidden-files: ${{ matrix.hidden-files || false }}
           retention-days: 45
-
-      # Only scheduled runs serve as a later run's base.
-      - name: Keep bench executables
-        if: ${{ matrix.paired && github.event_name == 'schedule' && !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: builds-${{ matrix.artifact }}
-          path: target/bench/builds
-          if-no-files-found: ignore
-          retention-days: 3
 
       # After the upload, so the benchmark site still records tonight's history and
       # publishes the comparison that failed this job before the alert links to it.
@@ -429,8 +442,9 @@ jobs:
   tests:
     name: Tests (${{ matrix.recipe }})
     runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: ${{ matrix.recipe == 'test steady' && 115 || 90 }}
     strategy:
       fail-fast: false
@@ -444,14 +458,15 @@ jobs:
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
-        # `test route-sweep` checks random lite-07 meshes against the route rules from a fresh seed; PRs run a fixed 8.
+        # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
         # It also runs the multicast router's ignored sweeps.
         # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
-        # `rs audio-devices` plays moq-audio's device tests into a private null sink.
+        # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
+        # captures system and application audio from a private PipeWire.
         # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
@@ -462,7 +477,7 @@ jobs:
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
-        recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
+        recipe: ["rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
           # control-message walks; too slow for the merge gate.
@@ -491,9 +506,6 @@ jobs:
       - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Install nightly Rust
         if: matrix.nightly
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -639,8 +651,9 @@ jobs:
   media-firefox:
     name: Media (firefox player)
     runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -652,9 +665,6 @@ jobs:
       - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Install publisher and player engines
         # Firefox loads libpulse at runtime; Playwright's engine dependencies omit it.
         run: |
@@ -679,7 +689,9 @@ jobs:
   # The only macOS and Windows coverage main gets; pushes to release run it too.
   platform:
     uses: ./.github/workflows/platform.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
     with:
       benchmarks: true
 
@@ -688,9 +700,11 @@ jobs:
   audio-quality:
     name: Audio quality
     runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    # Twenty-eight rows at a minute each, plus the relay, CLI, and shaper built from source.
+    permissions:
+      contents: read
+      id-token: write
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # shaper built from source.
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -703,9 +717,6 @@ jobs:
       - name: Rust cache
         id: setup
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       # Independent checks keep running after a failure; the job still finishes red.
       - name: WebSocket fallback startup benchmark
         run: nix develop --command just js qmux-bench
@@ -744,12 +755,21 @@ jobs:
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_KEEP: 1
-      # The native player's rows, graded but not enforced: an intermittent device
-      # stall voids about one AAC row in seven, which would fail most nights until
-      # it is fixed. Kept beside the browser run so its ceilings can be re-measured.
+      # The native player's rows, graded but not enforced until native congestion's
+      # A/V lag p95 and native Opus step's return to the clock hold their ceilings
+      # every night (budgets.json's note). Kept so its ceilings can be re-measured.
       - name: Native audio quality
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: nix develop --command just test audio-quality --runtimes native
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # Audio beside a video ladder through a bloated downlink, reporting only: these
+      # nights are what its budgets get measured from.
+      - name: A/V under bufferbloat
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --av --duration 85 --capture
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
@@ -772,9 +792,13 @@ jobs:
   video-quality:
     name: Video quality
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
     # The private corpus's read key lives in the `corpus` Environment, which admits only
     # `main`, so a dispatch on any other branch gets no key and leaves the private clips
-    # out. A job names one Environment, so this one reads the Rust cache without writing it.
+    # out. The corpus key is in this job's environment, so it reads the Rust cache without
+    # writing it, keeping what it restores out of a writer's reach.
     environment: ${{ github.ref == 'refs/heads/main' && 'corpus' || '' }}
     # About five CPU-minutes of encoding and scoring, plus the example built from source.
     timeout-minutes: 60
@@ -788,8 +812,6 @@ jobs:
         id: setup
         uses: ./.github/actions/rust-cache
         with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
           write: false
       # Proves the Environment's key reads the private bucket, whether or not a private
       # clip is listed yet.
@@ -957,12 +979,11 @@ jobs:
     # Measures what these release jobs upload rather than rebuilding it.
     needs: [release-py-ffi, release-shared-ffi, release-libmoq, release-c, release-moq-relay, release-moq-cli]
     runs-on: ubuntu-24.04-arm
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 120
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -971,9 +992,6 @@ jobs:
           filter: blob:none
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - name: Collect and compare sizes
         id: sizes
         run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
@@ -1022,6 +1040,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1032,8 +1051,6 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
         with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
           write: false
       - name: Check every package
         # exec, so a cancel reaches the dispatcher (see queue-build.yml).
@@ -1046,7 +1063,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:

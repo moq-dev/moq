@@ -65,6 +65,7 @@ FILES = {
                 criterion -p wild --bench decode
                 criterion -p media --bench decode
                 criterion -p wild --bench '*'
+                swole rooted --manifest-path "$root/rs/rooted/Cargo.toml" --benches
                 ;;
             js)
                 for benchmark in fills runner; do just js bench "$benchmark"; done
@@ -129,6 +130,11 @@ FILES = {
         name = "wild"
     """,
     "rs/wild/benches/any.rs": "",
+    "rs/rooted/Cargo.toml": """
+        [package]
+        name = "rooted"
+    """,
+    "rs/rooted/benches/all.rs": "",
     "rs/wild/benches/encode.rs": "",
     "rs/media/fuzz/fuzz_targets/frame.rs": "",
     "rs/media/fuzz/fuzz_targets/header.rs": "",

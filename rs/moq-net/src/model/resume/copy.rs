@@ -150,6 +150,7 @@ impl Copy {
 	pub(super) fn subscribe(
 		track: &track::Consumer,
 		reader: &Mirrored,
+		audience: Option<track::Audience>,
 		at: Span,
 		resolved: &BTreeMap<u64, Resolved>,
 	) -> Sub {
@@ -157,7 +158,8 @@ impl Copy {
 		// demand only once.
 		let mut wire = reader.wire(at.floor, at.end, resolved);
 		wire.resume = at.resume;
-		let pending = track.subscribe(wire);
+		let mut pending = track.subscribe(wire);
+		pending.seat(audience);
 		// Keyed by position as subscribed: the reader's own keys from then on.
 		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
 			let _ = pending.preferences().rekey(reader.ranges.keys().copied());

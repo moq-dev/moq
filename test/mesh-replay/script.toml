@@ -9,7 +9,8 @@ start = "old"
 # A cut or a crash lasts past the relays' 10s QUIC idle timeout, so each ends a session.
 down = "15s"
 # An event is over once no route or announce message moved for `quiet` and every
-# reader with a route is reading; one that takes longer than `settle` fails a reader.
+# reader with a route or a follow online is reading; one that takes longer than `settle`
+# fails a reader.
 quiet = "3s"
 settle = "60s"
 # A reader that read nothing for this long is unfed.
@@ -43,4 +44,5 @@ to = "old"
 check = "unfed"
 kind = "stuck"
 event = "roll"
+build = "old"
 quest = "/quest/m3/release/cut.md"
