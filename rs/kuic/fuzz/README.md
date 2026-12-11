@@ -73,6 +73,25 @@ symbol stripping. Prefix direct calls with
   rebinding to a new port. Its corpus is kept apart so the committed regressions
   replay as before.
 
+  An input starting with `kuic-paths` negotiates multipath at a path limit of three and
+  interleaves the ops above with paths the client opens from addresses of its own,
+  abandons by either end, RFC 10069 and path validation frames either end forges on any
+  path ID (from the address the other knows the path by, or a fresh one), acknowledgement
+  gaps a peer shapes, and a peer heard as not supporting `ACK_FREQUENCY`.
+
+  An input starting with `kuic-hostile` reads a mode byte (a path limit of 2, 3, 4, or 6,
+  connection IDs rotating on a lifetime, or honest) and may open the client's extra paths
+  first. It then mixes every op above, each decoded from a byte or two and weighted toward
+  the path lifecycle, with forged plain frames (ACK and PATH\_ACK with gaps and ECN counts,
+  `ACK_FREQUENCY`, `IMMEDIATE_ACK`, connection ID frames, `HANDSHAKE_DONE`), ACK ranges
+  piled up before a burst of client moves that each send the server one tiny packet while
+  it sends between moves, and local closes. Its honest mode keeps to what correct peers and
+  a lossy network do, with neither end timing out idle, and must end connected with every
+  stream byte read, but on a stream the reader evicted.
+
+  After every op of every run, no timer is stuck in the past (firing what is due arms a
+  later deadline), and each poll's transmit runs dry.
+
   Both sides run `fuzz::Plaintext`, crypto with no TLS and no packet protection, so a
   run skips the TLS handshake and a corrupted or injected packet decrypts and reaches
   the frame layer. Since such a packet can carry valid STREAM and DATAGRAM frames, the

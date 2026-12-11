@@ -6,7 +6,9 @@
 //! when an op says so. Both sides run [`Plaintext`] crypto, so the handshake is cheap and
 //! a corrupted or injected packet reaches the frame layer instead of failing to decrypt.
 //! The plain run negotiates multipath, and the paths' run opens and abandons extra paths, the
-//! client's each leaving from an address of its own.
+//! client's each leaving from an address of its own. The hostile run mixes every op with forged
+//! plain frames and rebinding bursts, or in its honest mode keeps to what correct peers and a
+//! lossy network do and checks every stream byte arrives.
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
@@ -19,9 +21,11 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::{Buf, Bytes, BytesMut};
 
 mod extensions;
+mod hostile;
 mod paths;
 
 pub(super) use extensions::PREFIX as EXTENSIONS;
+pub(super) use hostile::{HONEST, PREFIX as HOSTILE};
 pub(super) use paths::PREFIX as PATHS;
 
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
@@ -51,8 +55,17 @@ const MAX_WRITE: usize = 16 * 1024;
 /// Each side's connection receive window: four of the largest writes.
 const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 
-/// The paths each side keeps at once where it sets a path limit
+/// The paths each side keeps at once where it sets a path limit, unless the hostile run picks
+/// another
 const MAX_PATHS: u8 = 3;
+
+/// The most times one `poll` may call `transmit`, far past what the windows and pacer let a
+/// connection send at once, so one that never runs dry fails instead of spinning
+const MAX_TRANSMITS: usize = 4096;
+
+/// The most rounds of firing what is due that a side takes to catch up with the time: a probe
+/// timeout long past backs off a doubling at a time, up to 2^16 times its base
+const SETTLE_ROUNDS: usize = 64;
 
 /// Which run an input gets: from its prefix, and with the extensions from its mode byte
 #[derive(Clone, Copy)]
@@ -61,6 +74,12 @@ struct Variant {
 	extensions: bool,
 	/// Both ends set a path limit, so the connection moves to the many-path route
 	multipath: bool,
+	/// The path limit each end sets
+	max_paths: u8,
+	/// How long each connection ID either endpoint issues lives before it rotates
+	cid_lifetime: Option<Duration>,
+	/// Neither end times out idle, so a run of honest ops always ends connected
+	honest: bool,
 }
 
 impl Variant {
@@ -68,6 +87,9 @@ impl Variant {
 	const PLAIN: Self = Self {
 		extensions: false,
 		multipath: true,
+		max_paths: MAX_PATHS,
+		cid_lifetime: None,
+		honest: false,
 	};
 }
 
@@ -93,7 +115,11 @@ fn transport(side: Side, variant: Variant) -> transport::Config {
 			transport.receive_timestamps = std::num::NonZeroU32::new(16);
 		}
 	}
-	transport.max_paths = (variant.multipath || side.is_server()).then(|| std::num::NonZeroU8::new(MAX_PATHS).unwrap());
+	transport.max_paths =
+		(variant.multipath || side.is_server()).then(|| std::num::NonZeroU8::new(variant.max_paths).unwrap());
+	if variant.honest {
+		transport.idle_timeout = None;
+	}
 	transport
 }
 
@@ -264,6 +290,8 @@ struct Peer {
 	forged_streams: HashSet<StreamId>,
 	/// Payloads of the datagrams a tampered packet this side's connection took carried.
 	forged_datagrams: HashSet<Bytes>,
+	/// Streams this side's connection evicted to free a stuck window, whose rest never arrives.
+	evicted: HashSet<StreamId>,
 	/// Whether its connections negotiate multipath, so RFC 10069's frames decode once the
 	/// handshake completes
 	multipath: bool,
@@ -278,9 +306,15 @@ impl Peer {
 		});
 		// A fixed seed per side keeps connection IDs and packet number skips stable across
 		// runs; the reset and token keys still draw their own randomness.
+		let cid_generator = variant.cid_lifetime.map(|lifetime| -> endpoint::CidGenerator {
+			std::sync::Arc::new(move || {
+				Box::new(*crate::cid_generator::RandomConnectionIdGenerator::new(CID_LEN).set_lifetime(lifetime))
+			})
+		});
 		let endpoint = endpoint::Config {
 			server,
 			rng_seed: Some([side as u8; 32]),
+			cid_generator,
 			..Default::default()
 		};
 		Self {
@@ -298,6 +332,7 @@ impl Peer {
 			datagrams_received: HashSet::new(),
 			forged_streams: HashSet::new(),
 			forged_datagrams: HashSet::new(),
+			evicted: HashSet::new(),
 			multipath: variant.multipath,
 		}
 	}
@@ -369,6 +404,8 @@ struct Pair {
 	sent: HashMap<(Side, StreamId), Sent>,
 	/// What crosses between the sides.
 	wire: Wire,
+	/// The path limit each end sets
+	max_paths: u8,
 }
 
 /// Everything that watches the datagrams either side sends.
@@ -426,6 +463,7 @@ impl Pair {
 				ecn: variant.extensions,
 				mark_injected: variant.extensions && variant.multipath,
 			},
+			max_paths: variant.max_paths,
 		};
 
 		let mut config = Plaintext::client();
@@ -586,6 +624,7 @@ impl Pair {
 		}
 
 		let mut buf = Vec::new();
+		let mut transmits = 0;
 		loop {
 			let mut progress = false;
 			while let Some(event) = conn.poll_endpoint_events() {
@@ -596,6 +635,8 @@ impl Pair {
 			}
 			while let Some((transmit, local)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
+				transmits += 1;
+				assert!(transmits <= MAX_TRANSMITS, "{side:?}'s transmit never runs dry");
 				// A path the client opened leaves from an address of its own
 				let from = local.map_or(from, paths::path_addr);
 				wire.send(now, from, other, &buf[..transmit.size], transmit);
@@ -615,6 +656,30 @@ impl Pair {
 			}
 			let seq = check_datagram(&datagram, &other.datagrams_sent);
 			assert!(peer.datagrams_received.insert(seq), "datagram {seq} delivered twice");
+		}
+	}
+
+	/// Check neither side leaves a timer stuck in the past, which would spin a host's event loop:
+	/// firing what is due arms the next deadline later, so it catches up with the time
+	fn check_timers(&mut self) {
+		for side in [Side::Client, Side::Server] {
+			let mut last = None;
+			for round in 0.. {
+				let now = self.now;
+				let (peer, ..) = self.split(side);
+				let Some(timeout) = peer.conn.as_ref().and_then(|(_, conn)| conn.poll_timeout()) else {
+					break;
+				};
+				if timeout > now {
+					break;
+				}
+				assert!(
+					last.is_none_or(|last| timeout > last) && round < SETTLE_ROUNDS,
+					"{side:?}'s timer stuck at {timeout:?}, now {now:?}, after {round} rounds"
+				);
+				last = Some(timeout);
+				self.poll(side);
+			}
 		}
 	}
 
@@ -880,19 +945,25 @@ impl Pair {
 	/// Run out the network and every stream, accepting what is pending, and check all of it.
 	fn drain(&mut self) {
 		for _ in 0..ROUNDS {
-			self.flush();
-			for peer in [&mut self.client, &mut self.server] {
-				for uni in [false, true] {
-					while let Some(id) = peer.conn().and_then(|conn| conn.streams().accept(dir(uni))) {
-						peer.recv.push(id);
-					}
-				}
-				for id in peer.recv.clone() {
-					lease(peer, &self.sent, id, LeaseRead::release(1, usize::MAX));
+			self.drain_round();
+		}
+	}
+
+	/// One round of [`drain`](Self::drain): deliver what is in flight, read every stream, and
+	/// advance to the next timer
+	fn drain_round(&mut self) {
+		self.flush();
+		for peer in [&mut self.client, &mut self.server] {
+			for uni in [false, true] {
+				while let Some(id) = peer.conn().and_then(|conn| conn.streams().accept(dir(uni))) {
+					peer.recv.push(id);
 				}
 			}
-			self.tick();
+			for id in peer.recv.clone() {
+				lease(peer, &self.sent, id, LeaseRead::release(1, usize::MAX));
+			}
 		}
+		self.tick();
 	}
 }
 
@@ -947,6 +1018,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 			conn.recv_stream(id)
 				.stop(0u32.into())
 				.expect("an evicted stream stops once");
+			peer.evicted.insert(id);
 			return;
 		}
 		// Nothing was left before the reset, so the read freed the stream.
@@ -1032,6 +1104,9 @@ pub(super) fn connection_on_one_path(data: &[u8]) -> bool {
 
 /// [`connection`], negotiating multipath in the plain run when `plain_multipath`
 fn run(data: &[u8], plain_multipath: bool) -> bool {
+	if let Some(data) = data.strip_prefix(HOSTILE) {
+		return hostile::run(data);
+	}
 	let extended = data.strip_prefix(EXTENSIONS);
 	let paths = data.strip_prefix(PATHS);
 	let mut u = Unstructured::new(extended.or(paths).unwrap_or(data));
@@ -1042,6 +1117,7 @@ fn run(data: &[u8], plain_multipath: bool) -> bool {
 			Some(mode) => mode & MULTIPATH_MODE != 0,
 			None => paths.is_some() || (extended.is_none() && plain_multipath),
 		},
+		..Variant::PLAIN
 	});
 	if let Some(mode) = mode
 		&& mode & 4 != 0
@@ -1069,11 +1145,13 @@ fn run(data: &[u8], plain_multipath: bool) -> bool {
 		}
 		pair.check_leases();
 		paths::check(&mut pair);
+		pair.check_timers();
 	}
 
 	pair.drain();
 	pair.check_leases();
 	paths::check(&mut pair);
+	pair.check_timers();
 	true
 }
 

@@ -12,8 +12,11 @@ pub(in crate::fuzz) const PREFIX: &[u8] = b"kuic-paths";
 /// a peer or a rebinding client takes
 const FIRST_PORT: u16 = 5000;
 
+/// The most local ends a client's paths leave from, past the largest path limit a run sets
+const MAX_LOCALS: u16 = 8;
+
 #[derive(Arbitrary, Debug)]
-enum Op {
+pub(super) enum Op {
 	/// The client opens a path from the local end `local` wraps to
 	OpenPath { local: u8 },
 	/// Abandon the path whose ID `path` wraps to, among those `who` still holds
@@ -43,7 +46,7 @@ const MAX_FORGED: usize = 16;
 /// three and a few beyond: open, abandoned, freed, never opened, or never allowed; or path
 /// validation's frames, several challenges to a packet
 #[derive(Arbitrary, Debug)]
-enum Forged {
+pub(super) enum Forged {
 	/// Up to four PATH_CHALLENGEs in a row
 	Challenges {
 		token: u8,
@@ -89,7 +92,7 @@ enum Forged {
 }
 
 impl Forged {
-	fn encode(&self, buf: &mut Vec<u8>) {
+	pub(super) fn encode(&self, buf: &mut Vec<u8>) {
 		let id = |path: u8| path::Id(u32::from(path % 8));
 		match *self {
 			Self::Challenges { token, count } => {
@@ -153,14 +156,20 @@ pub(super) fn path_addr(local: path::Local) -> SocketAddr {
 
 /// Whether `addr` is one an extra path of the client leaves from
 pub(super) fn is_path_addr(addr: SocketAddr) -> bool {
-	(FIRST_PORT + 1..=FIRST_PORT + u16::from(MAX_PATHS)).contains(&addr.port())
+	(FIRST_PORT + 1..=FIRST_PORT + MAX_LOCALS).contains(&addr.port())
 }
 
 pub(super) fn apply(pair: &mut Pair, input: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+	perform(pair, Op::arbitrary(input)?);
+	Ok(())
+}
+
+/// Apply one op, then let both sides react
+pub(super) fn perform(pair: &mut Pair, op: Op) {
 	let now = pair.now;
-	match Op::arbitrary(input)? {
+	match op {
 		Op::OpenPath { local } => {
-			let open = path::Open::new(path::Local(u32::from(local % MAX_PATHS) + 1), pair.server.addr);
+			let open = path::Open::new(path::Local(u32::from(local % pair.max_paths) + 1), pair.server.addr);
 			if let Some(conn) = pair.client.conn() {
 				let _ = conn.open_path(now, open);
 			}
@@ -198,12 +207,11 @@ pub(super) fn apply(pair: &mut Pair, input: &mut Unstructured<'_>) -> arbitrary:
 	}
 	pair.poll(Side::Client);
 	pair.poll(Side::Server);
-	Ok(())
 }
 
 /// The client address a forged packet that `moved` comes from, apart from every address the
 /// client's own paths leave from
-fn moved_addr(moved: u8) -> SocketAddr {
+pub(super) fn moved_addr(moved: u8) -> SocketAddr {
 	SocketAddr::new(Ipv6Addr::LOCALHOST.into(), FIRST_PORT + 64 + u16::from(moved % 8))
 }
 
@@ -222,7 +230,7 @@ fn forge(pair: &mut Pair, who: Who, on: u8, frames: &[Forged]) {
 /// those it holds a connection ID of the other's for, and queue toward the other side those
 /// `delivered` picks by index: from the address the other knows that path by, or for the client
 /// with `moved`, a fresh one
-fn forge_packets(
+pub(super) fn forge_packets(
 	pair: &mut Pair,
 	who: Who,
 	on: u8,
@@ -273,7 +281,7 @@ pub(super) fn check(pair: &mut Pair) {
 			continue;
 		};
 		let paths = conn.paths();
-		assert!(paths.len() <= usize::from(MAX_PATHS), "{} paths held", paths.len());
+		assert!(paths.len() <= usize::from(pair.max_paths), "{} paths held", paths.len());
 		for &id in &paths {
 			assert!(conn.path_state(id).is_some(), "{id} held without a state");
 			assert!(conn.path_stats(id).is_some(), "{id} held without stats");
@@ -297,10 +305,7 @@ mod tests {
 	/// frees it at both, so the ops reach the path lifecycle rather than a refusal
 	#[test]
 	fn second_path_opens_and_frees() {
-		let mut pair = Pair::with_variant(Variant {
-			extensions: false,
-			multipath: true,
-		});
+		let mut pair = Pair::with_variant(Variant::PLAIN);
 		assert!(pair.handshake());
 		pair.drain();
 
@@ -329,10 +334,7 @@ mod tests {
 	/// unremarked, and a PATH_ACK of a packet path 0 never sent closes the connection
 	#[test]
 	fn forged_frames_reach_the_peer() {
-		let mut pair = Pair::with_variant(Variant {
-			extensions: false,
-			multipath: true,
-		});
+		let mut pair = Pair::with_variant(Variant::PLAIN);
 		assert!(pair.handshake());
 		pair.drain();
 		let open = path::Open::new(path::Local(1), pair.server.addr);

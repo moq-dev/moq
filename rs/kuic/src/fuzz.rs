@@ -452,6 +452,14 @@ pub fn seeds() -> Vec<Seed> {
 					target,
 					data: [connection::PATHS, &data].concat(),
 				});
+				// The hostile run at whatever its noise drew for the mode, and honest
+				seeds.push(Seed {
+					target,
+					data: [connection::HOSTILE, &data].concat(),
+				});
+				let mut honest = [connection::HOSTILE, &data].concat();
+				honest[connection::HOSTILE.len()] |= connection::HONEST;
+				seeds.push(Seed { target, data: honest });
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -602,6 +610,7 @@ mod tests {
 				if *name == "connection"
 					&& !data.starts_with(connection::EXTENSIONS)
 					&& !data.starts_with(connection::PATHS)
+					&& !data.starts_with(connection::HOSTILE)
 				{
 					connection::connection_on_one_path(&data);
 				}
