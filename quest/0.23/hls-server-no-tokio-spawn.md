@@ -24,5 +24,4 @@ Public API: breaking (`moq_hls::Server::new` returns `(Server, Driver)` instead 
 ## Related
 
 - [Spawn audit](/quest/m3/spawn-audit.md) - 2026-11-08 settlement superseded here for `moq_hls::Server`
-- [HLS lazy takeover broadcaster](/quest/0.22.x/hls-lazy-takeover-broadcaster.md) - touches `Follow::poll` / `Inner::serve`
 - [HLS follow once](/quest/m4/hls-follow-once.md) - sibling `moq_hls::Server` work

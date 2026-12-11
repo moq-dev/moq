@@ -50,6 +50,23 @@ jobs:
           persist-credentials: false
           # Full history for the dispatcher's base comparison.
           fetch-depth: 0
+          # The cleanup below keeps the runner's dependency and build caches,
+          # which checkout's own `git clean -ffdx` would delete every group.
+          clean: false
+
+      # Everything a previous group left goes, as with a fresh clone, except
+      # caches whose own tools notice a stale input: installs carry a fingerprint
+      # of their lockfiles (sh/js/install.py's stamp, js/libav/dist among its
+      # outputs; uv's .venv; Gradle's project cache), and Cargo's build trees
+      # track their sources and toolchain. Package builds' js/*/dist goes: a
+      # build recreates only the packages it selects, and a check must not
+      # resolve a stale one from another tree. So do the CMake trees, whose
+      # cache keeps the Nix store paths of the last toolchain it found.
+      - name: Clean the checkout
+        run: >-
+          git clean -ffdx
+          -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle
+          -e /demo/carla/bridge/target -e /target
 
       # Uses the shared remote mbx cache the runner's unit exports
       # (kixel-ai/dotfiles' ci-slot/), without B2 credentials. The runner also

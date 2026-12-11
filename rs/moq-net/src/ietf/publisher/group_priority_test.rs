@@ -1106,11 +1106,12 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	// Let it run until it blocks on the rest of the frame.
 	assert!(futures::poll!(serving.as_mut()).is_pending());
 
-	let Ok(mut open) = gate.write() else {
-		panic!("transport gate closed");
-	};
-	*open = false;
-	drop(open);
+	{
+		let Ok(mut open) = gate.write() else {
+			panic!("transport gate closed");
+		};
+		*open = false;
+	}
 	frame.write(b"b".as_slice()).unwrap();
 	frame.finish().unwrap().finish().unwrap();
 	assert!(
