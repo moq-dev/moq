@@ -48,6 +48,15 @@
 //! one small frame per track per tick. Throughput counts tracks, so a flat
 //! items/s across a sweep means the cost per track stays constant.
 //!
+//! `session_high_streams` holds 1,000 to 10,000 moq-lite-07 tracks on one viewer session,
+//! [`DENSE_TRACKS`] per broadcast, and times a tick where 1% or 10% of them each deliver a
+//! `moq-json` snapshot, deflated and plain: a per-update cost that grows with the idle
+//! subscriptions beside it shows as a slope over `tracks`. Every snapshot is checked whole.
+//! `session_reconnect_storm` connects a fresh session to a relay whose 1,000 to 10,000 tracks a
+//! resident viewer keeps live, subscribes to every one in one burst, and reads each track's
+//! first snapshot; the session stays held until after the call, so `retained_bytes` per item
+//! is the heap one subscribed track costs.
+//!
 //! `session_idle` times one second of idle viewer sessions, swept over sessions.
 //! Sweep held consumers per session too: only held consumers request PROBE or transport estimates.
 //! Nothing else happens, so it measures the sessions' own work. Paused time skips waiting.
@@ -2469,6 +2478,337 @@ pub(crate) fn withdraw<B: Backend>(mut fixture: Running<Withdrawing<B>>) -> Runn
 	fixture
 }
 
+/// The version the high stream-count sweeps run on: the lite draft whose one session carries
+/// every subscription, and every group, as a stream of its own.
+const DENSE_VERSION: &str = "moq-lite-07";
+
+/// Tracks per broadcast in the high stream-count sweeps, about what a stats broadcast holds.
+const DENSE_TRACKS: usize = 25;
+
+/// Distinct snapshots a dense track cycles through by group start, so a crossed, stale, or
+/// corrupt delivery fails.
+const SNAPSHOTS: usize = 16;
+
+/// `moq-json` snapshot frames: with deltas off, each frame is the whole value as JSON, here a
+/// telemetry document of about 1 KiB whose repeated keys a deflated track squeezes.
+fn snapshots() -> Vec<Bytes> {
+	(0..SNAPSHOTS)
+		.map(|i| {
+			let peers: Vec<_> = (0..8)
+				.map(|peer| {
+					serde_json::json!({
+						"peer": format!("relay-{peer}.example"),
+						"rtt_us": 12_000 + 97 * peer + i,
+						"bytes_sent": 1_000_000 * (i + 1) + peer,
+						"bytes_received": 750_000 * (i + 1) + peer,
+						"subscriptions": 40 + peer,
+					})
+				})
+				.collect();
+			let value = serde_json::json!({
+				"node": "relay-0.example",
+				"version": i,
+				"sessions": { "open": 1_000 + i, "closed": 37 * i },
+				"peers": peers,
+			});
+			Bytes::from(serde_json::to_vec(&value).unwrap())
+		})
+		.collect()
+}
+
+/// Write the next single-frame group on `track`, carrying the snapshot its start picks.
+fn write_snapshot(track: &track::Producer, snapshots: &[Bytes]) {
+	let key = track.largest().map_or(0, |largest| largest.group + 1);
+	append_next(track, &snapshots[key as usize % SNAPSHOTS])
+		.finish()
+		.unwrap();
+}
+
+/// Read the next group on `subscriber`, asserting it holds exactly the snapshot its start picks.
+async fn read_snapshot(subscriber: &mut track::Subscriber, snapshots: &[Bytes]) {
+	let mut group = subscriber.recv_group().await.unwrap().expect("track ended");
+	let frame = group.read_frame().await.unwrap().expect("a snapshot frame");
+	assert_eq!(frame.payload, snapshots[group.start as usize % SNAPSHOTS]);
+	assert!(
+		group.read_frame().await.unwrap().is_none(),
+		"one frame per snapshot group"
+	);
+}
+
+/// One relay with a publisher session announcing `tracks` tracks, [`DENSE_TRACKS`] per
+/// broadcast, each holding one snapshot group.
+struct Dense<B: Backend> {
+	cluster: Cluster<B>,
+	paths: Vec<String>,
+	names: Vec<String>,
+	tracks: Vec<track::Producer>,
+	_broadcasts: Vec<origin::Route>,
+	snapshots: Vec<Bytes>,
+	cache_now: moq_net::clock::Instant,
+}
+
+impl<B: Backend> Dense<B> {
+	async fn new(tracks: usize, compress: bool) -> Self {
+		assert_eq!(tracks % DENSE_TRACKS, 0, "whole broadcasts only");
+		let shape = Shape {
+			publishers: 0,
+			viewers: 0,
+			..Shape::BASE
+		};
+		// Expiry-only pools: a tick between calls expires history, so no capacity sheds an
+		// unread snapshot.
+		let mut cluster = Cluster::<B>::new(DENSE_VERSION, shape, true).await;
+		let (origin, pool) = cluster.origin(CLIENT_CACHE);
+		cluster.pools.push(pool);
+
+		let compression = match compress {
+			true => track::Compression::Deflate,
+			false => track::Compression::None,
+		};
+		let snapshots = snapshots();
+		let names: Vec<_> = (0..DENSE_TRACKS).map(|track| format!("stat{track}")).collect();
+		let mut paths = Vec::new();
+		let mut producers = Vec::new();
+		let mut broadcasts = Vec::new();
+		for broadcast in 0..tracks / DENSE_TRACKS {
+			let route = origin.route(path(broadcast), origin::RouteOptions::default()).unwrap();
+			for name in &names {
+				let track = route
+					.broadcast()
+					.create_track(name.as_str(), timed().with_compression(compression))
+					.unwrap();
+				write_snapshot(&track, &snapshots);
+				producers.push(track);
+			}
+			paths.push(path(broadcast));
+			broadcasts.push(route);
+		}
+
+		let mut options = MockConnectOptions::new(cluster.version);
+		options.client_publish = Some(origin.consume());
+		options.server_subscribe = Some(B::origin(&cluster.relays[0]).clone());
+		let pair = B::connect(options, &cluster.relays[0], false).await;
+		cluster._pairs.push(pair);
+		cluster.origins.push(origin);
+
+		Self {
+			cluster,
+			paths,
+			names,
+			tracks: producers,
+			_broadcasts: broadcasts,
+			snapshots,
+			cache_now: moq_net::clock::Instant::now(),
+		}
+	}
+
+	/// Connect a viewer to the relay subscribed to every track, in [`Self::tracks`] order.
+	async fn viewer(&mut self) -> Viewer {
+		let mut viewer = self.cluster.join(0, false).await;
+		for path in &self.paths {
+			viewer.watch(path, &self.names, None).await;
+		}
+		viewer
+	}
+
+	/// Expire every cached group older than the window, outside timing.
+	fn tick<'a>(&mut self, viewers: impl IntoIterator<Item = &'a Viewer>) {
+		self.cache_now = self.cache_now.saturating_add(cache::DEFAULT_EXPIRY);
+		let viewers = viewers.into_iter().map(|viewer| &viewer.pool);
+		for pool in self.cluster.pools.iter().chain(viewers) {
+			pool.poll(self.cache_now, &kio::Waiter::noop());
+		}
+	}
+}
+
+/// One high stream-count case: tracks on one viewer session, the percent of them updating
+/// each tick, and whether the tracks deflate their snapshots.
+#[derive(Clone, Copy)]
+pub(crate) struct Sparse {
+	tracks: usize,
+	percent: usize,
+	compress: bool,
+}
+
+impl Sparse {
+	/// Tracks updated, and so snapshots delivered, per tick.
+	pub(crate) fn updated(self) -> usize {
+		self.tracks * self.percent / 100
+	}
+}
+
+impl fmt::Display for Sparse {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(
+			f,
+			"{DENSE_VERSION}/tracks={}/update={}%/{}",
+			self.tracks,
+			self.percent,
+			if self.compress { "deflate" } else { "plain" }
+		)
+	}
+}
+
+/// Tracks on one session against the share of them updating each tick, deflated and plain: a
+/// cost per update that grows with the idle tracks beside it shows as a slope over `tracks`.
+pub(crate) fn high_streams() -> Vec<Sparse> {
+	let mut cases = Vec::new();
+	for compress in [true, false] {
+		for tracks in [1_000, 4_000, 10_000] {
+			for percent in [1, 10] {
+				cases.push(Sparse {
+					tracks,
+					percent,
+					compress,
+				});
+			}
+		}
+	}
+	cases
+}
+
+/// A viewer session subscribed to every track of a [`Dense`] relay.
+pub(crate) struct SparseRoom<B: Backend> {
+	dense: Dense<B>,
+	viewer: Viewer,
+	updated: usize,
+	/// The first track the next tick updates, so every track takes its turn.
+	next: usize,
+}
+
+impl<B: Backend> SparseRoom<B> {
+	/// One tick: the next `updated` tracks each write a snapshot group and the viewer reads it.
+	async fn round(&mut self) {
+		let total = self.dense.tracks.len();
+		let turn = || (0..self.updated).map(|i| (self.next + i) % total);
+		for track in turn() {
+			write_snapshot(&self.dense.tracks[track], &self.dense.snapshots);
+		}
+		for track in turn() {
+			read_snapshot(&mut self.viewer.subscribers[track], &self.dense.snapshots).await;
+		}
+		self.next = (self.next + self.updated) % total;
+	}
+}
+
+pub(crate) fn sparse<B: Backend>(case: Sparse) -> Running<SparseRoom<B>> {
+	Running::retired(runtime(), async move {
+		let mut dense = Dense::<B>::new(case.tracks, case.compress).await;
+		let mut viewer = dense.viewer().await;
+		for (subscriber, _) in viewer.subscribers.iter_mut().zip(&dense.tracks) {
+			read_snapshot(subscriber, &dense.snapshots).await;
+		}
+		SparseRoom {
+			dense,
+			viewer,
+			updated: case.updated(),
+			next: 0,
+		}
+	})
+}
+
+pub(crate) fn sparse_tick<B: Backend>(room: &mut Running<SparseRoom<B>>) {
+	let (runtime, room) = room.parts();
+	let _context = runtime.enter();
+	room.dense.tick([&room.viewer]);
+}
+
+pub(crate) fn sparse_round<B: Backend>(room: &mut Running<SparseRoom<B>>) {
+	let (runtime, room) = room.parts();
+	runtime.block_on(room.round());
+}
+
+/// One reconnect storm: the live tracks a fresh session subscribes to at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Storm {
+	tracks: usize,
+}
+
+impl Storm {
+	pub(crate) fn tracks(self) -> usize {
+		self.tracks
+	}
+}
+
+impl fmt::Display for Storm {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{DENSE_VERSION}/tracks={}", self.tracks)
+	}
+}
+
+pub(crate) fn reconnect_storms() -> Vec<Storm> {
+	[1_000, 4_000, 10_000].map(|tracks| Storm { tracks }).into()
+}
+
+/// A [`Dense`] relay whose tracks a resident viewer keeps live, so a reconnecting session
+/// finds each one subscribed upstream and its latest snapshot cached.
+pub(crate) struct Storming<B: Backend> {
+	dense: Dense<B>,
+	_resident: Viewer,
+	/// The session the last storm connected, left after the measurement, so `retained_bytes`
+	/// counts what it holds per subscribed track.
+	joined: Option<Viewer>,
+}
+
+pub(crate) fn storming<B: Backend>(case: Storm) -> Running<Storming<B>> {
+	Running::retired(runtime(), async move {
+		let mut dense = Dense::<B>::new(case.tracks, false).await;
+		let mut resident = dense.viewer().await;
+		for subscriber in &mut resident.subscribers {
+			read_snapshot(subscriber, &dense.snapshots).await;
+		}
+		Storming {
+			dense,
+			_resident: resident,
+			joined: None,
+		}
+	})
+}
+
+/// Connect a fresh session, subscribe to every track in one burst, and read each track's
+/// first delivered snapshot.
+pub(crate) fn storm<B: Backend>(fixture: &mut Running<Storming<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	let viewer = runtime.block_on(async {
+		let dense = &mut fixture.dense;
+		let mut viewer = dense.cluster.join(0, false).await;
+		let origin = viewer.origin.consume();
+		let broadcasts = futures::future::join_all(dense.paths.iter().map(|path| {
+			let mut follow = origin.follow(path, None).unwrap();
+			async move { follow.available().await.unwrap().unwrap() }
+		}))
+		.await;
+		let subscribes = broadcasts.iter().flat_map(|broadcast| {
+			dense
+				.names
+				.iter()
+				.map(|name| broadcast.track(name.as_str()).unwrap().subscribe(None))
+		});
+		viewer.subscribers = futures::future::try_join_all(subscribes).await.unwrap();
+		futures::future::join_all(
+			viewer
+				.subscribers
+				.iter_mut()
+				.map(|subscriber| read_snapshot(subscriber, &dense.snapshots)),
+		)
+		.await;
+		viewer
+	});
+	fixture.joined = Some(viewer);
+}
+
+/// Teardown is a leaving session's cost, and expiry the cache's, neither a storm's.
+pub(crate) fn unstorm<B: Backend>(fixture: &mut Running<Storming<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	let joined = fixture.joined.take();
+	runtime.block_on(async {
+		drop(joined);
+		tokio::task::yield_now().await;
+	});
+	let _context = runtime.enter();
+	fixture.dense.tick([]);
+}
+
 /// Stamp the scenarios both the model and the relay run as benchmarks on `$backend`, a
 /// [`Backend`] in scope where this expands.
 macro_rules! benches {
@@ -2508,6 +2848,26 @@ macro_rules! benches {
 		$crate::session::benches!(@dash $backend, session_dash_projects, dash_projects);
 		$crate::session::benches!(@dash $backend, session_dash_tracks, dash_tracks);
 		$crate::session::benches!(@dash $backend, session_dash_relays, dash_relays);
+
+		#[swole::bench(
+			args = $crate::session::high_streams(),
+			setup = $crate::session::sparse::<$backend>,
+			before = $crate::session::sparse_tick::<$backend>,
+			items = $crate::session::Sparse::updated
+		)]
+		fn session_high_streams(room: &mut $crate::session::Running<$crate::session::SparseRoom<$backend>>) {
+			$crate::session::sparse_round(room);
+		}
+
+		#[swole::bench(
+			args = $crate::session::reconnect_storms(),
+			setup = $crate::session::storming::<$backend>,
+			after = $crate::session::unstorm::<$backend>,
+			items = $crate::session::Storm::tracks
+		)]
+		fn session_reconnect_storm(fixture: &mut $crate::session::Running<$crate::session::Storming<$backend>>) {
+			$crate::session::storm(fixture);
+		}
 
 		#[swole::bench(
 			args = $crate::session::withdrawals(),
