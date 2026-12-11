@@ -361,8 +361,7 @@ case "$action" in
         # mode during `lint` instead of linked here.
         required=$(
             set -e
-            packages=ALL
-            required_features "" tests
+            packages=ALL required_features "" tests
         )
         for feature in $required; do
             [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
