@@ -636,6 +636,13 @@
 
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 
+          # The runner VM's NixOS tests boot QEMU guests and build a repart image,
+          # which need KVM and user namespaces. runner-vm.yml builds them, so
+          # `nix flake check` stays fast and runs on any Linux builder.
+          runner-vm = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+            import ./nix/runner/checks.nix { inherit pkgs; }
+          );
+
           # Nightly `just test route-proof` type-checks the route rule's convergence
           # proof. Its own Agda pin, so neither the dev shell nor `nix flake check`
           # fetches it.
@@ -877,9 +884,10 @@
               touch "$out"
             '';
         }
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") (
-          import ./nix/runner/checks.nix { inherit pkgs; }
-        );
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # Pure NixOS module evaluation; the VM tests are legacyPackages.runner-vm.
+          github-runner-vm-config = import ./nix/runner/config-test.nix { inherit pkgs; };
+        };
       }
     );
 }

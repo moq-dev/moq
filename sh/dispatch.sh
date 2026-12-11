@@ -65,7 +65,7 @@ else
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
-    if grep -qE '^(justfile|sh/(dispatch|changed|kvm)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         echo "$action: root orchestration changed; running everything." >&2
         all=1
     fi
@@ -155,7 +155,7 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # which sh/rs/reads.sh lists and select.test.py holds this scope to, come
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
-module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
+module rs '^(\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
@@ -283,7 +283,7 @@ module gh '' \
 # picks for it; Nightly's full gate runs them all whatever changed. Locally,
 # a run of every test is quest.toml's tooling task, and a diff's own picks,
 # which depend on the diff rather than on files a task can name, are a memo.
-module tooling '^(quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+module tooling '^(quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
@@ -582,34 +582,9 @@ step() {
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:obs_compile) run just obs compile ;;
         check:flake)
-            if [[ -z "${CI_STRICT:-}" && "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]]; then
-                # Repart creates its namespace as a Nix builder, whose policy can
-                # differ from this shell's. A fresh name prevents cached success.
-                read -r nonce </proc/sys/kernel/random/uuid
-                if ! run bash sh/local.sh nix build --impure --file nix/runner/userns-probe.nix \
-                    --argstr nonce "$nonce" --no-link --builders '' --max-jobs 1 --print-build-logs >"$logs/flake.probe" 2>&1; then
-                    mapfile -t result <"$logs/flake.probe"
-                    printf '%s\n' "${result[@]}" >&2
-                    [[ "${result[*]}" == *MOQ_USERNS_UNAVAILABLE* ]] || return 1
-                    echo "$action: skipping flake; the local Nix builder cannot create user namespaces" >&2
-                    return 77
-                fi
-            fi
-            # Without KVM, QEMU falls back to emulation and the VM tests time
-            # out long after. Refuse rather than skip, so a local gate never
-            # reads as passing without them.
-            if [[ "$OSTYPE" == linux* && "$HOSTTYPE" == x86_64 ]] && ! run bash sh/kvm.sh; then
-                echo "$action: flake's NixOS VM tests need KVM, but /dev/kvm is missing; run them on a KVM host, as CI does" >&2
-                return 1
-            fi
-            # 77 marks the probe's skip, so the check's own 77 is a failure.
-            # Full build logs name a failing VM subtest; Nix otherwise keeps
-            # only the last 25 lines, which are QEMU's cleanup.
-            run bash sh/local.sh nix flake check --print-build-logs || {
-                local status=$?
-                [[ -n "${CI_STRICT:-}" ]] || ((status != 77)) || status=1
-                return "$status"
-            }
+            # Full build logs name a failing check; Nix otherwise keeps only
+            # the last 25 lines.
+            run bash sh/local.sh nix flake check --print-build-logs
             ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
         check:biome)
@@ -850,11 +825,6 @@ run_lane() {
             status=$?
             set -e
             ! github || echo "::endgroup::"
-            if ((status == 77)) && [[ "$module" == flake && -z "${CI_STRICT:-}" ]]; then
-                record skipped
-                current=
-                break
-            fi
             if ((status)); then
                 [[ -z "$memo_dir" || ! -v "memo[$module]" ]] || rm -f "$memo_dir/$phase-$module"
                 record failed

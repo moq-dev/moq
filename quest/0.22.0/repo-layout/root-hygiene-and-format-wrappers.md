@@ -22,7 +22,3 @@ Steps:
 - Run `just ci`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Adopt quest.toml content-addressed task graph for non-Rust checks](/quest/0.22.0/quest-task-cache.md) - owns the per-tool lint/format tasks that replace zero-behavior wrapper scripts
