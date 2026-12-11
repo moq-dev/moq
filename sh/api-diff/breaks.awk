@@ -9,14 +9,15 @@
 # TypeScript property (`name?: T`) adds, since no caller must pass it. For JS, so
 # does a new declaration in a namespace, a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
-# in a zod object. For FFI, so does a method of a UniFFI object, since no one
-# implements its bindings by hand, other than one UniFFI derives from a Rust trait
-# (`eq`, `hash`, `to_string`, ...), which becomes a protocol conformance or dunder
-# method in the bindings. A foreign trait's method breaks: users implement it, and
-# UniFFI declares it `virtual` on a line of its own. A new overload of a function
-# the baseline declares in the same namespace breaks, since `Parameters` and
-# `ReturnType` read the last one. Every other added line breaks, such as a required
-# property of an interface or a C struct field, function pointers included.
+# in a zod object. A new overload of a JS function the baseline declares in the
+# same namespace breaks, since `Parameters` and `ReturnType` read the last one. For
+# FFI, a method of a UniFFI object adds, since no one implements its bindings by
+# hand, other than one UniFFI derives from a Rust trait (`eq`, `hash`, `to_string`,
+# ...), which becomes a protocol conformance or dunder method in the bindings. A
+# foreign trait's method breaks, since users implement it: UniFFI declares it pure
+# `virtual`, a bare `virtual` line plus one ending `= 0;`. Every other added line
+# breaks, such as a required property of an interface or a C struct field, function
+# pointers included.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
