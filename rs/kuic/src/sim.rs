@@ -3,8 +3,8 @@
 //!
 //! The crate's own tests drive two endpoints across a [`Link`] each way, and drivers that
 //! run QUIC on kio's simulator with no sockets use it too. [`Rules`] checks what crosses it
-//! against QUIC's rules. [`Clock`] gives a driver that hands endpoints explicit instants the
-//! wall time to match. It tracks the crate's internals, so it can change in any release.
+//! against QUIC's rules. With the `fuzz` feature, `Clock` gives a driver that hands endpoints explicit
+//! instants the wall time to match. It tracks the crate's internals, so it can change in any release.
 
 use rand::{RngExt, rngs::StdRng};
 
@@ -16,12 +16,16 @@ pub use rules::{Rules, Violation};
 
 /// The ambient clock for a driver that hands endpoints explicit instants, so the wall time they
 /// stamp and check tokens with moves with those instants rather than with the host's.
+///
+/// Only [`kio::clock::now`] and [`kio::clock::wall`] follow it; [`kio::clock::origin`] does not.
+#[cfg(any(test, feature = "fuzz"))]
 pub struct Clock {
 	deadlines: kio::clock::Deadlines,
 	/// The instant the wall time reads [`kio::clock::Manual::WALL_START`] at
 	epoch: Instant,
 }
 
+#[cfg(any(test, feature = "fuzz"))]
 thread_local! {
 	/// The manual clock every [`Clock`] on the thread sets the wall time of as it enters, so a
 	/// driver making a clock per run, as a fuzz target does, installs one per thread rather than
@@ -32,6 +36,7 @@ thread_local! {
 	};
 }
 
+#[cfg(any(test, feature = "fuzz"))]
 impl Clock {
 	/// A clock at `now`, whose wall time reads [`kio::clock::Manual::WALL_START`] there.
 	pub fn new(now: Instant) -> Self {
@@ -43,19 +48,37 @@ impl Clock {
 		Self { deadlines, epoch: now }
 	}
 
-	/// The latest instant entered.
-	pub fn now(&self) -> Instant {
-		self.deadlines.now()
-	}
-
 	/// Move to `now`, or stay if it is earlier, and make this the thread's ambient clock until the
 	/// guard drops.
-	pub fn enter(&self, now: Instant) -> kio::clock::Entered {
+	pub fn enter(&self, now: Instant) -> Entered {
 		let now = now.max(self.deadlines.now());
 		self.deadlines.advance(now);
 		let wall = kio::clock::Manual::WALL_START.saturating_add(now.saturating_duration_since(self.epoch));
-		WALL.with(|(_, installed)| installed.step_wall(wall));
-		self.deadlines.enter()
+		let previous = WALL.with(|(_, installed)| {
+			let previous = installed.wall();
+			installed.step_wall(wall);
+			previous
+		});
+		Entered {
+			_queue: self.deadlines.enter(),
+			previous,
+		}
+	}
+}
+
+/// Keeps a [`Clock`] the thread's ambient clock; dropping it restores the one before, wall time
+/// included, since every clock on the thread shares one wall.
+#[cfg(any(test, feature = "fuzz"))]
+#[must_use = "the clock stops being ambient when this drops"]
+pub struct Entered {
+	_queue: kio::clock::Entered,
+	previous: kio::clock::Wall,
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+impl Drop for Entered {
+	fn drop(&mut self) {
+		WALL.with(|(_, installed)| installed.step_wall(self.previous));
 	}
 }
 

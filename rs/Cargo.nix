@@ -16233,14 +16233,12 @@ rec {
         features = {
           "fuzz" = [
             "dep:arbitrary"
+            "dep:tokio"
+            "kio/manual"
             "sim"
             "_quiesce"
           ];
           "lab" = [ "kongest/lab" ];
-          "sim" = [
-            "dep:tokio"
-            "kio/manual"
-          ];
         };
         resolvedDefaultFeatures = [
           "_multipath"

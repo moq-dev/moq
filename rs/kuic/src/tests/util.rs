@@ -480,7 +480,7 @@ impl TestEndpoint {
 							self.reject(incoming);
 						}
 						IncomingConnectionBehavior::Retry => {
-							self.retry(incoming);
+							self.retry(incoming, now);
 						}
 						IncomingConnectionBehavior::Wait => {
 							self.waiting_incoming.push(incoming);
@@ -644,8 +644,8 @@ impl TestEndpoint {
 		error.cause
 	}
 
-	pub(super) fn retry(&mut self, incoming: Incoming) {
-		let _clock = self.clock.enter(self.clock.now());
+	pub(super) fn retry(&mut self, incoming: Incoming, now: Instant) {
+		let _clock = self.clock.enter(now);
 		let mut buf = Vec::new();
 		let transmit = self.endpoint.retry(incoming, &mut buf).unwrap();
 		let size = transmit.size;

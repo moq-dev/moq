@@ -118,7 +118,7 @@ fn pending_incoming_can_retry_after_disabling_server() {
 	let incoming = pair.server.waiting_incoming.pop().unwrap();
 
 	pair.server.set_server_config(None);
-	pair.server.retry(incoming);
+	pair.server.retry(incoming, pair.time);
 	pair.server.set_server_config(Some(config));
 	pair.server.handle_incoming = Box::new(|incoming| {
 		assert!(incoming.remote_address_validated());
