@@ -316,7 +316,7 @@ case "$action" in
         fi
         # The session driver's Send proof runs on nightly in its own target dir
         # (target/send-depth); keep it sequential so it never overlaps cargo doc.
-        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio)'; then
+        if [[ "$fail" -eq 0 && "$action" == lint && -n "${CI_STRICT:-}" ]] && wants '(moq-net|moq-tokio|moq-relay)'; then
             just rs send-depth || fail=1
         fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs

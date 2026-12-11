@@ -191,9 +191,11 @@ class SelectTest(unittest.TestCase):
         self.assertIn("rs send-depth", self.selected("sh/rs/send-depth.sh", strict=True))
         # Only the lint phase runs it, so the gate compiles it once.
         self.assertNotIn("rs send-depth", self.selected("rs/moq-net/src/lib.rs", action="test", strict=True))
-        self.assertNotIn("rs send-depth", self.selected("rs/moq-auth/src/lib.rs", strict=True))
+        self.assertNotIn("rs send-depth", self.selected("rs/moq-archive/src/lib.rs", strict=True))
         # moq-tokio spawns the driver, so its own changes are proved too.
         self.assertIn("rs send-depth", self.selected("rs/moq-tokio/src/client.rs", strict=True))
+        # The relay spawns cluster dials and accepted sessions, its deepest futures.
+        self.assertIn("rs send-depth", self.selected("rs/moq-relay/src/cluster.rs", strict=True))
 
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.
