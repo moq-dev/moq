@@ -324,8 +324,8 @@ SHAPER_REPORT = "250ms"
 
 def shaper_bytes(log: Path) -> int:
     """The bytes a shaper received both ways as of the newest counter line in its log: UDP
-    payload, so QUIC's framing, acknowledgments, and retransmissions too, and datagrams it then
-    dropped. 0 before its first."""
+    payload, so QUIC's framing, acknowledgments, and retransmissions too, and datagrams loss or a
+    full queue then dropped, but not those an outage cut. 0 before its first."""
     with log.open("rb") as f:
         f.seek(max(0, f.seek(0, os.SEEK_END) - 8192))
         lines = f.read().decode(errors="replace").splitlines()
@@ -921,10 +921,7 @@ class Run:
         start = time.time()
         print(f"[{time.strftime('%H:%M:%S')}] {name}", flush=True)
         restored = apply()
-        # The links up before the fault must be up again, so a reconnect's cost lands in its own
-        # event rather than the next one.
-        links = {name for name, version in versions_before.items() if version != "down"}
-        quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind), links)
+        quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind))
         end = time.time()
         after = self.snapshot()
         links_after = self.link_bytes()
@@ -994,10 +991,8 @@ class Run:
             link.upstream and getattr(self.relays[link.dial].build, "name", None) == "new" for link in self.mesh.links
         )
 
-    def settle(
-        self, restored: float, routed: bool, links: set[str]
-    ) -> tuple[float | None, float | None, list[dict], list[dict]]:
-        """Wait, up to `settle`, until every one of `links` holds a session again, no route or
+    def settle(self, restored: float, routed: bool) -> tuple[float | None, float | None, list[dict], list[dict]]:
+        """Wait, up to `settle`, until every link its dialer's build dials holds a session, no route or
         announce counter moved for `quiet`, and every reader with a route or a follow online is
         reading, and with `routed`, every reader has a route. Returns when each happened, or None,
         and who was not."""
@@ -1010,10 +1005,10 @@ class Run:
                 fed_at = None
             elif fed_at is None:
                 fed_at = now
-            # A link the dialer's new build no longer dials is not waited for, and quiet restarts
-            # whenever a link drops again, so its reconnect cannot land in the next event.
-            versions = self.versions()
-            if any(versions[link] == "down" for link in links & versions.keys()):
+            # Every event restores what it faulted, so each dialed link, including one a roll added
+            # or one still connecting from an earlier event, is waited for, and quiet restarts
+            # whenever one drops again, so its connect cost cannot land in the next event.
+            if "down" in self.versions().values():
                 linked_at = None
             elif linked_at is None:
                 linked_at = now
@@ -1455,7 +1450,7 @@ NOTE = (
     "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
     "online, read a group sent after the fault; `-` never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
-    "received either way, dropped datagrams too, QUIC's framing and retransmissions included, so "
+    "received either way while up, dropped datagrams too, QUIC's framing and retransmissions included, so "
     "the media readers pull through the event too. Route counts "
     "cover moq-lite-07 relays only (n/a when none). Readers hit counts reader paths that paused "
     "longer than 0.5s; bystanders are readers whose relay and broadcast source were both outside "

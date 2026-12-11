@@ -691,7 +691,7 @@ class EventTest(unittest.TestCase):
         fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s))
 
         def versions():
-            # a-b reconnects at 1, drops at 2, and is back at 3; the rolled build no longer dials c-b.
+            # a-b connects at 1, drops at 2, and is back at 3.
             up = 1.0 <= clock.now < 2.0 or clock.now >= 3.0
             return {"a-b": "moq-lite-07" if up else "down"}
 
@@ -704,7 +704,7 @@ class EventTest(unittest.TestCase):
         original = replay.time
         replay.time = fake
         try:
-            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0, False, {"a-b", "c-b"})
+            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0, False)
         finally:
             replay.time = original
         self.assertEqual(quiet_at, 3.0)

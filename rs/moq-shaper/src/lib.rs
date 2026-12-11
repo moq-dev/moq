@@ -415,6 +415,7 @@ pub struct Counters {
 	/// Datagrams received.
 	pub packets: u64,
 	/// Bytes of the datagrams received: UDP payload, so every transport header above UDP.
+	/// Left out of the text line, which `test/audio-quality` parses.
 	pub bytes: u64,
 	/// Datagrams dropped by `loss`.
 	pub lost: u64,
@@ -432,8 +433,8 @@ impl fmt::Display for Counters {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(
 			f,
-			"{} packets ({} bytes), {} lost, {} overflowed, {} throttled, {} delayed, {} reordered",
-			self.packets, self.bytes, self.lost, self.overflowed, self.throttled, self.delayed, self.reordered
+			"{} packets, {} lost, {} overflowed, {} throttled, {} delayed, {} reordered",
+			self.packets, self.lost, self.overflowed, self.throttled, self.delayed, self.reordered
 		)
 	}
 }

@@ -133,15 +133,15 @@ passing run deletes its run directory, so keep its reports with `--report DIR`, 
 reports and logs together with `HARNESS_KEEP=1`. For each event:
 
 - **Quiet**: seconds after the fault ended until the last route or announce message
-  moved, once every link up before the fault holds a session again and nothing more
+  moved, once every link its dialer's build dials holds a session and nothing more
   moved for `quiet`, so a reconnect's cost lands in its own event; **Fed**: until every
   reader with a route, or with a follow online, read a group sent after the fault ended.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
 - **Link bytes**: every UDP payload byte the links' shapers received either way during
-  the event, including datagrams they then dropped, so QUIC's framing, acknowledgments,
-  and retransmissions count too, read
-  from the counters each shaper prints every 250ms. The media readers pull through
+  the event, including datagrams loss or a full queue then dropped (an outage's are
+  not), so QUIC's framing, acknowledgments, and retransmissions count too, read from
+  the counters each shaper prints every 250ms. The media readers pull through
   the event counts too, so compare one event across builds; a sweep with `--follow`
   small and `--broadcasts` large keeps that media small beside the routes a fault moves.
 - **Changed**, **Rewritten**, **DEAD**, **DRAIN**: the route counters
