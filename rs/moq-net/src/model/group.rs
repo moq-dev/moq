@@ -1941,6 +1941,8 @@ fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>>
 pub struct Producer {
 	handle: Handle,
 	stats: stats::Meter,
+	/// The track's timeline at ingest, which a live group's frames sample.
+	timing: stats::Timing,
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2150,6 +2152,7 @@ impl Producer {
 				alive,
 			},
 			stats: stats::Meter::default(),
+			timing: stats::Timing::default(),
 		}
 	}
 
@@ -2166,6 +2169,13 @@ impl Producer {
 	/// written. Called by a tagged [`track::Producer`] when it creates the group.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter.with_group();
+		self
+	}
+
+	/// Sample the track's ingress `timing` with this group's frames: only a live group
+	/// does, since a fetched one arrives behind the track's clock by design.
+	pub(super) fn with_timing(mut self, timing: stats::Timing) -> Self {
+		self.timing = timing;
 		self
 	}
 
@@ -2284,13 +2294,16 @@ impl Producer {
 			Stored::Header { size, fields } => (Bytes::new(), Some(size), fields),
 		};
 		let timestamp = self.handle.track.rescale_in(timestamp, self.handle.info.start)?;
+		if declared.is_none() {
+			self.stats.opened(&self.timing, self.handle.info.start, timestamp);
+		}
 		if payload.len() as u64 > MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2312,10 +2325,11 @@ impl Producer {
 		let metadata_bytes = fields.as_ref().map_or(0, |fields| fields.heap());
 		state.trim(size.saturating_add(metadata_bytes));
 		let inflated = if state.sized() { inflated } else { 0 };
+		let created = super::clock::now();
 		let frame = Cached {
 			timestamp,
 			payload: payload.into(),
-			created: super::clock::now(),
+			created,
 		};
 		let object_id = fields.as_ref().map_or(state.next_index as u64, |fields| fields.id);
 		let mut entry = Entry {
@@ -2327,6 +2341,9 @@ impl Producer {
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
 			return Err(self.abort_conflict(state, err));
+		}
+		if declared.is_none() {
+			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		}
 		if metadata_bytes > 0 {
 			state.relay().bytes += metadata_bytes;
@@ -2344,13 +2361,7 @@ impl Producer {
 		self.advance_largest(&state);
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2364,6 +2375,8 @@ impl Producer {
 		if declared.is_none() {
 			self.stats.frames(1);
 			self.stats.bytes(size);
+			self.stats
+				.completed(&self.timing, self.handle.info.start, timestamp, size, created);
 		}
 		Ok(())
 	}
@@ -2398,8 +2411,8 @@ impl Producer {
 		let count = frames.len();
 		let bytes: u64 = frames.filled().iter().map(|frame| frame.payload.len() as u64).sum();
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2499,13 +2512,7 @@ impl Producer {
 		};
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		self.handle.cache.settle(now);
 		if let Some(latest) = latest {
@@ -2571,6 +2578,7 @@ impl Producer {
 	fn open_frame(&mut self, header: frame::Header) -> Result<(frame::Info, FrameBuf, Option<frame::Admission>)> {
 		let frame = header.info;
 		let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
+		self.stats.opened(&self.timing, self.handle.info.start, timestamp);
 		check_size(frame.size, header.inflated)?;
 		// Only a compressed group takes a stored slice, and every frame a local producer
 		// streams into one is plain until it commits.
@@ -2580,8 +2588,8 @@ impl Producer {
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
 		let producer = self.first_frame_track();
-		let track = producer.as_ref().map(|track| track.read());
-		let neighbors = track.as_ref().map(|track| track.neighbors(self.handle.info.start));
+		let track = producer.as_ref().map(|producer| (producer, producer.read()));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2617,6 +2625,7 @@ impl Producer {
 			}
 			None => FrameBuf::admitted(frame.size as usize, self.handle.cache.frames()),
 		};
+		self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
 		let now = state.charge.record_write();
 		state.partial = Some(Partial {
 			timestamp,
@@ -2653,13 +2662,7 @@ impl Producer {
 		let first = self.handle.mark_started();
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
-		if let Some(track) = &track {
-			track.first_frame(self.handle.info.start, bound);
-		}
-		drop(track);
-		if first {
-			self.handle.reveal_started(producer);
-		}
+		self.handle.frame_started(track, first, bound);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2731,6 +2734,7 @@ impl Producer {
 		}
 		// Stamped once readable, so a slow DEFLATE above counts against its lateness.
 		frame.created = super::clock::now();
+		let arrived = (frame.timestamp, frame.payload.len() as u64, frame.created);
 		let owner = partial
 			.as_ref()
 			.filter(|partial| !partial.scratch && state.content.is_some())
@@ -2760,6 +2764,9 @@ impl Producer {
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt and age idle content out, reusing the tick above.
 		self.handle.cache.settle(now);
+		let (timestamp, bytes, created) = arrived;
+		self.stats
+			.completed(&self.timing, self.handle.info.start, timestamp, bytes, created);
 		Ok(())
 	}
 
@@ -2844,7 +2851,7 @@ impl Producer {
 		drop(state);
 		// An empty group counts as content once it ends.
 		if first {
-			self.handle.reveal_started(None);
+			self.handle.reveal_started();
 		}
 		// A finished group can no longer raise the track's largest, which may end its stream.
 		// A copy a transport bound cut short finished only its own range.
@@ -3451,7 +3458,7 @@ impl Handle {
 	/// counts as content now, as a first frame would make it.
 	pub(super) fn settle_head(&self, adopted: Adopted) {
 		if adopted.first {
-			self.reveal_started(None);
+			self.reveal_started();
 		}
 		self.cache.settle(adopted.now);
 		if let Some(latest) = adopted.latest {
@@ -3706,22 +3713,43 @@ impl Handle {
 
 	/// Record the first frame opening or the group finishing under the group lock, before
 	/// dropping the guard wakes `poll_started`. Returns `true` the first time, telling the
-	/// caller to notify the track with [`Self::reveal_started`] once the group lock is released.
+	/// caller to notify the track after releasing the group lock.
 	fn mark_started(&self) -> bool {
 		!self.alive.started.swap(true, Ordering::Release)
 	}
 
-	/// The first frame opened or the group finished: tell the track once, so it re-judges
-	/// the reads that skipped this group while it was frameless. Called with the group
-	/// lock released, since the track's is taken first.
-	///
-	/// `track` is the track a first frame already reached, so stamping a group upgrades
-	/// its link once.
-	fn reveal_started(&self, track: Option<kio::Producer<track::TrackState>>) {
-		let Some(track) = track.or_else(|| self.cache.track()) else {
-			return;
-		};
-		let answers = track.read().reveal(self);
+	/// Publish the checked timestamp bound and first frame under the track guard
+	/// already used to read the group's neighbors.
+	fn frame_started(
+		&self,
+		track: Option<(&kio::Producer<track::TrackState>, kio::Ref<'_, track::TrackState>)>,
+		first: bool,
+		bound: Option<Timestamp>,
+	) {
+		match track {
+			Some((producer, state)) => {
+				state.first_frame(self.start, bound);
+				if first {
+					self.reveal_under(producer, state);
+				}
+			}
+			None if first => self.reveal_started(),
+			None => {}
+		}
+	}
+
+	/// Tell the track once a group starts without holding a track guard, as on an
+	/// untimed frame or a finish with no frames.
+	fn reveal_started(&self) {
+		if let Some(track) = self.cache.track() {
+			self.reveal_under(&track, track.read());
+		}
+	}
+
+	/// Wake the reads that passed over this group while it was frameless.
+	fn reveal_under(&self, track: &kio::Producer<track::TrackState>, state: kio::Ref<'_, track::TrackState>) {
+		let answers = state.reveal(self);
+		drop(state);
 		if answers && let Ok(mut state) = track.write() {
 			state.shown(self.start);
 		}
@@ -3844,14 +3872,34 @@ impl Handle {
 		}
 	}
 
-	/// Pin the group while a fill holds it for a reader, or stop: see [`cache::Charge::hold`].
-	/// Through a read guard, so holding wakes no consumer.
-	pub(super) fn cache_hold(&self, held: bool) {
-		let state = self.state.read();
-		state.charge.hold(held);
-		// Frames a sibling copy wrote first bill that copy, so it is held with this one.
-		if let Some(content) = &state.content {
-			content.siblings.update(&state.charge);
+	/// Mark the group as a fill holding it, a consumer pinning it, or its track's floor keeping
+	/// it does, or stop: see [`cache::Charge::mark`]. A fill's hold goes through a read guard,
+	/// so holding wakes no consumer; a pin or floor moves the group's access sample, which
+	/// takes the write guard, as demoting does. A no-op once the group is closed, whose
+	/// charge cleared every mark.
+	pub(super) fn cache_mark(&self, mark: cache::Mark, on: bool) {
+		match mark {
+			cache::Mark::Held => {
+				let state = self.state.read();
+				state.charge.hold(on);
+				// Frames a sibling copy wrote first bill that copy, so it is marked with this one.
+				if let Some(content) = &state.content {
+					content.siblings.update(&state.charge);
+				}
+			}
+			cache::Mark::Pinned | cache::Mark::Floor => {
+				// Marks change only under the track lock, so a copy already as asked takes no
+				// write, which would wake its readers: removing a slot clears every mark.
+				if self.state.read().charge.marked(mark) == on {
+					return;
+				}
+				if let Ok(mut state) = self.state.write() {
+					state.charge.mark(mark, on);
+					if let Some(content) = &state.content {
+						content.siblings.update(&state.charge);
+					}
+				}
+			}
 		}
 	}
 

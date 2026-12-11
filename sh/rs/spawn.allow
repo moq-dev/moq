@@ -28,6 +28,7 @@ rs/moq-relay/src/websocket.rs 2
 rs/moq-rtsp/src/fake.rs 1
 rs/moq-shaper/src/lib.rs 1
 rs/moq-srt/src/server.rs 1
+rs/moq-srt/src/srt.rs 2
 rs/moq-stats/src/produce.rs 1
 rs/moq-tokio/src/jemalloc.rs 1
 rs/moq-tokio/src/resolve.rs 2

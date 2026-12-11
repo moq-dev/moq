@@ -10,7 +10,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit): ✅ include 
 
 Current limitations found in the audit:
 
-- `PacketSpace::detect_ecn` (`rs/kuic/src/connection/spaces.rs:194-220`) rejects `ect1_increase != 0` as `"ECN corruption"` and only supports `ECT(0)` marking.
+- `NumberSpace::detect_ecn` (`rs/kuic/src/connection/spaces.rs:290-316`) rejects `ect1_increase != 0` as `"ECN corruption"` and only supports `ECT(0)` marking.
 - `kongest::Ce` (`rs/kongest/src/lib.rs:238-243`) only carries `{ now, sent }` as a boolean congestion trigger without `ce_increase` or `acked_ect` counts, preventing proportional L4S / Prague / SCReAMv2 / BBRv3 ECN-alpha rate control.
 
 Guidance:

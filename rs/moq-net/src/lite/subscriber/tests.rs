@@ -1528,6 +1528,7 @@ async fn a_flood_of_uni_streams_yields() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut accept = UniAccept::new(subscriber, Vec::new());
@@ -1563,6 +1564,7 @@ async fn a_flood_of_datagrams_yields() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut recv = DatagramRecv::new(subscriber);
@@ -1601,6 +1603,7 @@ async fn a_datagram_waits_for_the_sources_before_it_is_dropped() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut recv = DatagramRecv::new(subscriber.clone());
@@ -1665,6 +1668,7 @@ async fn an_end_waits_for_the_datagrams_queued_with_it() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
@@ -1752,6 +1756,7 @@ async fn an_unknown_stream_type_is_stopped() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut uni = UniServe {
@@ -1828,6 +1833,7 @@ async fn early_group_is_delivered() {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let track = track::Producer::new(
@@ -1936,6 +1942,7 @@ async fn serve_legacy(version: Version, groups: &[(u64, [u64; 2])], track: &trac
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	subscriber.subscribes.lock().insert(
@@ -1996,6 +2003,7 @@ async fn serve_group(version: Version, key: u64, track: &track::Producer) -> Res
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	subscriber.subscribes.lock().insert(
@@ -2129,6 +2137,7 @@ async fn receive_lite07(
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let pool = crate::cache::Pool::unbounded();
@@ -2420,6 +2429,7 @@ async fn receive_after(version: Version, before: u64, deltas: &[i64]) -> (Result
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -2578,6 +2588,7 @@ async fn a_duplicate_group_stream_still_counts_toward_the_end() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -2650,6 +2661,7 @@ async fn a_duplicate_of_a_whole_cached_copy_accounts_its_span() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -2742,6 +2754,7 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -2876,6 +2889,7 @@ async fn a_group_reset_to_make_room_ends() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let track = track::Producer::new(
@@ -2951,6 +2965,7 @@ async fn a_subscribe_end_below_a_received_group() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -3089,6 +3104,7 @@ async fn answer_after(
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut selection = crate::model::TestSelection::new();
@@ -3212,6 +3228,7 @@ async fn subscribe_start_reports_the_largest() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -3308,6 +3325,7 @@ async fn serving_at(
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -3724,6 +3742,7 @@ fn serve_over(session: impl crate::transport::poll::Boxable, version: Version) -
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	TrackServe {
@@ -4574,6 +4593,7 @@ async fn a_subscribe_drop_ends_an_arriving_group() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -4672,6 +4692,7 @@ async fn a_skip_supersedes_an_arriving_group_but_not_a_finished_one() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -4767,6 +4788,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		going_away: Default::default(),
 		auth: auth.clone(),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -4851,6 +4873,7 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -4928,6 +4951,7 @@ async fn check_subscription_fin(version: Version, responses: Vec<u8>, clean: boo
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -5046,6 +5070,7 @@ async fn check_owed_tail_death(version: Version, responses: Vec<u8>) {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -5120,6 +5145,7 @@ async fn a_failed_subscription_drains_only_while_wanted() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -5216,6 +5242,7 @@ async fn route_datagram_delivers_to_its_subscription() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -5288,6 +5315,7 @@ async fn session_death_rejects_a_track_waiting_for_info() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -5345,6 +5373,7 @@ async fn announce_interest_waits_for_credit() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
@@ -5387,6 +5416,7 @@ async fn an_unused_track_stops_waiting_for_info() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 
@@ -5444,6 +5474,7 @@ fn pipelining(session: crate::driver::Transport, version: Version) -> Subscriber
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	})
 }
@@ -6087,6 +6118,7 @@ fn listed_source(
 		going_away: Default::default(),
 		auth,
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let broadcast = crate::broadcast::Info::new().produce().with_validity(validity);
@@ -6240,6 +6272,7 @@ async fn an_unused_track_stops_waiting_for_auth() {
 		going_away: Default::default(),
 		auth,
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -6304,6 +6337,7 @@ async fn establish_sends_one_registered_subscribe() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let subscribes = subscriber.subscribes.clone();
@@ -6378,6 +6412,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		going_away: Default::default(),
 		auth: auth.clone(),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let subscribes = subscriber.subscribes.clone();
@@ -6450,6 +6485,7 @@ async fn an_abandoned_setup_releases_its_track_and_registration() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let subscribes = subscriber.subscribes.clone();
@@ -6552,6 +6588,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let subscribes = subscriber.subscribes.clone();
@@ -6621,6 +6658,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let subscribes = subscriber.subscribes.clone();
@@ -6742,6 +6780,7 @@ impl Harness {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let broadcast = crate::broadcast::Info::new().produce();
@@ -6830,6 +6869,7 @@ async fn internal_session_end_aborts_an_unsettled_tail() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -7048,6 +7088,7 @@ async fn an_update_the_publisher_stopped_reading_defers_to_its_end() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -7127,6 +7168,7 @@ async fn a_floor_lowered_as_the_publisher_ends_owes_nothing_below_start() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let serve = TrackServe {
@@ -7204,9 +7246,10 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 				continue;
 			}
 			// One queued message per stream, so a peer that stops reading stalls the writer.
-			let config = crate::transport::memory::Config {
-				stream_buffer: 0,
-				..Default::default()
+			let config = {
+				let mut config = crate::transport::memory::Config::default();
+				config.stream_buffer = 0;
+				config
 			};
 			let (session, peer) = crate::transport::memory::pair(config);
 			let subscriber = Subscriber::new(SubscriberConfig {
@@ -7221,6 +7264,7 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
+				announce_bytes: Default::default(),
 				viewers: Default::default(),
 			});
 			let serve = TrackServe {
@@ -7346,6 +7390,7 @@ async fn malformed_subscribe_response_closes_at_once(version: Version) {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let serve = TrackServe {
@@ -7418,6 +7463,7 @@ async fn an_ended_probe_clears_the_estimate() {
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			announce_bytes: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut probe = RecvBandwidth::new(subscriber);
@@ -7459,9 +7505,10 @@ async fn a_stalled_probe_writer_sends_only_the_latest_target() {
 	use crate::transport::poll::{RecvStream as _, Session as _};
 	let version = Version::Lite06;
 	// One queued message per stream, so a peer that stops reading stalls the writer.
-	let config = crate::transport::memory::Config {
-		stream_buffer: 0,
-		..Default::default()
+	let config = {
+		let mut config = crate::transport::memory::Config::default();
+		config.stream_buffer = 0;
+		config
 	};
 	let (session, peer) = crate::transport::memory::pair(config);
 	let producer = bandwidth::Producer::new();
@@ -7485,6 +7532,7 @@ async fn a_stalled_probe_writer_sends_only_the_latest_target() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let viewer = subscriber.viewers.watch(bandwidth::Rate::from_mbps(1)).unwrap();
@@ -7880,6 +7928,7 @@ async fn a_double_announce_is_an_error_even_when_reflected() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -7975,6 +8024,7 @@ async fn a_request_readies_only_its_route() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8031,6 +8081,7 @@ async fn an_unheld_source_is_retired() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let path = Path::from_static("pool");
@@ -8102,6 +8153,7 @@ async fn a_track_read_before_its_source_is_served_queues() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut announced = Announced::default();
@@ -8155,6 +8207,7 @@ async fn a_datagram_track_read_before_its_source_is_served_queues() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut announced = Announced::default();
@@ -8214,6 +8267,7 @@ async fn every_declined_announce_is_recorded() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8275,6 +8329,7 @@ async fn a_dropped_announce_still_holds_its_path() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8336,6 +8391,7 @@ async fn an_announce_reflected_by_its_sender_is_dropped() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8412,6 +8468,7 @@ async fn a_reflected_announce_does_not_displace_the_local_front() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8476,6 +8533,7 @@ async fn assigned_peer_node_attributes_announces() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8525,6 +8583,7 @@ async fn lite03_placeholders_stay_anonymous() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8612,6 +8671,7 @@ pub(super) fn restart_subscriber(session: SinkSession, proxy: bool) -> (Subscrib
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	(subscriber, consumer)
@@ -8640,6 +8700,7 @@ async fn a_lost_announce_stream_retracts_the_route() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 
@@ -8745,6 +8806,7 @@ async fn an_unknown_announce_type_keeps_the_stream() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let mut prefix = AnnouncePrefix::new(
@@ -8886,6 +8948,7 @@ fn prefix_on(
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let snapshot = subscriber.origin.snapshot("");
@@ -9034,6 +9097,7 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	subscriber.peer_setup.set(lite::Setup::default()).unwrap();
@@ -9529,6 +9593,7 @@ async fn announces_past_the_cap_close_the_session() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let slots = crate::session::Slots::new(2);
@@ -9569,6 +9634,7 @@ async fn live_group_tails_share_content_held_by_earlier_readers() {
 		going_away: Default::default(),
 		auth: crate::auth::Link::new(false),
 		announces: Default::default(),
+		announce_bytes: Default::default(),
 		viewers: Default::default(),
 	});
 	let track = track::Producer::new(

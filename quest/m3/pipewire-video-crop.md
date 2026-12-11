@@ -30,7 +30,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10621](https://github.com/moq-dev/moq/issues/10621)
-
-## Related
-
-- [Linux capture parity](/quest/m3/capture-linux.md) - Wayland window capture

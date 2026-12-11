@@ -466,7 +466,6 @@ jobs:
       # does). `--status` exits non-zero when there is no shim.
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
-          version: 2.0.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-
@@ -514,7 +513,6 @@ jobs:
       # does). `--status` exits non-zero when there is no shim.
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
-          version: 2.0.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-

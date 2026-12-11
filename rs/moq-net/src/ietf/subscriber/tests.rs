@@ -269,6 +269,76 @@ async fn a_namespace_request_stalled_on_credit_ends_when_cancelled() {
 	}
 }
 
+/// A SUBSCRIBE_NAMESPACE whose credential renewal the peer's send window holds back
+/// part-way ends by resetting its send side, never with a FIN that would cut the
+/// REQUEST_UPDATE short.
+#[kio::test]
+async fn a_namespace_renewal_stalled_on_credit_resets_on_close() {
+	let token = |value: &[u8]| crate::setup::Token {
+		kind: crate::setup::Token::OUT_OF_BAND,
+		value: value.to_vec(),
+	};
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let response = namespace_response(version, "a").await;
+		let run_once = async |window: Option<usize>| {
+			let mut session = crate::lite::test_transport::ScriptedSession::new(response.clone());
+			if let Some(window) = window {
+				session = session.with_send_window(window);
+			}
+			let log = session.log.clone();
+			let (tasks, _task_set) = crate::util::TaskSet::new();
+			let credential = crate::auth::Link::ietf();
+			credential.carry(Some(token(b"first")), false);
+			let mut subscriber = Subscriber::new(
+				crate::clock::sim(),
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				Control::new(false),
+				crate::NodeId::TEST_PEER,
+				peer::PeerSetup::declared(peer::Peer::default()),
+				crate::Hop::new(1).unwrap(),
+				None,
+				version,
+				tasks,
+				Default::default(),
+			)
+			.with_auth(credential.clone());
+			let (cancel, live) = live();
+			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
+				.await
+				.unwrap();
+			let mut run = std::pin::pin!(subscriber.run_subscribe_namespace(
+				stream,
+				Path::from_static("room"),
+				crate::model::Snapshot::landed(),
+				live
+			));
+			assert!(futures::poll!(run.as_mut()).is_pending());
+			let sent = log.writes.lock().unwrap().len();
+			credential.carry(Some(token(b"second")), false);
+			assert!(futures::poll!(run.as_mut()).is_pending());
+			drop(cancel);
+			let _ = futures::poll!(run.as_mut());
+			(sent, log)
+		};
+		// Measure the request, then let only one byte of the renewal through.
+		let (sent, _) = run_once(None).await;
+		let (_, log) = run_once(Some(sent + 1)).await;
+		assert_eq!(
+			log.writes.lock().unwrap().len(),
+			sent + 1,
+			"{version}: stalled mid-renewal"
+		);
+		assert!(
+			!log.trail()
+				.iter()
+				.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish)),
+			"{version}: finished a truncated renewal"
+		);
+		assert_eq!(log.resets(), vec![crate::ietf::error::CANCELLED], "{version}");
+	}
+}
+
 /// The peer's REQUEST_OK followed by one NAMESPACE, framed exactly as
 /// `run_subscribe_namespace` reads it -- built with the crate's own writer so the
 /// framing can't drift from the encoder under test.
@@ -4246,19 +4316,20 @@ fn auth_announce_harness_on<S: crate::transport::poll::Boxable + Clone>(
 	let auth = crate::auth::Link::new(true);
 	let requests = auth.handle().requests();
 	let cred = auth.present(bytes::Bytes::from_static(b"cred"), true).unwrap();
-	auth.grant(
-		0,
-		crate::auth::Grant {
-			publish: crate::Prefixes::new(),
-			subscribe: crate::Prefix::try_from("other").unwrap().into(),
-			expires: None,
-		},
-	);
+	auth.grant(0, {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from("other").unwrap().into();
+		grant.expires = None;
+		grant
+	});
 	// We let the peer announce only "other".
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefix::try_from("other").unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from("other").unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	});
 	assert!(
 		!auth.within_limit(crate::auth::Direction::Subscribe, "room/alice"),
@@ -4287,14 +4358,16 @@ fn auth_announce_harness_on<S: crate::transport::poll::Boxable + Clone>(
 /// A grant to publish everything, lapsing in `secs` (or never), on the subscriber's clock:
 /// what an announcing peer's token must carry.
 fn publish_grant_expiring(secs: Option<u64>) -> crate::auth::Grant {
-	crate::auth::Grant {
-		publish: crate::Prefixes::all(),
-		subscribe: crate::Prefixes::new(),
-		expires: secs.map(|s| {
+	{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::all();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = secs.map(|s| {
 			kio::clock::wall()
 				.checked_add(std::time::Duration::from_secs(s))
 				.unwrap()
-		}),
+		});
+		grant
 	}
 }
 /// An out-of-band request token, the only kind a session verifies.
@@ -4570,10 +4643,12 @@ async fn a_covering_peer_grant_never_skips_the_verifier() {
 #[kio::test]
 async fn a_covering_limit_still_verifies_the_token() {
 	const VERSION: Version = Version::Draft18;
-	let limit = |subtree: &str| crate::auth::Grant {
-		publish: crate::Prefix::try_from(subtree).unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	let limit = |subtree: &str| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from(subtree).unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	let auth = crate::auth::Link::new(false);
 	auth.handle().authorize(&limit("room"));
@@ -4660,10 +4735,12 @@ async fn a_token_authorized_announce_is_exempt_from_the_limit() {
 	}
 	assert!(routed, "the token admits the announce outside the limit");
 
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefix::try_from("other").unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from("other").unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	});
 	for _ in 0..50 {
 		let _ = futures::poll!(acceptor.as_mut());
@@ -5202,10 +5279,12 @@ async fn a_narrowed_limit_ends_a_session_announce() {
 		);
 
 		// Nothing was held for the limit to bring back.
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: crate::Prefix::try_from("other").unwrap().into(),
-			subscribe: crate::Prefixes::new(),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = crate::Prefix::try_from("other").unwrap().into();
+			grant.subscribe = crate::Prefixes::new();
+			grant.expires = None;
+			grant
 		});
 		settle().await;
 		assert!(probe.state.lock().broadcasts.is_empty(), "{version}: held");
@@ -5793,15 +5872,19 @@ async fn a_queued_update_spends_its_request_id_when_the_announce_ends() {
 #[kio::test]
 async fn an_announce_token_needs_a_publish_grant() {
 	const VERSION: Version = Version::Draft18;
-	let read_only = crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefixes::all(),
-		expires: None,
+	let read_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefixes::all();
+		grant.expires = None;
+		grant
 	};
-	let write_only = crate::auth::Grant {
-		publish: crate::Prefixes::all(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	let write_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::all();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	for (grant, admitted) in [(read_only, false), (write_only, true)] {
 		let (mut subscriber, mut requests, consumer, session) =

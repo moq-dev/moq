@@ -9,8 +9,8 @@
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
-# A local check skips a `memo` module's phase that last passed in this worktree
-# on the same inputs; CHECK_RERUN=1 runs it anyway. CI never skips one.
+# A local run skips a `memo` module's phase that last passed in this worktree
+# on the same inputs; CHECK_RERUN=1 runs it anyway. GitHub Actions never skips one.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
@@ -46,14 +46,19 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 
 changed=$(mktemp)
+selecting=$(mktemp)
 js_changed=$(mktemp)
-trap 'rm -f "$changed" "$js_changed"' EXIT
+tooling_changed=$(mktemp)
+trap 'rm -f "$changed" "$selecting" "$js_changed" "$tooling_changed"' EXIT
 
 all=
 if [[ "$base" == --all ]]; then
     all=1
 else
-    sh/changed.sh "$base" >"$changed"
+    # sh/rs/select.sh diffs Cargo.toml and Cargo.lock from the same commit.
+    CHANGED_BASE=$(sh/changed.sh --merge-base "$base")
+    export CHANGED_BASE
+    sh/changed.sh "$CHANGED_BASE" >"$changed"
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
@@ -80,13 +85,24 @@ fi
 #   alone           Its lane runs with no other lane beside it, so it waits for
 #                   the rest.
 #   fix             `just fix` runs it too; check and ci run every module.
-#   memo            A local check skips a phase of it that passed before in this
-#                   worktree when no file in the working tree, nor the diff, its
-#                   tools, or the environment, changed since (see memo_key). It
-#                   is for modules that cost minutes even on a rerun: Rust's
-#                   tests, and its builds once mbx evicts an idle worktree's
-#                   target directory.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() memo=()
+#   strict          Runs only under CI_STRICT (just ci / merge queue), unless
+#                   named explicitly in CHECK_MODULES; still selected by --query.
+#   flake='...'     The flake.lock root inputs it reads that few modules do,
+#                   which select it, and only the modules naming them, when a
+#                   flake.lock change moves only such inputs.
+#   memo            A local check or ci skips a phase of it that passed before
+#                   in this worktree when no file in the working tree, nor the
+#                   diff, its tools, or the environment, changed since (see
+#                   memo_key). It is for modules that cost minutes even on a
+#                   rerun: Rust's tests, and its builds once mbx evicts an idle
+#                   worktree's target directory.
+#   full='...'      A lint that reads one file at a time checks only the
+#                   changed files its pattern matches, unless a path matching
+#                   this pattern changed, such as its config, its runner, or the
+#                   flake.lock pinning its version, which can move every file's
+#                   verdict, and selects the module too. --all and modules
+#                   without it check every file.
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=() flake=()
 checks=()
 fixes=()
 module() {
@@ -102,7 +118,10 @@ module() {
             lane=*) lane[$name]=${option#lane=} ;;
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
+            strict) strict[$name]=1 ;;
             memo) memo[$name]=1 ;;
+            flake=*) flake[$name]=${option#flake=} ;;
+            full=*) full[$name]=${option#full=} ;;
             *)
                 echo "error: module $name has an unknown option '$option'" >&2
                 exit 2
@@ -110,6 +129,8 @@ module() {
         esac
     done
     [[ -z "$solo" ]] || alone[${lane[$name]:-$name}]=1
+    # A change that makes a lint check every file selects it too.
+    [[ -z "${scope[$name]}" || ! -v "full[$name]" ]] || scope[$name]="(${scope[$name]})|(${full[$name]})"
 }
 
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
@@ -132,18 +153,19 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
 module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
-    tools='cargo jq cc' compiles='check fix' fix memo
+    tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
-# fails here rather than in the nightly native lanes. A local check narrows it
-# to the selected crates that name a platform; `just ci` lints them all. The flake pins its
-# toolchain and the zig that compiles its build scripts' C, so a change there
-# lints the whole workspace (see sh/rs/select.sh).
+# fails in `just ci` and the merge queue rather than in the nightly native
+# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
+# lane=rust after rs so concurrent Cargo builds do not oversubscribe cores. The
+# flake pins its toolchain and the zig that compiles its build scripts' C, so a
+# change there lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
-    tools='cargo jq nix zig' compiles=check memo
-# nix/Cargo.nix records each crate's dependencies, features, and targets,
+    tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
+# rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
-module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main\.rs|bin/)|^nix/(Cargo\.nix|crate-hashes\.json)$|^sh/rs/cargo-nix\.sh$|^flake\.lock$)' \
+module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main\.rs|bin/)|^rs/(Cargo\.nix|crate-hashes\.json)$|^sh/rs/cargo-nix\.sh$|^flake\.lock$)' \
     tools='nix nixfmt cargo' fix
 # The C package links libmoq's native-libs lists, and the C++ package's FFI
 # pin. Both packages format with sh/clang-format.sh and OBS's style file.
@@ -160,17 +182,23 @@ module obs_compile '^(\.cargo/config\.toml$|cpp/obs/|cpp/moq/|sh/obs/|rs/moq-ffi
     tools='cargo cmake pkg-config uniffi-bindgen-cpp' compiles=check lane=cpp
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
-# Biome checks the whole repository. It registers before js so
-# that fix runs it first, since Biome can fix sources that the package build
+# Biome lints every file type below; it also reads Markdown, but with its
+# formatter off (biome.jsonc) finds nothing there, so a doc diff skips it. YAML
+# stays for its parse errors. Its type-aware rules (noFloatingPromises,
+# useExhaustiveSwitchCases) and noImportCycles read across files, so a change
+# to a script, a GritQL rule, or what resolves imports checks the whole
+# repository, while data and docs check alone. It registers before js so that
+# fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export.
-module biome '' \
-    tools='bun uv' fix
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$' \
+    tools='bun uv' fix \
+    full='\.([mc]?[jt]sx?|vue|svelte|astro|grit)$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
 # The JS tests also read Rust's shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # js and dead_code share a lane because package builds remove and recreate
 # js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
-module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -192,9 +220,10 @@ module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
 # and its own modules and test helpers; those still gate the full flake.
 module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^flake\.lock$|^nix/|\.nix$)' \
-    tools='nix'
+    tools='nix' flake=swole
+# swole's Valgrind counts the benches' instructions.
 module bench '^bench/' \
-    tools='cargo' compiles=check
+    tools='cargo' compiles=check flake=swole
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it.
 module carla '^demo/carla/(sim/|justfile$)' \
@@ -203,7 +232,7 @@ module carla '^demo/carla/(sim/|justfile$)' \
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
 # API changes compile it while other rs/ changes skip it.
 module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/(bridge/|justfile$)|rs/)' \
-    tools='cargo jq' compiles='check fix' fix memo
+    tools='cargo jq' compiles='check fix' lane=rust fix memo
 # Reads the bridge's manifest and the root workspace's, so it needs cargo and
 # runs only after setup. Dev-dependencies of the crates it reaches never build
 # into it, so they are left out.
@@ -236,8 +265,9 @@ module go '^(\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/sa
     tools='cargo go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
-module markdown '' \
-    tools='bun uv' fix
+# rumdl, configured in .rumdl.toml.
+module markdown '\.(md|markdown)$' \
+    tools='rumdl' fix full='^(\.rumdl\.toml|flake\.lock)$'
 # Workflow lints and repository-wide policy, such as every opt-in test having a
 # caller, so they gate every diff.
 module gh '' \
@@ -246,9 +276,10 @@ module gh '' \
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
-# runs in `gh check` instead. Nightly's full gate runs them whatever changed.
+# runs in `gh check` instead. A diff runs the tests sh/gh/tooling-tests.py
+# picks for it; Nightly's full gate runs them all whatever changed.
 module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -260,7 +291,7 @@ module moq_sh '^infra/moq-sh/' \
 # Quest documents form one graph, so any change validates the whole tree,
 # as does a bump of the flake-pinned validator.
 module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
-    tools='quest'
+    tools='quest' flake=quest
 # `obs check` compares the OBS pinned in buildspec.json, flake.nix, nixpkgs,
 # and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
 module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
@@ -268,8 +299,10 @@ module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
 # Ruff lints and formats every Python file under the nearest pyproject.toml.
 module python '(\.pyi?|(^|/)pyproject\.toml)$' \
     tools='ruff' fix
+# Any file can be a script: shfmt finds the extensionless ones by shebang and
+# .editorconfig. shellcheck -x reads the scripts a changed one sources.
 module shell '' \
-    tools='shellcheck shfmt' fix
+    tools='shellcheck shfmt' fix full='^(sh/shell\.sh|\.editorconfig|flake\.lock)$'
 module large_files ''
 # Only the release cut edits a MIGRATE.md. A widened run still has a diff to
 # check; only an explicit --all has none.
@@ -289,12 +322,12 @@ module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/(room|watch|publish)/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
     tools='python3 bun uv'
-module toml '' \
-    tools='taplo' fix
-module nix '' \
-    tools='nixfmt' fix
-module justfile '' \
-    fix
+module toml '\.toml$' \
+    tools='taplo' fix full='^(\.taplo\.toml|flake\.lock)$'
+module nix '\.nix$' \
+    tools='nixfmt' fix full='^flake\.lock$'
+module justfile '(^|/)justfile$' \
+    fix full='^flake\.lock$'
 # dart pins the cdylib generate.sh builds via hooks.user_defines.moq_ffi.library
 # so the Dart build hook never invokes Cargo again. It shares target/ffi-testing
 # (and its lane) with py so both reuse one testing,openh264 dependency build
@@ -320,14 +353,45 @@ for word in ${CHECK_MODULES:-}; do
     if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
 done
 
+# A flake.lock change that moves only root inputs some module names in `flake=`
+# (sh/flake-inputs.py) selects those modules, and drops out of the list the
+# patterns, rs, and js select from, so a quest bump checks quest alone. Any
+# other flake.lock change keeps flake.lock, and every module it selects.
+cat "$changed" >"$selecting"
+flake_moved=
+if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
+    flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
+    declare -A narrow=()
+    for each in "${flake[@]}"; do
+        for input in $each; do narrow[$input]=1; done
+    done
+    for input in $flake_moved; do
+        # `full`, which names no input, lands here too.
+        [[ -v "narrow[$input]" ]] || flake_moved=
+    done
+    [[ -z "$flake_moved" ]] || grep -vx 'flake\.lock' "$changed" >"$selecting" || true
+fi
+
+# True when the module reads a narrow flake.lock input the change moved.
+reads_moved_input() {
+    local input
+    for input in ${flake[$1]-}; do
+        [[ " $flake_moved " != *" $input "* ]] || return 0
+    done
+    return 1
+}
+
 selected=()
 missing=()
 for module in "${modules[@]}"; do
     if [[ -v "skip[$module]" ]] || { ((${#only[@]})) && [[ ! -v "only[$module]" ]]; }; then
         continue
     fi
+    if [[ -v "strict[$module]" && -z "${CI_STRICT:-}" && -z "$query" && ! -v "only[$module]" ]]; then
+        continue
+    fi
     pattern=${scope[$module]}
-    if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$changed"; then
+    if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$selecting" && ! reads_moved_input "$module"; then
         continue
     fi
     # Selection must not depend on the tools setup has yet to install.
@@ -344,7 +408,7 @@ for module in "${modules[@]}"; do
         # which reports the same need and Rust cache.
         if [[ "$module" == carla_bridge && -z "$all" ]]; then
             pattern=$(carla_bridge_scope)
-            grep -qE "$pattern" "$changed" || continue
+            grep -qE "$pattern" "$selecting" || continue
         fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
@@ -375,7 +439,7 @@ if ((${#missing[@]})); then
 fi
 
 # rs selects crates from the same list, or the whole workspace.
-rs_list=$changed
+rs_list=$selecting
 [[ -z "$all" ]] || rs_list=--all
 
 # large_files diffs against the same base, or checks every file.
@@ -386,8 +450,18 @@ large_base=$base
 # turn a narrow package selection into the shared-input fallback.
 js_list=--all
 if [[ -z "$all" ]]; then
-    grep -E "${scope[js]}" "$changed" >"$js_changed" || true
+    grep -E "${scope[js]}" "$selecting" >"$js_changed" || true
     js_list=$js_changed
+fi
+
+# Likewise for the tooling tests, which run every test for a path no
+# test names (see sh/gh/tooling-tests.py).
+tooling_list=--all
+if [[ -z "$all" ]]; then
+    grep -E "${scope[tooling]}" "$selecting" >"$tooling_changed" || true
+    # A swole bump keeps flake.lock, whose swole pin a test checks.
+    ! reads_moved_input tooling || echo flake.lock >>"$tooling_changed"
+    tooling_list=$tooling_changed
 fi
 
 # A trapped shell defers its trap while a foreground command runs, and a TERM
@@ -415,14 +489,26 @@ stop() {
     until wait; do :; done
 }
 
-# Writes the tracked and new files matching the patterns to $listed,
-# NUL-separated, skipping whatever .gitignore does (node_modules, target) and
-# tracked files deleted from the working tree, which no formatter can read.
+# Whether a lint checks every file rather than the changed ones (see full=).
+whole() {
+    [[ -n "$all" || ! -v "full[$1]" ]] || grep -qE "${full[$1]}" "$selecting"
+}
+
+# Writes the files a module's lint checks to $listed, NUL-separated: the
+# tracked and new files matching the globs, skipping whatever .gitignore does
+# (node_modules, target), or only the changed files its pattern matches (see
+# whole). Either way it skips files deleted from the working tree, which no
+# formatter can read. Each lint still applies its own config's exclusions.
 files() {
-    local file
-    run git ls-files -z --cached --others --exclude-standard -- "$@" >"$listed.all"
+    local module=$1 file
+    shift
+    if whole "$module"; then
+        run git ls-files -z --cached --others --exclude-standard -- "$@" >"$listed.all"
+    else
+        { grep -E "${scope[$module]}" "$selecting" || true; } | tr '\n' '\0' >"$listed.all"
+    fi
     while IFS= read -r -d '' file; do
-        [[ ! -e "$file" ]] || printf '%s\0' "$file"
+        [[ ! -f "$file" ]] || printf '%s\0' "$file"
     done <"$listed.all" >"$listed"
 }
 
@@ -435,8 +521,8 @@ step() {
         check:workers) run just js workers ;;
         check:dead_code) run just js dead-code ;;
         check:moq_sh) run just infra moq-sh test ;;
-        # The check keeps docs and the isolated default-media lint; the test
-        # phase enforces the other clippy checks in its existing build.
+        # Under CI_STRICT, check also runs rustdoc and the isolated Rust lints;
+        # the test phase enforces the remaining clippy checks in its existing build.
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
         check:carla_bridge) run just carla bridge-check ;;
@@ -445,7 +531,7 @@ step() {
             run bash sh/local.sh cargo check --locked --package moq-relay --package moq-bench
             ;;
         check:quest) run bash sh/quest.sh check ;;
-        check:tooling) run just gh test ;;
+        check:tooling) run just gh test "$tooling_list" ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
@@ -481,10 +567,13 @@ step() {
             }
             ;;
         check:cargo_nix) run just rs cargo-nix --check ;;
-        check:biome) run just biome ;;
+        check:biome)
+            files biome
+            [[ ! -s "$listed" ]] || run just biome --files="$listed"
+            ;;
         check:markdown)
-            run uv run --no-project python sh/js/install.py frozen
-            run sh/markdown.sh check
+            files markdown '*.md' '*.markdown'
+            [[ ! -s "$listed" ]] || run xargs -0 rumdl check --quiet -- <"$listed"
             ;;
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
@@ -497,18 +586,21 @@ step() {
             run python3 sh/coverage-tables.py js/room/verify/README.md js/watch/verify/README.md js/publish/verify/README.md
             ;;
         check:python)
-            files '*.py' '*.pyi'
+            files python '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"
             run xargs -0 ruff format --check --force-exclude <"$listed"
             ;;
-        check:toml) RUST_LOG=error run taplo format --check ;;
+        check:toml)
+            files toml '*.toml'
+            [[ ! -s "$listed" ]] || RUST_LOG=error run xargs -0 taplo format --check <"$listed"
+            ;;
         check:nix)
-            files '*.nix'
-            run xargs -0 nixfmt --check <"$listed"
+            files nix '*.nix'
+            [[ ! -s "$listed" ]] || run xargs -0 nixfmt --check <"$listed"
             ;;
         check:justfile)
-            files justfile '*/justfile'
-            run xargs -0 -n1 just --fmt --check --justfile <"$listed"
+            files justfile justfile '*/justfile'
+            [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --check --justfile <"$listed"
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js) run just js test-changed "$js_list" ;;
@@ -517,26 +609,35 @@ step() {
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;
         fix:js) run just js fix-changed "$js_list" ;;
-        fix:biome) run just biome-fix ;;
+        fix:biome)
+            files biome
+            [[ ! -s "$listed" ]] || run just biome-fix --files="$listed"
+            ;;
         fix:markdown)
-            run uv run --no-project python sh/js/install.py update
-            run sh/markdown.sh fix
+            files markdown '*.md' '*.markdown'
+            [[ ! -s "$listed" ]] || run xargs -0 rumdl fmt --quiet -- <"$listed"
             ;;
         fix:python)
-            files '*.py' '*.pyi'
+            files python '*.py' '*.pyi'
             run xargs -0 ruff check --fix --force-exclude <"$listed"
             run xargs -0 ruff format --force-exclude <"$listed"
             ;;
-        fix:toml) RUST_LOG=error run taplo format ;;
+        fix:toml)
+            files toml '*.toml'
+            [[ ! -s "$listed" ]] || RUST_LOG=error run xargs -0 taplo format <"$listed"
+            ;;
         fix:nix)
-            files '*.nix'
-            run xargs -0 nixfmt <"$listed"
+            files nix '*.nix'
+            [[ ! -s "$listed" ]] || run xargs -0 nixfmt <"$listed"
             ;;
         fix:justfile)
-            files justfile '*/justfile'
-            run xargs -0 -n1 just --fmt --justfile <"$listed"
+            files justfile justfile '*/justfile'
+            [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --justfile <"$listed"
             ;;
-        *:shell) run sh/shell.sh "$1" ;;
+        *:shell)
+            files shell
+            [[ ! -s "$listed" ]] || run sh/shell.sh "$1" --files="$listed"
+            ;;
         *) run just "$2" "$1" ;;
     esac
 }
@@ -595,19 +696,27 @@ snapshot() (
 # whole working tree, not the files its pattern matches, since a phase reads
 # more than selects it (moq-net's unit tests run test/interop's scripts, which
 # import js/), and no list of those reads stays complete. Beside the tree: the
-# diff, which picks the crates a phase covers, its tools, and the environment.
-# Every exported variable counts but the shell's and systemd's per-run
-# bookkeeping (`quest gate` runs a command as a systemd unit) and the
-# dispatcher's own CHECK_* controls, so an unforeseen one that steers a build or
-# a test can only cost a rerun. Ignored files are left out: what they hold, such
-# as node_modules, follows from tracked ones like bun.lock.
+# diff and its base, which pick the crates a phase covers, its tools, and the
+# environment.
+# Every exported variable counts except the shell's, systemd's, `quest gate`'s,
+# and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
+# NEXTEST_NO_FAIL_FAST, and the default/ci NEXTEST_PROFILE values (which only
+# change timeouts or output, never test coverage; other profiles such as sweep
+# stay distinct). CI_STRICT stays in the key because Rust tests and isolated
+# lints branch on it, so a local `just check` pass never satisfies `just ci`.
+# Ignored files are left out: what they hold, such as node_modules, follows from
+# tracked ones like bun.lock.
 memo_key() (
     set -e
     phase=$1 module=$2 tree=$3
     {
         echo "$phase $module $tree ${all:+all}"
-        [[ -n "$all" ]] || cat "$changed"
-        grep -Ev '^declare -x (PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*)(=|$)' <<<"$inherited"
+        # The base's lockfiles narrow the selection too, beyond the changed paths.
+        [[ -n "$all" ]] || {
+            echo "$CHANGED_BASE"
+            cat "$changed"
+        }
+        grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"
     } | git hash-object --stdin
@@ -774,11 +883,13 @@ cancel() {
 logs=$(mktemp -d)
 
 # The memo lives in this worktree's git directory, so it goes with the worktree.
-# CI and `just ci` (CI_STRICT) always run every phase.
+# GitHub Actions (CI and the merge queue) always runs every phase.
 # Each memo phase's key is taken here, before any phase runs, where errexit
-# stops the run if one cannot be computed. Only a local check reads or writes
-# a pass, and CHECK_RERUN=1 only writes one; any local run, `just ci` included,
-# forgets the pass of a phase that fails, so a flaky failure is never skipped.
+# stops the run if one cannot be computed. Local `just check` and `just ci` both
+# read and write passes (with CI_STRICT in the key, so a non-strict check never
+# satisfies `just ci`, while identical `just ci` or `CI_STRICT=1 just check` ->
+# `just ci` runs hit), CHECK_RERUN=1 only writes one, and any local failure
+# forgets the pass of that phase so a flaky failure is never skipped.
 memo_dir=
 tree=
 declare -A keys=()
@@ -786,7 +897,7 @@ if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
     for module in "${selected[@]}"; do
         [[ -v "memo[$module]" ]] || continue
         memo_dir=$(git rev-parse --path-format=absolute --git-path moq-check)
-        [[ "$action" == check && -z "${CI_STRICT:-}" ]] || break
+        [[ "$verb" == check ]] || break
         [[ -n "$tree" ]] || tree=$(snapshot)
         phases_of "$module"
         for phase in "${phases[@]}"; do
@@ -835,7 +946,7 @@ failed_status=0
 # A trapped signal that lands after `wait -n` returns, before the next builtin
 # runs, makes Bash end the exit trap's first wait at once, though that signal's
 # trap already ran; the next wait blocks until every lane has exited.
-trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$js_changed"' EXIT
+trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$selecting" "$js_changed" "$tooling_changed"' EXIT
 trap 'exit 130' INT
 trap '((limit == 1)) || stopped; exit 143' TERM
 

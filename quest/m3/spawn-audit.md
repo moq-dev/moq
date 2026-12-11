@@ -67,7 +67,7 @@ Changed 2026-11-07 (maintainer, /quest-plan from the API sweep of open PRs and r
 
 Settled 2026-11-08: the public entry points that leave a task running past their call
 are kept, each on a dependency that already needs a tokio runtime, with the reason at
-the site: moq-hls `Server::broadcaster` (axum), moq-auth `Client::connect` and
+the site: moq-hls `Server::broadcaster` (axum; superseded 2026-12-09 for `0.23` by [hls-server-no-tokio-spawn](/quest/0.23/hls-server-no-tokio-spawn.md)), moq-auth `Client::connect` and
 `attach` (reqwest), moq-webrtc as a whole (moq-tokio, axum, tokio sockets; see its
 crate docs), and moq-video `capture::open` on Linux PipeWire (ashpd), whose portal
 session task closes the session after the returned stream drops. Every other non-test

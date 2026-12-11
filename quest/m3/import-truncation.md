@@ -27,10 +27,6 @@ inside a non-keyframe fragment.
 
 Public API: none. Wire: none.
 
-## Required
-
-- [moq-mux imports a regular MP4](/quest/m3/mp4-import.md) - `mp4::Import` lands there
-
 ## Closes
 
 - [#10599](https://github.com/moq-dev/moq/issues/10599)

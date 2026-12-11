@@ -18,6 +18,7 @@ def dispatch_env(**overrides):
         "GITHUB_BASE_REF",
         "GITHUB_ACTIONS",
         "GITHUB_STEP_SUMMARY",
+        "NEXTEST_PROFILE",
     ):
         env.pop(key, None)
     env.update(overrides)

@@ -30,61 +30,8 @@ use std::{
 
 use crate::{BoundsExceeded, Error, Result, track};
 
-/// A rate, in bits per second.
-///
-/// A newtype rather than a bare integer because everything that meets in an
-/// [`Allocator`] is the same quantity measured the same way: a congestion
-/// controller's estimate, a track's reservation, an encoder's ceiling. One of them
-/// reading bytes per second, or kilobits, is off by a factor of eight or a thousand
-/// and still typechecks, which is the kind of wrong that reaches production.
-///
-/// Named for what it measures rather than for the module: `Session::stats` has called
-/// this quantity a rate all along (`estimated_send_rate`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rate(u64);
-
-impl Rate {
-	/// No bandwidth at all.
-	pub const ZERO: Self = Self(0);
-
-	/// A rate in bits per second, the unit every wire and codec API here uses.
-	pub const fn from_bps(bps: u64) -> Self {
-		Self(bps)
-	}
-
-	/// A rate in kilobits (1000 bits) per second, saturating.
-	pub const fn from_kbps(kbps: u64) -> Self {
-		Self(kbps.saturating_mul(1_000))
-	}
-
-	/// A rate in megabits (1000 kilobits) per second, saturating.
-	pub const fn from_mbps(mbps: u64) -> Self {
-		Self(mbps.saturating_mul(1_000_000))
-	}
-
-	/// This rate in bits per second, for handing to a codec or FFI that wants a plain integer.
-	pub const fn as_bps(self) -> u64 {
-		self.0
-	}
-
-	/// This rate scaled by `factor`, saturating at both ends.
-	///
-	/// For fractional arithmetic, such as halving a rate, without spreading `as`
-	/// casts across the callers.
-	pub fn scaled(self, factor: f64) -> Self {
-		let scaled = self.0 as f64 * factor.max(0.0);
-		if scaled >= u64::MAX as f64 {
-			Self(u64::MAX)
-		} else {
-			Self(scaled as u64)
-		}
-	}
-
-	/// The absolute difference between two rates.
-	pub const fn abs_diff(self, other: Self) -> Self {
-		Self(self.0.abs_diff(other.0))
-	}
-}
+#[doc(inline)]
+pub use kixel_net::Rate;
 
 /// A rate cap: the sustained rate media may arrive or leave at, and the burst above it.
 ///
@@ -349,14 +296,30 @@ impl Weak {
 /// estimate, so a session samples its transport only while a sender reserves; holding
 /// the allocator alone is not demand, as holding [`Viewers`] is not.
 ///
+/// A track published over several connections at once follows them all through
+/// [`lowest`](Self::lowest).
+///
 /// Clones share one registry, so hand a clone to each sender.
 #[derive(Clone)]
-pub struct Allocator {
+pub struct Allocator(Kind);
+
+/// What an [`Allocator`] divides.
+#[derive(Clone)]
+enum Kind {
+	/// One connection's estimate.
+	One(Divider),
+	/// Several connections' estimates, each reservation following the lowest of its slices.
+	Lowest(Arc<[Divider]>),
+}
+
+/// One connection's registry and the estimate it divides.
+#[derive(Clone)]
+struct Divider {
 	estimate: Source,
 	registry: kio::Producer<Registry>,
 }
 
-/// What an [`Allocator`] divides, held without requesting it: each reservation mints its own
+/// What a [`Divider`] divides, held without requesting it: each reservation mints its own
 /// [`Consumer`].
 #[derive(Clone)]
 enum Source {
@@ -383,8 +346,119 @@ impl From<Consumer> for Source {
 	fn from(consumer: Consumer) -> Self {
 		match &consumer.inner {
 			Inner::Whole(state) => Self::Whole(state.passive()),
-			Inner::Share(_) | Inner::Unavailable => Self::Held(consumer),
+			Inner::Share(_) | Inner::Lowest(_) | Inner::Unavailable => Self::Held(consumer),
 		}
+	}
+}
+
+impl Divider {
+	fn new(estimate: Consumer) -> Self {
+		Self {
+			estimate: estimate.into(),
+			registry: kio::Producer::default(),
+		}
+	}
+
+	fn unlimited() -> Self {
+		Self::new(Consumer {
+			inner: Inner::Unavailable,
+			last: None,
+			probed: false,
+		})
+	}
+
+	/// Override the target, refusing one above the registry's limit.
+	fn retarget(&self, target: Option<Rate>) -> Result<()> {
+		let Ok(mut registry) = self.registry.write() else {
+			unreachable!("the divider holds its own registry producer")
+		};
+		registry.fits(target.map_or(0, |target| u128::from(target.as_bps())))?;
+		if registry.target != target {
+			registry.target = target;
+		}
+		Ok(())
+	}
+
+	#[cfg(any(feature = "async", test))]
+	fn target(&self) -> Target {
+		let Ok(mut registry) = self.registry.write() else {
+			unreachable!("the divider holds its own registry producer")
+		};
+		registry.probes += 1;
+		drop(registry);
+		Target {
+			registry: Some(self.registry.consume()),
+			probing: Some(self.registry.downgrade()),
+			last: None,
+		}
+	}
+
+	/// The connection whose subscriptions gate these reservations, assigned on first ask.
+	#[cfg(any(feature = "async", test))]
+	fn audience(&self) -> track::Audience {
+		let Ok(mut registry) = self.registry.write() else {
+			unreachable!("the divider holds its own registry producer")
+		};
+		if let Some(audience) = registry.audience {
+			return audience;
+		}
+		let audience = track::Audience::new();
+		registry.audience = Some(audience);
+		// Every claim is gated afresh, so the current division is stale.
+		registry.generation += 1;
+		audience
+	}
+
+	fn reserve(&self, track: &track::Demand, max: Rate) -> Claim {
+		// Read the track before taking the registry lock, so the two are never held
+		// at once and there's no order to get wrong.
+		let claimed = self.claim(self.estimate.consume(), Some(track.clone()), track.priority(), max);
+		let Ok(claim) = claimed else {
+			unreachable!("an allocator's registry has no limit")
+		};
+		claim
+	}
+
+	/// Claim up to `max` of `estimate`, active whenever `demand` is, or always without one.
+	///
+	/// Errors without claiming when the ceilings would sum above the registry's limit.
+	fn claim(&self, estimate: Consumer, demand: Option<track::Demand>, priority: i8, max: Rate) -> Result<Claim> {
+		let (id, grants) = {
+			// Nothing ever closes this channel: the divider holds the only producer
+			// and never aborts it, so it's open for as long as `self` is.
+			let Ok(mut registry) = self.registry.write() else {
+				unreachable!("the divider holds its own registry producer")
+			};
+			// Closed tracks can't be demanded again; drop them rather than walking
+			// them on every poll for the rest of the connection.
+			let closed: Vec<u64> = registry
+				.entries
+				.iter()
+				.filter(|(_, entry)| entry.demand.as_ref().is_some_and(track::Demand::is_closed))
+				.map(|(id, _)| *id)
+				.collect();
+			for id in closed {
+				registry.remove(id);
+			}
+			registry.fits(registry.reserved + u128::from(max.as_bps()))?;
+
+			let id = registry.next_id;
+			registry.next_id += 1;
+			registry.generation += 1;
+			registry.reserved += u128::from(max.as_bps());
+			registry.entries.insert(id, Entry { demand, priority, max });
+			(id, registry.grants.clone())
+		};
+
+		Ok(Claim {
+			share: Share {
+				estimate,
+				registry: self.registry.consume(),
+				grants,
+				id,
+			},
+			registry: self.registry.downgrade(),
+		})
 	}
 }
 
@@ -395,9 +469,51 @@ impl Allocator {
 	/// reservation's slice. A session's own comes from
 	/// `Session::allocator` with the `async` feature.
 	pub fn new(estimate: Consumer) -> Self {
-		Self {
-			estimate: estimate.into(),
-			registry: kio::Producer::default(),
+		Self(Kind::One(Divider::new(estimate)))
+	}
+
+	/// Follow every connection in `allocators` at once, as a track published over each does.
+	///
+	/// [`reserve`](Self::reserve) claims on every one of them, and the reservation reports
+	/// the lowest slice among the connections that read the track, so a sender never
+	/// outruns any connection carrying it. A connection nobody reads the track through
+	/// claims nothing from its siblings and sets no ceiling, so losing the connection its
+	/// readers watched through hands the sender the next one's slice rather than holding
+	/// the last slice it was granted. While no connection reads the track, the reservation
+	/// reports the lowest slice it would get back, as an idle one on a single connection does.
+	///
+	/// A connection's readers are the subscriptions its own sessions serve, so take each
+	/// allocator from its session or connection. A connection whose estimate is gone for
+	/// good drops out, and one passed twice counts once. The reservation reports `None`
+	/// while none of the connections it follows has an estimate, including when every one
+	/// reading the track lacks one, and once none of them ever will, closes as a single one does.
+	///
+	/// Each connection still probes for its own claim. [`set_target`](Self::set_target)
+	/// overrides every connection's target. This allocator has no registry of its own, so a
+	/// `Client::with_allocator` (with the `async` feature) handed one probes for nothing and
+	/// tells its readers apart from nobody's.
+	pub fn lowest(allocators: impl IntoIterator<Item = Allocator>) -> Self {
+		let mut dividers: Vec<Divider> = Vec::new();
+		for allocator in allocators {
+			let flat = match allocator.0 {
+				Kind::One(divider) => vec![divider],
+				Kind::Lowest(dividers) => dividers.to_vec(),
+			};
+			// A connection passed twice claims once, or its track would compete with itself.
+			for divider in flat {
+				if !dividers.iter().any(|known| known.registry.is_clone(&divider.registry)) {
+					dividers.push(divider);
+				}
+			}
+		}
+		Self(Kind::Lowest(dividers.into()))
+	}
+
+	/// The dividers this allocator claims on.
+	fn dividers(&self) -> &[Divider] {
+		match &self.0 {
+			Kind::One(divider) => std::slice::from_ref(divider),
+			Kind::Lowest(dividers) => dividers,
 		}
 	}
 
@@ -405,15 +521,19 @@ impl Allocator {
 	#[cfg(feature = "async")]
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
-		Self {
-			estimate: estimate
-				.unwrap_or(Consumer {
-					inner: Inner::Unavailable,
-					last: None,
-					probed: false,
-				})
-				.into(),
-			registry: self.registry.clone(),
+		match &self.0 {
+			Kind::One(divider) => Self(Kind::One(Divider {
+				estimate: estimate
+					.unwrap_or(Consumer {
+						inner: Inner::Unavailable,
+						last: None,
+						probed: false,
+					})
+					.into(),
+				registry: divider.registry.clone(),
+			})),
+			// Its connections bring their own estimates.
+			Kind::Lowest(_) => self.clone(),
 		}
 	}
 
@@ -422,23 +542,14 @@ impl Allocator {
 	/// The override covers these reservations only: `Some(Rate::ZERO)` stops probing for
 	/// them, but a session still probes up to the PROBE target its peer sends, since it
 	/// probes to the larger of the two. The override is the registry's, so it holds for
-	/// every clone and across the reconnects a persistent allocator spans.
+	/// every clone and across the reconnects a persistent allocator spans. On an allocator
+	/// from [`lowest`](Self::lowest) it overrides every connection's.
 	pub fn set_target(&self, target: Option<Rate>) {
-		if self.retarget(target).is_err() {
-			unreachable!("an allocator's registry has no limit")
+		for divider in self.dividers() {
+			if divider.retarget(target).is_err() {
+				unreachable!("an allocator's registry has no limit")
+			}
 		}
-	}
-
-	/// Override the target, refusing one above the registry's limit.
-	fn retarget(&self, target: Option<Rate>) -> Result<()> {
-		let Ok(mut registry) = self.registry.write() else {
-			unreachable!("the allocator holds its own registry producer")
-		};
-		registry.fits(target.map_or(0, |target| u128::from(target.as_bps())))?;
-		if registry.target != target {
-			registry.target = target;
-		}
-		Ok(())
 	}
 
 	/// Follow the probe target, for the session that probes on the reservations' behalf.
@@ -448,15 +559,26 @@ impl Allocator {
 	#[cfg(any(feature = "async", test))]
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn target(&self) -> Target {
-		let Ok(mut registry) = self.registry.write() else {
-			unreachable!("the allocator holds its own registry producer")
-		};
-		registry.probes += 1;
-		drop(registry);
-		Target {
-			registry: Some(self.registry.consume()),
-			probing: self.registry.downgrade(),
-			last: None,
+		match &self.0 {
+			Kind::One(divider) => divider.target(),
+			// Each connection's own session probes for its claim.
+			Kind::Lowest(_) => Target {
+				registry: None,
+				probing: None,
+				last: None,
+			},
+		}
+	}
+
+	/// The connection whose subscriptions gate these reservations, for the session serving
+	/// them to tag its own. `None` for an allocator from [`lowest`](Self::lowest), whose
+	/// connections each have their own.
+	#[cfg(any(feature = "async", test))]
+	// A session tags the subscriptions it serves; the tag is no use to anything else.
+	pub(crate) fn audience(&self) -> Option<track::Audience> {
+		match &self.0 {
+			Kind::One(divider) => Some(divider.audience()),
+			Kind::Lowest(_) => None,
 		}
 	}
 
@@ -467,14 +589,7 @@ impl Allocator {
 	/// and it saves every config struct on the way down from being an `Option`. It is
 	/// also [`Default`], so a config that never sets one encodes at its configured rate.
 	pub fn unlimited() -> Self {
-		Self {
-			estimate: Source::Held(Consumer {
-				inner: Inner::Unavailable,
-				last: None,
-				probed: false,
-			}),
-			registry: kio::Producer::default(),
-		}
+		Self(Kind::One(Divider::unlimited()))
 	}
 
 	/// Reserve up to `max` for `track`, returning the reservation.
@@ -502,8 +617,8 @@ impl Allocator {
 	/// one tier of audio and video still serves audio's small reservation in full
 	/// before video takes the remainder.
 	///
-	/// The reservation lasts as long as the returned [`Reservation`]: hold it for as
-	/// long as the sender is publishing, change the ceiling with
+	/// The reservation lasts as long as the returned [`Reservation`]: hold it for as long
+	/// as the sender is publishing, change the ceiling with
 	/// [`update`](Reservation::update), and drop it to hand the room back. It is
 	/// released when the track closes either way, since a [`track::Demand`] is a weak
 	/// handle and reserving never keeps a track alive.
@@ -511,56 +626,15 @@ impl Allocator {
 	/// Read the current slice through [`Reservation::consume`], which reports `None`
 	/// while the connection has no estimate, telling a sender to hold its current rate
 	/// rather than encode at zero. While nothing is subscribed to the track it reports
-	/// the slice the track would get back, without claiming it from the others.
+	/// the slice the track would get back, without claiming it from the others. On a
+	/// session's allocator only that session's subscriptions (or its connection's, across
+	/// reconnects) count; on one no session adopted, every consumer does.
 	pub fn reserve(&self, track: &track::Demand, max: Rate) -> Reservation {
-		// Read the track before taking the registry lock, so the two are never held
-		// at once and there's no order to get wrong.
-		let claimed = self.claim(self.estimate.consume(), Some(track.clone()), track.priority(), max);
-		let Ok(reservation) = claimed else {
-			unreachable!("an allocator's registry has no limit")
-		};
-		reservation
-	}
-
-	/// Claim up to `max` of `estimate`, active whenever `demand` is, or always without one.
-	///
-	/// Errors without claiming when the ceilings would sum above the registry's limit.
-	fn claim(&self, estimate: Consumer, demand: Option<track::Demand>, priority: i8, max: Rate) -> Result<Reservation> {
-		let (id, grants) = {
-			// Nothing ever closes this channel: the allocator holds the only producer
-			// and never aborts it, so it's open for as long as `self` is.
-			let Ok(mut registry) = self.registry.write() else {
-				unreachable!("the allocator holds its own registry producer")
-			};
-			// Closed tracks can't be demanded again; drop them rather than walking
-			// them on every poll for the rest of the connection.
-			let closed: Vec<u64> = registry
-				.entries
-				.iter()
-				.filter(|(_, entry)| entry.demand.as_ref().is_some_and(track::Demand::is_closed))
-				.map(|(id, _)| *id)
-				.collect();
-			for id in closed {
-				registry.remove(id);
+		Reservation(match &self.0 {
+			Kind::One(divider) => Claims::One(divider.reserve(track, max)),
+			Kind::Lowest(dividers) => {
+				Claims::Lowest(dividers.iter().map(|divider| divider.reserve(track, max)).collect())
 			}
-			registry.fits(registry.reserved + u128::from(max.as_bps()))?;
-
-			let id = registry.next_id;
-			registry.next_id += 1;
-			registry.generation += 1;
-			registry.reserved += u128::from(max.as_bps());
-			registry.entries.insert(id, Entry { demand, priority, max });
-			(id, registry.grants.clone())
-		};
-
-		Ok(Reservation {
-			share: Share {
-				estimate,
-				registry: self.registry.consume(),
-				grants,
-				id,
-			},
-			registry: self.registry.downgrade(),
 		})
 	}
 }
@@ -572,11 +646,12 @@ impl Allocator {
 /// lifetimes: read handles are cloned around and dropped freely, while the claim itself
 /// has to outlive every one of them or the sender silently stops claiming anything.
 #[must_use = "a dropped Reservation is released, so the sender claims nothing and its siblings take the room"]
-pub struct Reservation {
-	share: Share,
-	/// Weak so a reservation can't keep the registry alive: one outliving every
-	/// [`Allocator`] reports the estimate as gone rather than holding the channel open.
-	registry: kio::Weak<Registry>,
+pub struct Reservation(Claims);
+
+/// A [`Reservation`]'s claims: one per connection it follows.
+enum Claims {
+	One(Claim),
+	Lowest(Box<[Claim]>),
 }
 
 impl Reservation {
@@ -585,7 +660,16 @@ impl Reservation {
 	/// Stateless, unlike [`Consumer::poll_changed`], which carries a cursor over what it last
 	/// reported and so needs a handle of its own.
 	pub fn rate(&self) -> Option<Rate> {
-		self.share.grant()
+		match &self.0 {
+			Claims::One(claim) => claim.share.grant(),
+			Claims::Lowest(claims) => {
+				let mut lowest = Lowest::default();
+				for claim in claims {
+					lowest.add(claim.share.live(), false);
+				}
+				lowest.rate()
+			}
+		}
 	}
 
 	/// A handle reading this reservation's current slice of the estimate.
@@ -593,8 +677,12 @@ impl Reservation {
 	/// Cloneable and independent of the reservation: once the reservation is dropped
 	/// these report `None`, the same "hold your rate" a missing estimate reports.
 	pub fn consume(&self) -> Consumer {
+		let inner = match &self.0 {
+			Claims::One(claim) => Inner::Share(Box::new(claim.share.clone())),
+			Claims::Lowest(claims) => Inner::Lowest(claims.iter().map(|claim| claim.share.clone()).collect()),
+		};
 		Consumer {
-			inner: Inner::Share(Box::new(self.share.clone())),
+			inner,
 			last: None,
 			probed: false,
 		}
@@ -611,11 +699,27 @@ impl Reservation {
 	/// Does nothing once every [`Allocator`] is gone, since there is then nothing left
 	/// dividing anything; a reader learns that from its [`consumer`](Self::consume).
 	pub fn update(&self, max: Rate) {
-		if self.resize(max).is_err() {
-			unreachable!("an allocator's registry has no limit")
+		let claims = match &self.0 {
+			Claims::One(claim) => std::slice::from_ref(claim),
+			Claims::Lowest(claims) => claims,
+		};
+		for claim in claims {
+			if claim.resize(max).is_err() {
+				unreachable!("an allocator's registry has no limit")
+			}
 		}
 	}
+}
 
+/// One claim on one connection's registry, released on drop.
+struct Claim {
+	share: Share,
+	/// Weak so a claim can't keep the registry alive: one outliving every
+	/// [`Allocator`] reports the estimate as gone rather than holding the channel open.
+	registry: kio::Weak<Registry>,
+}
+
+impl Claim {
 	/// Change the ceiling, refusing one that would sum above the registry's limit.
 	fn resize(&self, max: Rate) -> Result<()> {
 		let Some(registry) = self.registry.upgrade() else {
@@ -636,7 +740,7 @@ impl Reservation {
 	}
 }
 
-impl Drop for Reservation {
+impl Drop for Claim {
 	fn drop(&mut self) {
 		let Some(registry) = self.registry.upgrade() else {
 			return;
@@ -645,6 +749,58 @@ impl Drop for Reservation {
 			return;
 		};
 		registry.remove(self.share.id);
+	}
+}
+
+/// What a combined reservation follows, folded over its connections' slices: the lowest
+/// among those reading the track while any does, else among every one with an estimate.
+#[derive(Default)]
+struct Lowest {
+	/// The lowest slice of a connection reading the track, and whether every such one probes.
+	read: Option<(Rate, bool)>,
+	/// The lowest slice of any connection with an estimate, and whether every one probes.
+	any: Option<(Rate, bool)>,
+	/// Whether any connection reads the track, estimate or not: one without an estimate
+	/// says to hold the rate, never to follow an idle connection's would-be slice.
+	reader: bool,
+}
+
+impl Lowest {
+	/// Count one connection's reading, `None` once it dropped out, and whether it is probed.
+	fn add(&mut self, reading: Option<Reading>, probed: bool) {
+		let Some(reading) = reading else {
+			return;
+		};
+		self.reader |= reading.read;
+		let Some(rate) = reading.rate else {
+			return;
+		};
+		let fold = |current: Option<(Rate, bool)>| match current {
+			Some((lowest, all)) => (lowest.min(rate), all && probed),
+			None => (rate, probed),
+		};
+		self.any = Some(fold(self.any));
+		if reading.read {
+			self.read = Some(fold(self.read));
+		}
+	}
+
+	/// The readers' lowest while any connection reads the track, else every connection's.
+	fn followed(&self) -> Option<(Rate, bool)> {
+		match self.reader {
+			true => self.read,
+			false => self.any,
+		}
+	}
+
+	/// The slice followed, or `None` while none of the connections it follows has an estimate.
+	fn rate(&self) -> Option<Rate> {
+		self.followed().map(|(rate, _)| rate)
+	}
+
+	/// Whether every connection counted toward [`Self::rate`] is probed, so it can rise.
+	fn probed(&self) -> bool {
+		self.followed().is_some_and(|(_, probed)| probed)
 	}
 }
 
@@ -660,9 +816,13 @@ impl Default for Allocator {
 // `Debug`. The registry is the only part worth printing.
 impl std::fmt::Debug for Allocator {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Allocator")
-			.field("registered", &self.registry.read().entries.len())
-			.finish()
+		match &self.0 {
+			Kind::One(divider) => f
+				.debug_struct("Allocator")
+				.field("registered", &divider.registry.read().entries.len())
+				.finish(),
+			Kind::Lowest(dividers) => f.debug_struct("Allocator").field("lowest", &dividers.len()).finish(),
+		}
 	}
 }
 
@@ -693,7 +853,7 @@ impl std::fmt::Debug for Allocator {
 pub struct Viewers {
 	/// The registry, whose own estimate is unused: each viewer reads one minted from
 	/// `estimate`, so holding the registry is not demand.
-	registry: Allocator,
+	registry: Divider,
 	/// Mints the receive estimate each viewer reads, or `None` when there is none.
 	estimate: Option<Weak>,
 }
@@ -775,7 +935,7 @@ impl Viewers {
 /// No receive estimate to divide, with the PROBE target's limit.
 impl Default for Viewers {
 	fn default() -> Self {
-		let registry = Allocator::unlimited();
+		let registry = Divider::unlimited();
 		if let Ok(mut state) = registry.registry.write() {
 			state.limit = Some(Self::MAX_TARGET);
 		}
@@ -799,7 +959,7 @@ impl std::fmt::Debug for Viewers {
 ///
 /// Holding it requests PROBE. Dropping it releases the claim and lowers the PROBE target.
 #[must_use = "a dropped Viewer is released, so the broadcast claims nothing and the PROBE target drops"]
-pub struct Viewer(Reservation);
+pub struct Viewer(Claim);
 
 impl Viewer {
 	/// This viewer's slice of the receive estimate right now.
@@ -807,7 +967,7 @@ impl Viewer {
 	/// `None` while the connection has no receive estimate, telling a player to hold its
 	/// current selection.
 	pub fn rate(&self) -> Option<Rate> {
-		self.0.rate()
+		self.0.share.grant()
 	}
 
 	/// A handle reading this viewer's current slice of the receive estimate.
@@ -815,7 +975,11 @@ impl Viewer {
 	/// Cloneable and independent of the viewer: once the viewer is dropped these report
 	/// `None`. [`Consumer::probed`] reports whether the peer is asked to probe for it.
 	pub fn consume(&self) -> Consumer {
-		self.0.consume()
+		Consumer {
+			inner: Inner::Share(Box::new(self.0.share.clone())),
+			last: None,
+			probed: false,
+		}
 	}
 
 	/// Change the ceiling, keeping the same claim, as when a catalog enables or disables a rendition.
@@ -844,6 +1008,9 @@ struct Registry {
 	limit: Option<Rate>,
 	/// How many sessions probe for these reservations, each through its [`Target`].
 	probes: usize,
+	/// The connection whose subscriptions gate the claims, once a session serves them, or
+	/// `None` while every consumer does.
+	audience: Option<track::Audience>,
 	/// Bumped whenever an entry is added, moved or removed, so a [`Plan`] knows the
 	/// entries it divided are still the registry's.
 	generation: u64,
@@ -894,14 +1061,15 @@ pub(crate) struct Target {
 	/// `None` once every allocator is gone.
 	registry: Option<kio::Consumer<Registry>>,
 	/// Weak, so a session never keeps the registry alive, only counts itself while it does.
-	probing: kio::Weak<Registry>,
+	/// `None` for a combined allocator's, which probes for nothing.
+	probing: Option<kio::Weak<Registry>>,
 	last: Option<Rate>,
 }
 
 #[cfg(any(feature = "async", test))]
 impl Drop for Target {
 	fn drop(&mut self) {
-		let Some(registry) = self.probing.upgrade() else {
+		let Some(registry) = self.probing.as_ref().and_then(kio::Weak::upgrade) else {
 			return;
 		};
 		let Ok(mut registry) = registry.write() else {
@@ -958,8 +1126,40 @@ struct Share {
 impl Share {
 	/// This share's slice right now.
 	fn grant(&self) -> Option<Rate> {
+		// Without an estimate there is nothing to divide, and whether the track is read only
+		// matters to a combined reservation, so skip planning (and watching every track's demand).
 		let estimate = self.estimate.peek()?;
-		self.grants.grant(&self.registry, estimate, self.id)
+		self.grants
+			.slice(&self.registry, estimate, self.id)
+			.map(|slice| slice.rate)
+	}
+
+	/// This share's slice right now and whether its connection reads the track, `None` once
+	/// its track closed.
+	fn reading(&self) -> Option<Reading> {
+		let estimate = self.estimate.peek();
+		// Divided over nothing without an estimate, which still says whether the track is read.
+		let slice = self
+			.grants
+			.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
+		Some(Reading {
+			rate: estimate.map(|_| slice.rate),
+			read: slice.read,
+		})
+	}
+
+	/// [`Self::reading`], or `None` once the estimate or the registry is gone for good, as
+	/// [`poll_lowest`] drops such a connection out.
+	fn live(&self) -> Option<Reading> {
+		match self.gone() {
+			true => None,
+			false => self.reading(),
+		}
+	}
+
+	/// Whether the estimate or the registry is gone for good.
+	fn gone(&self) -> bool {
+		self.estimate.is_closed() || self.registry.is_closed()
 	}
 
 	/// Whether a session probes for this share's registry, toward a target above zero.
@@ -970,10 +1170,10 @@ impl Share {
 		registry.probes > 0 && registry.target() > Rate::ZERO
 	}
 
-	/// This share's slice and whether a session probes for it, arming `waiter` for
-	/// everything that could move either: the estimate, the registry, and each
-	/// track's demand.
-	fn poll_grant(&mut self, waiter: &kio::Waiter) -> Poll<Result<(Option<Rate>, bool)>> {
+	/// Arm `waiter` for everything that could move this share's slice or whether a session
+	/// probes for it: the estimate, the registry, and each track's demand. Errors once the
+	/// estimate or the registry is gone for good. Read the slice after this returns.
+	fn poll_armed(&mut self, waiter: &kio::Waiter) -> Result<()> {
 		// Drain the estimate rather than polling it once. A poll that returns Ready
 		// registers no waker, and this share may still conclude its own slice didn't
 		// move (its reservation caps it, so most estimate changes don't reach it) and
@@ -985,7 +1185,7 @@ impl Share {
 				// Moved: go round again, which either finds it settled and arms the
 				// waker, or finds it moved again and makes progress toward the latest.
 				Poll::Ready(Ok(_)) => continue,
-				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+				Poll::Ready(Err(err)) => return Err(err),
 				Poll::Pending => break,
 			}
 		}
@@ -993,7 +1193,7 @@ impl Share {
 		// Wake on any registration change. The closure never completes, so the only
 		// ready outcome is the registry being gone, i.e. every allocator dropped.
 		if let Poll::Ready(Err(_)) = self.registry.poll(waiter, |_| Poll::<()>::Pending) {
-			return Poll::Ready(Err(Error::Dropped));
+			return Err(Error::Dropped);
 		}
 
 		// Wake on any track's demand moving. The division watches the tracks once on
@@ -1002,12 +1202,26 @@ impl Share {
 		// or wakes this waiter.
 		self.grants.watch.park(waiter);
 
-		let grant = self
-			.estimate
-			.peek()
-			.and_then(|estimate| self.grants.grant(&self.registry, estimate, self.id));
-		Poll::Ready(Ok((grant, self.probed())))
+		Ok(())
 	}
+}
+
+/// One connection's view of a claim.
+#[derive(Copy, Clone)]
+struct Reading {
+	/// Its slice, `None` while the connection has no estimate.
+	rate: Option<Rate>,
+	/// Whether the connection reads the claim's track.
+	read: bool,
+}
+
+/// One claim's slice of its connection's estimate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Slice {
+	rate: Rate,
+	/// Whether the connection reads the claim's track, so it counts toward the others'
+	/// division rather than reporting what it would get back.
+	read: bool,
 }
 
 /// One demanded track's claim, snapshotted out of the [`Registry`] so no lock is
@@ -1047,7 +1261,7 @@ struct Grants {
 
 impl Grants {
 	/// `id`'s slice of `estimate`, dividing it again only when something it depends on moved.
-	fn grant(&self, registry: &kio::Consumer<Registry>, estimate: Rate, id: u64) -> Option<Rate> {
+	fn slice(&self, registry: &kio::Consumer<Registry>, estimate: Rate, id: u64) -> Option<Slice> {
 		let mut plan = self.plan.lock();
 		// Read before the tracks are, so a move while they are read invalidates this plan.
 		let epoch = self.watch.epoch.load(Ordering::SeqCst);
@@ -1060,7 +1274,7 @@ impl Grants {
 			}
 			_ => *plan = Some(Plan::new(registry, &self.watch, estimate, epoch)),
 		}
-		plan.as_ref().and_then(|plan| plan.grant(id))
+		plan.as_ref().and_then(|plan| plan.slice(id))
 	}
 }
 
@@ -1141,9 +1355,9 @@ impl Plan {
 	/// divide `estimate` among them.
 	fn new(registry: &kio::Consumer<Registry>, watch: &Arc<Watch>, estimate: Rate, epoch: u64) -> Self {
 		// Snapshot the registry so the tracks can be read without holding its lock.
-		let (generation, claims): (u64, Vec<(Want, Option<track::Demand>)>) = {
+		let (generation, audience, claims) = {
 			let registry = registry.read();
-			let claims = registry
+			let claims: Vec<(Want, Option<track::Demand>)> = registry
 				.entries
 				.iter()
 				.map(|(id, entry)| {
@@ -1155,7 +1369,7 @@ impl Plan {
 					(want, entry.demand.clone())
 				})
 				.collect();
-			(registry.generation, claims)
+			(registry.generation, registry.audience, claims)
 		};
 
 		let waiter = kio::Waiter::new(Waker::from(watch.clone()));
@@ -1163,7 +1377,9 @@ impl Plan {
 			.into_iter()
 			.map(|(want, demand)| Planned {
 				want,
-				state: demand.map_or(track::DemandState::Active, |demand| demand.poll_state(&waiter)),
+				state: demand.map_or(track::DemandState::Active, |demand| {
+					demand.poll_state_in(audience, &waiter)
+				}),
 				grant: 0,
 			})
 			.collect();
@@ -1230,14 +1446,26 @@ impl Plan {
 	///
 	/// `None` when `id` isn't registered or its track closed, which is how a released
 	/// or closed reservation reports "hold your rate" instead of a grant of zero.
-	fn grant(&self, id: u64) -> Option<Rate> {
+	fn slice(&self, id: u64) -> Option<Slice> {
 		let at = self.entries.binary_search_by_key(&id, |entry| entry.want.id).ok()?;
 		let entry = &self.entries[at];
 		match entry.state {
-			track::DemandState::Active => Some(Rate::from_bps(entry.grant)),
-			track::DemandState::Idle => Some(Rate::from_bps(self.rejoin(entry.want))),
+			track::DemandState::Active => Some(Slice {
+				rate: Rate::from_bps(entry.grant),
+				read: true,
+			}),
+			track::DemandState::Idle => Some(Slice {
+				rate: Rate::from_bps(self.rejoin(entry.want)),
+				read: false,
+			}),
 			track::DemandState::Closed => None,
 		}
+	}
+
+	/// The rate of [`Self::slice`].
+	#[cfg(test)]
+	fn grant(&self, id: u64) -> Option<Rate> {
+		self.slice(id).map(|slice| slice.rate)
 	}
 
 	/// What an idle `want` would get were it demanded again.
@@ -1262,6 +1490,22 @@ impl Plan {
 	}
 }
 
+/// The slice a combined reservation follows (see [`lowest`]) and whether every connection
+/// counted toward it probes, arming `waiter` on every connection. A connection whose estimate
+/// or registry is gone for good drops out; `None` once every one has.
+fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rate>, bool)> {
+	let mut live = false;
+	let mut lowest = Lowest::default();
+	for share in shares.iter_mut() {
+		// One gone for good drops out.
+		if share.poll_armed(waiter).is_ok() {
+			live = true;
+			lowest.add(share.reading(), share.probed());
+		}
+	}
+	live.then(|| (lowest.rate(), lowest.probed()))
+}
+
 /// Consumes bandwidth estimates, allowing reads and async change notifications.
 #[derive(Clone)]
 pub struct Consumer {
@@ -1276,16 +1520,36 @@ pub struct Consumer {
 enum Inner {
 	Whole(kio::Consumer<State>),
 	Share(Box<Share>),
+	/// One track's slice on each connection it follows, of which it reads the lowest (see
+	/// [`Allocator::lowest`]).
+	Lowest(Box<[Share]>),
 	/// [`Allocator::unlimited`]'s: no estimate, and never will be.
 	Unavailable,
 }
 
 impl Consumer {
+	/// Whether what this reads is gone for good.
+	fn is_closed(&self) -> bool {
+		match &self.inner {
+			Inner::Whole(state) => state.is_closed(),
+			Inner::Share(share) => share.gone(),
+			Inner::Lowest(shares) => shares.iter().all(Share::gone),
+			Inner::Unavailable => false,
+		}
+	}
+
 	/// Get the current bandwidth estimate synchronously.
 	pub fn peek(&self) -> Option<Rate> {
 		match &self.inner {
 			Inner::Whole(state) => state.read().bitrate,
 			Inner::Share(share) => share.grant(),
+			Inner::Lowest(shares) => {
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.live(), false);
+				}
+				lowest.rate()
+			}
 			Inner::Unavailable => None,
 		}
 	}
@@ -1304,6 +1568,13 @@ impl Consumer {
 	pub fn probed(&self) -> bool {
 		match &self.inner {
 			Inner::Share(share) => share.probed(),
+			Inner::Lowest(shares) => {
+				let mut lowest = Lowest::default();
+				for share in shares {
+					lowest.add(share.live(), share.probed());
+				}
+				lowest.probed()
+			}
 			Inner::Whole(_) | Inner::Unavailable => false,
 		}
 	}
@@ -1324,7 +1595,10 @@ impl Consumer {
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Rate>>> {
 		let last = self.last;
 
-		let bitrate = match &mut self.inner {
+		// A share recomputes its slice on every wakeup, so it filters the unchanged case
+		// here rather than inside the poll. Every waker that could move the slice was armed
+		// by `poll_armed` either way.
+		let (bitrate, probed) = match &mut self.inner {
 			Inner::Whole(state) => match state.poll(waiter, |state| {
 				if state.bitrate != last {
 					Poll::Ready(state.bitrate)
@@ -1332,7 +1606,7 @@ impl Consumer {
 					Poll::Pending
 				}
 			}) {
-				Poll::Ready(Ok(bitrate)) => bitrate,
+				Poll::Ready(Ok(bitrate)) => (bitrate, false),
 				// Closed, and the value hasn't moved since the last read: report it as
 				// terminal. Collapsing this into `Ok(None)` would be indistinguishable
 				// from a live-but-unavailable estimate, and since a closed channel is
@@ -1340,22 +1614,22 @@ impl Consumer {
 				Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::Dropped)),
 				Poll::Pending => return Poll::Pending,
 			},
-			// A share recomputes its slice on every wakeup, so it filters the
-			// unchanged case here rather than inside the poll. Every waker that could
-			// move the slice was armed by `poll_grant` either way.
 			// Nothing to report and nothing that could ever change it, so park without
 			// arming anything rather than reporting a `None` the caller would re-read forever.
 			Inner::Unavailable => return Poll::Pending,
-			Inner::Share(share) => match share.poll_grant(waiter) {
-				Poll::Ready(Ok((grant, probed))) if grant == last && probed == self.probed => return Poll::Pending,
-				Poll::Ready(Ok((grant, probed))) => {
-					self.probed = probed;
-					grant
-				}
-				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-				Poll::Pending => return Poll::Pending,
+			Inner::Share(share) => match share.poll_armed(waiter) {
+				Ok(()) => (share.grant(), share.probed()),
+				Err(err) => return Poll::Ready(Err(err)),
+			},
+			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {
+				Some(lowest) => lowest,
+				None => return Poll::Ready(Err(Error::Dropped)),
 			},
 		};
+		if bitrate == last && probed == self.probed {
+			return Poll::Pending;
+		}
+		self.probed = probed;
 
 		self.last = bitrate;
 		Poll::Ready(Ok(bitrate))
