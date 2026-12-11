@@ -150,7 +150,8 @@ impl BucketConsumer {
 	/// The next frame, or `None` once the broadcast ends. Fails with a run's subscription error or
 	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache, and a later call carries on with the next run. Fails once with the listing's
-	/// error, after which it reads the current run to its end and follows no later run.
+	/// error, which stops finding new runs: later calls read the current run, and one already
+	/// queued, to their ends.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
 		loop {
