@@ -8,7 +8,7 @@
 
 The throttling fix ([moq-dev/moq#9986](https://github.com/moq-dev/moq/pull/9986)) raises `MBX_HTTP_RETRIES` to 6, so the probe waits up to about 50 s before failing. That cuts the failures without telling the two apart: `mbx doctor --json` reports both as `{"severity":"fail","name":"remote","detail":"…"}`.
 
-When mbx ships the verdict ([discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044)): bump mbx in `kixel-ai/dotfiles` (`nix/mbx.nix`, which self-hosted runners and agents share; hosted jobs install the latest), have the step read it, and drop `MBX_HTTP_RETRIES=6` if the verdict makes it unnecessary.
+When mbx ships the verdict ([discussion #1044](https://github.com/jdx/mr-boxington/discussions/1044)): the step runs only on hosted jobs, which install the latest mbx, so have it read the verdict and drop `MBX_HTTP_RETRIES=6` if the verdict makes it unnecessary.
 
 ## Waiting
 

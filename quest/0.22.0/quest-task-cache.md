@@ -4,7 +4,7 @@
 
 Add a root `quest.toml` declaring content-addressed `quest test` tasks for `moq`'s non-Rust checks (JS/TS/Bun, Go, C/C++, and repository lints including `markdown`, `shell`, `biome`, `taplo`, `nixfmt`, `justfile`, and tooling tests) so local agent passes cache checks that currently rerun unconditionally, while preserving stacked-PR base resolution for any remaining diff-selected modules (cross-host remote task caching in `.github/workflows/queue-build.yml` follows in [quest-task-cache-remote](/quest/0.22.0/quest-task-cache-remote.md)).
 
-Non-goals: replacing Rust `cargo nextest` / `swole test` execution or retiring Rust `memo` snapshots in `sh/dispatch.sh` (tracked in [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md)); changing merge-queue gate semantics; duplicating self-hosted `mbx` remote caching or unpinning `mbx` 2.0.0; wiring cross-host remote task caching before upstream ships it (tracked in [quest-task-cache-remote](/quest/0.22.0/quest-task-cache-remote.md)).
+Non-goals: replacing Rust `cargo nextest` / `swole test` execution or retiring Rust `memo` snapshots in `sh/dispatch.sh` (tracked in [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md)); changing merge-queue gate semantics; duplicating self-hosted `mbx` remote caching; wiring cross-host remote task caching before upstream ships it (tracked in [quest-task-cache-remote](/quest/0.22.0/quest-task-cache-remote.md)).
 
 ## Plan
 
@@ -32,5 +32,3 @@ Public API: none. Wire: none.
 - [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - remaining fast-linker portion of the original dev-loops quest
 - [Local dev-loop and build speed](/quest/0.22.0/dev-loops/README.md) - parent dev-loop optimization epic ([#10647](https://github.com/moq-dev/moq/issues/10647))
 - [moq-dev/moq#11255](https://github.com/moq-dev/moq/pull/11255) - merged PR inheriting runner remote `mbx` cache on self-hosted Linux
-- [moq-dev/moq#11203](https://github.com/moq-dev/moq/pull/11203) - open PR unpinning `mbx` 2.0.0 on `main`
-- [moq-dev/moq#11204](https://github.com/moq-dev/moq/pull/11204) - open PR unpinning `mbx` 2.0.0 on `release`
