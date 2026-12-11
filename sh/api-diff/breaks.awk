@@ -9,13 +9,14 @@
 # TypeScript property (`name?: T`) adds, since no caller must pass it. For JS, so
 # does a new declaration in a namespace, a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
-# in a zod object. A new overload of a function the baseline declares in the same
-# namespace breaks, since `Parameters` and `ReturnType` read the last one. For FFI,
-# so does a method declaration in a UniFFI object, since no one implements its
-# bindings by hand, but not a foreign trait's, which users implement and whose
-# methods UniFFI declares `virtual` on a line of its own. Every other added line
-# breaks, such as a required property of an interface or a C struct field,
-# function pointers included.
+# in a zod object. For FFI, so does a method of a UniFFI object, since no one
+# implements its bindings by hand, other than one UniFFI derives from a Rust trait
+# (`eq`, `hash`, `to_string`, ...), which becomes a protocol conformance or dunder
+# method in the bindings. A foreign trait's method breaks: users implement it, and
+# UniFFI declares it `virtual` on a line of its own. A new overload of a function
+# the baseline declares in the same namespace breaks, since `Parameters` and
+# `ReturnType` read the last one. Every other added line breaks, such as a required
+# property of an interface or a C struct field, function pointers included.
 /^(@@|\\)/ { next }
 { lines[++n] = $0 }
 END {
@@ -73,8 +74,9 @@ function path(   j, joined) {
 function adds(owner, member) {
     if (member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?:/) return 1
     # A whole C++ method declaration, unlike a `(*` field, a field whose type or attribute has a
-    # call, or a pure virtual `= 0;` one.
-    if (lang == "ffi") return member ~ /^[^=(]*[A-Za-z0-9_]\(.*\)[[:space:]]*(const[[:space:]]*)?;[[:space:]]*$/ && member !~ /\([[:space:]]*\*/
+    # call, a pure virtual `= 0;` one, or one derived from a Rust trait.
+    if (lang == "ffi") return member ~ /^[^=(]*[A-Za-z0-9_]\(.*\)[[:space:]]*(const[[:space:]]*)?;[[:space:]]*$/ &&
+        member !~ /\([[:space:]]*\*|[[:space:]](eq|ne|hash|cmp|to_string|to_debug_string)\(/
     if (lang != "js") return 0
     if (owner ~ /(^|[[:space:]])namespace[[:space:]]/) return 1
     if (owner ~ /(^|[[:space:]])class([[:space:]]|$)/) return member !~ /(^|[[:space:]])abstract[[:space:]]/

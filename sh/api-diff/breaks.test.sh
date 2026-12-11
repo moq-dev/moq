@@ -277,7 +277,7 @@ new='struct CongestionControl
     static std::shared_ptr<CongestionControl> bbr();
     static std::shared_ptr<CongestionControl> cubic();
     static std::shared_ptr<CongestionControl> kbr();
-    bool eq(const std::shared_ptr<CongestionControl> &other) const;
+    std::shared_ptr<CongestionControl> with_window(uint32_t window) const;
     uint64_t hash() const;
     private:
     CongestionControl(uint64_t);
@@ -298,6 +298,22 @@ new='struct CongestionControl
     uint64_t instance = 0;
 };'
 check break ffi "a changed UniFFI object method"
+
+new='struct CongestionControl
+{
+    friend uniffi::FfiConverterCongestionControl;
+    CongestionControl() = delete;
+    ~CongestionControl();
+    static std::shared_ptr<CongestionControl> bbr();
+    static std::shared_ptr<CongestionControl> cubic();
+    bool eq(const std::shared_ptr<CongestionControl> &other) const;
+    bool ne(const std::shared_ptr<CongestionControl> &other) const;
+    uint64_t hash() const;
+    private:
+    CongestionControl(uint64_t);
+    uint64_t instance = 0;
+};'
+check break ffi "a trait-derived method added to a UniFFI object"
 
 new='struct CongestionControl
 {
@@ -353,8 +369,13 @@ old='struct moq_origin_config {
 new='struct moq_origin_config {
 	bool hidden;
 	uint8_t reserved[sizeof(uint64_t)];
+};'
+check break ffi "a C struct field whose size has a call"
+
+new='struct moq_origin_config {
+	bool hidden;
 	MOQ_DEPRECATED("use hidden") bool hide;
 };'
-check break ffi "C struct fields whose size or attribute has a call"
+check break ffi "a C struct field whose attribute has a call"
 
 exit "$fail"
