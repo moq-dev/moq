@@ -48,8 +48,10 @@ jobs:
       - uses: ./.github/actions/nix
 
       # The relay, cli, moq-ffi, and libmoq all build from source.
+      # Skipped on a fork, which builds without mbx, so the report says so.
       - name: Rust cache
         id: rust-cache
+        if: github.repository_owner == 'moq-dev'
         uses: ./.github/actions/rust-cache
 
       - name: Workspace dependencies

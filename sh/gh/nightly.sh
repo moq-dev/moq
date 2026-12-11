@@ -37,6 +37,13 @@ if [[ -n ${BENCH_BASE:-} ]]; then
         git fetch --no-tags --depth=1 origin "$BENCH_BASE"
         base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
     fi
+    # Nightly builds and runs the base in a job holding `id-token: write`, whose OIDC token
+    # Kixel Quest's cache exchanges trust for a protected-`main` run, so only reviewed code
+    # may run there: a base outside main's history is refused before anything builds it.
+    if ! git merge-base --is-ancestor "$base" refs/remotes/origin/main; then
+        echo "nightly: BENCH_BASE $base is not in origin/main's history" >&2
+        exit 1
+    fi
 fi
 
 # Timed under the host's benchmark lock, as `just bench` is, so another session's benchmark

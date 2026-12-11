@@ -79,7 +79,7 @@ on:
   workflow_dispatch:
     inputs:
       bench-base:
-        description: Revision the paired Rust benchmarks compare against; the run's own commit gives an A/A run. Empty is the previous scheduled Nightly's commit.
+        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled Nightly's commit.
         type: string
         default: ""
   schedule:

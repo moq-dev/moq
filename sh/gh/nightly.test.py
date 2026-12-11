@@ -233,6 +233,7 @@ class NightlyTest(unittest.TestCase):
                 subprocess.run([*git, "rev-parse", revision], capture_output=True, text=True, check=True).stdout.strip()
                 for revision in ("HEAD", "HEAD~1")
             )
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
             runs = json.dumps([{"databaseId": 2, "headSha": parent}, {"databaseId": 1, "headSha": head}])
             result, _ = self.run_group(
@@ -248,6 +249,14 @@ class NightlyTest(unittest.TestCase):
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({base for base, _ in self.swole}, {parent})
+            # A base outside main's history never builds: the job holds an OIDC token.
+            subprocess.run([*git, "checkout", "-q", "-b", "side", parent], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "side"], check=True)
+            subprocess.run([*git, "checkout", "-q", "-"], check=True)
+            result, calls = self.run_group("rust-uring", cwd=repo, BENCH_BASE="side")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("not in origin/main's history", result.stderr)
+            self.assertEqual(calls, [])
             # Without a base, swole times this commit alone.
             result, _ = self.run_group("rust-uring", cwd=repo)
             self.assertEqual(result.returncode, 0, result.stderr)
