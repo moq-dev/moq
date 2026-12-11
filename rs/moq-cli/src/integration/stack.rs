@@ -21,7 +21,9 @@ async fn a_listening_import_fits_a_one_mebibyte_main_stack() {
 	#[cfg(not(windows))]
 	let mut command = {
 		let mut command = tokio::process::Command::new("sh");
-		command.args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#]).arg(super::exe());
+		command
+			.args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#])
+			.arg(super::exe());
 		// Linux caps argv plus environment at a quarter of the stack limit (256 KiB here), which a
 		// dev shell's environment alone can exceed, so the child gets only PATH and the flag that
 		// makes it the CLI.

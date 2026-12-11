@@ -1149,11 +1149,11 @@ async fn repair_refuses_a_locked_recording() {
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
 	let output = super::moq()
-			.env_remove("KIO_DENY_HOST_TIMERS")
-			.env_remove("KIO_DENY_HOST_WALL")
-			.args(["repair", "mp4"])
-			.arg(path)
-			.output();
+		.env_remove("KIO_DENY_HOST_TIMERS")
+		.env_remove("KIO_DENY_HOST_WALL")
+		.args(["repair", "mp4"])
+		.arg(path)
+		.output();
 	kio::clock::timeout(TIMEOUT, output)
 		.await
 		.expect("repair never exited")
