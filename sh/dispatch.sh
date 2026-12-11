@@ -604,7 +604,8 @@ step() {
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js) run just js test-changed "$js_list" ;;
-        test:py) run just py test ;;
+        # A check's own build already installed the test features.
+        test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:cargo_nix) run just rs cargo-nix ;;

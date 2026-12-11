@@ -75,6 +75,23 @@ def read_probes(glob):
     return [glob.replace("**/", nested).replace("**", "added").replace("*", "added") for nested in ("", "added/")]
 
 
+def tested(call):
+    """The crates a test call runs, by name: its nextest filter's packages, or else its `--package` ids."""
+    names = re.findall(r"package\(=([^)]+)\)", call)
+    # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
+    ids = re.findall(r"--package (\S+)", call)
+    return set(names) or {re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id) for id in ids}
+
+
+def test_calls(calls, kuic_many=False):
+    """The `rs test` calls among a selection's recipe calls, besides kuic's many-path rerun unless asked."""
+    return [
+        call
+        for call in calls
+        if call.startswith("rs test ") and (kuic_many or not call.endswith("package(=kuic) & kind(lib)"))
+    ]
+
+
 class SelectTest(unittest.TestCase):
     def test_every_fuzz_crate_is_excluded(self):
         # More than one, so a derivation that finds none cannot pass.
@@ -238,7 +255,8 @@ class SelectTest(unittest.TestCase):
         # Upstream crate edits cannot alter rs/libmoq/src (where cbindgen reads moq.h),
         # so they skip the extra libmoq header check while still testing libmoq.
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-net/src/lib.rs"))
-        self.assertTrue(any("/rs/libmoq#" in call for call in self.selected("rs/moq-net/src/lib.rs", action="test")))
+        (call,) = test_calls(self.selected("rs/moq-net/src/lib.rs", action="test"))
+        self.assertIn("libmoq", tested(call))
         # Only the lint phase runs it, and only when libmoq is seeded.
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/libmoq/src/lib.rs", action="test"))
         self.assertNotIn("rs c-tests --syntax", self.selected("rs/moq-auth/src/lib.rs"))
@@ -289,25 +307,43 @@ class SelectTest(unittest.TestCase):
                 for recipe in recipes + ("rs send-depth",):
                     self.assertNotIn(recipe, calls)
 
-    def test_device_features_join_the_one_test_build(self):
-        for path, features in (
-            ("rs/moq-audio/src/lib.rs", DEVICE_FEATURES),
-            ("rs/moq-cli/src/main.rs", "moq-cli/play moq-cli/openh264"),
-            ("rs/moq-relay/tests/integration/cluster_drain.rs", "moq-relay/test-support"),
+    def test_every_selection_compiles_the_full_test_build(self):
+        # A selection narrows only which tests run, so its crates and their
+        # dependencies compile with the full build's features and share its cache keys.
+        (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
+        self.assertIn(f" --features {DEVICE_FEATURES} ", full)
+        for path, crates in (
+            ("rs/moq-audio/src/lib.rs", {"moq-audio", "moq-cli"}),
+            ("rs/moq-transcode/src/lib.rs", {"moq-transcode", "moq-cli"}),
+            ("rs/moq-relay/tests/integration/cluster_drain.rs", {"moq-relay"}),
+            ("rs/moq-boy/src/main.rs", {"moq-boy"}),
         ):
             with self.subTest(path=path):
-                calls = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
-                self.assertEqual(len(calls), 1, calls)
-                # The targets' required features follow the device ones.
-                self.assertIn(f" --features {features}", calls[0])
-        # A dependency of the media crates still runs both their device tests,
-        # after building the example library the plugin host's tests load.
+                (call,) = test_calls(self.selected(path, action="test"))
+                # Less moq-gst, which needs GStreamer and adds no feature to another crate.
+                build = call.split(" --no-tests=pass -E ", 1)[0]
+                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
+                self.assertTrue(crates <= tested(call), call)
+                self.assertNotIn("moq-net", tested(call))
+        (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
+        self.assertIn(" --exclude moq-gst ", call)
+        (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
+        self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
+        # The plugin host's tests load an example library, built only when they run.
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
         self.assertEqual(calls[0], "rs test-plugins", calls)
-        self.assertIn("--package moq-video --package moq-audio", calls[1])
-        self.assertIn(" moq-audio/plugin-host", calls[1])
-        # A run without the plugin host's feature skips the example build.
         self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
+
+    def test_kuic_many_reruns_the_test_build(self):
+        # The same packages and features, so Cargo compiles nothing again.
+        kuic = " -E package(=kuic) & kind(lib)"
+        for path in ("rs/kuic/src/lib.rs", "sh/rs/nextest.sh"):
+            with self.subTest(path=path):
+                build, rerun = test_calls(self.selected(path, action="test"), kuic_many=True)
+                self.assertEqual(rerun, build.split(" --no-tests=pass -E ", 1)[0] + kuic)
+        calls = self.selected("rs/kuic/src/lib.rs", action="check-test")
+        build = next(call for call in calls if call.startswith("rs check-test "))
+        self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
     def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
@@ -420,13 +456,13 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 calls = self.selected(path, action="test")
                 self.assertEqual(len(calls), 1, calls)
-                self.assertIn("/rs/moq-relay#", calls[0])
+                self.assertIn("moq-relay", tested(calls[0]))
 
     def test_net_session_tests_follow_the_library(self):
         for path in ("rs/moq-net/src/lib.rs", "rs/moq-json/src/lib.rs", "rs/moq-net-tests/tests/integration/main.rs"):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
-                self.assertTrue(any("/rs/moq-net-tests#" in call for call in calls), calls)
+                (call,) = test_calls(self.selected(path, action="test"))
+                self.assertIn("moq-net-tests", tested(call))
 
     def test_out_of_crate_target_selects_its_crate(self):
         # moq-interop builds the Rust interop clients from outside its crate.
@@ -452,8 +488,8 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-net/benches/session/added.rs", "moq-relay"),
         ):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
-                self.assertTrue(any(f"/rs/{crate}#" in call for call in calls), calls)
+                (call,) = test_calls(self.selected(path, action="test"))
+                self.assertIn(crate, tested(call))
         for path in ("test/interop/clients/js/added.ts", "doc/concept/audio-jitter/clock/reference.ts"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected(path), [])
@@ -554,26 +590,21 @@ class SelectTest(unittest.TestCase):
 
     def test_a_bench_selects_only_its_crate(self):
         bench = "rs/moq-stats/benches/producer_tick.rs"
-        for action in ("lint", "test"):
-            with self.subTest(action=action):
-                calls = self.selected(bench, action=action)
-                self.assertTrue(any("#moq-stats@" in call or "/rs/moq-stats#" in call for call in calls), calls)
-                self.assertFalse(any("moq-relay" in call or "moq-cli" in call for call in calls), calls)
-        calls = self.selected(bench, "rs/moq-stats/src/lib.rs", action="test")
-        self.assertTrue(any("/rs/moq-relay#" in call for call in calls), calls)
+        calls = self.selected(bench)
+        self.assertTrue(any("#moq-stats@" in call or "/rs/moq-stats#" in call for call in calls), calls)
+        self.assertFalse(any("moq-relay" in call or "moq-cli" in call for call in calls), calls)
+        (call,) = test_calls(self.selected(bench, action="test"))
+        self.assertEqual(tested(call), {"moq-stats"})
+        (call,) = test_calls(self.selected(bench, "rs/moq-stats/src/lib.rs", action="test"))
+        self.assertIn("moq-relay", tested(call))
 
     def selected_crates(self, *paths, lock_seeds=None):
-        """The crates the test build holds for a diff, by name."""
-        calls = self.selected(*paths, action="test", lock_seeds=lock_seeds)
-        tests = [call for call in calls if call.startswith("rs test ")]
-        if not tests:
+        """The crates whose tests a diff runs, by name."""
+        calls = test_calls(self.selected(*paths, action="test", lock_seeds=lock_seeds))
+        if not calls:
             return set()
-        (call,) = tests
-        # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
-        return {
-            re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id)
-            for id in re.findall(r"--package (\S+)", call)
-        }
+        (call,) = calls
+        return tested(call)
 
     def test_a_lockfile_change_selects_the_crates_it_reaches(self):
         # A seed selects what a change to its source would: itself and its dependents.
@@ -645,7 +676,7 @@ class SelectTest(unittest.TestCase):
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
                 self.assertIn("--bench ", call)
                 self.assertNotIn("--benches", call)
-                (test_call,) = [call for call in self.selected(bench, action="test") if call.startswith("rs test ")]
+                (test_call,) = test_calls(self.selected(bench, action="test"))
                 self.assertNotIn("--benches", test_call)
                 self.assertNotIn("--examples", test_call)
 
@@ -722,10 +753,9 @@ class MetadataTest(unittest.TestCase):
         result = self.run_selection(fixture=self.metadata())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            ["rs test --package path+file:///rs/dependent#1.0.0 --package path+file:///rs/seed#1.0.0 --no-tests=pass"],
-        )
+        (call,) = self.calls.read_text().splitlines()
+        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
         for field in ("json", "manifest_path", "workspace_root", "targets", "dependencies"):
@@ -756,13 +786,9 @@ class MetadataTest(unittest.TestCase):
         result = self.run_selection(fixture=metadata)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
-        self.assertEqual(
-            self.calls.read_text().splitlines(),
-            [
-                "rs test --package path+file:///rs/dependent#1.0.0"
-                " --package path+file:///rs/seed#renamed@1.0.0 --no-tests=pass"
-            ],
-        )
+        (call,) = self.calls.read_text().splitlines()
+        self.assertTrue(call.startswith("rs test --workspace --exclude seed-fuzz --exclude moq-gst --features "), call)
+        self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"
