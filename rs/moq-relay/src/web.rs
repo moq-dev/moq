@@ -2118,6 +2118,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn server_name_is_the_sni_never_the_host() {
+		kio::clock::host_time();
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}

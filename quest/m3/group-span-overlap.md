@@ -2,11 +2,13 @@
 
 ## Goal
 
-`rs/moq-net`'s producers enforce the `moq-lite-07` draft's span rule ("Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group", and `GROUP_END`'s End is "no greater than the next Group's start"): a call that would break it is refused with `Error::TimestampMismatch`, like a rewound frame, a lite session refuses a received group that breaks it the same way, so a relay serves only conforming spans downstream, and `src/model/spans_model.rs`'s span rules pass `kla::Checker::check` instead of being pinned as counterexamples.
+`rs/moq-net` and `js/net` (`@moq/net`) producers enforce the `moq-lite-07` draft's span rule ("Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group", and `GROUP_END`'s End is "no greater than the next Group's start"): a call that would break it is refused with `Error::TimestampMismatch` (and matching JS error), like a rewound frame, a lite session refuses a received group that breaks it the same way, so a relay serves only conforming spans downstream, and `src/model/spans_model.rs`'s span rules pass `kla::Checker::check` instead of being pinned as counterexamples.
 
-Non-goals: wire changes (the draft already states the rule; only enforcement is missing); `js/net` until [rs2ts-js](/quest/m5/rs2ts-js.md) replaces it.
+Non-goals: wire changes (the draft already states the rule; only enforcement is missing).
 
 ## Plan
+
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ mirror the span rule in `js/net` (`@moq/net`) in the same PR per `AGENTS.md` Cross-Package Sync (rejected: skipping `js/net` until [rs2ts-js](/quest/m5/rs2ts-js.md) replaces it).
 
 Decided 2026-12-01 (maintainer, /quest-run, [moq-dev/moq#10075](https://github.com/moq-dev/moq/pull/10075#issuecomment-7300436831)): ✅ a receiver refuses a peer's group that breaks the span rule, as a local producer does, so a relay serves only conforming spans downstream (rejected: keep it as the peer sent it).
 

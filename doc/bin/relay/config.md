@@ -110,7 +110,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 
 ```toml
 [quic]
-congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
+congestion_control = "kbr"           # "kbr" (BBR v3 tuned for live media, the default), "bbr", "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
 # idle_timeout = "10s"               # Drop a connection after this long with nothing on it; "none" never does. Unset: 10s for QUIC, 30s for QMux.
 # ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.

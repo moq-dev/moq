@@ -237,6 +237,63 @@ new='export class Connection {
 }'
 check break js "a method removed from a class"
 
+old='export class Producer {
+	constructor();
+	publish(path: string): Broadcast;
+}'
+new='export class Producer {
+	constructor(options?: Origin.ProducerOptions);
+	publish(path: string): Broadcast;
+}'
+check additions js "an optional parameter added to a constructor"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, options?: { hidden?: boolean }, signal?: AbortSignal): Broadcast;
+}'
+check additions js "optional parameters appended to a method"
+
+new='export class Producer {
+	constructor(options?: Origin.ProducerOptions);
+	adopt(broadcast: Broadcast): void;
+	publish(path: string): Broadcast;
+}'
+check additions js "an optional parameter added to a constructor beside a new method"
+
+new='export class Producer {
+	constructor(options: Origin.ProducerOptions);
+	publish(path: string): Broadcast;
+}'
+check break js "a required parameter added to a constructor"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, hidden: boolean): Broadcast;
+}'
+check break js "a required parameter appended to a method"
+
+new='export class Producer {
+	constructor();
+	publish(options?: Origin.PublishOptions, path: string): Broadcast;
+}'
+check break js "an optional parameter inserted before a required one"
+
+new='export class Producer {
+	constructor();
+	publish(path: string, options?: Origin.PublishOptions): Broadcast | undefined;
+}'
+check break js "an optional parameter appended with a changed return type"
+
+new='export class Producer {
+	constructor();
+	publish(path: "a" | "b"): Broadcast;
+}'
+check break js "a narrowed parameter type"
+
+old='export function decode(bytes: Uint8Array): Frame;'
+new='export function decode(bytes: Uint8Array, offset?: number): Frame;'
+check additions js "an optional parameter appended to a function"
+
 old='struct moq_origin_config {
 	bool hidden;
 };'

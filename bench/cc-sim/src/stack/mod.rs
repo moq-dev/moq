@@ -85,14 +85,16 @@ pub trait Pair {
 /// Every stack and controller the bench compares
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
-	/// kuic's BBR3, natively probing toward the top rung where a workload has one
-	KuicBbr3 {
+	/// kuic's KBR (MoQ's default), natively probing toward the top rung where a workload has one
+	KuicKbr {
 		probe: bool,
 	},
-	/// kuic's BBR3 entering every due ProbeRTT, as the draft does
-	KuicBbr3NoSkip,
-	/// kuic's BBR3 reporting BBR.max_bw without the application-limited aged estimate
-	KuicBbr3NoAged,
+	/// kuic's KBR entering every due ProbeRTT, as the draft does
+	KuicKbrNoSkip,
+	/// kuic's KBR reporting BBR.max_bw without the application-limited aged estimate
+	KuicKbrNoAged,
+	/// kuic's BBR3 (`bbr`, the default before KBR), without KBR's RTT step-down
+	KuicBbr3,
 	KuicCubic,
 	NoqBbr3,
 	NoqCubic,
@@ -102,10 +104,11 @@ pub enum Variant {
 
 impl Variant {
 	/// Every variant, in report order; probing is set per workload
-	pub const ALL: [Variant; 8] = [
-		Variant::KuicBbr3 { probe: false },
-		Variant::KuicBbr3NoSkip,
-		Variant::KuicBbr3NoAged,
+	pub const ALL: [Variant; 9] = [
+		Variant::KuicKbr { probe: false },
+		Variant::KuicKbrNoSkip,
+		Variant::KuicKbrNoAged,
+		Variant::KuicBbr3,
 		Variant::KuicCubic,
 		Variant::NoqBbr3,
 		Variant::NoqCubic,
@@ -115,10 +118,11 @@ impl Variant {
 
 	pub fn label(self) -> &'static str {
 		match self {
-			Variant::KuicBbr3 { probe: false } => "kuic BBR3",
-			Variant::KuicBbr3 { probe: true } => "kuic BBR3 + probe",
-			Variant::KuicBbr3NoSkip => "kuic BBR3, ProbeRTT skip off",
-			Variant::KuicBbr3NoAged => "kuic BBR3, aged estimate off",
+			Variant::KuicKbr { probe: false } => "kuic KBR",
+			Variant::KuicKbr { probe: true } => "kuic KBR + probe",
+			Variant::KuicKbrNoSkip => "kuic KBR, ProbeRTT skip off",
+			Variant::KuicKbrNoAged => "kuic KBR, aged estimate off",
+			Variant::KuicBbr3 => "kuic BBR3",
 			Variant::KuicCubic => "kuic CUBIC",
 			Variant::NoqBbr3 => "noq 1.3.5 BBR3",
 			Variant::NoqCubic => "noq 1.3.5 CUBIC",
@@ -131,9 +135,10 @@ impl Variant {
 	pub fn connect(self, seed: u64, epoch: std::time::Instant) -> Box<dyn Pair> {
 		let seeds = Seeds::new(seed);
 		match self {
-			Variant::KuicBbr3 { .. } => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Bbr3(Ablation::None)),
-			Variant::KuicBbr3NoSkip => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Bbr3(Ablation::NoSkip)),
-			Variant::KuicBbr3NoAged => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Bbr3(Ablation::NoAged)),
+			Variant::KuicKbr { .. } => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Kbr(Ablation::None)),
+			Variant::KuicKbrNoSkip => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Kbr(Ablation::NoSkip)),
+			Variant::KuicKbrNoAged => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Kbr(Ablation::NoAged)),
+			Variant::KuicBbr3 => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Bbr3),
 			Variant::KuicCubic => kuic::Pair::connect(epoch, seeds, kuic::Congestion::Cubic),
 			Variant::NoqBbr3 => noq::Pair::connect(epoch, seeds, true),
 			Variant::NoqCubic => noq::Pair::connect(epoch, seeds, false),
@@ -143,7 +148,7 @@ impl Variant {
 	}
 }
 
-/// Which BBR3 behavior kuic turns off
+/// Which KBR extension kuic turns off
 #[derive(Debug, Clone, Copy)]
 pub enum Ablation {
 	None,

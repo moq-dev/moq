@@ -79,8 +79,11 @@ cp "$CDYLIB" "$RES_DIR/"
 
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT
-cargo run --locked ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} --package uniffi-bindgen --features cli \
-    --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
+# The generator as py's `_develop` (py/justfile) and maturin build it: the
+# default members' selection, which unifies its dependencies' features through
+# workspace-hack as `--package uniffi-bindgen` would not, so it shares their
+# cache keys. It stays out of py's target/ffi-testing, whose lane it would wait on.
+cargo run --locked --bin uniffi-bindgen --features cli -- \
     generate --library "$CDYLIB" --language kotlin --no-format --out-dir "$BINDGEN_OUT"
 
 mkdir -p "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq"

@@ -2,6 +2,7 @@
 name: verify-warm
 description: Model-check warm-pull routing convergence (`rs/moq-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/moq-net`.
 paths:
+  - "rs/kixel-net/**"
   - "rs/moq-net/**"
 ---
 
@@ -30,16 +31,16 @@ Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/wa
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`. Run `git log 7cab21e65b.. -- rs/moq-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
+Sync commit: `1d8fe485dc21cd012bc3bd096cd8b0d2e086aab7`. Run `git log 1d8fe485dc.. -- rs/kixel-net/src/route/tests/warm.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function. The rule lives in the simulator only; porting it into the relay (`quest/m3/cache-routing/select.md`) moves this table with it.
 
 | Code | Model |
 | --- | --- |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::ordered`, `pull`, `toward` | `Decide` (`Ordered`), `Next1`, `Toward` |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::options`, `copy`, `best` | `Options`, `Heard`, `CopyCost`, `Best`, `Better` (relay IDs for rendezvous hashes) |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::rank`, `own`, `ranked` | `RankOf`, `Own`, `Pub` (`pull`) |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::offer`, `warm`, `answer`, `advertise`, `scoped` | `Offer`, `Answer`, `Advert`, `Useful` |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::stay` | `Decide` (`"stay"`), `Chose` |
-| `rs/moq-net/src/route/tests/warm.rs` `WarmSim::close`, `reopen` | `Close`, `Reopen` |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::ordered`, `pull`, `toward` | `Decide` (`Ordered`), `Next1`, `Toward` |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::options`, `copy`, `best` | `Options`, `Heard`, `CopyCost`, `Best`, `Better` (relay IDs for rendezvous hashes) |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::rank`, `own`, `ranked` | `RankOf`, `Own`, `Pub` (`pull`) |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::offer`, `warm`, `answer`, `advertise`, `scoped` | `Offer`, `Answer`, `Advert`, `Useful` |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::stay` | `Decide` (`"stay"`), `Chose` |
+| `rs/kixel-net/src/route/tests/warm.rs` `WarmSim::close`, `reopen` | `Close`, `Reopen` |
 
 ## Not covered
 

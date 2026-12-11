@@ -53,3 +53,6 @@ a revert fully undoes it.
   the phase is additive
 - `sh/gh/release.sh` - every release workflow reads tags and versions
   through it
+- `test/interop/compat/planned-breaks.json` - each entry excuses released
+  builds that fail to interoperate with current ones, so adding or widening
+  one accepts a wire break the compatibility gate would otherwise catch

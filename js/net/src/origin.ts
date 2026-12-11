@@ -2909,11 +2909,12 @@ export class Consumer implements Reader {
 			// A follower takes only a front something announced; a blind answer is for plain handles.
 			const offered = announced && !resolution?.source ? undefined : resolution?.front;
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
+			const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
 				if (front) {
 					alternatesEpoch(resolution?.epoch);
-					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source);
+					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source, carried);
 				} else logical.park();
 				return handle;
 			}
@@ -2921,9 +2922,11 @@ export class Consumer implements Reader {
 				const previous = handle;
 				const concluded = logical;
 				source = front ? { front, identity: resolution?.identity } : undefined;
-				// A minted identity names an announcement over a wire that carries none, whose
-				// route may answer a re-request with another stream, so nothing re-sources it.
-				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
+				// A non-claim minted identity names an announcement over a wire that carries none,
+				// whose route may answer a re-request with another stream, so nothing re-sources
+				// it. A lite-07 claim carrying a minted identity still moves its table across route
+				// updates and debounces, so it still uses a logical front (without standbys or
+				// mid-serve resubscribe on non-unroutable failures).
 				closeAlternates();
 				const alternates =
 					front && carried && this.#state.standby
@@ -2931,8 +2934,15 @@ export class Consumer implements Reader {
 						: undefined;
 				closeAlternates = alternates?.close ?? (() => {});
 				alternatesEpoch = alternates?.epoch ?? (() => {});
-				logical = front && carried ? new Front(superseded, alternates?.alternates) : undefined;
-				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim, resolution?.source);
+				logical =
+					front && (carried || resolution?.claim) ? new Front(superseded, alternates?.alternates) : undefined;
+				logical?.serve(
+					front as broadcast.Consumer,
+					resolution?.local,
+					resolution?.claim,
+					resolution?.source,
+					carried,
+				);
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);

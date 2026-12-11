@@ -554,9 +554,10 @@ fn token(name: &str) -> Token {
 }
 
 fn room(path: &str) -> Grant {
-	Grant {
-		subscribe: [path.parse::<crate::Prefix>().unwrap()].into_iter().collect(),
-		..Default::default()
+	{
+		let mut grant = Grant::default();
+		grant.subscribe = [path.parse::<crate::Prefix>().unwrap()].into_iter().collect();
+		grant
 	}
 }
 

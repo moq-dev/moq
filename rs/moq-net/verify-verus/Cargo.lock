@@ -268,6 +268,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kixel-net"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bytes",
+ "kio",
+ "rand",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -294,6 +306,7 @@ dependencies = [
  "flate2",
  "hashbrown",
  "kio",
+ "kixel-net",
  "num_enum",
  "rand",
  "rangemap",

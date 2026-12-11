@@ -398,8 +398,10 @@ fn a_stream_paces_at_the_window_widened_after_it_arrived() {
 			.with_receive_window(ReceiveWindow::new(std::num::NonZeroU64::new(10), 20)),
 	);
 	let mut early = accept(&session);
-	let limits = Limits {
-		receive_window: std::num::NonZeroU64::new(100),
+	let limits = {
+		let mut limits = Limits::default();
+		limits.receive_window = std::num::NonZeroU64::new(100);
+		limits
 	};
 	session.set_limits(limits).unwrap();
 	assert_eq!(early.window(), 20);

@@ -25,7 +25,7 @@ what `moq export archive` does on a shutdown signal.
 Decided 2026-12-05 (maintainer): ✅ one quest covering both capabilities, as
 high-priority additive work (rejected: two quests; deferring it with other
 unclaimed additive work). It lives in `0.22.x`, where the
-[milestone re-split](/quest/0.22.x/resplit-milestones/README.md) places archive
+[milestone re-split](/quest/0.22.0/resplit-milestones/README.md) places archive
 finish work that downstream hosts wait on.
 
 ### Finish on request

@@ -55,9 +55,10 @@ async fn setup(version: &str) -> Setup {
 	broadcast.announce().unwrap();
 
 	let subscriber = origin(2);
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let client_transport = client.clone();
 	let dial = crate::Client::new()
