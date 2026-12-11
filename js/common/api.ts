@@ -856,9 +856,11 @@ function modifiers(item: Reflection): string {
 // Invariant: adding an optional field to an object variant with a unique tag never moves it. Three
 // shapes still can, and `sh/api-diff` then reports a compatible change as a break, which fails
 // closed under `--deny` until someone renders it: object variants with no shared tag, or sharing a
-// tag value, tie-break by text, so a new field can move them; and a reference prints as its name, which `locate` takes from where the type
-// is exported, so re-exporting it elsewhere can move it. TypeScript orders unions program-wide, so
-// no per-union key makes both sides agree without rendering them through the same program.
+// tag value, tie-break by text, so a new field can move them; and a reference prints as its name,
+// which `locate` takes from where the type is exported, so re-exporting it elsewhere can move it.
+// TypeScript orders unions program-wide, so no per-union key makes both sides agree without
+// rendering them through the same program. Maintainer decision, kept deliberately:
+// https://github.com/moq-dev/moq/pull/10924#issuecomment-7523690879
 function sortUnion(types: SomeType[], indent: string): string[] {
 	const literals = (member: SomeType) =>
 		member.type === "reflection"

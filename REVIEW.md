@@ -30,5 +30,5 @@ When a PR changes a file in a `verify-*` skill's Coverage table, run that skill 
 - A compatibility shim, deprecation path, or migration for something no release has shipped (check `release` and tags; `main` and `-wip` wire versions break freely).
 - A `moq-transport` MUST or "spec violation" with no behavioral consequence, or extra machinery for an IETF-only feature `moq-lite` lacks.
 - Cross-node or cross-session waiting to close a rare race (reporting current state and accepting rare undercounts is intended).
-- API-report union order for object variants with no shared tag or a shared tag value (tie-broken by text) or references (sorted by export location): a compatible change there can read as a break, which fails `--deny` closed, by maintainer decision (see `sortUnion` in `js/common/api.ts`).
+- API-report union order for object variants with no shared tag or a shared tag value (tie-broken by text) or references (sorted by export location): a compatible change there can read as a break, which fails `--deny` closed, by maintainer decision (https://github.com/moq-dev/moq/pull/10924#issuecomment-7523690879; see `sortUnion` in `js/common/api.ts`).
 - Cross-language parity without first confirming the other side implements the feature.
