@@ -26,13 +26,15 @@ const { Decoder } = await import("./decoder.ts");
 
 // Every context built, and a gate the worklet module load waits on.
 let contexts: FakeContext[] = [];
+// The output latency each context built reports, in seconds.
+let outputLatency = 0;
 let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
 	readonly currentTime = 0;
 	readonly baseLatency = 0;
-	readonly outputLatency = 0;
+	readonly outputLatency = outputLatency;
 	readonly sampleRate: number;
 	// No output position yet, so the ring plays without a clock.
 	getOutputTimestamp(): AudioTimestamp {
@@ -204,6 +206,7 @@ beforeEach(() => {
 	audioConfigs = [];
 	audioChunks = [];
 	contexts = [];
+	outputLatency = 0;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
 	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -2253,9 +2256,19 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 // estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
 // delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
 // plus that bound, never less than one stretch window, nor, for a buffered player whose join reaches
-// back `delay + lookahead`, less than the lookahead past what the ring holds.
-for (const buffered of [false, true]) {
-	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone`, async () => {
+// back `delay + lookahead`, less than that join: an output latency shrinks what the ring holds, but
+// never the buffered join's own oldest groups.
+for (const [buffered, latency] of [
+	[false, 0],
+	[true, 0],
+	[false, 40],
+	[true, 40],
+] as const) {
+	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone at ${latency} ms output latency`, async () => {
+		outputLatency = latency / 1000;
+		// What the ring holds of the 100 ms delay, and the most a buffered read reaches back: its join.
+		const held = 100 - latency;
+		const hole = (wait: number) => (buffered ? Math.max(held + wait, 1100) : held + wait);
 		// The max delay each subscription last asked for, in the order they opened.
 		const asked = new Map<Moq.Track.Subscriber, Duration | null | undefined>();
 		const subscribe = Moq.Track.Consumer.prototype.subscribe;
@@ -2281,15 +2294,15 @@ for (const buffered of [false, true]) {
 			const bound = () => worklets.at(-1)?.terms?.bound;
 			expect(bound()).toBe(buffered ? 1000 : 200);
 			const budgets = (hole: number) => [Duration.millis(2100), Duration.millis(hole)];
-			expect([...asked.values()].slice(-2)).toEqual(budgets(buffered ? 1100 : 300));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(200)));
 			playback.stretch.set(Duration.millis(1500));
 			await waitFor(bound, (value) => value === 1500);
 			expect(bound()).toBe(1500);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(1600));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(1500)));
 			playback.stretch.set(Duration.ZERO);
 			await waitFor(bound, (value) => value === 0);
 			expect(bound()).toBe(0);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(buffered ? 1100 : 130));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(30)));
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();

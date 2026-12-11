@@ -390,15 +390,16 @@ export class Decoder {
 		const held = ring ? ring.held(delay) : delay;
 		// A cold join starts the shared max delay behind the live edge: the delay when live, and the
 		// delay plus the lookahead when buffered, so a reply written in one burst ahead of its playback
-		// starts at its opening. The ordered read waits a hole out for at least the lookahead past what
-		// the ring holds, which a nonzero stretch already does, since a max below the join's lag would
-		// skip the join's own oldest groups: a reply that fits the lookahead is never cut.
+		// starts at its opening. A buffered read waits a hole out for at least the join's lag, since a
+		// max below it would skip the join's own oldest groups (what the ring holds falls an output
+		// latency short of the delay): a reply that fits the lookahead is never cut. Live keeps the
+		// ring's hole wait.
 		const join = budget.maxDelay;
 		this.#delay.set({ min: join, max });
 		this.#subscribeMinDelay.set(join.add(warmup));
 		this.#subscribeMaxDelay.set(max.add(warmup));
-		const lookahead = join.saturatingSub(delay);
-		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(held.add(lookahead)).add(warmup));
+		const floor = join.saturatingSub(delay).isZero() ? Duration.ZERO : join;
+		this.#readMaxDelay.set(holeWait(held, bound(budget)).max(floor).add(warmup));
 	}
 
 	// The shared delay and max delay, and the stretch threshold the ring skips past.
