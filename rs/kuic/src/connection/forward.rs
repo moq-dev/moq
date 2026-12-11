@@ -936,6 +936,26 @@ impl Connection {
 		route!(&self.inner, c => c.newest_sent(id))
 	}
 
+	/// Whether the newest packet path `id` sent is tracked as ack-eliciting
+	pub(crate) fn newest_ack_eliciting(&self, id: crate::path::Id) -> Option<bool> {
+		route!(&self.inner, c => c.newest_ack_eliciting(id))
+	}
+
+	/// The token of the challenge path `id` sends its current address, if it challenges it
+	pub(crate) fn path_challenge_token(&self, id: crate::path::Id) -> Option<u64> {
+		route!(&self.inner, c => c.path_challenge_token(id))
+	}
+
+	/// Leave path `id` with one due acknowledgement range whose every field encodes at its widest
+	pub(crate) fn widest_acks(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.widest_acks(id))
+	}
+
+	/// Drop path ID `id`'s connection IDs of the peer's, as if none had come yet
+	pub(crate) fn forget_remote_cids(&mut self, id: crate::path::Id) {
+		route!(&mut self.inner, c => c.forget_remote_cids(id))
+	}
+
 	/// Whether path `id`'s acknowledgements are due
 	pub(crate) fn acks_due(&self, id: crate::path::Id) -> bool {
 		route!(&self.inner, c => c.acks_due(id))

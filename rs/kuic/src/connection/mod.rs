@@ -1062,6 +1062,15 @@ impl<R: Route> Conn<R> {
 					trace!("sending ACKs alone");
 					ack_eliciting = false;
 				}
+				// A datagram of ACKs alone too small for the newest range of one would go out with
+				// no frame
+				if space_id == SpaceId::Data
+					&& !ack_eliciting
+					&& !close && segment_size < MIN_ACKS_ALONE_SPACE
+					&& !self.acks_fit_alone(now, path, self.room_1rtt(path, dst_cid.len(), segment_size))
+				{
+					break;
+				}
 
 				// Finish current packet
 				if let Some(mut builder) = builder_storage.take() {
@@ -1130,17 +1139,18 @@ impl<R: Route> Conn<R> {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
+							// The number the next segment takes, which the first moved on
+							let p = &self.paths[path];
+							let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 							let frame_space_1rtt =
 								segment_size.saturating_sub(self.predict_1rtt_overhead(path, dst_cid.len(), pn));
 							let can_send = self.space_can_send::<DATA>(path, space_id, frame_space_1rtt);
-							// A segment of only acknowledgements too large for it would carry no
-							// frame, so they wait for a batch of their own
-							let fits = can_send.other
-								|| route_due.other || (can_send.acks
-								&& self.ack_fits(now, path, space_id, frame_space_1rtt))
-								|| (route_due.acks
-									&& R::many_ref(self)
-										.is_some_and(|conn| conn.abandoned_acks_fit(now, frame_space_1rtt)));
+							// A limit holding the data back leaves the segment to ACKs alone, and
+							// acknowledgements too large for it would leave it with no frame, so
+							// they wait for a batch of their own
+							let fits = (!held && (can_send.other || route_due.other))
+								|| ((can_send.acks || route_due.acks)
+									&& self.acks_fit_alone(now, path, frame_space_1rtt));
 							if !fits {
 								break;
 							}
@@ -1205,6 +1215,15 @@ impl<R: Route> Conn<R> {
 					trace!("sending ACKs alone");
 					held = true;
 					ack_eliciting = false;
+				}
+				// As above, for a packet coalesced into what room the datagram has left
+				let room = buf_capacity - buf_end;
+				if space_id == SpaceId::Data
+					&& !ack_eliciting
+					&& !close && room < MIN_ACKS_ALONE_SPACE
+					&& !self.acks_fit_alone(now, path, self.room_1rtt(path, dst_cid.len(), room))
+				{
+					break;
 				}
 				// Finish current packet without adding extra padding
 				if let Some(builder) = builder_storage.take() {
@@ -1381,14 +1400,10 @@ impl<R: Route> Conn<R> {
 
 			let payload_start = buf.len();
 			let mut sent = self.populate_packet::<DATA>(now, space_id, buf, builder, bandwidth_probe);
-			// What was planned may not fit the room left, as in a datagram coalescing it, or may
-			// have gone stale: a packet going in flight as ack-eliciting then carries a PING
-			if buf.len() == payload_start
-				&& space_id == SpaceId::Data
-				&& builder.ack_eliciting
-				&& buf.len() < builder.max_size
-			{
-				self.planned_frames_missing(&mut sent, buf);
+			// Whether it elicits an acknowledgement follows what went in, not what was planned,
+			// which may not fit the room left or may have gone stale (RFC 9002 section 7)
+			if space_id == SpaceId::Data && builder.ack_eliciting && !sent.elicits {
+				self.planned_frames_missing(&mut sent, buf, builder);
 			}
 			debug_assert!(buf.len() <= builder.max_size, "frames overflowed the packet");
 			// Padding alone is no packet worth a number: every 1-RTT packet carries a frame
@@ -4588,11 +4603,15 @@ impl<R: Route> Conn<R> {
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
 		let old = mem::replace(&mut p.data, data);
-		// What an address left unvalidated sent counted toward its own anti-amplification limit,
-		// so the answers still queued to it have no credit left to go off the path with
-		if !old.validated {
+		// What an address left unvalidated, or still challenged after a short challenge, sent
+		// counted toward its own anti-amplification limit, so the answers still queued to it have
+		// no credit left to go off the path with
+		if !old.validated || old.challenge.is_some() {
 			p.responses.forget(old.remote);
 		}
+		// The endpoint matches a stateless reset by the address it comes from, which this one
+		// changed, whether or not a new connection ID with its own token follows
+		self.register_reset_token(path);
 		old
 	}
 
@@ -4844,6 +4863,7 @@ impl<R: Route> Conn<R> {
 		// for the path's own ACK, which rides along when the path sends anyway
 		if !DATA {
 			let any_frames_sent = buf.len() - acks_len > pre_payload_len;
+			sent.elicits = any_frames_sent;
 			self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 			self.ack_frequency_heard(ack_frequency_update);
 			return sent;
@@ -5033,6 +5053,7 @@ impl<R: Route> Conn<R> {
 
 		// Bundle the ACK with the other frames when there is room for it
 		let any_frames_sent = buf.len() - acks_len > pre_payload_len;
+		sent.elicits = any_frames_sent;
 		self.bundle_ack(now, path, space_id, any_frames_sent, &mut sent, buf, max_size);
 		if DATA
 			&& any_frames_sent
@@ -5106,34 +5127,56 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// An ack-eliciting packet found none of the frames planned for it: give it a PING
+	/// An ack-eliciting packet in which none of the frames planned for it went, but ACKs maybe: it
+	/// carries a PING when one fits, and otherwise goes as the packet of ACKs alone it is
 	#[cold]
 	#[inline(never)]
-	fn planned_frames_missing(&mut self, sent: &mut SentFrames, buf: &mut Vec<u8>) {
-		trace!("PING, as nothing planned fit");
-		buf.write(frame::FrameType::PING);
-		sent.non_retransmits = true;
-		self.stats.frame_tx.ping += 1;
+	fn planned_frames_missing(
+		&mut self,
+		sent: &mut SentFrames,
+		buf: &mut Vec<u8>,
+		builder: &mut PacketBuilder<R::Path>,
+	) {
+		if buf.len() < builder.max_size {
+			trace!("PING, as nothing planned went in");
+			buf.write(frame::FrameType::PING);
+			sent.non_retransmits = true;
+			sent.elicits = true;
+			self.stats.frame_tx.ping += 1;
+		} else {
+			trace!("ACKs alone, as nothing planned went in");
+			builder.ack_eliciting = false;
+		}
 	}
 
-	/// Whether `path`'s own due acknowledgement in `space_id` fits `room` bytes of frames: its
-	/// newest range at least, which is what it leaves out its oldest to fit as
-	#[cold]
-	#[inline(never)]
+	/// Whether `path`'s own acknowledgement in `space_id` fits `room` bytes of frames: its newest
+	/// range at least, which is what it leaves out its oldest to fit as
 	fn ack_fits(&self, now: Instant, path: R::Path, space_id: SpaceId, room: usize) -> bool {
 		let p = &self.paths[path];
 		let numbers = &p.spaces[space_id];
+		let Some(newest) = numbers.pending_acks.ranges().iter().next_back() else {
+			return false;
+		};
 		let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
 		let delay = Self::ack_delay_field(now, numbers);
-		let mut frame = Vec::with_capacity(room.saturating_add(1));
-		Self::write_newest_acks(
-			Self::ack_path(path, space_id),
-			delay,
-			numbers.pending_acks.ranges(),
-			ecn,
-			&mut frame,
-			room,
-		)
+		frame::Ack::newest_size(Self::ack_path(path, space_id), delay, newest, ecn) <= room
+	}
+
+	/// The room for frames in a 1-RTT packet on `path` of `size` bytes, given its header and tag
+	fn room_1rtt(&self, path: R::Path, cid_len: usize, size: usize) -> usize {
+		let p = &self.paths[path];
+		let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
+		size.saturating_sub(self.predict_1rtt_overhead(path, cid_len, pn))
+	}
+
+	/// Whether a packet of ACKs alone on `path` with `room` bytes of frames carries one of the
+	/// acknowledgements due there, its own or an abandoned path's, so it never goes out empty
+	#[cold]
+	#[inline(never)]
+	fn acks_fit_alone(&self, now: Instant, path: R::Path, room: usize) -> bool {
+		let numbers = &self.paths[path].spaces[SpaceId::Data];
+		(numbers.pending_acks.can_send() && self.ack_fits(now, path, SpaceId::Data, room))
+			|| R::many_ref(self).is_some_and(|conn| conn.abandoned_acks_fit(now, room))
 	}
 
 	/// Write an ACK, or a PATH_ACK of `path`, of the most of `ranges`, the newest, that end by
@@ -5235,6 +5278,8 @@ impl<R: Route> Conn<R> {
 		// the ACK goes without the field
 		let room = max_size.saturating_sub(reserve).saturating_sub(buf.len());
 		if report && room == 0 {
+			// Only path 0's plain ACK reports them, which this re-encodes as one
+			debug_assert!(path.is_none(), "receive timestamps on a PATH_ACK");
 			report = false;
 			buf.truncate(no_acks_len);
 			frame::Ack::encode(delay as _, ranges, ecn, false, buf);
@@ -6319,6 +6364,10 @@ pub(crate) struct WindowState {
 /// packet is when packet space changes).
 const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_HEADER_SIZE + 32;
 
+/// A 1-RTT packet of at least this size has room for the newest range of any acknowledgement:
+/// the largest header and tag, and a PATH_ACK_ECN of one range with every field at its widest
+const MIN_ACKS_ALONE_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 16 + 1 + 8 + 8 + 8 + 1 + 8 + 3 * 8;
+
 /// [`MIN_PACKET_SPACE`] for a 1-RTT packet starting its own datagram, whose short header leaves
 /// the same room for frames
 ///
@@ -6369,6 +6418,8 @@ struct SentFrames {
 	path_challenge: bool,
 	/// Whether the packet goes to an address off the path, unmarked for ECN
 	off_path: bool,
+	/// Whether it carries a frame besides acknowledgements, as [`Conn::populate_packet`] wrote it
+	elicits: bool,
 }
 
 impl SentFrames {

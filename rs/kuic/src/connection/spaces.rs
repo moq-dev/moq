@@ -1135,6 +1135,18 @@ impl PendingAcks {
 		self.immediate_ack_required = due;
 	}
 
+	/// Hold one range, due, whose largest packet number, length, and delay since `received` each
+	/// take an eight-byte varint
+	#[cfg(test)]
+	pub(super) fn widest(&mut self, received: Instant) {
+		let end = (1 << 40) + (1 << 31);
+		self.ranges = ArrayRangeSet::new();
+		self.ranges.insert((1 << 40)..end);
+		self.largest_packet = Some((end - 1, received));
+		self.ack_eliciting_since_last_ack_sent = 1;
+		self.immediate_ack_required = true;
+	}
+
 	/// Insert one packet that needs to be acknowledged
 	pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
 		self.ranges.insert_one(packet);

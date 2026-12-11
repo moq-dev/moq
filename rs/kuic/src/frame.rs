@@ -442,6 +442,29 @@ impl<'a> IntoIterator for &'a Ack {
 }
 
 impl Ack {
+	/// The size of an ACK, or a PATH_ACK of `path`, of the `newest` range alone, without receive
+	/// timestamps: the least an acknowledgement leaving out its oldest ranges takes
+	pub(crate) fn newest_size(
+		path: Option<crate::path::Id>,
+		delay: u64,
+		newest: Range<u64>,
+		ecn: Option<&EcnCounts>,
+	) -> usize {
+		let var = |x: u64| VarInt::from_u64(x).map_or(8, VarInt::size);
+		let ty = match (path, ecn.is_some()) {
+			(None, false) => FrameType::ACK,
+			(None, true) => FrameType::ACK_ECN,
+			(Some(_), false) => FrameType::PATH_ACK,
+			(Some(_), true) => FrameType::PATH_ACK_ECN,
+		};
+		var(ty.0)
+			+ path.map_or(0, |path| var(path.0.into()))
+			+ var(newest.end - 1)
+			+ var(delay)
+			+ 1 + var(newest.end - newest.start - 1)
+			+ ecn.map_or(0, |ecn| var(ecn.ect0) + var(ecn.ect1) + var(ecn.ce))
+	}
+
 	/// Writes the frame, leaving the Receive Timestamps field to [`ReceiveTimestamps::encode`]
 	/// when `timestamps` makes it an ACK_RECEIVE_TIMESTAMPS frame
 	pub(crate) fn encode<W: BufMut>(

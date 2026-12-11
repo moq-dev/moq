@@ -473,11 +473,13 @@ impl Conn<Many> {
 	/// (`quest/m3/quic-multipath/failover-and-api.md`).
 	pub(super) fn move_data_path(&mut self) -> PathId {
 		let current = self.route.data_path;
-		if self.paths.get(current).is_some_and(|p| p.is_open()) {
-			return current;
-		}
 		let (paths, cids) = (&self.paths, &self.cids);
 		let sendable = |id: PathId| cids.get(id).is_some_and(|cids| cids.remote.is_some());
+		let open = |id: PathId| paths.get(id).is_some_and(|p| p.is_open());
+		// It stays while it can send, or while no other open path can either
+		if open(current) && (sendable(current) || !paths.ids().any(|id| open(id) && sendable(id))) {
+			return current;
+		}
 		let chosen = paths
 			.ids()
 			.find(|&id| paths[id].state() == State::Live)
@@ -965,9 +967,13 @@ impl Conn<Many> {
 			));
 		}
 		cids.remote = Some(crate::cid_queue::CidQueue::new_path(frame));
-		// A path that waited for it may send now, and need not ask for one any more
+		// A path that waited for it may send now, and need not ask for one any more, and the data
+		// may move to it from a path that cannot send
 		self.route.pending.update(|pending| pending.cids_unblocked(id));
 		self.set_reset_token(id, frame.reset_token);
+		if self.paths.get(id).is_some_and(|p| p.is_open()) {
+			self.move_data_path();
+		}
 		self.streams.waits.wake_transmit();
 		Ok(false)
 	}
@@ -1253,10 +1259,11 @@ impl Conn<Many> {
 			if p.is_open() || !numbers.pending_acks.can_send() {
 				return false;
 			}
+			let Some(newest) = numbers.pending_acks.ranges().iter().next_back() else {
+				return false;
+			};
 			let ecn = p.receiving_ecn.then_some(&numbers.ecn_counters);
-			let delay = Self::ack_delay_field(now, numbers);
-			let mut frame = Vec::with_capacity(room.saturating_add(1));
-			Self::write_newest_acks(Some(id), delay, numbers.pending_acks.ranges(), ecn, &mut frame, room)
+			frame::Ack::newest_size(Some(id), Self::ack_delay_field(now, numbers), newest, ecn) <= room
 		})
 	}
 
@@ -1800,6 +1807,40 @@ impl<R: Route> Conn<R> {
 			.iter()
 			.map(|frame| frame.offsets.end - frame.offsets.start);
 		Some((pn, bytes.sum()))
+	}
+
+	/// Whether the newest packet path `id` sent is tracked as ack-eliciting
+	pub(crate) fn newest_ack_eliciting(&self, id: PathId) -> Option<bool> {
+		let sent = &self.paths.get(R::path(id)?)?.spaces[SpaceId::Data].sent_packets;
+		Some(sent.get(sent.last()?)?.ack_eliciting)
+	}
+
+	/// The token of the challenge path `id` sends its current address, if it challenges it
+	pub(crate) fn path_challenge_token(&self, id: PathId) -> Option<u64> {
+		Some(self.paths.get(R::path(id)?)?.data.challenge?.token)
+	}
+
+	/// Leave path `id` with one due acknowledgement range whose every field encodes at its widest,
+	/// ECN counts included
+	pub(crate) fn widest_acks(&mut self, id: PathId) {
+		let path = R::path(id).expect("a path the route names");
+		let p = &mut self.paths[path];
+		p.receiving_ecn = true;
+		let numbers = &mut p.spaces[SpaceId::Data];
+		numbers.ecn_counters = crate::frame::EcnCounts {
+			ect0: 1 << 40,
+			ect1: 1 << 40,
+			ce: 1 << 40,
+		};
+		numbers.pending_acks.widest(Instant::ZERO);
+	}
+
+	/// Drop path ID `id`'s connection IDs of the peer's, as if none had come yet
+	pub(crate) fn forget_remote_cids(&mut self, id: PathId) {
+		let path = R::path(id).expect("a path the route names");
+		if let Some(cids) = self.cids.get_mut(path) {
+			cids.remote = None;
+		}
 	}
 
 	/// Whether path `id`'s acknowledgements are due, which an abandoned path's the data path sends
