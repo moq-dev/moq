@@ -37,8 +37,11 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// Two releases that each receive every object before its deadline write the same bytes; where
 /// each held an object's successor when it came due, at the same times
 /// too, so a delay longer than the arrival jitter by a PCR interval keeps them in step. An
-/// object that arrives past its deadline is dropped and counted; the output shows a continuity
-/// error there, since nothing is rewritten, and carries on with the next object. A PCR clock
+/// object that arrives past its deadline is held for up to a delay: if what follows lags as a
+/// source that paused and resumed where it stopped, the clock re-anchors a delay behind it and
+/// nothing is lost; otherwise the late objects are dropped and counted, and the output shows a
+/// continuity error there, since nothing is rewritten, and carries on with the next object. A
+/// lag re-anchoring cannot fix fails with [`Error::Lag`](crate::Error::Lag). A PCR clock
 /// break opens a new clock. The bytes carry the break as the source sent it.
 ///
 /// A reader that falls more than half the delay behind (a sink that blocks, or drains slower than
@@ -94,6 +97,8 @@ pub struct Release {
 	skipped: u64,
 	/// The object going out, a run at a time.
 	spread: Option<Going>,
+	/// The PID whose PCRs placed the run last returned.
+	pcr_pid: Option<u16>,
 	timer: Option<Pin<Box<Sleep>>>,
 	estimate_timer: Option<Pin<Box<Sleep>>>,
 	/// When a read last found nothing due: the output had caught up then ([`Self::shed`]).
@@ -127,6 +132,7 @@ struct Held {
 	frame: Frame,
 	/// It follows a loss, so the object before it on the wire is not its predecessor.
 	after_loss: bool,
+	pcr_pid: Option<u16>,
 	/// The clock it was timed on, counting every restart since the release began.
 	restart: u64,
 	/// What counts its payload once it has gone out.
@@ -137,6 +143,7 @@ struct Held {
 struct Going {
 	spread: Spread,
 	restart: u64,
+	pcr_pid: Option<u16>,
 	bill: moq_net::stats::Bill,
 }
 
@@ -296,7 +303,8 @@ impl Spread {
 impl Release {
 	/// Subscribe to the catalog of `source`, waiting for a Hang passthrough or MSFTS track.
 	///
-	/// Each object is written `delay` after its PCR time; late objects are dropped.
+	/// Each object is written `delay` after its PCR time; late objects are dropped, unless they
+	/// show the source paused, which re-anchors the clock (see [`Release`]).
 	#[cfg(feature = "async")]
 	pub async fn new(mut source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
 		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
@@ -329,6 +337,7 @@ impl Release {
 			lost: false,
 			skipped: 0,
 			spread: None,
+			pcr_pid: None,
 			timer: None,
 			estimate_timer: None,
 			caught_up: None,
@@ -371,6 +380,12 @@ impl Release {
 	/// How many times the source's clock was measured further off ours than the release follows.
 	pub fn out_of_tolerance(&self) -> u64 {
 		self.jitter.out_of_tolerance()
+	}
+
+	/// The PID whose PCRs placed the run last returned, as the catalog or the multiplex's PMT
+	/// named it when the run was read: a PMT read ahead that moves the clock does not change it.
+	pub fn pcr_pid(&self) -> Option<u16> {
+		self.pcr_pid
 	}
 
 	/// Snapshot how the release clock is keeping up with the source.
@@ -448,6 +463,7 @@ impl Release {
 		if self.spread.is_none()
 			&& let Poll::Ready(ready) = self.jitter.poll_next(waiter)
 		{
+			let ready = ready?;
 			self.released = true;
 			// No delay releases an object as it arrives, ahead of its deadline, and none is spread
 			// up to an object that follows a loss, whose interval the source spent elsewhere.
@@ -458,23 +474,29 @@ impl Release {
 					self.jitter.front_deadline().zip(
 						self.jitter
 							.peek(&())
-							.filter(|held| !held.after_loss)
+							.filter(|held| !held.after_loss && !self.jitter.follows_loss(&()))
 							.map(|held| held.frame.timestamp),
 					),
 				),
 			};
 			let Held {
-				frame, restart, bill, ..
+				frame,
+				restart,
+				bill,
+				pcr_pid,
+				..
 			} = ready.item;
 			self.spread = Some(Going {
 				spread: Spread::new(frame, start, next),
 				restart,
+				pcr_pid,
 				bill,
 			});
 		}
 		if let Some(going) = self.spread.as_mut() {
 			let run = std::task::ready!(going.spread.poll_take(&mut self.timer, waiter, true));
 			self.discontinuity = going.restart;
+			self.pcr_pid = going.pcr_pid;
 			if going.spread.done() {
 				self.spread = None;
 				self.timer = None;
@@ -622,6 +644,7 @@ impl Release {
 				restart,
 				after_loss,
 				provisional,
+				pcr_pid,
 			}) = ready
 			{
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
@@ -640,6 +663,7 @@ impl Release {
 					item: Held {
 						frame,
 						after_loss: after_loss || lost,
+						pcr_pid,
 						restart,
 						bill: track.source.bill(),
 					},

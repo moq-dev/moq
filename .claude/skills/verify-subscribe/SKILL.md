@@ -39,13 +39,13 @@ Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher
 
 ### SubscribeAccounting.tla
 
-Sync commit: `6287d5a4e501103ea420583381a78dd3e3da0389`. Run `git log 6287d5a4e5.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`. Run `git log dd515b60a6.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::poll_track` (`Recv::Group`), `serve`, `mark_served`; `rs/moq-net/src/model/record.rs` `Record::told` | `CursorHand` |
-| `rs/moq-net/src/model/group.rs` `Producer::finish_at`; `rs/moq-net/src/model/track.rs` `TrackState::appended`, `TrackState::span_end` | `Finish`, `ends`, `CursorHole` |
-| `rs/moq-net/src/lite/publisher.rs` `TrackRun::give_way`; `rs/moq-net/src/model/track.rs` `Subscriber::give_back`, `Subscriber::hold` | a free cursor verdict (the group returns to the cache untold, held above the record's fold) |
+| `rs/moq-net/src/model/group.rs` `Producer::finish_at`; `rs/moq-net/src/model/track/state.rs` `appended`, `span_end` | `Finish`, `ends`, `CursorHole` |
+| `rs/moq-net/src/lite/publisher.rs` `TrackRun::give_way`; `rs/moq-net/src/model/track/subscriber.rs` `Subscriber::give_back`, `Subscriber::hold` | a free cursor verdict (the group returns to the cache untold, held above the record's fold) |
 | `rs/moq-net/src/lite/publisher.rs` `poll_forward_drop`, `forward_range`, `drop_range`, `hole`; `rs/moq-net/src/model/record.rs` `Record::report`, `tell`, `untold` | `CursorGiveUp`, `Span` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::poll_step` (outcomes, `GroupOutcomes::whole`, `GroupOutcomes::cut`) | `PubOutcomes`, `CutSkip` |
 | `rs/moq-net/src/lite/publisher.rs` `GroupServe::poll_serve` (`Serve`, `Closed`), `buffer_group_end`, `settle_failed`, `settle_reset`, `accounts`, `poll_given_up`, `GroupContext::reliable_reset`; `rs/moq-net/src/transport/boxed.rs` `Held::reset`, `ListedState::preempted`; `rs/moq-net/src/model/group.rs` `Producer::skip` | `StreamHold`, `StreamFin`, `StreamFail`, `StreamAck`, `SubStop`, `Kept` |
@@ -53,7 +53,7 @@ Sync commit: `6287d5a4e501103ea420583381a78dd3e3da0389`. Run `git log 6287d5a4e5
 | `rs/moq-net/src/lite/subscriber.rs` `TrackEntry::open`, `reopen`, `place`; `GroupRecv::poll_serve` (a GROUP_END's span), `UniServe::abort`; `rs/moq-net/src/model/group.rs` `Handle::abort_received` | `SubHeader`, `SubFin`, `SubReset`, `SubStop` |
 | `rs/moq-net/src/lite/subscriber.rs` `ServeLoop::apply_response` (`Drop`, `Skip`, `Old`) | `OnDrop`, `OnSkip`, `OnOld`, `SubRecv` |
 | `rs/moq-net/src/tail.rs` `Reading::open`, `Reading::account`, `Tail::account`, `Tail::proven` | `acct` |
-| `rs/moq-net/src/model/track.rs` `Writer::give_up`, `Writer::skip_received`, `Writer::drop_received`, `TrackState::skip_to` | `rec`, `cached`; a skip at the head no longer replaces a drop, which `CursorGiveUp` still allows, as a `Requests` handle's `skip_groups` does |
+| `rs/moq-net/src/model/track/producer.rs` `Writer::give_up`, `Writer::skip_received`, `Writer::drop_received`; `rs/moq-net/src/model/track/state.rs` `skip_to` | `rec`, `cached`; a skip at the head no longer replaces a drop, which `CursorGiveUp` still allows, as a `Requests` handle's `skip_groups` does |
 
 TLC broke a rule when the code lacked any of these:
 
@@ -75,11 +75,11 @@ Sync commit: `6287d5a4e501103ea420583381a78dd3e3da0389`. Run `git log 6287d5a4e5
 | `rs/moq-net/src/model/track/demand/ranges.rs` `Ranges::union`, `Ranges::fold`; `rs/moq-net/src/model/track/demand.rs` `Subscriptions::combined` | `Folds`, `Fold`, `Update`, `FoldRule` |
 | `rs/moq-net/src/lite/publisher.rs` `Steer::serving`, `poll_policy`, `GroupServe::poll_steer`; `rs/moq-net/src/model/subscription.rs` `Policy::top`, `Policy::covers` | `PubPrio`, `PubOrder`, `TopPrio`, `TopOrder` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::poll_track` (`Recv::Group`), `TrackRun::serve`, `TrackRun::mark_served` | `Send`, `told` |
-| `rs/moq-net/src/model/subscription/window.rs` `Budget::at`; `rs/moq-net/src/model/track.rs` `GroupExpiry::is_expired`; `rs/moq-net/src/model/group.rs` `Consumer::expired_under`; `rs/moq-net/src/lite/publisher.rs` `GroupServe::settle_failed` | `Wanting`, `Widest`, `PubJudged`, `Judge` |
+| `rs/moq-net/src/model/subscription/window.rs` `Budget::at`; `rs/moq-net/src/model/track/expiry.rs` `GroupExpiry::is_expired`; `rs/moq-net/src/model/group.rs` `Consumer::expired_under`; `rs/moq-net/src/lite/publisher.rs` `GroupServe::settle_failed` | `Wanting`, `Widest`, `PubJudged`, `Judge` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::hole`; `rs/moq-net/src/model/subscription.rs` `Subscription::narrowest`; `rs/moq-net/src/lite/subscribe.rs` `SubscribeResponse::given_up` | `GiveUp`, `Narrowest`, `PubUnjudged`, `GivenUp`, `verdict` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::hold_hole`, `buffer_hole`, `release_held` (`held_narrowest`) | `PubStart`, `hn` |
 | `rs/moq-net/src/lite/subscriber.rs` `ServeLoop::apply_response` (`Old`, `Drop`) | `Arrive`, `rm` |
-| `rs/moq-net/src/model/track.rs` `settles`, `Drift::settles` | `Take` |
+| `rs/moq-net/src/model/track/expiry.rs` `settles`, `Drift::settles` | `Take` |
 | `rs/moq-net/src/lite/subscriber/fills.rs` `RangeFills`, `Recovery::new` | `Serve` (`recov`), `RecoverAnswer` |
 
 TLC broke a rule when the code lacked any of these:

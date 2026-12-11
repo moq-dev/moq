@@ -3197,6 +3197,109 @@ fn meta_reads_past_an_aborted_group() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A metadata subscription with its own preferences, as [consume_meta] opens one with the defaults.
+fn consume_meta_with(
+	consume: u32,
+	name: &[u8],
+	subscription: &moq_subscription,
+) -> (u32, mpsc::Receiver<MetaEvent>, *mut mpsc::Sender<MetaEvent>) {
+	let (tx, rx) = mpsc::channel::<MetaEvent>();
+	let tx = Box::into_raw(Box::new(tx));
+	let meta = id(unsafe {
+		moq_consume_meta(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			subscription,
+			Some(meta_callback),
+			tx as *mut c_void,
+		)
+	});
+	(meta, rx, tx)
+}
+
+/// A group stalled mid-stream holds back no later group: once newer content is `delay.max` ahead,
+/// the metadata read gives it up as a gap and delivers the newer group's headers.
+#[test]
+fn meta_reads_past_a_stalled_group() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-past-a-stalled-group");
+	let name = b"video";
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &MICRO_TRACK) });
+	let consume = consume_local(broadcast);
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_us: 1_000,
+			..moq_delay::default()
+		},
+		ranges: std::ptr::null(),
+		ranges_len: 0,
+	};
+	let (meta, rx, tx) = consume_meta_with(consume, name, &subscription);
+
+	// Group 0 sends one frame, then stalls unfinished.
+	let stalled = id(track_group(track, b"key", micros(0)));
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(0, 0, 3, 0));
+	assert_eq!(
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(5_000)) },
+		0
+	);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..1, MOQ_ERROR_MOQ));
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(5_000, 0, 4, 5_000));
+
+	assert_eq!(moq_publish_group_finish(stalled), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0));
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A metadata read runs in start order as a raw read does, so groups the publisher dropped below
+/// a held one arrive as their gap before it, rather than being passed over in silence.
+#[test]
+fn meta_reads_dropped_groups_as_gaps() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-dropped-groups-as-gaps");
+	let name = b"video";
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &MICRO_TRACK) });
+	let consume = consume_local(broadcast);
+	// From the oldest group, so the read waits on the groups below the head.
+	let ranges = [moq_range {
+		start: time(0),
+		start_present: true,
+		..moq_range::default()
+	}];
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_unlimited: true,
+			..moq_delay::default()
+		},
+		ranges: ranges.as_ptr(),
+		ranges_len: ranges.len(),
+	};
+	let (meta, rx, tx) = consume_meta_with(consume, name, &subscription);
+
+	let requests_cb = Callback::new();
+	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), requests_cb.ptr) });
+	assert_eq!(moq_publish_requests_drop(dynamic, 0, 3), 0);
+	assert_eq!(moq_publish_group_finish(id(append_group(track, 3))), 0);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..3, MOQ_ERROR_MOQ));
+	assert!(matches!(rx.recv().expect("header"), MetaEvent::Header(3, 0, _, 3)));
+
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(requests_cb.recv_terminal(), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0));
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 /// The subscription's ranges filter the read, and an update replaces them on the live read.
 ///
 /// No delivery budget runs on the wall clock (the track keeps its groups and the read waits
@@ -9069,6 +9172,15 @@ fn config_rejects_unknown_congestion_control() {
 	config.quic_congestion_control_len = delay.len();
 	assert_eq!(dial(Some(&config)), Error::InvalidConfig(String::new()).code());
 
+	let kbr = "kbr";
+	let mut config = client_config();
+	config.quic_congestion_control = kbr.as_ptr() as *const c_char;
+	config.quic_congestion_control_len = kbr.len();
+	assert_eq!(
+		parsed(&config).quic.congestion_control,
+		Some(moq_tokio::quic::CongestionControl::Kbr)
+	);
+
 	let cubic = "cubic";
 	let mut config = client_config();
 	config.quic_congestion_control = cubic.as_ptr() as *const c_char;
@@ -10927,14 +11039,14 @@ struct AuthServer {
 }
 
 impl AuthServer {
-	/// Listen over TCP for `version`, accepting no session until the first `admit`.
+	/// Bind over TCP for `version`, starting the handshake on the first `admit`.
 	fn new(version: &str) -> Self {
 		let version: moq_net::Version = version.parse().unwrap();
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec![version];
 		let mut listener = crate::ffi::RUNTIME
-			.block_on(async { config.init(Default::default()).unwrap().listen().await })
+			.block_on(async { config.init(Default::default()).unwrap().bind().await })
 			.unwrap();
 		let addr = listener.tcp_local_addr().unwrap().to_string();
 		let (admit, mut admits) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -11182,7 +11294,7 @@ fn a_credential_rides_every_reconnect() {
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
 	let server = AuthServer::new("moq-lite-07");
-	// Nothing answers SETUP yet, so the session stays offline.
+	// The server cannot finish the transport handshake before its first admit.
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");

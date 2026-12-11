@@ -556,7 +556,13 @@ pub(crate) fn encoder_config(
 ) -> Result<moq_audio::encode::Config, Error> {
 	// The C ABI spells "unset" as 0, so map it onto the Rust options here rather than leaking
 	// the convention.
-	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, input);
+	// Defaults derive at the output rate, so an AAC frame left 0 is 1024 samples of that rate.
+	let mut rated = input.clone();
+	if let Some(sample_rate) = zeroable(output.sample_rate) {
+		rated.sample_rate = sample_rate;
+	}
+	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, &rated);
+	// Opus snaps the rated input to a rate it codes, so an explicit rate still wins here.
 	if let Some(sample_rate) = zeroable(output.sample_rate) {
 		config.sample_rate = sample_rate;
 	}

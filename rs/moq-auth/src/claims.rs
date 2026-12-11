@@ -526,8 +526,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_claims_validation_success() {
+	#[kio::test]
+	async fn test_claims_validation_success() {
 		let claims = create_test_claims();
 		assert!(claims.validate().is_ok());
 	}
@@ -571,8 +571,8 @@ mod tests {
 		assert!(claims.validate().is_ok());
 	}
 
-	#[test]
-	fn test_claims_serde() {
+	#[kio::test]
+	async fn test_claims_serde() {
 		let claims = create_test_claims();
 		let json = serde_json::to_string(&claims).unwrap();
 		let deserialized: Claims = serde_json::from_str(&json).unwrap();

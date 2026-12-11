@@ -166,7 +166,7 @@ mod tests {
 		texts.iter().map(|text| text.parse().unwrap()).collect()
 	}
 	use crate::Algorithm;
-	use kio::clock::Wall;
+
 	use std::time::Duration;
 
 	fn create_test_claims() -> Claims {
@@ -243,8 +243,8 @@ mod tests {
 		assert!(found.is_none());
 	}
 
-	#[test]
-	fn test_sign_skips_public_only_key() {
+	#[kio::test]
+	async fn test_sign_skips_public_only_key() {
 		let private = create_test_key(Some("active"));
 		let public = create_test_key(Some("old"))
 			.public()
@@ -289,8 +289,8 @@ mod tests {
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_encode_no_signing_key() {
+	#[kio::test]
+	async fn test_encode_no_signing_key() {
 		let key = create_test_key(Some("1")).with_operations([KeyOperation::Verify]);
 		let set = KeySet {
 			keys: vec![Arc::new(key)],
@@ -304,8 +304,8 @@ mod tests {
 
 	/// A set of several keys verifies only a token naming its key, so it never signs one
 	/// that cannot, and a lone key without a `kid` still signs.
-	#[test]
-	fn a_set_of_several_keys_signs_with_a_kid() {
+	#[kio::test]
+	async fn a_set_of_several_keys_signs_with_a_kid() {
 		let claims = create_test_claims();
 		let anonymous = Arc::new(create_test_key(None));
 		let set = KeySet {
@@ -322,8 +322,8 @@ mod tests {
 		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
-	#[test]
-	fn test_decode_success_with_kid() {
+	#[kio::test]
+	async fn test_decode_success_with_kid() {
 		let key = create_test_key(Some("1"));
 		let set = KeySet {
 			keys: vec![Arc::new(key)],
@@ -336,8 +336,8 @@ mod tests {
 		assert_eq!(decoded.root, claims.root);
 	}
 
-	#[test]
-	fn test_decode_success_single_key_no_kid() {
+	#[kio::test]
+	async fn test_decode_success_single_key_no_kid() {
 		// Create a key without KID
 		let key = create_test_key(None);
 		let claims = create_test_claims();
@@ -354,8 +354,8 @@ mod tests {
 		assert_eq!(decoded.root, claims.root);
 	}
 
-	#[test]
-	fn test_decode_fail_multiple_keys_no_kid() {
+	#[kio::test]
+	async fn test_decode_fail_multiple_keys_no_kid() {
 		let key1 = create_test_key(None);
 		let key2 = create_test_key(None);
 
@@ -372,8 +372,8 @@ mod tests {
 		assert!(result.unwrap_err().to_string().contains("missing kid"));
 	}
 
-	#[test]
-	fn test_decode_fail_unknown_kid() {
+	#[kio::test]
+	async fn test_decode_fail_unknown_kid() {
 		let key1 = create_test_key(Some("1"));
 		let key2 = create_test_key(Some("2"));
 
@@ -399,25 +399,14 @@ mod tests {
 			keys: vec![Arc::new(key)],
 		};
 
-		let dir = std::env::temp_dir();
-		// Use a random-ish name to avoid collisions
-		let filename = format!(
-			"test_keyset_{}.json",
-			kio::clock::wall()
-				.checked_duration_since(Wall::UNIX_EPOCH)
-				.unwrap()
-				.as_nanos()
-		);
-		let path = dir.join(filename);
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("keyset.json");
 
 		set.to_file(&path).expect("failed to write to file");
 
 		let loaded = KeySet::from_file(&path).expect("failed to read from file");
 		assert_eq!(loaded.keys.len(), 1);
 		assert_eq!(loaded.keys[0].kid.as_ref().map(|k| k.encode()), Some("1"));
-
-		// Clean up
-		let _ = std::fs::remove_file(path);
 	}
 
 	#[cfg(unix)]
@@ -425,11 +414,8 @@ mod tests {
 	fn test_file_io_permissions() {
 		use std::os::unix::fs::PermissionsExt;
 
-		let unique = kio::clock::wall()
-			.checked_duration_since(Wall::UNIX_EPOCH)
-			.unwrap()
-			.as_nanos();
-		let path = std::env::temp_dir().join(format!("test_keyset_perms_{unique}.json"));
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("keyset.json");
 
 		let set = KeySet {
 			keys: vec![Arc::new(create_test_key(Some("1")))],
@@ -438,7 +424,5 @@ mod tests {
 
 		let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
 		assert_eq!(mode, 0o600, "a set holding a private key must be owner-only");
-
-		let _ = std::fs::remove_file(path);
 	}
 }

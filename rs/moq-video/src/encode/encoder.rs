@@ -175,7 +175,7 @@ pub struct Applied {
 
 impl Applied {
 	// A confirmed preset disables frame reordering even when the bitstream omits its bound.
-	fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
+	pub(crate) fn reorder(&self, parsed: Option<u8>) -> Option<u8> {
 		self.preset.map(|_| 0).or(parsed)
 	}
 
@@ -423,9 +423,7 @@ pub struct Config {
 	/// [`Sink`](super::Sink) is its own thread: a caller fanning one decoded
 	/// picture out to several encoders (a transcode ladder) hands each the
 	/// native frame and keeps the per-encoder pixel work off its own threads.
-	/// On Apple platforms a `Sink` encodes inline, so the scale runs on the
-	/// caller there. External Vulkan inputs the backend scales on the GPU are
-	/// left to it.
+	/// External Vulkan inputs the backend scales on the GPU are left to it.
 	///
 	/// A scaled frame keeps its source's space, and an unlabelled one is labelled
 	/// with what [`Color::infer`] guesses for its original size. Set

@@ -631,9 +631,12 @@ impl<E: CatalogExt> Config<E> {
 	///
 	/// The clock's wall mapping is advertised as the catalog's `sync.clock` and fixed from the start, so
 	/// every container importer (fMP4, MPEG-TS, FLV, MKV) shifts its stream's timestamps onto it,
-	/// its first frame landing at the clock's reading on arrival. Without this, the catalog starts
-	/// a fresh clock, and the first importer to receive a frame before anything fixes the clock
-	/// places it there instead, keeping its own timestamps verbatim (see [`Timebase`](super::Timebase)).
+	/// its first frame landing at the clock's reading on arrival, or at its send time for an MPEG-TS
+	/// import told it (see [`ts::Import::decode_at`](crate::container::ts::Import::decode_at)).
+	/// Without this, the
+	/// catalog starts a fresh clock, and the first importer to receive a frame before anything fixes
+	/// the clock places it there instead, keeping its own timestamps verbatim (see
+	/// [`Timebase`](super::Timebase)).
 	///
 	/// The `sync.clock` is this clock: a derivative that only learns its input's mapping later
 	/// writes it through [`Producer::modify`] instead, before anything fixes the clock.

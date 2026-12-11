@@ -613,24 +613,26 @@ test("buffered frames are still readable after the group closes", async () => {
 });
 
 test("a frame written whole has no size cap, compressed or not", async () => {
+	// One byte over the receive limit is sufficient to distinguish local writes.
+	const size = 32 * 1024 * 1024 + 1;
+	const payload = new Uint8Array(size);
 	const producer = new Producer(0n);
 	producer.writeFrame({
-		payload: new Uint8Array(32 * 1024 * 1024 + 1),
+		payload,
 		timestamp: Timestamp.unscaled(producer.start),
 	});
 	expect(hooks.groupFrameCount(producer)).toBe(1);
 	producer.finish();
 
 	// A compressed frame is the writer's own buffer too, encoded whole however large.
-	const size = 2 * 32 * 1024 * 1024;
 	const compressed = new Producer(1n);
 	hooks.bindGroupCompression(compressed, true);
 	const reader = compressed.consume();
 	// Each read before the next write, which sheds the frame before it from the full tail.
-	compressed.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(compressed.start) });
+	compressed.writeFrame({ payload, timestamp: Timestamp.unscaled(compressed.start) });
 	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
 	const streamed = compressed.createFrame({ size, timestamp: Timestamp.unscaled(compressed.start) });
-	streamed.write(new Uint8Array(size));
+	streamed.write(payload);
 	streamed.finish();
 	expect((await reader.readFrame())?.payload.byteLength).toBe(size);
 	expect(hooks.groupFrameCount(compressed)).toBe(2);
@@ -638,7 +640,7 @@ test("a frame written whole has no size cap, compressed or not", async () => {
 
 	// So is a frame written before the track chose compression.
 	const early = new Producer(2n);
-	early.writeFrame({ payload: new Uint8Array(size), timestamp: Timestamp.unscaled(early.start) });
+	early.writeFrame({ payload, timestamp: Timestamp.unscaled(early.start) });
 	hooks.bindGroupCompression(early, true);
 	expect(hooks.groupFrameCount(early)).toBe(1);
 	early.finish();

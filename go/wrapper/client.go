@@ -127,7 +127,7 @@ type QUICConfig struct {
 	GSO *bool
 	// MTUDiscovery toggles path MTU discovery.
 	MTUDiscovery *bool
-	// CongestionControl picks the congestion control algorithm; nil runs BBR v3.
+	// CongestionControl picks the congestion control algorithm; nil runs KBR.
 	CongestionControl *CongestionControl
 	// Qlog is a directory, which must exist, to write qlog traces into.
 	Qlog string

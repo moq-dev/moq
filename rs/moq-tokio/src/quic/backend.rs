@@ -1281,6 +1281,10 @@ mod tests {
 		assert!(cubic.metrics().ssthresh.is_some());
 		assert!(!cubic.probes());
 
+		let kbr = build(CongestionControl::Kbr);
+		assert!(kbr.probes());
+		assert!(kbr.metrics().pacing_rate.is_some());
+
 		let bbr = build(CongestionControl::Bbr);
 		assert!(bbr.probes());
 		assert!(bbr.metrics().pacing_rate.is_some());

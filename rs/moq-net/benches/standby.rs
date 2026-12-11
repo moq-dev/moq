@@ -7,9 +7,10 @@
 //!
 //! Run with `cargo bench -p moq-net --features fuzz --bench standby`.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::fmt;
+
 use moq_net::fuzz::Standbys;
-use std::time::Duration;
+use swole::bench;
 
 /// Tracks the front already reads.
 const TRACKS: [usize; 3] = [10, 100, 1000];
@@ -17,22 +18,35 @@ const TRACKS: [usize; 3] = [10, 100, 1000];
 /// Alternate routes of the front's identity.
 const ALTERNATES: [usize; 3] = [1, 4, 16];
 
-fn churn(c: &mut Criterion) {
-	let mut group = c.benchmark_group("standby/churn");
-	group.sample_size(20);
-	group.warm_up_time(Duration::from_millis(500));
-	group.measurement_time(Duration::from_secs(2));
-	group.throughput(Throughput::Elements(1));
-	for tracks in TRACKS {
-		for alternates in ALTERNATES {
-			let mut front = Standbys::new(tracks, alternates);
-			group.bench_function(BenchmarkId::new(format!("{alternates}alternates"), tracks), |b| {
-				b.iter(|| front.churn())
-			});
-		}
-	}
-	group.finish();
+/// One front, named `<alternates>alternates/<tracks>`.
+#[derive(Clone, Copy)]
+struct Case {
+	tracks: usize,
+	alternates: usize,
 }
 
-criterion_group!(benches, churn);
-criterion_main!(benches);
+impl fmt::Display for Case {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}alternates/{}", self.alternates, self.tracks)
+	}
+}
+
+fn cases() -> Vec<Case> {
+	TRACKS
+		.into_iter()
+		.flat_map(|tracks| ALTERNATES.map(|alternates| Case { tracks, alternates }))
+		.collect()
+}
+
+fn front(case: Case) -> Standbys {
+	Standbys::new(case.tracks, case.alternates)
+}
+
+#[bench(args = cases(), setup = front, items = |_: Case| 1)]
+fn churn(front: &mut Standbys) {
+	front.churn()
+}
+
+fn main() {
+	swole::main();
+}

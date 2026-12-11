@@ -12,15 +12,14 @@ This runs `cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml 
 
 | Stack | Version | Controllers |
 |---|---|---|
-| kuic | this checkout (`rs/kuic`, `rs/kongest`) | BBR3, BBR3 with native probing, BBR3 with the app-limited ProbeRTT skip off, BBR3 with the aged estimate off, CUBIC |
+| kuic | this checkout (`rs/kuic`, `rs/kongest`) | KBR (MoQ's default), KBR with native probing, KBR with the app-limited ProbeRTT skip off, KBR with the aged estimate off, BBR3 (`bbr`, KBR without its RTT step-down), CUBIC |
 | moq-noq-proto | `=1.3.5`, what moq 0.21 shipped | BBR3, CUBIC |
 | quinn-proto | `=0.11.19` | CUBIC, BBRv1 |
-| Cloudflare quiche | deferred: [moq-dev/moq#10983](https://github.com/moq-dev/moq/issues/10983) | CUBIC, BBRv2 |
 
-- The crate has its own `[workspace]` and `Cargo.lock` (seeded from the root lock, so shared dependencies match what kuic ships), so the external stacks never reach the root `Cargo.lock`, `nix/Cargo.nix`, `workspace-hack`, or `cargo-deny`.
-- The kuic ablations are setters on `kongest::bbr3::Config` behind kongest's private `_ablation` feature, compiled out of every other build and outside `just api-diff`.
+- The crate has its own `[workspace]` and `Cargo.lock` (seeded from the root lock, so shared dependencies match what kuic ships), so the external stacks never reach the root `Cargo.lock`, `rs/Cargo.nix`, `workspace-hack`, or `cargo-deny`.
+- The kuic ablations are setters on `kongest::bbr3::Config::kbr()` behind kongest's private `_ablation` feature, compiled out of every other build and outside `just api-diff`. BBR3 is `kongest::bbr3::Config::default()`.
 - moq-noq-proto's BBR3 and quinn-proto's BBRv1 draw their probe randomness from thread entropy, and neither crate lets a caller seed it. `src/vendor/` holds copies of just those two controller modules, changed only to take a seed and to report their bandwidth estimate and ProbeRTT entries (each file's header lists the changes). The rest of each stack is the published crate.
-- quiche reads the host clock inside `recv`, `send`, and `on_timeout`, which would misreport RTT and timers on a fast-forwarded clock. Routing it to the virtual clock means vendoring and patching the whole crate, so its rows wait on the issue above rather than publish host-clock numbers.
+- Cloudflare quiche is left out ([moq-dev/moq#10983](https://github.com/moq-dev/moq/issues/10983)): it reads the host clock inside `recv`, `send`, and `on_timeout`, so running it on the virtual clock means vendoring and patching the whole crate plus BoringSSL for a local benchmark.
 
 ## Simulation
 
@@ -34,11 +33,14 @@ This runs `cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml 
 
 Headline metrics as of the commit that last refreshed the scorecard:
 
-- Bulk at every RTT and queue size from 4x BDP up: kuic BBR3's p95 queueing delay stays within one RTT of the path, where CUBIC (every stack) fills the queue, up to 12.8 s at 64x BDP and 200 ms.
-- App-limited live media at 2.5 and 4 Mbit/s: kuic BBR3 enters no ProbeRTT and keeps p99 frame delay at the baseline; with the skip off it enters 5-6, and noq 1.3.5 BBR3 enters 9-11 with a higher p99 and max frame delay.
-- The control beside a CUBIC upload: kuic BBR3 still enters ProbeRTT (4.3 entries over 60 s), so the skip holds only without a standing queue.
-- Simulcast recovery: alone, kuic BBR3 with native probing climbs back to the top rung about 7 s after the path returns, and kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
-- Open gaps for the audit quest: alone, kuic and noq BBR3 take 8-16 s to step down after the drop to 500 kbit/s (quinn BBRv1 mostly never does), and kuic BBR3 keeps about a third of the link beside a CUBIC upload (noq BBR3 keeps 0.43).
+- Bulk at every RTT and queue size from 4x BDP up: kuic KBR's p95 queueing delay stays within one RTT of the path, where CUBIC (every stack) fills the queue, up to 12.8 s at 64x BDP and 200 ms.
+- Capacity step from 4 to 1 Mbit/s: kuic KBR drains the queue in 1.7 s (p95 44 ms), where kuic BBR3, KBR without its RTT step-down, takes 6.3 s (p95 296 ms).
+- App-limited live media at 2.5 and 4 Mbit/s: kuic KBR enters no ProbeRTT and keeps p99 frame delay at the baseline; with the skip off it enters 5-6, and noq 1.3.5 BBR3 enters 9-11 with a higher p99 and max frame delay.
+- The control beside a CUBIC upload: kuic KBR still enters ProbeRTT (4.3 entries over 60 s), so the skip holds only without a standing queue.
+- Simulcast step-down, alone: kuic KBR picks a rung the path carries 2.0 s after the drop to 500 kbit/s, where kuic BBR3 takes 12.4 s and noq 1.3.5 BBR3 16 s (quinn BBRv1 mostly never does). With native probing, KBR climbs back to the top rung about 5 s after the path returns; kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
+- Open gaps for the audit quest:
+  - Beside a CUBIC upload, kuic KBR takes 8.4 s to step down where kuic BBR3 takes 2.4 s. Both sit on the bottom rung or one above it before the drop, their estimates within a few percent of the 1 Mbit/s rung's hysteresis line (106 KB/s): per seed, KBR took 0.03 / 18.5 / 6.5 s and BBR3 0.03 / 7.0 / 0.03 s, with KBR's estimate settling about 5% higher. Frame p99, late frames, and the competitor's share stay within a few percent.
+  - kuic KBR and BBR3 keep about a third of the link beside a CUBIC upload (noq BBR3 keeps 0.43).
 
 ## Scorecard
 
@@ -54,9 +56,10 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 
 | Stack | 1x BDP | 4x BDP | 16x BDP | 64x BDP |
 |---|---|---|---|---|
+| kuic KBR | 99% · 7/18/18 ms · 209 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 |
+| kuic KBR, ProbeRTT skip off | 98% · 7/18/18 ms · 206 | 99% · 6/21/25 ms · 0 | 99% · 6/21/25 ms · 0 | 99% · 6/21/25 ms · 0 |
+| kuic KBR, aged estimate off | 99% · 7/18/18 ms · 209 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 |
 | kuic BBR3 | 99% · 7/18/18 ms · 209 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 |
-| kuic BBR3, ProbeRTT skip off | 98% · 7/18/18 ms · 206 | 99% · 6/21/25 ms · 0 | 99% · 6/21/25 ms · 0 | 99% · 6/21/25 ms · 0 |
-| kuic BBR3, aged estimate off | 99% · 7/18/18 ms · 209 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 | 99% · 6/20/23 ms · 0 |
 | kuic CUBIC | 100% · 14/18/18 ms · 91 | 100% · 68/78/78 ms · 75 | 100% · 273/316/318 ms · 238 | 100% · 1185/1278/1279 ms · 956 |
 | noq 1.3.5 BBR3 | 97% · 6/18/18 ms · 338 | 98% · 7/21/24 ms · 0 | 98% · 7/21/24 ms · 0 | 98% · 7/21/24 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 14/18/18 ms · 88 | 100% · 70/78/78 ms · 80 | 100% · 273/316/318 ms · 241 | 100% · 1180/1278/1278 ms · 957 |
@@ -67,9 +70,10 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 
 | Stack | 1x BDP | 4x BDP | 16x BDP | 64x BDP |
 |---|---|---|---|---|
+| kuic KBR | 98% · 3/39/39 ms · 105 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 |
+| kuic KBR, ProbeRTT skip off | 98% · 4/39/39 ms · 105 | 98% · 1/35/39 ms · 0 | 98% · 1/35/39 ms · 0 | 98% · 1/35/39 ms · 0 |
+| kuic KBR, aged estimate off | 98% · 3/39/39 ms · 105 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 |
 | kuic BBR3 | 98% · 3/39/39 ms · 105 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 |
-| kuic BBR3, ProbeRTT skip off | 98% · 4/39/39 ms · 105 | 98% · 1/35/39 ms · 0 | 98% · 1/35/39 ms · 0 | 98% · 1/35/39 ms · 0 |
-| kuic BBR3, aged estimate off | 98% · 3/39/39 ms · 105 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 | 98% · 1/36/39 ms · 0 |
 | kuic CUBIC | 100% · 30/39/39 ms · 75 | 100% · 130/157/159 ms · 140 | 100% · 563/637/639 ms · 504 | 100% · 2343/2560/2560 ms · 2016 |
 | noq 1.3.5 BBR3 | 97% · 2/35/39 ms · 9 | 97% · 2/35/39 ms · 0 | 97% · 2/35/39 ms · 0 | 97% · 2/35/39 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 32/39/39 ms · 79 | 100% · 130/157/159 ms · 143 | 100% · 562/637/639 ms · 504 | 100% · 2341/2560/2560 ms · 2017 |
@@ -80,9 +84,10 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 
 | Stack | 1x BDP | 4x BDP | 16x BDP | 64x BDP |
 |---|---|---|---|---|
+| kuic KBR | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
+| kuic KBR, ProbeRTT skip off | 98% · 0/82/92 ms · 26 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 |
+| kuic KBR, aged estimate off | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
 | kuic BBR3 | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
-| kuic BBR3, ProbeRTT skip off | 98% · 0/82/92 ms · 26 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 |
-| kuic BBR3, aged estimate off | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
 | kuic CUBIC | 100% · 70/97/99 ms · 140 | 100% · 344/397/399 ms · 361 | 100% · 1376/1599/1599 ms · 1262 | lost 3/3: kuic CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
 | noq 1.3.5 BBR3 | 96% · 0/75/89 ms · 11 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 70/97/99 ms · 143 | 100% · 344/397/399 ms · 364 | 100% · 1376/1599/1599 ms · 1263 | lost 3/3: noq 1.3.5 CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
@@ -93,9 +98,10 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 
 | Stack | 1x BDP | 4x BDP | 16x BDP | 64x BDP |
 |---|---|---|---|---|
+| kuic KBR | 98% · 36/168/179 ms · 12 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 |
+| kuic KBR, ProbeRTT skip off | 97% · 17/165/179 ms · 12 | 97% · 17/165/179 ms · 0 | 97% · 17/165/179 ms · 0 | 97% · 17/165/179 ms · 0 |
+| kuic KBR, aged estimate off | 98% · 36/168/179 ms · 12 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 |
 | kuic BBR3 | 98% · 36/168/179 ms · 12 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 |
-| kuic BBR3, ProbeRTT skip off | 97% · 17/165/179 ms · 12 | 97% · 17/165/179 ms · 0 | 97% · 17/165/179 ms · 0 | 97% · 17/165/179 ms · 0 |
-| kuic BBR3, aged estimate off | 98% · 36/168/179 ms · 12 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 | 98% · 36/168/179 ms · 0 |
 | kuic CUBIC | 100% · 148/196/198 ms · 283 | 100% · 694/798/798 ms · 728 | 100% · 3186/3200/3200 ms · 2684 | 100% · 11704/12799/12799 ms · 5421 |
 | noq 1.3.5 BBR3 | 96% · 3/164/178 ms · 17 | 96% · 3/164/178 ms · 0 | 96% · 3/164/178 ms · 0 | 96% · 3/164/178 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 148/196/198 ms · 287 | 100% · 693/798/798 ms · 728 | 100% · 3188/3200/3200 ms · 2685 | 100% · 11690/12798/12798 ms · 5420 |
@@ -108,9 +114,10 @@ A bulk upload at 40 ms RTT over a 4x BDP (80 KB) queue stepping 4 -> 1 -> 4 Mbit
 
 | Stack | Down | Up | Delay p95 (ms) |
 |---|---|---|---|
+| kuic KBR | 1.74 s | 0.35 s | 44 |
+| kuic KBR, ProbeRTT skip off | 0.90 s | 0.54 s | 41 |
+| kuic KBR, aged estimate off | 1.74 s | 0.35 s | 44 |
 | kuic BBR3 | 6.34 s | 0.37 s | 296 |
-| kuic BBR3, ProbeRTT skip off | 7.55 s | 0.49 s | 306 |
-| kuic BBR3, aged estimate off | 6.34 s | 0.37 s | 296 |
 | kuic CUBIC | stuck | 0.42 s | 622 |
 | noq 1.3.5 BBR3 | 3.53 s | 1.07 s | 306 |
 | noq 1.3.5 CUBIC | stuck | 0.45 s | 622 |
@@ -123,9 +130,10 @@ Each stack's bulk upload beside a kuic CUBIC upload at 40 ms RTT over a 4 Mbit/s
 
 | Stack | Share | Utilization · delay p50/p95/p99 · drops |
 |---|---|---|
+| kuic KBR | 0.34 | 34% · 136/157/159 ms · 141 |
+| kuic KBR, ProbeRTT skip off | 0.34 | 34% · 136/157/159 ms · 141 |
+| kuic KBR, aged estimate off | 0.34 | 34% · 136/157/159 ms · 141 |
 | kuic BBR3 | 0.34 | 34% · 134/157/159 ms · 134 |
-| kuic BBR3, ProbeRTT skip off | 0.34 | 34% · 134/157/159 ms · 134 |
-| kuic BBR3, aged estimate off | 0.34 | 34% · 134/157/159 ms · 134 |
 | kuic CUBIC | 0.54 | 54% · 140/157/159 ms · 159 |
 | noq 1.3.5 BBR3 | 0.43 | 43% · 142/157/159 ms · 144 |
 | noq 1.3.5 CUBIC | 0.53 | 53% · 143/157/159 ms · 162 |
@@ -138,9 +146,10 @@ A bulk upload at 40 ms RTT over a 4 Mbit/s 16x BDP queue that marks CE once half
 
 | Stack | Utilization · delay p50/p95/p99 · drops | CE marks |
 |---|---|---|
+| kuic KBR | 98% · 1/36/39 ms · 0 | 0 |
+| kuic KBR, ProbeRTT skip off | 98% · 1/35/39 ms · 0 | 0 |
+| kuic KBR, aged estimate off | 98% · 1/36/39 ms · 0 | 0 |
 | kuic BBR3 | 98% · 1/36/39 ms · 0 | 0 |
-| kuic BBR3, ProbeRTT skip off | 98% · 1/35/39 ms · 0 | 0 |
-| kuic BBR3, aged estimate off | 98% · 1/36/39 ms · 0 | 0 |
 | kuic CUBIC | 100% · 270/320/327 ms · 17 | 1156 |
 | noq 1.3.5 BBR3 | 97% · 2/35/39 ms · 0 | 0 |
 | noq 1.3.5 CUBIC | 100% · 270/320/327 ms · 17 | 1155 |
@@ -149,15 +158,16 @@ A bulk upload at 40 ms RTT over a 4 Mbit/s 16x BDP queue that marks CE once half
 
 ### App-limited live media (ProbeRTT skip)
 
-A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, for 60 s at 40 ms RTT over a 16x BDP queue. Frame delay runs from the write until the server read the frame's last byte, over the frames that arrived; late frames missed the 400 ms deadline or never arrived, dropped when their group was reset 1 s after its last frame. Standing queue: the median over each second after warmup of the least queueing delay any packet met. The control shares the queue with a CUBIC upload, so kuic BBR3 must still enter ProbeRTT.
+A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, for 60 s at 40 ms RTT over a 16x BDP queue. Frame delay runs from the write until the server read the frame's last byte, over the frames that arrived; late frames missed the 400 ms deadline or never arrived, dropped when their group was reset 1 s after its last frame. Standing queue: the median over each second after warmup of the least queueing delay any packet met. The control shares the queue with a CUBIC upload, so kuic KBR must still enter ProbeRTT.
 
 #### 2.5 Mbit/s
 
 | Stack | Frame p50 (ms) | p99 | max | Late | ProbeRTT entries | Standing queue (ms) |
 |---|---|---|---|---|---|---|
+| kuic KBR | 45 | 185 | 187 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
+| kuic KBR, ProbeRTT skip off | 45 | 185 | 267 | 0.0 (0.0 dropped) / 1801 | 5.0 | 0 |
+| kuic KBR, aged estimate off | 45 | 185 | 187 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
 | kuic BBR3 | 45 | 185 | 187 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
-| kuic BBR3, ProbeRTT skip off | 45 | 185 | 267 | 0.0 (0.0 dropped) / 1801 | 5.0 | 0 |
-| kuic BBR3, aged estimate off | 45 | 185 | 187 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
 | kuic CUBIC | 45 | 184 | 194 | 0.0 (0.0 dropped) / 1801 | N/A | 0 |
 | noq 1.3.5 BBR3 | 45 | 258 | 324 | 0.0 (0.0 dropped) / 1801 | 9.3 | 0 |
 | noq 1.3.5 CUBIC | 45 | 184 | 198 | 0.0 (0.0 dropped) / 1801 | N/A | 0 |
@@ -168,9 +178,10 @@ A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, 
 
 | Stack | Frame p50 (ms) | p99 | max | Late | ProbeRTT entries | Standing queue (ms) |
 |---|---|---|---|---|---|---|
+| kuic KBR | 36 | 123 | 139 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
+| kuic KBR, ProbeRTT skip off | 36 | 123 | 168 | 0.0 (0.0 dropped) / 1801 | 6.0 | 0 |
+| kuic KBR, aged estimate off | 36 | 123 | 139 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
 | kuic BBR3 | 36 | 123 | 139 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
-| kuic BBR3, ProbeRTT skip off | 36 | 123 | 168 | 0.0 (0.0 dropped) / 1801 | 6.0 | 0 |
-| kuic BBR3, aged estimate off | 36 | 123 | 139 | 0.0 (0.0 dropped) / 1801 | 0.0 | 0 |
 | kuic CUBIC | 36 | 123 | 148 | 0.0 (0.0 dropped) / 1801 | N/A | 0 |
 | noq 1.3.5 BBR3 | 36 | 123 | 249 | 0.0 (0.0 dropped) / 1801 | 11.0 | 0 |
 | noq 1.3.5 CUBIC | 36 | 123 | 152 | 0.0 (0.0 dropped) / 1801 | N/A | 0 |
@@ -181,9 +192,10 @@ A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, 
 
 | Stack | Frame p50 (ms) | p99 | max | Late | ProbeRTT entries | Standing queue (ms) |
 |---|---|---|---|---|---|---|
+| kuic KBR | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
+| kuic KBR, ProbeRTT skip off | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
+| kuic KBR, aged estimate off | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
 | kuic BBR3 | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
-| kuic BBR3, ProbeRTT skip off | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
-| kuic BBR3, aged estimate off | 1569 | 2766 | 3363 | 1788.7 (752.0 dropped) / 1801 | 4.3 | 514 |
 | kuic CUBIC | 1086 | 2451 | 2701 | 1785.0 (305.3 dropped) / 1801 | N/A | 542 |
 | noq 1.3.5 BBR3 | 1681 | 2710 | 3212 | 1789.3 (915.3 dropped) / 1801 | 9.0 | 503 |
 | noq 1.3.5 CUBIC | 1342 | 2427 | 2692 | 1785.0 (377.7 dropped) / 1801 | N/A | 549 |
@@ -198,10 +210,11 @@ A 30 fps sender holds the top rung through the first 5 s, then picks a rung of 2
 
 | Stack | Rung from | Down | Up | Overhead | Frame p99 (ms) | Late | Competitor share |
 |---|---|---|---|---|---|---|---|
+| kuic KBR | estimate | 2.03 s | stuck | 0.0% | 879 | 115.3 (61.0 dropped) / 1501 | N/A |
+| kuic KBR + probe | estimate | 2.03 s | 4.87 s | 1.2% | 898 | 253.0 (61.3 dropped) / 1501 | N/A |
+| kuic KBR, ProbeRTT skip off | estimate | 1.70 s | stuck | 0.0% | 683 | 138.0 (66.0 dropped) / 1501 | N/A |
+| kuic KBR, aged estimate off | estimate | 2.03 s | stuck | 0.0% | 879 | 115.3 (61.0 dropped) / 1501 | N/A |
 | kuic BBR3 | estimate | 12.37 s | stuck | 0.0% | 2573 | 441.3 (367.7 dropped) / 1501 | N/A |
-| kuic BBR3 + probe | estimate | 12.37 s | 6.87 s | 0.9% | 2573 | 538.0 (367.7 dropped) / 1501 | N/A |
-| kuic BBR3, ProbeRTT skip off | estimate | 8.53 s | stuck | 0.0% | 2300 | 365.0 (278.3 dropped) / 1501 | N/A |
-| kuic BBR3, aged estimate off | estimate | 12.37 s | stuck | 0.0% | 2573 | 441.3 (367.7 dropped) / 1501 | N/A |
 | kuic CUBIC | cwnd/RTT | 1.53 s | 1.70 s | 0.0% | 3049 | 557.0 (126.0 dropped) / 1501 | N/A |
 | noq 1.3.5 BBR3 | estimate | 16.03 s | stuck | N/A | 2708 | 665.0 (447.3 dropped) / 1501 | N/A |
 | noq 1.3.5 CUBIC | cwnd/RTT | 1.53 s | 2.03 s | N/A | 2519 | 567.0 (179.7 dropped) / 1501 | N/A |
@@ -212,10 +225,11 @@ A 30 fps sender holds the top rung through the first 5 s, then picks a rung of 2
 
 | Stack | Rung from | Down | Up | Overhead | Frame p99 (ms) | Late | Competitor share |
 |---|---|---|---|---|---|---|---|
+| kuic KBR | estimate | 8.37 s | stuck | 0.0% | 3284 | 968.3 (660.7 dropped) / 1501 | 0.88 |
+| kuic KBR + probe | estimate | 8.37 s | stuck | 0.7% | 3364 | 973.3 (644.3 dropped) / 1501 | 0.87 |
+| kuic KBR, ProbeRTT skip off | estimate | 8.37 s | stuck | 0.0% | 3284 | 968.3 (660.7 dropped) / 1501 | 0.88 |
+| kuic KBR, aged estimate off | estimate | 8.37 s | stuck | 0.0% | 3284 | 968.3 (660.7 dropped) / 1501 | 0.88 |
 | kuic BBR3 | estimate | 2.37 s | stuck | 0.0% | 3261 | 937.3 (600.7 dropped) / 1501 | 0.88 |
-| kuic BBR3 + probe | estimate | 2.37 s | stuck | 0.4% | 3256 | 933.7 (594.7 dropped) / 1501 | 0.88 |
-| kuic BBR3, ProbeRTT skip off | estimate | 2.37 s | stuck | 0.0% | 3261 | 937.3 (600.7 dropped) / 1501 | 0.88 |
-| kuic BBR3, aged estimate off | estimate | 2.37 s | stuck | 0.0% | 3261 | 937.3 (600.7 dropped) / 1501 | 0.88 |
 | kuic CUBIC | cwnd/RTT | 1.03 s | stuck | 0.0% | 2859 | 951.3 (229.7 dropped) / 1501 | 0.56 |
 | noq 1.3.5 BBR3 | estimate | stuck | stuck | N/A | 3589 | 980.3 (739.0 dropped) / 1501 | 0.73 |
 | noq 1.3.5 CUBIC | cwnd/RTT | 1.20 s | 2.53 s (2/3 stuck) | N/A | 2683 | 869.3 (209.7 dropped) / 1501 | 0.54 |
