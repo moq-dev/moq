@@ -14,8 +14,8 @@ case "${2:-}" in
     *) action= ;;
 esac
 
-# Ask shfmt about the files git lists (sh/dispatch.sh's list adds new, unignored ones) rather
-# than walking the tree, which races any tool creating and removing untracked directories, such
+# Ask shfmt about the files git lists, tracked and new but not ignored, rather than walking the
+# tree, which races any tool creating and removing untracked directories, such
 # as a concurrent `bun install` under node_modules.
 tracked=()
 while IFS= read -r -d '' file; do
@@ -23,7 +23,7 @@ while IFS= read -r -d '' file; do
     if [[ -f $file ]]; then
         tracked+=("$file")
     fi
-done < <(if [[ -n "$list" ]]; then cat -- "$list"; else git ls-files -z; fi)
+done < <(if [[ -n "$list" ]]; then cat -- "$list"; else git ls-files -z --cached --others --exclude-standard; fi)
 ((${#tracked[@]})) || exit 0
 
 scripts=()

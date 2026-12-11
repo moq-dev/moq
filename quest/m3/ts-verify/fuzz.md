@@ -26,5 +26,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Gateway and format parsers have fuzz targets](/quest/m3/fuzz-gateway-parsers.md) - sibling fuzzing work for gateways and catalog formats
+- [Gateway and format parsers have fuzz targets](/quest/0.22.x/fuzz-gateway-parsers.md) - sibling fuzzing work for gateways and catalog formats
 - [OSS-Fuzz](/quest/m4/oss-fuzz.md) - runs these targets continuously once wired

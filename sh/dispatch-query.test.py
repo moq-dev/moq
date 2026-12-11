@@ -35,6 +35,27 @@ done
 printf '%s %s\n' "${0##*/}" "${words[*]}" >>"$LISTED"
 """
 
+# The pinned quest: records its arguments, and for `quest test` runs each task
+# --only names with the `run` script quest.toml gives it, as quest would on a
+# cache miss, so a test sees the recipes behind each task. QUEST_FAIL names
+# tasks that fail with status 3 instead.
+QUEST = """#!{python}
+import os, subprocess, sys, tomllib
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as calls:
+    calls.write("pinned quest " + " ".join(args) + "\\n")
+if args[:1] == ["test"]:
+    with open("quest.toml", "rb") as manifest:
+        tests = tomllib.load(manifest)["tests"]
+    for task in [args[i + 1] for i, arg in enumerate(args) if arg == "--only"]:
+        if task in os.environ.get("QUEST_FAIL", "").split():
+            sys.exit(3)
+        env = dict(os.environ, QUEST_UNITS="units")
+        status = subprocess.run(["bash", "-eo", "pipefail", "-c", tests[task]["run"]], env=env).returncode
+        if status:
+            sys.exit(status)
+"""
+
 
 class QueryTests(unittest.TestCase):
     def setUp(self):
@@ -43,8 +64,9 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.
         shell = self.repo / "sh/shell.sh"
         shell.write_text("#!/usr/bin/env bash" + LISTS)
@@ -143,9 +165,28 @@ class QueryTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
-                self.assertTrue(any(call.startswith("biome ") for call in calls), calls)
-                self.assertFalse(any(call.startswith("js check-changed ") for call in calls), calls)
+                self.assertTrue(any(call.split()[0] == "biome" for call in calls), calls)
+                self.assertFalse(any(call.startswith("pinned quest test --only js-") for call in calls), calls)
                 (self.repo / path).unlink()
+
+    def test_host_toolchains_run_modules_without_quest(self):
+        # quest test needs the dev shell's quest and Nix; a host toolchain runs each module's own command.
+        self.change("js/net/src/index.ts")
+        self.change("go/example.go")
+        self.stub_ci()
+        self.env.pop("IN_MOQ_DEV_SHELL")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, ALLOW_HOST_TOOLCHAIN="1"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertFalse(any(call.startswith("pinned quest test") for call in calls), calls)
+        self.assertTrue(any(call.startswith("js check-changed ") for call in calls), calls)
+        self.assertIn("go check", calls)
 
     def test_rust_cache_follows_modules_that_compile_rust(self):
         for path, rust in (
@@ -313,7 +354,8 @@ class QueryTests(unittest.TestCase):
         nix.write_text('#!/usr/bin/env bash\nprintf "nix %s\\n" "$*" >>"$CALLS"\n')
         nix.chmod(0o755)
         quest = self.bin / "quest"
-        quest.write_text('#!/usr/bin/env bash\nprintf "pinned quest %s\\n" "$*" >>"$CALLS"\n')
+        quest.write_text(QUEST.format(python=sys.executable))
+        quest.chmod(0o755)
         self.env.update(IN_MOQ_DEV_SHELL="1", DEV_SHELL_QUEST=str(quest), CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
 
@@ -343,6 +385,17 @@ class QueryTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.change(path)
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
+                (self.repo / path).unlink()
+
+    def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
+        for path, checked in (
+            ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
+            ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
+            ("py/moq-ffi/README.md", set()),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.assertEqual({call for call in self.run_ci() if call in ("carla check", "voice check")}, checked)
                 (self.repo / path).unlink()
 
     def test_check_and_ci_reject_em_dashes_outside_the_diff(self):
@@ -395,7 +448,7 @@ class QueryTests(unittest.TestCase):
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
         releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome "*) {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
@@ -430,7 +483,7 @@ class QueryTests(unittest.TestCase):
             f'    {call}) echo >"{started}"; read -r <"{released}" ;;\n' for call, started, released in blocked.values()
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome "*) {reads}; exit 3 ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
@@ -473,13 +526,13 @@ class QueryTests(unittest.TestCase):
         self.assertRegex(result.stderr, r"\d+ +\d+  check gh\n")
 
     def test_fail_fast_stops_a_serial_run_at_the_first_failure(self):
-        self.stub_ci('case "$*" in "js check-changed "*) exit 3 ;; "gh check") exit 4 ;; esac\n')
+        self.stub_ci('case "$*" in "gh check") exit 4 ;; esac\n')
         self.change("js/net/src/index.ts")
         self.change("dart/example.dart")
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=dict(self.env, CHECK_JOBS="1", CHECK_FAIL_FAST="1"),
+            env=dict(self.env, CHECK_JOBS="1", CHECK_FAIL_FAST="1", QUEST_FAIL="js-check"),
             text=True,
             capture_output=True,
         )
@@ -490,13 +543,13 @@ class QueryTests(unittest.TestCase):
     def test_failure_continues_independent_modules_in_the_same_lane(self):
         for jobs in ("1", "3"):
             with self.subTest(jobs=jobs):
-                self.stub_ci('case "$*" in "js check-changed "*) exit 3 ;; "js dead-code") exit 4 ;; esac\n')
+                self.stub_ci('case "$*" in "js dead-code") exit 4 ;; esac\n')
                 self.change("js/net/src/index.ts")
                 self.change("dart/example.dart")
                 result = subprocess.run(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
-                    env=dict(self.env, CHECK_JOBS=jobs),
+                    env=dict(self.env, CHECK_JOBS=jobs, QUEST_FAIL="js-check"),
                     text=True,
                     capture_output=True,
                 )
@@ -506,7 +559,7 @@ class QueryTests(unittest.TestCase):
                 calls = (self.root / "calls").read_text().splitlines()
                 self.assertIn("js dead-code", calls)
                 self.assertIn("dart check", calls)
-                self.assertFalse(any(call.startswith("js test-changed ") for call in calls))
+                self.assertFalse(any(call.startswith("pinned quest test --only js-test ") for call in calls))
 
     def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):
         self.env.pop("CI_STRICT")
@@ -876,12 +929,14 @@ esac
                     (self.repo / path).unlink()
                 for prefix in expected:
                     (call,) = [call for call in calls if call.startswith(prefix)]
-                    # Unchanged files are in the list too.
+                    # Unchanged files are in the list too; Biome and shell.sh list them
+                    # themselves when given none.
                     if prefix.startswith(("just biome", "shell.sh")):
-                        self.assertIn("e.json", call.split())
+                        self.assertEqual(call, prefix)
         calls = self.run_lints("--all")
         self.assertIn("rumdl check --quiet -- doc/a.md doc/b.md", calls)
-        self.assertIn("taplo format --check c.toml", calls)
+        # The fixture's quest.toml is a TOML file too.
+        self.assertIn("taplo format --check c.toml quest.toml", calls)
 
     def test_a_deleted_file_runs_no_lint(self):
         self.commit_base("doc/a.md", "c.toml")
@@ -951,7 +1006,7 @@ esac
                 calls = self.run_ci()
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
                 rs_cross = any(call.startswith("rs cross-lint-changed ") for call in calls)
-                js = any(call.startswith("js ") for call in calls)
+                js = any(call.startswith("js ") or " --only js-" in call for call in calls)
                 self.assertEqual(rs_cross, nodes == ("nixpkgs",), calls)
                 self.assertEqual(js, nodes == ("nixpkgs",), calls)
                 self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)

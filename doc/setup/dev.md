@@ -28,7 +28,6 @@ for `just check`, `just fix`, packaging, and the cross-language media harness;
 | `just fix --all`, `just check --all` | The same, over every package. |
 | `just api-diff` | Diff every published API against its last release, the JS reports against ones rendered from `origin/release`. `release`'s merge queue runs it with `--deny`, which fails a backport on any break. |
 | `just pub bbb <url>` | Publish Big Buck Bunny (also `tos`, `clock`, `gst`, `hls`). |
-| `just sub gst bbb <url>` | Play a broadcast through GStreamer. |
 | `just relay` | Run a local relay on its own. |
 | `just boy` | Run the [MoQ Boy](/bin/demo) demo. |
 
@@ -53,7 +52,11 @@ packages when it starts. Pass a base explicitly, such as
 another fails, and any failure keeps the run failing.
 [sh/dispatch.sh](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh)
 contains the module selection, with package selection delegated to the
-language runners.
+language runners. In the dev shell, outside GitHub Actions, the JS packages, the Go, C, and C++
+bindings, and the repository lints over every file run as the tasks
+[quest.toml](https://github.com/moq-dev/moq/blob/main/quest.toml) declares,
+through `quest test`, which skips a task or JS package whose inputs match a pass
+recorded on this host. `CHECK_RERUN=1 just check` runs them anyway.
 
 Repository gates and quest checks use the dev shell’s quest executable through
 `sh/quest.sh`, reporting its path. Enter this checkout’s dev shell to use its pin. Use

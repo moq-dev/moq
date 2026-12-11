@@ -42,7 +42,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Protocol and format definitions | [`drafts/`](https://github.com/moq-dev/moq/tree/main/drafts), rendered as [Internet-Drafts](/draft/) |
 | Cross-language and browser tests | [`test/README.md`](https://github.com/moq-dev/moq/blob/main/test/README.md) and [`test/justfile`](https://github.com/moq-dev/moq/blob/main/test/justfile) |
 | Performance measurements | [`bench/README.md`](https://github.com/moq-dev/moq/blob/main/bench/README.md), `rs/*/benches/`, `js/*/bench/` |
-| Build and check selection | [`justfile`](https://github.com/moq-dev/moq/blob/main/justfile), language justfiles, [`sh/dispatch.sh`](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh) |
+| Build and check selection | [`justfile`](https://github.com/moq-dev/moq/blob/main/justfile), language justfiles, [`sh/dispatch.sh`](https://github.com/moq-dev/moq/blob/main/sh/dispatch.sh), [`quest.toml`](https://github.com/moq-dev/moq/blob/main/quest.toml) |
 | CI and packaging | [`.github/workflows/`](https://github.com/moq-dev/moq/tree/main/.github/workflows), [`infra/`](https://github.com/moq-dev/moq/tree/main/infra), [`sh/`](https://github.com/moq-dev/moq/tree/main/sh) |
 | Generated binding ownership | [`rs/moq-ffi/AGENTS.md`](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/AGENTS.md), [FFI release layout](https://github.com/moq-dev/moq/blob/main/.github/ffi.md) |
 | Contribution and release workflow | [`CONTRIBUTING.md`](https://github.com/moq-dev/moq/blob/main/CONTRIBUTING.md), [`RELEASE.md`](https://github.com/moq-dev/moq/blob/main/RELEASE.md) |
