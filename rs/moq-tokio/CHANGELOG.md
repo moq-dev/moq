@@ -9,16 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `server::Request::with_quic_limits` sets the QUIC limits `ok` applies before answering SETUP. A server QUIC connection holds only `moq_net::transport::SETUP_RECEIVE_WINDOW` until `ok` opens `[quic] receive_window`, so a client cannot bank credit before it is admitted.
-
-- `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
-
 - `server::Request::link`, the session's `server::Link`.
+
+- `tls::Listen::resolver` is consulted first on every handshake, and when it returns `None` the certificates from `cert`/`key`, `generate`, and `identity` answer by SNI as usual, so an embedder that obtains some certificates itself, such as from an ACME CA, keeps a file or generated fallback. A resolver alone is enough; fingerprints cover only the loaded certificates.
+
+- `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
+
+### Changed
+
+- `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
+- A listener with no loaded certificate logs a handshake its resolver declines at debug instead of warning.
 
 ### Deprecated
 
 - `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.
 - `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
+- `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.38...moq-tokio-v0.22.0) - 2026-12-06
+
+### Added
+
+- `server::Request::with_quic_limits` sets the QUIC limits `ok` applies before answering SETUP. A server QUIC connection holds only `moq_net::transport::SETUP_RECEIVE_WINDOW` until `ok` opens `[quic] receive_window`, so a client cannot bank credit before it is admitted.
+- `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23
 

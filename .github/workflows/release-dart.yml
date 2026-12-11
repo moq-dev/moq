@@ -46,7 +46,7 @@ jobs:
 
       - name: Generate bindings
         if: github.event_name != 'push'
-        run: nix develop --command just dart generate
+        run: nix develop .#ffi --command just dart generate
 
       - name: Resolve version
         id: version

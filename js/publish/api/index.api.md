@@ -269,10 +269,10 @@ export namespace Source {
 		preferred?: Signals.Signal<string | undefined> | string;
 	}
 	export type End = {
+		reason: "dismissed";
+	} | {
 		error: Error;
 		reason: "error";
-	} | {
-		reason: "dismissed";
 	} | {
 		reason: "stopped";
 	};

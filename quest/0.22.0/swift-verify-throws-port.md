@@ -11,15 +11,11 @@ Imported 2026-12-07 from [moq-dev/moq#11040](https://github.com/moq-dev/moq/issu
 Verified `origin/release:sh/swift/verify.sh` has the same broken `let client = Client()` line.
 
 Steps:
-- Cherry-pick/backport the `sh/swift/verify.sh` fix from [swift-verify-throws](/quest/0/swift-verify-throws.md) onto `release`.
+- Cherry-pick/backport the `sh/swift/verify.sh` fix from [moq-dev/moq#11351](https://github.com/moq-dev/moq/pull/11351) onto `release` (`let client = try Client()` in the smoke consumer).
 - Confirm `Release Swift Lib` passes `Verify staged package resolves` and publishes the Swift wrapper cleanly.
 - Open the deletion-only PR on `main` removing this quest once the backport merges.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Fix sh/swift/verify.sh smoke call for throwing Client.init](/quest/0/swift-verify-throws.md) - lands the fix on `main` first
 
 ## Closes
 

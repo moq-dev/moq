@@ -1,5 +1,6 @@
 use crate::error::KeyError;
 use crate::{Claims, Key, KeyOperation};
+use hashbrown::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::Path;
 use std::str::FromStr;
@@ -14,6 +15,9 @@ use std::sync::Arc;
 #[derive(Default, Clone, Debug)]
 pub struct KeySet {
 	keys: Vec<Arc<Key>>,
+	// Each `kid` to its key's index in `keys`, so a lookup costs one hash however large the set and
+	// never walks every key's heap-allocated `kid`.
+	kids: HashMap<String, usize>,
 }
 
 impl Serialize for KeySet {
@@ -64,13 +68,14 @@ impl KeySet {
 	/// A set of `keys`, refusing two that share a `kid`.
 	pub fn new<K: Into<Arc<Key>>>(keys: impl IntoIterator<Item = K>) -> Result<Self, KeyError> {
 		let keys: Vec<Arc<Key>> = keys.into_iter().map(Into::into).collect();
-		let mut kids = std::collections::HashSet::new();
-		for kid in keys.iter().filter_map(|key| key.kid.as_ref()) {
-			if !kids.insert(kid.encode()) {
+		let mut kids = HashMap::new();
+		for (index, key) in keys.iter().enumerate() {
+			let Some(kid) = key.kid.as_ref() else { continue };
+			if kids.insert(kid.encode().to_owned(), index).is_some() {
 				return Err(KeyError::DuplicateKid(kid.to_string()));
 			}
 		}
-		Ok(Self { keys })
+		Ok(Self { keys, kids })
 	}
 
 	/// The keys, in the order the set lists them.
@@ -108,15 +113,13 @@ impl KeySet {
 				.iter()
 				.map(|key| key.as_ref().public().map(Arc::new))
 				.collect::<Result<Vec<Arc<Key>>, _>>()?,
+			kids: self.kids.clone(),
 		})
 	}
 
 	/// Find the key with the given key ID.
 	pub fn find(&self, kid: &str) -> Option<Arc<Key>> {
-		self.keys
-			.iter()
-			.find(|k| k.kid.as_ref().is_some_and(|k| k.encode() == kid))
-			.cloned()
+		self.kids.get(kid).map(|&index| self.keys[index].clone())
 	}
 
 	/// Sign the claims with the first key in the set that supports signing. A set of several
@@ -209,9 +212,7 @@ mod tests {
 	fn test_keyset_serde_round_trip() {
 		let key1 = create_test_key(Some("1"));
 		let key2 = create_test_key(Some("2"));
-		let set = KeySet {
-			keys: vec![Arc::new(key1), Arc::new(key2)],
-		};
+		let set = KeySet::new(vec![Arc::new(key1), Arc::new(key2)]).unwrap();
 
 		let json = set.to_json().unwrap();
 		let deserialized = KeySet::from_str(&json).unwrap();
@@ -224,20 +225,31 @@ mod tests {
 	#[test]
 	fn test_find_key_missing() {
 		let key = create_test_key(Some("my-key"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		let found = set.find("other-key");
 		assert!(found.is_none());
 	}
 
 	#[test]
+	fn find_picks_each_kid_in_a_large_set_and_its_public_copy() {
+		let keys: Vec<Key> = (0..32).map(|i| create_test_key(Some(&format!("k{i}")))).collect();
+		let set = KeySet::new(keys.into_iter().chain([create_test_key(None)])).unwrap();
+		let public = set.public().unwrap();
+		for i in 0..32 {
+			let kid = format!("k{i}");
+			for set in [&set, &public] {
+				let key = set.find(&kid).unwrap();
+				assert_eq!(key.kid.as_ref().map(|kid| kid.encode()), Some(kid.as_str()));
+			}
+		}
+		assert!(set.find("k32").is_none());
+	}
+
+	#[test]
 	fn test_find_key_no_kid() {
 		let key = create_test_key(None);
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		let found = set.find("any-key");
 		assert!(found.is_none());
@@ -251,9 +263,7 @@ mod tests {
 			.unwrap()
 			.with_operations([KeyOperation::Sign, KeyOperation::Verify]);
 
-		let set = KeySet {
-			keys: vec![Arc::new(public), Arc::new(private)],
-		};
+		let set = KeySet::new(vec![Arc::new(public), Arc::new(private)]).unwrap();
 
 		let token = set.sign(&create_test_claims()).unwrap();
 		let header = jsonwebtoken::decode_header(&token).unwrap();
@@ -265,9 +275,7 @@ mod tests {
 		// Use asymmetric key (ES256) so we can separate public/private
 		let key = create_test_key(Some("1"));
 
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		let public_set = set.public().expect("failed to convert to public set");
 		assert_eq!(public_set.keys.len(), 1);
@@ -281,9 +289,7 @@ mod tests {
 	#[test]
 	fn test_public_fails_for_symmetric() {
 		let key = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("sym").unwrap())).unwrap();
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		let result = set.public();
 		assert!(result.is_err());
@@ -292,9 +298,7 @@ mod tests {
 	#[kio::test]
 	async fn test_encode_no_signing_key() {
 		let key = create_test_key(Some("1")).with_operations([KeyOperation::Verify]);
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 		let claims = create_test_claims();
 
 		let result = set.sign(&claims);
@@ -308,26 +312,20 @@ mod tests {
 	async fn a_set_of_several_keys_signs_with_a_kid() {
 		let claims = create_test_claims();
 		let anonymous = Arc::new(create_test_key(None));
-		let set = KeySet {
-			keys: vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))],
-		};
+		let set = KeySet::new(vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))]).unwrap();
 		set.verify(&set.sign(&claims).unwrap()).unwrap();
 
-		let set = KeySet {
-			keys: vec![anonymous.clone(), Arc::new(create_test_key(None))],
-		};
+		let set = KeySet::new(vec![anonymous.clone(), Arc::new(create_test_key(None))]).unwrap();
 		assert!(set.sign(&claims).is_err());
 
-		let set = KeySet { keys: vec![anonymous] };
+		let set = KeySet::new(vec![anonymous]).unwrap();
 		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
 	#[kio::test]
 	async fn test_decode_success_with_kid() {
 		let key = create_test_key(Some("1"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 		let claims = create_test_claims();
 
 		let token = set.sign(&claims).unwrap();
@@ -345,9 +343,7 @@ mod tests {
 		// Encode using the key directly
 		let token = key.sign(&claims).unwrap();
 
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		// Decode using the set
 		let decoded = set.verify(&token).unwrap();
@@ -359,9 +355,7 @@ mod tests {
 		let key1 = create_test_key(None);
 		let key2 = create_test_key(None);
 
-		let set = KeySet {
-			keys: vec![Arc::new(key1), Arc::new(key2)],
-		};
+		let set = KeySet::new(vec![Arc::new(key1), Arc::new(key2)]).unwrap();
 
 		let claims = create_test_claims();
 		// Encode with one of the keys directly
@@ -377,12 +371,8 @@ mod tests {
 		let key1 = create_test_key(Some("1"));
 		let key2 = create_test_key(Some("2"));
 
-		let set1 = KeySet {
-			keys: vec![Arc::new(key1)],
-		};
-		let set2 = KeySet {
-			keys: vec![Arc::new(key2)],
-		};
+		let set1 = KeySet::new(vec![Arc::new(key1)]).unwrap();
+		let set2 = KeySet::new(vec![Arc::new(key2)]).unwrap();
 
 		let claims = create_test_claims();
 		let token = set1.sign(&claims).unwrap();
@@ -395,9 +385,7 @@ mod tests {
 	#[test]
 	fn test_file_io() {
 		let key = create_test_key(Some("1"));
-		let set = KeySet {
-			keys: vec![Arc::new(key)],
-		};
+		let set = KeySet::new(vec![Arc::new(key)]).unwrap();
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("keyset.json");
@@ -417,9 +405,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("keyset.json");
 
-		let set = KeySet {
-			keys: vec![Arc::new(create_test_key(Some("1")))],
-		};
+		let set = KeySet::new(vec![Arc::new(create_test_key(Some("1")))]).unwrap();
 		set.to_file(&path).expect("failed to write to file");
 
 		let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;

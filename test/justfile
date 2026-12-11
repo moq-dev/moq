@@ -115,10 +115,6 @@ smoke *args:
 portrait:
     ./portrait/run.sh
 
-# Import a VR180 MP4 with ambisonic Opus and check demo/vr lays it out by the catalog's VR fields.
-vr:
-    ./vr/run.sh
-
 # Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
 cc608:
     ./cc608/run.sh

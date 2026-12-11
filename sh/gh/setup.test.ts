@@ -68,6 +68,27 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 		"runner.environment == 'self-hosted'",
 	);
 	expect(action.runs.steps[0].run).toContain("exit 1");
+	// Self-hosted runners store no incremental state, as setup-mbx sets for hosted ones,
+	// before the first step that runs mbx.
+	const steps: Step[] = action.runs.steps;
+	const incremental = steps.findIndex((step) => step.run?.includes("MBX_SHARED_INCREMENTAL=false"));
+	expect(incremental).toBeGreaterThan(-1);
+	expect(steps[incremental].if).toBe("runner.environment == 'self-hosted'");
+	const firstMbx = steps.findIndex((step) => /(^|\s)mbx /m.test(step.run ?? ""));
+	expect(firstMbx).toBeGreaterThan(incremental);
+});
+
+test("the queue build keeps the runner's dependency caches and drops everything else untracked", async () => {
+	const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/queue-build.yml").text());
+	const steps: (Step & { with?: Record<string, unknown> })[] = workflow.jobs.build.steps;
+	const checkout = steps.findIndex((step) => step.uses?.startsWith("actions/checkout@"));
+	expect(steps[checkout].with?.clean).toBe(false);
+	const clean = steps.findIndex((step) => step.run?.startsWith("git clean -ffdx"));
+	expect(clean).toBe(checkout + 1);
+	const kept = [...(steps[clean].run ?? "").matchAll(/-e (\S+)/g)].map((match) => match[1]);
+	expect(kept).toEqual(expect.arrayContaining(["node_modules", "/target", "/js/libav/dist"]));
+	// A package build recreates only its own dist, so another tree's would go stale.
+	expect(kept.some((pattern) => pattern.includes("*/dist") || pattern === "dist")).toBe(false);
 });
 
 test("every hosted job using the Rust cache can request an OIDC token and holds no mbx key", async () => {
@@ -132,6 +153,6 @@ test("nightly fuzzing restores and saves minimized target-specific corpora", asy
 	// Default success guards preserve the last healthy corpus after a crash or failed minimization.
 	expect(steps[minimize].if).toBeUndefined();
 	expect(steps[save].if).toBeUndefined();
-	expect(steps[minimize].run).toBe("nix develop --command just rs fuzz --minimize ${{ matrix.target }}");
+	expect(steps[minimize].run).toBe("nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}");
 	expect(steps.find((step: Step) => step.name === "Preserve failure inputs").if).toBe("${{ failure() }}");
 });
