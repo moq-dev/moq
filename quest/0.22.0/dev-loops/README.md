@@ -19,7 +19,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 Children in this epic cover the `moq`-specific wins and the adoption of `kixel-ai/swole`:
 
-1. [Single cdylib FFI dev build and consolidated Rust integration test binaries](/quest/0.22.0/dev-loops/ffi-and-test-linking.md)
+1. [Single FFI dev build for every binding check](/quest/0.22.0/dev-loops/ffi-and-test-linking.md)
 2. [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/0.22.0/dev-loops/js-incremental.md)
 3. [Layered Nix devShells and workspace-hack diet](/quest/0.22.0/dev-loops/nix-shells-and-hakari.md)
 4. [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`; `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md) and [quest-task-cache](/quest/0.22.0/quest-task-cache.md))
