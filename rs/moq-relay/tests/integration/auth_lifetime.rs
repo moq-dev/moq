@@ -1940,9 +1940,10 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 /// Admission has no bound but the handshake deadline: a decision after more than
 /// ten seconds still admits the session, under a deadline or with `"0"`, which
 /// sets none. The wait stays under the transport's keep-alive, which a longer jump
-/// of the paused clock would trip on its own.
+/// of the clock would trip on its own.
 #[tokio::test]
 async fn a_late_decision_within_the_deadline_admits() {
+	let clock = crate::manual();
 	let wait = Duration::from_secs(11);
 	for timeout in [Some(Duration::from_secs(30)), None] {
 		let (relay, mut admissions, connecting) = connect_through_embedded_admission(timeout).await;
@@ -1950,11 +1951,8 @@ async fn a_late_decision_within_the_deadline_admits() {
 		let running = tokio::spawn(relay.run());
 		let admission = admissions.next().await.expect("the admission is asked");
 
-		tokio::time::pause();
-		tokio::time::advance(wait).await;
-		// Stamped while paused: a resumed clock reads the host's wall.
+		clock.advance(wait);
 		let (lease, consumer) = moq_auth::lease::Producer::new(grant(Duration::from_secs(3600)));
-		tokio::time::resume();
 		admission.grant(consumer);
 		let connection = kio::clock::timeout(TIMEOUT, connecting)
 			.await
