@@ -806,11 +806,15 @@ impl Consumer {
 			// Read once under the lock: a closed channel still runs this before it says so.
 			let mut found = RangeSet::new();
 			let _ = state?.poll(waiter, |state| {
-				found = (state.cache_state().drops.changes.since(seen.revision))
+				// The front may attach routes since `routes()` was read: the next poll reads them.
+				let Some(c) = state.cache_ref() else {
+					return Poll::<()>::Pending;
+				};
+				found = (c.drops.changes.since(seen.revision))
 					.filter(|run| run.start < below && state.skipped(run.start))
 					.map(|run| run.start..run.end.min(below))
 					.collect();
-				seen.revision = state.cache_state().drops.changes.revision();
+				seen.revision = c.drops.changes.revision();
 				Poll::<()>::Pending
 			});
 			Some(found)

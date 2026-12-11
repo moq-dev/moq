@@ -16,7 +16,11 @@ impl TrackState {
 
 	/// See [`Consumer::owed_from`].
 	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
-		if self.cache_state().drops.keys.contains(&key) {
+		// A routed track with no copy serving holds nothing, so it still owes the rest.
+		let Some(c) = self.cache_ref() else {
+			return Some(from);
+		};
+		if c.drops.keys.contains(&key) {
 			return None;
 		}
 		match self.cached_handle(key) {
@@ -747,11 +751,10 @@ impl TrackState {
 	/// The parts of `groups` the publisher declared skipped: a cost in the skipped runs it
 	/// overlaps, not its length.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
-		if groups.is_empty() {
+		let Some(c) = self.cache_ref().filter(|_| !groups.is_empty()) else {
 			return RangeSet::new();
-		}
-		self.cache_state()
-			.drops
+		};
+		c.drops
 			.map
 			.overlapping(&groups)
 			.filter(|(_, hole)| matches!(hole, Hole::Skip))
@@ -761,10 +764,8 @@ impl TrackState {
 
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
 	pub(super) fn skipped(&self, key: u64) -> bool {
-		self.cache_state()
-			.drops
-			.map
-			.get(&key)
+		self.cache_ref()
+			.and_then(|c| c.drops.map.get(&key))
 			.is_some_and(|hole| *hole == Hole::Skip)
 	}
 
@@ -827,7 +828,7 @@ impl TrackState {
 
 	/// One past the declared skip run holding `key`, if `key` was declared skipped.
 	pub(super) fn skip_end(&self, key: u64) -> Option<u64> {
-		match self.cache_state().drops.map.get_key_value(&key) {
+		match self.cache_ref()?.drops.map.get_key_value(&key) {
 			Some((run, Hole::Skip)) => Some(run.end),
 			_ => None,
 		}

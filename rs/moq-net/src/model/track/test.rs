@@ -27348,6 +27348,11 @@ fn routed_track_consumer_and_late_route_attach() {
 	assert_eq!(consumer.span_end(5), 5);
 	assert_eq!(consumer.landed(0..5), None);
 	assert_eq!(consumer.hole_end(0, true), None);
+	assert_eq!(consumer.owed_from(0, 3), Some(3), "nothing held, so the rest is owed");
+	consumer.with_skips(&mut |skip_end| assert_eq!(skip_end(0), None));
+	assert!(consumer.skips().is_empty());
+	assert!(consumer.skipped_in(0..5, &noop).is_empty());
+	assert!(consumer.skips_since(&mut SkipsSeen::default(), 5, &noop).is_empty());
 	consumer.ask(Ask::Refresh);
 
 	// The parked reads now wait on the route for a copy to serve.
