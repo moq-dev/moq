@@ -174,13 +174,15 @@ module obs_compile '^(\.cargo/config\.toml$|cpp/obs/|cpp/moq/|sh/obs/|rs/moq-ffi
     tools='cargo cmake pkg-config uniffi-bindgen-cpp' compiles=check lane=cpp
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
-# Biome lints every file type below. Its type-aware rules (noFloatingPromises,
+# Biome lints every file type below; it also reads Markdown, but with its
+# formatter off (biome.jsonc) finds nothing there, so a doc diff skips it. YAML
+# stays for its parse errors. Its type-aware rules (noFloatingPromises,
 # useExhaustiveSwitchCases) and noImportCycles read across files, so a change
 # to a script, a GritQL rule, or what resolves imports checks the whole
 # repository, while data and docs check alone. It registers before js so that
 # fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export.
-module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|md|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$' \
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$' \
     tools='bun uv' fix \
     full='\.([mc]?[jt]sx?|vue|svelte|astro|grit)$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
 # The JS tests also read Rust's shared JSON vectors; sh/js/workspace.py

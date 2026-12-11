@@ -941,8 +941,8 @@ esac
         self.assertIn("rumdl check --quiet -- doc/a.md", calls)
         self.assertIn("taplo format --check c.toml", calls)
         self.assertIn("nixfmt --check d.nix", calls)
-        # Biome reads data and docs one file at a time.
-        self.assertIn("just biome doc/a.md e.json", calls)
+        # Biome reads data one file at a time, and finds nothing to check in Markdown.
+        self.assertIn("just biome e.json", calls)
         # Any file can be an extensionless script; shell.sh asks shfmt which are.
         self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json", calls)
         self.assertFalse(any(call.startswith("just --fmt") for call in calls), calls)
