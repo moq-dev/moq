@@ -30,4 +30,4 @@ Public API: additive/deprecation only (deprecates `moq_relay::cache::Cache::dura
 
 ## Related
 
-- [Tiered RAM-governed live-group cache and warm-start head](/quest/m3/unbounded-groups/dynamic-tail.md) - sibling RAM-governed cache tiering work
+- [Two-relay mixed-workload measurement of the tiered live-group cache](/quest/m3/unbounded-groups/dynamic-tail.md) - measures the RAM-governed cache tiers from [moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988)

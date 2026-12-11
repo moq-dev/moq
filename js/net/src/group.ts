@@ -45,7 +45,8 @@ import { watchVia } from "./util/watch.ts";
 const TAIL_BYTES = 32 * 1024 * 1024;
 const FRAME_BYTES = 256;
 // How far behind a copy's newest write a reader may board it: half the tail, so it keeps up
-// unless it falls the other half behind. Mirrors the Rust `group::ADMIT`.
+// unless it falls the other half behind. About the Rust `group::admit` of an ingest copy
+// paced at `pace::AHEAD`.
 const ADMIT = TAIL_BYTES / 2;
 
 function frameBytes(frame: Frame): number {
