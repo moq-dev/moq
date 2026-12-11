@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.2...moq-ffi-v0.22.3) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+### Other
+
+- *(ffi)* use manual clocks in datagrams_and_serve_do_not_settle_a_cold_claim
+
 ## [0.22.2](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.1...moq-ffi-v0.22.2) - 2026-12-08
 
 ### Other
