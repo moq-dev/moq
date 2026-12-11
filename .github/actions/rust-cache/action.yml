@@ -32,6 +32,10 @@ runs:
         version: 2.0.0
         backend: ${{ runner.os == 'Linux' && 'remote' || 'local' }}
 
+    # Only moq-dev's jobs are admitted to the shared cache; a fork's dispatched
+    # run (CONTRIBUTING.md's Platform check) builds cold, as the dev shell and the
+    # check scripts allow when mbx is absent.
+    #
     # Kixel Quest's shared action trades the job's OIDC token for a short-lived
     # key to the shared public bucket and decides whether it writes (only a push
     # or schedule on protected `main`), so no key lives in this repository and a
@@ -47,7 +51,7 @@ runs:
     # slow the job. A rejected key (a 403) is never retried.
     - name: Set up mbx (hosted)
       uses: kixel-ai/quest/.github/actions/setup-mbx@b6f5362be5da0d2953b8ec99f738c443d0e2fd0a # main
-      if: runner.environment != 'self-hosted'
+      if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       env:
         MBX_HTTP_RETRIES: "6"
       with:
@@ -62,7 +66,7 @@ runs:
     # that one instead of history and misses everything a different build
     # compiled.
     - name: Settle the cache's write mode
-      if: runner.environment != 'self-hosted'
+      if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       shell: bash
       env:
         WRITE: ${{ inputs.write }}

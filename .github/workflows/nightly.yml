@@ -797,7 +797,8 @@ jobs:
       id-token: write
     # The private corpus's read key lives in the `corpus` Environment, which admits only
     # `main`, so a dispatch on any other branch gets no key and leaves the private clips
-    # out. A job names one Environment, so this one reads the Rust cache without writing it.
+    # out. The corpus key is in this job's environment, so it reads the Rust cache without
+    # writing it, keeping what it restores out of a writer's reach.
     environment: ${{ github.ref == 'refs/heads/main' && 'corpus' || '' }}
     # About five CPU-minutes of encoding and scoring, plus the example built from source.
     timeout-minutes: 60

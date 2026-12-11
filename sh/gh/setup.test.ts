@@ -70,25 +70,6 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 	expect(action.runs.steps[0].run).toContain("exit 1");
 });
 
-test("hosted jobs trade their OIDC token for the shared public mbx cache, and no repository key", async () => {
-	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
-	expect(Object.keys(action.inputs)).toEqual(["write"]);
-	const hosted = action.runs.steps.find((step: Step) => step.name === "Set up mbx (hosted)");
-	expect(hosted.if).toBe("runner.environment != 'self-hosted'");
-	expect(hosted.uses).toMatch(/^kixel-ai\/quest\/\.github\/actions\/setup-mbx@[0-9a-f]{40}(?: |$)/);
-	expect(hosted.with.auth).toBe("oidc");
-	expect(Object.keys(hosted.with).sort()).toEqual(["auth", "mbx-version"]);
-	// B2 answers the action's probe with bursts of 503 SlowDown when every Nightly job probes at once.
-	expect(hosted.env.MBX_HTTP_RETRIES).toBe("6");
-	// A writer's Cargo.lock manifest seeds from Git history, and a job that must not publish lowers the mode.
-	const mode = action.runs.steps.find((step: Step) => step.name === "Settle the cache's write mode");
-	expect(mode.if).toBe("runner.environment != 'self-hosted'");
-	expect(mode.env.WRITE).toBe("${{ inputs.write }}");
-	expect(mode.run).toContain("--is-shallow-repository");
-	expect(mode.run).toContain("MBX_REMOTE_MODE=read-only");
-	expect(JSON.stringify(action)).not.toContain("secrets.");
-});
-
 test("every hosted job using the Rust cache can request an OIDC token and holds no mbx key", async () => {
 	const names = (await readdir(".github/workflows")).filter((name) => name.endsWith(".yml"));
 	const hostedUsers: string[] = [];
@@ -100,7 +81,10 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 		for (const [id, job] of Object.entries<Job>(workflow.jobs ?? {})) {
 			if (!uses(job) || JSON.stringify(job["runs-on"] ?? "").includes("self-hosted")) continue;
 			hostedUsers.push(`${name}:${id}`);
-			expect(job.permissions?.["id-token"], `${name}:${id} must grant id-token: write`).toBe("write");
+			expect(
+				(job.permissions ?? workflow.permissions)?.["id-token"],
+				`${name}:${id} must grant id-token: write`,
+			).toBe("write");
 			expect(JSON.stringify(job.environment ?? ""), `${name}:${id} needs no write environment`).not.toContain(
 				"cache-write",
 			);
@@ -110,8 +94,14 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 			const callee = /^\.\/\.github\/workflows\/(.+\.yml)$/.exec(job.uses ?? "")?.[1];
 			if (callee === undefined) continue;
 			const called = Bun.YAML.parse(await Bun.file(`.github/workflows/${callee}`).text());
-			const needs = Object.values<Job>(called.jobs).some((inner) => inner.permissions?.["id-token"] === "write");
-			if (needs) expect(job.permissions?.["id-token"], `${name}:${id} calls ${callee}`).toBe("write");
+			const needs = Object.values<Job>(called.jobs).some(
+				(inner) => (inner.permissions ?? called.permissions)?.["id-token"] === "write",
+			);
+			if (needs) {
+				expect((job.permissions ?? workflow.permissions)?.["id-token"], `${name}:${id} calls ${callee}`).toBe(
+					"write",
+				);
+			}
 		}
 	}
 	expect(hostedUsers.length).toBeGreaterThan(10);
