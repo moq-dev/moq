@@ -28,4 +28,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Roll out swole test for content-addressed Rust ELF test caching](/quest/0.22.0/swole-test-rollout.md) - promoted `swole test` rollout split from this quest
-- [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/0.22.0/dev-loops/js-incremental.md) - immediate `moq`-side JS speedup that feeds into `kixel-ai/quest`'s shared cached checks

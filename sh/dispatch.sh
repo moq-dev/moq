@@ -48,19 +48,20 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 
 changed=$(mktemp)
+selecting=$(mktemp)
 js_changed=$(mktemp)
 tooling_changed=$(mktemp)
-trap 'rm -f "$changed" "$js_changed" "$tooling_changed"' EXIT
+trap 'rm -f "$changed" "$selecting" "$js_changed" "$tooling_changed"' EXIT
 
 all=
-merge_base=
 if [[ "$base" == --all ]]; then
     all=1
 else
-    # Resolved once, so quest test (see task) diffs from the same commit, a
-    # stacked PR's base included.
-    merge_base=$(sh/changed.sh --merge-base "$base")
-    sh/changed.sh "$merge_base" >"$changed"
+    # Resolved once, so sh/rs/select.sh and quest test (see task) diff from the
+    # same commit, a stacked PR's base included.
+    CHANGED_BASE=$(sh/changed.sh --merge-base "$base")
+    export CHANGED_BASE
+    sh/changed.sh "$CHANGED_BASE" >"$changed"
 
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
@@ -89,6 +90,9 @@ fi
 #   fix             `just fix` runs it too; check and ci run every module.
 #   strict          Runs only under CI_STRICT (just ci / merge queue), unless
 #                   named explicitly in CHECK_MODULES; still selected by --query.
+#   flake='...'     The flake.lock root inputs it reads that few modules do,
+#                   which select it, and only the modules naming them, when a
+#                   flake.lock change moves only such inputs.
 #   memo            A local check or ci skips a phase of it that passed before
 #                   in this worktree when no file in the working tree, nor the
 #                   diff, its tools, or the environment, changed since (see
@@ -101,7 +105,7 @@ fi
 #                   flake.lock pinning its version, which can move every file's
 #                   verdict, and selects the module too. --all and modules
 #                   without it check every file.
-declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=()
+declare -A scope=() tools=() compiles=([check]="" [fix]="") lane=() alone=() strict=() memo=() full=() flake=()
 checks=()
 fixes=()
 module() {
@@ -119,6 +123,7 @@ module() {
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
             memo) memo[$name]=1 ;;
+            flake=*) flake[$name]=${option#flake=} ;;
             full=*) full[$name]=${option#full=} ;;
             *)
                 echo "error: module $name has an unknown option '$option'" >&2
@@ -151,7 +156,7 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
 module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
-    tools='cargo jq cc' compiles='check fix' lane=rust fix memo
+    tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
 # lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
@@ -159,7 +164,7 @@ module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|tes
 # flake pins its toolchain and the zig that compiles its build scripts' C, so a
 # change there lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
-    tools='cargo jq nix zig' compiles=check lane=rust strict memo
+    tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
@@ -218,9 +223,10 @@ module kt '^(\.cargo/config\.toml$|kt/|sh/kt/|rs/moq-ffi/|rs/uniffi-bindgen/|doc
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
 # and its own modules and test helpers; those still gate the full flake.
 module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|in)$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^flake\.lock$|^nix/|\.nix$)' \
-    tools='nix'
+    tools='nix' flake=swole
+# swole's Valgrind counts the benches' instructions.
 module bench '^bench/' \
-    tools='cargo' compiles=check
+    tools='cargo' compiles=check flake=swole
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it.
 module carla '^demo/carla/(sim/|justfile$)' \
@@ -278,7 +284,7 @@ module gh '' \
 # a run of every test is quest.toml's tooling task, and a diff's own picks,
 # which depend on the diff rather than on files a task can name, are a memo.
 module tooling '^(quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -290,7 +296,7 @@ module moq_sh '^infra/moq-sh/' \
 # Quest documents form one graph, so any change validates the whole tree,
 # as does a bump of the flake-pinned validator.
 module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
-    tools='quest'
+    tools='quest' flake=quest
 # `obs check` compares the OBS pinned in buildspec.json, flake.nix, nixpkgs,
 # and @moq/obs, and nixpkgs moves on a flake.lock bump alone.
 module obs '^(cpp/obs/|sh/obs/|flake\.(nix|lock)$|js/obs/src/obs\.ts$)' \
@@ -352,6 +358,34 @@ for word in ${CHECK_MODULES:-}; do
     if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
 done
 
+# A flake.lock change that moves only root inputs some module names in `flake=`
+# (sh/flake-inputs.py) selects those modules, and drops out of the list the
+# patterns, rs, and js select from, so a quest bump checks quest alone. Any
+# other flake.lock change keeps flake.lock, and every module it selects.
+cat "$changed" >"$selecting"
+flake_moved=
+if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
+    flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
+    declare -A narrow=()
+    for each in "${flake[@]}"; do
+        for input in $each; do narrow[$input]=1; done
+    done
+    for input in $flake_moved; do
+        # `full`, which names no input, lands here too.
+        [[ -v "narrow[$input]" ]] || flake_moved=
+    done
+    [[ -z "$flake_moved" ]] || grep -vx 'flake\.lock' "$changed" >"$selecting" || true
+fi
+
+# True when the module reads a narrow flake.lock input the change moved.
+reads_moved_input() {
+    local input
+    for input in ${flake[$1]-}; do
+        [[ " $flake_moved " != *" $input "* ]] || return 0
+    done
+    return 1
+}
+
 selected=()
 missing=()
 for module in "${modules[@]}"; do
@@ -362,7 +396,7 @@ for module in "${modules[@]}"; do
         continue
     fi
     pattern=${scope[$module]}
-    if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$changed"; then
+    if [[ -z "$all" && -n "$pattern" ]] && ! grep -qE "$pattern" "$selecting" && ! reads_moved_input "$module"; then
         continue
     fi
     # Selection must not depend on the tools setup has yet to install.
@@ -379,7 +413,7 @@ for module in "${modules[@]}"; do
         # which reports the same need and Rust cache.
         if [[ "$module" == carla_bridge && -z "$all" ]]; then
             pattern=$(carla_bridge_scope)
-            grep -qE "$pattern" "$changed" || continue
+            grep -qE "$pattern" "$selecting" || continue
         fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
@@ -410,7 +444,7 @@ if ((${#missing[@]})); then
 fi
 
 # rs selects crates from the same list, or the whole workspace.
-rs_list=$changed
+rs_list=$selecting
 [[ -z "$all" ]] || rs_list=--all
 
 # large_files diffs against the same base, or checks every file.
@@ -421,7 +455,7 @@ large_base=$base
 # turn a narrow package selection into the shared-input fallback.
 js_list=--all
 if [[ -z "$all" ]]; then
-    grep -E "${scope[js]}" "$changed" >"$js_changed" || true
+    grep -E "${scope[js]}" "$selecting" >"$js_changed" || true
     js_list=$js_changed
 fi
 
@@ -429,7 +463,9 @@ fi
 # test names (see sh/gh/tooling-tests.py).
 tooling_list=--all
 if [[ -z "$all" ]]; then
-    grep -E "${scope[tooling]}" "$changed" >"$tooling_changed" || true
+    grep -E "${scope[tooling]}" "$selecting" >"$tooling_changed" || true
+    # A swole bump keeps flake.lock, whose swole pin a test checks.
+    ! reads_moved_input tooling || echo flake.lock >>"$tooling_changed"
     tooling_list=$tooling_changed
 fi
 
@@ -460,7 +496,7 @@ stop() {
 
 # Whether a lint checks every file rather than the changed ones (see full=).
 whole() {
-    [[ -n "$all" || ! -v "full[$1]" ]] || grep -qE "${full[$1]}" "$changed"
+    [[ -n "$all" || ! -v "full[$1]" ]] || grep -qE "${full[$1]}" "$selecting"
 }
 
 # Writes the files a module's lint checks to $listed, NUL-separated: the
@@ -474,7 +510,7 @@ files() {
     if whole "$module"; then
         run git ls-files -z --cached --others --exclude-standard -- "$@" >"$listed.all"
     else
-        { grep -E "${scope[$module]}" "$changed" || true; } | tr '\n' '\0' >"$listed.all"
+        { grep -E "${scope[$module]}" "$selecting" || true; } | tr '\n' '\0' >"$listed.all"
     fi
     while IFS= read -r -d '' file; do
         [[ ! -f "$file" ]] || printf '%s\0' "$file"
@@ -499,7 +535,7 @@ task() {
     if [[ -n "$all" ]]; then
         run bash sh/quest.sh test "${args[@]}" --all
     else
-        run bash sh/quest.sh test "${args[@]}" --base "$merge_base"
+        run bash sh/quest.sh test "${args[@]}" --base "$CHANGED_BASE"
     fi
 }
 
@@ -707,7 +743,8 @@ snapshot() (
 # whole working tree, not the files its pattern matches, since a phase reads
 # more than selects it (moq-net's unit tests run test/interop's scripts, which
 # import js/), and no list of those reads stays complete. Beside the tree: the
-# diff, which picks the crates a phase covers, its tools, and the environment.
+# diff and its base, which pick the crates a phase covers, its tools, and the
+# environment.
 # Every exported variable counts except the shell's, systemd's, `quest gate`'s,
 # and agent-harness per-run bookkeeping, the dispatcher's own CHECK_* controls,
 # NEXTEST_NO_FAIL_FAST, and the default/ci NEXTEST_PROFILE values (which only
@@ -721,7 +758,11 @@ memo_key() (
     phase=$1 module=$2 tree=$3
     {
         echo "$phase $module $tree ${all:+all}"
-        [[ -n "$all" ]] || cat "$changed"
+        # The base's lockfiles narrow the selection too, beyond the changed paths.
+        [[ -n "$all" ]] || {
+            echo "$CHANGED_BASE"
+            cat "$changed"
+        }
         grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"
         tool_identity "${list[@]}"
@@ -952,7 +993,7 @@ failed_status=0
 # A trapped signal that lands after `wait -n` returns, before the next builtin
 # runs, makes Bash end the exit trap's first wait at once, though that signal's
 # trap already ran; the next wait blocks until every lane has exited.
-trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$js_changed" "$tooling_changed"' EXIT
+trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$selecting" "$js_changed" "$tooling_changed"' EXIT
 trap 'exit 130' INT
 trap '((limit == 1)) || stopped; exit 143' TERM
 

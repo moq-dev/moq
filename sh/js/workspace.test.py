@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from test_env import dispatch_env
@@ -227,21 +227,39 @@ class SelectionTest(unittest.TestCase):
             set(self.plan(["js/view/src/index.ts"])["packages"]), {"@example/core", "@example/view", "docs"}
         )
 
-    def calls(self, paths, action="check", github_actions=False):
+    def calls(self, paths, action="check", github_actions=False, failing=()):
         calls = []
         self.configurations = []
 
+        run = subprocess.run
+        popen = subprocess.Popen
+
         def invoke(args, **kwargs):
+            if args[0] == "git":
+                return run(args, **kwargs)
             calls.append(list(args))
             if args[:3] == ("bun", "check", "--no-script") and args[-1] != "test/tsconfig.json":
                 self.configurations.append(json.loads(Path(args[-1]).read_text()))
             return type("Result", (), {"returncode": 1 if args[0] == "grep" else 0})()
+
+        def script(args, **kwargs):
+            if args[:2] != ["bun", "run"]:
+                # The real subprocess.run, as for git, starts its process through here.
+                return popen(args, **kwargs)
+            # A package script, named by its directory.
+            directory = str(Path(kwargs["cwd"]).relative_to(self.root))
+            calls.append([*args, directory])
+            process = MagicMock(stdout=[b"output\n"], returncode=1 if (args[2], directory) in failing else 0)
+            process.__enter__.return_value = process
+            process.__exit__.return_value = False
+            return process
 
         with (
             patch.dict(selector.os.environ, GITHUB_ACTIONS=str(github_actions).lower()),
             patch.object(selector, "ROOT", self.root),
             patch.object(selector.os, "chdir"),
             patch.object(selector.subprocess, "run", side_effect=invoke),
+            patch.object(selector.subprocess, "Popen", side_effect=script),
         ):
             selector.run(action, self.plan(paths))
         return calls
@@ -260,21 +278,16 @@ class SelectionTest(unittest.TestCase):
         self.packages["js/private"] = {"name": "@example/private", "private": True, "scripts": {"build": tsc}}
         self.write()
         calls = self.calls(["js/room/src/index.ts", "js/lib/src/index.ts", "js/private/src/index.ts"])
-        self.assertIn(
-            ["bun", "run", "--filter=@example/core", "--filter=@example/view", "--elide-lines=0", "build"], calls
-        )
-        self.assertEqual(calls[-1], ["node", "sh/js/dist-imports.test.mjs", "js/lib", "js/room"])
+        self.assertIn(["bun", "run", "build", "js/core"], calls)
+        self.assertIn(["bun", "run", "build", "js/view"], calls)
+        loads = calls.index(["node", "sh/js/dist-imports.test.mjs", "js/lib", "js/room"])
+        # The dependencies it loads build first.
+        self.assertLess(calls.index(["bun", "run", "build", "js/view"]), loads)
 
     def test_executor_runs_only_selected_package_scripts(self):
         calls = self.calls(["doc/index.md"])
-        scripts = [c for c in calls if c[:2] == ["bun", "run"]]
-        self.assertEqual(
-            scripts,
-            [
-                ["bun", "run", "--sequential", "--filter=docs", "--elide-lines=0", action]
-                for action in ("check", "build")
-            ],
-        )
+        scripts = sorted(c for c in calls if c[:2] == ["bun", "run"])
+        self.assertEqual(scripts, [["bun", "run", "build", "doc"], ["bun", "run", "check", "doc"]])
         self.assertTrue(any(c[:3] == ["bun", "check", "--no-script"] for c in calls))
         self.assertEqual(
             self.configurations,
@@ -284,10 +297,9 @@ class SelectionTest(unittest.TestCase):
 
     def test_tests_do_not_build_unselected_packages(self):
         calls = self.calls(["doc/index.md"], "test")
-        self.assertIn(["bun", "run", "--sequential", "--filter=docs", "--elide-lines=0", "test"], calls)
-        hosted = self.calls(["doc/index.md"], "test", github_actions=True)
-        self.assertIn(["bun", "run", "--parallel", "--filter=docs", "--elide-lines=0", "test"], hosted)
-        self.assertFalse(any(c[0] == "just" for c in calls))
+        self.assertEqual(calls[1:], [["bun", "run", "test", "doc"]])
+        # Only a change to the selector's own tooling, which selects everything, tests it.
+        self.assertIn(["python3", "sh/js/playwright.test.py"], self.calls(None, "test"))
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")
@@ -308,29 +320,68 @@ class SelectionTest(unittest.TestCase):
         self.packages["js/core"]["scripts"]["release"] = "bun ../common/release.ts"
         self.write()
         check_calls = self.calls(["js/libav/build.ts"], "check")
-        self.assertIn(
-            [
-                "bun",
-                "run",
-                "--sequential",
-                "--filter=@example/core",
-                "--filter=@example/view",
-                "--filter=@moq/libav",
-                "--filter=docs",
-                "--elide-lines=0",
-                "check",
-            ],
-            check_calls,
+        self.assertEqual(
+            sorted(c[-1] for c in check_calls if c[:3] == ["bun", "run", "check"]),
+            ["doc", "js/core", "js/libav", "js/view"],
         )
-        build_calls = [c for c in check_calls if c[:2] == ["bun", "run"] and c[-1] == "build"]
+        build_calls = [c for c in check_calls if c[:3] == ["bun", "run", "build"]]
         self.assertTrue(build_calls)
-        self.assertFalse(any("--filter=@moq/libav" in c for c in build_calls), build_calls)
+        self.assertFalse(any("js/libav" in c for c in build_calls), build_calls)
         # Runtime closure for unselected deps must also reuse the install-built libav artifact.
         dep_calls = self.calls(["js/core/src/index.ts"], "check")
         self.assertIn(["node", "sh/js/dist-imports.test.mjs", "js/core"], dep_calls)
-        dep_builds = [c for c in dep_calls if c[:2] == ["bun", "run"] and c[-1] == "build"]
+        dep_builds = [c for c in dep_calls if c[:3] == ["bun", "run", "build"]]
         self.assertTrue(dep_builds)
-        self.assertFalse(any("--filter=@moq/libav" in c for c in dep_builds), dep_builds)
+        self.assertFalse(any("js/libav" in c for c in dep_builds), dep_builds)
+
+    def test_a_failed_script_fails_the_run_after_the_others_finish(self):
+        # Both failures are named, so neither stopped the other.
+        with self.assertRaisesRegex(RuntimeError, "^js: test failed in browser docs$"):
+            self.calls(None, "test", failing={("test", "test/browser"), ("test", "doc")})
+
+    def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
+        self.packages["doc"]["name"] = selector.SITE
+        self.packages["doc/api"] = {
+            "name": selector.SITE_REFERENCE,
+            "devDependencies": {"@example/core": "workspace:*"},
+        }
+        self.write()
+        for path, body in {
+            "doc/index.md": "# Docs\n",
+            "js/core/src/index.ts": "export const a = 1;\n",
+            "js/core/dist/index.d.ts": "export declare const a = 1;\n",
+        }.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(body)
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        build = ["bun", "run", "build", "doc"]
+
+        def builds(paths, **kwargs):
+            return build in self.calls(paths, **kwargs)
+
+        self.assertTrue(builds(["js/core/src/index.ts"]))
+        # An edit that keeps the declarations reuses the last pass.
+        (self.root / "js/core/src/index.ts").write_text("export const a = 1; // internal\n")
+        self.assertFalse(builds(["js/core/src/index.ts"]))
+        # The merge gate always builds it.
+        self.assertTrue(builds(["js/core/src/index.ts"], github_actions=True))
+        for path, body in {
+            "js/core/dist/index.d.ts": "export declare const a = 2;\n",
+            "doc/index.md": "# Changed\n",
+            "doc/api/package.json": json.dumps({**self.packages["doc/api"], "description": "API"}),
+        }.items():
+            (self.root / path).write_text(body)
+            self.assertTrue(builds(["js/core/src/index.ts"]), path)
+            self.assertFalse(builds(["js/core/src/index.ts"]), path)
+        # Unbuilt, a documented package keys on its sources.
+        (self.root / "js/core/src/index.ts").write_text("export const a = 3;\n")
+        self.assertTrue(builds(["doc/index.md"]))
+        # A failed build stores nothing, so the next check builds again.
+        (self.root / "doc/index.md").write_text("# Failing\n")
+        with patch.object(selector.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "bun")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                selector.run("check", self.plan(["doc/index.md"]))
+        self.assertTrue(builds(["doc/index.md"]))
 
     def test_empty_selection_runs_nothing(self):
         self.assertEqual(self.calls([]), [])
