@@ -23,11 +23,15 @@ moq-hls changes in the window are API cuts:
 [moq-dev/moq#10682](https://github.com/moq-dev/moq/pull/10682) (`1e1b1a12c5`),
 [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) (`c945b3832f`),
 and [moq-dev/moq#10687](https://github.com/moq-dev/moq/pull/10687) (`f0d31246f6`).
-`sh/rs/instructions.sh` does not count this target, so confirm and bisect
-with paired Criterion runs
-(`BENCH_BASE=8cdf41b658 just gh criterion -p moq-hls --bench include -- hls/include/master`;
-see [Paired comparison](/bench/README.md#paired-comparison)), then fix or
-accept with numbers.
+`sh/rs/instructions.sh` does not count this target. The whole window predates
+[moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)'s move from
+Criterion to swole, so bisect it with paired Criterion runs from a checkout
+inside the window, using that checkout's own recipe
+(`BENCH_BASE=8cdf41b658 just gh criterion -p moq-hls --bench include -- hls/include/master`).
+Measure the fix on `main` with swole against a swole-era base
+(`just bench <base> -- -p moq-hls --bench include`; see
+[Paired comparison](/bench/README.md#paired-comparison)), since swole times
+a Criterion-era base as none. Then fix or accept with numbers.
 
 Public API: none expected. Wire: none.
 
