@@ -1,6 +1,6 @@
 //! What a session presents to its peer, and what the peer lets it do.
 
-use std::{ffi::c_void, task::Poll};
+use std::ffi::c_void;
 
 use tokio::sync::oneshot;
 
@@ -13,7 +13,14 @@ use crate::{Error, Id, NonZeroSlab, State, moq_string};
 pub struct Auth {
 	grant: NonZeroSlab<GrantRecord>,
 	grants: NonZeroSlab<Task>,
-	credentials: NonZeroSlab<kio::Producer<Option<moq_net::auth::Credential>>>,
+	credentials: NonZeroSlab<CredentialRecord>,
+}
+
+/// A [moq_session_credential] handle: the credential it holds, and a signal that ends every
+/// [moq_credential_answered] wait once the handle is freed, so no wait keeps it presented.
+struct CredentialRecord {
+	credential: moq_net::auth::Credential,
+	freed: tokio::sync::watch::Sender<()>,
 }
 
 /// One grant delivered to a [moq_session_grants] callback, owning the strings it lends.
@@ -84,8 +91,7 @@ pub struct moq_grant {
 impl Auth {
 	/// The credential behind a [moq_session_credential] handle.
 	pub fn credential(&self, id: Id) -> Result<moq_net::auth::Credential, Error> {
-		let record = self.credentials.get(id).ok_or(Error::NotFound)?;
-		record.read().as_ref().cloned().ok_or(Error::NotFound)
+		Ok(self.credentials.get(id).ok_or(Error::NotFound)?.credential.clone())
 	}
 
 	fn grants(&mut self, handle: moq_net::auth::Handle, callback: OnStatus) -> Result<Id, Error> {
@@ -293,7 +299,8 @@ pub unsafe extern "C" fn moq_session_credential(session: u32, token: *const u8, 
 		}
 		let mut state = State::lock();
 		let credential = state.session.auth(session)?.add(token)?;
-		state.auth.credentials.insert(kio::Producer::new(Some(credential)))
+		let (freed, _) = tokio::sync::watch::channel(());
+		state.auth.credentials.insert(CredentialRecord { credential, freed })
 	})
 }
 
@@ -320,25 +327,20 @@ pub unsafe extern "C" fn moq_credential_answered(
 	ffi::enter(move || {
 		let credential = ffi::parse_id(credential)?;
 		let callback = unsafe { OnStatus::new(user_data, on_answer)? };
-		let credential = State::lock()
-			.auth
-			.credentials
-			.get(credential)
-			.ok_or(Error::NotFound)?
-			.consume();
+		let (credential, mut freed) = {
+			let state = State::lock();
+			let record = state.auth.credentials.get(credential).ok_or(Error::NotFound)?;
+			(record.credential.clone(), record.freed.subscribe())
+		};
 		tokio::spawn(async move {
-			let res = ffi::run(kio::wait(|waiter| {
-				credential
-					.poll(waiter, |record| match record.as_ref() {
-						Some(credential) => credential.poll_answered(waiter),
-						None => Poll::Pending,
-					})
-					.map(|answered| {
-						answered
-							.unwrap_or(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
-							.map_err(Error::from)
-					})
-			}))
+			let res = ffi::run(async move {
+				tokio::select! {
+					biased;
+					// Only an error, once the handle's sender drops.
+					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
+					answered = credential.answered() => answered.map_err(Error::from),
+				}
+			})
 			.await;
 			callback.call(res);
 		});
@@ -360,12 +362,7 @@ pub extern "C" fn moq_credential_free(credential: u32) -> i32 {
 			.credentials
 			.remove(credential)
 			.ok_or(Error::NotFound)?;
-		// A waiter can read the credential, but freeing withdraws it before completing the wait.
-		let credential = record
-			.write()
-			.unwrap_or_else(|_| unreachable!("the sole producer is open"))
-			.take();
-		drop(credential);
+		// Outside the lock: withdrawing the token takes the auth handle's own.
 		drop(record);
 		Ok(())
 	})
