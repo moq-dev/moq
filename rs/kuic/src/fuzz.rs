@@ -3,7 +3,7 @@
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
 //! a state machine with them. The bodies live in the crate rather than in
-//! `fuzz/fuzz_targets/` because the frame decoder and the stream state are private,
+//! the root `fuzz/` package's shims because the frame decoder and the stream state are private,
 //! and because the tests below replay them on stable, which is what turns a crash the
 //! fuzzer found into a regression `just check` runs.
 //!
@@ -90,7 +90,7 @@ pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
 /// is what [`seeds`] is checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, by the name its `fuzz/fuzz_targets/` shim and corpus directory use.
+/// Every target, by the name its `fuzz/fuzz_targets/kuic/` shim and corpus directory use.
 pub const TARGETS: &[(&str, Target)] = &[
 	("packet", packet),
 	("params", params),

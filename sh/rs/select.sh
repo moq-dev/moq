@@ -33,8 +33,8 @@ select_packages() {
     # (sh/rs/lock-seeds.py), diffed from CHANGED_BASE, the commit the list is
     # diffed from (sh/dispatch.sh sets it). Without one, every crate.
     # The workspace's own lints (bans, hakari, the Verus lockfiles) run only
-    # beside a crate, so a root manifest or lockfile change that selects none,
-    # such as a bump only the fuzz crates use, still selects every crate.
+    # beside a crate, so a root manifest or lockfile change that selects none
+    # still selects every crate.
     local lock_seeds='' lockfile=''
     if grep -qxE 'Cargo\.(toml|lock)' "$list"; then
         lockfile=1
@@ -53,11 +53,8 @@ select_packages() {
     local metadata
     metadata=$(cargo metadata --format-version 1 --no-deps)
 
-    # The `*-fuzz` crates (at `rs/<crate>/fuzz`) are never selected: a change
-    # there selects their crate instead, which would otherwise pull them in as a
-    # dependent and compile libFuzzer. The separator is normalized first so
-    # Windows paths split too.
-    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map((.manifest_path |= gsub("\\\\"; "/")) | select(.name | endswith("-fuzz") | not))' <<<"$metadata")
+    # The separator is normalized first so Windows paths split too.
+    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
 
     local seeds targets readers edges selected
     # A crate's `benches/`, `tests/`, and `examples/` build only its own
@@ -110,6 +107,10 @@ select_packages() {
         sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
+        # The fuzz/ harness's shims sit in a directory named after the crate they fuzz,
+        # and its manifest builds them all; the crate's lint checks and resolves them.
+        sed -nE 's#^fuzz/fuzz_targets/([^/]+)/.*#\1#p' "$list"
+        if grep -qx 'fuzz/Cargo\.toml' "$list"; then ls fuzz/fuzz_targets; fi
         jq -r --rawfile list "$list" '
             def resolve: gsub("\\\\"; "/") | reduce split("/")[] as $s ([];
                 if $s == ".." then .[:-1] elif $s == "." then . else . + [$s] end) | join("/");
@@ -214,20 +215,20 @@ platform_crates() {
     local files rc=0
     files=$(git grep --untracked -lE \
         'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))' \
-        -- 'rs/*.rs' 'rs/*/Cargo.toml' ':!rs/*/fuzz/**') || rc=$?
+        -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"
     cut -d/ -f2 <<<"$files" | sort -u
 }
 
 # The `package/feature` pairs named by `required-features` on the targets of
-# the crates in $1 (every non-fuzz crate under ALL). Cargo skips a target whose
+# the crates in $1 (every crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
 # (`.test`), or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | .packages[]
-        | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+        | select($all == "ALL" or (.name as $n | $want | index($n) != null))
         | .name as $name
         | .targets[]
         | select(
@@ -240,7 +241,7 @@ required_features() {
 
 # Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
 # and optional `--features <list>`) for every bench and example target of the
-# selected crates in $1 (every non-fuzz crate under ALL), one argument per line,
+# selected crates in $1 (every crate under ALL), one argument per line,
 # or nothing when no selected crate defines a bench or example. Naming targets
 # explicitly avoids `--benches`'s implicit `lib --test` compile on every crate.
 lint_target_args() {
@@ -248,7 +249,7 @@ lint_target_args() {
         ($names | split(" ") | map(select(. != ""))) as $want
         | [
             .packages[]
-            | select(if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            | select($all == "ALL" or (.name as $n | $want | index($n) != null))
             | . + {be: [.targets[] | select(.kind // [] | any(. == "bench" or . == "example"))]}
             | select(.be | length > 0)
         ] as $pkgs
@@ -260,7 +261,7 @@ lint_target_args() {
         end'
 }
 
-# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# Prints `true` when any selected crate in $1 (or any crate under ALL)
 # has a library target, else `false`. `cargo clippy --lib` fails on a selection
 # of bin-only crates, such as moq-cli, rather than skipping them.
 has_lib() {
@@ -268,7 +269,7 @@ has_lib() {
         ($names | split(" ") | map(select(. != ""))) as $want
         | any(
             .packages[];
-            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            ($all == "ALL" or (.name as $n | $want | index($n) != null))
             and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
         )'
 }
@@ -288,11 +289,7 @@ if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
     exec bash sh/local.sh bash sh/rs/select.sh "$@"
 fi
 
-# The `*-fuzz` crates need a nightly toolchain; only `just rs fuzz` compiles them.
-# Assigned apart so a failure stops the script.
-fuzz_crates=$(bash sh/rs/no-fuzz.sh)
 workspace=(--workspace)
-for fuzz in $fuzz_crates; do workspace+=(--exclude "$fuzz"); done
 if [[ "$packages" == ALL ]]; then
     flags=("${workspace[@]}")
 else
@@ -421,7 +418,7 @@ case "$action" in
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
         if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | select(.name | endswith("-fuzz") | not) | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
             platform=" $(
                 set -e
