@@ -6,7 +6,10 @@
 # surface) as headers against the released archives. Writes
 # target/api-diff/report.md and prints it.
 #
-# usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]...
+# usage: sh/api-diff/run.sh [--deny] [--changed=BASE] [rust|js|ffi]...
+#
+# --changed=BASE diffs only the surfaces the branch's diff since BASE can change
+# (sh/api-diff/scope.py), as main's merge queue does while the cycle is additive.
 #
 # --deny exits 1 on any break, for backports into `release`. Without it the run
 # only reports, as the cut PR does: release-plz bumps Rust versions after the cut
@@ -15,12 +18,14 @@
 # For JS and FFI, sh/api-diff/breaks.awk tells a break from additions.
 set -euo pipefail
 
-usage="usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]..."
+usage="usage: sh/api-diff/run.sh [--deny] [--changed=BASE] [rust|js|ffi]..."
 deny=
+changed=
 backends=()
 for arg in "$@"; do
     case "$arg" in
         --deny) deny=1 ;;
+        --changed=?*) changed=${arg#--changed=} ;;
         rust | js | ffi) backends+=("$arg") ;;
         *)
             echo "$usage" >&2
@@ -36,6 +41,27 @@ out=$root/target/api-diff
 base=${API_DIFF_BASE:-origin/release}
 rm -rf "$out"
 mkdir -p "$out"
+
+# `<backend> [name]` lines; a backend with none is skipped.
+declare -A scoped=()
+if [[ -n "$changed" ]]; then
+    selection=$(python3 sh/api-diff/scope.py "$changed")
+    while read -r backend name; do
+        [[ -n "$backend" ]] || continue
+        scoped[$backend]=1
+        [[ -z "$name" ]] || scoped["$backend $name"]=1
+    done <<<"$selection"
+    picked=()
+    for backend in "${backends[@]}"; do
+        [[ ! -v "scoped[$backend]" ]] || picked+=("$backend")
+    done
+    backends=("${picked[@]}")
+fi
+
+# Whether a scoped run covers this backend's surface `name`.
+wanted() {
+    [[ -z "$changed" || -v "scoped[$1 $2]" ]]
+}
 
 summary=$out/summary.md
 details=$out/details.md
@@ -107,6 +133,7 @@ rust() {
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
+        wanted rust "$name" || continue
         # The sparse index shards names by length: 3/k/kio, ha/ng/hang.
         case ${#name} in
             1 | 2) path=${#name}/$name ;;
@@ -114,7 +141,8 @@ rust() {
             *) path=${name:0:2}/${name:2:2}/$name ;;
         esac
         index=$out/rust/$name.index
-        status=$(curl -sS -o "$index" -w '%{http_code}' "https://index.crates.io/$path")
+        # Retries a timeout, a refused connection, or a 408, 429, or 5xx; anything else still fails.
+        status=$(curl -sS --retry 4 --retry-connrefused -o "$index" -w '%{http_code}' "https://index.crates.io/$path")
         case "$status" in
             200) ;;
             404)
@@ -231,21 +259,39 @@ js() {
         echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
         exit 1
     }
-    local manifest dir name file entry surface
-    # The renderer imports TypeDoc from this checkout's install, which a fresh runner lacks. The
-    # current checkout uses the coordinated full install shared with other readers.
-    uv run --no-project python sh/js/install.py frozen >&2
-    # Not local: the trap runs after a failure has unwound this function's locals.
-    checkout=$out/js/checkout
-    # A run killed before its trap leaves the worktree registered, as on a
-    # persistent runner, which would refuse this add.
-    git worktree prune
-    git worktree add --detach "$checkout" "$base" >&2
-    trap 'git worktree remove --force "$checkout"' EXIT
-    (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2
-    bun js/common/api.ts baseline "$checkout" "$out/js/baseline"
-    git worktree remove --force "$checkout"
-    trap - EXIT
+    local manifest dir name file entry surface key cache staged
+    # The baseline depends only on the base's source and this checkout's renderer and its
+    # install, so a persistent runner keeps one per pair and renders again only when either
+    # moves. Entries unused for 30 days go.
+    key=$(git rev-parse "$base^{commit}")-$(cat js/common/*.ts js/common/package.json package.json bun.lock sh/api-diff/run.sh | git hash-object --stdin)
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/js
+    mkdir -p "$cache" "$out/js"
+    find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} +
+    if [[ -d "$cache/$key" ]]; then
+        echo "api-diff: reusing the JS baseline rendered from $base" >&2
+        touch "$cache/$key"
+        cp -R "$cache/$key" "$out/js/baseline"
+    else
+        # The renderer imports TypeDoc from this checkout's install, which a fresh runner lacks. The
+        # current checkout uses the coordinated full install shared with other readers.
+        uv run --no-project python sh/js/install.py frozen >&2
+        # Not local: the trap runs after a failure has unwound this function's locals.
+        checkout=$out/js/checkout
+        # A run killed before its trap leaves the worktree registered, as on a
+        # persistent runner, which would refuse this add.
+        git worktree prune
+        git worktree add --detach "$checkout" "$base" >&2
+        trap 'git worktree remove --force "$checkout"' EXIT
+        (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2
+        bun js/common/api.ts baseline "$checkout" "$out/js/baseline"
+        git worktree remove --force "$checkout"
+        trap - EXIT
+        # Staged beside the entry and renamed into place, so a concurrent run on the same
+        # host never reads a partial one; when another run got there first, its copy stays.
+        staged=$(mktemp -d "$cache/.staged.XXXXXX")
+        cp -R "$out/js/baseline/." "$staged"
+        mv -T "$staged" "$cache/$key" 2>/dev/null || rm -rf "$staged"
+    fi
     # A package published at either end is compared, so one deleted or made private since the
     # baseline reads as removed instead of dropping out of the loop.
     local -A js_dirs=() js_versions=()
@@ -266,6 +312,7 @@ js() {
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.
     while read -r name; do
+        wanted js "$name" || continue
         dir=${js_dirs[$name]:-/nonexistent}
         while read -r file; do
             entry=${file%.api.md}
@@ -293,6 +340,10 @@ done
     echo "# Public API diff"
     echo
     echo "Each surface against its last published release. Feature PRs mark breaks with ! and describe migration in Impact; the breaking cut writes MIGRATE.md sections. A backport must have no API breaks."
+    if [[ -n "$changed" ]]; then
+        echo
+        echo "Only the surfaces the diff since $changed can change: ${backends[*]:-none}."
+    fi
     echo
     cat "$summary"
     if [[ -s "$details" ]]; then

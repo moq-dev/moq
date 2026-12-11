@@ -19,9 +19,37 @@ mkdir -p "$out/baseline" "$out/current"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Retry a GitHub request through a transient failure, then fail with it.
+retry() {
+    local attempt
+    for attempt in 1 2; do
+        "$@" && return
+        echo "api-diff: retrying after a failed request ($attempt)" >&2
+        sleep $((attempt * 5))
+    done
+    "$@"
+}
+
 # The newest release tag matching a pattern; `gh release list` sorts newest first.
 latest() {
-    gh release list --repo moq-dev/moq --limit 1000 --json tagName --jq "[.[].tagName | select(test(\"$1\"))][0] // empty"
+    retry gh release list --repo moq-dev/moq --limit 1000 --json tagName --jq "[.[].tagName | select(test(\"$1\"))][0] // empty"
+}
+
+# Copy release `tag`'s one asset matching `pattern` to `dest`. A release's assets never
+# change, so a persistent runner downloads each once, keeping it under `dest`'s name.
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/ffi
+asset() {
+    local tag=$1 pattern=$2 dest=$3 kept staged
+    kept=$cache/$tag/${dest##*/}
+    if [[ ! -f "$kept" ]]; then
+        mkdir -p "$cache/$tag"
+        staged=$(mktemp -d "$cache/$tag/.staged.XXXXXX")
+        retry gh release download "$tag" --repo moq-dev/moq --pattern "$pattern" --dir "$staged" --clobber
+        # Fails unless the pattern matched exactly one asset.
+        mv "$staged"/* "$kept"
+        rm -rf "$staged"
+    fi
+    cp "$kept" "$dest"
 }
 
 # Strip comments without expanding includes or macros. Only GCC can: Clang has
@@ -42,8 +70,9 @@ if [[ -z "$c_tag" || -z "$ffi_tag" ]]; then
 fi
 
 # The header is the same in every archive; take the Linux x86_64 one.
-gh release download "$c_tag" --repo moq-dev/moq --pattern '*-x86_64-unknown-linux-gnu.tar.gz' --dir "$work/c"
-tar -xzf "$work"/c/*.tar.gz -C "$work/c" --wildcards '*/include/moq.h'
+mkdir -p "$work/c"
+asset "$c_tag" '*-x86_64-unknown-linux-gnu.tar.gz' "$work/c/libmoq.tar.gz"
+tar -xzf "$work/c/libmoq.tar.gz" -C "$work/c" --wildcards '*/include/moq.h'
 strip c "$work"/c/*/include/moq.h "$out/baseline/moq.h"
 
 # libmoq's build script writes the header into its OUT_DIR, which `cargo check` runs.
@@ -57,7 +86,7 @@ strip c "$c_out/include/moq.h" "$out/current/moq.h"
 
 # uniffi-bindgen-cpp reads the metadata from a library for any target, so the
 # x86_64 release library works on any host.
-gh release download "$ffi_tag" --repo moq-dev/moq --pattern '*-x86_64-unknown-linux-gnu-libmoq_ffi.so' --output "$work/libmoq_ffi.so"
+asset "$ffi_tag" '*-x86_64-unknown-linux-gnu-libmoq_ffi.so' "$work/libmoq_ffi.so"
 lib=$(cargo build-ffi --lib --message-format=json |
     jq -r 'select(.reason == "compiler-artifact" and .target.name == "moq_ffi") | .filenames[] | select(test("\\.(so|dylib)$"))' | tail -1)
 if [[ -z "$lib" ]]; then
