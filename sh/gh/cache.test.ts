@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 type Step = { id?: string; run?: string };
-type Job = { needs?: string; if?: string; concurrency?: { group: string; "cancel-in-progress": boolean }; steps?: Step[] };
+type Job = {
+	needs?: string;
+	if?: string;
+	concurrency?: { group: string; "cancel-in-progress": boolean };
+	steps?: Step[];
+};
 
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/cache.yml").text());
 const jobs = workflow.jobs as Record<string, Job>;
@@ -33,7 +38,7 @@ const input = async (paths: string[]) => {
 };
 
 test("only the dev shell, libav, and the job's own machinery warm", async () => {
-	for (const path of [
+	const warms = [
 		"flake.lock",
 		"flake.nix",
 		"nix/overlay.nix",
@@ -44,10 +49,8 @@ test("only the dev shell, libav, and the job's own machinery warm", async () => 
 		".github/workflows/cache.yml",
 		".github/actions/nix/action.yml",
 		".github/justfile",
-	]) {
-		expect(await input(["doc/readme.md", path]), path).toBe(true);
-	}
-	for (const path of [
+	];
+	const skips = [
 		"rs/moq-net/src/lib.rs",
 		"Cargo.lock",
 		"rs/Cargo.nix",
@@ -56,9 +59,15 @@ test("only the dev shell, libav, and the job's own machinery warm", async () => 
 		".github/workflows/nightly.yml",
 		"xflake.nix",
 		"doc/nix/flake.nix",
-	]) {
-		expect(await input([path]), path).toBe(false);
-	}
+	];
+	const verdicts = await Promise.all([
+		...warms.map(async (path) => [path, await input(["doc/readme.md", path])] as const),
+		...skips.map(async (path) => [path, await input([path])] as const),
+	]);
+	expect(Object.fromEntries(verdicts)).toEqual({
+		...Object.fromEntries(warms.map((path) => [path, true])),
+		...Object.fromEntries(skips.map((path) => [path, false])),
+	});
 	expect(await input([])).toBe(false);
 });
 
@@ -95,10 +104,15 @@ async function check(event: string, compare: string | null): Promise<{ warm: str
 }
 
 test("a push warms only when its changed files do, and anything undecidable warms", async () => {
-	expect((await check("push", "rs/moq-net/src/lib.rs\ndoc/readme.md")).warm).toBe("warm=false");
-	expect((await check("push", "rs/moq-net/src/lib.rs\nflake.lock")).warm).toBe("warm=true");
-	expect((await check("workflow_dispatch", "rs/moq-net/src/lib.rs")).warm).toBe("warm=true");
-	const failed = await check("push", null);
+	const [docs, flake, dispatch, failed] = await Promise.all([
+		check("push", "rs/moq-net/src/lib.rs\ndoc/readme.md"),
+		check("push", "rs/moq-net/src/lib.rs\nflake.lock"),
+		check("workflow_dispatch", "rs/moq-net/src/lib.rs"),
+		check("push", null),
+	]);
+	expect(docs.warm).toBe("warm=false");
+	expect(flake.warm).toBe("warm=true");
+	expect(dispatch.warm).toBe("warm=true");
 	expect(failed.warm).toBe("warm=true");
 	expect(failed.stdout).toContain("could not compare");
 });
