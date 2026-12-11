@@ -33,8 +33,9 @@ _multipath = []
 
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. Plaintext has no rustls
-# provider, so its token secrets run on rind. Off by default.
-fuzz = ["dep:arbitrary", "sim", "_quiesce"]
+# provider, so its token secrets run on rind, and `sim::Clock`, the wall clock its harness and
+# the tests stamp tokens on. Off by default.
+fuzz = ["dep:arbitrary", "dep:tokio", "kio/manual", "sim", "_quiesce"]
 
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"], optional = true }
@@ -59,6 +60,8 @@ rustls = { version = "0.23.47", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
+# Carries `sim::Clock`'s installed manual clock.
+tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
 
 [dev-dependencies]
@@ -66,8 +69,9 @@ arbitrary = { version = "1.5", features = ["derive"] }
 assert_matches = "1.1"
 cpu-time = "1.0.0"
 hex-literal = "1"
-# The tests and benches read time through the runtime, as the drivers do.
-kio = { path = "../kio", features = ["runtime", "sim"] }
+# The tests and benches read time through the runtime, as the drivers do, and the pair harness
+# installs a manual wall clock.
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run.
 kongest = { path = "../kongest", features = ["lab"] }
 # The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
@@ -79,6 +83,8 @@ rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
 swole = { workspace = true }
+# Carries `sim::Clock`'s installed manual clock in the tests.
+tokio = { workspace = true, features = ["rt"] }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
 workspace-hack = { path = "../workspace-hack" }
 

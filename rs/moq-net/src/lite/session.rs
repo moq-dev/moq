@@ -743,10 +743,9 @@ impl PresentToken {
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
-							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
+							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
 								Some(None) => return Poll::Ready(Error::ProtocolViolation),
 								expires => expires.flatten(),
 							};

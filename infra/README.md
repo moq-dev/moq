@@ -226,8 +226,8 @@ gh workflow run rpm-repo.yml --ref release -f tag=moq-relay-v1.2.3
 
 `nix.moq.dev` serves two buckets as one binary cache. `nix-moq-dev` holds
 released packages, pushed by `release-nix.yml` on a release tag, and never
-expires. `nix-ci-moq-dev` holds the dev shells `cache.yml` pushes after every
-merge to `main`, for x86 Linux, ARM Linux, and ARM macOS. It publishes the full
+expires. `nix-ci-moq-dev` holds the dev shells `cache-warm.yml` pushes after each
+merge to `main` that changes their inputs, for x86 Linux, ARM Linux, and ARM macOS. It publishes the full
 build closure from `nix develop --profile`, uploading only missing paths, plus
 `moq-libav`, its wasm build, and its downloaded sources, which `bun install`
 builds outside the dev shell. An independent x86 Linux job builds and pushes
@@ -249,6 +249,15 @@ restarting its age; it fails if any is already gone. The newest cached
 commit, the one Smoke pins, therefore substitutes in full while `main` keeps
 merging; older commits' paths still expire. `flake.nix` sets `fallback = true` because
 that expiry can remove a path before one that depends on it.
+
+The dev-shell matrix is its own workflow, `cache-warm.yml`: it runs only for a
+push that changed its inputs (the `paths` list there) or a dispatch, and keeps
+one active and one pending run per runner. The runtime job stays in `cache.yml`
+and runs on every push, so a `cache.yml` run's success still means its runtime
+closures are published. A push that skips the matrix refreshes no dev-shell
+paths, and a refresh restarts only objects already a week old, so after 7 to 14
+days without a change to its inputs they expire; the next such push or a
+dispatch of Cache warm republishes them.
 
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody
@@ -353,7 +362,7 @@ done.
      ```
 
    - `nix-release-write` and `nix-ci-write`, **Read and Write**, for
-     `release-nix.yml` and `cache.yml`:
+     `release-nix.yml`, `cache.yml`, and `cache-warm.yml`:
 
      ```bash
      gh secret set NIX_B2_RELEASE_ACCESS_KEY_ID --env cache-write --repo moq-dev/moq

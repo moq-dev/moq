@@ -458,7 +458,7 @@ jobs:
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
-        # `test route-sweep` checks random lite-07 meshes against the route rules from a fresh seed; PRs run a fixed 8.
+        # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
         # It also runs the multicast router's ignored sweeps.
         # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
