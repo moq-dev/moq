@@ -199,7 +199,7 @@ guide's Follow-ups say, to start after that driver lands (the reference
 drafted `quest/m3/quic-multipath/interop.md`, and the maintainer left the
 choice of picoquic as its peer open on 2026-11-29).
 
-Left to this piece by the path lifecycle's round-2 bug hunt
+Left to this piece by the path lifecycle's bug hunts
 (https://github.com/moq-dev/moq/pull/11240), each a case its ranking and
 failover handle:
 
@@ -210,6 +210,13 @@ failover handle:
   its last path and closes. Two applications abandoning different paths
   at once do the same. Failover keeps the last path heard open until
   another is heard, or ranks the path the peer still uses first.
+- An abandon ahead of the peer's validation closes an honest connection
+  with `NO_VIABLE_PATH` too (the round-4 outside review, claude-fable-5-2,
+  in under 0.1% of lossy honest runs): a client abandons path 0 once it
+  sees path 1 live, while the server still validates path 1, and the
+  server's validation then fails, leaving it no path. Failover should not
+  abandon the path it leaves until the peer has validated the one it moves
+  to.
 - `open_path` returns `Limit` when every slot is held by dead or draining
   paths: one dead open path and abandoned paths waiting on a PATH_ABANDON
   that cannot get through leave a client unable to open a path on a
@@ -219,6 +226,13 @@ failover handle:
   first before the handshake is confirmed stalls it (only the test-only
   `set_data_path` can today): ranking keeps path 0 the data path until
   confirmation.
+- The data path can sit in the rebinding stall that
+  `quest/0.22.0/kuic-rebinding-challenge-stall.md` fixes (on
+  https://github.com/moq-dev/moq/pull/11248): after a client rebinds and
+  sends only small packets, the server's PATH_CHALLENGE waits on the pacer
+  while a lone ACK spends the anti-amplification budget, validation falls
+  back to the address the client left, and server-to-client data stops
+  while both ends stay alive. Pre-existing on `main`, on one path too.
 
 The outside review covers the public API's durability, failover, the
 backup keep-alive and per-path liveness on `main`'s keep-alive model, the
